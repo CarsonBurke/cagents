@@ -1491,7 +1491,8 @@ impl Cagents {
         if promoted {
             self.persist();
         }
-        scope
+        // Its drafts may have waited since before a provider changed its models.
+        Task::batch([scope, self.load_shown_draft_models()])
     }
 
     /// Resolve filesystem aliases only when changing/restoring scope, never in

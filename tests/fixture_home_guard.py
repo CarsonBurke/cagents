@@ -120,6 +120,7 @@ NOT_APPLICABLE = {
     "agent-browser-drive.py": "CDP client an agent runs; writes only the output path the guarded scene gives it",
     "chat-footer-scene.sh": "all writes go through native-evidence env/cli",
     "chat-terminal-roundtrip.sh": "all writes go through native-evidence env/cli",
+    "ended-terminal-to-chat.sh": "all writes go through native-evidence env/cli",
     "codex-terminal-roundtrip.sh": "all writes go through native-evidence env/cli",
     "declined-send-scene.sh": "all writes go through native-evidence env/cli",
     "delivery-notices-scene.sh": "all writes go through native-evidence env/cli",
@@ -144,6 +145,7 @@ NOT_APPLICABLE = {
     "lib/fixture-home.sh": "shared guard definition, not an executable provider",
     "lib/fixture-home.js": "shared guard definition for future JavaScript fixtures",
     "lib/fixture-link.py": "relay library loaded by the guarded fixture SSH entry point",
+    "lib/scene-agents.sh": "agents the guarded scenes start; writes only the frames and turns paths they checked",
 }
 
 # Its C compilation and real bind/log startup contracts live in this suite;
@@ -167,6 +169,7 @@ EXTERNAL_GUARDED = {
     "raw-id-scene.sh": "NewWriterContracts",
     "resumed-helper-scene.sh": "NewWriterContracts",
     "step-failures-scene.sh": "NewWriterContracts",
+    "candidates-triage-scene.sh": "NewWriterContracts",
     "work-board-scene.sh": "NewWriterContracts",
     "website-scene.py": "NewWriterContracts",
     "website-scene.sh": "NewWriterContracts",
@@ -1522,6 +1525,7 @@ class NewWriterContracts(Home):
             ("raw-id", ["cli-send"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude"),
             ("resumed-helper", [], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
             ("step-failures", ["theme", "dark"], "HOME", self.home / "home"),
+            ("candidates-triage", ["live"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
             ("work-board", ["live"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
             ("website", ["live"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude"),
         ):

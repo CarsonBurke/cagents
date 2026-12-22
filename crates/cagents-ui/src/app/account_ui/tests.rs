@@ -5,6 +5,31 @@ use crate::app::tests::context_inspector_test_app;
 const NOW: Millis = 1_790_000_000_000;
 
 #[test]
+fn accounts_that_share_a_home_each_get_its_models() {
+    let provider = Provider::Claude;
+    let system = Account::system(provider).id();
+    let managed = Account::managed(provider, uuid::Uuid::from_u128(1), "/shared".into()).id();
+    let listed = CatalogObservation::from(crate::account::cache::Catalog {
+        models: Vec::new(),
+        observed_at: 10,
+        default_model: None,
+        reasoning_defaults: Default::default(),
+    });
+    let cached = BTreeMap::from([("claude:/shared".to_owned(), listed.clone())]);
+    let catalogs = account_catalogs(
+        &cached,
+        [
+            (provider, system.clone(), Some("claude:/shared")),
+            (provider, managed.clone(), Some("claude:/shared")),
+        ],
+    );
+    assert_eq!(
+        catalogs[&provider],
+        BTreeMap::from([(system, listed.clone()), (managed, listed)])
+    );
+}
+
+#[test]
 fn hidden_explicit_account_policy_waits_for_the_authoritative_startup_read() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::at(directory.path());
@@ -49,6 +74,7 @@ fn hidden_explicit_account_policy_waits_for_the_authoritative_startup_read() {
                 })
                 .collect(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
         })))),
@@ -302,6 +328,7 @@ fn a_successful_empty_registry_read_releases_normal_automatic_probes() {
             registry: Ok(registry),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
         })))),
@@ -355,6 +382,7 @@ fn a_startup_read_finishing_after_newer_discovery_still_releases_probes() {
             registry: Ok(store.load().unwrap()),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
         })))),
@@ -387,6 +415,7 @@ fn failed_initial_registry_reads_stay_unready_until_a_successful_retry() {
             registry: Err("registry unreadable".into()),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
         })))),
@@ -668,81 +697,6 @@ fn the_status_bar_reports_the_account_new_work_uses() {
         now,
     ));
     assert_eq!(lead(&app), (system.id(), 1));
-}
-
-/// What a new conversation's line says took it off the account its draft
-/// showed.
-#[test]
-fn a_draft_leaves_the_account_it_showed_for_a_reason_the_reader_can_check() {
-    use crate::app::chat_ui::RouteCause;
-
-    let mut app = context_inspector_test_app(false);
-    app.account_ui.now_ms = now_ms();
-    let provider = Provider::Codex;
-    let system = Account::system(provider).id();
-    let first = app.account_ui.add_managed_fixture(provider, 104);
-    let other = app.account_ui.add_managed_fixture(provider, 105);
-    for id in [&system, &first, &other] {
-        app.account_ui.set_session_usage_fixture(id, Some(0.2));
-    }
-    let cause = |app: &Cagents, previous: &AccountId, account: &AccountId| {
-        app.account_route_cause(provider, previous, account, Some("gpt-spark"), None)
-    };
-    // While cagents chooses, one account compared better than another.
-    assert_eq!(cause(&app, &system, &other), RouteCause::Compared);
-
-    let default = app.account_ui.account(&first).unwrap().account.clone();
-    app.choose_accounts_for_test(|registry| registry.set_default(&default));
-    // The daemon can know the default is out before this window does, and
-    // that it is out is then not for this window to say.
-    assert_eq!(cause(&app, &first, &other), RouteCause::Unavailable);
-    app.account_ui.set_session_usage_fixture(&first, Some(1.0));
-    let reset = app.account_ui.snapshot_for_test(&first).unwrap().windows[0].reset_ms();
-    assert!(reset.is_some());
-    assert_eq!(
-        cause(&app, &first, &other),
-        RouteCause::Out { until: reset }
-    );
-    app.account_ui
-        .account_mut(&first)
-        .unwrap()
-        .usage_for_test()
-        .snapshot = Some(UsageSnapshot::state(
-        UsageStatus::NeedsLogin,
-        "signed out",
-        app.account_ui.now_ms,
-    ));
-    assert_eq!(cause(&app, &first, &other), RouteCause::SignedOut);
-    let starts = app.starts_new_work(provider).unwrap();
-    for id in [&first, &starts.account] {
-        let (_, why) = starts.tag(id).unwrap();
-        assert!(why.contains("isn't signed in"), "{why}");
-    }
-    // One model's own allowance is spent, and the account is not.
-    app.account_ui.set_session_usage_fixture(&first, Some(0.4));
-    let snapshot = app
-        .account_ui
-        .account_mut(&first)
-        .unwrap()
-        .usage_for_test()
-        .snapshot
-        .as_mut()
-        .unwrap();
-    let model = UsageWindow {
-        key: "spark:secondary".into(),
-        kind: account::WindowKind::Scoped,
-        used: 1.0,
-        ..snapshot.windows[0].clone()
-    };
-    let reset = model.reset_ms();
-    snapshot.windows.push(model);
-    assert_eq!(
-        cause(&app, &first, &other),
-        RouteCause::ModelOut { until: reset }
-    );
-    // A draft opened while the default was out, and sent once it is back.
-    app.account_ui.set_session_usage_fixture(&first, Some(0.0));
-    assert_eq!(cause(&app, &other, &first), RouteCause::Default);
 }
 
 #[test]

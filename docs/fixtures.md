@@ -21,6 +21,7 @@ person.
 | A chat whose inspector lists the pull requests and worktrees it worked on | [`tests/fixtures/conversation-work.py`](#conversation-work), run through `scripts/native-evidence env python3 ...` before starting a Claude chat, or an Antigravity or Muse chat prompted with `work` |
 | The website's screenshots, in both themes from one state | [The website scene](#the-website-scene) |
 | A project of 256 worktrees whose main checkout holds over 80 open chats, some under placeholder titles, for the Worktrees view (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) | `scripts/native-evidence seed --profile busy-checkout`; see [Fixture workspaces](fixture-workspace.md#profiles) |
+| Candidates to triage in three projects: filed, filed by nobody, as pull requests in every state, weeks old, and with agents at work on some | [`tests/fixtures/candidates-triage-scene.sh`](../tests/fixtures/candidates-triage-scene.sh), run from a steps file; its header lists its commands |
 | A Work board of fourteen GitHub projects, optionally with the account's GraphQL quota spent | [`tests/fixtures/work-board-projects.py`](#many-projects-on-the-work-board), run through `scripts/native-evidence env python3 ...` |
 | A pull request review read from cache while GitHub is unavailable, with a restored draft line comment | [`tests/fixtures/offline-review-cache.py`](#an-offline-cached-review), run through `scripts/native-evidence env python3 ...` once the app has started |
 | A fresh pull request review, with different casing in the Git remote and the forge | [The live review fixture](#a-fresh-review-from-the-offline-forge) |
@@ -410,6 +411,10 @@ show the same fixture thread and transcript in the terminal and the restored cha
 scripts/native-evidence --remote fw16 --task /var/tmp/cev/codex-roundtrip pair \
     --before BEFORE_REVISION --after . --steps tests/fixtures/codex-terminal-roundtrip.sh --codex tool-rows
 ```
+
+For a terminal whose agent has already exited, the
+[ended-terminal steps](../tests/fixtures/ended-terminal-to-chat.sh) check that
+switching it to chat continues its conversation in the same place.
 
 ## Many projects on the Work board
 

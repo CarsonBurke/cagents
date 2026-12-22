@@ -21,6 +21,63 @@ impl HistoryOpen {
     }
 }
 
+type AheadReply = (crate::automations::Response, HostSessionProof);
+
+/// Reads made along with the pane's own, each expected to be what it asks for
+/// next; see [`crate::automation_ui::State::read_with`]. The pane is given a
+/// reply only when it asks, by joining the read already on its way.
+#[derive(Default)]
+pub(super) struct ReadsAhead(
+    Vec<(
+        crate::automations::Request,
+        tokio::sync::oneshot::Receiver<AheadReply>,
+    )>,
+);
+
+impl ReadsAhead {
+    fn take(
+        &mut self,
+        request: &crate::automations::Request,
+    ) -> Option<tokio::sync::oneshot::Receiver<AheadReply>> {
+        let index = self.0.iter().position(|(read, _)| read == request)?;
+        Some(self.0.swap_remove(index).1)
+    }
+
+    /// Makes those of `requests` not already on their way, each on a
+    /// connection of its own to a daemon already running. One that fails is
+    /// dropped, and asked for by the pane itself.
+    fn start(
+        &mut self,
+        context: &transport::Context,
+        requests: Vec<crate::automations::Request>,
+    ) -> Task<Message> {
+        let mut reads = Vec::new();
+        for request in requests {
+            if self.0.iter().any(|(read, _)| *read == request) {
+                continue;
+            }
+            let (reply, receiver) = tokio::sync::oneshot::channel();
+            let context = context.clone();
+            self.0.push((request.clone(), receiver));
+            reads.push(
+                iced::Task::future(async move {
+                    let read = tokio::task::spawn_blocking(move || {
+                        let activity = super::request_failure::Activity::automation(&request);
+                        let mut client = context.connect_existing_for(activity).ok()?;
+                        let response = client.request_with_visibility(request).ok()?;
+                        Some((response, client.proof().clone()))
+                    });
+                    if let Ok(Some(read)) = read.await {
+                        let _ = reply.send(read);
+                    }
+                })
+                .discard(),
+            );
+        }
+        Task::batch(reads)
+    }
+}
+
 fn automation_reply(
     sequence: u64,
     result: Result<crate::automations::Response, String>,
@@ -59,28 +116,57 @@ fn automation_retry(failures: u32) -> Duration {
         .min(Duration::from_secs(60))
 }
 
+/// Reads once, when `reason` first holds.
+fn automations_tick(reason: &'static str) -> Subscription<Message> {
+    Subscription::run_with(reason, |_| {
+        iced::stream::channel(1, async |mut output| {
+            let _ = output.send(Action::Tick).await;
+            std::future::pending::<()>().await;
+        })
+    })
+    .map(Message::AutomationUi)
+}
+
+/// The directories of `project` an automation can run in.
+fn automation_directories(project: &crate::sidebar::SidebarProject) -> impl Iterator<Item = &Path> {
+    let folder = project.kind == crate::model::ProjectKind::Folder;
+    folder
+        .then_some(project.repository.as_path())
+        .into_iter()
+        .chain(
+            project
+                .worktrees
+                .iter()
+                .filter(move |row| !folder && row.deletion.is_none())
+                .map(|row| row.path.as_path()),
+        )
+}
+
 impl Cagents {
     /// A visible Automations pane reads its list, automation, runs and
     /// receipts again when the daemon says they changed, once nothing holds
     /// the read back, rather than every few seconds. A pane out of sight
     /// reads what changed when it comes back into view.
     pub(super) fn automation_subscription(&self) -> Subscription<Message> {
-        if self.refresh_ui.is_occluded()
-            || self.modal_is_open()
-            || !self.automations_visible()
-            || !self.automation_ui.read_owed()
-        {
+        if self.refresh_ui.is_occluded() {
+            return Subscription::none();
+        }
+        if !self.automations_visible() {
+            // The list is read once ahead of the pane, so opening it shows
+            // the automations rather than a wait for them.
+            return if self.notification_ui.has_bound_host() && self.automation_ui.read_ahead_owed()
+            {
+                automations_tick("automations-ahead")
+            } else {
+                Subscription::none()
+            };
+        }
+        if self.modal_is_open() || !self.automation_ui.read_owed() {
             return Subscription::none();
         }
         match self.automation_ui.read_failures() {
             // Starts, and so reads, each time a change is owed and can be read.
-            0 => Subscription::run_with("automations-changed", |_| {
-                iced::stream::channel(1, async |mut output| {
-                    let _ = output.send(Action::Tick).await;
-                    std::future::pending::<()>().await;
-                })
-            })
-            .map(Message::AutomationUi),
+            0 => automations_tick("automations-changed"),
             failures => cosmic::iced::time::every(automation_retry(failures))
                 .map(|_| Message::AutomationUi(Action::Tick)),
         }
@@ -108,53 +194,60 @@ impl Cagents {
             })
     }
 
-    fn refresh_automation_choices(&mut self) {
-        self.automation_ui
-            .set_archived_accounts(self.automation_archived_account_choices());
-        let mut targets = Vec::new();
-        // Automations run on the primary; another device's checkouts aren't
-        // there.
-        for project in self
-            .sidebar_model
+    /// The projects a new automation can run in. Automations run on the
+    /// primary; another device's checkouts aren't there.
+    fn automation_projects(&self) -> impl Iterator<Item = &crate::sidebar::SidebarProject> {
+        self.sidebar_model
             .projects
             .iter()
             .filter(|project| !self.project_elsewhere(project.id))
-        {
-            let directories: Vec<&Path> = if project.kind == crate::model::ProjectKind::Folder {
-                vec![project.repository.as_path()]
-            } else {
-                project
-                    .worktrees
-                    .iter()
-                    .filter(|row| row.deletion.is_none())
-                    .map(|row| row.path.as_path())
-                    .collect()
-            };
-            for directory in directories {
-                targets.push(TargetChoice {
+    }
+
+    /// Keeps the pane's account names and what it offers current. The
+    /// directories a draft chooses from grow with every worktree, so only
+    /// opening one works them out; see [`Self::refresh_automation_choices`].
+    fn refresh_automation_labels(&mut self) {
+        let has_targets = self
+            .automation_projects()
+            .any(|project| automation_directories(project).next().is_some());
+        self.automation_ui
+            .set_labels(self.automation_account_choices(), has_targets);
+        self.automation_ui
+            .set_archived_accounts(self.automation_archived_account_choices());
+        self.automation_ui
+            .set_turned_off(self.account_ui.turned_off().collect());
+    }
+
+    /// Everything a draft about to open copies its choices from.
+    fn refresh_automation_choices(&mut self) {
+        let mut targets = Vec::new();
+        for project in self.automation_projects() {
+            // A project's worktrees all start work on its own accounts.
+            let defaults: std::collections::BTreeMap<_, _> = crate::agent::Provider::ALL
+                .into_iter()
+                .map(|provider| {
+                    let account =
+                        self.lasting_account_for_repository(provider, &project.repository);
+                    (provider, account.id())
+                })
+                .collect();
+            targets.extend(
+                automation_directories(project).map(|directory| TargetChoice {
                     label: format!("{} · {}", project.name, display_path(directory)),
                     target: crate::agent_execution::Target {
                         repository: project.repository.clone(),
                         directory: directory.to_path_buf(),
                         placement: None,
                     },
-                    defaults: crate::agent::Provider::ALL
-                        .into_iter()
-                        .map(|provider| {
-                            let account = self.lasting_account_for_directory(provider, directory);
-                            (provider, account.id())
-                        })
-                        .collect(),
-                });
-            }
+                    defaults: defaults.clone(),
+                }),
+            );
         }
         self.automation_ui.set_choices(
             targets,
             self.automation_account_choices(),
             self.automation_models(),
         );
-        self.automation_ui
-            .set_turned_off(self.account_ui.turned_off().collect());
     }
 
     /// Opens the Automations pane on automation `id`, from elsewhere in the
@@ -164,7 +257,6 @@ impl Cagents {
     /// wait on the pane's own dialog.
     pub(super) fn open_automation(&mut self, id: uuid::Uuid) -> Task<Message> {
         self.automation_ui.leave_commands();
-        self.refresh_automation_choices();
         let open = self.open_utility_card(CardKind::Automations);
         self.automation_ui.read_list_later();
         Task::batch([open, self.update_automation_ui(Action::Select(id))])
@@ -172,12 +264,18 @@ impl Cagents {
 
     pub(super) fn open_automations(&mut self) -> Task<Message> {
         self.automation_ui.leave_commands();
-        self.refresh_automation_choices();
         let open = self.open_utility_card(CardKind::Automations);
         // A retained editor owns its choices and does not need a list read.
         // Starting a foreground refresh here would drop the first keystrokes
         // after reopening the pane or returning from a window-close warning.
         let read = if self.automation_ui.has_draft() {
+            // What it can choose may have loaded or changed since it opened.
+            self.refresh_automation_labels();
+            self.refresh_automation_choices();
+            Task::none()
+        } else if self.automation_ui.has_read() {
+            // What was last read shows at once, and is read again behind it.
+            self.automation_ui.reopened();
             Task::none()
         } else {
             self.update_automation_ui(Action::Refresh)
@@ -236,16 +334,20 @@ impl Cagents {
         // availability current before displaying or confirming a definition.
         // Existing drafts own their choice snapshots, so polling cannot move
         // a user's account or target selection.
-        if matches!(
-            action,
-            Action::Tick
-                | Action::Refresh
-                | Action::Select(_)
-                | Action::New
-                | Action::Edit
-                | Action::Enable
-                | Action::RunNow
-        ) {
+        let starts_draft = self.automation_ui.starts_draft(&action);
+        if starts_draft
+            || matches!(
+                action,
+                Action::Tick
+                    | Action::Refresh
+                    | Action::Select(_)
+                    | Action::Enable
+                    | Action::RunNow
+            )
+        {
+            self.refresh_automation_labels();
+        }
+        if starts_draft {
             self.refresh_automation_choices();
         }
         let was_draft_dialog = self.automation_ui.draft_dialog_open();
@@ -257,6 +359,9 @@ impl Cagents {
         } else {
             None
         };
+        // What the pane reads after a reply belongs with that reply; anything
+        // else it reads must not be answered from before it was asked for.
+        let follows = matches!(action, Action::Received { .. });
         let effect = self.automation_ui.update(action);
         if let Some(automation) = self.automation_ui.take_opened() {
             self.acknowledge_automation_pauses(automation);
@@ -313,7 +418,19 @@ impl Cagents {
                 let focus = history_open.map_or_else(Task::none, HistoryOpen::focus);
                 let context = transport::Context::capture();
                 let opens_writable_pane = opens_run && !self.workspace_write_held();
+                if !follows {
+                    self.automation_reads_ahead = ReadsAhead::default();
+                }
+                let on_its_way = self.automation_reads_ahead.take(&request);
+                let ahead = self
+                    .automation_reads_ahead
+                    .start(&context, self.automation_ui.read_with());
                 let request = iced::Task::future(async move {
+                    if let Some(read) = on_its_way
+                        && let Ok((response, host)) = read.await
+                    {
+                        return Ok((response, Vec::new(), None, host));
+                    }
                     tokio::task::spawn_blocking(move || {
                         let activity = super::request_failure::Activity::automation(&request);
                         let scoped = context.is_scoped();
@@ -389,7 +506,7 @@ impl Cagents {
                     };
                     labels.chain(model).chain(received)
                 });
-                focus.chain(request)
+                Task::batch([focus.chain(request), ahead])
             }
             Some(Effect::OpenRun(detail)) => {
                 if !open_from.is_some_and(|(card, generation)| {

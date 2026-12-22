@@ -41,6 +41,9 @@ class BuildThroughput(unittest.TestCase):
                 {"time": 104, "kind": "check:1", "own": False, "held": 10,
                  "phases": {"conditional_shares": 0, "conditional_blockers": ["slice_memory"],
                             "unit_store": {"hit": 4, "miss": 2, "kept": 1, "refused": 1, "ms": 30}}},
+                # One of a hold's builds being fresh doesn't make the hold so.
+                {"time": 105, "kind": "hold:test-lib", "own": False, "held": 10,
+                 "warm_route": True, "phases": {"probe_fresh": True}},
             ])
 
             def compiled(time, slot, source, **more):
@@ -68,6 +71,8 @@ class BuildThroughput(unittest.TestCase):
                 "blockers": {"slice_memory": 2, "pressure": 1},
             })
             self.assertEqual(moved["exact_foreign_routes_confirmed_fresh_by_probe"], 1)
+            held = report["completed_by_kind"]["hold:test-lib"]["moved"]
+            self.assertEqual((held["exact_foreign_routes"], held["exact_foreign_routes_confirmed_fresh_by_probe"]), (1, 0))
             self.assertEqual(report["unit_store"], {"hit": 6, "miss": 2, "kept": 1, "refused": 1, "ms": 50,
                                                     "hit_share": 0.75})
             compiles = report["compiles"]

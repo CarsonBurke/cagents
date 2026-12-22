@@ -502,6 +502,9 @@ class RemoteController(
     /** Gives [answer], one of [request]'s own, without watching [session]'s conversation. */
     suspend fun answer(session: String, request: RequestSummary, answer: QuickAnswer) = call(answer.toCall(session, request))
 
+    /** Gives an [answer] a notification offered. */
+    suspend fun answer(answer: NotifiedAnswer) = call(answer.toCall())
+
     /** Refresh the read checkpoint without replacing the existing watch. */
     suspend fun refreshConversationForRead(session: String) {
         if (session in _state.value.conversations) {

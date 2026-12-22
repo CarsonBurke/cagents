@@ -339,7 +339,6 @@ fn check_device_account(app: &mut Cagents, target: Target) -> DeviceDraftStartPe
             .map(|model| (model, draft.snapshot.reasoning.clone())),
         expected_permission: Some(shown.clone()),
         automatic_account: true,
-        route_notice: None,
     };
     drop(app.check_device_draft_start(checkpoint.clone(), shown.clone(), account.clone()));
     DeviceDraftStartPermission {
@@ -849,7 +848,7 @@ fn a_catalog_refresh_keeps_the_model_captured_by_a_pending_first_send() {
     let (mut app, _directory, card, target) = fixture_for_provider(provider);
     app.settings
         .set_chat_model_preference(provider, Some("remembered".into()), Some("low".into()));
-    let inherited = app.chat_draft_snapshot(provider);
+    let inherited = super::tests::new_draft_snapshot(&app, provider);
     app.chat_runtime_mut(target).unwrap().snapshot = Arc::new(inherited);
     let task = app.start_chat_draft(target);
     assert!(app.chat_ui.draft_checkpoints.contains_key(&card));

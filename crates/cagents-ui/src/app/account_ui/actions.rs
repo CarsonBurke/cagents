@@ -1,5 +1,8 @@
 use super::*;
 
+/// How long after an account's models could not be read to try again.
+const MODELS_RETRY_AFTER: Millis = 60_000;
+
 impl Cagents {
     pub(in crate::app) fn resume_catalog_accounts(&self) -> Vec<Account> {
         let mut accounts = self
@@ -238,6 +241,18 @@ impl Cagents {
                     .as_ref()
                     .map(|cache| cache.catalog_observations(now))
                     .unwrap_or_default();
+                let keys: Vec<_> = accounts
+                    .iter()
+                    .map(|account| (account.provider, account.id(), account.cache_key()))
+                    .collect();
+                let account_catalogs = account_catalogs(
+                    &cache
+                        .as_ref()
+                        .map(|cache| cache.account_catalogs(now))
+                        .unwrap_or_default(),
+                    keys.iter()
+                        .map(|(provider, id, key)| (*provider, id.clone(), key.as_deref())),
+                );
                 // Not while the registry cannot be read, or its accounts' homes
                 // cannot be found, which would take every added account for
                 // one since removed.
@@ -252,6 +267,7 @@ impl Cagents {
                     registry,
                     restored,
                     catalogs,
+                    account_catalogs,
                     installed,
                     provisional,
                 }
@@ -262,6 +278,7 @@ impl Cagents {
                 registry: Err("The accounts could not be read".into()),
                 restored: Vec::new(),
                 catalogs: BTreeMap::new(),
+                account_catalogs: AccountCatalogs::new(),
                 installed: BTreeMap::new(),
                 provisional,
             });
@@ -1219,6 +1236,75 @@ impl Cagents {
         Task::batch([save, probe, self.refresh_forecasts()])
     }
 
+    /// Looks up what `account` can choose from now, for a draft about to
+    /// choose. The cache answers while its list is recent and came from the
+    /// CLI now installed; otherwise the CLI is asked.
+    pub(in crate::app) fn read_account_models(&mut self, account: Account) -> Task<Message> {
+        let id = account.id();
+        let provider = account.provider;
+        let now = now_ms();
+        // Omp has no probe: its conversations report its models.
+        if provider == Provider::Omp
+            || !self.account_ui.uses(provider)
+            || self.account_ui.cli_missing(provider)
+        {
+            return Task::none();
+        }
+        if self
+            .account_ui
+            .models_failed
+            .get(&id)
+            .is_some_and(|failed| now.saturating_sub(*failed) < MODELS_RETRY_AFTER)
+        {
+            return Task::none();
+        }
+        let device = crate::device::is_remote();
+        if device
+            && self
+                .account_ui
+                .account_catalogs
+                .get(&provider)
+                .and_then(|catalogs| catalogs.get(&id))
+                .is_some_and(|catalog| {
+                    now.saturating_sub(catalog.observed_at) < schedule::STALE_AFTER
+                })
+        {
+            return Task::none();
+        }
+        let cache = self.account_ui.cache.clone();
+        if !device && cache.is_none() || !self.account_ui.models_reading.insert(id.clone()) {
+            return Task::none();
+        }
+        cosmic::task::future(async move {
+            let listed = if device {
+                tokio::task::spawn_blocking(move || {
+                    match crate::device_service::request(
+                        crate::device_service::Operation::AccountProbe {
+                            account,
+                            force: false,
+                        },
+                    ) {
+                        Ok(crate::device_service::Reply::AccountProbe(value)) => {
+                            match serde_json::from_value(value) {
+                                Ok(Outcome::Answered { catalog, .. }) => catalog,
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                probe::read_models(account, cache)
+                    .await
+                    .inspect_err(|error| tracing::debug!(%error, "account models not read"))
+                    .ok()
+            };
+            Message::AccountUi(Action::ModelsRead(id, provider, listed))
+        })
+    }
+
     /// Takes the models a running conversation listed and queues them for
     /// the cache like its figures.
     pub(in crate::app) fn observe_chat_catalog(
@@ -1243,6 +1329,7 @@ impl Cagents {
         let catalog = CatalogObservation {
             catalog,
             reasoning_observed_at: snapshot.reasoning_observed_at.clone(),
+            probed: false,
         };
         if catalog.models.is_empty() || !self.account_ui.take_catalog(provider, catalog, now) {
             return Task::none();
@@ -1334,12 +1421,15 @@ impl Cagents {
     pub(super) fn probe_after_discovery(&mut self) -> Task<Message> {
         let refocused = std::mem::take(&mut self.account_ui.focus_discovery_pending);
         let manual = std::mem::take(&mut self.account_ui.discovery_manual);
+        // Its accounts are known now, which a draft restored before them
+        // had to wait for.
+        let models = self.load_shown_draft_models();
         if manual.is_empty() {
             let probe = self.probe_due_accounts(Trigger::Focus, refocused);
             return if refocused {
-                Task::batch([probe, self.refresh_forecasts()])
+                Task::batch([probe, self.refresh_forecasts(), models])
             } else {
-                probe
+                Task::batch([probe, models])
             };
         }
         let now = now_ms();
@@ -1353,6 +1443,7 @@ impl Cagents {
         Task::batch([
             requested,
             self.drain_queued_probes(QueuedProbes::Forced(None)),
+            models,
         ])
     }
 
@@ -1467,8 +1558,19 @@ impl Cagents {
                     .collect();
                 self.account_ui
                     .apply_discovered_presence(&restored, &snapshot.installed, true);
+                let account_catalogs = account_catalogs(
+                    &snapshot.account_catalogs,
+                    self.account_ui.accounts.iter().map(|state| {
+                        (
+                            state.account.provider,
+                            state.id.clone(),
+                            snapshot.cache_keys.get(&state.id).map(String::as_str),
+                        )
+                    }),
+                );
                 self.update_account_ui(Action::Loaded(Box::new(Loaded {
                     generation,
+                    account_catalogs,
                     registry: Ok(snapshot.registry),
                     restored,
                     installed: snapshot.installed,
@@ -1573,6 +1675,12 @@ impl Cagents {
                 for (provider, catalog) in loaded.catalogs {
                     self.account_ui.take_catalog(provider, catalog, now);
                 }
+                for (provider, catalogs) in loaded.account_catalogs {
+                    for (account, catalog) in catalogs {
+                        self.account_ui
+                            .take_account_catalog(&account, provider, catalog, now);
+                    }
+                }
                 self.refresh_chat_drafts();
                 let drafts = self.move_drafts_off_missing_providers();
                 let changed = owners_before != self.account_ui.discovery_owners();
@@ -1614,6 +1722,22 @@ impl Cagents {
                 // as a new one would.
                 let drafts = self.move_drafts_off_missing_providers();
                 Task::batch([self.probe_after_discovery(), drafts])
+            }
+            Action::ModelsRead(id, provider, listed) => {
+                self.account_ui.models_reading.remove(&id);
+                let now = now_ms();
+                let Some(catalog) = listed else {
+                    self.account_ui.models_failed.insert(id, now);
+                    return Task::none();
+                };
+                self.account_ui.models_failed.remove(&id);
+                if self
+                    .account_ui
+                    .take_account_catalog(&id, provider, catalog, now)
+                {
+                    self.refresh_chat_drafts();
+                }
+                Task::none()
             }
             Action::ProbeFinished(reply) => {
                 let probed = self.account_probed(reply);
@@ -2465,7 +2589,9 @@ impl Cagents {
         self.account_ui.now_ms = now;
         let routing = self.routing_probe_finished(&id);
         if let Some(catalog) = effects.catalog
-            && self.account_ui.take_catalog(provider, catalog, now)
+            && self
+                .account_ui
+                .take_account_catalog(&id, provider, catalog, now)
         {
             self.refresh_chat_drafts();
         }
@@ -4084,76 +4210,10 @@ impl Cagents {
         }
     }
 
-    /// The account the reader set as `provider`'s default, or None where they
-    /// leave the choice to cagents.
-    pub(in crate::app) fn reader_default(&self, provider: Provider) -> Option<AccountId> {
-        self.account_ui.reader_default(provider)
-    }
-
     /// Whether work on `current` has another listed account it could go to,
     /// whatever that one has left.
     pub(in crate::app) fn another_account(&self, current: &Account) -> bool {
         self.account_ui.another_account(current)
-    }
-
-    /// Why a draft that would have started on `previous` starts on `account`.
-    /// The reader's default is left only while it can't take the draft, which
-    /// the daemon may have read before this window has.
-    pub(in crate::app) fn account_route_cause(
-        &self,
-        provider: Provider,
-        previous: &AccountId,
-        account: &AccountId,
-        model: Option<&str>,
-        reasoning_effort: Option<&str>,
-    ) -> crate::app::chat_ui::RouteCause {
-        use crate::app::chat_ui::RouteCause;
-
-        let default = self.reader_default(provider);
-        if default.as_ref() == Some(account) {
-            return RouteCause::Default;
-        }
-        self.account_out(previous, model, reasoning_effort)
-            .unwrap_or(if default.as_ref() == Some(previous) {
-                RouteCause::Unavailable
-            } else {
-                RouteCause::Compared
-            })
-    }
-
-    /// Why `account` can't take work on `model` now, where this window's
-    /// readings say it can't.
-    pub(in crate::app) fn account_out(
-        &self,
-        account: &AccountId,
-        model: Option<&str>,
-        reasoning_effort: Option<&str>,
-    ) -> Option<crate::app::chat_ui::RouteCause> {
-        use crate::app::chat_ui::RouteCause;
-
-        let now = now_ms();
-        let account = self.account_ui.account(account)?;
-        if self.account_ui.signed_out(account, now) {
-            return Some(RouteCause::SignedOut);
-        }
-        let snapshot = account
-            .usage()
-            .snapshot
-            .as_ref()
-            .filter(|_| !account.probe.usage_superseded(now))?;
-        if self.account_ui.routing_blocked(&account.account, now) {
-            return Some(RouteCause::Out {
-                until: account::routing::back_at(snapshot, now),
-            });
-        }
-        account::routing::model_out(
-            account.account.provider,
-            snapshot,
-            now,
-            model,
-            reasoning_effort,
-        )
-        .map(|out| RouteCause::ModelOut { until: out.until })
     }
 
     /// Keep an account until the provider reports exhaustion. Alternatives
@@ -4323,19 +4383,24 @@ impl Cagents {
         provider: Provider,
         directory: &Path,
     ) -> Account {
-        self.project_account(provider, directory)
-            .unwrap_or_else(|| self.default_account(provider))
+        match self.project_for_directory(directory) {
+            Some((_, _, repository)) => self
+                .project_account(provider, repository)
+                .unwrap_or_else(|| self.default_account(provider)),
+            None => self.default_account(provider),
+        }
     }
 
-    /// The account to save with work that will start in `directory` later:
-    /// the one chosen for it, by its project or as the reader's default, even
-    /// while it is out, or the one cagents would choose now.
-    pub(in crate::app) fn lasting_account_for_directory(
+    /// The account to save with work that will start in the project at
+    /// `repository` later: the one chosen for it, by its project or as the
+    /// reader's default, even while it is out, or the one cagents would choose
+    /// now.
+    pub(in crate::app) fn lasting_account_for_repository(
         &self,
         provider: Provider,
-        directory: &Path,
+        repository: &Path,
     ) -> Account {
-        self.project_account(provider, directory)
+        self.project_account(provider, repository)
             .unwrap_or_else(|| {
                 if self.account_ui.registry.automatic(provider) {
                     self.default_account(provider)
@@ -4345,9 +4410,8 @@ impl Cagents {
             })
     }
 
-    /// The account the project holding `directory` chose for `provider`.
-    fn project_account(&self, provider: Provider, directory: &Path) -> Option<Account> {
-        let (_, _, repository) = self.project_for_directory(directory)?;
+    /// The account the project at `repository` chose for `provider`.
+    fn project_account(&self, provider: Provider, repository: &Path) -> Option<Account> {
         let account = self.account_ui.registry.fixed_account(
             repository,
             provider,
