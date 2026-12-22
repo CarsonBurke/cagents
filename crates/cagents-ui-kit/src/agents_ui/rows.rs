@@ -8,7 +8,7 @@ use cosmic::{
 };
 
 use super::{
-    Action, Spot, State,
+    Action, Spot, State, arrow_key,
     list::{Group, Item, Row},
     row_id,
 };
@@ -32,6 +32,8 @@ const PARENT_FROM: f32 = 1000.0;
 /// The pane widths from which a row has room for its line of text, and then
 /// for its project too. In a narrower one the title keeps the row.
 const TEXT_FROM: f32 = 520.0;
+/// And for the text of a helper listed by itself, beside whose it is.
+const HELPER_TEXT_FROM: f32 = 640.0;
 const PROJECT_FROM: f32 = 760.0;
 
 /// What a row draws in a pane this wide.
@@ -39,6 +41,7 @@ const PROJECT_FROM: f32 = 760.0;
 pub(super) struct Room {
     title: f32,
     text: bool,
+    helper_text: bool,
     project: bool,
     parent: usize,
 }
@@ -48,6 +51,7 @@ impl Room {
         Self {
             title: (width * 0.22).clamp(TITLE_MIN, TITLE_MAX),
             text: width >= TEXT_FROM,
+            helper_text: width >= HELPER_TEXT_FROM,
             project: width >= PROJECT_FROM,
             parent: if width >= PARENT_FROM {
                 PARENT_CHARS
@@ -101,7 +105,12 @@ impl<'a> Rows<'a> {
         beneath: bool,
     ) -> Element<'a, Action> {
         // Without a line of text the title has the room for it.
-        let text = row.text.as_deref().filter(|_| self.room.text);
+        let room = if row.helps.is_some() {
+            self.room.helper_text
+        } else {
+            self.room.text
+        };
+        let text = row.text.as_deref().filter(|_| room);
         let title = if row.unread {
             FadeText::heading(row.title.as_str())
         } else {
@@ -126,7 +135,9 @@ impl<'a> Rows<'a> {
                     .into(),
             );
         }
-        if let Some(parent) = row.helps.as_deref().filter(|_| self.room.project) {
+        // Shown however narrow the pane is: it is why a chat the person never
+        // started asks them something.
+        if let Some(parent) = row.helps.as_deref() {
             children.push(
                 FadeText::caption(format!("helper of {parent}"))
                     .limit("helper of ".len() + self.room.parent)
@@ -242,7 +253,7 @@ impl<'a> Rows<'a> {
         padding: Padding,
         press: Action,
     ) -> Element<'a, Action> {
-        widget::button::custom(
+        let button = widget::button::custom(
             widget::container(content)
                 .width(Length::Fill)
                 .center_y(Length::Fill),
@@ -253,8 +264,11 @@ impl<'a> Rows<'a> {
         .padding(padding)
         .width(Length::Fill)
         .height(Length::Fixed(ROW))
-        .on_press_maybe(self.enabled.then_some(press))
-        .into()
+        .on_press_maybe(self.enabled.then_some(press));
+        let enabled = self.enabled;
+        crate::interaction::focused_key(button, move |event| {
+            arrow_key(event, Some(spot)).filter(|_| enabled)
+        })
     }
 }
 

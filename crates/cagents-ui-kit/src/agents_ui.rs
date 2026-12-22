@@ -65,12 +65,20 @@ pub enum Action {
     Filter(SearchEvent),
     /// Text typed while no field had the keyboard, which searches for it.
     Type(String),
-    /// Move this many rows down the list, or up.
-    Step(isize),
+    /// Move this many rows down the list, or up, starting from the row the
+    /// key was pressed on. Tab moves focus without telling the view, so that
+    /// is not always the row the arrows last left.
+    Step {
+        from: Option<Spot>,
+        by: isize,
+    },
     /// Open the row the keyboard is on.
     OpenCurrent,
     /// Show or hide the helpers of the row the keyboard is on.
-    ShowHelpers(bool),
+    ShowHelpers {
+        from: Option<Spot>,
+        open: bool,
+    },
     ToggleHelpers(TerminalId),
     /// Show or hide the older rows of Done.
     ToggleOlder,
@@ -91,7 +99,7 @@ pub enum Effect {
 
 /// A line the keyboard can be on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Spot {
+pub enum Spot {
     Agent(TerminalId),
     Older,
 }
@@ -101,6 +109,31 @@ fn row_id(spot: Spot) -> widget::Id {
         Spot::Agent(id) => format!("agents.row.{id}"),
         Spot::Older => "agents.older".to_owned(),
     })
+}
+
+/// The key `event` presses, unless a modifier makes it a shortcut.
+fn plain_key(event: &iced::keyboard::Event) -> Option<iced::keyboard::Key<&str>> {
+    match event {
+        iced::keyboard::Event::KeyPressed { key, modifiers, .. }
+            if !(modifiers.control() || modifiers.alt() || modifiers.logo()) =>
+        {
+            Some(key.as_ref())
+        }
+        _ => None,
+    }
+}
+
+/// What an arrow key does on the row `from`: Up and Down move through the
+/// list, Right and Left show and hide the row's helpers.
+fn arrow_key(event: &iced::keyboard::Event, from: Option<Spot>) -> Option<Action> {
+    use iced::keyboard::{Key, key::Named};
+    match plain_key(event)? {
+        Key::Named(Named::ArrowDown) => Some(Action::Step { from, by: 1 }),
+        Key::Named(Named::ArrowUp) => Some(Action::Step { from, by: -1 }),
+        Key::Named(Named::ArrowRight) => Some(Action::ShowHelpers { from, open: true }),
+        Key::Named(Named::ArrowLeft) => Some(Action::ShowHelpers { from, open: false }),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -234,7 +267,10 @@ impl State {
                 self.lay_out();
                 focus.map(Effect::Focus)
             }
-            Action::Step(step) => self.step(step),
+            Action::Step { from, by } => {
+                self.cursor = from.or(self.cursor);
+                self.step(by)
+            }
             Action::OpenCurrent => {
                 self.place()?;
                 match self.cursor? {
@@ -242,7 +278,10 @@ impl State {
                     Spot::Older => self.update(Action::ToggleOlder),
                 }
             }
-            Action::ShowHelpers(open) => self.show_helpers(open),
+            Action::ShowHelpers { from, open } => {
+                self.cursor = from.or(self.cursor);
+                self.show_helpers(open)
+            }
             Action::ToggleHelpers(session) => {
                 if !self.helpers_open.remove(&session) {
                     self.helpers_open.insert(session);
@@ -267,28 +306,20 @@ impl State {
     }
 
     /// The key the view answers while it has the keyboard and nothing in it
-    /// took the key: the arrows move through the list, Right and Left show
-    /// and hide a row's helpers, Enter opens the row, Escape clears the
-    /// search, and anything typed searches.
+    /// took the key: the arrows move through the list as on a row, Enter
+    /// opens the row they left, Escape clears the search, and anything typed
+    /// searches.
     pub fn key(&self, event: &iced::keyboard::Event) -> Option<Action> {
-        use iced::keyboard::{Event, Key, key::Named};
-        let Event::KeyPressed { key, modifiers, .. } = event else {
-            return None;
-        };
-        if modifiers.control() || modifiers.alt() || modifiers.logo() {
-            return None;
-        }
-        match key.as_ref() {
-            Key::Named(Named::ArrowDown) => Some(Action::Step(1)),
-            Key::Named(Named::ArrowUp) => Some(Action::Step(-1)),
-            Key::Named(Named::ArrowRight) => Some(Action::ShowHelpers(true)),
-            Key::Named(Named::ArrowLeft) => Some(Action::ShowHelpers(false)),
+        use iced::keyboard::{Key, key::Named};
+        match plain_key(event)? {
             Key::Named(Named::Enter) => Some(Action::OpenCurrent),
             Key::Named(Named::Escape) => self
                 .filter
                 .shown()
                 .then_some(Action::Filter(SearchEvent::Close)),
-            _ => crate::interaction::typed_text(event).map(|text| Action::Type(text.to_owned())),
+            _ => arrow_key(event, None).or_else(|| {
+                crate::interaction::typed_text(event).map(|text| Action::Type(text.to_owned()))
+            }),
         }
     }
 

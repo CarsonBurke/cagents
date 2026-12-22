@@ -14,7 +14,7 @@ use crate::{
     agent::{ActivityState, Provider},
     agent_execution::{
         Lineage,
-        directory::{Member, Owner, Sessions, Surface, UsageLimit},
+        directory::{Member, Owner, Sessions, Surface},
     },
     model::TerminalId,
     sidebar::{AttentionState, fold_query},
@@ -352,7 +352,7 @@ fn row(member: &Member, provider: Provider, pane: Option<&Pane>, now_ms: u64) ->
             Surface::Chat => provider.chat_title().to_owned(),
             Surface::Terminal => format!("{} in a terminal", provider.label()),
         });
-    let (group, mark, text) = standing(member, now_ms);
+    let (group, mark, text) = standing(member, provider, now_ms);
     let project = session.project_name.clone();
     let search = fold_query(
         &[
@@ -384,7 +384,11 @@ fn row(member: &Member, provider: Provider, pane: Option<&Pane>, now_ms: u64) ->
 }
 
 /// The group an agent belongs to, its mark, and what its row says.
-fn standing(member: &Member, now_ms: u64) -> (Group, Option<AttentionState>, Option<String>) {
+fn standing(
+    member: &Member,
+    provider: Provider,
+    now_ms: u64,
+) -> (Group, Option<AttentionState>, Option<String>) {
     let waits = match member.session.state {
         ActivityState::Approval => Some(AttentionState::Approval),
         ActivityState::Question => Some(AttentionState::Question),
@@ -404,33 +408,46 @@ fn standing(member: &Member, now_ms: u64) -> (Group, Option<AttentionState>, Opt
     if member.session.state == ActivityState::Working && !member.exited {
         return (Group::Working, Some(AttentionState::Working), None);
     }
-    if let Some(limit) = &member.limit {
-        return (
-            Group::NotFinished,
-            Some(AttentionState::Limited),
-            Some(out_of_usage(limit, now_ms)),
-        );
+    match stopped(member, provider, now_ms) {
+        Some((mark, why)) => (Group::NotFinished, Some(mark), Some(why)),
+        None => (Group::Done, None, None),
     }
-    if let Some(failure) = &member.failure {
-        return (
-            Group::NotFinished,
-            Some(AttentionState::Failed),
-            Some(failure.clone()),
-        );
-    }
-    (Group::Done, None, None)
 }
 
-fn out_of_usage(limit: &UsageLimit, now_ms: u64) -> String {
-    let now = i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX);
-    limit
-        .resets_at
-        .filter(|at| *at > now)
-        .map(|at| crate::account::format_local_moment(at, now))
-        .filter(|at| !at.is_empty())
-        .or_else(|| limit.reset.clone())
-        .map_or_else(
-            || "Out of usage".to_owned(),
-            |at| format!("Out of usage until {at}"),
+/// Why an agent stopped before finishing, in words that stay true while the
+/// row does: it can be on screen long after the limit it names has reset.
+fn stopped(member: &Member, provider: Provider, now_ms: u64) -> Option<(AttentionState, String)> {
+    let said = |reset: &str| {
+        format!(
+            "Ran out of usage. {} said it resets {reset}.",
+            provider.label()
         )
+    };
+    if let Some(limit) = member
+        .limit
+        .as_ref()
+        .filter(|limit| !limit.has_reset(now_ms))
+    {
+        let now = i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX);
+        let until = limit
+            .resets_at
+            .map(|at| crate::account::format_local_moment(at, now))
+            .filter(|at| !at.is_empty());
+        // The daemon lifts a limit whose reset it can date. One dated only in
+        // the provider's words may have passed.
+        let why = match (until, &limit.reset) {
+            (Some(at), _) => format!("Out of usage until {at}"),
+            (None, Some(reset)) => said(reset),
+            (None, None) => "Ran out of usage".to_owned(),
+        };
+        return Some((AttentionState::Limited, why));
+    }
+    let failure = member.failure.as_ref()?;
+    // The failure stays until the next turn, naming a reset that has passed.
+    let why = match failure.split_once(" · resets ") {
+        Some((_, reset)) if member.exited => said(reset),
+        Some((limit, _)) => format!("{limit}, since lifted"),
+        None => failure.clone(),
+    };
+    Some((AttentionState::Failed, why))
 }

@@ -111,6 +111,15 @@ fn unread(ids: impl IntoIterator<Item = u128>) -> HashMap<TerminalId, Pane> {
         .collect()
 }
 
+/// An arrow key the view answers with no row in focus.
+fn step(by: isize) -> Action {
+    Action::Step { from: None, by }
+}
+
+fn show_helpers(open: bool) -> Action {
+    Action::ShowHelpers { from: None, open }
+}
+
 /// The list, a line each: a group and its count, or a title.
 fn lines(state: &State) -> Vec<String> {
     state
@@ -135,6 +144,54 @@ fn row<'a>(state: &'a State, title: &str) -> &'a list::Row {
         .iter()
         .find(|row| row.title == title)
         .unwrap()
+}
+
+/// What pressing `key` does while the row `on` has focus.
+fn press(state: &State, on: Spot, key: iced::keyboard::key::Named) -> Vec<Action> {
+    use cosmic::iced::advanced::{
+        Layout, Shell, clipboard, layout,
+        widget::{Tree, operation},
+    };
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let health = crate::daemon_health::State::Responsive;
+    let mut element = state.view(false, &shortcuts, &health);
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let size = iced::Size::new(1200.0, 700.0);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, size),
+    );
+    element.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut operation::focusable::focus::<()>(row_id(on)),
+    );
+    let mut actions = Vec::new();
+    let key = iced::keyboard::Key::Named(key);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::default(),
+            text: None,
+            repeat: false,
+        }),
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut actions),
+        &iced::Rectangle::with_size(size),
+    );
+    actions
 }
 
 fn draw(state: &State, width: f32) -> Vec<String> {
@@ -220,7 +277,10 @@ fn each_agent_is_listed_once_under_what_it_needs() {
     assert_eq!(text("Rank results"), Some("Should recency win?"));
     // It says what it waits for even when the listing has no request.
     assert_eq!(text("Fix login"), Some("Waiting for your permission"));
-    assert_eq!(text("Export taxes"), Some("Out of usage until 6pm"));
+    assert_eq!(
+        text("Export taxes"),
+        Some("Ran out of usage. Claude Code said it resets 6pm.")
+    );
     assert_eq!(text("Prorate"), Some("The provider is overloaded"));
     assert_eq!(text("Renew certificates"), None);
     assert_eq!(
@@ -435,9 +495,9 @@ fn the_keyboard_walks_rows_and_keeps_its_agent_when_the_list_moves() {
     // Nothing is chosen until a key chooses it.
     assert_eq!(state.update(Action::OpenCurrent), None);
     let reveals = |id| Some(Effect::Focus(row_id(Spot::Agent(session(id)))));
-    assert_eq!(state.update(Action::Step(1)), reveals(1));
-    assert_eq!(state.update(Action::Step(1)), reveals(2));
-    assert_eq!(state.update(Action::Step(1)), reveals(2));
+    assert_eq!(state.update(step(1)), reveals(1));
+    assert_eq!(state.update(step(1)), reveals(2));
+    assert_eq!(state.update(step(1)), reveals(2));
 
     // It moves to another group, and Enter still opens it.
     let mut asking = second();
@@ -448,12 +508,84 @@ fn the_keyboard_walks_rows_and_keeps_its_agent_when_the_list_moves() {
         state.update(Action::OpenCurrent),
         Some(Effect::FocusSession(session(2)))
     );
-    assert_eq!(state.update(Action::Step(1)), reveals(1));
+    assert_eq!(state.update(step(1)), reveals(1));
 
     // Closed elsewhere, it is no longer there to open.
     state.take(sessions(vec![second()]), NOW + 6_000);
     assert_eq!(state.update(Action::OpenCurrent), None);
-    assert_eq!(state.update(Action::Step(-1)), reveals(2));
+    assert_eq!(state.update(step(-1)), reveals(2));
+}
+
+#[test]
+fn the_arrows_start_from_the_row_that_has_focus() {
+    use iced::keyboard::key::Named;
+    let mut state = listing(vec![
+        chat(1, "First", ActivityState::Idle, 1),
+        chat(2, "Second", ActivityState::Idle, 2),
+        chat(3, "Third", ActivityState::Idle, 3),
+        helper_of(3, chat(4, "Survey", ActivityState::Idle, 4)),
+    ]);
+    let spot = |id| Spot::Agent(session(id));
+    state.update(step(1));
+    assert_eq!(state.cursor, Some(spot(1)));
+    // Tab moved focus on, which the view isn't told.
+    let mut on_third = |key| {
+        let actions = press(&state, spot(3), key);
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        actions.into_iter().find_map(|action| state.update(action))
+    };
+    assert_eq!(on_third(Named::ArrowRight), None);
+    assert_eq!(
+        on_third(Named::ArrowUp),
+        Some(Effect::Focus(row_id(spot(2))))
+    );
+    assert_eq!(
+        on_third(Named::ArrowDown),
+        Some(Effect::Focus(row_id(spot(4))))
+    );
+    assert_eq!(lines(&state)[3..], ["Third +1", "> Survey"]);
+}
+
+#[test]
+fn a_limit_is_told_in_words_that_stay_true_after_it_resets() {
+    let resets_at = i64::try_from(NOW / 1_000).unwrap() + 3_600;
+    let stopped = |resets_at: Option<i64>, reset: Option<&str>| {
+        let mut member = chat(1, "Export taxes", ActivityState::Idle, 20);
+        member.failure = Some(match reset {
+            Some(reset) => format!("Claude weekly limit reached · resets {reset}"),
+            None => "Claude weekly limit reached".to_owned(),
+        });
+        member.limit = Some(UsageLimit {
+            summary: "Claude weekly limit reached".into(),
+            reset: reset.map(Into::into),
+            resets_at,
+        });
+        member
+    };
+    let says = |member: Member, now| {
+        let mut state = State::default();
+        state.take(sessions(vec![member]), now);
+        let row = row(&state, "Export taxes");
+        assert_eq!(row.group, list::Group::NotFinished);
+        row.text.clone().unwrap()
+    };
+    // A reset the daemon can date is lifted once it passes.
+    let dated = says(stopped(Some(resets_at), Some("6pm")), NOW);
+    assert!(dated.starts_with("Out of usage until "), "{dated}");
+    let lifted = "Claude weekly limit reached, since lifted";
+    assert_eq!(
+        says(stopped(Some(resets_at), Some("6pm")), NOW + 3_600_000),
+        lifted
+    );
+    let mut dropped = stopped(None, Some("6pm"));
+    dropped.limit = None;
+    assert_eq!(says(dropped, NOW), lifted);
+    // One it can't date is only what the provider said at the time.
+    assert_eq!(
+        says(stopped(None, Some("6pm")), NOW),
+        "Ran out of usage. Claude Code said it resets 6pm."
+    );
+    assert_eq!(says(stopped(None, None), NOW), "Ran out of usage");
 }
 
 #[test]
@@ -464,22 +596,22 @@ fn right_and_left_show_and_hide_what_folds_into_a_row() {
         chat(3, "Alone", ActivityState::Idle, 3),
     ]);
     // Nothing is chosen yet.
-    assert_eq!(state.update(Action::ShowHelpers(true)), None);
+    assert_eq!(state.update(show_helpers(true)), None);
     assert_eq!(lines(&state), ["Done 2", "Lead +1", "Alone"]);
-    state.update(Action::Step(1));
-    state.update(Action::ShowHelpers(true));
+    state.update(step(1));
+    state.update(show_helpers(true));
     assert_eq!(lines(&state), ["Done 2", "Lead +1", "> Survey", "Alone"]);
     // Left on a helper goes to its agent, and on that hides them.
-    state.update(Action::Step(1));
+    state.update(step(1));
     assert_eq!(
-        state.update(Action::ShowHelpers(false)),
+        state.update(show_helpers(false)),
         Some(Effect::Focus(row_id(Spot::Agent(session(1)))))
     );
-    state.update(Action::ShowHelpers(false));
+    state.update(show_helpers(false));
     assert_eq!(lines(&state), ["Done 2", "Lead +1", "Alone"]);
     // One with no helpers has nothing to remember.
-    state.update(Action::Step(1));
-    state.update(Action::ShowHelpers(true));
+    state.update(step(1));
+    state.update(show_helpers(true));
     assert!(state.helpers_open.is_empty());
 }
 
@@ -502,6 +634,26 @@ fn a_narrow_pane_gives_up_the_project_then_the_text() {
 }
 
 #[test]
+fn a_helper_that_asks_names_its_agent_however_narrow_the_pane() {
+    let state = listing(vec![
+        chat(1, "Lead", ActivityState::Working, 5),
+        helper_of(
+            1,
+            asks(
+                chat(2, "Migrate", ActivityState::Question, 2),
+                "Keep the old table?",
+            ),
+        ),
+    ]);
+    let has = |width, text: &str| draw(&state, width).iter().any(|drawn| drawn == text);
+    for width in [1200.0, 700.0, 560.0, 400.0] {
+        assert!(has(width, "helper of Lead"), "{width}");
+        assert!(has(width, "Migrate"), "{width}");
+    }
+    assert!(has(700.0, "Keep the old table?") && !has(560.0, "Keep the old table?"));
+}
+
+#[test]
 fn hundreds_of_agents_are_worked_out_once_and_only_those_in_view_are_built() {
     let members: Vec<_> = (0..600_u128)
         .map(|id| {
@@ -521,7 +673,7 @@ fn hundreds_of_agents_are_worked_out_once_and_only_those_in_view_are_built() {
         .count();
     assert!((10..100).contains(&drawn), "{drawn} rows built");
     let _ = draw(&state, 500.0);
-    state.update(Action::Step(1));
+    state.update(step(1));
     state.update(Action::Filter(SearchEvent::Input("Chat 1".into())));
     assert_eq!(state.builds, 1, "drawing and searching reuse the agents");
     // Nor does a read that found nothing new.
