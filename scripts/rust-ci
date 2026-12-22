@@ -1,0 +1,239 @@
+#!/usr/bin/python3
+"""Plan, run and report the Rust lanes GitHub CI covers, on hosted runners.
+
+  scripts/rust-ci plan --event pull_request
+  scripts/rust-ci plan --event workflow_dispatch --lanes LANE,... --sha SHA
+        print the CI matrix. A pull request gets the lanes its merge result
+        changes something in, judged as scripts/land-pr judges them; one that
+        changes how these lanes run gets them all. A dispatch, which is how a
+        merge train tests a union, gets the lanes it names, and is refused
+        unless it runs on a merge-train/ branch at exactly SHA
+  scripts/rust-ci build LANE
+  scripts/rust-ci test LANE
+        what `mise run test:LANE` runs, in two steps and with this machine's
+        Cargo in place of the build gate: compile every target through Clippy,
+        then run the tests. A warning from the workspace's crates fails the
+        second step, once the tests have run
+  scripts/rust-ci verdict LANE --build OUTCOME --test OUTCOME
+        write verdict.json from the steps' outcomes and logs, and the same as
+        the job's summary. Exits 0 whatever the verdict
+
+Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
+
+  sha, lane      the commit checked out, and the lane
+  result         `passed`, `failed` or `none`. `none` means the lane was not
+                 judged, as when setup failed or the job was cancelled: run it
+                 again, and blame no change
+  step           the step that decided it: null, `setup`, `build`, `tests`,
+                 or `lint` when only warnings failed the lane
+  diagnostics    [{level, message, path, line}] from the compiler
+  failed_tests   [{target, test}]; `target` is Cargo's selection of the
+                 harness, or null when the log does not settle which it was
+  failed_targets Cargo's selection of each harness that failed, including one
+                 that crashed without naming a test
+
+Only the lanes in LANES run here. The rest still need the build host.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = str(Path(__file__).resolve().parent)
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+sys.dont_write_bytecode = True
+import lane_manifest
+
+LANES = ("cli", "editor")
+# A change to these changes how every lane runs here. land-pr's rule leaves
+# out .github, which no build reads.
+OWN_FILES = {".github/workflows/rust.yml"}
+TRAIN_REFS = "refs/heads/merge-train/"
+# Jobs of this workflow that may run at once, over every pull request. Hosted
+# runners are shared with releases, Pages and the script suites.
+POOL = 8
+# Tests bind sockets below this, so it is short; it is private and on disk.
+TEMPORARY = Path("/var/tmp/ct/t")
+
+
+class Refused(Exception):
+    """The request is not one this can plan or run."""
+
+
+def git(root, *arguments):
+    return subprocess.run(["git", "-C", str(root), *arguments], check=True, capture_output=True, text=True).stdout
+
+
+def changed_lanes(root):
+    """The covered lanes a pull request's merge result changes, against main."""
+    import script_loader
+    land = script_loader.load_sibling(__file__, "land_pr", "land-pr", register=False)
+    changed = git(root, "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD").split("\0")
+    if OWN_FILES & set(changed):
+        return set(LANES)
+    return land.touched_lanes(root, "HEAD^1", "HEAD") & set(LANES)
+
+
+def dispatched_lanes(names, sha, environment):
+    lanes = {name.strip() for name in names.split(",") if name.strip()}
+    if not lanes or lanes - set(LANES):
+        raise Refused(f"name one or more of the lanes covered here, {', '.join(LANES)}; got {names!r}")
+    if not environment["GITHUB_REF"].startswith(TRAIN_REFS):
+        raise Refused(f"only a branch under {TRAIN_REFS} may be dispatched")
+    if sha != environment["GITHUB_SHA"]:
+        raise Refused(f"asked to test {sha!r}, but this run is at {environment['GITHUB_SHA']}")
+    return lanes
+
+
+def plan(root, event, names, sha, environment):
+    if event == "pull_request":
+        lanes = changed_lanes(root)
+    elif event == "workflow_dispatch":
+        lanes = dispatched_lanes(names, sha, environment)
+    else:
+        raise Refused(f"no plan for the event {event!r}")
+    # Consecutive runs take consecutive places in the pool, so a job waits
+    # only once the pool is full.
+    first = int(environment.get("GITHUB_RUN_NUMBER", 0)) * len(LANES)
+    return [{"lane": lane, "place": (first + index) % POOL} for index, lane in enumerate(LANES) if lane in lanes]
+
+
+def lane_command(root, lane, *options):
+    if lane not in LANES:
+        raise Refused(f"{lane} is not covered here; it needs the build host")
+    selection = lane_manifest.load_lanes(root)[lane].raw_args
+    gate = [str(root / "scripts/cargo-lane"), *options, "--gate", "cargo", "test"]
+    return [*gate, "--no-fail-fast", *selection, "--all-targets"]
+
+
+def lane_environment():
+    """What the build gate gives a lane's tests: Clippy as the workspace's
+    compiler, every core, and nothing incremental, which a fresh machine
+    could never reuse."""
+    sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True).stdout.strip()
+    driver = Path(sysroot, "bin/clippy-driver")
+    if not os.access(driver, os.X_OK):
+        raise Refused(f"{driver} is missing, so nothing would be linted")
+    return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "CARGO_INCREMENTAL": "0",
+            "CARGO_BUILD_JOBS": str(len(os.sched_getaffinity(0))), "TMPDIR": str(TEMPORARY)}
+
+
+def run(command, log, environment):
+    """Runs COMMAND, copying its output to LOG; returns its exit status."""
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    with open(log, "wb") as copy, subprocess.Popen(
+            command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))) as process:
+        for line in process.stdout:
+            copy.write(line)
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+    return process.returncode
+
+
+DIAGNOSTIC = re.compile(r"^(error|warning)(?:\[\w+\])?: (.+)\n\s*--> ([^:\n]+):(\d+)", re.MULTILINE)
+# A harness ends with its failed tests' names, then its result.
+FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED", re.MULTILINE)
+# Cargo ends with every harness that failed, in the order they ran.
+TARGETS = re.compile(r"^error: \d+ targets? failed:\n((?:    `.+`\n?)+)", re.MULTILINE)
+
+
+def read(path):
+    try:
+        text = path.read_text(errors="replace")
+    except FileNotFoundError:
+        return ""
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+def diagnostics(log):
+    found = dict.fromkeys(DIAGNOSTIC.findall(log))
+    return [{"level": level, "message": message, "path": path, "line": int(line)}
+            for level, message, path, line in found]
+
+
+def failures(log):
+    """The failed tests, each with its harness, and the failed harnesses."""
+    listed = TARGETS.findall(log)
+    targets = [line.strip().strip("`") for line in listed[-1].splitlines()] if listed else []
+    blocks = [[name.strip() for name in block.splitlines()] for block in FAILURES.findall(log)]
+    # Cargo and the harnesses write to different streams, so only their order
+    # pairs them; a harness that crashed, or one whose test printed another
+    # harness's result, leaves the pairing unknown.
+    owners = targets if len(targets) == len(blocks) else [None] * len(blocks)
+    return [{"target": owner, "test": test} for owner, block in zip(owners, blocks) for test in block], targets
+
+
+def verdict(sha, lane, build, test, out):
+    found = {"sha": sha, "lane": lane, "result": "none", "step": None, "diagnostics": diagnostics(read(out / "build.log")),
+             "failed_tests": [], "failed_targets": []}
+    if build == "failure":
+        return {**found, "result": "failed", "step": "build"}
+    if build != "success":
+        return {**found, "step": "setup"}
+    if test == "success":
+        return {**found, "result": "passed"}
+    found["failed_tests"], found["failed_targets"] = failures(read(out / "test.log"))
+    if test != "failure":
+        return {**found, "step": "tests"}
+    lint = found["diagnostics"] and not found["failed_tests"] and not found["failed_targets"]
+    return {**found, "result": "failed", "step": "lint" if lint else "tests"}
+
+
+def summary(found):
+    lines = [f"### {found['lane']}: {found['result']}" + (f" ({found['step']})" if found["step"] else ""), "",
+             f"Tested {found['sha']}", ""]
+    lines += [f"- {entry['level']}: {entry['path']}:{entry['line']}: {entry['message']}" for entry in found["diagnostics"]]
+    lines += [f"- test `{entry['test']}`" + (f" in `{entry['target']}`" if entry["target"] else "")
+              for entry in found["failed_tests"]]
+    named = {entry["target"] for entry in found["failed_tests"]}
+    lines += [f"- harness `{target}`" for target in found["failed_targets"] if target not in named]
+    return "\n".join(lines) + "\n"
+
+
+def main(arguments=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("plan")
+    command.add_argument("--event", required=True)
+    command.add_argument("--lanes", default="")
+    command.add_argument("--sha", default="")
+    for name in ("build", "test", "verdict"):
+        command = commands.add_parser(name)
+        command.add_argument("lane", choices=LANES)
+    command.add_argument("--build", required=True)
+    command.add_argument("--test", required=True)
+    options = parser.parse_args(arguments)
+    try:
+        if options.command == "plan":
+            print(json.dumps(plan(ROOT, options.event, options.lanes, options.sha, os.environ)))
+            return 0
+        out = Path(os.environ["RUST_CI_OUT"])
+        out.mkdir(parents=True, exist_ok=True)
+        if options.command == "build":
+            # Warnings show here and fail the test step, so the tests still run.
+            command = [*lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
+            return run(command, out / "build.log", lane_environment())
+        if options.command == "test":
+            return run(lane_command(ROOT, options.lane), out / "test.log", lane_environment())
+        found = verdict(git(ROOT, "rev-parse", "HEAD").strip(), options.lane, options.build, options.test, out)
+        (out / "verdict.json").write_text(json.dumps(found, indent=2) + "\n")
+        print(json.dumps(found))
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as page:
+                page.write(summary(found))
+        return 0
+    except Refused as error:
+        print(f"rust-ci: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

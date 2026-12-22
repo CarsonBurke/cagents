@@ -66,7 +66,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
 | `test:scripts` | Verify and run every script contract suite CI runs, one `GROUP`, or a CI job's `--units` |
 | `fmt`, `fmt:check` | Format, or check the formatting of, Cargo roots and the Rust sources behind `include!` |
-| `ci` | What GitHub CI runs: `fmt:check`, `check:protocol`, `check:bundled` and `test:scripts`; none of it compiles Rust |
+| `ci` | What GitHub CI runs: `fmt:check`, `check:protocol`, `check:bundled` and `test:scripts`, but not its [Rust lanes](#rust-lanes-in-ci) |
 | `install` | [Install your checkout](#installing-your-checkout) |
 | `package`, `package:smoke` | Build Linux packages; exercise package upgrades in a networkless root |
 | `release:build`, `release:verify` | [Build a release](releasing.md#building-a-release) from a tag; verify a bundle without publishing |
@@ -1055,7 +1055,8 @@ the single `cagents` crate is most of each.
 
 ### Watching main after merges
 
-GitHub's script checks do not compile Rust. On fw16,
+GitHub CI tests only [some lanes](#rust-lanes-in-ci), each pull request against
+the `main` of its last push. On fw16,
 `scripts/main-build-sentinel --repository /absolute/path/to/cagents` fetches main
 at most once every two minutes and checks its newest commit whenever it has
 moved. A passing tip vouches for the commits merged before it: for one of them
@@ -2566,6 +2567,40 @@ held build lease: it refuses inherited admission. The ordinary `cargo-gate test`
 commands above remain useful
 for integration targets, broader suites and explicit ignored-test workflows.
 
+#### Rust lanes in CI
+
+`.github/workflows/rust.yml` builds, lints and tests the `cli` and `editor`
+lanes on GitHub's hosted runners, taking no build slot on fw16. The `host`,
+`ui`, `dictate` and `cef` lanes, native evidence and every measurement still
+need fw16.
+
+A pull request runs the covered lanes its merge result changes something in, by
+the rule `scripts/land-pr` uses, or both when it changes the workflow itself.
+Each lane is one job that runs what `mise run test:LANE` runs, so it also fails
+on a warning from the workspace's crates. A newer push cancels the older run.
+The `Rust lanes` check passes only when every planned lane passed, or none was
+planned; `scripts/gh-pr-status` and `scripts/land-pr` read it like any other
+check.
+
+A failed job's summary names the compiler errors and failed tests. Its
+`rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
+`verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a
+read-only token, no secrets and no cache. At most `POOL` of them run at once
+over all pull requests, since releases, Pages and the script contracts share
+the same runners.
+
+To test a commit that isn't a pull request, such as a merge train's union, push
+it to a branch under `merge-train/` and name it when starting the workflow:
+
+```sh
+gh workflow run rust.yml -R CarsonBurke/cagents --ref merge-train/NAME -f lanes=cli,editor -f sha=SHA
+```
+
+The run is refused unless that branch is at exactly SHA, and the branch must
+contain the workflow.
+
+#### Script contracts
+
 GitHub's script contracts run the Python suites listed in
 `scripts/script-contracts`. Every job checks out the event's own commit: a pull
 request's merge result, which is also where GitHub reads the workflow from, so
@@ -2582,7 +2617,7 @@ job passed.
 A pull request whose change is only Rust sources (`.rs` files under `src/`,
 `crates/`, `tests/`, `examples/` or `vendor/`) or Markdown, outside
 `tests/fixtures/`, runs only the suites that test or read one of them;
-formatting and the protocol checks always run. Nothing here compiles Rust or
+formatting and the protocol checks always run. No suite compiles Rust or
 renders documentation, so most suites cannot be affected by such a change. A
 suite reads one of these files when it is among the suite's `sources`, or
 matches one of its `reads` globs, which scanning suites such as the
@@ -2715,7 +2750,7 @@ protocols live updates start from is a separate decision, recorded in
 such as `BUNDLED` for `assets/skills/cagents/SKILL.md` in
 `src/agent_execution/bundled.rs`, and fails unless the current file's SHA-256
 is its last entry; the message names the hash to append. A Rust test checks
-the same, but CI compiles no Rust, so CI runs this instead.
+the same, but this answers in seconds and runs on every pull request.
 
 The four named-tree reconciliation contracts share their cases between the root
 UI target and a focused workspace package. For edits confined to vendored

@@ -1,0 +1,159 @@
+name: Rust
+
+# Builds, lints and tests the Rust lanes scripts/rust-ci covers. The other
+# lanes, and every measurement, still run on the build host.
+on:
+  pull_request:
+  # A merge train tests its union, which is no pull request, by pushing it to a
+  # merge-train/ branch and dispatching this there. Only someone who can write
+  # to the repository can do either.
+  workflow_dispatch:
+    inputs:
+      lanes:
+        description: The lanes to run, separated by commas
+        required: true
+        type: string
+      sha:
+        description: The commit to test, which must be the branch's own
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.event_name }}-${{ github.ref }}
+  # A newer push supersedes a pull request's run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUSTUP_TOOLCHAIN: 1.93.0
+  RUSTUP_AUTO_INSTALL: "0"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+# Every job checks out the event's own commit: for a pull request, its merge
+# result. Nothing here has a secret, or writes a cache.
+jobs:
+  plan:
+    name: Rust plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Check out the tested revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # The plan can skip a lane, so it is tested first, on every event.
+      - name: Test the planner
+        run: python3 -I -B tests/rust_ci.py
+
+      - name: Plan lanes
+        id: plan
+        env:
+          LANES: ${{ inputs.lanes }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          matrix=$(python3 -I -B scripts/rust-ci plan --event "$GITHUB_EVENT_NAME" --lanes "$LANES" --sha "$SHA")
+          printf 'matrix=%s\n' "$matrix" | tee -a "$GITHUB_OUTPUT"
+
+  lane:
+    name: Rust ${{ matrix.lane }}
+    needs: plan
+    # GitHub refuses an empty matrix; with no lane selected the job is skipped.
+    if: needs.plan.outputs.matrix != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    # At most one job per place runs, over all pull requests, so these lanes
+    # never hold every runner the account may use.
+    concurrency:
+      group: rust-pool-${{ matrix.place }}
+      queue: max
+    env:
+      RUST_CI_OUT: ${{ github.workspace }}/../rust-ci
+    steps:
+      - name: Check out the tested revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install native build and test dependencies
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --yes --no-install-recommends \
+            bubblewrap libasound2-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev \
+            libgbm-dev libgl1-mesa-dev libssl-dev libudev-dev libwayland-dev libxkbcommon-dev xdg-utils
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+
+      # The tests start services under a user manager, and sandbox processes in
+      # user namespaces, which Ubuntu otherwise refuses to unconfined programs.
+      - name: Start a user session for the tests
+        run: |
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
+          sudo loginctl enable-linger "$USER"
+          runtime=/run/user/$(id -u)
+          for _ in $(seq 40); do [ -S "$runtime/bus" ] && break; sleep 0.5; done
+          test -S "$runtime/bus"
+          sudo install -d -m 755 -o "$USER" /var/tmp/ct
+          install -d -m 700 /var/tmp/ct/t
+          printf '%s\n' "XDG_RUNTIME_DIR=$runtime" "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" >> "$GITHUB_ENV"
+
+      - name: Download crates
+        run: cargo fetch --locked
+
+      - name: Build and lint
+        id: build
+        run: python3 -I -B scripts/rust-ci build ${{ matrix.lane }}
+
+      - name: Test
+        id: test
+        run: python3 -I -B scripts/rust-ci test ${{ matrix.lane }}
+
+      - name: Record the verdict
+        if: always()
+        run: python3 -I -B scripts/rust-ci verdict ${{ matrix.lane }} --build '${{ steps.build.outcome }}' --test '${{ steps.test.outcome }}'
+
+      - name: Keep the verdict and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-${{ matrix.lane }}-${{ github.run_attempt }}
+          path: ${{ github.workspace }}/../rust-ci/
+          retention-days: 3
+
+      - name: Verify the source remains unchanged
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code
+          git diff --cached --exit-code
+
+  result:
+    # One stable check that passes only when every planned lane passed, so a
+    # skipped or cancelled lane cannot read as success. The lanes may be
+    # skipped only because the plan selected none.
+    name: Rust lanes
+    if: always()
+    needs: [plan, lane]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every planned lane
+        env:
+          PLAN: ${{ needs.plan.result }}
+          LANE: ${{ needs.lane.result }}
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+        run: |
+          printf 'sha=%s plan=%s lanes=%s matrix=%s\n' "$GITHUB_SHA" "$PLAN" "$LANE" "$MATRIX"
+          # One test per line: errexit ignores a failure before the last
+          # command of an && list.
+          test "$PLAN" = success
+          test "$LANE" = success || { test "$LANE" = skipped && test "$MATRIX" = '[]'; }
