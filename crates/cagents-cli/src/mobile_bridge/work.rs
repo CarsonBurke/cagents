@@ -536,8 +536,6 @@ impl Accounts {
     ) {
         let accounts: Vec<AccountId> = offered(settings, self)
             .into_iter()
-            // Omp lists its models only to a conversation.
-            .filter(|provider| *provider != Provider::Omp)
             .flat_map(|provider| match self.runs_as(repository, provider) {
                 RunsAs::Fixed(account) => vec![account],
                 RunsAs::Switched(accounts) => accounts,

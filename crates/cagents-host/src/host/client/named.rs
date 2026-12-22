@@ -261,7 +261,10 @@ fn dispatch(
             reply::<RoutingUsage>(frame, proof, encoded, Vec::new())
         }
         Some(AccountModels::CAPABILITY) => {
-            use crate::account::{cache::Cache, home::Homes, registry::Store};
+            use crate::{
+                account::{Account, cache::Cache, home::Homes, registry::Store},
+                agent::Provider,
+            };
 
             let request = payload::<AccountModels>(frame)?;
             let gate = control_gate(host);
@@ -289,6 +292,8 @@ fn dispatch(
             let accounts = registry
                 .accounts(Homes::installation().as_ref())
                 .into_iter()
+                // Omp's own sign-ins are no account of the registry's.
+                .chain(std::iter::once(Account::system(Provider::Omp)))
                 .filter(|account| {
                     !account.is_brokered()
                         && request.accounts.contains(&account.id())
