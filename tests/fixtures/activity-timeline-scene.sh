@@ -89,7 +89,8 @@ shot() {
 wait_recorded() {
     local found
     for _ in $(seq "$2"); do
-        found=$(rg -o --no-filename "\"uuid\":\"$1" "$config/projects" 2>/dev/null | wc -l)
+        # Nothing recorded yet is no failure.
+        found=$({ rg -o --no-filename "\"uuid\":\"$1" "$config/projects" 2>/dev/null || :; } | wc -l)
         if [ "$found" -ge "${3:-1}" ]; then return 0; fi
         sleep 1
     done
