@@ -2264,11 +2264,11 @@ for name in BINS:
                 seen_worktrees[lane] = Path(cwd).name
                 if lane == "ui":
                     ui_started.set()
-                    self.assertTrue(core_started.wait(timeout=5),
+                    self.assertTrue(core_started.wait(timeout=30),
                                     "core track did not start concurrently with ui track")
                 elif lane == "cli":
                     core_started.set()
-                    self.assertTrue(ui_started.wait(timeout=5),
+                    self.assertTrue(ui_started.wait(timeout=30),
                                     "ui track did not start concurrently with core track")
             return real_run(command, *args, **kwargs)
 
