@@ -213,9 +213,13 @@ impl<T> Jobs<T> {
         self.ready.notify_all();
     }
 
-    /// Makes `jobs` all that waits.
-    fn replace(&self, jobs: Vec<T>) {
-        self.state().queue = jobs.into();
+    /// Makes `jobs` all that waits, next to those `kept`, which come after.
+    fn replace(&self, jobs: Vec<T>, kept: impl FnMut(&T) -> bool) {
+        let mut state = self.state();
+        state.queue.retain(kept);
+        let others = std::mem::replace(&mut state.queue, jobs.into());
+        state.queue.extend(others);
+        drop(state);
         self.ready.notify_all();
     }
 
@@ -1672,7 +1676,11 @@ impl Handle {
         );
         self.0
             .unmeasured
-            .replace(sizes::unmeasured(&board, &views, &sizes));
+            .replace(sizes::unmeasured(&board, &views, &sizes), |waiting| {
+                views
+                    .iter()
+                    .all(|project| project.repository != waiting.repository)
+            });
         board
     }
 
