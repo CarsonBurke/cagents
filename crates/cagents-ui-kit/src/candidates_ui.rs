@@ -40,8 +40,8 @@ use crate::{
     settings::PullRequestFilter,
     sidebar::SidebarProject,
     ui_controls::{
-        Close, Icon, badge, icon_button, owned, placeholder, pointer_moves_focus, popover,
-        popover_choice, popover_item,
+        CheckState, Close, Icon, badge, field, icon_button, owned, placeholder,
+        pointer_moves_focus, popover, popover_choice, popover_item,
         search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
     },
     work_ui::Layout,
@@ -1742,38 +1742,35 @@ impl<'a> View<'a> {
     /// while only some are selected.
     fn select_all_box(&self) -> Element<'a, Action> {
         let state = self.state;
-        let all = state.selection.covers(&state.row_ids);
-        let (icon, label, action) = if all {
+        let (selected, tip, chord, action) = if state.selection.covers(&state.row_ids) {
             (
-                Icon::CheckboxChecked,
+                CheckState::Checked,
                 "Clear selection".to_owned(),
+                "Escape",
                 Action::ClearSelection,
-            )
-        } else if state.selection.is_empty() {
-            (
-                Icon::Checkbox,
-                format!("Select all {}", candidates(state.row_ids.len())),
-                Action::SelectAll,
             )
         } else {
             (
-                Icon::CheckboxMixed,
+                if state.selection.is_empty() {
+                    CheckState::Unchecked
+                } else {
+                    CheckState::Mixed
+                },
                 format!("Select all {}", candidates(state.row_ids.len())),
+                "Ctrl+A",
                 Action::SelectAll,
             )
         };
-        let control = icon_button(icon, label)
-            .chord(Some(if all { "Escape" } else { "Ctrl+A" }))
-            .on_press_maybe(
-                (state.list.loaded() && !state.row_ids.is_empty())
-                    .then_some(action)
-                    .and_then(|action| self.gated(action)),
-            );
-        if state.selection.is_empty() {
-            control.into()
-        } else {
-            control.tone(Tone::Themed(design::accent_color)).into()
-        }
+        crate::interaction::tooltip(
+            field::checkbox(selected)
+                .name("Select all candidates")
+                .on_press_maybe(
+                    (state.list.loaded() && !state.row_ids.is_empty())
+                        .then_some(action)
+                        .and_then(|action| self.gated(action)),
+                ),
+            crate::interaction::TipBody::from(tip).shortcut(Some(chord)),
+        )
     }
 
     /// What can be done to the selection: what is selected at the start,
@@ -2176,21 +2173,13 @@ impl<'a> View<'a> {
             .into(),
         ])
         .spacing(space::XXS);
-        let check = icon_button(
-            if checked {
-                Icon::CheckboxChecked
-            } else {
-                Icon::Checkbox
-            },
-            if checked { "Deselect" } else { "Select" },
-        )
-        .chord(Some("x"))
-        .on_press_maybe(self.gated(Action::Check(candidate.id)));
-        let check: Element<'a, Action> = if checked {
-            check.tone(Tone::Themed(design::accent_color)).into()
-        } else {
-            check.into()
-        };
+        let check = crate::interaction::tooltip(
+            field::checkbox(checked)
+                .name(format!("Select {}", candidate.title))
+                .on_press_maybe(self.gated(Action::Check(candidate.id))),
+            crate::interaction::TipBody::from(if checked { "Deselect" } else { "Select" })
+                .shortcut(Some("x")),
+        );
         let current = state.cursor == Some(candidate.id);
         let button = widget::button::custom(
             widget::row::with_children(vec![check, lines.width(Length::Fill).into()])

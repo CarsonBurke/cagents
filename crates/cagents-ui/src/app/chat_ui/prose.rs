@@ -519,7 +519,9 @@ impl Renderer {
                                 items,
                                 Some(
                                     widget::container(
-                                        iced::widget::checkbox(*done).size(settings.text_size),
+                                        crate::text_selection::markdown_blocks::task(
+                                            settings, *done,
+                                        ),
                                     )
                                     .center_y(
                                         iced::widget::text::LineHeight::default()
@@ -1236,7 +1238,7 @@ mod tests {
     #[test]
     fn ordered_tasks_keep_native_numbers_checked_state_and_copied_markers() {
         use iced::advanced::{Layout, layout, widget::Tree};
-        use iced_accessibility::accesskit::Role;
+        use iced_accessibility::accesskit::{Role, Toggled};
 
         let source = "8. [x] Finished\n9. [ ] Pending\n   1. [x] Nested finished\n   2. Ordinary nested item\n\n- [ ] Unordered pending\n- Ordinary bullet\n";
         let cached = CachedItem::new(
@@ -1280,9 +1282,14 @@ mod tests {
                     nodes
                         .iter()
                         .filter(|node| node.node().role() == Role::CheckBox)
-                        .map(|node| node.node().is_selected())
+                        .map(|node| node.node().toggled())
                         .collect::<Vec<_>>(),
-                    [Some(true), Some(false), Some(true), Some(false)],
+                    [
+                        Some(Toggled::True),
+                        Some(Toggled::False),
+                        Some(Toggled::True),
+                        Some(Toggled::False)
+                    ],
                     "ordered, nested and unordered tasks retain their real native checkbox states"
                 );
                 for marker in ["8.", "9.", "1.", "2.", "•"] {
@@ -1381,7 +1388,7 @@ mod tests {
     fn ordered_wrapped_tasks_align_markers_with_first_line_and_keep_authored_state() {
         use iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
         use iced::{Event, Point, Rectangle, Size, mouse};
-        use iced_accessibility::accesskit::Role;
+        use iced_accessibility::accesskit::{Role, Toggled};
 
         let label = "Pending wrapped follow-up: review the wide conversation transcript, then resize to the narrow window and confirm that this deliberately long checklist label wraps onto multiple lines while its number and unchecked box stay aligned with the first line; nested completed tasks and ordinary numbered items must remain readable and unchanged.";
         let source = format!(
@@ -1501,14 +1508,14 @@ mod tests {
                         .iter()
                         .chain(after.children())
                         .filter(|node| node.node().role() == Role::CheckBox)
-                        .map(|node| node.node().is_selected())
+                        .map(|node| node.node().toggled())
                         .collect::<Vec<_>>(),
                     [
-                        Some(true),
-                        Some(false),
-                        Some(true),
-                        Some(false),
-                        Some(false)
+                        Some(Toggled::True),
+                        Some(Toggled::False),
+                        Some(Toggled::True),
+                        Some(Toggled::False),
+                        Some(Toggled::False)
                     ],
                 );
             }

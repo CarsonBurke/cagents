@@ -2339,10 +2339,65 @@ fn directory_marks_tally_their_files() {
         .position(|row| row.file.is_none() && row.path == path("src"))
         .unwrap();
     assert_eq!(tallies[src], (1, 2, 0));
-    assert_eq!(Mark::from_tally(1, 2), Mark::Mixed);
+    assert_eq!(CheckState::of(1, 2), CheckState::Mixed);
     assert_eq!(state.files_under(&path("src")).len(), 2);
     assert_eq!(state.progress(), (1, 3));
     assert_eq!(state.progress_label(), "1 of 3 viewed");
+}
+
+#[test]
+fn a_viewed_mark_says_what_it_is_of_and_how_much_of_it_was_viewed() {
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use iced_accessibility::accesskit::{Role, Toggled};
+
+    let (mut state, _) = state();
+    let names = ["docs/later.md", "src/a.rs", "src/b.rs", "top.rs"];
+    open_with(
+        &mut state,
+        loaded(
+            names.map(|name| entry(name, ChangeKind::Modified)).into(),
+            vec![remote_file("src/a.rs", true), remote_file("top.rs", true)],
+        ),
+    );
+    for file in &mut state.files {
+        if file.entry.path == path("docs/later.md") {
+            file.sync = ViewedSync::Unknown;
+        }
+    }
+
+    let mut list = state.file_scrollable(false, 600.0, None);
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut tree = Tree::new(list.as_widget());
+    let node = list.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(320.0, 600.0)),
+    );
+    let nodes = list
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let mut marks: Vec<_> = nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .map(|node| node.node())
+        .filter(|node| node.role() == Role::CheckBox)
+        .map(|node| (node.label(), node.toggled(), !node.is_disabled()))
+        .collect();
+    marks.sort_by_key(|(name, ..)| *name);
+    let mixed = Some(Toggled::Mixed);
+    assert_eq!(
+        marks,
+        [
+            // Not loaded yet, which pressing the file's own mark explains.
+            (Some("docs viewed"), mixed, false),
+            (Some("docs/later.md viewed"), mixed, true),
+            (Some("src viewed"), mixed, true),
+            (Some("src/a.rs viewed"), Some(Toggled::True), true),
+            (Some("src/b.rs viewed"), Some(Toggled::False), true),
+            (Some("top.rs viewed"), Some(Toggled::True), true),
+        ]
+    );
 }
 
 #[test]

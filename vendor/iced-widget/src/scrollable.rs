@@ -89,6 +89,7 @@ pub struct Scrollable<
     height: Length,
     direction: Direction,
     auto_scroll: bool,
+    overhang: f32,
     content: Element<'a, Message, Theme, Renderer>,
     on_scroll: Option<Box<dyn Fn(Viewport) -> Message + 'a>>,
     class: Theme::Class<'a>,
@@ -125,6 +126,7 @@ where
             height: Length::Shrink,
             direction: direction.into(),
             auto_scroll: false,
+            overhang: 0.0,
             content: content.into(),
             on_scroll: None,
             class: Theme::default(),
@@ -253,6 +255,16 @@ where
     /// By default, it is disabled.
     pub fn auto_scroll(mut self, auto_scroll: bool) -> Self {
         self.auto_scroll = auto_scroll;
+        self
+    }
+
+    /// Lets the content draw up to `overhang` outside the [`Scrollable`] at
+    /// each side it isn't scrolled past, such as the focus ring of a control
+    /// that lies against that side.
+    ///
+    /// By default, whatever reaches outside is cut off.
+    pub fn overhang(mut self, overhang: impl Into<Pixels>) -> Self {
+        self.overhang = overhang.into().0.max(0.0);
         self
     }
 
@@ -1434,9 +1446,18 @@ where
 
         container::draw_background(renderer, &style.container, layout.bounds());
 
+        let content_clip = content_clip(
+            bounds,
+            content_bounds.size(),
+            translation,
+            self.overhang,
+        )
+        .intersection(viewport)
+        .unwrap_or(visible_bounds);
+
         // Draw inner content
         if scrollbars.active() {
-            renderer.with_layer(visible_bounds, |renderer| {
+            renderer.with_layer(content_clip, |renderer| {
                 renderer.with_translation(
                     Vector::new(-translation.x, -translation.y),
                     |renderer| {
@@ -1450,9 +1471,9 @@ where
                             ),
                             cursor,
                             &Rectangle {
-                                y: visible_bounds.y + translation.y,
-                                x: visible_bounds.x + translation.x,
-                                ..visible_bounds
+                                y: content_clip.y + translation.y,
+                                x: content_clip.x + translation.x,
+                                ..content_clip
                             },
                         );
                     },
@@ -1554,9 +1575,9 @@ where
                 content_layout.with_virtual_offset(layout.virtual_offset()),
                 cursor,
                 &Rectangle {
-                    x: visible_bounds.x + translation.x,
-                    y: visible_bounds.y + translation.y,
-                    ..visible_bounds
+                    x: content_clip.x + translation.x,
+                    y: content_clip.y + translation.y,
+                    ..content_clip
                 },
             );
         }
@@ -3074,6 +3095,26 @@ impl Scrollbars {
     fn active(&self) -> bool {
         self.y.is_some() || self.x.is_some()
     }
+}
+
+/// Where a [`Scrollable`] with `bounds` draws its content: up to `overhang`
+/// outside each side, less however much of the content is scrolled past it.
+/// So only what the content itself draws past its own edge shows there, and
+/// what was scrolled away stays cut off.
+fn content_clip(
+    bounds: Rectangle,
+    content: Size,
+    translation: Vector,
+    overhang: f32,
+) -> Rectangle {
+    let past = |scrolled: f32| (overhang - scrolled.max(0.0)).max(0.0);
+
+    bounds.expand(Padding {
+        top: past(translation.y),
+        right: past(content.width - bounds.width - translation.x),
+        bottom: past(content.height - bounds.height - translation.y),
+        left: past(translation.x),
+    })
 }
 
 /// The shortest a scroller gets, so it stays visible and easy to grab on

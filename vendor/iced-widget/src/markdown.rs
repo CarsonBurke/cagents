@@ -1417,13 +1417,7 @@ where
                     text("•").size(settings.text_size).into()
                 }
                 Bullet::Task { done, .. } => {
-                    Element::from(
-                        container(checkbox(*done).size(settings.text_size))
-                            .center_y(
-                                text::LineHeight::default()
-                                    .to_absolute(settings.text_size),
-                            ),
-                    )
+                    task_mark(viewer, settings, *done)
                 }
             },
             view_with(
@@ -1441,6 +1435,22 @@ where
     .spacing(settings.spacing * 0.75)
     .padding([0.0, settings.spacing.0])
     .into()
+}
+
+/// The mark of a task, centered on its first line.
+fn task_mark<'a, Message, Theme, Renderer>(
+    viewer: &impl Viewer<'a, Message, Theme, Renderer>,
+    settings: Settings,
+    done: bool,
+) -> Element<'a, Message, Theme, Renderer>
+where
+    Message: 'a,
+    Theme: Catalog + 'a,
+    Renderer: core::text::Renderer<Font = Font> + 'a,
+{
+    container(viewer.task(settings, done))
+        .center_y(text::LineHeight::default().to_absolute(settings.text_size))
+        .into()
 }
 
 /// Displays an ordered list using the default look and
@@ -1466,15 +1476,21 @@ where
                 .size(settings.text_size)
                 .align_x(alignment::Horizontal::Right)
                 .width(settings.text_size * ((digits / 2.0).ceil() + 1.0)),
-            view_with(
-                bullet.items(),
-                Settings {
-                    spacing: settings.spacing * 0.6,
-                    ..settings
-                },
-                viewer,
-            )
         ]
+        .push_maybe(match bullet {
+            Bullet::Point { .. } => None,
+            Bullet::Task { done, .. } => {
+                Some(task_mark(viewer, settings, *done))
+            }
+        })
+        .push(view_with(
+            bullet.items(),
+            Settings {
+                spacing: settings.spacing * 0.6,
+                ..settings
+            },
+            viewer,
+        ))
         .spacing(settings.spacing)
         .into()
     }))
@@ -1698,6 +1714,17 @@ where
         let _code = code;
 
         code_block(settings, lines, Self::on_link_click)
+    }
+
+    /// Displays the mark of a task, beside its first line.
+    ///
+    /// By default, it shows a [`checkbox`] that can't be toggled.
+    fn task(
+        &self,
+        settings: Settings,
+        done: bool,
+    ) -> Element<'a, Message, Theme, Renderer> {
+        checkbox(done).size(settings.text_size).into()
     }
 
     /// Displays an unordered list.
