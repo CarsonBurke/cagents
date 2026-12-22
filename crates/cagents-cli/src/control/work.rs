@@ -146,6 +146,7 @@ pub(super) fn execute_with_context(
             project,
         } => pin(item, Some(column), project, context),
         WorkCommand::Unpin { item, project } => pin(item, None, project, context),
+        WorkCommand::Rm(arguments) if arguments.landed => landed::remove(arguments, context),
         WorkCommand::Rm(arguments) => remove(arguments, context),
         WorkCommand::Snapshots { project, limit } => snapshots(project, limit, context),
         WorkCommand::Setup { command } => setup(command, context),
@@ -575,7 +576,7 @@ fn remove(
 ) -> Result<CommandOutput, AppError> {
     let mut daemon = Daemon::connect(context, false)?;
     let scope = daemon.scope(arguments.project)?;
-    let item = item_argument(arguments.item);
+    let item = item_argument(arguments.item.expect("clap requires one without --landed"));
     let request = Request::RemovalPlan {
         scope: scope.clone(),
         item: item.clone(),
@@ -642,18 +643,6 @@ fn remove(
         keep,
         delete_branch: arguments.delete_branch,
     }));
-    let unanswered = |error: ControlError| match error {
-        ControlError::ReplyTimeout { .. } | ControlError::ConnectionClosed => {
-            let program = super::format::program();
-            AppError::new(
-                "work_removal_unanswered",
-                format!(
-                    "{error}. The removal may still finish. Check `{program} work list` and look for saved changes in `{program} work snapshots`."
-                ),
-            )
-        }
-        error => protocol_error(error),
-    };
     let Response::Removed(removed) =
         Daemon::connect(context, true)?.send_with(request, REMOVE_TIMEOUT, unanswered)?
     else {
@@ -664,6 +653,25 @@ fn remove(
         human: removed_human(&removed),
         data: json!({ "plan": plan, "removed": removed }),
     })
+}
+
+/// A removal's failed request. Without an answer it may still be running.
+fn unanswered(error: ControlError) -> AppError {
+    match error {
+        error
+            if matches!(error, ControlError::ReplyTimeout { .. })
+                || error.is_connection_closed() =>
+        {
+            let program = super::format::program();
+            AppError::new(
+                "work_removal_unanswered",
+                format!(
+                    "{error}. The removal may still finish. Check `{program} work list` and look for saved changes in `{program} work snapshots`."
+                ),
+            )
+        }
+        error => protocol_error(error),
+    }
 }
 
 fn snapshots(
@@ -1378,10 +1386,19 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             (Some(_), None) => String::new(),
             (None, None) => " --project PROJECT".into(),
         };
-        steps.push((
-            format!("{program} work rm CARD{project} --dry-run"),
-            "shows what removing a landed worktree loses",
-        ));
+        let landed = |item: &&Item| item.column == Column::Landed && item.worktree.is_some();
+        let several = board.items.iter().filter(landed).count() > 1;
+        steps.push(if several && single.is_some() {
+            (
+                format!("{program} work rm --landed{project} --dry-run"),
+                "shows which landed worktrees can all go",
+            )
+        } else {
+            (
+                format!("{program} work rm CARD{project} --dry-run"),
+                "shows what removing a landed worktree loses",
+            )
+        });
     }
     if !notes.is_empty() {
         sections.push(notes.join("\n"));
@@ -1533,5 +1550,6 @@ fn sessions(sessions: &[cagents::work::Session]) -> String {
     }
 }
 
+mod landed;
 #[cfg(test)]
 mod tests;

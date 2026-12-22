@@ -30,12 +30,13 @@ pub enum WorkCommand {
         #[arg(long)]
         project: Option<PathBuf>,
     },
-    /// Remove a card's worktree, keeping its branch.
+    /// Remove a card's worktree, or every landed one, keeping the branch.
     #[command(
         visible_alias = "remove",
         after_help = "Removal is refused while a session or process uses the worktree, and unless \
             nothing unsaved would be lost or --snapshot or --discard says what happens to it. \
-            --dry-run shows the plan."
+            --dry-run shows the plan. --landed leaves out every worktree that would lose \
+            anything, ignored files such as .env included."
     )]
     Rm(RemoveArgs),
     /// List the snapshots worktree removals kept, newest first.
@@ -120,7 +121,12 @@ pub enum WorkSetupCommand {
 #[derive(Debug, clap::Args)]
 pub struct RemoveArgs {
     /// The card's branch, or its worktree's path.
-    pub item: String,
+    #[arg(required_unless_present = "landed")]
+    pub item: Option<String>,
+    /// Every worktree of the project whose work landed and which holds
+    /// nothing else, instead of one card's.
+    #[arg(long, conflicts_with_all = ["item", "snapshot", "discard", "fetch", "token"])]
+    pub landed: bool,
     /// The open project the card belongs to, by name or path. The default
     /// is the project containing the current directory.
     #[arg(long)]

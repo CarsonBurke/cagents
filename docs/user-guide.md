@@ -747,6 +747,32 @@ cagents work rm fix/login --fetch --dry-run  # fetch remotes before judging
 cagents work snapshots                       # what earlier removals kept
 ```
 
+`cagents work rm --landed` clears a project's landed worktrees together:
+
+```sh
+cagents work rm --landed --dry-run               # what would go, and why the rest stays
+cagents work rm --landed --yes                   # remove them, keeping their branches
+cagents work rm --landed --delete-branch --yes   # delete their branches too
+```
+
+It never saves or discards anything. A worktree stays if:
+
+- removing it would lose something, including ignored files outside folders
+  that tools recreate, such as `node_modules` and `target`
+  ([the list](configuration.md#merged-worktree-notices-and-ignored-files) can be changed per project)
+- a terminal, chat or process is in it, or a run is about to start there
+- its work landed in a branch other than the default one, such as that of
+  another pull request
+- it was worked in within the last 3 hours, since an agent may still be using
+  it from another directory. Such an agent shows only through its last commit
+  and its uncommitted files, not through what it reads
+
+Each worktree is removed on its own plan, so one that changes in the meantime
+is left alone. If any can't be removed, the others still are, and the command
+names those and fails. Remove a worktree that stays by naming its branch.
+Commits only its own reflog still reaches, such as those a `git reset --hard`
+left behind, go with a worktree, as they do when Git removes one.
+
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. Restore
 one with `git stash apply --index REF` in any worktree of the project. The
 plan is bound to the content it judged. `--dry-run --json` returns its token,
