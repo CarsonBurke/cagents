@@ -9618,6 +9618,19 @@ fn draft_app() -> (Cagents, CardId, Target) {
     app_with(draft_chat)
 }
 
+/// What a new draft of `provider` on its system account shows.
+pub(super) fn new_draft_snapshot(app: &Cagents, provider: Provider) -> chat::Snapshot {
+    let session = fresh_chat_session(
+        provider,
+        TerminalId::new(),
+        FIXTURE_DIRECTORY.into(),
+        &Account::system(provider),
+        false,
+    )
+    .unwrap();
+    app.chat_draft_snapshot(provider, &session.launch.recipe)
+}
+
 /// [`app_with`] a [`draft_chat_for_provider`].
 fn draft_app_for(provider: Provider) -> (Cagents, CardId, Target) {
     app_with(|app| draft_chat_for_provider(app, provider))
@@ -26177,7 +26190,7 @@ fn a_draft_back_from_a_lost_start_keeps_its_own_model() {
 fn a_saved_draft_model_for_another_provider_or_unrelated_session_is_discarded() {
     for same_session in [true, false] {
         let (mut app, card, _) = draft_app_for(Provider::Claude);
-        let expected = app.chat_draft_snapshot(Provider::Claude);
+        let expected = new_draft_snapshot(&app, Provider::Claude);
         let current = chat_runtime(&app, card).session.clone();
         let (session, provider) = if same_session {
             (current.id, Provider::Codex)
@@ -26252,7 +26265,7 @@ fn reasoning_action_default_clears_the_draft_and_its_next_draft_preference() {
             Some("other-model".into()),
         ))));
         assert!(chat_runtime(&app, card).snapshot.reasoning.is_none());
-        let next = app.chat_draft_snapshot(provider);
+        let next = new_draft_snapshot(&app, provider);
         assert_eq!(next.selected_model.as_deref(), Some("other-model"));
         assert!(next.reasoning.is_none());
     }
@@ -26302,7 +26315,7 @@ fn reasoning_action_implicit_default_alias_preserves_high_and_reset_for_first_su
                 ))));
             }
             let effort = (!clear).then(|| "high".to_owned());
-            let next = app.chat_draft_snapshot(provider);
+            let next = new_draft_snapshot(&app, provider);
             assert_eq!(next.selected_model.as_deref(), Some("default"));
             assert_eq!(next.reasoning, effort);
             assert_eq!(
@@ -26767,13 +26780,15 @@ fn a_new_acp_draft_filters_remembered_effort_only_after_a_reasoning_report() {
     };
     drop(app.observe_chat_catalog(Provider::Muse, &snapshot));
     assert_eq!(
-        app.chat_draft_snapshot(Provider::Muse).reasoning.as_deref(),
+        new_draft_snapshot(&app, Provider::Muse)
+            .reasoning
+            .as_deref(),
         Some("xhigh")
     );
 
     snapshot.reasoning_observed_at = Some(Arc::new([("spark".into(), 1)].into()));
     drop(app.observe_chat_catalog(Provider::Muse, &snapshot));
-    assert_eq!(app.chat_draft_snapshot(Provider::Muse).reasoning, None);
+    assert_eq!(new_draft_snapshot(&app, Provider::Muse).reasoning, None);
 }
 
 /// A model the conversation turns out not to offer is not waited for:
@@ -26874,7 +26889,7 @@ fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
         Some(("gpt-b", None))
     );
     assert!(
-        app.chat_draft_snapshot(Provider::Codex)
+        new_draft_snapshot(&app, Provider::Codex)
             .selected_model
             .is_none()
     );
@@ -27826,6 +27841,199 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
         "on the account the draft names"
     );
     drop(app.session.take());
+}
+
+/// Two accounts of one provider can be offered different models, and a
+/// different default. A draft shows its own account's.
+#[test]
+fn a_draft_offers_the_models_of_the_account_it_starts_on() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let (mut app, card, target) = draft_app_for(provider);
+        let [first, second] = [1, 2].map(|key| {
+            let id = app.account_ui.add_managed_fixture(provider, key);
+            app.known_account(&id).unwrap()
+        });
+        let now = crate::chat::now_ms().unwrap();
+        let list = |observed_at, id: &str, probed| crate::account::cache::CatalogObservation {
+            probed,
+            ..crate::account::cache::Catalog {
+                models: vec![fixture_model(id, &[])],
+                observed_at,
+                default_model: Some(id.into()),
+                reasoning_defaults: Default::default(),
+            }
+            .into()
+        };
+        let shown = |app: &Cagents| {
+            let runtime = chat_runtime(app, card);
+            let picker = app.offered_catalog(runtime, provider).unwrap();
+            assert_eq!(picker.models, runtime.snapshot.models);
+            assert_eq!(picker.default_model.as_ref(), Some(&picker.models[0].id));
+            picker.models[0].id.clone()
+        };
+        app.account_ui.take_account_catalog(
+            &first.id(),
+            provider,
+            list(now - 20, "first", true),
+            now,
+        );
+        app.account_ui.take_account_catalog(
+            &second.id(),
+            provider,
+            list(now - 10, "second", true),
+            now,
+        );
+
+        drop(
+            app.select_chat_draft_account(target, &first, false)
+                .unwrap(),
+        );
+        assert_eq!(shown(&app), "first", "not the provider's latest list");
+        drop(
+            app.select_chat_draft_account(target, &second, false)
+                .unwrap(),
+        );
+        assert_eq!(shown(&app), "second");
+
+        // A conversation started long ago reports what its CLI listed then.
+        drop(app.observe_listed_models(provider, vec![fixture_model("retired", &[])], None));
+        assert_eq!(shown(&app), "second");
+
+        // What the account's CLI lists now reaches the open draft.
+        drop(app.update(Message::AccountUi(
+            crate::app::account_ui::Action::ModelsRead(
+                second.id(),
+                provider,
+                Some(list(now, "current", true)),
+            ),
+        )));
+        assert_eq!(shown(&app), "current");
+        drop(
+            app.select_chat_draft_account(target, &first, false)
+                .unwrap(),
+        );
+        assert_eq!(shown(&app), "first");
+    }
+}
+
+/// The remembered model returns to a draft once its account is known to
+/// offer it, and after a visit to an account that doesn't.
+#[test]
+fn a_draft_regains_the_remembered_model_when_its_account_lists_it() {
+    let provider = Provider::Claude;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings
+        .set_chat_model_preference(provider, Some("new".into()), None);
+    let now = crate::chat::now_ms().unwrap();
+    let list = |ids: &[&str]| crate::account::cache::CatalogObservation {
+        probed: true,
+        ..crate::account::cache::Catalog {
+            models: ids.iter().map(|id| fixture_model(id, &[])).collect(),
+            observed_at: now,
+            default_model: None,
+            reasoning_defaults: Default::default(),
+        }
+        .into()
+    };
+    let other = app.account_ui.add_managed_fixture(provider, 1);
+    let other = app.known_account(&other).unwrap();
+    let system = Account::system(provider);
+    app.account_ui
+        .take_account_catalog(&other.id(), provider, list(&["old"]), now);
+
+    // Only the other account's list is known as the draft opens.
+    let card = draft_chat_for_provider(&mut app, provider);
+    let target = chat_runtime(&app, card).target;
+    let selected = |app: &Cagents| chat_runtime(app, card).snapshot.selected_model.clone();
+    assert_eq!(selected(&app), None);
+    let read = |id, listed| {
+        Message::AccountUi(crate::app::account_ui::Action::ModelsRead(
+            id,
+            provider,
+            Some(listed),
+        ))
+    };
+    drop(app.update(read(system.id(), list(&["old", "new"]))));
+    assert_eq!(selected(&app).as_deref(), Some("new"));
+
+    drop(
+        app.select_chat_draft_account(target, &other, false)
+            .unwrap(),
+    );
+    assert_eq!(selected(&app), None);
+    drop(
+        app.select_chat_draft_account(target, &system, false)
+            .unwrap(),
+    );
+    assert_eq!(selected(&app).as_deref(), Some("new"));
+
+    // A preference saved elsewhere since doesn't move a draft left on the
+    // default, whatever is done to it.
+    app.settings.set_chat_model_preference(provider, None, None);
+    let card = draft_chat_for_provider(&mut app, provider);
+    let target = chat_runtime(&app, card).target;
+    app.settings
+        .set_chat_model_preference(provider, Some("new".into()), None);
+    drop(app.load_draft_details(target));
+    drop(app.update(read(system.id(), list(&["old", "new"]))));
+    app.refresh_chat_drafts();
+    assert_eq!(chat_runtime(&app, card).snapshot.selected_model, None);
+
+    // Nor does a remembered model that a launch refused, or one replaced
+    // while the draft waited for its account to list it.
+    for refused in [true, false] {
+        let listed: &[&str] = if refused { &["old", "new"] } else { &["old"] };
+        drop(app.update(read(system.id(), list(listed))));
+        drop(app.remember_chat_model(provider, Some("new".into()), None));
+        if refused {
+            app.reject_draft_model(provider, "new");
+        }
+        let card = draft_chat_for_provider(&mut app, provider);
+        assert_eq!(chat_runtime(&app, card).snapshot.selected_model, None);
+        drop(app.remember_chat_model(provider, Some("old".into()), None));
+        drop(app.update(read(system.id(), list(&["old", "new"]))));
+        app.refresh_chat_drafts();
+        assert_eq!(
+            chat_runtime(&app, card).snapshot.selected_model,
+            None,
+            "refused: {refused}"
+        );
+    }
+}
+
+/// Opening the picker looks each offered account up once, however often it
+/// is opened before the answer.
+#[test]
+fn an_open_model_picker_reads_each_account_once_at_a_time() {
+    for provider in [Provider::Claude, Provider::Muse] {
+        let (mut app, _card, target) = draft_app_for(provider);
+        let directory = tempfile::tempdir().unwrap();
+        app.account_ui.cache = Some(crate::account::cache::Cache::at(directory.path()));
+        app.account_ui.models_reading.clear();
+        drop(app.update(Message::ChatUi(Action::ModelPicker(target, true))));
+        let reading = app.account_ui.models_reading.clone();
+        assert!(
+            reading.contains(&Account::system(provider).id()),
+            "{reading:?}"
+        );
+        drop(app.update(Message::ChatUi(Action::ModelPicker(target, true))));
+        assert_eq!(app.account_ui.models_reading, reading);
+        let account = Account::system(provider);
+        drop(app.update(Message::AccountUi(
+            crate::app::account_ui::Action::ModelsRead(account.id(), provider, None),
+        )));
+        assert!(!app.account_ui.models_reading.contains(&account.id()));
+
+        // A read that failed is not repeated at once.
+        app.account_ui.models_reading.clear();
+        drop(app.load_shown_draft_models());
+        assert!(app.account_ui.models_reading.is_empty());
+        // Otherwise a draft left open is looked up again on return to the
+        // window.
+        app.account_ui.models_failed.clear();
+        drop(app.load_shown_draft_models());
+        assert_eq!(app.account_ui.models_reading, [account.id()].into());
+    }
 }
 
 #[test]

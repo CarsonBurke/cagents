@@ -3221,6 +3221,29 @@ impl Cagents {
         }
     }
 
+    /// The models of `provider` that `runtime`'s model picker lists, and the
+    /// default it tags: those of the account the conversation runs on, or of
+    /// the one a draft moved to `provider` would start on.
+    pub(super) fn offered_catalog(
+        &self,
+        runtime: &Runtime,
+        provider: Provider,
+    ) -> Option<&crate::account::cache::Catalog> {
+        let recipe = &runtime.session.launch.recipe;
+        let account = if provider == runtime.session.launch.provider {
+            self.chat_account(provider, recipe)
+        } else {
+            // Only an open picker shows another provider's models.
+            runtime.model_picker.as_ref().map(|_| {
+                self.default_account_for_directory(provider, &recipe.working_directory)
+                    .id()
+            })
+        };
+        self.account_ui
+            .catalog_for(provider, account.as_ref())
+            .map(|listed| &listed.catalog)
+    }
+
     pub(in crate::app) fn chat_view(&self, card: CardId) -> Element<'_, Message> {
         let trailing_clearance = if self.pane_shows_inspector_toggle(card) {
             crate::app::pane_inspector::TOGGLE_CLEARANCE
@@ -3252,7 +3275,7 @@ impl Cagents {
                                 && self.account_ui.offers(*provider)
                         }))
                         .map(|provider| {
-                            let catalog = self.account_ui.catalog(provider);
+                            let catalog = self.offered_catalog(runtime, provider);
                             Offer {
                                 provider,
                                 models: catalog
@@ -3265,7 +3288,7 @@ impl Cagents {
                     vec![Offer {
                         provider: current,
                         models: &runtime.snapshot.models,
-                        catalog: self.account_ui.catalog(current),
+                        catalog: self.offered_catalog(runtime, current),
                     }]
                 };
                 runtime.show_agents_beside(self.inspector_lists_agents(card));
