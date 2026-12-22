@@ -6173,7 +6173,7 @@ fn the_panel_offers_cancel_and_the_whole_of_gits_output() {
 
 #[test]
 fn rows_take_clicks_behind_a_running_stage_and_show_the_ones_already_made() {
-    let mut snapshot = panel_snapshot();
+    let mut snapshot = snapshot();
     snapshot.status.entries = ["a.rs", "b.rs"]
         .into_iter()
         .map(|path| {
@@ -6229,7 +6229,7 @@ fn amending_offers_the_last_message_and_never_replaces_a_typed_one() {
     let key = main_key();
     let model = panel_model();
     let source = |head: &str| {
-        let mut source = SourceControlModel::ready(key.clone(), &panel_snapshot());
+        let mut source = SourceControlModel::ready(key.clone(), &snapshot());
         source.head_oid = Some(head.into());
         source
     };
@@ -6304,7 +6304,7 @@ fn amending_offers_the_last_message_and_never_replaces_a_typed_one() {
 fn amending_a_pushed_commit_says_so() {
     let renderer = headless_renderer();
     let warning = |ahead, amend| {
-        let mut snapshot = panel_snapshot();
+        let mut snapshot = snapshot();
         snapshot.status.tracking = TrackingState::Compared {
             upstream: "refs/remotes/origin/main".into(),
             ahead,
