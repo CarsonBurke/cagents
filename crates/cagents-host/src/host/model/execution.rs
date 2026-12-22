@@ -2515,6 +2515,20 @@ impl Registry {
         Ok(read_agent_run(&self.db, id)?)
     }
 
+    /// The run, or `None` when there is no record of it any more.
+    pub(crate) fn find_agent_run(&self, id: RunId) -> Result<Option<Run>, String> {
+        self.db
+            .query_row(
+                "SELECT record FROM agent_runs WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .map(|record| decode(&record))
+            .transpose()
+    }
+
     pub(crate) fn agent(&self, id: AgentId) -> Result<Agent, String> {
         Ok(read_agent(&self.db, id)?)
     }

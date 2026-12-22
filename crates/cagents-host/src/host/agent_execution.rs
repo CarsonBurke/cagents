@@ -3,7 +3,7 @@
 //! RunId rather than consulting whichever turn happens to be current.
 use super::{
     control_gate::OwnedShared,
-    model::Registry,
+    model::{Registry, Selection},
     state::{ClientId, HostState, SharedHost},
 };
 use crate::{
@@ -40,7 +40,7 @@ pub(in crate::host) mod settings;
 pub(super) use resume::{resume_after_boot, stage_stopped_login_prompt};
 pub(super) mod terminals;
 mod transcript;
-pub(super) use transcript::Rollouts;
+pub(super) use transcript::{Rollouts, last_reply};
 pub(super) mod working_directory;
 #[cfg(target_os = "linux")]
 pub(in crate::host) use ownership::claims_deferred_interaction;
@@ -1209,47 +1209,96 @@ fn interrupt_ahead(
         _ => None,
     };
     match target {
+        // The follow-up takes over from the turn it interrupts, even one a
+        // confirmed update stops too.
         FollowUpInterrupt::Run(run) => {
-            if withdraw_undelivered(host, &mut dispatch, Some(run))? {
-                return Ok(());
-            }
-            // The follow-up takes over from the turn it interrupts, even one
-            // a confirmed update stops too.
-            let forgone = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .forgo_update_continuations(agent, now())?;
-            if forgone.ended {
-                announce(host, &registry);
-            }
-            // A dispatcher that claimed the run to carry on the update's
-            // stopped turn sends nothing now, so there is nothing to stop.
-            let settled = || -> Result<bool, String> {
-                Ok(forgone.ended
-                    || registry
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .agent_run_continuation_forgone(run)?)
-            };
-            let Some(handle) = handle else {
-                return if settled()? {
-                    Ok(())
-                } else {
-                    Err(
-                        "The agent's provider is not running, so there was nothing to interrupt"
-                            .into(),
-                    )
-                };
-            };
-            match handle.interrupt_run(run) {
-                Err(error) if error == chat::runtime::RUN_NO_LONGER_ACTIVE && settled()? => Ok(()),
-                interrupted => interrupted,
-            }
+            interrupt_run(host, &registry, &mut dispatch, handle, &record, run, false)
         }
         FollowUpInterrupt::Interactive(turn) => match handle {
             Some(handle) => handle.interrupt_interactive_turn(&turn),
             None => Ok(()),
         },
+    }
+}
+
+/// Stops `run` of `agent`, even where its prompt was not sent yet, or an
+/// update stopped its turn and the daemon would carry it on. Requires the
+/// agent's gate, whose value `dispatch` is.
+fn interrupt_run(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    dispatch: &mut Option<Undelivered>,
+    handle: Option<chat::runtime::Handle>,
+    agent: &Agent,
+    run: RunId,
+    including_subagents: bool,
+) -> Result<(), String> {
+    if withdraw_undelivered(host, dispatch, Some(run))? {
+        return Ok(());
+    }
+    let forgone = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .forgo_update_continuations(agent.id, now())?;
+    if forgone.ended {
+        announce(host, registry);
+    }
+    // A dispatcher that claimed the run to carry on the update's stopped turn
+    // sends nothing now, so there is nothing to stop.
+    let settled = || -> Result<bool, String> {
+        Ok(forgone.ended
+            || registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agent_run_continuation_forgone(run)?)
+    };
+    let Some(handle) = handle else {
+        return if settled()? {
+            Ok(())
+        } else {
+            Err("The agent's provider is not running, so there was nothing to interrupt".into())
+        };
+    };
+    match handle.interrupt_owned(Some(run), including_subagents) {
+        Err(error) if error == chat::runtime::RUN_NO_LONGER_ACTIVE && settled()? => Ok(()),
+        interrupted => interrupted,
+    }
+}
+
+/// Stops, for the person, what an agent the daemon started for them does:
+/// `run` with the subagents it started, or, once that ended, what its
+/// conversation went on with by itself. Leaves a conversation alone that they
+/// took over after the run, as what it does then is what they told it.
+pub(super) fn stop_work(host: &SharedHost, agent: AgentId, run: RunId) -> Result<(), String> {
+    let gate = agent_gate(host, agent);
+    let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry(host)?;
+    let (record, run, interactive) = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            store.agent(agent)?,
+            store.agent_run(run)?,
+            store.agent_is_interactive(agent)?,
+        )
+    };
+    let handle = match &record.session {
+        Some(HostedSession::Chat(session)) => live_chat(host, session),
+        _ => None,
+    };
+    if !run.state.is_terminal() {
+        return interrupt_run(
+            host,
+            &registry,
+            &mut dispatch,
+            handle,
+            &record,
+            run.id,
+            true,
+        );
+    }
+    match handle.filter(|handle| !interactive && !handle.is_idle()) {
+        Some(handle) => handle.interrupt_owned(None, true),
+        None => Ok(()),
     }
 }
 
@@ -1698,7 +1747,7 @@ fn dispatch(
                 .into(),
         ));
     }
-    let request = registry
+    let mut request = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .agent_request(accepted.run.id)
@@ -2006,6 +2055,17 @@ fn dispatch(
             .map_err(before)?;
         }
     }
+    let attachments = super::candidates::runs::complete_prompt(
+        host,
+        &accepted.agent.origin,
+        &mut request,
+        || {
+            handle
+                .snapshot(None)
+                .map(|snapshot| snapshot.skills.clone())
+        },
+    )
+    .map_err(before)?;
     // Once command submission begins an absent acknowledgement is ambiguous.
     // Only the adapter's exact correlated result may declare success.
     #[cfg(test)]
@@ -2039,7 +2099,7 @@ fn dispatch(
                 run,
                 Command::Prompt {
                     text: request.prompt,
-                    attachments: Vec::new(),
+                    attachments,
                     mode: PromptMode::Send,
                 },
             )
@@ -2301,6 +2361,7 @@ pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
     super::automations::wake(host);
     // A run that ended may let the prompt waiting behind it start.
     mailbox::wake(host);
+    super::candidates::runs::runner::wake(host);
 }
 
 pub(super) fn retired(host: &SharedHost, session: &chat::Session) -> Result<(), String> {

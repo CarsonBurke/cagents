@@ -1,6 +1,6 @@
 //! Lock-independent handles for daemon background services and runtime
 //! subsystems (`work`, `candidates`, `schedules`, `automations`,
-//! `prompt_answering`, `merge_automations`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
+//! `prompt_answering`, `merge_automations`, `candidate_runs`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
 //! `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
 //! `channel_titles`, `workspace_registry`, `execution_registry`, `mailbox`,
 //! `mailbox_seal`, and `notifications`).
@@ -27,6 +27,7 @@ struct Inner {
     automations: Option<super::super::automations::Handle>,
     prompt_answering: Option<super::super::automations::prompts::Handle>,
     merge_automations: Option<super::super::automations::merges::Handle>,
+    candidate_runs: Option<super::super::candidates::runs::runner::Handle>,
     merged_worktree_notices: Option<super::super::work::merged_notices::Handle>,
     browser_cdp: Option<Arc<super::super::browser_cdp::Bridge>>,
     mobile_relay: Option<super::super::notifications::mobile_relay::Handle>,
@@ -54,6 +55,7 @@ impl Default for Inner {
             automations: None,
             prompt_answering: None,
             merge_automations: None,
+            candidate_runs: None,
             merged_worktree_notices: None,
             browser_cdp: None,
             mobile_relay: None,
@@ -231,6 +233,36 @@ impl ServiceHandles {
         let mut inner = self.0.write().unwrap_or_else(PoisonError::into_inner);
         if inner.merge_automations.as_ref().is_some_and(matches) {
             inner.merge_automations = None;
+        }
+    }
+
+    pub(in crate::host) fn candidate_runs(
+        &self,
+    ) -> Option<super::super::candidates::runs::runner::Handle> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .candidate_runs
+            .clone()
+    }
+
+    pub(in crate::host) fn set_candidate_runs(
+        &self,
+        handle: Option<super::super::candidates::runs::runner::Handle>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .candidate_runs = handle;
+    }
+
+    pub(in crate::host) fn clear_candidate_runs_if(
+        &self,
+        matches: impl FnOnce(&super::super::candidates::runs::runner::Handle) -> bool,
+    ) {
+        let mut inner = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if inner.candidate_runs.as_ref().is_some_and(matches) {
+            inner.candidate_runs = None;
         }
     }
 

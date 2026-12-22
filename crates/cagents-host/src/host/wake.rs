@@ -34,6 +34,16 @@ impl Wake {
         (!state.stopped).then_some(state.generation)
     }
 
+    /// Lets `time` pass, whatever wakes it meanwhile. False once stopped.
+    pub(super) fn rest(&self, time: Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, time, |state| !state.stopped)
+            .unwrap_or_else(|p| p.into_inner());
+        !state.stopped
+    }
+
     /// Waits for a wake after `observed`, or `timeout`. False once stopped.
     pub(super) fn wait(&self, observed: u64, timeout: Option<Duration>) -> bool {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());

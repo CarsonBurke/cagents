@@ -37,9 +37,7 @@ use crate::{
     workspace_model::ModelEdit,
 };
 
-use super::{
-    agent_execution, client, control_gate, model::Registry, state::SharedHost, workspace,
-};
+use super::{agent_execution, client, control_gate, model::Registry, state::SharedHost, workspace};
 
 #[derive(Clone)]
 pub(super) struct Handle(Arc<Inner>);

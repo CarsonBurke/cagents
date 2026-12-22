@@ -64,7 +64,7 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UpdateSuspension,
+    AgentRunUpdateRisk, EARLIER_MESSAGES, Selection, UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};

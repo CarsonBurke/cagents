@@ -753,6 +753,7 @@ fn changed_for_instance(
             | Update::PromptAvailable
     ) {
         super::automations::prompts::wake(&host);
+        super::candidates::runs::runner::wake(&host);
     }
     if matches!(
         &update,

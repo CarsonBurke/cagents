@@ -33,7 +33,7 @@ const MAX_LIST_BYTES: usize = 4 * 1024 * 1024;
 /// How much of a run's prompt is shown, in characters.
 const MAX_SHOWN_PROMPT: usize = 4 * 1024;
 
-const TAKEN_BACK: &str = "Stopped before it started";
+pub(super) const TAKEN_BACK: &str = "Stopped before it started";
 
 /// Nobody has the part, and nobody is being started for it.
 const UNSTARTED: &str =

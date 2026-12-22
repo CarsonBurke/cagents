@@ -15,7 +15,7 @@ use crate::{
             Delegation, Entry as DirectoryEntry, Member, Owner, Relation, Scope,
             Surface as DirectorySurface,
         },
-        transcript::{Builder, Entry, MAX_LIMIT, Page, Query, matches_cursor},
+        transcript::{Builder, Content, Entry, MAX_LIMIT, Page, Query, matches_cursor},
     },
     chat::{
         self, Item, ItemContent, Launch,
@@ -122,6 +122,30 @@ pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
     };
     let (_, (mut entries, _)) = source.page(rollouts, &query, |_| None).ok()?;
     entries.pop().map(|entry| entry.id)
+}
+
+/// What the agent said last, read from the end of its saved history. `None`
+/// when that can't be read, or it said nothing in a while.
+pub(in crate::host) fn last_reply(host: &SharedHost, id: TerminalId) -> Option<String> {
+    let source = source(host, id, true, None).ok()?;
+    let query = Query {
+        session: id.to_string(),
+        before: None,
+        limit: 8,
+        tools: false,
+        full: true,
+    };
+    let (_, (entries, _)) = source.page(host.rollouts(), &query, |_| None).ok()?;
+    entries
+        .into_iter()
+        .rev()
+        .find_map(|entry| match entry.content {
+            Content::Assistant {
+                text,
+                commentary: false,
+            } => Some(text.text),
+            _ => None,
+        })
 }
 
 type Entries = (Vec<Entry>, Option<String>);

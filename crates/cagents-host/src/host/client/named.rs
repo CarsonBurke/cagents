@@ -6,13 +6,14 @@ use crate::terminal_ipc::named::{
     AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
     AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
     AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
-    CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
-    ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
-    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, MobileSessions,
-    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
-    PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
-    TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
+    CandidateRevision, CandidateRun, CandidateRunReply, CandidateSteward, CandidateStewardReply,
+    ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren,
+    ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply,
+    MobileSessions, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
+    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
+    WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -525,6 +526,23 @@ fn dispatch(
             };
             let records = candidates.process_items(host, request.authority, request.request)?;
             reply::<CandidateItems>(frame, proof, CandidateItemsReply(records), Vec::new())
+        }
+        Some(CandidateRun::CAPABILITY) => {
+            use crate::candidates::runs::RunRequest;
+            let mut request = payload::<CandidateRun>(frame)?;
+            if request.authority.presenter().is_none()
+                && let Some(presenter) = host.client_standing().presenter(client_id)
+            {
+                request.authority.presented_by(presenter);
+            }
+            let candidates = match &request.request {
+                RunRequest::List => candidate_reader(host, client_id)?,
+                RunRequest::Start(_) | RunRequest::Stop { .. } | RunRequest::PutAway { .. } => {
+                    candidate_writer(host, client_id, &request.authority)?
+                }
+            };
+            let response = candidates.process_run(host, request.authority, request.request)?;
+            reply::<CandidateRun>(frame, proof, CandidateRunReply(response), Vec::new())
         }
         Some(TerminalHookActivity::CAPABILITY) => {
             use crate::agent_execution::{Operation, mailbox::Hook};

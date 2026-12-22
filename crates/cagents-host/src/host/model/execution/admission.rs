@@ -316,7 +316,8 @@ impl Registry {
                     Origin::Child { parent } => Some(*parent),
                     _ => None,
                 };
-                let placement = place_new_agent(tx, spec, selection.title, &request.prompt, creator)?;
+                let placement =
+                    place_new_agent(tx, spec, selection.title, &request.prompt, creator)?;
                 let mut spec = spec.clone();
                 if matches!(spec.target.placement, Some(Placement::Worktree { .. })) {
                     spec.target.placement = Some(placement.clone());

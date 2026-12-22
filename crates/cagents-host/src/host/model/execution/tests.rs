@@ -5951,7 +5951,13 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     assert!(refuse.contains(&format!("--acknowledge-interrupted {}", interrupted.id)));
 
     let submit = |registry: &mut Registry, origin: &Origin, acknowledges| {
-        registry.submit_agent_with_spec(origin, &request, Selection::default(), Some(acknowledges), 16)
+        registry.submit_agent_with_spec(
+            origin,
+            &request,
+            Selection::default(),
+            Some(acknowledges),
+            16,
+        )
     };
     let foreign = capacity_child_origin(&mut registry);
     assert!(
@@ -6057,7 +6063,13 @@ fn an_old_acknowledgment_cannot_clear_a_new_interruption() {
 
     let follow_up = follow_up(first.agent.id, "continue");
     let continue_run = |registry: &mut Registry, request: &Submit, interrupted| {
-        registry.submit_agent_with_spec(&Origin::User, request, Selection::default(), Some(interrupted), 13)
+        registry.submit_agent_with_spec(
+            &Origin::User,
+            request,
+            Selection::default(),
+            Some(interrupted),
+            13,
+        )
     };
     let second = continue_run(&mut registry, &follow_up, first.run.id).unwrap();
     assert!(registry.claim_agent_dispatch(&second, 14).unwrap());

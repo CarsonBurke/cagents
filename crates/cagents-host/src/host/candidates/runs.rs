@@ -3,6 +3,7 @@
 //! conversations are started and followed by the [`runner`].
 
 mod message;
+mod progress;
 pub(in crate::host) mod runner;
 mod words;
 
@@ -14,12 +15,17 @@ use std::{
 use uuid::Uuid;
 
 use crate::{
-    agent_execution::{Authority, Destination, MAX_PROMPT_BYTES, Spec, Submit, Surface, Target},
+    agent_execution::{
+        Authority, Destination, MAX_PROMPT_BYTES, Origin, Spec, Submit, Surface, Target,
+    },
     candidates::{
         items::{Comment, ItemRef},
         runs::{Launch, MAX_ITEMS, Makers, Run, RunRequest, RunResponse, Start, assign},
     },
-    chat::{Attachment, attachable_size, attachment_assets},
+    chat::{
+        Attachment, Skill, attachable_size, attachment_assets,
+        compose::{from_leading_skill, invocations},
+    },
     github_identity::PullRequestKey,
     host::{agent_execution, state::SharedHost},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
@@ -477,6 +483,33 @@ fn spec(launch: &Launch, repository: &Path, directory: &Path) -> Spec {
 
 fn run_key(run: Uuid, part: PartId) -> String {
     format!("{RUN_KEY}{run}:{part}")
+}
+
+/// Completes `request` just before its agent is sent it, when that is what a
+/// part becomes: spells the skills it names as the provider does, which can't
+/// be known before the provider runs, and returns what is attached.
+pub(in crate::host) fn complete_prompt(
+    host: &SharedHost,
+    origin: &Origin,
+    request: &mut Submit,
+    skills: impl FnOnce() -> Option<Vec<Skill>>,
+) -> Result<Vec<Attachment>, String> {
+    let run = request
+        .idempotency_key
+        .strip_prefix(RUN_KEY)
+        .and_then(|key| Uuid::parse_str(key.split_once(':')?.0).ok())
+        .filter(|_| *origin == Origin::User);
+    let Some(run) = run else {
+        return Ok(Vec::new());
+    };
+    let candidates = host.services().candidates();
+    let candidates = candidates.ok_or("Its run can't be read, so nothing was sent")?;
+    let attachments = candidates.store().run_attachments(run)?;
+    if let Some(skills) = skills() {
+        let prompt = from_leading_skill(&request.prompt, &skills);
+        request.prompt = invocations(prompt, &skills).into_owned();
+    }
+    Ok(attachments)
 }
 
 #[cfg(test)]
