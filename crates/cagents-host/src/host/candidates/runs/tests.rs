@@ -1,0 +1,495 @@
+use std::path::PathBuf;
+
+use super::*;
+use crate::{
+    agent::Provider,
+    candidates::runs::{ItemState, PartState},
+    host::{
+        agent_execution::tests::{eventually, fixture, isolated},
+        candidates::run_store::TAKEN_BACK,
+    },
+};
+
+fn item(branch: &str) -> ItemRef {
+    ItemRef {
+        project: "/app/.git".into(),
+        key: ItemKey::Branch(branch.into()),
+        pull_request: None,
+    }
+}
+
+fn request(prompt: &str, items: &[ItemRef]) -> Start {
+    Start {
+        id: Uuid::new_v4(),
+        prompt: prompt.into(),
+        attachments: Vec::new(),
+        items: items.to_vec(),
+        each: true,
+        fresh: true,
+        launch: Launch {
+            provider: Provider::Claude,
+            account: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+        },
+    }
+}
+
+/// A board with one project, whose items are given by their branch, folder
+/// and pull request.
+fn board(items: &[(&str, Option<&str>, Option<u64>)]) -> Board {
+    let items: Vec<_> = items
+        .iter()
+        .map(|(branch, folder, pull_request)| {
+            serde_json::json!({
+                "project": "/app/.git",
+                "project_name": "app",
+                "key": {"branch": branch},
+                "branch": branch,
+                "worktree": folder.map(|path| serde_json::json!({
+                    "path": path,
+                    "primary": path == "/app",
+                    "locked": false,
+                    "created_at_unix_ms": null
+                })),
+                "head": {"oid": "local", "committed_at_unix_ms": null},
+                "comparison": null,
+                "dirty": null,
+                "pull_request": pull_request.map(|number| serde_json::json!({
+                    "number": number,
+                    "title": format!("Change {number}"),
+                    "url": format!("https://github.com/me/app/pull/{number}"),
+                    "state": "open",
+                    "draft": false,
+                    "head_oid": "pushed",
+                    "contains_local_head": true,
+                    "checks": null,
+                    "review": null,
+                    "updated_at": ""
+                })),
+                "linear": null,
+                "sessions": [],
+                "last_activity": null,
+                "error": null,
+                "column": "active",
+                "derived": "active",
+                "pinned": false
+            })
+        })
+        .collect();
+    serde_json::from_value(serde_json::json!({
+        "generated_at_unix_ms": 1,
+        "stale_after_days": 7,
+        "projects": [{
+            "repository": "/app/.git",
+            "name": "app",
+            "root": "/app",
+            "base": "origin/main",
+            "scanned_at_unix_ms": 1,
+            "scan_error": null,
+            "forge": "not_git_hub"
+        }],
+        "items": items,
+        "linear_unavailable": null
+    }))
+    .unwrap()
+}
+
+fn planned(board: &Board, start: &Start) -> Result<Vec<NewPart>, String> {
+    let found = Shown::of(board).find_all(&start.items);
+    plan(start, found, &Makers::default())
+}
+
+/// The folder each part starts in, what it is called and what its agent is
+/// told after the prompt, or why it doesn't start.
+fn told(parts: &[NewPart]) -> Vec<String> {
+    parts
+        .iter()
+        .map(|part| match &part.opening {
+            Ok((opening, list)) => format!(
+                "{} [{}] {}",
+                opening.directory.display(),
+                opening.title.as_deref().unwrap_or_default(),
+                list.replace('\n', " ")
+            ),
+            Err(reason) => reason.clone(),
+        })
+        .collect()
+}
+
+#[test]
+fn each_item_goes_to_an_agent_where_its_work_is() {
+    let board = board(&[
+        ("fix", Some("/app/fix"), Some(7)),
+        ("tidy", None, None),
+        ("main", Some("/app"), None),
+    ]);
+    let by_url = ItemRef {
+        pull_request: Some("https://GitHub.com/me/app/pull/7".into()),
+        ..item("gone")
+    };
+    let unknown = ItemRef {
+        pull_request: Some("https://github.com/me/app/pull/9".into()),
+        ..item("theirs")
+    };
+    let elsewhere = ItemRef {
+        project: "/other/.git".into(),
+        ..item("fix")
+    };
+    let asked = [
+        item("tidy"),
+        item("fix"),
+        by_url,
+        unknown,
+        elsewhere,
+        item("gone"),
+    ];
+    let mut start = request("/check", &asked);
+    let parts = planned(&board, &start).unwrap();
+    assert_eq!(
+        told(&parts),
+        [
+            "/app [check, tidy] - Branch tidy",
+            "/app/fix [check, Change 7] - https://github.com/me/app/pull/7, \
+             checked out in /app/fix",
+            "/app [check, #9] - https://github.com/me/app/pull/9",
+            "Open its project to run a prompt on it",
+            "This branch is no longer there",
+        ],
+        "the pull request was asked for twice"
+    );
+    let (opening, _) = parts[1].opening.as_ref().unwrap();
+    assert_eq!(
+        opening.items,
+        [AtStart {
+            folder: Some("/app/fix".into()),
+            linked: true,
+            head: Some("pushed".into()),
+        }]
+    );
+
+    start.each = false;
+    let parts = planned(&board, &start).unwrap();
+    assert_eq!(
+        told(&parts)[0],
+        "/app [check, 3 candidates] - Branch tidy \
+         - https://github.com/me/app/pull/7, checked out in /app/fix \
+         - https://github.com/me/app/pull/9"
+    );
+    assert_eq!(parts.len(), 3);
+}
+
+#[test]
+fn a_run_nobody_could_do_is_refused() {
+    let board = board(&[("fix", None, None)]);
+    let refused = |start: &Start| planned(&board, start).err().unwrap();
+    assert_eq!(
+        refused(&request("/check", &[item("gone")])),
+        "This branch is no longer there"
+    );
+    assert_eq!(
+        refused(&request("/check", &[item("gone"), item("old")])),
+        "No agent can be given any of these. This branch is no longer there"
+    );
+    assert_eq!(refused(&request(" ", &[item("fix")])), "Say what to do");
+    for (start, reason) in [
+        (request("/check", &[]), "Choose at least one candidate"),
+        (
+            request("/check", &vec![item("fix"); MAX_ITEMS + 1]),
+            "Choose at most 200 candidates at once",
+        ),
+    ] {
+        assert_eq!(check(&start), Err(reason.into()));
+    }
+    assert_eq!(check(&request("/check", &[item("fix")])), Ok(()));
+}
+
+/// A daemon with a project, a fake Claude and the candidates.
+fn daemon() -> (SharedHost, Handle, PathBuf) {
+    let (host, _, registry) = fixture();
+    let root = registry.parent().unwrap().to_owned();
+    let handle = Handle::at(&root.join("candidates.sqlite3")).unwrap();
+    host.services().set_candidates(Some(handle.clone()));
+    (host, handle, root)
+}
+
+/// Saves a run with a part for each of `items`.
+fn save(handle: &Handle, root: &Path, prompt: &str, items: &[ItemRef]) -> Uuid {
+    let start = request(prompt, items);
+    let parts: Vec<_> = items
+        .iter()
+        .map(|item| {
+            let entry = message::Entry {
+                item,
+                folder: None,
+                head: None,
+                comments: &[],
+            };
+            let opening = Opening {
+                repository: root.join("project"),
+                directory: root.join("project"),
+                title: Some("Check the fix".into()),
+                items: vec![AtStart::default()],
+            };
+            NewPart {
+                items: vec![(item.clone(), Vec::new())],
+                opening: Ok((opening, message::list(&[entry]))),
+            }
+        })
+        .collect();
+    handle.store().save_run(&start, 1, &parts).unwrap();
+    start.id
+}
+
+fn read(handle: &Handle, run: Uuid) -> Run {
+    handle.store().saved_run(run).unwrap().unwrap().1
+}
+
+fn until_over(handle: &Handle, run: Uuid) -> Run {
+    eventually(|| read(handle, run).is_over(), "the run was never over");
+    read(handle, run)
+}
+
+fn lines(path: &Path) -> usize {
+    std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+}
+
+#[test]
+fn a_run_starts_an_agent_for_each_part_once_and_keeps_what_it_said() {
+    if isolated(
+        "host::candidates::runs::tests::a_run_starts_an_agent_for_each_part_once_and_keeps_what_it_said",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, handle, root) = daemon();
+    std::fs::write(root.join("capture-user-frames"), "").unwrap();
+    let run = save(&handle, &root, "Check this", &[item("fix"), item("tidy")]);
+    let watching = runner::start(&host).unwrap();
+    let over = until_over(&handle, run);
+    for part in &over.parts {
+        assert!(matches!(part.state, PartState::Done { .. }), "{part:?}");
+        let ItemState::Back {
+            words: Some(words), ..
+        } = &part.items[0].state
+        else {
+            panic!("{part:?}");
+        };
+        assert!(words.starts_with("SERVICE_RESULT"), "{words}");
+        let conversation = part.conversation.as_ref().unwrap();
+        assert!(conversation.session.is_some() && conversation.agent.is_some());
+    }
+    let told = std::fs::read_to_string(root.join("user-frames")).unwrap();
+    for branch in ["fix", "tidy"] {
+        let message = format!(r"Check this\n\n- Branch {branch}");
+        assert_eq!(told.matches(&message).count(), 1, "{told}");
+    }
+
+    // The next daemon has nothing left to do of it.
+    drop(watching);
+    let watching = runner::start(&host).unwrap();
+    let next = save(&handle, &root, "Check again", &[item("fix")]);
+    runner::runs_changed(&host);
+    until_over(&handle, next);
+    assert_eq!(read(&handle, run), over);
+    assert_eq!(lines(&root.join("spawns")), 3);
+    drop(watching);
+}
+
+#[test]
+fn an_agent_accepted_just_before_the_daemon_stopped_is_not_started_again() {
+    if isolated(
+        "host::candidates::runs::tests::an_agent_accepted_just_before_the_daemon_stopped_is_not_started_again",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, handle, root) = daemon();
+    let run = save(&handle, &root, "Check this", &[item("fix"), item("tidy")]);
+    let parts = handle.store().open_parts().unwrap();
+    // The daemon stopped before it asked for one agent, and before it saved
+    // that it had asked for the other.
+    for part in &parts {
+        assert!(handle.store().claim_part(part.id).unwrap());
+        assert!(!handle.store().claim_part(part.id).unwrap());
+    }
+    let (start, list) = handle.store().part_request(parts[1].id).unwrap();
+    let submit = submission(&start, &parts[1].opening, &list, run_key(run, parts[1].id));
+    let accepted = agent_execution::submit(&host, &Authority::default(), &submit).unwrap();
+
+    let watching = runner::start(&host).unwrap();
+    let over = until_over(&handle, run);
+    drop(watching);
+    let agents: Vec<_> = over
+        .parts
+        .iter()
+        .map(|part| part.conversation.as_ref().unwrap().agent.unwrap())
+        .collect();
+    assert_eq!(agents[1], accepted.agent.id);
+    assert_ne!(agents[0], agents[1]);
+    assert_eq!(lines(&root.join("spawns")), 2);
+    assert_eq!(lines(&root.join("prompts")), 2);
+}
+
+#[test]
+fn stopping_a_run_interrupts_its_agent_and_takes_back_what_waited() {
+    if isolated(
+        "host::candidates::runs::tests::stopping_a_run_interrupts_its_agent_and_takes_back_what_waited",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, handle, root) = daemon();
+    let _watching = runner::start(&host).unwrap();
+    let first = save(&handle, &root, "HOLD_UNTIL_INTERRUPT", &[item("fix")]);
+    let second = save(&handle, &root, "Check this", &[item("fix")]);
+    runner::runs_changed(&host);
+    eventually(
+        || read(&handle, first).parts[0].state == PartState::Working,
+        "the first agent never worked",
+    );
+    eventually(
+        || {
+            read(&handle, second).parts[0].state
+                == PartState::Waiting {
+                    reason: Some("An agent is still at work on it".into()),
+                }
+        },
+        "two agents would be on one item",
+    );
+    let person = Authority::default;
+    let put_away = |id| handle.process_run(&host, person(), RunRequest::PutAway { id });
+    assert!(put_away(first).is_err());
+    let stop = |id| handle.process_run(&host, person(), RunRequest::Stop { id });
+    let RunResponse::Run(stopped) = stop(second).unwrap() else {
+        panic!("a stop is answered with the run");
+    };
+    assert_eq!(
+        stopped.parts[0].state,
+        PartState::NotStarted {
+            reason: TAKEN_BACK.into()
+        }
+    );
+    stop(first).unwrap();
+    let over = until_over(&handle, first);
+    assert!(
+        matches!(over.parts[0].state, PartState::Stopped { .. }),
+        "{over:?}"
+    );
+    assert_eq!(over.parts[0].items[0].state, ItemState::Unfinished);
+    assert_eq!(lines(&root.join("spawns")), 1);
+
+    put_away(first).unwrap();
+    let RunResponse::Runs(runs) = handle
+        .process_run(&host, person(), RunRequest::List)
+        .unwrap()
+    else {
+        panic!("a list is answered with runs");
+    };
+    assert_eq!(runs.iter().map(|run| run.id).collect::<Vec<_>>(), [second]);
+}
+
+#[test]
+fn an_agent_gets_what_is_attached_and_its_own_name_for_a_skill() {
+    if isolated(
+        "host::candidates::runs::tests::an_agent_gets_what_is_attached_and_its_own_name_for_a_skill",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, handle, root) = daemon();
+    let mut start = request("/steward-pr", &[item("fix")]);
+    start.attachments = vec![Attachment::file(root.join("notes.txt"))];
+    let opening = Opening {
+        repository: root.join("project"),
+        directory: root.join("project"),
+        title: None,
+        items: vec![AtStart::default()],
+    };
+    let part = NewPart {
+        items: vec![(item("fix"), Vec::new())],
+        opening: Ok((opening.clone(), "- Branch fix".into())),
+    };
+    handle.store().save_run(&start, 1, &[part]).unwrap();
+    let id = handle.store().open_parts().unwrap()[0].id;
+    let submit = submission(&start, &opening, "- Branch fix", run_key(start.id, id));
+    let skills = || {
+        Some(vec![Skill {
+            name: "steward-pr".into(),
+            description: String::new(),
+            invocation: "$steward-pr".into(),
+        }])
+    };
+
+    let mut sent = submit.clone();
+    let attached = complete_prompt(&host, &Origin::User, &mut sent, skills).unwrap();
+    assert_eq!(attached, start.attachments);
+    assert_eq!(sent.prompt, "$steward-pr\n\n- Branch fix");
+
+    let mut other = Submit {
+        idempotency_key: "something else".into(),
+        ..submit.clone()
+    };
+    let attached = complete_prompt(&host, &Origin::User, &mut other, skills).unwrap();
+    assert!(attached.is_empty());
+    assert_eq!(other.prompt, submit.prompt);
+}
+
+#[test]
+fn a_comment_waits_again_when_nobody_got_its_item() {
+    let directory = tempfile::tempdir().unwrap();
+    let handle = Handle::at(&directory.path().join("candidates.sqlite3")).unwrap();
+    let fix = item("fix");
+    let subject = items::subject(&fix).unwrap();
+    let merged = Default::default();
+    let comment = Comment {
+        id: Uuid::new_v4(),
+        at_unix_ms: 1,
+        text: "Rename the flag".into(),
+        place: None,
+        given: None,
+    };
+    let mut store = handle.store();
+    store.keep_comment(&subject, &merged, &comment).unwrap();
+    let start = request("/check", &[fix.clone()]);
+    let opening = Opening {
+        repository: "/app/.git".into(),
+        directory: "/app".into(),
+        title: None,
+        items: vec![AtStart::default()],
+    };
+    let part = NewPart {
+        items: vec![(fix, vec![comment.id])],
+        opening: Ok((opening, "- Branch fix".into())),
+    };
+    let run = store.save_run(&start, 2, &[part]).unwrap();
+    assert_eq!(repeated(&store, &start).unwrap(), Some(run));
+    let other = Start {
+        prompt: "/other".into(),
+        ..start.clone()
+    };
+    assert!(repeated(&store, &other).is_err());
+    let given = |store: &Store| {
+        let record = store.item_record(&subject, &merged).unwrap();
+        record.comments[0].given.map(|given| given.run)
+    };
+    assert_eq!(given(&store), Some(start.id));
+
+    // One that was stopped while it was about to be told why it waits stays
+    // stopped.
+    let mut open = store.open_parts().unwrap().remove(0);
+    store.stop_run(start.id).unwrap();
+    assert_eq!(given(&store), None);
+    open.part.set_state(PartState::Waiting {
+        reason: Some("An agent is still at work on it".into()),
+    });
+    store.update_part(&open, None).unwrap();
+    let (_, run) = store.saved_run(start.id).unwrap().unwrap();
+    assert!(run.is_over(), "{run:?}");
+    assert!(!store.claim_part(open.id).unwrap());
+}
