@@ -679,19 +679,17 @@ impl Cagents {
         label: &str,
     ) -> Element<'a, Message> {
         let id = account.id.clone();
-        crate::interaction::tooltip(
-            crate::ui_controls::field::checkbox(included)
-                .label(label.to_owned())
-                .width(Length::Fill)
-                .on_toggle(move |included| {
-                    Message::AccountUi(Action::PreviewRow {
-                        id: id.clone(),
-                        key: key.clone(),
-                        included,
-                    })
-                }),
-            format!("Show {label} in the status bar"),
-        )
+        crate::ui_controls::field::checkbox(included)
+            .label(label.to_owned())
+            .width(Length::Fill)
+            .on_toggle(move |included| {
+                Message::AccountUi(Action::PreviewRow {
+                    id: id.clone(),
+                    key: key.clone(),
+                    included,
+                })
+            })
+            .tip(format!("Show {label} in the status bar"))
     }
 
     pub(super) fn account_header<'a>(

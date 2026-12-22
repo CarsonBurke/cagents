@@ -6,7 +6,7 @@ use cosmic::iced::{
     window,
 };
 use iced_accessibility::accesskit::{NodeId, TreeId};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const WINDOW: Size = Size::new(400.0, 200.0);
 
@@ -127,6 +127,15 @@ impl Bench {
         self.tree.state.downcast_ref::<State>().focus.held()
     }
 
+    /// Where the pointer is, as the next frame is drawn.
+    fn pointer(&mut self) -> Pointer {
+        self.send(Event::Window(
+            window::Event::RedrawRequested(Instant::now()),
+        ));
+        let state = self.tree.state.downcast_ref::<State>();
+        state.motion.drawn().expect("it was drawn").pointer
+    }
+
     /// What assistive technology is told.
     fn announced(&self) -> Node {
         let tree =
@@ -208,7 +217,15 @@ fn a_tap_toggles_and_one_the_system_takes_back_does_not() {
     let pressed = || Event::Touch(touch::Event::FingerPressed { id, position });
     let lifted = || Event::Touch(touch::Event::FingerLifted { id, position });
     assert!(bench.send(pressed()).captured);
+    assert_eq!(bench.pointer(), Pointer::Down);
     assert_eq!(bench.send(lifted()).toggled, [true]);
+    assert_eq!(
+        bench.pointer(),
+        Pointer::Away,
+        "a lifted finger hovers nothing"
+    );
+    bench.point(position);
+    assert_eq!(bench.pointer(), Pointer::Over, "the mouse does");
     bench.send(pressed());
     bench.send(Event::Touch(touch::Event::FingerLost { id, position }));
     assert_eq!(bench.send(lifted()), IGNORED);
@@ -425,4 +442,13 @@ fn a_frame_is_asked_for_only_while_something_changes() {
     let center = bench.center();
     bench.cursor = mouse::Cursor::Available(center);
     assert!(asks(&mut bench, moved(center)), "the pointer reached it");
+    let frame = |after| Event::Window(window::Event::RedrawRequested(start + after));
+    let shown = 2 * crate::interaction::HOVER_DURATION;
+    assert_eq!(
+        asks(&mut bench, frame(Duration::ZERO)),
+        !cosmic::iced::core::animation::reduced_motion(),
+        "its mark comes up"
+    );
+    assert!(!asks(&mut bench, frame(shown)), "and is up");
+    assert!(!asks(&mut bench, frame(shown)));
 }

@@ -809,7 +809,13 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             .into(),
         );
     }
-    items.push(design::horizontal_rule());
+    // What follows the rows isn't one of them: the pointer rings none of it.
+    let mut items = vec![
+        crate::ui_controls::pointer_moves_focus(
+            widget::column::with_children(items).spacing(space::XXS),
+        ),
+        design::horizontal_rule(),
+    ];
     if codex {
         items.push(
             crate::ui_controls::field::checkbox(state.table.own_codex_config)
@@ -823,11 +829,9 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .into(),
     );
-    widget::container(crate::ui_controls::pointer_moves_focus(
-        widget::column::with_children(items).spacing(space::XXS),
-    ))
-    .width(300)
-    .into()
+    widget::container(widget::column::with_children(items).spacing(space::XXS))
+        .width(300)
+        .into()
 }
 
 /// What the add menu says about how new accounts relate to each other and to

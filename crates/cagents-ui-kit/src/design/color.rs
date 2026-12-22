@@ -494,8 +494,9 @@ const TILE_TINT_DISABLED: f32 = 0.07;
 /// whichever surface it lies on by the same step.
 ///
 /// A high-contrast theme asks for controls no one can miss, so its tint is
-/// raised to the 3:1 of a control's edge, and the hovered and pressed ones
-/// with it.
+/// raised until the tile stands off a list's current row, the surface it is
+/// hardest to tell from, by the 3:1 of a control's edge, and the hovered and
+/// pressed ones with it.
 pub fn tile_fill(theme: &Theme) -> Color {
     tile_tint(theme, TILE_TINT)
 }
@@ -519,7 +520,8 @@ fn tile_tint(theme: &Theme, share: f32) -> Color {
     if !theme.cosmic().is_high_contrast {
         return ink_tint(theme, share);
     }
-    let ground = base(theme);
+    let row = current_row_fill(theme, 0.0);
+    let ground = mix(base(theme), Color { a: 1.0, ..row }, row.a);
     let ink = theme.current_container().on.into();
     let (mut short, mut enough) = (0.0, 1.0);
     for _ in 0..10 {
@@ -1181,7 +1183,7 @@ mod tests {
                 ),
             ];
             let floor = if theme.cosmic().is_high_contrast {
-                2.5
+                CONTROL_CONTRAST
             } else {
                 1.2
             };
