@@ -445,6 +445,9 @@ fn a_run_answering_prompts_starts_though_others_hold_every_slot() {
     let answering = registry
         .create_automation(definition, 100, test_identity())
         .unwrap();
+    let answering = registry
+        .set_event_automation_enabled(answering.id, answering.revision, true, true, 150)
+        .unwrap();
     let mut claim = |now_ms| {
         registry
             .claim_automation(
