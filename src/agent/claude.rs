@@ -544,6 +544,27 @@ pub(crate) fn root_input(value: &serde_json::Value) -> bool {
     has_input
 }
 
+/// The content of a message the reader sent while a turn was under way, when
+/// `record` is one. Claude Code records a message it takes into the running
+/// turn only as a `queued_command` attachment, never as a `user` record.
+/// That includes one cagents delivered from another session, which looks no
+/// different here, as it doesn't among `user` records.
+pub fn queued_prompt(record: &serde_json::Value) -> Option<&serde_json::Value> {
+    let attachment = &record["attachment"];
+    let prompt = &attachment["prompt"];
+    (record["type"] == "attachment"
+        && attachment["type"] == "queued_command"
+        && attachment["commandMode"] == "prompt"
+        && attachment["origin"]["kind"] == "human"
+        && attachment["isMeta"] != true
+        && match prompt {
+            serde_json::Value::String(text) => !text.trim().is_empty(),
+            serde_json::Value::Array(blocks) => !blocks.is_empty(),
+            _ => false,
+        })
+    .then_some(prompt)
+}
+
 #[cfg(any(feature = "ui", feature = "host"))]
 /// `content` after the `Another Claude session sent a message:` line the
 /// harness introduces a peer's envelope with, where there is one.
