@@ -1,5 +1,0 @@
-{
-  "name": "cagents",
-  "version": "1.0.0",
-  "description": "Gives an agent in a cagents terminal the messages other cagents sessions send it. It does nothing outside cagents."
-}
