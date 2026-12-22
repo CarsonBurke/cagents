@@ -70,14 +70,17 @@ impl Devices {
     /// so nothing more reaches it once this returns, and has the links read
     /// again at the next look. Returns the decisions it will never be told.
     pub(super) fn links_changed(&self) -> Vec<PendingAnswer> {
-        self.state().links_read = false;
         let allowed = trust::allowed_devices(Purpose::Prompts).unwrap_or_else(|error| {
             // One of them may just have been stopped.
             tracing::warn!(%error, "cannot read this computer's device links; prompts on devices wait until it can");
             Vec::new()
         });
         self.relays.stop_but(&allowed);
-        self.forget_but(&allowed)
+        let untold = self.forget_but(&allowed);
+        // Last, so a look under way, whose device this may just have stopped,
+        // is followed by one that reads the links afresh.
+        self.state().links_read = false;
+        untold
     }
 
     /// How the connection to each device stands.

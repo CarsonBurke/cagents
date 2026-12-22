@@ -70,7 +70,8 @@ const STALLED: &str = "The automation's run stopped responding";
 const LOST: &str = "The automation's run could not be read";
 const TAKEN_OVER: &str = "You took over the automation's session";
 const NOT_ACCEPTING: &str = "The daemon stopped accepting work before it could answer";
-const UNHEARD: &str = "The device got the answer but never said whether it used it";
+const UNHEARD: &str =
+    "The connection was lost after the answer was sent, so it isn't known whether it was used";
 
 pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
     if host.services().automations().is_none() {
