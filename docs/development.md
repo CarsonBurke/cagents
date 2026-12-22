@@ -1122,9 +1122,15 @@ after its last reported run finished. During that hour it still checks the
 newest tips, reports failures, and bisects breakages. When the window opens,
 it uses the newest checked commit. Once a main fetch is due, the test pass
 yields after its current lane and saves completed results for that revision.
-The next tick checks main before resuming that pass. A release can request
-an exact commit's tests without waiting for the window and reuse its saved
-code results. It retries lanes with infrastructure or fixture-marker refusals.
+The next tick checks main before resuming that pass. Two hours after its first
+attempt to run a lane, the pass stops giving way: it joins the ordinary build
+queue and runs its remaining lanes in one tick, and an evidence build of a
+newer tip waits for it. Main is then checked again when the pass ends, so on a
+busy host a steady run of merges can't put off a test verdict all day, and a
+compile break waits at most one pass to be reported. A release that asks for
+another commit's tests meanwhile also waits for the pass to end. A release can request an
+exact commit's tests without waiting for the window and reuse its saved code
+results. It retries lanes with infrastructure or fixture-marker refusals.
 
 Each pass runs every lane's tests in the ordinary test profile on the
 sentinel's warm build directory:
@@ -1160,6 +1166,9 @@ counts consecutive deferrals for the same marker paths, devices and inodes
 across commits. It records the fourth such failure and names the stray marker
 as a possible cause in the issue. A recorded verdict or a change in the marker
 set starts a new count. Other outside-code stops preserve the count.
+
+An error that stops the watcher itself opens a separate issue, **Main Rust
+build sentinel: watcher error**. The next completed tick comments and closes it.
 
 Once the checks are done, the sentinel bisects any check failures and reports
 a test verdict still waiting to be sent. If the tip compiled, it then builds
@@ -1262,7 +1271,8 @@ that checkout and preserves `target/` and ignored files. A tracked change or
 an untracked file that Git cannot clean stops the checkout and names the path.
 An unexpected watcher error appears in the service journal and on a dedicated
 **Main Rust build sentinel: watcher error** issue. The watcher reports an
-identical active error once and comments when a later tick completes.
+identical active error once, then comments on the issue and closes it when a
+later tick completes.
 State and full per-commit lane logs live in
 `~/.local/state/cagents-main-sentinel` (`--state` overrides it). A failed check
 creates or updates one issue titled **Main Rust build sentinel: compilation
@@ -3634,6 +3644,15 @@ scripts/native-evidence stop
   sent as differences from the task's previous ones. Any other revision builds
   in a shared slot on the host. Capture the before side at the start of the
   work, while the tip you capture it from is still among the six.
+- **One After build for several tasks.** `pair --after SOURCE --after-from TASK`,
+  or `build SIDE SOURCE --from TASK`, copies the executables that TASK's after
+  side already holds on the host instead of compiling. It takes only a
+  finished browserless build of exactly SOURCE's commit, made without compiler
+  settings such as `RUSTFLAGS`, and refuses any other. An integration of
+  several changes is then built once and each change captured from it in a
+  task of its own, with its own steps and fixture, up to as many at once as
+  there are native slots. Say in the PR that the After images show that
+  integration rather than the branch alone.
 - **One tool.** Both sides run the `native-evidence` and synthetic provider of
   the checkout you run it from, copied to `.worktrees/cev-TASK-tool`, as a local
   run would. Each side has its own source checkout on the host, including
