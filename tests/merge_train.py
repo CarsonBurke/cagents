@@ -443,6 +443,12 @@ class Queue(Fixture):
         self.assertIn("only 0 of its 1 failing tests ran again", self.left(1)["reason"])
         self.assertEqual(self.lines("landed"), [])
 
+    def test_failing_tests_count_before_warnings_and_vendored_warnings_never_do(self):
+        log = ("warning: unused import\n --> vendor/x/src/lib.rs:1:1\n\nfailures:\n    a::b - should panic\n\n"
+               "error: test failed, to rerun pass `-p app --test it`\n")
+        self.assertEqual(train.failures(log), (["a::b"], [("--test", "it")], False))
+        self.assertTrue(train.failures("warning: unused import\n --> src/lib.rs:1:1\n")[2])
+
     def test_nobody_is_blamed_for_what_fails_on_main_or_passes_again(self):
         self.git("switch", "-q", "main")
         self.commit("src/b.rs", "// BREAK mains\n")

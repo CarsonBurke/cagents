@@ -249,6 +249,9 @@ def run(worktree, logs, commands, ended=lambda name, status: None):
 
 
 DIAGNOSTIC = re.compile(r"^(?:error|warning)(?:\[\w+\])?: (.+)\n\s*--> ([^:\n]+):(\d+)", re.MULTILINE)
+# What stops a lane before or after its tests. A vendored crate's warning doesn't.
+REFUSED_CODE = re.compile(r"^(?:error(?:\[\w+\])?: .+\n\s*--> |warning(?:\[\w+\])?: .+\n\s*--> (?!vendor/))",
+                          re.MULTILINE)
 FAILURES = re.compile(r"^failures:\n\n?((?:    \S.*\n)+)", re.MULTILINE)
 
 
@@ -491,12 +494,12 @@ def rerun_command(worktree, lane, targets, tests):
 
 def failures(log):
     """The tests a lane's log says failed, the Cargo targets they are in, and
-    whether it stopped at a compiler error instead."""
+    whether the compiler refused the code, which a warning is enough for."""
     text = re.sub(r"\x1b\[[0-9;]*m", "", log)
     # `name - should panic` is how libtest lists a test with that attribute.
     tests = [name.strip().split(" - ")[0] for block in FAILURES.findall(text) for name in block.splitlines()]
     targets = re.findall(r"^error: test failed, to rerun pass `(?:-p \S+ )?(.+)`$", text, re.MULTILINE)
-    return sorted(set(tests)), sorted({tuple(target.split()) for target in targets}), bool(DIAGNOSTIC.search(text))
+    return sorted(set(tests)), sorted({tuple(target.split()) for target in targets}), bool(REFUSED_CODE.search(text))
 
 
 def first_failing(last, items, hints, probe):
@@ -580,36 +583,39 @@ class Trial:
         any change's fault."""
         tests, targets, compiler = failures(self.log(lane))
         last = len(self.points) - 1
-        if compiler:
-            tests = [None]
-            settled = first_failing(last, tests, {None: self.guess(None, lane)}, lambda point, _: set() if
-                                    self.compiles(lane, point) else {None})
-            if settled[None] == 0:
-                # No test of the lane ran, so nothing aboard has passed it.
-                raise NoResult(f"{lane} doesn't compile without warnings on {land.BASE} either, at "
-                               f"{self.union['base'][:12]}")
-        elif tests and targets:
+        culprits, notes = {}, []
+
+        def accuse(point, what):
+            change = self.union["changes"][point - 1]
+            culprits.setdefault((change["number"], change["head"]), []).append(
+                f"{lane}: {what} with it and not without it")
+
+        if tests and targets:
             targets = [word for target in targets for word in target]
             again, ran = self.rerun(lane, last, targets, tests)
             if ran < len(tests):
                 raise NoResult(f"{lane}: only {ran} of its {len(tests)} failing tests ran again; "
                                f"see {self.logs}/{lane}-at-{last}.log")
-            passed_again = [test for test in tests if test not in again]
+            notes += [f"{lane}: {test} failed once and passed when run again" for test in tests if test not in again]
             tests = [test for test in tests if test in again]
             settled = first_failing(last, tests, {test: self.guess(test, lane) for test in tests},
                                     lambda point, asked: self.rerun(lane, point, targets, asked)[0])
-        else:
+            for test, point in settled.items():
+                if point:
+                    accuse(point, f"{test} fails")
+                else:
+                    notes.append(f"{lane}: {test} fails on {land.BASE} too, at {self.union['base'][:12]}")
+        elif not compiler:
             raise NoResult(f"{lane} failed without naming a test or a compiler error; see {self.logs}/{lane}.log")
-        notes = [] if compiler else [f"{lane}: {test} failed once and passed when run again" for test in passed_again]
-        culprits = {}
-        for item in tests:
-            what = "it doesn't compile without warnings" if item is None else f"{item} fails"
-            if settled[item] == 0:
-                notes.append(f"{lane}: {what} on {land.BASE} too, at {self.union['base'][:12]}")
-            else:
-                change = self.union["changes"][settled[item] - 1]
-                culprits.setdefault((change["number"], change["head"]), []).append(
-                    f"{lane}: {what} with it and not without it")
+        # With a test's culprit found, the next union shows whether this is left.
+        if compiler and not culprits:
+            point = first_failing(last, [None], {None: self.guess(None, lane)},
+                                  lambda point, asked: set() if self.compiles(lane, point) else set(asked))[None]
+            if point == 0:
+                # Nothing says what the lane's tests would have done.
+                raise NoResult(f"{lane} doesn't compile without warnings on {land.BASE} either, at "
+                               f"{self.union['base'][:12]}")
+            accuse(point, "it doesn't compile without warnings")
         return culprits, notes
 
 
