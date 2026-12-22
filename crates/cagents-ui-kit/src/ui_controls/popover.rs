@@ -1102,7 +1102,8 @@ struct DismissalState {
     ///
     /// The window's tree notes it because there the anchor and what clips it
     /// are in one space; the viewport an overlay is given in a scrolled pane
-    /// may not be in the window's.
+    /// may not be in the window's. Empty when none of it is in view, and
+    /// `None` until the tree has seen an event.
     visible: Option<iced::Rectangle>,
 }
 
@@ -1428,9 +1429,13 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
             shell.publish(outside.clone());
         }
         let bounds = layout.bounds();
-        tree.state.downcast_mut::<DismissalState>().visible = bounds
-            .intersection(viewport)
-            .map(|visible| visible - iced::Vector::new(bounds.x, bounds.y));
+        tree.state.downcast_mut::<DismissalState>().visible = Some(
+            bounds
+                .intersection(viewport)
+                .map_or_else(iced::Rectangle::default, |visible| {
+                    visible - iced::Vector::new(bounds.x, bounds.y)
+                }),
+        );
         let over_anchor = cursor.is_over(bounds);
         let answered = Self::is_press(event) && {
             let presses = &mut tree.state.downcast_mut::<DismissalState>().answered;

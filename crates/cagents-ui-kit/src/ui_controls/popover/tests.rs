@@ -1687,17 +1687,34 @@ fn a_press_on_what_covers_a_scrolled_anchor_closes_its_popover() {
     let toggle = widget::Id::new("toggle");
     let mut renderer = headless_renderer();
     // The strip shows 300 of a 500 wide footer to the right of a 100 wide
-    // sidebar, scrolled to the footer's end, where its toggle is.
-    for (at, expected) in [
+    // sidebar, scrolled to the footer's end, where its toggle is. A chip in
+    // the footer that opens a picker of its own is wholly beneath the sidebar.
+    for (chip, at, expected) in [
         (
+            true,
+            Point::new(30.0, 220.0),
+            [Pressed::Closed, Pressed::Covering].as_slice(),
+        ),
+        (
+            false,
             Point::new(50.0, 220.0),
             [Pressed::Closed, Pressed::Covering].as_slice(),
         ),
-        (Point::new(380.0, 220.0), &[Pressed::Toggled]),
-        (Point::new(200.0, 220.0), &[Pressed::Closed]),
+        (false, Point::new(380.0, 220.0), &[Pressed::Toggled]),
+        (false, Point::new(200.0, 220.0), &[Pressed::Closed]),
     ] {
+        let content = || iced::widget::Space::new().width(80).height(40).into();
         let footer = widget::row::with_children(vec![
-            iced::widget::Space::new().width(440).height(40).into(),
+            iced::widget::Space::new().width(100).height(40).into(),
+            popover(
+                iced::widget::Space::new().width(60).height(40),
+                chip.then(content),
+                widget::popover::Position::Top,
+                Close::new(Pressed::Closed, widget::Id::new("chip"), |_| {
+                    Pressed::Closed
+                }),
+            ),
+            iced::widget::Space::new().width(280).height(40).into(),
             widget::button::custom(iced::widget::Space::new().width(60).height(40))
                 .padding(0)
                 .id(toggle.clone())
@@ -1706,7 +1723,7 @@ fn a_press_on_what_covers_a_scrolled_anchor_closes_its_popover() {
         ]);
         let picker = scrolling_popover(
             footer,
-            Some(iced::widget::Space::new().width(80).height(40).into()),
+            (!chip).then(content),
             widget::popover::Position::Top,
             Close::new(Pressed::Closed, toggle.clone(), |_| Pressed::Closed)
                 .placed_by_anchor([toggle.clone()]),
@@ -1754,6 +1771,6 @@ fn a_press_on_what_covers_a_scrolled_anchor_closes_its_popover() {
                 &mut messages,
             );
         }
-        assert_eq!(messages, expected, "press at {at:?}");
+        assert_eq!(messages, expected, "press at {at:?}, chip: {chip}");
     }
 }
