@@ -34,6 +34,7 @@ pub const NOTE_ID_PREFIX: &str = "permission-review:";
 
 /// Which automation answers each live session's prompts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Status {
     /// Every live session an enabled automation would answer, whether or
     /// not it is turned off for the session.
@@ -47,6 +48,38 @@ pub struct Status {
     /// in neither list waits for its next run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deciding: Vec<PromptRef>,
+}
+
+/// The layout the numbered protocol recorded. Postcard is positional, so a
+/// field added since travels only as the JSON a status is always sent as; see
+/// [`crate::terminal_ipc::named::AutomationJson`].
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Status", rename = "Status")]
+struct BaselineStatus {
+    sessions: Vec<Coverage>,
+    left: Vec<PromptRef>,
+    #[serde(skip)]
+    deciding: Vec<PromptRef>,
+}
+
+impl Serialize for Status {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            Status::serialize(self, serializer)
+        } else {
+            BaselineStatus::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Status {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            Status::deserialize(deserializer)
+        } else {
+            BaselineStatus::deserialize(deserializer)
+        }
+    }
 }
 
 /// The automation that answers one session's prompts.
