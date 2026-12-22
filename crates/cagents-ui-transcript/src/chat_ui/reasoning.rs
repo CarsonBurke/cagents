@@ -26,8 +26,15 @@ impl Preview {
         if redacted(text) {
             return Self::default();
         }
-        let first = text.lines().find_map(plain_line).unwrap_or_default();
-        let latest = text.lines().rev().find_map(plain_line).unwrap_or_default();
+        let first = text
+            .lines()
+            .find_map(|line| plain_line(line, PREVIEW_CHARS))
+            .unwrap_or_default();
+        let latest = text
+            .lines()
+            .rev()
+            .find_map(|line| plain_line(line, PREVIEW_CHARS))
+            .unwrap_or_default();
         Self { first, latest }
     }
 
