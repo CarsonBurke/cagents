@@ -1436,8 +1436,18 @@ and blocks in the kernel. Remote compilation continues without a local slot.
 | `CAGENTS_BUILD_LOCAL_SYNC_SLOTS` | `2` | Concurrent local file phases. Set the same value for every client on the laptop. |
 | `CAGENTS_BUILD_LOCAL_SYNC_LOCK` | `/var/tmp/cagents-offload-local-UID.lock` | Lock file prefix. Clients must use the same prefix to share slots. |
 | `CAGENTS_BUILD_TRANSPORT_TIMEOUT_SECONDS` | `180` | Wall-clock limit for each transfer attempt. A failed connection gets one retry where the transfer can be repeated safely. |
-| `CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS` | `7200` | Wall-clock limit for a long-lived remote command or lease connection. |
+| `CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS` | `7200` | Wall-clock limit for a command in its build slot, including its wait for memory shares there, and for the lease of the slot. The wait for the slot does not count. |
 | `CAGENTS_BUILD_TRACE` | unset | `1` prints when each phase of an offloaded command ends (locating the checkout, the lease, comparing and sending sources, the command, taking results back), in seconds since the client started. |
+
+A build waits for its slot as long as it takes. When its caller ends or
+cancels it, it leaves the line at once, and the same checkout's next build
+within 15 minutes takes its place in line again, whatever the command. So a
+caller with a time limit of its own can run the command again without going to
+the back. The build host also takes a waiting build out of the line when
+nothing has come from its caller for three minutes, as after a power cut.
+The gate of a native evidence build runs on the build host itself, and so
+leaves the line only once the connection to it closes. A build that already has
+its slot ends with its caller.
 
 SSH probes the server every 15 seconds and gives up after four unanswered
 probes. The transfer deadline also covers a stuck local SSH proxy, including
@@ -1465,8 +1475,8 @@ through its jobserver. `CAGENTS_BUILD_REMOTE_JOBS` sets
 a build's `CARGO_BUILD_JOBS` there. A request from the same worktree
 and directory for the same build as one building now, a command that runs
 nothing there, waits for that slot rather than build it again in another,
-outside the queue meanwhile, and then gets back in line: once it ends, little
-is left to compile. A build copies the checkout's tracked and untracked,
+outside the queue meanwhile, and then takes its place there again: once it
+ends, little is left to compile. A build copies the checkout's tracked and untracked,
 non-ignored files into the selected slot and removes the slot's other files.
 It prefers the worktree's own slots, with build output first and then by most
 recent lease. Among slots from other worktrees it prefers the one with build
@@ -1497,7 +1507,9 @@ same-build or own-slot wait outside the queue. Trimming, source sync, memory
 admission and command execution happen after this interval. The `waited`
 field still records only own-slot wait in seconds. A missing `queue_ms`
 value in older records means the duration is unknown. Requests cancelled
-before a grant are outside this population.
+before a grant are outside this population. `returned` in `leases.log` marks a
+build that took over the place in line of its checkout's earlier one; its
+`queue_ms` counts only its own wait.
 
 For a direct offloaded `build`, `check`, `clippy` or `test` lease,
 `holds.log` can also carry
