@@ -7,7 +7,9 @@ worked-fold scene sends, one after another:
                                 background that is still working when the
                                 turn ends: no notice of its end follows
     frames.py changelog FRAMES  one command and its answer
-    frames.py thanks FRAMES     one command and a long answer
+    frames.py thanks FRAMES     work the reader steers, and a long answer: it
+                                pauses until the scene, having steered it,
+                                creates fixture-release.worked-steer
     frames.py release FRAMES    one command and its answer
 
 With --helper-finishes RELEASE, once the turn has answered, the survey's
@@ -40,10 +42,16 @@ TURNS = {
     "thanks": ([
         ("say", "Checking the helper's report before I sign off."),
         ("bash", "rg -n 'spawn_timer' crates", "crates/scheduler/src/timer.rs:41: pub fn spawn_timer("),
+        ("say", "No other caller. Reading the changelog entry once more."),
+        ("bash", "sed -n 5,9p CHANGELOG.md", "- Fixed a timer test that raced its reader."),
+        ("pause", "worked-steer"),
+        ("say", "Looking at the nightly job as well."),
+        ("bash", "rg -n 'timer' .github/workflows/nightly.yml", "No matches found"),
+        ("bash", "cargo test -p scheduler -- --ignored", "test result: ok. 3 passed"),
     ], "You're welcome. To recap:\n\n"
        "- The timer test raced its reader; a barrier now orders them.\n"
        "- The helper found no other suite that schedules timers this way.\n"
-       "- CI never depended on the timer, so nothing else needs to change.\n"
+       "- Neither CI nor the nightly job depends on the timer.\n"
        "- The changelog lists the fix under Unreleased.\n\n"
        "If the test flakes again, the barrier's wait is the first place to look."),
     "release": ([
@@ -86,6 +94,9 @@ def main():
         uid = f"{index:02d}"
         call = "worked-call-" + record(uid)
         kind = step[0]
+        if kind == "pause":
+            lines.append(frame(_await=step[1]))
+            continue
         if kind == "say":
             assistant(uid, [{"type": "text", "text": step[1]}])
         elif kind == "bash":
