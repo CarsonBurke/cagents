@@ -567,7 +567,7 @@ const AWAITS_CONTINUATION: &str = "r.state = 'accepted'
     AND NOT EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id)";
 
 /// Whether `run` waits, unsent, to carry on the turn an update stopped.
-pub(super) fn awaits_continuation(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+fn awaits_continuation(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
     Ok(db.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.id = ?1 AND {AWAITS_CONTINUATION})"
@@ -575,6 +575,13 @@ pub(super) fn awaits_continuation(db: &Connection, run: RunId) -> Result<bool, E
         [run.to_string()],
         |row| row.get(0),
     )?)
+}
+
+/// Whether `run` waits to go on in another turn than the one an update or a
+/// usage limit stopped, or in its first where that one was refused. What its
+/// provider still says is about the turn before.
+pub(super) fn waits_to_go_on(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    Ok(awaits_continuation(db, run)? || limits::is_held(db, run)?)
 }
 
 /// Whether `run`'s owner interrupted it as an update stopped its turn, or as
@@ -4077,7 +4084,7 @@ impl Registry {
             || agent.closed
             || !matches!(&agent.session, Some(HostedSession::Chat(bound))
                 if crate::agent_execution::same_chat_process(bound, source))
-            || awaits_continuation(&tx, id)?
+            || waits_to_go_on(&tx, id)?
         {
             return Ok(false);
         }
@@ -4192,7 +4199,7 @@ fn advance_agent_run_in(
     // provider reports of it is about the stopped turn, which already ended,
     // so it changes nothing. Once sent, a report may be the continuation's,
     // even before it started.
-    if settler == Settler::Provider && awaits_continuation(tx, id)? {
+    if settler == Settler::Provider && waits_to_go_on(tx, id)? {
         return Ok(run);
     }
     validate_run_update(&run, &update)?;

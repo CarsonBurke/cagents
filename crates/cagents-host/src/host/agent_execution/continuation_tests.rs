@@ -1482,14 +1482,61 @@ fn a_held_run_ends_once_its_conversation_has_another_process() {
     }
     let agent = LimitedAgent::new(|_, _| {});
     let run = agent.stopped_and_undecided();
+    let chat = agent.chat.chat.id;
     let mut held = held_runs(&agent.chat.host).unwrap();
-    let (_, waiting) = held.pop_first().unwrap();
-    let since = waiting.stopped_ms;
-    held.insert(TerminalId::new(), waiting);
+    let waiting = held.get_mut(&chat).unwrap();
+    // The one there now is idle and shows no limit, which is what lets a run
+    // go on in the process it stopped in.
+    waiting.session = TerminalId::new();
+    let sure = after(waiting.stopped_ms, RETRY);
     let due =
-        Continuations::default().settle_held(&agent.chat.host, &mut held, &BTreeMap::new(), since);
+        Continuations::default().settle_held(&agent.chat.host, &mut held, &BTreeMap::new(), sure);
     assert_eq!((due, held.len()), (None, 0));
     agent.assert_failed_at_the_limit(run);
+}
+
+/// Its owner is told that the run failed and may send the work again, so the
+/// conversation doesn't go on with it by itself, however long it is looked at.
+#[test]
+fn a_run_ended_by_a_takeover_is_not_carried_on() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_run_ended_by_a_takeover_is_not_carried_on",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.stopped_and_undecided();
+    agent.chat.choose_mode(agent.chat.chat.id, "plan");
+    agent.chat.hold(false);
+    agent.assert_failed_at_the_limit(run);
+    agent.chat.settled();
+    agent.chat.assert_stays(2);
+    // Its stop is seen anew where work in the background ends after it.
+    let courier = agent.chat.continuations();
+    courier.continuations().state().stops.clear();
+    agent.chat.settled();
+    agent.chat.assert_stays(2);
+}
+
+/// Only a conversation without a run is left with a refused message for the
+/// person to send again.
+#[test]
+fn a_run_refused_before_it_began_moves_too() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_run_refused_before_it_began_moves_too",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.submit("USAGE_LIMIT_BEFORE_TURN");
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    agent.chat.assert_moved();
+    assert_eq!(agent.chat.prompts().len(), 3);
 }
 
 #[test]

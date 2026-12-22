@@ -181,7 +181,7 @@ pub(super) fn hold(
     }
     let agent = read_agent(tx, run.agent)?;
     // One an earlier stop left had begun, whatever became of the prompt that
-    // was to carry it on. One that said anything had too.
+    // was to carry it on. So had one that gave any answer.
     let unsent = agent.spec.provider == Provider::Codex
         && result.text.is_empty()
         && result

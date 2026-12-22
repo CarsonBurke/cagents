@@ -161,6 +161,30 @@ fn a_run_refused_before_it_began_is_sent_its_own_prompt() {
     assert_eq!(registry.agent_run(run).unwrap().state, State::Succeeded);
 }
 
+/// What is still said of the refused turn, such as that its provider was lost,
+/// is not about the turn the run waits for.
+#[test]
+fn a_late_word_of_the_refused_turn_leaves_the_run_waiting() {
+    let (mut registry, _directory, mut spawn) = fixture();
+    let (head, source) = refused_at_limit(&mut registry, &mut spawn);
+    let run = head.run.id;
+    report(&mut registry, run, State::Interrupted, refused(), 6);
+    assert!(registry.agent_run_is_held(run).unwrap());
+    let HostedSession::Chat(source) = source else {
+        unreachable!()
+    };
+    let lost = Update::Finished {
+        state: State::Interrupted,
+        result: Default::default(),
+    };
+    assert!(
+        !registry
+            .record_native_agent_run(&source, run, &lost, 7)
+            .unwrap()
+    );
+    assert!(registry.agent_run_is_held(run).unwrap());
+}
+
 /// Codex can refuse the prompt that carries a run on, too. That run did
 /// begin, and its own prompt would do its work a second time.
 #[test]

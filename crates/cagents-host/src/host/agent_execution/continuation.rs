@@ -90,6 +90,9 @@ struct State {
     stops: BTreeMap<TerminalId, Stop>,
     /// The turn up to which the person ended each conversation's work.
     ended: BTreeMap<TerminalId, Turn>,
+    /// The turn each conversation was in, or was in last, when the person
+    /// last wrote to it, and when that was. A later turn is their own.
+    written: BTreeMap<TerminalId, (Turn, u64)>,
     /// The accounts each conversation left, and when each is back.
     left: BTreeMap<Lineage, BTreeMap<AccountId, u64>>,
     /// The permission mode each conversation, by its ID with its provider,
@@ -265,8 +268,12 @@ impl Continuations {
     /// The person writes to `chat`. Returns whether it is on its way to
     /// another account, which it then doesn't leave its own for, or where it
     /// is asked nothing before they are answered.
-    fn write(&self, chat: TerminalId) -> bool {
-        self.state()
+    fn write(&self, chat: TerminalId, turn: Option<Turn>) -> bool {
+        let mut state = self.state();
+        if let Some(turn) = turn {
+            state.written.insert(chat, (turn, now()));
+        }
+        state
             .moving
             .as_mut()
             .filter(|moving| moving.carries(chat))
@@ -290,6 +297,35 @@ impl Continuations {
             .is_some_and(|ended| ended.ends(turn))
     }
 
+    /// A run in `chat` ended at the limit in `turn`. Its owner was told so and
+    /// decides what comes next, so nothing up to there is carried on, however
+    /// the stop is seen from now on.
+    fn leave(&self, chat: TerminalId, turn: Turn) {
+        let mut state = self.state();
+        if state
+            .ended
+            .get(&chat)
+            .is_none_or(|ended| !ended.ends(&turn))
+        {
+            state.ended.insert(chat, turn);
+        }
+    }
+
+    /// The last turn in `chat` that was not the person's own, for a run that
+    /// stopped there at `stopped_ms`.
+    fn last_turn_of_run(
+        &self,
+        host: &SharedHost,
+        chat: TerminalId,
+        stopped_ms: u64,
+    ) -> Option<Turn> {
+        let written = self.state().written.get(&chat).copied();
+        written
+            .filter(|(_, at)| *at >= stopped_ms)
+            .map(|(turn, _)| turn)
+            .or_else(|| Turn::of(host, chat))
+    }
+
     /// Takes one step for each conversation `limits` says a usage limit
     /// stops. Returns when to look again.
     pub(super) fn step(
@@ -310,24 +346,17 @@ impl Continuations {
         if self.moving() {
             return None;
         }
-        let stopped_runs: BTreeMap<_, _> = held
-            .iter()
-            .map(|(chat, held)| (*chat, held.stopped_ms))
-            .collect();
         let mut due = self.settle_held(host, &mut held, limits, now);
         for (chat, stop) in open {
             let Some(limit) = limits.get(&chat) else {
                 continue;
             };
-            // Its run ended at the limit just now, so its agent's owner
-            // decides what comes next, not a move. A later turn that stopped
-            // too is a person's.
-            if stopped_runs.get(&chat).is_some_and(|at| stop.at <= *at) && !held.contains_key(&chat)
-            {
+            let run = held.get(&chat).map(|held| held.run);
+            if run.is_none() && self.has_ended(chat, &stop.turn) {
+                // The run it was ended at the limit just now.
                 self.settle(chat, stop.turn, Next::Settled);
                 continue;
             }
-            let run = held.get(&chat).map(|held| held.run);
             let next = match self.judge(courier, host, chat, stop, run, now) {
                 Ok(Verdict::Leave) => Next::Settled,
                 Ok(Verdict::Wait(until)) => Next::Look(until),
@@ -346,9 +375,11 @@ impl Continuations {
             self.settle(chat, stop.turn, next);
             if next == Next::Settled
                 && let Some(run) = run
-                && !give_up(host, run)
             {
-                due = sooner(due, after(now, RETRY));
+                self.leave(chat, stop.turn);
+                if !give_up(host, run) {
+                    due = sooner(due, after(now, RETRY));
+                }
             }
             if let Next::Look(Some(at)) = next {
                 due = sooner(due, at);
@@ -406,6 +437,9 @@ impl Continuations {
                 _ => None,
             };
             let Some(next) = next else {
+                if let Some(turn) = self.last_turn_of_run(host, *chat, held.stopped_ms) {
+                    self.leave(*chat, turn);
+                }
                 if !give_up(host, held.run) {
                     due = sooner(due, after(now, RETRY));
                 }
@@ -444,6 +478,9 @@ impl Continuations {
         }
         state
             .ended
+            .retain(|id, _| presentation.handle(*id).is_some());
+        state
+            .written
             .retain(|id, _| presentation.handle(*id).is_some());
         for accounts in state.left.values_mut() {
             accounts.retain(|_, back| *back > now);
@@ -630,6 +667,7 @@ impl Continuations {
                 {
                     // Before the next look, which would send a run still held
                     // on from wherever its conversation is by then.
+                    courier.continuations().leave(chat, stop.turn);
                     give_up(&host, run);
                 }
                 let closes = courier.continuations().finish(chat, stop, &outcome);
@@ -1333,7 +1371,7 @@ fn close_arrived(host: &SharedHost, session: &chat::Session) {
 pub(in crate::host) fn wrote(host: &SharedHost, chat: TerminalId) -> bool {
     host.services()
         .mailbox()
-        .is_some_and(|courier| courier.continuations().write(chat))
+        .is_some_and(|courier| courier.continuations().write(chat, Turn::of(host, chat)))
 }
 
 /// Whether `chat` is where a conversation goes on, not yet given the settings
