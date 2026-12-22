@@ -222,8 +222,9 @@ Choose **Automatic** in Settings → Accounts to have cagents compare every
 account for each new conversation; clear a project choice to inherit the
 provider's. Existing saved conversations retain their previous account.
 
-For an automatic Claude or Codex chat, which an agent's is unless its launch
-named an account, the next unsent message can switch accounts between turns.
+For an automatic Claude or Codex chat, the next unsent message can switch
+accounts between turns. An agent's chat is automatic unless its launch or its
+project named an account; one started before cagents recorded this stays put.
 The daemon fences the exact idle actor, transfers only that conversation's
 history to the alternate home, and requires the provider to confirm the same
 conversation before saving the change and sending the untouched message. Busy
