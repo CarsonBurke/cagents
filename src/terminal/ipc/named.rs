@@ -429,6 +429,27 @@ impl Operation for CandidateSteward {
     type Reply = CandidateStewardReply;
 }
 
+/// Reads and keeps what the person did with items of the Work board: the
+/// comments they left and their last look. JSON, so a field added later is
+/// left out by a peer that doesn't know it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateItems {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub request: crate::candidates::items::ItemRequest,
+}
+
+/// The record of each item the request names, in that order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateItemsReply(
+    #[serde(with = "automation_reply_json")] pub Vec<crate::candidates::items::ItemRecord>,
+);
+
+impl Operation for CandidateItems {
+    const CAPABILITY: Capability = Capability::CandidateItems;
+    type Reply = CandidateItemsReply;
+}
+
 /// A root Antigravity hook reports whether the lead has a turn in progress.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct TerminalHookActivity {
@@ -1657,6 +1678,112 @@ mod tests {
             response.decode_payload::<CandidateStewardReply>().unwrap(),
             reply
         );
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", framed), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            println!("{}\n{text}", path.display());
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn candidate_items_frames_match_the_recording() {
+        use crate::{
+            agent_execution::Authority,
+            candidates::items::{
+                Comment, ItemRecord, ItemRef, ItemRequest, Lines, Look, Place, Side, Spot,
+            },
+            work::ItemKey,
+        };
+
+        let id = uuid::Uuid::from_u128(1);
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let text = "Say which of these ran out";
+        let place = Place::File {
+            path: "src/quota.rs".into(),
+            lines: Some(Lines {
+                side: Side::New,
+                first: 41,
+                last: 42,
+                quote: Some("return None;\n}".into()),
+            }),
+            commit: Some(head.into()),
+        };
+        let request = CandidateItems {
+            authority: Authority::default(),
+            request: ItemRequest::Comment {
+                item: ItemRef {
+                    project: "/repo/.git".into(),
+                    key: ItemKey::Branch("fix/quota".into()),
+                    pull_request: Some("https://github.com/owner/repo/pull/7".into()),
+                },
+                id,
+                text: text.into(),
+                place: Some(place.clone()),
+            },
+        };
+        let reply = CandidateItemsReply(vec![ItemRecord {
+            seen: Some(Look {
+                at_unix_ms: 1_000,
+                head: Some(head.into()),
+            }),
+            comments: vec![
+                Comment {
+                    id,
+                    at_unix_ms: 2_000,
+                    text: text.into(),
+                    place: Some(place),
+                },
+                Comment {
+                    id: uuid::Uuid::from_u128(2),
+                    at_unix_ms: 3_000,
+                    text: "Too close to the edge".into(),
+                    place: Some(Place::Picture {
+                        address: "https://github.com/owner/repo/after.png".into(),
+                        description: Some("After".into()),
+                        spot: Some(Spot {
+                            across: 62,
+                            down: 30,
+                        }),
+                    }),
+                },
+            ],
+        }]);
+        exchange_matches_its_recording(318, &request, &reply);
+    }
+
+    /// Frames an exchange under protocol `version` and compares it with the
+    /// recording named after its capability, which never changes once made.
+    /// CAGENTS_RECORD_WIRE_FORMAT=1 makes it.
+    fn exchange_matches_its_recording<R>(version: u16, request: &R, reply: &R::Reply)
+    where
+        R: Operation + PartialEq + std::fmt::Debug,
+        R::Reply: PartialEq + std::fmt::Debug,
+    {
+        let feature = R::CAPABILITY;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities")
+            .join(format!("{}.json", feature.name()));
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let framed = NamedEnvelope::new(version, 46, proof.clone(), feature, request).unwrap();
+        assert_eq!(&framed.decode_payload::<R>().unwrap(), request);
+        let response = NamedEnvelope::new(version, 46, proof, feature, reply).unwrap();
+        assert_eq!(&response.decode_payload::<R::Reply>().unwrap(), reply);
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), feature.name().into());
         for (name, envelope) in [("request", framed), ("response", response)] {

@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    candidates::{InlineComment, ListState, StewardMode},
+    candidates::{
+        InlineComment, ListState, StewardMode,
+        items::{ItemRef, ItemRequest},
+    },
     host::state::ClientId,
     terminal_ipc::{ClientRequest, ServerResponse},
 };
@@ -72,7 +75,7 @@ fn named_candidate_revision_changes_after_writes_and_git_observation() {
 fn named_candidate_reads_require_negotiation() {
     use crate::terminal_ipc::{
         ClientEnvelope, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
-        named::{CandidateRevision, NamedEnvelope, Operation},
+        named::{CandidateItems, CandidateRevision, NamedEnvelope, Operation},
         read_frame, write_frame,
     };
     use std::{os::unix::net::UnixStream, thread};
@@ -104,26 +107,37 @@ fn named_candidate_reads_require_negotiation() {
             response: ServerResponse::Connected { .. }
         }
     ));
-    let named = NamedEnvelope::new(
+    let revision = NamedEnvelope::new(
         PROTOCOL_VERSION,
         2,
         proof.clone(),
         CandidateRevision::CAPABILITY,
         CandidateRevision,
-    )
-    .unwrap();
-    write_frame(&mut stream, &named.wire()).unwrap();
-    let answer: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
-    assert_eq!(answer.request_id, Some(2));
-    assert!(
-        matches!(answer.message, ServerMessage::Error(error) if error.code == ProtocolErrorCode::InvalidRequest)
     );
+    let items = NamedEnvelope::new(
+        PROTOCOL_VERSION,
+        3,
+        proof.clone(),
+        CandidateItems::CAPABILITY,
+        CandidateItems {
+            authority: Authority::default(),
+            request: ItemRequest::Read { items: Vec::new() },
+        },
+    );
+    for (id, named) in [(2, revision), (3, items)] {
+        write_frame(&mut stream, &named.unwrap().wire()).unwrap();
+        let answer: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+        assert_eq!(answer.request_id, Some(id));
+        assert!(
+            matches!(answer.message, ServerMessage::Error(error) if error.code == ProtocolErrorCode::InvalidRequest)
+        );
+    }
 
     write_frame(
         &mut stream,
         &ClientEnvelope {
             version: PROTOCOL_VERSION,
-            request_id: 3,
+            request_id: 4,
             proof: Some(proof),
             request: ClientRequest::Candidates {
                 authority: Authority::default(),
@@ -137,7 +151,7 @@ fn named_candidate_reads_require_negotiation() {
     )
     .unwrap();
     let answer: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
-    assert_eq!(answer.request_id, Some(3));
+    assert_eq!(answer.request_id, Some(4));
     assert!(matches!(answer.message, ServerMessage::Response {
         response: ServerResponse::Candidates(response)
     } if matches!(*response, Response::List(_))));
@@ -227,7 +241,7 @@ fn list_filters_before_paging_through_closed_history() {
 const USER: ClientId = 1;
 const AGENT: ClientId = 2;
 
-fn fixture() -> (tempfile::TempDir, SharedHost, PathBuf, PathBuf) {
+pub(super) fn fixture() -> (tempfile::TempDir, SharedHost, PathBuf, PathBuf) {
     let temp = tempfile::Builder::new()
         .prefix("cagents-candidates-")
         .tempdir_in("/var/tmp")
@@ -310,6 +324,14 @@ fn create(host: &SharedHost, id: CandidateId, worktree: &Path) -> Candidate {
             base_branch: Some("main".into()),
         },
     )
+}
+
+fn board_item() -> ItemRef {
+    ItemRef {
+        project: "/repo/.git".into(),
+        key: crate::work::ItemKey::Branch("fix".into()),
+        pull_request: None,
+    }
 }
 
 fn timeline(
@@ -1363,28 +1385,43 @@ fn candidate_writes_decline_readmission_once_exit_is_reserved() {
         let (send, receipt) = std::sync::mpsc::sync_channel(1);
         let host = &host;
         scope.spawn(move || {
-            send.send(handle.process(host, Authority::default(), Request::Discard { id }))
-                .unwrap();
+            let user = Authority::default();
+            let seen = ItemRequest::Seen {
+                item: board_item(),
+                head: None,
+            };
+            send.send([
+                handle
+                    .process(host, user.clone(), Request::Discard { id })
+                    .map(drop),
+                handle.process_items(host, user, seen).map(drop),
+            ])
+            .unwrap();
         });
         let refused = receipt.recv_timeout(std::time::Duration::from_secs(2));
         drop(running);
         drop(gate.exit_exclusive(false));
-        let error = refused
-            .expect("the candidate writer stalled behind daemon exit")
-            .unwrap_err();
-        assert_eq!(error, ProtocolError::daemon_shutdown_committed());
+        for refused in refused.expect("the candidate writer stalled behind daemon exit") {
+            assert_eq!(
+                refused.unwrap_err(),
+                ProtocolError::daemon_shutdown_committed()
+            );
+        }
     });
 }
 
-#[test]
-fn person_shell_acts_as_user_for_candidate_writes() {
-    let (temp, host, _repo, worktree) = fixture();
-    install_execution_registry(&host, &temp.path().join("model.sqlite3"));
-    let shell_id = TerminalId::new();
+/// A shell the daemon hosts, and the authority processes in it have.
+pub(super) fn hosted_shell(
+    host: &SharedHost,
+    directory: &Path,
+    registry: &Path,
+) -> (TerminalId, Authority) {
+    install_execution_registry(host, registry);
+    let id = TerminalId::new();
     let shell = crate::model::LaunchRecipe {
         program: "/bin/sh".into(),
         arguments: vec![],
-        working_directory: worktree,
+        working_directory: directory.to_owned(),
         environment: Default::default(),
         unset_environment: Default::default(),
     };
@@ -1392,7 +1429,7 @@ fn person_shell_acts_as_user_for_candidate_writes() {
         owned_codex_listener: None,
         recovery_origin: None,
         predecessor: None,
-        id: shell_id,
+        id,
         launch: shell.clone(),
         transcript_path: None,
         resume_hint: None,
@@ -1402,7 +1439,7 @@ fn person_shell_acts_as_user_for_candidate_writes() {
         },
     };
     client::process_request(
-        &host,
+        host,
         USER,
         ClientRequest::Spawn {
             session,
@@ -1410,12 +1447,23 @@ fn person_shell_acts_as_user_for_candidate_writes() {
         },
     )
     .unwrap();
-    let authority = agent_execution::registry(&host)
+    let authority = agent_execution::registry(host)
         .unwrap()
         .lock()
         .unwrap()
-        .retained_agent_authority(shell_id)
+        .retained_agent_authority(id)
         .unwrap();
+    (id, authority)
+}
+
+pub(super) fn close_shell(host: &SharedHost, terminal_id: TerminalId) {
+    let _ = client::process_request(host, USER, ClientRequest::ShutdownTerminal { terminal_id });
+}
+
+#[test]
+fn person_shell_acts_as_user_for_candidate_writes() {
+    let (temp, host, _repo, worktree) = fixture();
+    let (shell_id, authority) = hosted_shell(&host, &worktree, &temp.path().join("model.sqlite3"));
 
     let mut as_agent = authority.clone();
     as_agent.presented_by(Arc::new(crate::agent_execution::Presenter {
@@ -1461,13 +1509,7 @@ fn person_shell_acts_as_user_for_candidate_writes() {
         "a person's own shell must not stamp agent author metadata"
     );
 
-    let _ = client::process_request(
-        &host,
-        USER,
-        ClientRequest::ShutdownTerminal {
-            terminal_id: shell_id,
-        },
-    );
+    close_shell(&host, shell_id);
 }
 
 #[test]
@@ -1562,6 +1604,19 @@ fn candidates_changed_pushes_on_store_mutations_and_refresh_observations_not_noo
     // 6. Closing a candidate (Discard) pushes CandidatesChanged.
     send(&host, Request::Discard { id });
     expect_push(&mut reader);
+
+    // 7. So does a comment kept on a board item, once.
+    let comment = ItemRequest::Comment {
+        item: board_item(),
+        id: Uuid::new_v4(),
+        text: "Why?".into(),
+        place: None,
+    };
+    let keep = || handle.process_items(&host, Authority::default(), comment.clone());
+    let kept = keep().unwrap();
+    expect_push(&mut reader);
+    assert_eq!(keep().unwrap(), kept);
+    expect_silent(&mut reader);
 
     drop(reader);
     drop(watcher);

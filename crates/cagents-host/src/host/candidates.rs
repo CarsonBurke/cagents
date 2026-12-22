@@ -2,6 +2,8 @@
 //! thread without holding host state, the candidate store or admission.
 
 mod git;
+mod item_store;
+mod items;
 mod steward_store;
 mod store;
 
@@ -1524,6 +1526,18 @@ fn validate_text(text: &str, required: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// A file named by its path within a repository, if `file` is one.
+fn repository_file(file: &Path) -> Option<&str> {
+    file.to_str().filter(|name| {
+        !name.is_empty()
+            && name.len() <= 4096
+            && !name.chars().any(char::is_control)
+            && file
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+    })
+}
+
 fn validate_pr(pr: &str) -> Result<(), String> {
     if pr.len() > 2048 || pr.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return Err("Use the HTTPS URL of the opened pull request".into());
@@ -1562,22 +1576,12 @@ fn feedback_text_with_title(
                 return Err("A review must contain 1–100 inline comments".into());
             }
             for (index, comment) in comments.iter().enumerate() {
-                let file = comment
-                    .file
-                    .to_str()
-                    .ok_or("The anchor path must be UTF-8")?;
-                if file.is_empty()
-                    || file.len() > 4096
-                    || file.chars().any(char::is_control)
-                    || !comment
-                        .file
-                        .components()
-                        .all(|part| matches!(part, Component::Normal(_)))
-                    || comment.line == 0
-                    || crate::repository::Oid::parse_object(&comment.commit).is_err()
-                {
-                    return Err("Use a repository-relative file, positive line and full Git commit ID for each anchor".into());
-                }
+                let file = repository_file(&comment.file)
+                    .filter(|_| {
+                        comment.line != 0
+                            && crate::repository::Oid::parse_object(&comment.commit).is_ok()
+                    })
+                    .ok_or("Use a repository-relative file, positive line and full Git commit ID for each anchor")?;
                 validate_text(&comment.text, true)?;
                 if index > 0 {
                     text.push_str("\n\n");

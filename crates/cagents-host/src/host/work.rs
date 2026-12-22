@@ -47,6 +47,7 @@ use super::{
 use crate::{
     agent::ActivityState,
     git_watch,
+    github_identity::PullRequestKey,
     model::{ProjectId, ProjectKind, WorktreeId},
     repository::CancellationToken,
     terminal_ipc::ServerMessage,
@@ -1000,6 +1001,26 @@ impl Handle {
     pub(super) fn idle(host: Weak<crate::host::state::HostLock>) -> Self {
         Self::load(host, None, 7)
     }
+
+    /// Tracks `repository` as if the forge had just answered with these pull
+    /// requests of `github.com/me/repo`.
+    pub(super) fn set_pull_requests(
+        &self,
+        repository: &Path,
+        pull_requests: Vec<crate::github::PullRequest>,
+    ) {
+        let key = crate::github::GitHubRepoKey::new("github.com", None, "me", "repo").unwrap();
+        let snapshot = forge::Snapshot {
+            repository: key.clone(),
+            remotes: vec![key],
+            pull_requests,
+            others: BTreeMap::new(),
+            read: None,
+            others_read: BTreeMap::new(),
+            validator: None,
+        };
+        self.shared().track(repository, "repo", 0, None).snapshot = Some(Arc::new(snapshot));
+    }
 }
 
 impl Drop for Service {
@@ -1208,6 +1229,29 @@ impl Handle {
         projects
             .iter()
             .flat_map(|(project, local, snapshot)| merges::of(project, local, snapshot))
+            .collect()
+    }
+
+    /// The pull requests in `projects` that had merged by the last successful
+    /// forge reads.
+    pub(super) fn merged_pull_requests(&self, projects: &BTreeSet<&Path>) -> Vec<PullRequestKey> {
+        let snapshots: Vec<_> = {
+            let shared = self.shared();
+            projects
+                .iter()
+                .filter_map(|project| shared.projects.get(*project)?.snapshot.clone())
+                .collect()
+        };
+        snapshots
+            .iter()
+            .flat_map(|snapshot| {
+                snapshot
+                    .pull_requests
+                    .iter()
+                    .chain(snapshot.others.values())
+            })
+            .filter(|pull_request| pull_request.state.0 == "MERGED")
+            .filter_map(|pull_request| PullRequestKey::from_url(pull_request.url.as_str()).ok())
             .collect()
     }
 
