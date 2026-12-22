@@ -328,6 +328,9 @@ JOBS = (
         Suite("pull request landing", "tests/land_pr.py",
               sources=("scripts/land-pr", "scripts/check-older-clients", "scripts/main-build-sentinel",
                        "scripts/script_loader.py")),
+        Suite("Rust lanes in CI", "tests/rust_ci.py",
+              sources=("scripts/rust-ci", ".github/workflows/rust.yml", "scripts/lane_manifest.py", "scripts/land-pr",
+                       "scripts/main-build-sentinel", "scripts/script_loader.py", "mise.toml")),
         Suite("merge train", "tests/merge_train.py",
               sources=("scripts/merge-train", "scripts/land-pr", "scripts/check-older-clients",
                        "scripts/main-build-sentinel", "scripts/script_loader.py")),
@@ -646,7 +649,7 @@ def plan(jobs=JOBS, durations=None):
 
 
 # The paths a pull request may change without running every suite: Rust
-# sources, which GitHub CI never compiles, and Markdown. A suite depends on
+# sources, which no suite here compiles, and Markdown. A suite depends on
 # one only by reading it, which it declares in `sources` or `reads`. Recorded
 # fixtures are data that suites read, so they are not among them. Any other
 # changed path runs every suite, so a new kind of dependency fails safe.
