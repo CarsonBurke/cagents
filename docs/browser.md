@@ -383,7 +383,10 @@ ELFs name as NEEDED and do not find beside them, mapped through
 `packaging/cef-runtime-depends`; the packager fails on a library the table
 leaves out and on an entry nothing needs. The release builder runs the
 shipped host, cross-checks the Depends with `dpkg-shlibdeps`, and the offline
-Ubuntu 24.04 smoke installs the package and runs the host there.
+Ubuntu 24.04 smoke installs each package and has its host draw a page there.
+`cagents-browser --self-test` does that on any installation, without a desktop:
+it starts a snapshot host, draws a page and fails, saying why, if the page
+comes back blank or not at all.
 
 The release builder keeps the prepared distribution in its cache's `cef/`
 directory, and the release workflow caches it by `scripts/cef-dist`'s hash. A

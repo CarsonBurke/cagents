@@ -272,10 +272,8 @@ mod tests {
         };
         // As a card that was measured says for itself.
         board.items[1].size = Some(Size::default());
-        let local = scan::Local {
-            own,
-            ..scan::Local::default()
-        };
+        let mut local = scan::Local::default();
+        local.own = own;
         let views = [ProjectView {
             repository: Path::new("/repo/.git"),
             name: "repo",

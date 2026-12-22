@@ -32,6 +32,14 @@ pub(super) fn phone_popover_width() -> f32 {
     crate::ui_controls::scrolling_width(WIDTH) + 2.0 * space::S
 }
 
+fn remove_id(fingerprint: &str) -> widget::Id {
+    widget::Id::new(format!("phone.remove/{fingerprint}"))
+}
+
+fn remove_confirm_id() -> widget::Id {
+    widget::Id::new("phone.remove.confirm")
+}
+
 fn scroll_id() -> widget::Id {
     widget::Id::new("phone-popover-scroll")
 }
@@ -463,15 +471,17 @@ impl Cagents {
             Action::Remove(fingerprint) => {
                 self.phone_ui.removing = Some(fingerprint);
                 self.phone_ui.notice = None;
-                Task::none()
+                iced::widget::operation::focus(remove_confirm_id()).map(cosmic::Action::App)
             }
             Action::Details(shown) => {
                 self.phone_ui.details = Some(shown);
                 Task::none()
             }
             Action::CancelRemove => {
-                self.phone_ui.removing = None;
-                Task::none()
+                let Some(fingerprint) = self.phone_ui.removing.take() else {
+                    return Task::none();
+                };
+                iced::widget::operation::focus(remove_id(&fingerprint)).map(cosmic::Action::App)
             }
             Action::ConfirmRemove => {
                 let Some(phone) = self.phone_ui.removing.as_ref().and_then(|fingerprint| {
@@ -939,6 +949,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
                                     .on_press(Message::Phone(Action::CancelRemove))
                                     .into(),
                                 crate::ui_controls::button::destructive("Remove")
+                                    .id(remove_confirm_id())
                                     .on_press_maybe(
                                         (!state.busy)
                                             .then_some(Message::Phone(Action::ConfirmRemove)),
@@ -989,6 +1000,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
                     .into(),
                     crate::ui_controls::icon_button(Icon::Delete, format!("Remove {}", phone.name))
                         .compact()
+                        .id(remove_id(&fingerprint))
                         .on_press_maybe(
                             (!state.busy)
                                 .then(|| Message::Phone(Action::Remove(fingerprint.clone()))),

@@ -3,7 +3,9 @@ package dev.cagents.mobile.client
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.NoticeKind
+import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.RequestKind
+import dev.cagents.mobile.protocol.RequestSummary
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.WaitingFor
 
@@ -63,6 +65,18 @@ data class AttentionEntry(
      */
     val clearable: Boolean get() =
         (notices.isNotEmpty() || problem != null) && !(ask.needsAnswer && session?.waitingNow == true)
+
+    /** The request it leads with, as the session's own account of it says in [detail]; null when it leads with something else. */
+    val request: RequestSummary? get() =
+        session?.takeIf { ask.needsAnswer && ask != Ask.Messages && ask != Ask.Automation && detail != null && it.asking == detail }?.request
+
+    /**
+     * The answers that can be given to [request] from the list, in one tap,
+     * the one that turns it down first. The computer offers them only where
+     * [detail] is the whole of what is asked.
+     */
+    val answers: List<QuickAnswer> get() =
+        request?.takeIf { !it.token.isNullOrBlank() }?.quick.orEmpty().sortedByDescending { it.declines }
 }
 
 private val Session.waitingNow get() = activity == Activity.Waiting && !exited
