@@ -8492,7 +8492,10 @@ fn a_conversation_that_keeps_its_account_offers_to_continue_on_another() {
     assert!(shows(&app, &going) && !shows(&app, &offered));
 
     let refusal = "That account has no usage left right now. The conversation stays where it is.";
-    drop(app.handle_chat_ui(Action::ContinuedOn(card, Err(refusal.into()))));
+    drop(app.handle_chat_ui(Action::ContinuedOn(
+        card,
+        Ok(ChatContinueOnReply::Stayed(refusal.into())),
+    )));
     assert_eq!(chat_runtime(&app, card).composer_note(), Some(refusal));
     assert!(shows(&app, &offered), "it can be asked for again");
 
@@ -8501,8 +8504,10 @@ fn a_conversation_that_keeps_its_account_offers_to_continue_on_another() {
     assert_eq!(
         chat_runtime(&app, card).composer_note(),
         Some(
-            format!("This conversation is on {label} now. Send your message again to go on.")
-                .as_str()
+            format!(
+                "This conversation is on {label} now, and was sent nothing. Send a message to go on."
+            )
+            .as_str()
         )
     );
 

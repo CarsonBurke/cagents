@@ -1625,11 +1625,7 @@ fn a_moved_conversation_is_told_only_the_settings_it_lost() {
 impl Limited {
     /// The person asks, from a window, for the conversation to go on under
     /// `account`.
-    fn continue_on(
-        &self,
-        chat: TerminalId,
-        account: &Account,
-    ) -> Result<ChatContinueOnReply, crate::control::ControlError> {
+    fn continue_on(&self, chat: TerminalId, account: &Account) -> ChatContinueOnReply {
         let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let host = Arc::clone(&self.host);
         std::thread::spawn(move || crate::host::client::serve_fixture_user(peer, 17, host));
@@ -1639,17 +1635,21 @@ impl Limited {
                 chat,
                 account: account.id(),
             })
-            .map(|reply| reply.expect("this daemon knows the request"))
+            .unwrap()
+            .expect("this daemon knows the request")
     }
 
     /// It stays where it is, and the person is told `why`.
     fn assert_refused(&self, account: &Account, why: &str) {
-        let refused = self
-            .continue_on(self.chat.id, account)
-            .expect_err("it can't move")
-            .to_string();
-        assert!(refused.contains(why), "{refused}");
+        assert_stayed(self.continue_on(self.chat.id, account), why);
     }
+}
+
+fn assert_stayed(reply: ChatContinueOnReply, why: &str) {
+    let ChatContinueOnReply::Stayed(said) = &reply else {
+        panic!("it can't move: {reply:?}");
+    };
+    assert!(said.contains(why), "{said}");
 }
 
 /// An account chosen for a conversation holds until the person chooses
@@ -1669,7 +1669,7 @@ fn a_pinned_conversation_goes_on_once_where_the_person_says() {
     chat.assert_stays(1);
 
     assert_eq!(
-        chat.continue_on(chat.chat.id, work).unwrap(),
+        chat.continue_on(chat.chat.id, work),
         ChatContinueOnReply::Continued
     );
     let successor = chat.assert_moved();
@@ -1684,12 +1684,9 @@ fn a_pinned_conversation_goes_on_once_where_the_person_says() {
     chat.assert_refused(work, "isn't open any more");
     let handle = chat.handle(successor);
     eventually("the work ending", || handle.is_idle());
-    let refused = chat.continue_on(successor, personal).unwrap_err();
-    assert!(
-        refused
-            .to_string()
-            .contains("isn't stopped at a usage limit"),
-        "{refused}"
+    assert_stayed(
+        chat.continue_on(successor, personal),
+        "isn't stopped at a usage limit",
     );
 
     chat.accounts.keep(work, UsageStatus::Limited, 1.0);
@@ -1736,8 +1733,7 @@ fn the_persons_move_waits_for_a_subagent_that_still_works() {
     std::fs::write(chat.root.join("subagent-release"), "").unwrap();
     eventually("the subagent ending", || handle.is_idle());
     assert_eq!(
-        chat.continue_on(chat.chat.id, &chat.accounts.other)
-            .unwrap(),
+        chat.continue_on(chat.chat.id, &chat.accounts.other),
         ChatContinueOnReply::Continued
     );
     chat.assert_moved();
@@ -1761,7 +1757,7 @@ fn an_interrupt_during_the_persons_move_asks_nothing_of_the_conversation() {
         eventually("the original ending", || original.is_completed());
         interrupted(&chat.host, chat.chat.id);
         std::fs::write(chat.root.join("initialize-release"), "").unwrap();
-        moved.join().unwrap().unwrap()
+        moved.join().unwrap()
     });
     assert_eq!(end, ChatContinueOnReply::Withdrawn);
     chat.assert_moved();
@@ -1801,7 +1797,7 @@ fn a_message_takes_back_the_persons_move() {
             .unwrap();
         work.finish(true);
         drop(exclusive);
-        moved.join().unwrap().unwrap()
+        moved.join().unwrap()
     });
     assert_eq!(end, ChatContinueOnReply::Withdrawn);
     eventually("the message being read", || chat.prompts().len() == 2);
@@ -1826,10 +1822,18 @@ fn a_pinned_agent_goes_on_where_the_person_says() {
     agent.assert_failed_at_the_limit(run);
     agent.chat.settled();
     let (id, work) = (agent.chat.chat.id, &agent.chat.accounts.other);
+    // One that stays is still its owner's.
+    agent.chat.accounts.keep(work, UsageStatus::Limited, 1.0);
+    agent.chat.assert_refused(work, "no usage left");
+    let taken = || agent.registry(|registry| registry.agent_is_interactive(agent.agent).unwrap());
+    assert!(!taken());
+
+    agent.chat.accounts.keep(work, UsageStatus::Ok, 0.1);
     assert_eq!(
-        agent.chat.continue_on(id, work).unwrap(),
+        agent.chat.continue_on(id, work),
         ChatContinueOnReply::Continued
     );
+    assert!(taken());
     let successor = agent.chat.assert_moved();
     assert_eq!(session(&agent.chat.host, agent.agent), successor);
     eventually("the message being read", || agent.chat.prompts().len() == 3);
@@ -1848,12 +1852,182 @@ fn a_turn_refused_before_it_began_moves_without_being_asked_to_go_on() {
     assert_eq!(run_ended(&agent.chat.host, run).state, RunState::Failed);
     agent.chat.settled();
     let (id, work) = (agent.chat.chat.id, &agent.chat.accounts.other);
-    assert_eq!(
-        agent.chat.continue_on(id, work).unwrap(),
-        ChatContinueOnReply::Moved
-    );
+    assert_eq!(agent.chat.continue_on(id, work), ChatContinueOnReply::Moved);
     agent.chat.assert_moved();
     assert_eq!(agent.chat.prompts().len(), 2);
+}
+
+/// The run its owner still waits for ends when the person moves the agent, so
+/// what goes on there is theirs alone.
+#[test]
+fn the_persons_move_ends_the_run_the_limit_held() {
+    if isolated(
+        "host::agent_execution::continuation::tests::the_persons_move_ends_the_run_the_limit_held",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.stopped_and_undecided();
+    let (id, work) = (agent.chat.chat.id, &agent.chat.accounts.other);
+    let handle = agent.chat.handle(id);
+    eventually("the limit being known", || {
+        crate::host::agent_execution::current_chat_limit(Provider::Claude, &handle).is_some()
+    });
+    assert_eq!(
+        agent.chat.continue_on(id, work),
+        ChatContinueOnReply::Continued
+    );
+    assert_eq!(run_ended(&agent.chat.host, run).state, RunState::Failed);
+    agent.chat.hold(false);
+    agent.chat.assert_moved();
+    eventually("the message being read", || agent.chat.prompts().len() == 3);
+}
+
+/// Two windows can show the same button.
+#[test]
+fn a_second_press_while_the_first_is_answered_asks_nothing_more() {
+    if isolated("host::agent_execution::continuation::tests::a_second_press_while_the_first_is_answered_asks_nothing_more").is_some() {
+        return;
+    }
+    let chat = Limited::held("0", |_, _| {});
+    let (id, work) = (chat.chat.id, chat.accounts.other.id());
+    chat.run_out();
+    chat.settled();
+    let gate = Arc::clone(&chat.host.lock().unwrap().control_gate);
+    let exclusive = gate.exclusive();
+    let courier = chat.continuations();
+    let first = std::thread::scope(|scope| {
+        let first = scope.spawn(|| continue_on(&chat.host, id, &work));
+        eventually("the move beginning", || courier.continuations().moving());
+        assert_stayed(
+            continue_on(&chat.host, id, &work),
+            "already changing accounts",
+        );
+        drop(exclusive);
+        first.join().unwrap()
+    });
+    assert_eq!(first, ChatContinueOnReply::Continued);
+    chat.assert_moved();
+    eventually("the message being read", || chat.prompts().len() == 2);
+}
+
+/// One conversation moves at a time. What the person does while theirs waits
+/// for that counts, and what they did before they asked doesn't.
+#[test]
+fn the_persons_move_waits_for_another_conversations() {
+    if isolated("host::agent_execution::continuation::tests::the_persons_move_waits_for_another_conversations").is_some() {
+        return;
+    }
+    let chat = Limited::held("0", |_, _| {});
+    let (id, work) = (chat.chat.id, chat.accounts.other.id());
+    chat.run_out();
+    chat.settled();
+    let courier = chat.continuations();
+    let moves = courier.continuations();
+    let turn = Turn::of(&chat.host, id).unwrap();
+    assert!(moves.claim(Moving::of(TerminalId::new(), turn, &Arc::default())));
+    let pressed = || moves.state().pressed.contains_key(&id);
+    interrupted(&chat.host, id);
+    std::thread::scope(|scope| {
+        let stopped = scope.spawn(|| continue_on(&chat.host, id, &work));
+        eventually("the press waiting", pressed);
+        assert!(!stopped.is_finished());
+        interrupted(&chat.host, id);
+        assert_eq!(stopped.join().unwrap(), ChatContinueOnReply::Withdrawn);
+        assert!(moves.moving(), "the other conversation still moves");
+
+        let written = scope.spawn(|| continue_on(&chat.host, id, &work));
+        eventually("the press waiting", pressed);
+        wrote(&chat.host, id);
+        assert_eq!(written.join().unwrap(), ChatContinueOnReply::Withdrawn);
+        assert_eq!(chat.prompts().len(), 1);
+
+        let waits = scope.spawn(|| continue_on(&chat.host, id, &work));
+        eventually("the press waiting", pressed);
+        // A run given up meanwhile is not something the person did.
+        moves.leave(id, turn);
+        moves.state().moving = None;
+        assert_eq!(waits.join().unwrap(), ChatContinueOnReply::Continued);
+    });
+    chat.assert_moved();
+    eventually("the message being read", || chat.prompts().len() == 2);
+}
+
+/// The courier looks before it moves, and the person can press in between.
+#[test]
+fn a_move_by_itself_leaves_the_persons_alone() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_move_by_itself_leaves_the_persons_alone",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("0", |_, _| {});
+    let id = chat.chat.id;
+    chat.run_out();
+    chat.settled();
+    let courier = chat.continuations();
+    let moves = courier.continuations();
+    let turn = Turn::of(&chat.host, id).unwrap();
+    let theirs = Arc::<Done>::default();
+    assert!(moves.claim(Moving::of(TerminalId::new(), turn, &theirs)));
+    let limit = UsageLimit {
+        summary: String::new(),
+        reset: None,
+        resets_at: None,
+    };
+    assert!(moves.start(
+        &courier,
+        &chat.host,
+        id,
+        Stop::new(turn, now()),
+        None,
+        &limit
+    ));
+    assert!(
+        moves
+            .state()
+            .moving
+            .take()
+            .is_some_and(|moving| Arc::ptr_eq(&moving.done, &theirs))
+    );
+    chat.assert_stays(1);
+}
+
+#[test]
+fn the_persons_move_cancels_nothing_their_provider_scheduled() {
+    if isolated("host::agent_execution::continuation::tests::the_persons_move_cancels_nothing_their_provider_scheduled").is_some() {
+        return;
+    }
+    let chat = Limited::held("0", |_, _| {});
+    chat.run_out_with("USAGE_LIMIT LIMIT_BEFORE_WAKEUP");
+    chat.settled();
+    chat.assert_refused(&chat.accounts.other, "has something scheduled in it");
+    chat.assert_stays(1);
+}
+
+/// The person is told where the conversation is when the account they picked
+/// can't open it.
+#[test]
+fn the_persons_move_that_fails_says_the_conversation_was_reopened() {
+    if isolated("host::agent_execution::continuation::tests::the_persons_move_that_fails_says_the_conversation_was_reopened").is_some() {
+        return;
+    }
+    let chat = Limited::held("0", |accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("refuse-start"), "").unwrap();
+    });
+    chat.run_out();
+    chat.settled();
+    chat.assert_refused(&chat.accounts.other, "reopened where it was");
+    let home = chat.accounts.default.resolved_home().unwrap();
+    let running = chat.running();
+    assert_eq!(running.len(), 1, "{running:?}");
+    assert_eq!(running[0].1, home.to_str().unwrap());
+    assert_eq!(chat.prompts().len(), 1);
 }
 
 impl LimitedAgent {

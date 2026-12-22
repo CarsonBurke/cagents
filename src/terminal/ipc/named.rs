@@ -82,15 +82,15 @@ impl Operation for ChatAccountRoute {
 /// person asked, and has it go on with that turn there. It moves one that
 /// keeps its account too, which then keeps `account`.
 ///
-/// The answer comes once the conversation was asked to go on, or was left
-/// where it is, which the daemon says why.
+/// The answer comes once the conversation was asked to go on, or it is known
+/// that it won't be.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatContinueOn {
     pub chat: TerminalId,
     pub account: crate::account::AccountId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatContinueOnReply {
     /// It moved and goes on.
     Continued,
@@ -100,6 +100,8 @@ pub enum ChatContinueOnReply {
     /// The person stopped it, closed it or wrote to it meanwhile, and that
     /// was done instead.
     Withdrawn,
+    /// It isn't on that account. Says why, and what to do, for the person.
+    Stayed(String),
 }
 
 impl Operation for ChatContinueOn {
@@ -1246,7 +1248,7 @@ mod tests {
             write_frame(&mut bytes, &envelope.wire()).unwrap();
             bytes
         };
-        // The recording holds the first answer. The others differ in the
+        // The recording holds the first answer. The next two differ in the
         // last byte, which names which it is.
         let answers = [
             ChatContinueOnReply::Continued,
@@ -1264,6 +1266,12 @@ mod tests {
         assert_eq!(
             answers.each_ref().map(|answer| *answer.last().unwrap()),
             [0, 1, 2]
+        );
+        let stayed = ChatContinueOnReply::Stayed("It has no usage left.".into());
+        let response = NamedEnvelope::new(319, 41, proof.clone(), feature, &stayed).unwrap();
+        assert_eq!(
+            response.decode_payload::<ChatContinueOnReply>().unwrap(),
+            stayed
         );
         let current = serde_json::json!({
             "feature": feature.name(),
