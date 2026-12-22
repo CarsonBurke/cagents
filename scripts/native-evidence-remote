@@ -107,8 +107,9 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   CEF browser host on HOST, as it does for both sides of a
                   pair. --cef passes --cef explicitly. --from copies the
                   executables of TASK's after side on HOST instead, which must
-                  be a browserless build of exactly SOURCE's commit, so one
-                  build serves many tasks.
+                  be a browserless build of exactly SOURCE's commit, made
+                  without compiler settings such as RUSTFLAGS, so one build
+                  serves many tasks.
   shot NAME [--lossless] [--notification]
                   Capture on HOST and bring back shots/SIDE-NAME.webp;
                   --lossless keeps every pixel, and --notification draws the
@@ -718,6 +719,7 @@ cmd_build() {
 require_producer() {
     [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,17}$ ]] || die "name the task on $host that holds the build: ${1:-none given}" 2
     [ "$1" != "$name" ] || die "$1 is this task; name another task that holds the build" 2
+    ! build_environment_changed || die "a build taken from $1 can't have your compiler settings; unset them, or build this side" 2
 }
 
 # Build the source already resolved by the caller. A pair resolves both sides
@@ -741,7 +743,12 @@ $locked_prelude"'
         if [ -n "$4" ]; then
             producer=$HOME/.local/state/cev/$4/target-after
             held=$(sed -n 4p "$producer/evidence-source" 2>/dev/null) || held=
-            if [ "$held" = "$2" ]; then echo "producer $producer/dev-runtime"; else echo "other ${held:-nothing}"; fi
+            if [ "$held" = "$2" ]; then
+                digest=$(sha256sum <"$producer/evidence-arguments" 2>/dev/null) || digest=none
+                echo "producer ${digest%% *} $producer/dev-runtime"
+            else
+                echo "other ${held:-nothing}"
+            fi
         fi
         # A browserless build of this very commit the side already holds,
         # and what it was built with, which the build here checks in full.
@@ -770,10 +777,9 @@ $locked_prelude"'
             exit 11
         fi
     ' "$side" "$source_commit" "$tool_commit" "$from") || running=$?
-    local current= producer=
+    local current= producer= expected=
     ! grep -qx prebuilt <<<"$answer" || build_environment_changed || prebuilt=true
     current=$(sed -n 's/^current //p' <<<"$answer")
-    producer=$(sed -n 's/^producer //p' <<<"$answer")
     case $running in
         0) ;;
         10) die "the $side side is running on $host; stop it before rebuilding what it was started from: scripts/native-evidence --remote $host --task $task stop" ;;
@@ -782,9 +788,17 @@ $locked_prelude"'
         255) die "could not reach $host over ssh, or it lost the connection" 255 ;;
         *) exit "$running" ;;
     esac
-    # A retry finds its own copy, even once the other task has moved on.
-    [ -z "$from" ] || [ -n "$producer" ] || [ -n "$current" ] ||
-        die "$from on $host holds $(sed -n 's/^other //p' <<<"$answer"), not a finished after build of $source_commit"
+    # Another task's build is taken only if this one would have built the same:
+    # its commit, from the same arguments, without compiler settings. A retry
+    # finds its own copy, even once the other task has moved on.
+    if [ -n "$from" ]; then
+        expected=$(build_arguments "$source_checkout" "$source_commit" | sha256sum | cut -d' ' -f1)
+        producer=$(sed -n "s/^producer $expected //p" <<<"$answer")
+        [ -n "$producer" ] || [ "$current" = "$expected" ] || case $answer in
+            *'producer '*) die "$from on $host built $source_commit with other build arguments or compiler settings; build this side without taking its executables" ;;
+            *) die "$from on $host holds $(sed -n 's/^other //p' <<<"$answer"), not a finished after build of $source_commit" ;;
+        esac
+    fi
     sync_checkout tool "$tool_source" "$tool_commit" >/dev/null
     local upload= options=()
     # Built here and main's prebuilt executables are browserless; the
@@ -792,7 +806,7 @@ $locked_prelude"'
     # The host's side may already hold exactly this; its build then checks
     # that in full and compiles nothing, so neither does this one.
     if [ -n "$from" ]; then
-        [ -n "$current" ] || options=(--executables "$producer")
+        [ -z "$producer" ] || options=(--executables "$producer")
     elif [ -d "$source" ] && [ "$prebuilt" = false ] && [ "${#build_options[@]}" -eq 0 ] &&
         [ -n "$current" ] && [ "$current" = "$(build_record "$source_checkout" | sha256sum | cut -d' ' -f1)" ]; then
         printf 'the %s side on %s is already built from %s\n' "$side" "$host" "$source_commit"

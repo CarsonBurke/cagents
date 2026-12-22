@@ -3637,8 +3637,8 @@ scripts/native-evidence stop
 - **One After build for several tasks.** `pair --after SOURCE --after-from TASK`,
   or `build SIDE SOURCE --from TASK`, copies the executables that TASK's after
   side already holds on the host instead of compiling. It takes only a
-  finished browserless build of exactly SOURCE's commit, and refuses any
-  other, so an integration of several changes is built once and each change
+  finished browserless build of exactly SOURCE's commit, made without compiler
+  settings such as `RUSTFLAGS`, and refuses any other, so an integration of several changes is built once and each change
   captured from it in a task of its own, with its own steps and fixture, up to
   as many at once as there are native slots. Say in the PR that the After
   images show that integration rather than the branch alone.
