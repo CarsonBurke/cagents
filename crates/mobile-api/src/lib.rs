@@ -41,7 +41,8 @@ pub const MIN_API_VERSION: u32 = 1;
 pub const MAX_CLIENT_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// The largest PNG a client may send.
 pub const MAX_UPLOAD_IMAGE_BYTES: usize = 512 * 1024;
-/// The most images one `conversation.send_images` message may carry.
+/// The most images one message may carry, to a conversation or an agent it
+/// starts.
 pub const MAX_UPLOAD_IMAGES: usize = 5;
 /// The longest text a message with images may carry, in UTF-8 bytes.
 pub const MAX_IMAGE_TEXT_BYTES: usize = 64 * 1024;
@@ -418,6 +419,12 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
         prompt: String,
+        /// Up to [`MAX_UPLOAD_IMAGES`] PNGs sent with the first message, in
+        /// order; its text is then at most [`MAX_IMAGE_TEXT_BYTES`], or
+        /// empty. Under [`Feature::StartImages`], which a client checks
+        /// first: a server from before it starts the agent without them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageUpload>,
         idempotency_key: String,
     },
 }
@@ -736,6 +743,8 @@ pub enum Feature {
     /// [`StartOffer::models`] and [`StartProvider::accounts`] in
     /// `work.options`, and the `account` of `session.start`.
     StartChoices,
+    /// `session.start`'s `images`: photos sent with an agent's first message.
+    StartImages,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,

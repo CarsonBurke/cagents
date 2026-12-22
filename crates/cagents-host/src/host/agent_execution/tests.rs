@@ -4,6 +4,7 @@ mod automation_removal;
 mod browser_panes;
 mod file_opens;
 mod full_access;
+mod images;
 mod observation_retry;
 #[cfg(target_os = "linux")]
 mod owned_late_decision;
@@ -9383,7 +9384,7 @@ fn messages_and_follow_ups_reach_an_agent_in_the_order_they_were_accepted() {
     let keys = |runs: &[crate::agent_execution::Run]| -> Vec<String> {
         let store = store.lock().unwrap();
         runs.iter()
-            .map(|run| store.agent_request(run.id).unwrap().idempotency_key)
+            .map(|run| store.agent_request(run.id).unwrap().request.idempotency_key)
             .collect()
     };
     let queue = store.lock().unwrap().unfinished_agent_runs(agent).unwrap();

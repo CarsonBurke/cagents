@@ -19,6 +19,7 @@ import dev.cagents.mobile.client.StartRequest
 import dev.cagents.mobile.client.StartedAgent
 import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.protocol.Call
+import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.RemoteError
 import dev.cagents.mobile.protocol.Surface
@@ -189,6 +190,32 @@ class NewWorkRunTest {
         // The same request again, which the computer answers without starting another.
         assertEquals(asked[0].first, asked[1].first)
         assertEquals(1, channels.size)
+        app.cancel()
+    }
+
+    @Test
+    fun aMessagesPhotosGoAndStayWithIt() = runTest {
+        val photo = ImageAttachment("error.png", "iVBORw0KGgo=")
+        DraftStore(dir).save(DESK, NEW_CHAT, Draft(PROMPT, listOf(photo)))
+        val ended = app()
+        val run = ended.sheet("a")
+        assertEquals(listOf(photo), run.photos.images)
+        run.start(request.copy(images = run.photos.images), "Claude Code")
+        asks(1)
+        ended.cancel()
+        advanceUntilIdle()
+
+        val app = app()
+        val next = app.sheet("b")
+        assertFalse(next.progress.value.memory.lacksPrompt(next.prompt, next.photos.images))
+        next.start(request.copy(images = next.photos.images), "Claude Code")
+        asks(2)
+        assertEquals(asked[0].first, asked[1].first)
+        assertEquals(listOf(photo), asked[1].first.images)
+        asked[1].second.complete(StartedAgent("a1"))
+        while (next.progress.value.started == null) settle()
+        settle()
+        assertNull(kept())
         app.cancel()
     }
 

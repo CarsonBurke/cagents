@@ -2,12 +2,15 @@ use super::*;
 use std::{os::unix::net::UnixStream, path::Path, sync::Arc, thread, time::Duration};
 
 use cagents::{
-    agent_execution::{Accepted, Agent, Origin, Run, State},
+    agent_execution::{Agent, Origin, Run, State},
+    chat::ImageReference,
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
     terminal::ipc::{
         ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-        ServerEnvelope, ServerMessage, ServerResponse, capabilities::Capabilities, read_frame,
-        write_frame,
+        ServerEnvelope, ServerMessage, ServerResponse,
+        capabilities::Capabilities,
+        named::{AgentSubmitImages, AgentSubmitImagesReply, Frame, NamedEnvelope, Operation as _},
+        read_frame, write_frame,
     },
     workspace_model::{CheckoutFixture, ModelChannel},
 };
@@ -84,6 +87,8 @@ struct Computer {
     /// A channel creation the daemon keeps out of the model, as it does
     /// a deleted channel's ID.
     deleted: Option<ChannelId>,
+    /// Each start's images, for the starts that had some.
+    images: Arc<std::sync::Mutex<Vec<Vec<ImageReference>>>>,
 }
 
 const CLOSED: &str = "/closed/project/.git";
@@ -127,6 +132,7 @@ impl Computer {
             start: Start::Accept,
             make_worktree: MakeWorktree::Make,
             deleted: None,
+            images: Arc::default(),
         }
     }
 
@@ -181,6 +187,7 @@ impl Computer {
         let start = self.start;
         let make_worktree = self.make_worktree;
         let deleted = self.deleted;
+        let images = self.images.clone();
         thread::spawn(move || {
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
@@ -201,7 +208,29 @@ impl Computer {
             );
             write_frame(&mut writer, &Capabilities::supported().with_frame(welcome)).unwrap();
             let mut asked = Vec::new();
-            while let Ok(Some(request)) = read_frame::<ClientEnvelope>(&mut reader) {
+            while let Some(frame) = read_request(&mut reader) {
+                let request = match frame {
+                    Frame::Baseline(request) => request,
+                    // The one named request: a start with images.
+                    Frame::Named(named) => {
+                        let start = named.decode_payload::<AgentSubmitImages>().unwrap();
+                        images.lock().unwrap().push(start.images);
+                        asked.push(ClientRequest::Agent {
+                            authority: start.authority,
+                            operation: Operation::Submit(start.request.clone()),
+                        });
+                        let reply = NamedEnvelope::new(
+                            PROTOCOL_VERSION,
+                            named.request_id,
+                            proof(),
+                            AgentSubmitImages::CAPABILITY,
+                            AgentSubmitImagesReply(accepted(start.request)),
+                        )
+                        .unwrap();
+                        write_frame(&mut writer, &reply.wire()).unwrap();
+                        continue;
+                    }
+                };
                 asked.push(request.request.clone());
                 let message = match request.request {
                     ClientRequest::ReadWorkspaceModel => ServerMessage::Response {
@@ -312,6 +341,16 @@ impl Computer {
             asked
         })
     }
+}
+
+/// The bridge's next request, of either kind.
+fn read_request(reader: &mut UnixStream) -> Option<Frame<ClientEnvelope>> {
+    use std::io::Read;
+    let mut length = [0; 4];
+    reader.read_exact(&mut length).ok()?;
+    let mut frame = vec![0; u32::from_be_bytes(length) as usize];
+    reader.read_exact(&mut frame).ok()?;
+    Some(Frame::decode(&frame).unwrap())
 }
 
 fn envelope(request_id: u64, message: ServerMessage) -> ServerEnvelope {
@@ -736,6 +775,89 @@ fn start_params(channel: ChannelId, provider: &str) -> serde_json::Value {
         "prompt": "Fix the login page",
         "idempotency_key": "2f1f0a1e-31a4-4b8e-9d2a-2b0c4f6a7e11",
     })
+}
+
+/// A start's parameters with a photo of each of `names`.
+fn with_photos(mut params: serde_json::Value, names: &[&str]) -> serde_json::Value {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let photo = |shade: u8| {
+        let mut bytes = Vec::new();
+        let mut writer = png::Encoder::new(&mut bytes, 1, 1).write_header().unwrap();
+        writer.write_image_data(&[shade]).unwrap();
+        writer.finish().unwrap();
+        STANDARD.encode(bytes)
+    };
+    params["images"] = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| json!({"name": name, "png_base64": photo(index as u8)}))
+        .collect();
+    params
+}
+
+#[test]
+fn an_agent_starts_with_photos_and_a_repeat_is_the_same_start() {
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    let submitted = |asked: Vec<ClientRequest>| {
+        asked
+            .into_iter()
+            .find_map(|request| match request {
+                ClientRequest::Agent {
+                    operation: Operation::Submit(submit),
+                    ..
+                } => Some(submit),
+                _ => None,
+            })
+            .expect("a start")
+    };
+    // The fixture's own image is the store's first.
+    cagents::chat::attachment_assets::with_test_image(|_| {
+        let params = with_photos(start_params(channel, "claude"), &["a.png", "b.png"]);
+        let (done, asked) = computer.ask("session.start", params.clone());
+        assert!(matches!(done, Ok(Done::Started { .. })), "{done:?}");
+        let first = submitted(asked);
+        assert_eq!(first.prompt, "Fix the login page [Image 2] [Image 3]");
+        let (_, asked) = computer.ask("session.start", params);
+        assert_eq!(submitted(asked), first);
+        let sent = computer.images.lock().unwrap().clone();
+        assert_eq!(sent[0], sent[1]);
+        let names: Vec<_> = sent[0].iter().map(|image| image.name.as_str()).collect();
+        assert_eq!(names, ["a.png", "b.png"]);
+
+        // Photos can be the whole message.
+        let mut wordless = with_photos(start_params(channel, "claude"), &["a.png"]);
+        wordless["prompt"] = "".into();
+        let (_, asked) = computer.ask("session.start", wordless);
+        assert_eq!(submitted(asked).prompt, "[Image 2]");
+
+        // Refused before anything is stored or asked.
+        let mut many = with_photos(start_params(channel, "claude"), &["x"; 6]);
+        assert_eq!(
+            code(computer.ask("session.start", many.clone())).0,
+            api::ErrorCode::BadRequest
+        );
+        many["images"] = json!([{"name": "x", "png_base64": "bm90IGEgcG5n"}]);
+        assert_eq!(
+            code(computer.ask("session.start", many)).0,
+            api::ErrorCode::BadRequest
+        );
+        // A start refused for another reason leaves no image behind.
+        let mut refused = with_photos(start_params(channel, "claude"), &["new.png"]);
+        refused["model"] = "no-such-model".into();
+        assert_eq!(
+            code(computer.ask("session.start", refused)).0,
+            api::ErrorCode::BadRequest
+        );
+        assert_eq!(
+            cagents::chat::attachment_assets::list()
+                .unwrap()
+                .images
+                .len(),
+            3
+        );
+    });
 }
 
 #[test]

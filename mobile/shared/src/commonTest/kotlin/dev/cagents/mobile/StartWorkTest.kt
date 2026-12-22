@@ -28,6 +28,8 @@ import dev.cagents.mobile.client.reasoningLabel
 import dev.cagents.mobile.client.standing
 import dev.cagents.mobile.protocol.Allowance
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.ImageAttachment
+import dev.cagents.mobile.protocol.MAX_IMAGE_TEXT_BYTES
 import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.PermissionMode
 import dev.cagents.mobile.protocol.StartAccount
@@ -39,6 +41,7 @@ import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -48,6 +51,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -72,6 +76,41 @@ class StartWorkTest {
         StartPlace.NewChannel(PROJECT, "  Fix the totals ", Checkout.NewWorktree("fix/totals")),
         Surface.Chat, "claude", "acceptEdits", "Fix the invoice totals.",
     )
+
+    @Test
+    fun aFirstMessageCanBeAPhoto() {
+        val photo = ImageAttachment("error.png", "iVBORw0KGgo=")
+        val claude = StartProvider("claude", surfaces = listOf(Surface.Chat))
+        val shown = StartChoices().resolve(WorkOptions(providers = listOf(claude)))
+        assertNull(shown.request(PROJECT, "c1", "", "", " "))
+        assertEquals(listOf(photo), shown.request(PROJECT, "c1", "", "", " ", listOf(photo))?.images)
+        val long = "a".repeat(MAX_IMAGE_TEXT_BYTES + 1)
+        assertNotNull(shown.request(PROJECT, "c1", "", "", long))
+        assertNull(shown.request(PROJECT, "c1", "", "", long, listOf(photo)))
+        assertNotNull(promptProblem(long, withPhotos = true))
+    }
+
+    @Test
+    fun aFirstMessageIsItsPhotosTooAcrossALostAnswer() = runTest {
+        val photo = ImageAttachment("error.png", "iVBORw0KGgo=")
+        val other = ImageAttachment("error.png", "iVBORw0KGgp=")
+        val (controller, connection) = connected("start_work", "start_images")
+        val starter = WorkStarter(controller, newId)
+        val request = StartRequest(StartPlace.InChannel("c1"), Surface.Chat, "claude", null, "What is wrong here?", images = listOf(photo))
+        val start = async { runCatching { starter.start(request) } }
+        val asked = connection.expect("session.start")
+        val sent = ((asked["params"] as JsonObject)["images"] as JsonArray).single() as JsonObject
+        assertEquals("iVBORw0KGgo=", sent["png_base64"]?.jsonPrimitive?.content)
+        connection.hangUp()
+        assertTrue(assertIs<StartFailed>(start.await().exceptionOrNull()).uncertain)
+
+        val encoded = starter.memory.encode()
+        assertFalse("iVBOR" in encoded)
+        val kept = StartMemory.decode(encoded)!!
+        assertFalse(kept.lacksPrompt(request.prompt, listOf(photo)))
+        assertTrue(kept.lacksPrompt(request.prompt))
+        assertTrue(kept.lacksPrompt(request.prompt, listOf(other)))
+    }
 
     @Test
     fun startWorkIsOfferedOnlyByAComputerThatServesIt() = runTest {

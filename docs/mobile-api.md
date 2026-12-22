@@ -195,6 +195,7 @@ Decide by features, never by comparing `server_version`.
 | `multiple_images` | `conversation.send_images`: up to 5 images with one message. See [Transcript details and images](#transcript-details-and-images). |
 | `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. Only for a phone paired to allow it; see [Starting work](#starting-work). |
 | `start_choices` | With `start_work`, what the person can choose for a new agent beyond its provider and permission mode: a provider's `models`, `default_model`, `accounts` and `default_account` in `work.options`, and `session.start`'s `account`. See [Starting work](#starting-work). |
+| `start_images` | With `start_work`, `session.start`'s `images`: photos sent with an agent's first message. See [Starting work](#starting-work). |
 | `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
 
@@ -299,7 +300,7 @@ Detail requests return one page in the request's `ok` reply.
 | `work.options` | `project`, `worktree` | Answers with `start`: what a new agent in the project, or in that worktree of it, can start on, and the project's worktrees. See [Starting work](#starting-work). |
 | `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
 | `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
-| `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `account`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
+| `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `account`, `prompt`, `images`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
 the composing ops after `interrupt`, need the conversation to be watched.
@@ -949,6 +950,15 @@ against what the computer offers now, so a retry after a lost answer can be
 refused even though the earlier request started its agent: after such a
 refusal, look for the agent in `sessions` before starting again with a new
 key.
+With the `start_images` feature, `images` holds up to 5 PNGs sent with the
+first message, in order, each with the `name` and `png_base64` that
+`conversation.send_image` takes, on the same rules. `prompt` is then at most
+64 KiB, and may be empty. The computer stores the images and appends each
+one's reference to `prompt`, as `conversation.send_images` does; a start
+repeated with the same images stores them once. An image that breaks a rule,
+or a sixth, is `bad_request`, before any is stored. A computer without the
+feature would start the agent without its images, so send them only to one
+that advertises it.
 `idempotency_key` is a random UUID the phone chooses for this start:
 repeating the request with the same key and parameters answers with the
 agent it started rather than starting another. The same key with other

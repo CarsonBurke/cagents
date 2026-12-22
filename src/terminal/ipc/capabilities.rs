@@ -53,6 +53,7 @@ pub enum Capability {
     ChatAccountRoute,
     RemoveAgentName,
     AgentSettings,
+    AgentSubmitImages,
     Arrange,
     WorktreeDeletion,
 }
@@ -99,6 +100,7 @@ impl Capability {
         Self::ChatAccountRoute,
         Self::RemoveAgentName,
         Self::AgentSettings,
+        Self::AgentSubmitImages,
         Self::Arrange,
         Self::WorktreeDeletion,
     ];
@@ -145,6 +147,7 @@ impl Capability {
             Self::ChatAccountRoute => "chat.account_route.v1",
             Self::RemoveAgentName => "workspace.agent_name.remove.v1",
             Self::AgentSettings => "agent.settings.v1",
+            Self::AgentSubmitImages => "agent.submit_images.v1",
             Self::Arrange => "workspace.arrange.v1",
             Self::WorktreeDeletion => "worktree.deletion.v1",
         }

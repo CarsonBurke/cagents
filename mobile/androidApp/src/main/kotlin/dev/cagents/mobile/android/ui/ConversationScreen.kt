@@ -202,7 +202,7 @@ fun ConversationScreen(
         val changeable = conversation?.loaded == true && conversation.ended == null && !state.exited && state.readOnly == null
         LaunchedEffect(changeable) { if (!changeable) watch.sheet = null }
         val photoLimit = photoLimit(view.capabilities)
-        val photos = rememberPhotoSources(watch, photoLimit, vm::tell)
+        val photos = rememberPhotoSources(watch.photos, photoLimit, vm::tell)
         // The channel's bar asks for this tab's settings.
         inChannel?.chrome?.let { chrome ->
             LaunchedEffect(chrome.settingsFor) {

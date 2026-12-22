@@ -2,17 +2,17 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow, AttachCheckedTerminal,
-    AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
-    AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
-    AutomationWithVisibilityReply, CandidateList, CandidateRevision, CandidateSteward,
-    CandidateStewardReply, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
-    ChatAutomations, ChatChildren, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
-    ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
-    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    AccountsHistory, AgentSchedule, AgentSettings, AgentSubmitImages, AgentSubmitImagesReply,
+    ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson,
+    AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup,
+    AutomationWithVisibility, AutomationWithVisibilityReply, CandidateList, CandidateRevision,
+    CandidateSteward, CandidateStewardReply, ChatAccountRoute, ChatAnswerPending,
+    ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory, ChatOpenHistoryReply,
+    ChatPendingRequests, ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation,
+    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SessionListing, TerminalHookActivity,
+    UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -424,6 +424,52 @@ fn dispatch(
             let applied =
                 super::super::agent_execution::settings::change(host, &authority, agent, settings)?;
             reply::<AgentSettings>(frame, proof, applied, Vec::new())
+        }
+        Some(AgentSubmitImages::CAPABILITY) => {
+            let AgentSubmitImages {
+                authority,
+                request,
+                images,
+            } = payload::<AgentSubmitImages>(frame)?;
+            let crate::agent_execution::Destination::New(spec) = &request.destination else {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "Only a new agent takes images with its prompt",
+                    false,
+                ));
+            };
+            let gate = control_gate(host);
+            let mut shared = Some(gate.shared());
+            // Admitted as the baseline start of an agent is.
+            let submit = ClientRequest::Agent {
+                authority: authority.clone(),
+                operation: crate::agent_execution::Operation::Submit(request.clone()),
+            };
+            admit_shared_request(host, client_id, &submit)?;
+            let accepted = super::super::agent_execution::spawn(
+                host,
+                &authority,
+                super::super::model::Submitting {
+                    request: &request,
+                    images: &images,
+                },
+                spec,
+                |refresh| {
+                    // As the baseline start does, let shutdown and updates
+                    // take the control gate while a provider answers, then
+                    // admit the original request again.
+                    drop(shared.take());
+                    refresh.run(host)?;
+                    shared = Some(gate.shared());
+                    if request_abandoned(stream, false) {
+                        return Err(WireFailure::Abandoned);
+                    }
+                    admit_shared_request(host, client_id, &submit)?;
+                    Ok(())
+                },
+            )
+            .map_err(WireFailure::reply)?;
+            reply::<AgentSubmitImages>(frame, proof, AgentSubmitImagesReply(accepted), Vec::new())
         }
         Some(ChatAutomations::CAPABILITY) => {
             let request = payload::<ChatAutomations>(frame)?;

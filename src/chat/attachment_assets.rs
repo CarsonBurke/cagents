@@ -416,11 +416,7 @@ impl Store {
         }
         let number = registry.next_number;
         registry.next_number = number.checked_add(1).ok_or(NUMBERING_EXHAUSTED)?;
-        let name = name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect::<String>();
+        let name = stored_name(name);
         let reference = ImageReference {
             id: Uuid::new_v4(),
             number,
@@ -453,6 +449,32 @@ impl Store {
             path: self.root.path().join(leaf),
             reference: Some(reference),
         })
+    }
+
+    /// The newest stored image with these bytes and name, if it is still
+    /// intact.
+    fn find(
+        &self,
+        bytes: &[u8],
+        name: &str,
+        extension: &str,
+    ) -> Result<Option<Attachment>, String> {
+        let _lock = self.lock()?;
+        let registry = self.initialize()?;
+        let (name, sha256) = (stored_name(name), digest(bytes));
+        Ok(registry
+            .images
+            .values()
+            .filter(|receipt| {
+                let stored = &receipt.reference;
+                stored.sha256 == sha256 && stored.name == name && stored.extension == extension
+            })
+            .max_by_key(|receipt| receipt.reference.number)
+            .map(|receipt| Attachment {
+                path: self.root.path().join(receipt.leaf()),
+                reference: Some(receipt.reference.clone()),
+            })
+            .filter(|attachment| self.validate_with(&registry, attachment).is_ok()))
     }
 
     fn remove_private_temporary(&self, name: &OsStr) -> Result<(), String> {
@@ -668,6 +690,10 @@ fn store_path() -> Result<PathBuf, String> {
         .data_dir()
         .join(STORE_DIRECTORY))
 }
+/// An image's name as its reference keeps it.
+fn stored_name(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(64).collect()
+}
 fn store(create: bool) -> Result<Store, String> {
     Store::at(&store_path()?, create)
 }
@@ -829,6 +855,22 @@ pub fn stage_validated(
     max_bytes: u64,
 ) -> Result<Attachment, String> {
     store(true)?.stage_validated(bytes, name, extension, max_bytes)
+}
+
+/// [`stage_validated`], except that an identical image stored under the same
+/// name before is that image again: a request that repeats itself after a
+/// lost answer stores its images, and numbers them, once.
+pub fn stage_once(
+    bytes: &[u8],
+    name: &str,
+    extension: &str,
+    max_bytes: u64,
+) -> Result<Attachment, String> {
+    let store = store(true)?;
+    match store.find(bytes, name, extension)? {
+        Some(stored) => Ok(stored),
+        None => store.stage_validated(bytes, name, extension, max_bytes),
+    }
 }
 
 /// Stage an image while its composer is waiting. A worker that was blocked

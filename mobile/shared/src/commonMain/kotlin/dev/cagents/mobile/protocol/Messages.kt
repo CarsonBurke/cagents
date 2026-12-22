@@ -86,6 +86,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Choosing a new agent's model, reasoning effort and account: [StartOffer.models] and [StartProvider.accounts]. */
     StartChoices("start_choices"),
+
+    /** Sending up to [MAX_UPLOAD_IMAGES] photos with a new agent's first message. */
+    StartImages("start_images"),
 }
 
 /**

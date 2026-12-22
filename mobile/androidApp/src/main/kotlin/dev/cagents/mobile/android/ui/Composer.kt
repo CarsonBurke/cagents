@@ -96,9 +96,9 @@ internal fun Composer(
     val controls = state.controls?.takeIf { caps.can(Feature.QueueControl) }
     val modes = busyModes(controls)
     val text = watch.text
-    val images = watch.images
+    val images = watch.photos.images
     val sending = watch.sending
-    val preparing = watch.preparing > 0
+    val preparing = watch.photos.preparing > 0
     val commands = caps.can(Feature.SlashCommands)
     // A second tap meant for Send, where Stop takes its place once the text
     // clears, mustn't interrupt the turn it just steered.
@@ -186,12 +186,12 @@ internal fun Composer(
             Hint("Commands run when this turn ends")
         }
         if (images.isNotEmpty() || preparing) {
-            PhotoStrip(images, watch.preparing, removable = !sending, onRemove = watch::remove)
+            PhotoStrip(images, watch.photos.preparing, removable = !sending, onRemove = watch.photos::remove)
         }
         if (images.isNotEmpty() && !canAttach && connected) {
             Hint(if (images.size == 1) "This conversation can’t take a photo now. Remove it to send." else "This conversation can’t take photos now. Remove them to send.")
         }
-        watch.imageError?.let { Note(it, error = true, onDismiss = watch::dismissImageError) }
+        watch.photos.problem?.let { Note(it, error = true, onDismiss = { watch.photos.tell(null) }) }
         DictationStatus(dictating)
         Row(verticalAlignment = Alignment.Bottom) {
             if (more) {

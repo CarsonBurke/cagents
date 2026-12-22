@@ -2,6 +2,8 @@ package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
+import dev.cagents.mobile.protocol.ImageAttachment
+import dev.cagents.mobile.protocol.MAX_IMAGE_TEXT_BYTES
 import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.PermissionMode
 import dev.cagents.mobile.protocol.StartAccount
@@ -69,6 +71,8 @@ data class StartRequest(
     val model: String? = null,
     val reasoning: String? = null,
     val account: String? = null,
+    /** The photos sent with [prompt], which may then be blank. */
+    val images: List<ImageAttachment> = emptyList(),
 )
 
 /** What a start made: the channel the agent is in, and the agent. */
@@ -143,8 +147,8 @@ data class StartMemory(
 
     /**
      * [key] is for starting [agent] in [channel] with the first message
-     * [prompt] fingerprints: its length and hash, which keeps a long message
-     * out of what is saved.
+     * [prompt] fingerprints, with its photos: each one's length and hash,
+     * which keeps a long message out of what is saved.
      */
     @Serializable
     data class AgentKey(val channel: String, val agent: AgentChoice, val prompt: String, val key: String)
@@ -159,15 +163,17 @@ data class StartMemory(
     val agentFixed: Boolean get() = agent != null
 
     /**
-     * Whether [prompt] isn't the first message the agent that may have
+     * Whether [prompt] with [images] isn't the first message the agent that may have
      * started was asked for, as when the app was ended before it could keep
      * it: a retry needs that message again. Until the agent may have
      * been asked for, any message will do.
      */
-    fun lacksPrompt(prompt: String): Boolean = agentUnsure && agentKey != null && agentKey.prompt != fingerprint(prompt)
+    fun lacksPrompt(prompt: String, images: List<ImageAttachment> = emptyList()): Boolean =
+        agentUnsure && agentKey != null && agentKey.prompt != fingerprint(prompt, images)
 
-    /** Whether [prompt] is the first message of the agent that [started]: sent, so no longer a draft. */
-    fun sent(prompt: String): Boolean = started != null && agentKey?.prompt == fingerprint(prompt)
+    /** Whether [prompt] with [images] is the first message of the agent that [started]: sent, so no longer a draft. */
+    fun sent(prompt: String, images: List<ImageAttachment> = emptyList()): Boolean =
+        started != null && agentKey?.prompt == fingerprint(prompt, images)
 
     fun encode(): String = MemoryJson.encodeToString(serializer(), this)
 
@@ -197,7 +203,8 @@ interface StartRemote {
 
 private val MemoryJson = Json { ignoreUnknownKeys = true }
 
-private fun fingerprint(prompt: String): String = "${prompt.length}:${prompt.hashCode()}"
+private fun fingerprint(prompt: String, images: List<ImageAttachment>): String =
+    (listOf(prompt) + images.map { it.pngBase64 }).joinToString(" ") { "${it.length}:${it.hashCode()}" }
 
 /**
  * Carries out one submission of the New chat sheet, however many times
@@ -242,6 +249,7 @@ class WorkStarter(
         memory.started?.let { return it }
         val place = memory.place ?: request.place
         val agent = memory.agent ?: request.agent
+        val message = fingerprint(request.prompt, request.images)
         // Every ID a request carries is minted and kept before the first is
         // sent, so a start the app was ended in the middle of goes again with them.
         val held = (place as? StartPlace.NewChannel)?.let { new ->
@@ -254,14 +262,15 @@ class WorkStarter(
         }
         // After a lost answer the same key goes again, whatever changed:
         // the computer then says it can't tell rather than start another.
-        val key = memory.agentKey?.takeIf { memory.agentUnsure || (it.channel == channel && it.agent == agent && it.prompt == fingerprint(request.prompt)) }
-            ?: StartMemory.AgentKey(channel, agent, fingerprint(request.prompt), newId())
+        val key = memory.agentKey?.takeIf { memory.agentUnsure || (it.channel == channel && it.agent == agent && it.prompt == message) }
+            ?: StartMemory.AgentKey(channel, agent, message, newId())
         update(memory.copy(place = place as? StartPlace.NewChannel, agent = agent, channel = held ?: memory.channel, agentKey = key))
         val made = try {
             if (place is StartPlace.NewChannel) channelFor(place)
             val call = Call.StartSession(
                 channel, agent.surface, agent.provider, agent.permissionMode, request.prompt, key.key,
                 model = agent.model, reasoning = agent.reasoning, account = agent.account,
+                images = request.images,
             )
             val agentStarted = step(StartStep.Agent) { remote.startSession(call) }
             val done = Started(channel, agentStarted.agent, agentStarted.session)
@@ -460,13 +469,18 @@ fun branchProblem(branch: String): String? {
     return if (fits) null else "A branch name can have at most 80 letters, digits, dots, hyphens, underscores or slashes, and can't start with a hyphen."
 }
 
-/** Why [prompt] can't be sent as a first message, or null when it can or is still empty. */
-fun promptProblem(prompt: String): String? =
-    if (prompt.encodeToByteArray().size > MAX_PROMPT_BYTES || escapedBytes(prompt) > MAX_ESCAPED_PROMPT_BYTES) {
-        "The first message is too long to send from the phone."
-    } else {
-        null
+/**
+ * Why [prompt] can't be sent as a first message, or null when it can or is
+ * still empty. One [withPhotos] can say less, as in a conversation.
+ */
+fun promptProblem(prompt: String, withPhotos: Boolean = false): String? {
+    val bytes = prompt.encodeToByteArray().size
+    return when {
+        bytes > MAX_PROMPT_BYTES || escapedBytes(prompt) > MAX_ESCAPED_PROMPT_BYTES -> "The first message is too long to send from the phone."
+        withPhotos && bytes > MAX_IMAGE_TEXT_BYTES -> "The first message is too long to send with photos."
+        else -> null
     }
+}
 
 /**
  * The most the first message may take once escaped for the request's line,
@@ -590,12 +604,19 @@ data class ResolvedStart(
     /**
      * The request Start sends for a new channel in [project] (when [channel]
      * is null) or a new agent in [channel]; null while something it needs is
-     * missing or doesn't fit.
+     * missing or doesn't fit. [images] can be the whole first message.
      */
-    fun request(project: String, channel: String?, title: String, branch: String, prompt: String): StartRequest? {
+    fun request(
+        project: String,
+        channel: String?,
+        title: String,
+        branch: String,
+        prompt: String,
+        images: List<ImageAttachment> = emptyList(),
+    ): StartRequest? {
         val provider = provider ?: return null
         val kind = kind ?: return null
-        if (prompt.isBlank() || promptProblem(prompt) != null) return null
+        if ((prompt.isBlank() && images.isEmpty()) || promptProblem(prompt, images.isNotEmpty()) != null) return null
         val place = if (channel != null) {
             StartPlace.InChannel(channel)
         } else {
@@ -609,7 +630,7 @@ data class ResolvedStart(
             }
             StartPlace.NewChannel(project, title.trim(), checkout)
         }
-        return StartRequest(place, kind, provider.id, permissionMode?.id, prompt, model, reasoning, account?.id)
+        return StartRequest(place, kind, provider.id, permissionMode?.id, prompt, model, reasoning, account?.id, images)
     }
 }
 

@@ -473,6 +473,7 @@ class RecordedMessagesTest {
     fun startingWorkOffersModelsAndAccounts() {
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome start choices")).welcome.supports(Feature.StartChoices))
         assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.StartChoices))
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome start images")).welcome.supports(Feature.StartImages))
         val codex = assertNotNull(assertIs<ServerLine.Ok>(server("ok work options with models and accounts")).start).providers.single()
         assertEquals(ModelChoice("gpt-5.5", "GPT-5.5", listOf("low", "high"), "low"), codex.models[0])
         assertEquals("gpt-5.5", codex.defaultModel)
@@ -573,6 +574,11 @@ class RecordedMessagesTest {
                 "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Chat, "codex", null,
                 "Fix the invoice totals.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95",
                 model = "gpt-5.5-mini", account = "codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46",
+            ),
+            "session.start with a photo" to Call.StartSession(
+                "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Chat, "claude", null,
+                "What is wrong here?", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e96",
+                images = listOf(ImageAttachment("error.png", "iVBORw0KGgo=")),
             ),
             // The worked example in docs/mobile-api.md.
             "notifications.register" to Call.RegisterPush(
