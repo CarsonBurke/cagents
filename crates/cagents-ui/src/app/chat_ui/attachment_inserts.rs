@@ -1217,18 +1217,16 @@ impl Cagents {
         {
             return Task::none();
         }
-        let stop = if !insertion.text.is_empty()
+        if !insertion.text.is_empty()
             && let Some(dictation) = self.dictation_listening(target)
         {
-            self.dictation_stop(target, dictation, None)
-        } else {
-            Task::none()
-        };
+            self.dictation_stop(target, dictation, None);
+        }
         let Some(runtime) = self.chat_runtime_mut(target) else {
-            return stop;
+            return Task::none();
         };
         if !runtime.attachment_inserts.admission.staging_contains(id) {
-            return stop;
+            return Task::none();
         }
         let receipt = draft_input::Receipt::Files(job.input);
         // Staged while the pane was the primary's; it has moved since. As
@@ -1267,7 +1265,7 @@ impl Cagents {
             Ok(attachments) => (attachments, None),
             Err(error) if insertion.text.is_empty() => {
                 runtime.fail_attachment_insert(receipt, error);
-                return stop;
+                return Task::none();
             }
             Err(error) => {
                 // Keep the drop's prose, but do not send a partial message.
@@ -1294,7 +1292,6 @@ impl Cagents {
             runtime.report_attachment_error(error);
         }
         Task::batch([
-            stop,
             self.refresh_file_suggestions(target, None),
             self.resume_attachment_send(target, ready),
         ])
