@@ -457,8 +457,8 @@ class CargoDirectories:
 
 def _newest_file(path):
     """The latest time any file under `path` was read or written, and the
-    bytes they hold. By its files alone: looking through a directory reads
-    it."""
+    bytes they hold. By its regular files alone: looking through a directory
+    reads it and the symbolic links in it."""
     newest, size = 0.0, 0
     for directory, _names, files in os.walk(path):
         for name in files:
@@ -466,7 +466,8 @@ def _newest_file(path):
                 status = os.lstat(os.path.join(directory, name))
             except OSError:
                 continue
-            newest = max(newest, status.st_atime, status.st_mtime)
+            if stat.S_ISREG(status.st_mode):
+                newest = max(newest, status.st_atime, status.st_mtime)
             size += status.st_blocks * 512
     return newest, size
 

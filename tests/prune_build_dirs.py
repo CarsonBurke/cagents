@@ -653,6 +653,13 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
         (target / "debug/.cargo-lock").write_text("")
         return target, ("--max-idle", "1")
 
+    def builds(self, target, days, profile="debug"):
+        """A unit from a build every five hours over the last `days`, whose
+        uses are what ages the others."""
+        steps = int(days * 24 / 5) + 1
+        return [self.unit(target, f"build{step}-{step:x}f", step * 5 / 24, profile=profile)
+                for step in range(steps)]
+
     def test_units_no_build_used_for_days_go_from_a_build_directory_in_use(self):
         target, keep = self.in_use()
         used = self.unit(target, "used-0a", 10)
@@ -663,6 +670,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
         member = self.unit(target, "member-0d", 2.5, source="src/lib.rs")
         triple = self.unit(target / "aarch64-apple-darwin", "stale-0e", 4)
         (target / "aarch64-apple-darwin/debug/.cargo-lock").write_text("")
+        self.builds(target, 3)
         # As stylo's build script writes, and nothing a unit owns.
         (target / "debug/doc/stylo").mkdir(parents=True)
         (target / "debug/doc/stylo/css-properties.html").write_text("")
@@ -674,7 +682,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
             self.assertTrue(path.exists(), path)
         for path in (*stale, *member, *triple):
             self.assertFalse(path.exists(), path)
-        self.assertIn("removed 2 of 4 units unused for 3 days, or 48 hours for the workspace's crates, "
+        self.assertIn("removed 2 of 19 units unused for 3 days, or 48 hours for the workspace's crates, "
                       f"in {target}/debug (", output)
         self.assertIn("3 compiled units", output)
         self.assertEqual(sorted(path.name for path in target.iterdir()),
@@ -685,7 +693,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
         if not os.statvfs(self.root).f_flag & os.ST_NOATIME:
             self.skipTest("this file system keeps access times")
         target = self.target(self.roots / "lane/target")
-        self.unit(target, "used-0a", 0)
+        self.builds(target, 3.5)
         stale = self.unit(target, "stale-0b", 4)
         output = self.prune("--max-idle", "1", "--units", "remove")
         self.assertTrue(all(path.exists() for path in stale))
@@ -693,30 +701,72 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
 
     def test_reported_units_stay_with_apply_too(self):
         target, keep = self.in_use()
-        self.unit(target, "used-0a", 0)
+        self.builds(target, 3.5)
         stale = self.unit(target, "stale-0b", 4)
         for apply in (False, True):
             output = self.prune(*keep, "--units", "report", apply=apply)
-            self.assertIn("would remove 1 of 2 units", output)
+            self.assertIn("would remove 3 of 18 units", output)
             self.assertTrue(all(path.exists() for path in stale))
         self.assertFalse(self.log.exists())
-        self.assertIn("would remove 1 of 2 units",
+        self.assertIn("would remove 3 of 18 units",
                       self.prune(*keep, "--units", "remove", apply=False))
         self.assertTrue(all(path.exists() for path in stale))
 
-    def test_units_age_from_the_directorys_latest_use(self):
-        """After a week in which nothing was built, the last builds' units
-        are as good as they were."""
+    def test_a_week_without_builds_ages_no_unit(self):
         target, keep = self.in_use()
-        last = self.unit(target, "last-0a", 8)
-        before = self.unit(target, "before-0b", 12)
+        # Two lanes last built eight days ago, and then every five hours back.
+        lanes = [self.unit(target, f"lane-{lane}a", 8) for lane in range(2)]
+        before = [self.unit(target, f"before{step}-{step:x}b", 8 + step * 5 / 24) for step in range(1, 24)]
         self.prune(*keep, "--units", "remove")
-        self.assertTrue(all(path.exists() for path in last))
-        self.assertFalse(any(path.exists() for path in before))
+        self.assertTrue(all(path.exists() for lane in lanes for path in lane))
+        self.assertFalse(any(path.exists() for path in before[-1]))
+        # One of them builds again.
+        for path in lanes[0]:
+            os.utime(path)
+        self.prune(*keep, "--units", "remove")
+        self.assertTrue(all(path.exists() for lane in lanes for path in lane))
+
+    def test_looking_at_a_units_symlinks_does_not_make_it_look_used(self):
+        target, keep = self.in_use()
+        self.builds(target, 3.5)
+        stale = self.unit(target, "stale-0b", 4)
+        (stale[-1].parent / "link").symlink_to("generated.rs")
+        (stale[-1].parent / "broken").symlink_to("absent")
+        for _ in range(2):
+            self.assertIn("would remove 3 of 18 units", self.prune(*keep, "--units", "report"))
+        self.prune(*keep, "--units", "remove")
+        self.assertFalse(any(path.exists() for path in stale))
+
+    def test_units_go_in_batches(self):
+        target, keep = self.in_use()
+        self.builds(target, 3.5)
+        stale = [self.unit(target, f"stale{index}-{index:x}ab", 4) for index in range(450)]
+        self.assertIn("removed 452 of 467 units", self.prune(*keep, "--units", "remove"))
+        self.assertFalse(any(path.exists() for unit in stale for path in unit))
+
+    def test_units_that_cannot_be_removed_are_reported_and_left_for_the_next_run(self):
+        target, keep = self.in_use()
+        self.builds(target, 3.5)
+        stale = self.unit(target, "stale-0b", 4)
+        stale[-1].parent.chmod(0o500)
+        output = self.prune(*keep, "--units", "remove", status=1)
+        self.assertFalse(any(path.exists() for path in stale))
+        (left,) = target.glob(".units.cagents-pruned-*")
+        next(left.glob("*/out")).chmod(0o700)
+        self.prune(*keep, "--units", "remove")
+        self.assertFalse(left.exists())
+
+    def test_units_in_a_profile_without_a_build_lock_stay(self):
+        target, keep = self.in_use()
+        self.builds(target, 3.5)
+        stale = self.unit(target, "stale-0b", 4, profile="release")
+        output = self.prune(*keep, "--units", "remove")
+        self.assertTrue(all(path.exists() for path in stale))
+        self.assertIn(f"keep the units in {target}/release: it has no build lock", output)
 
     def test_units_stay_while_a_build_holds_their_profile(self):
         target, keep = self.in_use()
-        self.unit(target, "used-0a", 0)
+        self.builds(target, 3.5)
         stale = self.unit(target, "stale-0b", 4)
         with open(target / "debug/.cargo-lock") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -726,7 +776,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
 
     def test_units_of_a_profile_it_cannot_read_stay(self):
         target, keep = self.in_use()
-        self.unit(target, "used-0a", 0)
+        self.builds(target, 3.5)
         stale = self.unit(target, "stale-0b", 4)
         (target / "debug/unheard-of").mkdir()
         (target / "debug/unheard-of/file").write_text("")
@@ -736,7 +786,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
 
     def test_an_interrupted_removal_of_units_is_finished(self):
         target, keep = self.in_use()
-        self.unit(target, "used-0a", 0)
+        self.builds(target, 3.5)
         ended = target / ".units.cagents-pruned-999999999"
         running = target / f".units.cagents-pruned-{os.getpid()}"
         for aside in (ended, running):
