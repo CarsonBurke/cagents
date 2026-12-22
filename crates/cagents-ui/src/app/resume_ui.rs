@@ -2355,20 +2355,95 @@ impl Cagents {
                     && !self.returned_close_is_hidden(card.id)
                     && match &card.kind {
                         CardKind::Chat(current) => same_conversation(current, session),
-                        CardKind::Terminal(terminal) => chat_ui::conversion(terminal)
-                            .is_ok_and(|current| {
-                                same_conversation(&current, session)
-                                    // A finished terminal cannot display this saved history
-                                    // in the read-only strip for its removed checkout.
-                                    && !(terminal_ended(terminal)
-                                        && !crate::device::is_remote()
-                                        && !session.native_continuity.retains_provider()
-                                        && session.launch.needs_read_only_history())
-                            }),
+                        CardKind::Terminal(terminal) => {
+                            !self.only_relaunches(card.id)
+                                && chat_ui::conversion(terminal)
+                                    .is_ok_and(|current| same_conversation(&current, session))
+                        }
                         _ => false,
                     }
             })
             .map(|card| card.id)
+    }
+
+    /// The other open pane that holds the conversation `card` holds, or which
+    /// its ended agent ran, with that conversation.
+    pub(super) fn conversation_open_elsewhere(
+        &self,
+        card: &CardState,
+    ) -> Option<(CardId, chat::Session)> {
+        let session = match &card.kind {
+            CardKind::Chat(session) => session.clone(),
+            CardKind::Terminal(terminal) if terminal_ended(terminal) => {
+                chat_ui::conversion(terminal).ok()?
+            }
+            _ => return None,
+        };
+        session.launch.session_id.as_ref()?;
+        let open = self.existing_conversation_card(&session, Some(card.id))?;
+        Some((open, session))
+    }
+
+    /// The other open pane on the conversation that relaunching the ended
+    /// terminal `card` would resume. Resumed as well, the conversation would
+    /// have two agents writing it.
+    pub(super) fn relaunch_already_open(&self, card: CardId) -> Option<(CardId, chat::Session)> {
+        let terminal = self.ended_terminal(card)?;
+        if !matches!(
+            super::terminal_relaunch_plan(terminal),
+            Ok(super::Relaunch::Resume)
+        ) {
+            return None;
+        }
+        self.conversation_open_elsewhere(self.card_state(card)?)
+    }
+
+    /// Whether `card` is a terminal whose agent has ended and left nothing
+    /// running: it can start its conversation again but no longer holds it.
+    fn only_relaunches(&self, card: CardId) -> bool {
+        self.ended_terminal(card).is_some_and(|terminal| {
+            !self.chat_has_parked_runtime(card)
+                && !chat_ui::conversion(terminal).is_ok_and(|session| session.owns_codex_listener())
+        })
+    }
+
+    /// The open terminal that ran the conversation of `entry` until its agent
+    /// ended, `entry`'s own card first. Reopened in chat, the conversation
+    /// takes that terminal's place: left open, the terminal could start a
+    /// second agent on it.
+    fn ended_terminal_of(&self, entry: &SavedConversation) -> Option<CardId> {
+        entry.session.launch.session_id.as_ref()?;
+        let ran = |card: &&CardState| {
+            card.existence.is_open()
+                && !self.shared_views.quarantined.contains(&card.id)
+                && self.only_relaunches(card.id)
+                && matches!(&card.kind, CardKind::Terminal(terminal)
+                    if chat_ui::conversion(terminal)
+                        .is_ok_and(|current| same_conversation(&current, &entry.session)))
+        };
+        self.card_state(entry.card)
+            .filter(ran)
+            .or_else(|| self.durable.cards.iter().find(ran))
+            .map(|card| card.id)
+    }
+
+    /// Continues in chat the conversation the agent of the terminal `card`
+    /// ran before it ended, the way Resume conversation reopens it.
+    pub(super) fn continue_ended_terminal(
+        &mut self,
+        card: CardId,
+        session: chat::Session,
+    ) -> Task<Message> {
+        let Some(title) = self.card_state(card).map(|state| state.title.clone()) else {
+            return Task::none();
+        };
+        self.resume_saved_conversation(SavedConversation {
+            card,
+            title,
+            session,
+            open: false,
+            updated_at_unix_ms: 0,
+        })
     }
 
     fn direct_queue_release(&self, origin: CardId) -> Option<DirectQueueRelease> {
@@ -2822,6 +2897,23 @@ impl Cagents {
         session: &chat::Session,
     ) -> (bool, Task<Message>) {
         // The conversation is already open: going to it is navigation.
+        let (selected, scope) = self.enter_card_scope(card, session);
+        if !selected {
+            return (false, scope);
+        }
+        (
+            true,
+            Task::batch([
+                scope,
+                self.check_saved_reopened_queue_scope(card),
+                cosmic::task::message(Message::FocusCard(card)),
+            ]),
+        )
+    }
+
+    /// Selects the channel or worktree whose strip shows the open `card`, and
+    /// answers whether it now does.
+    fn enter_card_scope(&mut self, card: CardId, session: &chat::Session) -> (bool, Task<Message>) {
         let (selected, scope) = if let Some(channel) = self
             .durable
             .channels
@@ -2851,16 +2943,9 @@ impl Cagents {
                 .unwrap_or_else(|| session.launch.recipe.working_directory.clone());
             self.navigate_to_worktree_checked(owner, false)
         };
-        if !selected || !self.workspace.order().any(|id| id == card) {
-            return (false, scope);
-        }
         (
-            true,
-            Task::batch([
-                scope,
-                self.check_saved_reopened_queue_scope(card),
-                cosmic::task::message(Message::FocusCard(card)),
-            ]),
+            selected && self.workspace.order().any(|id| id == card),
+            scope,
         )
     }
 
@@ -3544,7 +3629,16 @@ impl Cagents {
         attempt: Option<u64>,
         read_history: bool,
     ) -> (Option<CardId>, Task<Message>) {
-        let (selected, scope) = self.enter_resumed_conversation_home(entry.card, &session);
+        let ended = (!read_history)
+            .then(|| self.ended_terminal_of(&entry))
+            .flatten();
+        let (selected, scope) = match ended {
+            Some(terminal) if self.workspace.order().any(|id| id == terminal) => {
+                (true, Task::none())
+            }
+            Some(terminal) => self.enter_card_scope(terminal, &session),
+            None => self.enter_resumed_conversation_home(entry.card, &session),
+        };
         if !selected {
             self.report_conversation_scope_refusal();
             return (None, scope);
@@ -3561,7 +3655,13 @@ impl Cagents {
         attempt: Option<u64>,
         read_history: bool,
     ) -> (CardId, Task<Message>) {
-        let user_title = self.resume_pane_user_title(entry.card);
+        let ended = (!read_history)
+            .then(|| self.ended_terminal_of(&entry))
+            .flatten()
+            .filter(|card| self.workspace.order().any(|id| id == *card));
+        let user_title = self
+            .resume_pane_user_title(entry.card)
+            .or_else(|| self.resume_pane_user_title(ended?));
         let replace = self.resume_ui.replace;
         self.close_resume();
         if !read_history {
@@ -3581,8 +3681,13 @@ impl Cagents {
         } else {
             None
         };
-        let draft_from =
-            (claims_draft && self.reclaim_kept_draft(entry.card)).then_some(entry.card);
+        let draft_from = if !claims_draft {
+            None
+        } else if self.reclaim_kept_draft(entry.card) {
+            Some(entry.card)
+        } else {
+            ended.and_then(|card| self.reclaim_ended_terminal_draft(card))
+        };
         let title = entry.title.clone();
         let unstarted = session.is_unstarted();
         let source = entry.session.id;
@@ -3595,7 +3700,7 @@ impl Cagents {
         });
         let (card, insert) = self.insert_resumed_chat_card(
             session,
-            replace,
+            ended.or(replace),
             user_title,
             draft_from,
             reopening,
@@ -3611,11 +3716,15 @@ impl Cagents {
             self.persist();
         }
         let discard = replace.map_or_else(Task::none, |card| self.close_card_unasked(card));
+        // Its agent has ended, but what that left running, such as a server
+        // it started, is the reader's to stop.
+        let ended = ended.map_or_else(Task::none, |card| self.close_card_in_turn(card));
         (
             card,
             Task::batch([
                 insert,
                 discard,
+                ended,
                 self.release_saved_direct_queue(card, release),
             ]),
         )

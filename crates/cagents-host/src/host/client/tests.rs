@@ -757,7 +757,7 @@ fn a_queued_account_switch_is_refused_if_the_workspace_is_reopening() {
     assert!(crate::chat::is_account_recovery(&source, &replacement));
     let gate = control_gate(&host);
     thread::scope(|scope| {
-        let slow = gate.shared();
+        let update = gate.exclusive();
         let switch = scope.spawn(|| {
             process_request(
                 &host,
@@ -770,9 +770,8 @@ fn a_queued_account_switch_is_refused_if_the_workspace_is_reopening() {
                 },
             )
         });
-        await_exclusive_queue(&gate);
         host.lock().unwrap().workspace_reopening = true;
-        drop(slow);
+        drop(update);
 
         let failure = switch.join().unwrap().unwrap_err();
         assert_eq!(failure.code, ProtocolErrorCode::NotAdmitted);
@@ -1007,7 +1006,7 @@ fn a_queued_account_switch_can_be_withdrawn_while_the_daemon_is_busy() {
         .unwrap()
         .into_handshaken_stream();
     let gate = control_gate(&host);
-    let slow = gate.shared();
+    let update = gate.exclusive();
     let (source, replacement) = account_switch_sessions(proof.clone());
     wire_control_request(
         &mut stream,
@@ -1020,7 +1019,6 @@ fn a_queued_account_switch_can_be_withdrawn_while_the_daemon_is_busy() {
             execution_environment: Default::default(),
         },
     );
-    await_exclusive_queue(&gate);
     stream.shutdown(Shutdown::Write).unwrap();
 
     let reply: ServerEnvelope = FrameCodec::new(MAX_FRAME_BYTES)
@@ -1033,8 +1031,7 @@ fn a_queued_account_switch_can_be_withdrawn_while_the_daemon_is_busy() {
     };
     assert_eq!(error.code, ProtocolErrorCode::NotAdmitted);
     assert!(!error.retryable);
-    assert!(gate.try_shared().is_some());
-    drop(slow);
+    drop(update);
     server.join().unwrap();
     let state = host.lock().unwrap();
     assert!(state.chats.is_empty());

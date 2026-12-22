@@ -8,6 +8,7 @@ use crate::{
     control::ControlClient,
 };
 
+#[derive(Clone)]
 pub(in crate::app) struct Context {
     authority: Authority,
     remote: bool,

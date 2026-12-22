@@ -989,7 +989,9 @@ pub(super) fn process_inner(
             client,
             source,
             replacement,
-            idle_generation,
+            // An automatic switch that comes over the wire is given its own
+            // admission in `process_wire_request`.
+            idle_generation.map(AutomaticSwitch::in_place),
             execution_environment,
         ),
         ClientRequest::ChatResumeDirect {

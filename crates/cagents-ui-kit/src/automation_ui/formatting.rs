@@ -134,7 +134,7 @@ pub(super) fn system_pause(
 pub(super) fn progress_label(pending: Pending) -> &'static str {
     match pending {
         Pending::List { .. } => "Loading automations…",
-        Pending::Show => "Loading automation…",
+        Pending::Show { .. } => "Loading automation…",
         Pending::Reload => "Loading automation…",
         Pending::Save => "Saving automation…",
         Pending::Mutate => "Updating automation…",
@@ -142,8 +142,9 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         Pending::Lifecycle { .. } => "Loading lifecycle…",
         Pending::ViewRun | Pending::RefreshRun { background: false } => "Loading run…",
         Pending::OpenRun => "Opening agent…",
-        // Background reads draw no progress, but name themselves should one
-        // ever be shown.
+        // Of the background reads only the automation's own draws progress,
+        // when its controls wait for it; the others name themselves should
+        // one ever be shown.
         Pending::RefreshList | Pending::RefreshLoadedList(_) => "Refreshing automations…",
         Pending::RefreshAutomation => "Refreshing automation…",
         Pending::PauseCause { .. } | Pending::RefreshLifecycle { .. } => "Loading lifecycle…",

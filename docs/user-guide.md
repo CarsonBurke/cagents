@@ -564,8 +564,12 @@ button in the sidebar opens it as a pane, and `cagents work` reads it from the
 command line.
 
 The pane shows one column per state below, or every card in one list newest
-first. The scope menu narrows it to one project, and search matches branches,
-projects, worktree paths, pull request titles and numbers, and Linear tickets.
+first. A card is called what its work does: its pull request's title, else the
+subject of its branch's first commit, else what the agent there calls it. Its
+branch is on the line beneath, and is the title only while nothing describes
+the work. The scope menu narrows the pane to one project, and search matches
+titles, branches, projects, worktree paths, pull request numbers and Linear
+tickets.
 The daemon pushes each changed board to open panes, so a commit, an edited file
 or a merged pull request moves its card on its own. While the pane is in view
 GitHub is checked every 30 seconds, and every pass while a check is running;
@@ -640,7 +644,7 @@ is the first of these that applies:
 | **Active** | An agent there is working or waiting |
 | **Landed** | Its pull request merged and nothing local remains beyond it: its status read clean, and it is at the merged head, behind it, or already in the default branch. A candidate for removal |
 | **Active** | The last local activity was within three hours |
-| **Stale** | No activity for `work_stale_after_days` days (default 7) |
+| **Stale** | No activity, and no change to its pull request, for `work_stale_after_days` days (default 7) |
 | **In review** | An open pull request that is not a draft; the card shows its checks and review |
 | **In progress** | Everything else: commits, changes, drafts and closed drafts |
 
@@ -649,6 +653,21 @@ is the first of these that applies:
 follows it between worktrees and is forgotten once the branch is gone or its
 pull request has merged or closed, at the next scan that Git and GitHub both
 answer; a worktree's pin is forgotten with the worktree.
+
+`cagents work comments` keeps what you want to say about a branch or a pull
+request until you do something with it. A comment goes to no agent on its own,
+and not to GitHub.
+
+```sh
+cagents work comments                          # everything with comments that wait
+cagents work comments add fix/login "Say why"  # a branch, a worktree's path, or a pull request's number or address
+cagents work comments edit 3f2a "Say why here" # by the start of its ID, as listed
+cagents work comments remove 3f2a
+```
+
+A comment on a branch goes with it into its pull request, and stays listed after
+both are finished and off the board. One on a worktree without a branch stays
+with that worktree. Agents can read your comments, and only you can write them.
 
 ### Worktrees
 
@@ -1278,7 +1297,9 @@ Enter, or click a conversation to open it.
 The picker includes saved native chats that were closed in an earlier run and
 conversation history from the configured Claude, Codex, and OMP accounts. It
 keeps the exact conversation, original account, and working directory; an
-already-open conversation takes you to its existing pane. Claude's terminal
+already-open conversation takes you to its existing pane. A conversation whose
+agent has ended in a terminal pane continues in chat in that pane's place, as
+**Switch to native chat** on the pane does. Claude's terminal
 resume picker excludes SDK sessions, so use this picker for native Claude chats.
 Closing a pane does not delete its saved conversation.
 
@@ -1736,8 +1757,8 @@ across native and CLI views automatically.
   agent run in one. Codex started any other way in a terminal, such as by
   typing `codex` in a shell, keeps its conversation inside its own
   process, so its switch is unavailable and says what to do instead: quit
-  Codex, close its tab, and open the conversation from **Resume
-  conversation**, which continues it in chat.
+  Codex and open the conversation from **Resume conversation**, which
+  continues it in chat.
   cagents never picks a thread by directory or recency.
 
 The handoff keeps the source process's provider account, environment, and trust
