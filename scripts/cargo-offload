@@ -1578,42 +1578,6 @@ def trim(slot, budget, pressed):
     return moved
 
 
-def newest_file(path):
-    """The latest time any file under `path` was read or written, and the
-    bytes they hold. By its files alone: looking through a directory reads
-    it."""
-    newest, size = 0.0, 0
-    for directory, _names, files in os.walk(path):
-        for name in files:
-            try:
-                status = os.lstat(os.path.join(directory, name))
-            except OSError:
-                continue
-            newest = max(newest, status.st_atime, status.st_mtime)
-            size += status.st_blocks * 512
-    return newest, size
-
-
-def workspace_member(unit):
-    """Whether `unit` compiles a crate of the workspace, by the first source
-    its dependency list names: relative, and outside vendor/. Cargo names
-    those of other crates by absolute path, and vendored crates are as dear
-    to build again as any other dependency. Read without marking it read,
-    which would make the unit look used."""
-    for listed in unit.dependency_lists:
-        try:
-            descriptor = os.open(listed, os.O_RDONLY | getattr(os, "O_NOATIME", 0))
-        except OSError:
-            continue
-        with open(descriptor, "rb") as file:
-            line = file.readline(65536)
-        _, colon, sources = line.partition(b": ")
-        sources = sources.split()
-        if colon and sources:
-            return not sources[0].startswith((b"/", b"vendor/"))
-    return False
-
-
 UNREADABLE_PROFILES = "unreadable-profiles"
 
 
@@ -1631,20 +1595,11 @@ def record_unreadable(slot, profiles):
         pass
 
 
-def sweep_dependencies(slot, cutoff, workspace_cutoff=None):
+def sweep_dependencies(slot, cutoff, workspace_cutoff=0):
     """Moves out of each profile of the slot's target the compiled units
-    that no build has looked at since `cutoff`, or since `workspace_cutoff`
-    for a workspace member's, and returns the bytes moved.
-    Cargo reads the fingerprint of every unit in a build's graph, whether
-    or not it compiles it, so a unit's fingerprint dates it: the rlib of a
-    build dependency or a compiled build script is read only when it is
-    built again, and judged by itself would look unused in a lane that
-    builds daily. Cargo builds again whatever a build needs of what goes.
-
-    An otherwise stale unit stays if any of its outputs were used more
-    recently. Evict the invalidation path first so Cargo will rebuild even
-    if a later rename fails. In the per-unit layout that rename moves the
-    entire unit.
+    that no build has used since `cutoff`, or since `workspace_cutoff` for a
+    workspace member's, and returns the bytes moved. Cargo builds again
+    whatever a build needs of what goes; see layout.dated_outputs.
 
     So does a scratch directory a killed rustc left in deps/, which would
     otherwise hide the whole profile from this sweep, and an example's output
@@ -1655,58 +1610,17 @@ def sweep_dependencies(slot, cutoff, workspace_cutoff=None):
     """
     moved = 0
     build = Path(slot).resolve() / "src/target"
-    directories = layout.CargoDirectories(build, build)
-    profiles = directories.profiles(allow_unfingerprinted=True, skip_unsafe=True, pass_empty_strays=True)
-    # Only what holds Cargo's output: target/ also holds directories of
-    # other tools' files, such as cargo-timings, which no profile is.
-    record_unreadable(slot, [str(profile.build_directory) for profile in profiles
-                             if not profile.known_layout and (profile.build_directory == build or any(
-                                 os.path.lexists(profile.build_directory / marker)
-                                 for marker in layout.PROFILE_MARKERS))])
+    profiles, unreadable = layout.CargoDirectories(build, build).debris_profiles()
+    record_unreadable(slot, unreadable)
     for profile in profiles:
-        for scratch in profile.scratch:
-            try:
-                used, held = newest_file(scratch)
-                if max(used, scratch.lstat().st_mtime) < cutoff:
-                    evict(slot, scratch)
-                    moved += held
-            except OSError:
+        for output in layout.dated_outputs(profile):
+            if not output.unused_since(cutoff, workspace_cutoff):
                 continue
-        for output in profile.unclaimed:
-            try:
-                status = output.lstat()
-                if max(status.st_atime, status.st_mtime) < cutoff:
-                    evict(slot, output)
-                    moved += status.st_blocks * 512
-            except OSError:
-                continue
-        for unit in profile.units:
-            parts = []
-            newest = 0.0
-            for path in unit.parts:
-                try:
-                    status = path.lstat()
-                except OSError:
-                    break
-                if stat.S_ISDIR(status.st_mode):
-                    used, held = newest_file(path)
-                elif stat.S_ISREG(status.st_mode):
-                    # The copy Cargo links beside the target or in examples/
-                    # keeps an executable's blocks.
-                    used = max(status.st_atime, status.st_mtime)
-                    held = status.st_blocks * 512 if status.st_nlink == 1 else 0
-                else:
-                    break
-                newest = max(newest, used)
-                parts.append((path, held))
-            if len(parts) != len(unit.parts) or newest >= max(cutoff, workspace_cutoff or 0) or \
-                    newest >= cutoff and not workspace_member(unit):
-                continue
-            for path, held in parts:
+            for index, (path, held) in enumerate(zip(output.parts, output.sizes)):
                 try:
                     evict(slot, path)
                 except OSError:
-                    if path == unit.invalidation_path:
+                    if index == 0:
                         break
                     continue
                 moved += held

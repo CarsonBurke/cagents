@@ -11,6 +11,8 @@ These are snapshots, not leases. Retention, locking and mutation belong to the
 caller, including revalidation before deleting anything.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import json
 import os
@@ -232,7 +234,7 @@ class BuildProfile:
 
     @classmethod
     def read(cls, target_directory, build_directory, *, allow_unfingerprinted=False,
-             pass_empty_strays=False):
+             pass_strays=False):
         """Inventory one profile; any uncertain private structure disables it.
 
         Dependency lists include public product .d files, legacy deps/*.d and
@@ -240,9 +242,11 @@ class BuildProfile:
         run/stdout file, never similarly named files inside an OUT_DIR.
         A caller handling old build debris may allow recognizable outputs
         with missing fingerprints, and rustc's scratch directories in deps/.
-        A caller that only removes what it finds may also pass over empty
-        directories of other names beside the profile's own, such as the
-        `extensions/` a program run from the profile made beside itself.
+        A caller that only removes what it finds may also pass over the
+        directories beside the profile's own that hold no unit's output:
+        empty ones, such as the `extensions/` a program run from the profile
+        made beside itself, and `doc/`, where a build script such as stylo's
+        writes documentation.
         They are never members of an evictable unit and do not by themselves
         establish a known layout.
         """
@@ -257,7 +261,7 @@ class BuildProfile:
             for entry in entries:
                 if (stat.S_ISDIR(entry.lstat().st_mode)
                         and entry.name not in PROFILE_MARKERS | {"examples"}
-                        and not (pass_empty_strays and _empty(entry))):
+                        and not (pass_strays and (entry.name == "doc" or _empty(entry)))):
                     return unknown
             seed_parts = tuple(entry for entry in entries if entry.name in PROFILE_PARTS)
             fingerprints = build / ".fingerprint"
@@ -414,16 +418,27 @@ class CargoDirectories:
             return None
         return cls(target, build)
 
-    def profile(self, relative, *, allow_unfingerprinted=False, pass_empty_strays=False):
+    def profile(self, relative, *, allow_unfingerprinted=False, pass_strays=False):
         """Read <profile> or <target-triple>/<profile>, never arbitrary subtrees."""
         relative = Path(relative)
         if relative.is_absolute() or len(relative.parts) not in (1, 2) or ".." in relative.parts:
             raise ValueError("expected a profile or target-triple/profile")
         return BuildProfile.read(self.target_directory / relative, self.build_directory / relative,
                                  allow_unfingerprinted=allow_unfingerprinted,
-                                 pass_empty_strays=pass_empty_strays)
+                                 pass_strays=pass_strays)
 
-    def profiles(self, *, allow_unfingerprinted=False, skip_unsafe=False, pass_empty_strays=False):
+    def debris_profiles(self):
+        """The profiles a caller that only removes old output can work on,
+        and the directories of those it cannot read, whose units all stay."""
+        profiles = self.profiles(allow_unfingerprinted=True, skip_unsafe=True, pass_strays=True)
+        # Only what holds Cargo's output: target/ also holds directories of
+        # other tools' files, such as cargo-timings, which no profile is.
+        unreadable = [profile.build_directory for profile in profiles if not profile.known_layout and (
+            profile.build_directory == self.build_directory or any(
+                os.path.lexists(profile.build_directory / marker) for marker in PROFILE_MARKERS))]
+        return tuple(profile for profile in profiles if profile.known_layout), unreadable
+
+    def profiles(self, *, allow_unfingerprinted=False, skip_unsafe=False, pass_strays=False):
         """Discover profiles at Cargo's two depths, without entering their outputs.
 
         Unknown candidates remain explicit unknown snapshots. A caller must
@@ -433,11 +448,111 @@ class CargoDirectories:
         try:
             return tuple(self.profile(profile.relative_to(self.build_directory),
                                       allow_unfingerprinted=allow_unfingerprinted,
-                                      pass_empty_strays=pass_empty_strays)
+                                      pass_strays=pass_strays)
                          for profile in _profile_paths(self.build_directory, skip_unsafe=skip_unsafe))
         except (OSError, ValueError):
             # Do not return a partial tree as a complete inventory.
             return (BuildProfile(self.target_directory, self.build_directory),)
+
+
+def _newest_file(path):
+    """The latest time any file under `path` was read or written, and the
+    bytes they hold. By its files alone: looking through a directory reads
+    it."""
+    newest, size = 0.0, 0
+    for directory, _names, files in os.walk(path):
+        for name in files:
+            try:
+                status = os.lstat(os.path.join(directory, name))
+            except OSError:
+                continue
+            newest = max(newest, status.st_atime, status.st_mtime)
+            size += status.st_blocks * 512
+    return newest, size
+
+
+def last_use(parts):
+    """When a build last read or wrote any of `parts`, and the bytes removing
+    each frees; None when one is gone or is neither file nor directory."""
+    newest, sizes = 0.0, []
+    for path in parts:
+        try:
+            status = path.lstat()
+        except OSError:
+            return None
+        if stat.S_ISDIR(status.st_mode):
+            used, size = _newest_file(path)
+            if RUSTC_SCRATCH.fullmatch(path.name):
+                # It may hold nothing yet.
+                used = max(used, status.st_mtime)
+        elif stat.S_ISREG(status.st_mode):
+            # The copy Cargo links beside the target or in examples/ keeps an
+            # executable's blocks.
+            used = max(status.st_atime, status.st_mtime)
+            size = status.st_blocks * 512 if status.st_nlink == 1 else 0
+        else:
+            return None
+        newest = max(newest, used)
+        sizes.append(size)
+    return newest, tuple(sizes)
+
+
+def _workspace_member(unit):
+    """Whether `unit` compiles a crate of the workspace, by the first source
+    its dependency list names: relative, and outside vendor/. Cargo names
+    those of other crates by absolute path, and vendored crates are as dear
+    to build again as any other dependency. Read without marking it read,
+    which would make the unit look used."""
+    for listed in unit.dependency_lists:
+        try:
+            descriptor = os.open(listed, os.O_RDONLY | getattr(os, "O_NOATIME", 0))
+        except OSError:
+            continue
+        with open(descriptor, "rb") as file:
+            line = file.readline(65536)
+        _, colon, sources = line.partition(b": ")
+        sources = sources.split()
+        if colon and sources:
+            return not sources[0].startswith((b"/", b"vendor/"))
+    return False
+
+
+@dataclass(frozen=True)
+class DatedOutput:
+    """A unit, or debris no unit owns, with when a build last used it."""
+    # A unit's invalidation path is first: moving that away makes Cargo build
+    # the unit again even if a later part cannot be moved.
+    parts: tuple[Path, ...]
+    sizes: tuple[int, ...]
+    used: float
+    unit: ArtifactUnit | None = None
+
+    def unused_since(self, cutoff, workspace_cutoff):
+        """Whether no build has used it since `cutoff`, or since the later
+        `workspace_cutoff` when it is a workspace member's unit."""
+        if self.used < cutoff:
+            return True
+        return self.unit is not None and self.used < workspace_cutoff and _workspace_member(self.unit)
+
+
+def dated_outputs(profile):
+    """Everything in a profile that can go on its own, dated by its last use.
+
+    Cargo reads the fingerprint of every unit in a build's graph, whether or
+    not it compiles it, so a unit's fingerprint dates it: the rlib of a build
+    dependency or a compiled build script is read only when it is built
+    again, and judged by itself would look unused in a lane that builds
+    daily. A unit is as recent as the latest used of its parts. Means nothing
+    where the file system keeps no access times.
+    """
+    for path in (*profile.scratch, *profile.unclaimed):
+        dated = last_use((path,))
+        if dated is not None:
+            yield DatedOutput((path,), dated[1], dated[0])
+    for unit in profile.units:
+        dated = last_use(unit.parts)
+        if dated is not None:
+            yield DatedOutput(unit.parts, dated[1], dated[0], unit)
 
 
 def _absolute_path(value):

@@ -620,6 +620,134 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
         (session.parent / "s-h0abc1def-1x2y3z.lock").write_text("")
         return session.parent
 
+    def unit(self, target, name, days, source="/registry/src/lib.rs", profile="debug"):
+        """A legacy unit's parts, last used `days` ago."""
+        profile = target / profile
+        package = name.rsplit("-", 1)[0]
+        listed = profile / f"deps/{name}.d"
+        parts = [profile / f".fingerprint/{name}/lib-{package}", profile / f"deps/lib{name}.rlib",
+                 listed, profile / f"build/{name}/out/generated.rs"]
+        for part in parts:
+            part.parent.mkdir(parents=True, exist_ok=True)
+            part.write_bytes(b"x" * 8192)
+        listed.write_text(f"{listed}: {source}\n")
+        for part in parts:
+            os.utime(part, (time.time() - days * 86400,) * 2)
+        return parts
+
+    def in_use(self):
+        """A build directory a build wrote to a moment ago, and arguments that
+        keep it. On a file system that keeps access times, which the usual
+        place for temporary files may not."""
+        place = next((place for place in (tempfile.gettempdir(), "/tmp", "/dev/shm")
+                      if os.path.isdir(place) and not os.statvfs(place).f_flag & os.ST_NOATIME), None)
+        if place is None:
+            self.skipTest("no file system here keeps access times")
+        temporary = tempfile.TemporaryDirectory(prefix="cagents-prune-", dir=place)
+        self.addCleanup(temporary.cleanup)
+        self.roots = Path(temporary.name).resolve() / "roots"
+        self.env["CAGENTS_BUILD_PRUNE_ROOTS"] = str(self.roots)
+        target = self.roots / "repo/.worktrees/sentinel/target"
+        (target / "debug/deps").mkdir(parents=True)
+        (target / ".rustc_info.json").write_text("{}")
+        (target / "debug/.cargo-lock").write_text("")
+        return target, ("--max-idle", "1")
+
+    def test_units_no_build_used_for_days_go_from_a_build_directory_in_use(self):
+        target, keep = self.in_use()
+        used = self.unit(target, "used-0a", 10)
+        # A build that finds a unit fresh reads its fingerprint.
+        os.utime(used[0], (time.time(), used[0].stat().st_mtime))
+        stale = self.unit(target, "stale-0b", 4)
+        recent = self.unit(target, "recent-0c", 2.5)
+        member = self.unit(target, "member-0d", 2.5, source="src/lib.rs")
+        triple = self.unit(target / "aarch64-apple-darwin", "stale-0e", 4)
+        (target / "aarch64-apple-darwin/debug/.cargo-lock").write_text("")
+        # As stylo's build script writes, and nothing a unit owns.
+        (target / "debug/doc/stylo").mkdir(parents=True)
+        (target / "debug/doc/stylo/css-properties.html").write_text("")
+        # Untouched unless asked.
+        self.prune(*keep)
+        self.assertTrue(all(path.exists() for path in (*stale, *triple)))
+        output = self.prune(*keep, "--units", "remove")
+        for path in (*used, *recent, target / "debug/doc/stylo/css-properties.html"):
+            self.assertTrue(path.exists(), path)
+        for path in (*stale, *member, *triple):
+            self.assertFalse(path.exists(), path)
+        self.assertIn("removed 2 of 4 units unused for 3 days, or 48 hours for the workspace's crates, "
+                      f"in {target}/debug (", output)
+        self.assertIn("3 compiled units", output)
+        self.assertEqual(sorted(path.name for path in target.iterdir()),
+                         [".rustc_info.json", "aarch64-apple-darwin", "debug"])
+        self.assertEqual(len(self.log.read_text().splitlines()), 2)
+
+    def test_units_stay_where_access_times_are_not_kept(self):
+        if not os.statvfs(self.root).f_flag & os.ST_NOATIME:
+            self.skipTest("this file system keeps access times")
+        target = self.target(self.roots / "lane/target")
+        self.unit(target, "used-0a", 0)
+        stale = self.unit(target, "stale-0b", 4)
+        output = self.prune("--max-idle", "1", "--units", "remove")
+        self.assertTrue(all(path.exists() for path in stale))
+        self.assertIn(f"keep the units in {target}: its file system doesn't record", output)
+
+    def test_reported_units_stay_with_apply_too(self):
+        target, keep = self.in_use()
+        self.unit(target, "used-0a", 0)
+        stale = self.unit(target, "stale-0b", 4)
+        for apply in (False, True):
+            output = self.prune(*keep, "--units", "report", apply=apply)
+            self.assertIn("would remove 1 of 2 units", output)
+            self.assertTrue(all(path.exists() for path in stale))
+        self.assertFalse(self.log.exists())
+        self.assertIn("would remove 1 of 2 units",
+                      self.prune(*keep, "--units", "remove", apply=False))
+        self.assertTrue(all(path.exists() for path in stale))
+
+    def test_units_age_from_the_directorys_latest_use(self):
+        """After a week in which nothing was built, the last builds' units
+        are as good as they were."""
+        target, keep = self.in_use()
+        last = self.unit(target, "last-0a", 8)
+        before = self.unit(target, "before-0b", 12)
+        self.prune(*keep, "--units", "remove")
+        self.assertTrue(all(path.exists() for path in last))
+        self.assertFalse(any(path.exists() for path in before))
+
+    def test_units_stay_while_a_build_holds_their_profile(self):
+        target, keep = self.in_use()
+        self.unit(target, "used-0a", 0)
+        stale = self.unit(target, "stale-0b", 4)
+        with open(target / "debug/.cargo-lock") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            output = self.prune(*keep, "--units", "remove")
+        self.assertTrue(all(path.exists() for path in stale))
+        self.assertIn(f"keep the units in {target}/debug: a build holds its lock", output)
+
+    def test_units_of_a_profile_it_cannot_read_stay(self):
+        target, keep = self.in_use()
+        self.unit(target, "used-0a", 0)
+        stale = self.unit(target, "stale-0b", 4)
+        (target / "debug/unheard-of").mkdir()
+        (target / "debug/unheard-of/file").write_text("")
+        output = self.prune(*keep, "--units", "remove")
+        self.assertTrue(all(path.exists() for path in stale))
+        self.assertIn(f"keep the units in {target}/debug: it holds something this doesn't know", output)
+
+    def test_an_interrupted_removal_of_units_is_finished(self):
+        target, keep = self.in_use()
+        self.unit(target, "used-0a", 0)
+        ended = target / ".units.cagents-pruned-999999999"
+        running = target / f".units.cagents-pruned-{os.getpid()}"
+        for aside in (ended, running):
+            aside.mkdir()
+            (aside / "0").write_text("")
+        self.prune(*keep, "--units", "report", apply=False)
+        self.assertTrue(ended.exists())
+        self.prune(*keep, "--units", "remove")
+        self.assertFalse(ended.exists())
+        self.assertTrue(running.exists())
+
     def test_stale_incremental_state_goes_from_a_build_directory_in_use(self):
         self.real_idle()
         target = self.target(self.roots / "repo/.worktrees/sentinel/target")
