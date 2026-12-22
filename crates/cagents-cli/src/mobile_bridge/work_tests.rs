@@ -1452,8 +1452,8 @@ fn a_start_runs_on_the_account_the_desktop_would_and_reads_its_policy() {
     let mut bypassing = start_params(channel, "claude");
     bypassing["permission_mode"] = json!("bypassPermissions");
 
-    // Automatic switching picks the account when the agent launches; every
-    // account it may pick has its policy read.
+    // The daemon picks the account when the agent launches; every account it
+    // may pick has its policy read.
     let mut registry = Registry::default();
     computer.accounts = claude_accounts(&registry, home.path(), json!([]));
     assert_eq!(started(&computer), None);
@@ -1470,11 +1470,12 @@ fn a_start_runs_on_the_account_the_desktop_would_and_reads_its_policy() {
     let (code_, _) = code(computer.ask("session.start", bypassing.clone()));
     assert_eq!(code_, api::ErrorCode::NotAllowed);
 
-    // As is the one chosen for every project, with switching off.
+    // The default for every project is where work starts, and leaves once it
+    // runs out, so naming it would hold the agent there.
     let mut registry = Registry::default();
     registry.set_default(&system);
     computer.accounts = claude_accounts(&registry, home.path(), json!([]));
-    assert_eq!(started(&computer), Some(system.id()));
+    assert_eq!(started(&computer), None);
 
     // With no policy in that account's home, it may bypass.
     std::fs::remove_file(home.path().join("settings.json")).unwrap();

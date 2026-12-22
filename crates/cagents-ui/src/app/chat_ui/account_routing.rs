@@ -706,14 +706,11 @@ impl Cagents {
         }
         // The picker is a pin even when it names the account already in use.
         if automatic {
-            recipe
-                .environment
-                .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+            account::routing::Hold::Preferred
         } else {
-            recipe
-                .environment
-                .remove(account::routing::AUTOMATIC_MARKER);
+            account::routing::Hold::Pinned
         }
+        .record(recipe);
         let changed_home = chat_account_home(&session) != chat_account_home(&runtime.session);
         if automatic && !changed_home {
             return Err((

@@ -213,19 +213,25 @@ using the current account until its provider reports it exhausted, then open
 on the eligible account with the most reported allowance left.
 
 Selecting an account in a chat pins that conversation, even if it was already
-using that account. Selecting a provider default or a project account pins
-new work in that scope. Choose **Automatic** in Settings → Accounts to restore
-automatic provider routing; clear a project choice to inherit it. Existing
-saved conversations retain their previous account.
+using that account. Selecting an account for a project keeps the project's work
+on it. A provider's default is where new work starts first. While it is
+exhausted or signed out, agents, commands and chats started from the phone
+start on another account, and on the default again once it has usage. New chats
+and terminals in the window stay on it, and an automation is saved with it.
+Choose **Automatic** in Settings → Accounts to have cagents compare every
+account for each new conversation; clear a project choice to inherit the
+provider's. Existing saved conversations retain their previous account.
 
-For an automatic Claude or Codex chat, the next unsent message can switch
-accounts between turns. The daemon fences the exact idle actor, transfers only that
-conversation's history to the alternate home, and requires the provider
-to confirm the same conversation before saving the change and sending the
-untouched message. Busy conversations, queued work, approvals and other live
-owners prevent switching. A background subagent that is still running, or
-waiting on its own background work, also prevents it: the message stays unsent,
-and the conversation names the subagent to stop first, from its row in the inspector's Agents section or its transcript's header. A failed or partially executed turn is never replayed.
+For an automatic Claude or Codex chat, which an agent's is unless its launch
+named an account, the next unsent message can switch accounts between turns.
+The daemon fences the exact idle actor, transfers only that conversation's
+history to the alternate home, and requires the provider to confirm the same
+conversation before saving the change and sending the untouched message. Busy
+conversations, queued work, approvals and other live owners prevent switching.
+A background subagent that is still running, or waiting on its own background
+work, also prevents it: the message stays unsent, and the conversation names
+the subagent to stop first, from its row in the inspector's Agents section or
+its transcript's header. A failed or partially executed turn is never replayed.
 Missing, divergent or unsupported history pauses the switch and preserves the
 unsent message and original saved conversation. Omp handles its own account
 rotation. Shell terminals retain their launch homes for their lifetime.
