@@ -16,6 +16,7 @@ use crate::{
         Lineage,
         directory::{Member, Owner, Sessions, Surface},
     },
+    chat::{latest::Latest, unfinished::Fact},
     model::{ChannelId, TerminalId},
     sidebar::{AttentionState, fold_query},
 };
@@ -33,6 +34,18 @@ pub struct Pane {
     pub untitled: bool,
     /// It has news the person has not read.
     pub unread: bool,
+    /// It left something unfinished when it stopped.
+    pub stopped: Option<Stopped>,
+}
+
+/// A stopped chat, with what its row needs when the daemon no longer lists
+/// it, as after its provider crashed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stopped {
+    pub fact: Fact,
+    pub provider: Provider,
+    pub title: String,
+    pub project: Option<String>,
 }
 
 /// What the window knows that the daemon's listing doesn't say.
@@ -71,7 +84,8 @@ pub(super) struct Row {
     pub id: TerminalId,
     pub provider: Provider,
     pub title: String,
-    /// What it asks, or why it stopped, in one line.
+    /// What it asks, why it stopped, what it was asked or how its answer
+    /// opens, by its group, in one line.
     pub text: Option<String>,
     pub project: Option<String>,
     /// How it stands, where that asks something of the person or moves; a
@@ -80,9 +94,8 @@ pub(super) struct Row {
     pub unread: bool,
     /// The agent that started it, on a helper listed by itself.
     pub helps: Option<String>,
-    /// When it last did something, in Unix milliseconds. A working agent has
-    /// none: the listing says only when it last asked its model for something,
-    /// which is always just now.
+    /// When it finished or stopped, or while it works, when it set to work,
+    /// in Unix milliseconds.
     pub at: Option<u64>,
     pub group: Group,
     /// What the search looks in, folded.
@@ -128,7 +141,12 @@ pub(super) struct Agents {
 }
 
 impl Agents {
-    pub(super) fn new(sessions: &Sessions, window: &Window, now_ms: u64) -> Self {
+    pub(super) fn new(
+        sessions: &Sessions,
+        window: &Window,
+        latest: &HashMap<TerminalId, Latest>,
+        now_ms: u64,
+    ) -> Self {
         let mut seen = HashSet::new();
         // A shell where no agent has been seen has no provider. A new chat is
         // not in the listing until its first message starts it.
@@ -141,14 +159,19 @@ impl Agents {
             .collect();
         let mut rows: Vec<Row> = members
             .iter()
-            .map(|(member, provider)| row(member, *provider, window, now_ms))
+            .map(|(member, provider)| row(member, *provider, window, latest, now_ms))
             .collect();
+        // Those that stopped and are no longer listed.
+        rows.extend(window.panes.iter().filter_map(|(id, pane)| {
+            let stopped = pane.stopped.as_ref()?;
+            (stopped.fact.unfinished && !seen.contains(id)).then(|| unlisted(*id, pane, stopped))
+        }));
         let by_lineage: HashMap<Lineage, usize> = members
             .iter()
             .enumerate()
             .map(|(index, (member, _))| (member.session.lineage, index))
             .collect();
-        let parents: Vec<Option<usize>> = members
+        let mut parents: Vec<Option<usize>> = members
             .iter()
             .enumerate()
             .map(|(index, (member, _))| {
@@ -161,6 +184,7 @@ impl Agents {
                     .filter(|parent| *parent != index)
             })
             .collect();
+        parents.resize(rows.len(), None);
         let mut heads = Vec::new();
         let mut helpers: HashMap<usize, Vec<usize>> = HashMap::new();
         for index in 0..rows.len() {
@@ -189,9 +213,13 @@ impl Agents {
                 && owner != index
                 && rows[owner].group == Group::Done
             {
-                rows[owner].group = Group::Working;
-                rows[owner].mark = Some(AttentionState::Working);
-                rows[owner].at = None;
+                let latest = latest.get(&rows[owner].id);
+                let row = &mut rows[owner];
+                row.group = Group::Working;
+                row.mark = Some(AttentionState::Working);
+                row.at = latest.and_then(|latest| latest.started_at);
+                row.text = latest.and_then(asked);
+                row.search = search(&row.title, row.text.as_deref(), row.project.as_deref());
             }
         }
         heads.sort_by(|a, b| order(&rows[*a], &rows[*b]));
@@ -331,7 +359,8 @@ fn head(index: usize, rows: &[Row], parents: &[Option<usize>]) -> usize {
 /// By group. Needs you starts with the one that has waited longest, so a new
 /// request joins its end instead of moving the others; Done starts with its
 /// unread rows. The rest of each list is latest first. Working rows have no
-/// time, so they keep an order that does not move.
+/// time until the daemon saw them set to work, so they keep an order that
+/// does not move.
 fn order(a: &Row, b: &Row) -> std::cmp::Ordering {
     let key = |row: &Row| {
         let waits = row.group == Group::NeedsYou;
@@ -368,19 +397,42 @@ fn title(member: &Member, provider: Provider, window: &Window) -> String {
         })
 }
 
-fn row(member: &Member, provider: Provider, window: &Window, now_ms: u64) -> Row {
+fn row(
+    member: &Member,
+    provider: Provider,
+    window: &Window,
+    latest: &HashMap<TerminalId, Latest>,
+    now_ms: u64,
+) -> Row {
     let session = &member.session;
     let title = title(member, provider, window);
-    let (group, mark, text) = standing(member, provider, now_ms);
+    let latest = latest.get(&session.id);
+    let stopped = window
+        .panes
+        .get(&session.id)
+        .and_then(|pane| pane.stopped.as_ref());
+    let (group, mark, text) = standing(member, provider, stopped, now_ms);
+    let text = text.or_else(|| match group {
+        Group::Working => latest.and_then(asked),
+        Group::Done => latest
+            .map(|latest| latest.answered.clone())
+            .filter(|answered| !answered.is_empty()),
+        Group::NeedsYou | Group::NotFinished => None,
+    });
     let project = session.project_name.clone();
-    let search = fold_query(
-        &[
-            title.as_str(),
-            text.as_deref().unwrap_or_default(),
-            project.as_deref().unwrap_or_default(),
-        ]
-        .join("\n"),
-    );
+    let last_asked_its_model = member
+        .active_at
+        .or_else(|| member.cache.as_ref().map(|cache| cache.requested_at));
+    let at = match group {
+        Group::Working => latest.and_then(|latest| latest.started_at),
+        // Its request came with its last word.
+        Group::NeedsYou => last_asked_its_model,
+        Group::NotFinished | Group::Done => latest
+            .and_then(|latest| latest.finished_at)
+            .or_else(|| stopped.and_then(|stopped| stopped.fact.at_ms))
+            .or(last_asked_its_model),
+    };
+    let search = search(&title, text.as_deref(), project.as_deref());
     Row {
         id: session.id,
         provider,
@@ -393,22 +445,52 @@ fn row(member: &Member, provider: Provider, window: &Window, now_ms: u64) -> Row
             .get(&session.id)
             .is_some_and(|pane| pane.unread),
         helps: None,
-        at: (group != Group::Working)
-            .then(|| {
-                member
-                    .active_at
-                    .or_else(|| member.cache.as_ref().map(|cache| cache.requested_at))
-            })
-            .flatten(),
+        at,
         group,
         search,
     }
 }
 
-/// The group an agent belongs to, its mark, and what its row says.
+/// A chat the daemon no longer lists, by what it left unfinished.
+fn unlisted(id: TerminalId, pane: &Pane, stopped: &Stopped) -> Row {
+    let title = pane.name.clone().unwrap_or_else(|| stopped.title.clone());
+    let text = Some(left(&stopped.fact));
+    Row {
+        id,
+        provider: stopped.provider,
+        search: search(&title, text.as_deref(), stopped.project.as_deref()),
+        title,
+        text,
+        project: stopped.project.clone(),
+        mark: Some(AttentionState::Unconfirmed),
+        unread: pane.unread,
+        helps: None,
+        at: stopped.fact.at_ms,
+        group: Group::NotFinished,
+    }
+}
+
+/// What the search looks in: what the row shows.
+fn search(title: &str, text: Option<&str>, project: Option<&str>) -> Box<str> {
+    fold_query(&[title, text.unwrap_or_default(), project.unwrap_or_default()].join("\n"))
+}
+
+fn asked(latest: &Latest) -> Option<String> {
+    (!latest.asked.is_empty()).then(|| latest.asked.clone())
+}
+
+/// What a stopped chat left unfinished, as the sidebar describes it.
+fn left(fact: &Fact) -> String {
+    crate::sidebar::Unfinished::of([fact])
+        .map(|left| left.described.to_string())
+        .unwrap_or_default()
+}
+
+/// The group an agent belongs to, its mark, and what its row says of that.
 fn standing(
     member: &Member,
     provider: Provider,
+    left_off: Option<&Stopped>,
     now_ms: u64,
 ) -> (Group, Option<AttentionState>, Option<String>) {
     let waits = match member.session.state {
@@ -432,6 +514,13 @@ fn standing(
     }
     if let Some((mark, why)) = stopped(member, provider, now_ms) {
         return (Group::NotFinished, Some(mark), Some(why));
+    }
+    if let Some(stopped) = left_off.filter(|stopped| stopped.fact.unfinished) {
+        return (
+            Group::NotFinished,
+            Some(AttentionState::Unconfirmed),
+            Some(left(&stopped.fact)),
+        );
     }
     // An agent in a terminal that hasn't said what it is doing is running, so
     // it isn't done; nor is it known to be at work, which its mark would say.

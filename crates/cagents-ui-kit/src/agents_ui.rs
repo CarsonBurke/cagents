@@ -1,8 +1,9 @@
 //! The Work pane's Agents view: every agent once, grouped by whether it
 //! needs the person, stopped before finishing, is working or is done.
 //!
-//! The daemon's session listing says how each agent stands; the window adds
-//! the names its panes were given and what is still unread. [`list`] works
+//! The daemon's session listing says how each agent stands, and its record of
+//! them what each was last asked and answered; the window adds the names its
+//! panes were given and what is still unread. [`list`] works
 //! out the rows when either changes, and [`rows`] draws the ones in view.
 
 mod list;
@@ -19,10 +20,11 @@ use cosmic::{
 };
 
 use list::{Agents, Item};
-pub use list::{Pane, Window};
+pub use list::{Pane, Stopped, Window};
 
 use crate::{
     agent_execution::directory::Sessions,
+    chat::latest::{self, Latest, Mark},
     design::{self, space},
     live_read::{LiveRead, Ticket},
     model::TerminalId,
@@ -48,6 +50,26 @@ const FILTER: SearchIds = SearchIds {
     field: FILTER_ID,
 };
 
+/// What the daemon says of its agents, read at once.
+#[derive(Debug, Clone)]
+pub struct Read {
+    pub sessions: Sessions,
+    /// The exchanges that changed since the last read. None from a daemon
+    /// that keeps none.
+    pub latest: Option<latest::Reply>,
+    pub now_ms: u64,
+}
+
+impl Read {
+    pub fn of(sessions: Sessions, now_ms: u64) -> Self {
+        Self {
+            sessions,
+            latest: None,
+            now_ms,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     /// Open the Work pane on the Agents view.
@@ -55,7 +77,7 @@ pub enum Action {
     /// A daemon session-directory read completed for the given request ticket.
     Loaded {
         ticket: Ticket,
-        result: Result<Box<(Sessions, u64)>, String>,
+        result: Result<Box<Read>, String>,
     },
     /// Try again: reads the directory now, unless a read is in flight.
     Refresh,
@@ -148,6 +170,9 @@ impl Default for DirectoryRead {
 #[derive(Debug, Default)]
 pub struct State {
     directory: Option<Sessions>,
+    /// What each agent was last asked and answered, as far as `mark`.
+    latest: HashMap<TerminalId, Latest>,
+    mark: Option<Mark>,
     window: Window,
     now_ms: u64,
     /// The directory's read: in flight, when it last succeeded, and why it
@@ -221,6 +246,8 @@ impl State {
     /// before is dropped.
     pub fn reset(&mut self) {
         self.directory = None;
+        self.latest = HashMap::new();
+        self.mark = None;
         self.window = Window::default();
         self.helpers_open = HashSet::new();
         self.older_open = false;
@@ -239,8 +266,7 @@ impl State {
                     .0
                     .finish(ticket, std::time::Instant::now(), result)
                 {
-                    let (directory, now_ms) = *loaded;
-                    self.take(directory, now_ms);
+                    self.take(*loaded);
                 }
                 None
             }
@@ -326,12 +352,46 @@ impl State {
         }
     }
 
-    fn take(&mut self, directory: Sessions, now_ms: u64) {
-        self.now_ms = now_ms;
-        if self.directory.as_ref() != Some(&directory) {
-            self.directory = Some(directory);
+    fn take(&mut self, read: Read) {
+        self.now_ms = read.now_ms;
+        let mut changed = self.learn(read.latest);
+        if self.directory.as_ref() != Some(&read.sessions) {
+            self.directory = Some(read.sessions);
+            changed = true;
+        }
+        if changed {
             self.rebuild();
         }
+    }
+
+    /// Takes the exchanges that changed. Whether any did.
+    fn learn(&mut self, reply: Option<latest::Reply>) -> bool {
+        // A daemon that keeps none answered: what another one said of its
+        // agents says nothing of this one's.
+        let Some(reply) = reply else {
+            self.mark = None;
+            return !std::mem::take(&mut self.latest).is_empty();
+        };
+        self.mark = Some(reply.mark);
+        let told = reply
+            .chats
+            .into_iter()
+            .map(|chat| (chat.session, chat.latest));
+        if reply.all {
+            let latest = told.collect();
+            let changed = self.latest != latest;
+            self.latest = latest;
+            changed
+        } else {
+            let before = told.len();
+            self.latest.extend(told);
+            before > 0
+        }
+    }
+
+    /// How far the exchanges have been read, to ask only for what changed.
+    pub fn mark(&self) -> Option<Mark> {
+        self.mark
     }
 
     /// Works out the agents again.
@@ -341,7 +401,7 @@ impl State {
             self.builds += 1;
         }
         self.agents = match &self.directory {
-            Some(directory) => Agents::new(directory, &self.window, self.now_ms),
+            Some(directory) => Agents::new(directory, &self.window, &self.latest, self.now_ms),
             None => Agents::default(),
         };
         self.lay_out();

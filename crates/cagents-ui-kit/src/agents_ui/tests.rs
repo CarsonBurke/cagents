@@ -95,7 +95,7 @@ fn sessions(sessions: Vec<Member>) -> Sessions {
 
 fn listing(members: Vec<Member>) -> State {
     let mut state = State::default();
-    state.take(sessions(members), NOW);
+    state.take(Read::of(sessions(members), NOW));
     state
 }
 
@@ -370,7 +370,7 @@ fn a_helper_with_no_name_is_not_called_what_its_channel_is() {
 fn helpers_fold_into_the_agent_they_work_for() {
     let mut state = State::default();
     state.set_window(unread([1]));
-    state.take(
+    state.take(Read::of(
         sessions(vec![
             chat(1, "Lead", ActivityState::Idle, 5),
             helper_of(1, chat(2, "Survey", ActivityState::Working, 0)),
@@ -382,7 +382,7 @@ fn helpers_fold_into_the_agent_they_work_for() {
             helper_of(9, chat(5, "Orphan", ActivityState::Idle, 1)),
         ]),
         NOW,
-    );
+    ));
     // Work a helper is still doing comes back to its parent, which isn't
     // done until then.
     assert_eq!(
@@ -453,7 +453,7 @@ fn done_lists_unread_then_recent_and_folds_the_rest() {
         .collect();
     let mut state = State::default();
     state.set_window(unread([15, 18]));
-    state.take(sessions(members), NOW);
+    state.take(Read::of(sessions(members), NOW));
     let shown = lines(&state);
     assert_eq!(shown[..4], ["Done 20", "Chat 15", "Chat 18", "Chat 01"]);
     assert_eq!(shown.len(), 1 + DONE_SHOWN + 1);
@@ -573,7 +573,7 @@ fn the_keyboard_walks_rows_and_keeps_its_agent_when_the_list_moves() {
     // It moves to another group, and Enter still opens it.
     let mut asking = second();
     asking.session.state = ActivityState::Question;
-    state.take(sessions(vec![first(), asking]), NOW + 3_000);
+    state.take(Read::of(sessions(vec![first(), asking]), NOW + 3_000));
     assert_eq!(lines(&state)[1], "Second");
     assert_eq!(
         state.update(Action::OpenCurrent),
@@ -582,7 +582,7 @@ fn the_keyboard_walks_rows_and_keeps_its_agent_when_the_list_moves() {
     assert_eq!(state.update(step(1)), reveals(1));
 
     // Closed elsewhere, it is no longer there to open.
-    state.take(sessions(vec![second()]), NOW + 6_000);
+    state.take(Read::of(sessions(vec![second()]), NOW + 6_000));
     assert_eq!(state.update(Action::OpenCurrent), None);
     assert_eq!(state.update(step(-1)), reveals(2));
 
@@ -596,11 +596,11 @@ fn the_keyboard_walks_rows_and_keeps_its_agent_when_the_list_moves() {
     };
     for (by, next) in [(1, 4), (-1, 2)] {
         let mut state = State::default();
-        state.take(all(&[1, 2, 3, 4]), NOW);
+        state.take(Read::of(all(&[1, 2, 3, 4]), NOW));
         state.update(Action::FocusSession(session(3)));
-        state.take(all(&[1, 2, 4]), NOW + 3_000);
+        state.take(Read::of(all(&[1, 2, 4]), NOW + 3_000));
         // Another read changes nothing of that.
-        state.take(all(&[1, 2, 4, 5]), NOW + 6_000);
+        state.take(Read::of(all(&[1, 2, 4, 5]), NOW + 6_000));
         assert_eq!(state.update(step(by)), reveals(next));
     }
 }
@@ -653,7 +653,7 @@ fn a_limit_is_told_in_words_that_stay_true_after_it_resets() {
     };
     let says = |member: Member, now| {
         let mut state = State::default();
-        state.take(sessions(vec![member]), now);
+        state.take(Read::of(sessions(vec![member]), now));
         let row = row(&state, "Export taxes");
         assert_eq!(row.group, list::Group::NotFinished);
         row.text.clone().unwrap()
@@ -851,6 +851,136 @@ fn a_changed_search_and_a_cleared_one_show_the_list_from_its_top() {
     }
 }
 
+/// What the daemon says each of `chats` was asked, answered, and when it set
+/// to work and finished.
+fn words(all: bool, change: u64, chats: &[(u128, &str, &str, u64, Option<u64>)]) -> latest::Reply {
+    latest::Reply {
+        mark: Mark {
+            daemon: uuid::Uuid::from_u128(1),
+            change,
+        },
+        all,
+        chats: chats
+            .iter()
+            .map(|(id, asked, answered, started, finished)| latest::Chat {
+                session: session(*id),
+                latest: Latest {
+                    asked: (*asked).to_owned(),
+                    answered: (*answered).to_owned(),
+                    started_at: Some(*started),
+                    finished_at: *finished,
+                },
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn a_row_says_what_a_working_agent_was_asked_and_how_a_finished_one_answers() {
+    let members = vec![
+        chat(1, "Renew certificates", ActivityState::Working, 0),
+        chat(2, "Offline mode", ActivityState::Idle, 8),
+        chat(3, "Lead", ActivityState::Idle, 5),
+        helper_of(3, chat(4, "Survey", ActivityState::Working, 0)),
+    ];
+    let mut state = State::default();
+    let read = |latest| Read {
+        sessions: sessions(members.clone()),
+        latest,
+        now_ms: NOW,
+    };
+    state.take(read(Some(words(
+        true,
+        3,
+        &[
+            (1, "Renew them before Friday", "", NOW - 60_000, None),
+            (2, "Make it work offline", "Offline mode is in.", 1, Some(2)),
+            (3, "Survey the parsers", "I asked a helper.", 3, Some(4)),
+        ],
+    ))));
+    let said = |state: &State, title| {
+        let row = row(state, title);
+        (row.text.clone(), row.at)
+    };
+    assert_eq!(
+        said(&state, "Renew certificates"),
+        (Some("Renew them before Friday".into()), Some(NOW - 60_000))
+    );
+    assert_eq!(
+        said(&state, "Offline mode"),
+        (Some("Offline mode is in.".into()), Some(2))
+    );
+    // While its helper works, so does it, on what it was asked.
+    assert_eq!(
+        said(&state, "Lead"),
+        (Some("Survey the parsers".into()), Some(3))
+    );
+
+    // Only what changed comes with the next read, and nothing is worked out
+    // again when nothing did.
+    let builds = state.builds;
+    assert_eq!(state.mark().unwrap().change, 3);
+    state.take(read(Some(words(false, 3, &[]))));
+    assert_eq!(state.builds, builds);
+    state.take(read(Some(words(
+        false,
+        4,
+        &[(1, "Renew them today", "", NOW, None)],
+    ))));
+    assert_eq!(
+        said(&state, "Renew certificates").0.as_deref(),
+        Some("Renew them today")
+    );
+    assert_eq!(
+        said(&state, "Offline mode").0.as_deref(),
+        Some("Offline mode is in.")
+    );
+    // A daemon that keeps none, as one from before it did.
+    state.take(read(None));
+    assert_eq!(said(&state, "Offline mode").0, None);
+    assert_eq!(state.mark(), None);
+}
+
+#[test]
+fn a_chat_that_was_cut_off_is_not_finished_even_when_it_is_no_longer_listed() {
+    let stopped = |unfinished| Pane {
+        stopped: Some(Stopped {
+            fact: crate::chat::unfinished::Fact {
+                kind: crate::chat::unfinished::CUT_OFF.into(),
+                words: "cut off".into(),
+                unfinished,
+                at_ms: Some(NOW - 60_000),
+                detail: Some("1 command was still running: Build".into()),
+                pull_request: None,
+            },
+            provider: Provider::Claude,
+            title: "Export taxes".into(),
+            project: Some("acme".into()),
+        }),
+        ..Pane::default()
+    };
+    let mut state = listing(vec![chat(1, "Prorate", ActivityState::Idle, 5)]);
+    state.set_window(window([
+        (1, stopped(true)),
+        (2, stopped(true)),
+        // A draft pull request is no work cut short.
+        (3, stopped(false)),
+    ]));
+    assert_eq!(lines(&state), ["Not finished 2", "Export taxes", "Prorate"]);
+    for title in ["Export taxes", "Prorate"] {
+        assert_eq!(
+            row(&state, title).text.as_deref(),
+            Some("Cut off. 1 command was still running: Build")
+        );
+    }
+    // Back at work, it is that.
+    state.take(Read::of(
+        sessions(vec![chat(1, "Prorate", ActivityState::Working, 0)]),
+        NOW,
+    ));
+    assert_eq!(row(&state, "Prorate").group, list::Group::Working);
+}
+
 #[test]
 fn hundreds_of_agents_are_worked_out_once_and_only_those_in_view_are_built() {
     let members: Vec<_> = (0..600_u128)
@@ -875,14 +1005,14 @@ fn hundreds_of_agents_are_worked_out_once_and_only_those_in_view_are_built() {
     state.update(Action::Filter(SearchEvent::Input("Chat 1".into())));
     assert_eq!(state.builds, 1, "drawing and searching reuse the agents");
     // Nor does a read that found nothing new.
-    state.take(sessions(members), NOW + 3_000);
+    state.take(Read::of(sessions(members), NOW + 3_000));
     assert_eq!(state.builds, 1);
 }
 
 fn loaded(ticket: Ticket) -> Action {
     Action::Loaded {
         ticket,
-        result: Ok(Box::new((sessions(Vec::new()), 5_000))),
+        result: Ok(Box::new(Read::of(sessions(Vec::new()), 5_000))),
     }
 }
 

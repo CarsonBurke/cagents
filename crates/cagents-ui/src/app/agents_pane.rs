@@ -9,7 +9,10 @@ use crate::agent_execution::{
     Operation, Reply,
     directory::{Listed, Listing, Scope, Sessions},
 };
-use crate::agents_ui::{Action, Effect, Pane, Window};
+use crate::{
+    agents_ui::{Action, Effect, Pane, Read, Stopped, Window},
+    chat::latest::Mark,
+};
 
 impl Cagents {
     /// Reads the daemon's session directory again when it falls due, while
@@ -40,12 +43,16 @@ impl Cagents {
         }
         self.agents_ui
             .freshen()
-            .map_or_else(Task::none, fetch_agents)
+            .map_or_else(Task::none, |ticket| self.fetch_agents(ticket))
     }
 
-    /// Hands the view what this window calls its panes and channels and which
-    /// panes hold unread news, while it is on screen: a row says what its tab
-    /// does.
+    fn fetch_agents(&self, ticket: crate::live_read::Ticket) -> Task<Message> {
+        fetch_agents(ticket, self.agents_ui.mark())
+    }
+
+    /// Hands the view what this window calls its panes and channels, which
+    /// panes hold unread news and what their stopped chats left unfinished,
+    /// while it is on screen: a row says what its tab does.
     pub(super) fn sync_agents_panes(&mut self) {
         if !self.work_ui.shows_agents() || !self.work_pane_visible() {
             return;
@@ -92,6 +99,7 @@ impl Cagents {
                     }),
                     untitled,
                     unread: self.sidebar_state.has_card_update(card.id),
+                    stopped: self.stopped_chat(card),
                 };
                 (pane != Pane::default()).then_some((session, pane))
             })
@@ -106,13 +114,33 @@ impl Cagents {
         Window { panes, channels }
     }
 
+    fn stopped_chat(&self, card: &CardState) -> Option<Stopped> {
+        let CardKind::Chat(session) = &card.kind else {
+            return None;
+        };
+        let fact = self.notification_ui.unfinished.fact(card)?.clone();
+        let project = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card.id))
+            .and_then(|channel| self.sidebar_model.project(channel.project_id))
+            .map(|project| project.name.clone());
+        Some(Stopped {
+            fact,
+            provider: session.launch.provider,
+            title: self.card_own_title(card).to_owned(),
+            project,
+        })
+    }
+
     /// Triggers an immediate refresh when the Agents view comes on screen.
     pub(super) fn agents_shown(&mut self) -> Task<Message> {
         self.agents_ui
             .offer_candidates(self.work_ui.offers_candidates());
         self.agents_ui
             .begin_fetch()
-            .map_or_else(Task::none, fetch_agents)
+            .map_or_else(Task::none, |ticket| self.fetch_agents(ticket))
     }
 
     /// Opens the Work pane on the Agents view.
@@ -141,7 +169,7 @@ impl Cagents {
                 iced::widget::operation::focus(control).map(cosmic::Action::App)
             }
             Effect::Layout(layout) => self.update_work_ui(crate::work_ui::Action::Layout(layout)),
-            Effect::Fetch(ticket) => fetch_agents(ticket),
+            Effect::Fetch(ticket) => self.fetch_agents(ticket),
             Effect::FocusSession(session) => {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(session.to_string()))
             }
@@ -149,7 +177,7 @@ impl Cagents {
     }
 }
 
-fn fetch_agents(ticket: crate::live_read::Ticket) -> Task<Message> {
+fn fetch_agents(ticket: crate::live_read::Ticket, since: Option<Mark>) -> Task<Message> {
     let context = transport::Context::capture();
     let scoped = context.is_scoped();
     cosmic::task::future(async move {
@@ -168,7 +196,27 @@ fn fetch_agents(ticket: crate::live_read::Ticket) -> Task<Message> {
                     scoped,
                 )
             })?;
-            Ok(Box::new((sessions, now_ms())))
+            let latest = match client.chat_latest(since) {
+                Ok(latest) => latest,
+                // The rows read without the words, so a daemon that refuses
+                // them still lists its agents.
+                Err(error @ crate::control::ControlError::Remote { .. }) => {
+                    tracing::debug!(%error, "the daemon did not say what its agents were asked");
+                    None
+                }
+                Err(error) => {
+                    return Err(super::request_failure::message(
+                        error,
+                        super::request_failure::Activity::ViewAgents,
+                        scoped,
+                    ));
+                }
+            };
+            Ok(Box::new(Read {
+                sessions,
+                latest,
+                now_ms: now_ms(),
+            }))
         })
         .await
         .unwrap_or_else(|error| {

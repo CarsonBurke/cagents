@@ -298,7 +298,7 @@ pub(super) mod tests {
             let ticket = app.agents_ui.reading_ticket().unwrap();
             drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
                 ticket,
-                result: Ok(Box::new((empty_sessions(), 1))),
+                result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 1))),
             }));
 
             // Ordinary outage: both DaemonHealth(Unreachable) and HostDisconnected,
@@ -336,7 +336,7 @@ pub(super) mod tests {
             let ticket = app.agents_ui.reading_ticket().unwrap();
             drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
                 ticket,
-                result: Ok(Box::new((empty_sessions(), 2))),
+                result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 2))),
             }));
 
             // A subsequent standalone disconnect/rebind immediately after
@@ -351,7 +351,7 @@ pub(super) mod tests {
             let ticket = app.agents_ui.reading_ticket().unwrap();
             drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
                 ticket,
-                result: Ok(Box::new((empty_sessions(), 3))),
+                result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 3))),
             }));
         }
 
@@ -362,7 +362,7 @@ pub(super) mod tests {
         let ticket = app.agents_ui.begin_fetch().unwrap();
         drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
             ticket,
-            result: Ok(Box::new((empty_sessions(), 10))),
+            result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 10))),
         }));
         drop(app.update(Message::DaemonHealth(
             crate::daemon_health::State::Unreachable {
@@ -383,7 +383,7 @@ pub(super) mod tests {
         let ticket = app.agents_ui.reading_ticket().unwrap();
         drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
             ticket,
-            result: Ok(Box::new((empty_sessions(), 4))),
+            result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 4))),
         }));
 
         // Transient Unresponsive -> Responsive where the watch stream never
@@ -402,7 +402,7 @@ pub(super) mod tests {
         let ticket = app.agents_ui.reading_ticket().unwrap();
         drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
             ticket,
-            result: Ok(Box::new((empty_sessions(), 5))),
+            result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 5))),
         }));
         app.live_panes
             .age(LAGGED_DISCONNECT_WINDOW + Duration::from_secs(1));
@@ -481,7 +481,7 @@ pub(super) mod tests {
         let ticket = app.agents_ui.reading_ticket().unwrap();
         drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
             ticket,
-            result: Ok(Box::new((empty_sessions(), 100))),
+            result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 100))),
         }));
         let settled_id = identities(app.agents_subscription());
         assert_eq!(settled_id.len(), 1);
@@ -531,7 +531,7 @@ pub(super) mod tests {
         let ticket = app.agents_ui.reading_ticket().unwrap();
         drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
             ticket,
-            result: Ok(Box::new((empty_sessions(), 101))),
+            result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 101))),
         }));
 
         // Catch-up does nothing while fresh, and reads once CADENCE elapses.
