@@ -148,7 +148,7 @@ fn gone() -> api::Error {
     api::Error {
         open_url: None,
         code: api::ErrorCode::NotFound,
-        message: "What was printed above this is no longer in the terminal.".into(),
+        message: "The output above this was cleared or laid out anew. Go back to the latest output to read it.".into(),
     }
 }
 
@@ -356,7 +356,7 @@ impl Reader {
                     break Some((!first).then_some(place));
                 }
             } else {
-                strayed += height - usize::from(place.rows);
+                strayed += height.saturating_sub(usize::from(place.rows));
                 if first || strayed > searched {
                     break None;
                 }
