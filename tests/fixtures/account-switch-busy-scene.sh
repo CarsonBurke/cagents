@@ -14,7 +14,8 @@
 # It then sends again, frees the daemon while that retry waits, and
 # captures where the message went. With VARIANT=exit, the
 # conversation's own Codex process exits during the wait instead, and the
-# scene ends at the refusal. VARIANT=exclusive holds the daemon exclusively.
+# scene ends at the refusal. VARIANT=exclusive has the daemon busy before the
+# switch has even reached it.
 # VARIANT=diverged leaves the daemon free, but gives the other account a
 # different copy of the conversation's history, so the daemon refuses the
 # switch for that reason before changing anything; the scene then removes the
@@ -95,16 +96,20 @@ composer() {
     [ -n "$at" ] || { echo 'Could not locate the native chat composer.' >&2; return 1; }
     "$ne" drive click "$at" >/dev/null
 }
-hold() { # Keep the daemon busy with a held shutdown preflight.
-    # VARIANT=exclusive holds the daemon as a long operation does, so even
-    # the switch's handshake waits; otherwise as a slow ordinary request.
-    "$ne" env sh -c 'case $1 in exclusive) echo exclusive ;; esac >"$HOME/.cagents-fixture-hold-preflight"' sh "${VARIANT:-}"
-    # The preflight's own client gives up after a few seconds; the daemon
-    # keeps holding its admission until the marker goes.
+hold() { # Keep the daemon busy as a long operation does.
+    if [ "${VARIANT:-}" != exclusive ]; then
+        # From the moment the switch arrives, so it waits in the daemon.
+        "$ne" env sh -c 'touch "$HOME/.cagents-fixture-hold-switch"'
+        return
+    fi
+    # From now on, so even the switch's handshake waits. The preflight's own
+    # client gives up after a few seconds; the daemon keeps holding its
+    # admission until the marker goes.
+    "$ne" env sh -c 'echo exclusive >"$HOME/.cagents-fixture-hold-preflight"'
     "$ne" cli daemon preflight >/dev/null 2>&1 || :
 }
 release() {
-    "$ne" env sh -c 'rm -f "$HOME/.cagents-fixture-hold-preflight"'
+    "$ne" env sh -c 'rm -f "$HOME/.cagents-fixture-hold-preflight" "$HOME/.cagents-fixture-hold-switch"'
 }
 trap release EXIT
 refresh() { # Ask the app to check the system Codex account again now.
