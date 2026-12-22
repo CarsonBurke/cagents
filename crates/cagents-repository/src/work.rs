@@ -630,9 +630,38 @@ pub enum Relation {
 }
 
 impl Relation {
+    pub const ALL: [Self; 7] = [
+        Self::Created,
+        Self::Pushed,
+        Self::Edited,
+        Self::CheckedOut,
+        Self::Updated,
+        Self::Reviewed,
+        Self::Mentioned,
+    ];
+
     /// Everything stronger than a mention is work the conversation did.
     pub fn worked_on(self) -> bool {
         self != Self::Mentioned
+    }
+
+    /// Whether it wrote the pull request's changes. Whoever last did holds
+    /// the pull request; looking at it or deciding about it holds nothing.
+    pub fn holds(self) -> bool {
+        matches!(self, Self::Created | Self::Pushed | Self::Edited)
+    }
+
+    /// The word it is stored and reported by.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Pushed => "pushed",
+            Self::Edited => "edited",
+            Self::CheckedOut => "checked_out",
+            Self::Updated => "updated",
+            Self::Reviewed => "reviewed",
+            Self::Mentioned => "mentioned",
+        }
     }
 
     pub fn label(self) -> &'static str {

@@ -217,6 +217,72 @@ pub fn pull_request_path_segment(value: &str) -> Result<String, String> {
     String::from_utf8(decoded).map_err(|_| "The repository URL is not UTF-8".into())
 }
 
+/// `gh -R` accepts `OWNER/REPO` or `HOST/OWNER/REPO`.
+pub fn repository_selector(value: &str) -> Option<GitHubRepoKey> {
+    let parts = value.split('/').collect::<Vec<_>>();
+    match parts.as_slice() {
+        [owner, name] => GitHubRepoKey::new("github.com", None, *owner, *name).ok(),
+        [host, owner, name] => {
+            let (host, port) = match host.rsplit_once(':') {
+                Some((host, port)) => (host, port.parse().ok()),
+                None => (*host, None),
+            };
+            GitHubRepoKey::new(host, port, *owner, *name).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Pull request URLs in free text: `https://HOST/OWNER/REPO/pull/N`, with or
+/// without a trailing `/files`, query or fragment, and wrapped in Markdown,
+/// quotes or punctuation.
+pub fn pull_request_urls(text: &str) -> Vec<PullRequestKey> {
+    numbered_urls(text, "/pull/", PullRequestKey::from_url)
+}
+
+/// Issue URLs in free text, `https://HOST/OWNER/REPO/issues/N`, read as
+/// [`pull_request_urls`] reads a pull request's.
+pub fn issue_urls(text: &str) -> Vec<PullRequestKey> {
+    numbered_urls(text, "/issues/", PullRequestKey::from_issue_url)
+}
+
+/// The addresses in `text` whose path has `segment` before a number, as
+/// `parse` reads one.
+fn numbered_urls(
+    text: &str,
+    segment: &str,
+    parse: fn(&str) -> Result<PullRequestKey, String>,
+) -> Vec<PullRequestKey> {
+    let mut keys = Vec::new();
+    if !text.contains(segment) {
+        return keys;
+    }
+    let mut rest = text;
+    while let Some(start) = rest.find("https://") {
+        let candidate = &rest[start..];
+        let end = candidate
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | ')' | ']' | '|')
+            })
+            .unwrap_or(candidate.len());
+        let url = &candidate[..end];
+        rest = &candidate[end..];
+        let url = url.split(['?', '#']).next().unwrap_or(url);
+        let url = url.trim_end_matches(['.', ',', ';', ':', '!', '*']);
+        // An owner or a repository may itself be called `pull` or `issues`.
+        let key = url
+            .match_indices(segment.trim_end_matches('/'))
+            .find_map(|(index, kind)| {
+                let tail = url[index + kind.len()..].strip_prefix('/')?;
+                let number_len = tail.find('/').unwrap_or(tail.len());
+                let end = url.len() - tail.len() + number_len;
+                parse(&url[..end]).ok()
+            });
+        keys.extend(key);
+    }
+    keys
+}
+
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;

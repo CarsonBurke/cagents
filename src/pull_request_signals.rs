@@ -6,14 +6,17 @@
 //! number or a branch to a pull request is the forge poller's job.
 
 use crate::chat::shell::{self, OutputLink, Simple, Stdin};
-use crate::github_identity::{GitHubRepoKey, PullRequestKey};
+use crate::github_identity::{GitHubRepoKey, PullRequestKey, repository_selector};
 use serde::{Deserialize, Serialize};
 
 pub mod scope;
 #[cfg(test)]
 mod tests;
 
-pub use crate::work::Relation;
+pub use crate::{
+    github_identity::{issue_urls, pull_request_urls},
+    work::Relation,
+};
 
 /// A pull request as precisely as the transcript names it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -60,6 +63,9 @@ pub enum Reference {
 pub struct Signal {
     pub reference: Reference,
     pub relation: Relation,
+    /// Where the command went first, by `cd` or `git -C`, for a branch or
+    /// number that names no repository: it is in the one there.
+    pub directory: Option<String>,
 }
 
 /// [`GitHubRepoKey`] ordered by its fields, so references sort and dedupe.
@@ -123,6 +129,34 @@ fn signal(reference: Reference, relation: Relation) -> Signal {
     Signal {
         reference,
         relation,
+        directory: None,
+    }
+}
+
+/// What a command that went to `directory` points at.
+fn signal_in(directory: &Option<String>, reference: Reference, relation: Relation) -> Signal {
+    let unnamed = matches!(
+        reference,
+        Reference::Number(_)
+            | Reference::Branch {
+                repository: None,
+                ..
+            }
+    );
+    Signal {
+        directory: directory.clone().filter(|_| unnamed),
+        ..signal(reference, relation)
+    }
+}
+
+/// Where a command that goes to `next` from `directory` ends up.
+fn entered(directory: Option<String>, next: &str) -> String {
+    match directory {
+        Some(directory) if !next.starts_with('~') => {
+            let entered = std::path::Path::new(&directory).join(next);
+            entered.to_string_lossy().into_owned()
+        }
+        _ => next.to_owned(),
     }
 }
 
@@ -133,20 +167,34 @@ fn key_reference(key: &PullRequestKey) -> Reference {
 /// A shell command a provider ran, with what it printed. `succeeded` is
 /// `None` while it runs or when the provider does not say.
 pub fn command(command: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
+    let mut signals = ran(command, output, succeeded);
+    // A commit points at no pull request.
+    signals.retain(|signal| signal.relation != Relation::Edited);
+    dedupe(signals)
+}
+
+/// What [`command`] reads, and the branches the command committed to, as
+/// edited.
+pub fn work(command: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
+    dedupe(ran(command, output, succeeded))
+}
+
+fn ran(command: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
     let mut signals = Vec::new();
-    script(command, output, succeeded, 0, true, &mut signals);
+    script(command, output, succeeded, None, 0, true, &mut signals);
     // Any pull request URL in the command itself, such as `curl` or
     // `gh api` against one, at least names it.
     for key in pull_request_urls(command) {
         signals.push(signal(key_reference(&key), Relation::Mentioned));
     }
-    dedupe(signals)
+    signals
 }
 
 fn script(
     command: &str,
     output: &str,
     succeeded: Option<bool>,
+    mut directory: Option<String>,
     depth: usize,
     owns_result: bool,
     signals: &mut Vec<Signal>,
@@ -162,7 +210,6 @@ fn script(
     let result = result
         .filter(|_| owns_result)
         .map(|index| result_source(&commands, index));
-    let mut directory = None;
     for (index, simple) in commands.into_iter().enumerate() {
         let words = command_words(&simple.argv);
         let Some((program, rest)) = words.split_first() else {
@@ -170,7 +217,11 @@ fn script(
         };
         let owns_result = result == Some(index);
         match program_name(program) {
-            "cd" => directory = rest.first().cloned(),
+            "cd" => {
+                if let Some(next) = rest.first() {
+                    directory = Some(entered(directory, next));
+                }
+            }
             "git" => git(rest, output, succeeded, &directory, signals),
             "gh" => {
                 let output = if owns_result { output } else { "" };
@@ -178,8 +229,18 @@ fn script(
             }
             _ if depth < 2 => {
                 if let Some(inner) = shell::script(words) {
-                    // A directory change in the wrapper cannot change ours.
-                    script(inner, output, succeeded, depth + 1, owns_result, signals);
+                    // It starts where we are, and going elsewhere in it
+                    // doesn't move us.
+                    let directory = directory.clone();
+                    script(
+                        inner,
+                        output,
+                        succeeded,
+                        directory,
+                        depth + 1,
+                        owns_result,
+                        signals,
+                    );
                 }
             }
             _ => {}
@@ -359,13 +420,17 @@ pub fn prose(text: &str) -> Vec<Signal> {
     dedupe(signals)
 }
 
+/// Each reference once in each directory, with its strongest relation there.
 fn dedupe(mut signals: Vec<Signal>) -> Vec<Signal> {
     signals.sort_by(|a, b| {
         a.reference
             .cmp(&b.reference)
+            .then_with(|| a.directory.cmp(&b.directory))
             .then(a.relation.cmp(&b.relation))
     });
-    signals.dedup_by(|later, earlier| later.reference == earlier.reference);
+    signals.dedup_by(|later, earlier| {
+        later.reference == earlier.reference && later.directory == earlier.directory
+    });
     signals
 }
 
@@ -403,7 +468,9 @@ fn git(
     while let Some(arg) = args.get(index) {
         match arg.as_str() {
             "-C" => {
-                directory = args.get(index + 1).cloned();
+                if let Some(next) = args.get(index + 1) {
+                    directory = Some(entered(directory, next));
+                }
                 index += 2;
             }
             "-c" | "--git-dir" | "--work-tree" | "--namespace" => index += 2,
@@ -417,9 +484,11 @@ fn git(
     let rest = &args[index + 1..];
     match subcommand.as_str() {
         "push" => push(rest, output, succeeded, directory, signals),
+        "commit" => commit(rest, output, succeeded, directory, signals),
         "checkout" | "switch" => {
             if let Some(branch) = checkout_branch(rest) {
-                signals.push(signal(
+                signals.push(signal_in(
+                    &directory,
                     Reference::Branch {
                         repository: None,
                         name: branch,
@@ -430,7 +499,8 @@ fn git(
         }
         "worktree" if rest.first().map(String::as_str) == Some("add") => {
             if let Some(branch) = worktree_branch(&rest[1..]) {
-                signals.push(signal(
+                signals.push(signal_in(
+                    &directory,
                     Reference::Branch {
                         repository: None,
                         name: branch,
@@ -507,6 +577,49 @@ fn strip_remote_prefix(branch: &str) -> String {
     branch.to_owned()
 }
 
+/// A commit is an edit of the branch it was made on, which it prints.
+fn commit(
+    args: &[String],
+    output: &str,
+    succeeded: Option<bool>,
+    directory: Option<String>,
+    signals: &mut Vec<Signal>,
+) {
+    let mut committed = output.lines().filter_map(committed_branch).peekable();
+    if committed.peek().is_some() {
+        signals.extend(committed.map(|name| {
+            let branch = Reference::Branch {
+                repository: None,
+                name: name.to_owned(),
+            };
+            signal_in(&directory, branch, Relation::Edited)
+        }));
+        return;
+    }
+    // Quiet or filtered output: only a commit that is known to have worked
+    // says that there was one.
+    if succeeded == Some(true)
+        && !output.contains("nothing to commit")
+        && !output.contains("added to commit")
+        && !args.iter().any(|arg| arg == "--dry-run")
+    {
+        signals.push(signal(
+            Reference::CurrentBranch { directory },
+            Relation::Edited,
+        ));
+    }
+}
+
+/// The branch in `[fix/login 1a2b3c4] Fix the login page`. A detached head's
+/// commit is on none.
+fn committed_branch(line: &str) -> Option<&str> {
+    let (summary, _) = line.trim_start().strip_prefix('[')?.split_once(']')?;
+    let (branch, commit) = summary.split_once(' ')?;
+    let commit = commit.strip_prefix("(root-commit) ").unwrap_or(commit);
+    let abbreviated = commit.len() >= 4 && commit.bytes().all(|byte| byte.is_ascii_hexdigit());
+    (abbreviated && plausible_branch(branch)).then_some(branch)
+}
+
 fn push(
     args: &[String],
     output: &str,
@@ -517,7 +630,8 @@ fn push(
     let reported = pushed_branches(output);
     if !reported.is_empty() {
         for (repository, name) in reported {
-            signals.push(signal(
+            signals.push(signal_in(
+                &directory,
                 Reference::Branch {
                     repository: repository.as_ref().map(Into::into),
                     name,
@@ -572,7 +686,8 @@ fn push(
                 Relation::Pushed,
             ));
         } else if plausible_branch(destination) && !destination.starts_with("refs/") {
-            signals.push(signal(
+            signals.push(signal_in(
+                &directory,
                 Reference::Branch {
                     repository: None,
                     name: destination.to_owned(),
@@ -792,7 +907,7 @@ fn gh(
             directory: directory.clone(),
         },
     };
-    signals.push(signal(reference, relation));
+    signals.push(signal_in(directory, reference, relation));
 }
 
 /// Remove provider framing after stdout and remember a reported exit failure.
@@ -847,22 +962,6 @@ fn output_counter(line: &str) -> bool {
         .is_some_and(|count| count.parse::<u64>().is_ok())
 }
 
-/// `gh -R` accepts `OWNER/REPO` or `HOST/OWNER/REPO`.
-fn repository_selector(value: &str) -> Option<GitHubRepoKey> {
-    let parts = value.split('/').collect::<Vec<_>>();
-    match parts.as_slice() {
-        [owner, name] => GitHubRepoKey::new("github.com", None, *owner, *name).ok(),
-        [host, owner, name] => {
-            let (host, port) = match host.rsplit_once(':') {
-                Some((host, port)) => (host, port.parse().ok()),
-                None => (*host, None),
-            };
-            GitHubRepoKey::new(host, port, *owner, *name).ok()
-        }
-        _ => None,
-    }
-}
-
 /// A `gh pr` selector: a number, a URL or a branch.
 fn selector_reference(selector: &str, repository: Option<&GitHubRepoKey>) -> Option<Reference> {
     if let Some(key) = pull_request_urls(selector).into_iter().next() {
@@ -887,56 +986,6 @@ fn selector_reference(selector: &str, repository: Option<&GitHubRepoKey>) -> Opt
         repository: None,
         name: branch.to_owned(),
     })
-}
-
-/// Pull request URLs in free text: `https://HOST/OWNER/REPO/pull/N`, with or
-/// without a trailing `/files`, query or fragment, and wrapped in Markdown,
-/// quotes or punctuation.
-pub fn pull_request_urls(text: &str) -> Vec<PullRequestKey> {
-    numbered_urls(text, "/pull/", PullRequestKey::from_url)
-}
-
-/// Issue URLs in free text, `https://HOST/OWNER/REPO/issues/N`, read as
-/// [`pull_request_urls`] reads a pull request's.
-pub fn issue_urls(text: &str) -> Vec<PullRequestKey> {
-    numbered_urls(text, "/issues/", PullRequestKey::from_issue_url)
-}
-
-/// The addresses in `text` whose path has `segment` before a number, as
-/// `parse` reads one.
-fn numbered_urls(
-    text: &str,
-    segment: &str,
-    parse: fn(&str) -> Result<PullRequestKey, String>,
-) -> Vec<PullRequestKey> {
-    let mut keys = Vec::new();
-    if !text.contains(segment) {
-        return keys;
-    }
-    let mut rest = text;
-    while let Some(start) = rest.find("https://") {
-        let candidate = &rest[start..];
-        let end = candidate
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | ')' | ']' | '|')
-            })
-            .unwrap_or(candidate.len());
-        let url = &candidate[..end];
-        rest = &candidate[end..];
-        let url = url.split(['?', '#']).next().unwrap_or(url);
-        let url = url.trim_end_matches(['.', ',', ';', ':', '!', '*']);
-        // An owner or a repository may itself be called `pull` or `issues`.
-        let key = url
-            .match_indices(segment.trim_end_matches('/'))
-            .find_map(|(index, kind)| {
-                let tail = url[index + kind.len()..].strip_prefix('/')?;
-                let number_len = tail.find('/').unwrap_or(tail.len());
-                let end = url.len() - tail.len() + number_len;
-                parse(&url[..end]).ok()
-            });
-        keys.extend(key);
-    }
-    keys
 }
 
 /// `owner/repo#N` and `#N` in one line of prose, read as the chat reads a

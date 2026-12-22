@@ -770,3 +770,113 @@ fn a_shell_wrapped_command_is_read_inside_its_wrapper() {
         vec![(Reference::Number(21), Relation::CheckedOut)]
     );
 }
+
+/// A commit is work on its branch; what a conversation points at doesn't
+/// include it.
+#[test]
+fn a_commit_is_work_on_the_branch_it_was_made_on() {
+    let here = |name: &str| (branch(None, name), Relation::Edited);
+    let current = |directory: Option<&str>| {
+        let directory = directory.map(str::to_owned);
+        (Reference::CurrentBranch { directory }, Relation::Edited)
+    };
+    for (script, output, succeeded, expected) in [
+        (
+            "git commit -m Fix",
+            "[fix/login 1a2b3c4] Fix\n 1 file changed\n",
+            Some(true),
+            vec![here("fix/login")],
+        ),
+        (
+            "git commit -m Start",
+            "[main (root-commit) 1a2b3c4] Start\n",
+            None,
+            vec![here("main")],
+        ),
+        // On no branch.
+        (
+            "git commit -m Fix",
+            "[detached HEAD 1a2b3c4] Fix\n",
+            None,
+            vec![],
+        ),
+        ("git commit -qm Fix", "", Some(true), vec![current(None)]),
+        (
+            "cd /work/app && cd login && git commit -qam Fix",
+            "",
+            Some(true),
+            vec![current(Some("/work/app/login"))],
+        ),
+        // Whether these committed anything isn't known, or it is that they
+        // didn't.
+        ("git commit -qm Fix", "", None, vec![]),
+        ("git commit -qm Fix", "", Some(false), vec![]),
+        ("git commit --dry-run", "", Some(true), vec![]),
+        (
+            "git commit -m Fix || true",
+            "On branch fix/login\nnothing to commit, working tree clean\n",
+            Some(true),
+            vec![],
+        ),
+    ] {
+        assert_eq!(
+            of(&work(script, output, succeeded)),
+            expected,
+            "{script}: {output}"
+        );
+        assert_eq!(command(script, output, succeeded), [], "{script}: {output}");
+    }
+    // The commit doesn't hide that the branch was checked out.
+    let script = "git checkout fix/login && git commit -m Fix";
+    let output = "[fix/login 1a2b3c4] Fix\n";
+    assert_eq!(
+        of(&command(script, output, Some(true))),
+        [(branch(None, "fix/login"), Relation::CheckedOut)]
+    );
+    assert_eq!(of(&work(script, output, Some(true))), [here("fix/login")]);
+}
+
+/// A branch or number that names no repository is in the one its command
+/// went to.
+#[test]
+fn a_command_says_where_it_went() {
+    let to = "To github.com:o/r.git\n * [new branch]      x -> x\n";
+    for (script, output, expected) in [
+        ("git push origin x", "", vec![None]),
+        ("cd /a && git push origin x", "", vec![Some("/a")]),
+        ("cd /a && cd b && git push origin x", "", vec![Some("/a/b")]),
+        (
+            "cd /a && cd ~/b && git push origin x",
+            "",
+            vec![Some("~/b")],
+        ),
+        ("git -C ../b push origin x", "", vec![Some("../b")]),
+        ("cd /a && git -C b push origin x", "", vec![Some("/a/b")]),
+        (
+            "cd /a && bash -c 'cd b && git push origin x'",
+            "",
+            vec![Some("/a/b")],
+        ),
+        // Going elsewhere in a script of its own moves nothing after it.
+        (
+            "cd /a && bash -c 'cd b' && git push origin x",
+            "",
+            vec![Some("/a")],
+        ),
+        ("cd /a && gh pr merge 7", "", vec![Some("/a")]),
+        // Git names the repository itself.
+        ("cd /a && git push origin x", to, vec![None]),
+        (
+            "git -C /a push origin x && git -C /b push origin x",
+            "",
+            vec![Some("/a"), Some("/b")],
+        ),
+    ] {
+        let signals = command(script, output, Some(true));
+        let directories = signals
+            .iter()
+            .map(|signal| signal.directory.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(directories, expected, "{script}");
+    }
+}

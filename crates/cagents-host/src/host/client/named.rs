@@ -11,8 +11,8 @@ use crate::terminal_ipc::named::{
     ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
     PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName,
     ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkHolders, WorkHoldersReply,
+    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -505,6 +505,29 @@ fn dispatch(
             };
             let response = candidates.process_steward(host, request.authority, request.request)?;
             reply::<CandidateSteward>(frame, proof, CandidateStewardReply(response), Vec::new())
+        }
+        Some(WorkHolders::CAPABILITY) => {
+            let WorkHolders { scope } = payload::<WorkHolders>(frame)?;
+            let holders = work_reader(host, client_id, &scope)?
+                .held(host, &scope)
+                .map_err(|message| {
+                    ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                })?;
+            reply::<WorkHolders>(frame, proof, WorkHoldersReply(holders), Vec::new())
+        }
+        Some(WorkShow::CAPABILITY) => {
+            use crate::agent_execution::Origin;
+            let WorkShow { authority, asked } = payload::<WorkShow>(frame)?;
+            let mut shown = work_reader(host, client_id, &asked.scope)?
+                .show(host, &asked)
+                .map_err(|message| {
+                    ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                })?;
+            shown.asker = match super::super::agent_execution::caller(host, &authority) {
+                Ok((Origin::Child { parent }, _)) => Some(parent),
+                _ => None,
+            };
+            reply::<WorkShow>(frame, proof, WorkShowReply(shown), Vec::new())
         }
         Some(TerminalHookActivity::CAPABILITY) => {
             use crate::agent_execution::{Operation, mailbox::Hook};
@@ -1145,6 +1168,32 @@ fn automation_response(
             false,
         )),
     }
+}
+
+/// Admits a read of what the Work board of `scope` shows as the board's own
+/// read is.
+fn work_reader(
+    host: &SharedHost,
+    client: ClientId,
+    scope: &crate::work::Scope,
+) -> Result<super::super::work::Handle, ProtocolError> {
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    admit_shared_request(
+        host,
+        client,
+        &ClientRequest::Work(crate::work::Request::Board {
+            scope: scope.clone(),
+            fresh: false,
+        }),
+    )?;
+    host.services().work().ok_or_else(|| {
+        ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "The Work board is unavailable",
+            false,
+        )
+    })
 }
 
 fn candidate_reader(

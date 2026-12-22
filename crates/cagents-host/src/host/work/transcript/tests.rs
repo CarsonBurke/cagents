@@ -24,7 +24,10 @@ fn bare(number: u64, message: &[RepoKeyOrd]) -> Reference {
 }
 
 fn read(format: Format, subagent: bool, lines: &[Value]) -> Vec<(Reference, Relation, bool)> {
-    let mut reader = Reader::new(format, subagent);
+    read_with(&mut Reader::new(format, subagent), lines)
+}
+
+fn read_with(reader: &mut Reader, lines: &[Value]) -> Vec<(Reference, Relation, bool)> {
     let mut found = Vec::new();
     for line in lines {
         reader.line(line.to_string().as_bytes(), &mut found);
@@ -244,19 +247,24 @@ fn unanswered_calls_are_bounded() {
     assert!(found.is_empty());
 }
 
-/// The native-evidence conversation in `tests/fixtures/conversation-work`
-/// replays these frames; what they point at is what its Work list shows.
-#[test]
-fn the_conversation_work_fixture_reads_as_its_documented_work() {
+/// What the conversation in `tests/fixtures/conversation-work` says and does.
+fn conversation_work() -> Vec<Value> {
     let template = include_str!("../../../../../../tests/fixtures/conversation-work/frames.jsonl");
-    let lines = template
+    template
         .lines()
         .map(|line| {
             serde_json::from_str::<Value>(&line.replace("@PROJECT@", "/w/app"))
                 .expect("a frame is JSON")
         })
         .filter(|frame| frame["type"] == "assistant" || frame["type"] == "user")
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// Native evidence replays these frames; what they point at is what its Work
+/// list shows.
+#[test]
+fn the_conversation_work_fixture_reads_as_its_documented_work() {
+    let lines = conversation_work();
     let repository = RepoKeyOrd {
         host: "github.com".into(),
         port: None,
@@ -314,4 +322,114 @@ fn the_conversation_work_fixture_reads_as_its_documented_work() {
             ),
         ]
     );
+}
+
+#[test]
+fn reading_only_work_misses_none_of_it() {
+    let codex = [
+        json!({"type": "session_meta", "payload": {"id": "t", "cwd": "/w/app"}}),
+        json!({"type": "response_item", "payload": {"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "Landing #2"}]}}),
+        json!({"type": "response_item", "payload": {"type": "function_call", "name": "shell",
+            "call_id": "c1", "arguments": json!({"command": "git push"}).to_string()}}),
+        json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1",
+            "output": "To github.com:o/r.git\n * [new branch]      feat -> feat\n"}}),
+        json!({"type": "response_item", "payload": {"type": "local_shell_call", "call_id": "c2",
+            "action": {"command": ["git", "push"]}}}),
+        json!({"type": "response_item", "payload": {"type": "local_shell_call_output",
+            "call_id": "c2",
+            "output": "To github.com:o/r.git\n * [new branch]      more -> more\n"}}),
+        json!({"type": "response_item", "payload": {"type": "custom_tool_call",
+            "name": "apply_patch", "call_id": "c3",
+            "input": "*** Begin Patch\n*** Update File: src/a.rs\n*** End Patch"}}),
+        json!({"type": "response_item", "payload": {"type": "function_call",
+            "name": "create_pull_request", "call_id": "c4", "arguments": "{}"}}),
+        json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c4",
+            "output": "https://github.com/o/r/pull/8"}}),
+        json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "CommandExecution", "command": ["/bin/bash", "-lc", "gh pr edit 8 --title A"],
+            "cwd": "file:///w/app", "aggregated_output": "https://github.com/o/r/pull/8\n",
+            "exit_code": 0}}}),
+        json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "FileChange", "status": "completed",
+            "changes": {"/w/app/src/b.rs": {}, "/w/app/src/c.rs": {}}}}}),
+        json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "McpToolCall", "tool": "create_pull_request", "arguments": {},
+            "result": {"content": [{"type": "text", "text": "https://github.com/o/r/pull/9"}]}}}}),
+    ];
+    // Commits point at no pull request, so only a reader of work has them.
+    for (format, lines, expected, commits) in [
+        (Format::Claude, conversation_work(), 12, 3),
+        (Format::Codex, codex.to_vec(), 7, 0),
+    ] {
+        let work = |found: Vec<(Reference, Relation, bool)>| {
+            found
+                .into_iter()
+                .filter(|(_, relation, _)| relation.worked_on())
+                .collect::<Vec<_>>()
+        };
+        let all = work(read(format, false, &lines));
+        assert_eq!(all.len(), expected, "{all:#?}");
+        let mut reader = Reader::work_only(format, false);
+        let read = work(read_with(&mut reader, &lines));
+        assert_eq!(read.len(), expected + commits, "{read:#?}");
+        for one in &all {
+            assert!(read.contains(one), "{one:?} is missing of {read:#?}");
+        }
+        assert!(reader.settled());
+    }
+}
+
+#[test]
+fn a_forks_copies_are_not_its_work() {
+    let pushed = |at: &str| {
+        json!({"timestamp": at, "type": "event_msg", "payload": {"type": "item_completed",
+            "item": {"type": "CommandExecution", "command": "git push", "exit_code": 0,
+            "aggregated_output": "To github.com:o/r.git\n * [new branch]      feat -> feat\n"}}})
+    };
+    let meta = |more: Value| {
+        let mut payload = json!({"id": "t", "cwd": "/w/app"});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        json!({"timestamp": "2026-11-01T10:00:00Z", "type": "session_meta", "payload": payload})
+    };
+    let count =
+        |lines: &[Value]| read_with(&mut Reader::work_only(Format::Codex, false), lines).len();
+    let (copied, own) = (
+        pushed("2026-11-01T10:00:01Z"),
+        pushed("2026-11-01T10:00:09Z"),
+    );
+    let forked = meta(json!({"forked_from_id": "s"}));
+    // The original's own first line is copied too.
+    let original = meta(json!({}));
+    assert_eq!(count(&[forked.clone(), original, copied.clone()]), 0);
+    assert_eq!(count(&[forked, copied.clone(), own]), 1);
+    assert_eq!(count(&[meta(json!({})), copied]), 1);
+
+    let mut call = claude_call("t1", "Edit", json!({"file_path": "/w/app/a.rs"}));
+    let count = |line: &Value| {
+        let mut reader = Reader::work_only(Format::Claude, false);
+        read_with(&mut reader, std::slice::from_ref(line)).len()
+    };
+    assert_eq!(count(&call), 1);
+    call["forkedFrom"] = json!({"sessionId": "s", "messageUuid": "m"});
+    assert_eq!(count(&call), 0);
+}
+
+#[test]
+fn a_codex_thread_names_those_it_started_but_not_its_parent() {
+    let mut reader = Reader::work_only(Format::Codex, false);
+    let item = |item: Value| json!({"type": "event_msg", "payload": {"type": "item_completed", "item": item}});
+    read_with(
+        &mut reader,
+        &[
+            json!({"type": "session_meta", "payload": {"id": "t", "parent_thread_id": "p"}}),
+            item(json!({"type": "SubAgentActivity", "agent_thread_id": "a"})),
+            item(json!({"type": "CollabAgentToolCall", "receiver_thread_ids": ["b", "p"]})),
+        ],
+    );
+    assert_eq!(reader.take_threads(), ["a", "b"].map(str::to_owned).into());
+    assert!(reader.take_threads().is_empty());
 }
