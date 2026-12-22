@@ -377,8 +377,11 @@ held = b"x" * (64 << 20)  # written, so charged to the cgroup
 ' >/dev/null 2>&1 || true
 }
 tools_turn() {
+    local specs
+    # Whole, as frames_turn takes its frames.
+    mapfile -t specs < "$tools_file"
     call=0
-    while IFS= read -r spec; do
+    for spec in "${specs[@]}"; do
         [ -n "$spec" ] || continue
         call=$((call + 1))
         id="tool-$turn-$call"
@@ -401,7 +404,7 @@ tools_turn() {
         printf '%s' "$spec" | jq -c --arg id "$id" --arg session "$session" \
             'select(.denied | type == "string") | {type:"system",subtype:"permission_denied",uuid:("fixture-"+$id+"-denied"),tool_use_id:$id,tool_name:.name,decision_reason_type:"classifier",decision_reason:.denied,message:.denied,session_id:$session}'
         emit_record "$(printf '%s' "$spec" | jq -c --arg id "$id" '(.denied | type == "string") as $denied | {type:"user",uuid:("fixture-"+$id+"-result"),message:{role:"user",content:[{type:"tool_result",tool_use_id:$id,is_error:(if $denied then true else .is_error // false end),content:(if $denied then .denied else .result // "" end)}]}}')"
-    done < "$tools_file"
+    done </dev/null
 }
 
 # One jq process writes the whole replay: a process per record would take
@@ -533,7 +536,10 @@ plan_answered() {
 # so a scene can shoot one state before letting the turn go on to the next;
 # after five minutes the replay goes on regardless. A line
 # {"_end": true} ends the turn there: the frames supply its closing result,
-# such as a failed one, and the fixture adds no answer of its own. A line
+# such as a failed one, and the fixture adds no answer of its own. An
+# assistant frame with "_streamed": true has its text sent first in the deltas
+# Claude Code sends, at fixture-stream-reply's rate, and is recorded once
+# whole; an interruption in between discards it. A line
 # {"_exit": STATUS} ends the provider there, as a crash does, mid-turn and
 # without a result; with "_once": true each such line does so only once,
 # which fixture-frames.exited records by line number, so the resumed
@@ -598,17 +604,18 @@ cagents_tool_results() {
             '{type:"user",uuid:("fixture-cagents-"+$id+"-"+$turn),message:{role:"user",content:[{type:"tool_result",tool_use_id:$id,is_error:($result.isError // false),content:$result.content}]},tool_use_result:$result.content}')"
     done < <(jq -c '.message.content[]? | select(.type == "tool_use" and (.name | startswith("mcp__cagents__")))' <<< "$1")
 }
-# The turn reads the frames it opened as it began, which the turn log's
-# "frames" line marks, so a scene may then replace the file for the next
-# conversation without this one reading those.
+# The turn takes all its frames as it begins, which the turn log's "frames"
+# line marks, so a scene may then rewrite the file for the next conversation
+# without cutting this one short.
 frames_turn() {
-    local command_uuid=$1 kind
+    local command_uuid=$1 kind specs
+    mapfile -t specs < "$frames_file"
     log_turn frames
     open_tools=
     frames_ended=0
     frame_line=0
     busy=true
-    while IFS= read -r spec; do
+    for spec in "${specs[@]}"; do
         frame_line=$((frame_line + 1))
         take_steers
         [ -n "$spec" ] || continue
@@ -679,6 +686,14 @@ frames_turn() {
             fi
             continue
         fi
+        if [ "$(printf '%s' "$frame" | jq -r '._streamed // false')" = true ]; then
+            frame=$(printf '%s' "$frame" | jq -c 'del(._streamed)')
+            if ! stream_text "$(jq -r '.message.id' <<< "$frame")" cancel \
+                < <(printf '%s' "$frame" | jq -j '.message.content[] | select(.type == "text") | .text'); then
+                frames_ended=1
+                return
+            fi
+        fi
         kind=$(jq -r '.type' <<< "$frame")
         case $kind in
             control_request) track_open_control "$frame" ;;
@@ -711,7 +726,7 @@ frames_turn() {
         esac
     done
     open_tools=
-} < "$frames_file"
+} </dev/null
 
 # Optional real command: every turn runs the first line of
 # fixture-run-command as a Bash call, in a child of this provider process as
@@ -1361,20 +1376,22 @@ wait_stream_input() {
     done
 }
 
-stream_reply_turn() {
+# Sends the text on stdin as message ID's deltas. The second argument is what
+# wait_stream_input does when the input ends.
+stream_text() {
     local deltas delta
     busy=true
-    jq -cn --arg id "fixture-message-$turn" '{type:"stream_event",event:{type:"message_start",message:{id:$id,role:"assistant"}}}'
+    jq -cn --arg id "$1" '{type:"stream_event",event:{type:"message_start",message:{id:$id,role:"assistant"}}}'
     jq -cn '{type:"stream_event",event:{type:"content_block_start",index:0,content_block:{type:"text",text:""}}}'
     # Keep the loop in this shell; fd 3 still reads the provider input while
     # stdin reads the precomputed frames. No producer survives an interruption.
     # One jq renders every frame, so token-sized deltas cost no process each.
-    deltas=$(jq -cn --rawfile text "$reply" --argjson chunk "$stream_chunk" \
-        '$text | range(0; length; $chunk) as $at
+    deltas=$(jq -cRs --argjson chunk "$stream_chunk" \
+        '. as $text | range(0; length; $chunk) as $at
         | {type:"stream_event",event:{type:"content_block_delta",index:0,delta:{type:"text_delta",text:$text[$at:$at + $chunk]}}}')
     while IFS= read -r delta; do
         printf '%s\n' "$delta"
-        if ! wait_stream_input; then return 1; fi
+        if ! wait_stream_input "$stream_delay_us" "$2"; then return 1; fi
     done <<< "$deltas"
     jq -cn '{type:"stream_event",event:{type:"content_block_stop",index:0}}'
 }
@@ -1535,7 +1552,7 @@ while next_frame; do
                 # Optionally stream the answer as Claude does, in text deltas
                 # before the final record, so a long answer grows across cuts.
                 if [ "$stream_reply" = 1 ] && [ -s "$reply" ]; then
-                    if ! stream_reply_turn; then continue; fi
+                    if ! stream_text "fixture-message-$turn" finish < "$reply"; then continue; fi
                 elif [ -f "$config/fixture-ephemeral-5m-cache" ]; then
                     jq -cn --arg id "fixture-message-$turn" \
                         '{type:"stream_event",event:{type:"message_start",message:{id:$id,role:"assistant",usage:{input_tokens:4200,cache_creation_input_tokens:4200,cache_read_input_tokens:0,cache_creation:{ephemeral_5m_input_tokens:4200}}}}}'
