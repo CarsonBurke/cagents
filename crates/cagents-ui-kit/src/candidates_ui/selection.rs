@@ -15,12 +15,13 @@ pub struct Selection {
     cards: HashSet<CardRef>,
     /// Where a range starts: the row last toggled, or last opened.
     anchor: Option<CardRef>,
-    /// The drag down the rows' marks under way.
+    /// The rows being swept, by a drag down their marks or by the keyboard.
     sweep: Option<Sweep>,
 }
 
-/// A drag from one row's mark to others', which does to every row it passes
-/// what pressing the first did to that one.
+/// Every row from one to another taken together, while which one it reaches
+/// is still changing. A drag from one row's mark to others' does to each
+/// what pressing the first did to that one; the keyboard only adds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Sweep {
     from: CardRef,
@@ -52,12 +53,6 @@ impl Selection {
         self.anchor = Some(card.clone());
     }
 
-    /// Adds one row, which anchors a later range.
-    pub fn insert(&mut self, card: &CardRef) {
-        self.cards.insert(card.clone());
-        self.anchor = Some(card.clone());
-    }
-
     pub fn remove(&mut self, card: &CardRef) {
         self.cards.remove(card);
     }
@@ -79,9 +74,23 @@ impl Selection {
         });
     }
 
-    /// The drag now goes from the row it began on to `card`, in the order
-    /// `shown` lists them. Returns whether there is a drag and both rows are
-    /// listed.
+    /// The keyboard selects from this row on, until something else is done.
+    pub fn begin_range(&mut self, card: &CardRef) {
+        self.sweep = Some(Sweep {
+            from: card.clone(),
+            adds: true,
+            before: self.cards.clone(),
+        });
+    }
+
+    /// The row being swept from.
+    pub fn sweeping_from(&self) -> Option<&CardRef> {
+        self.sweep.as_ref().map(|sweep| &sweep.from)
+    }
+
+    /// The rows swept are now those from the one it began on to `card`, in
+    /// the order `shown` lists them. Returns whether there is a sweep and
+    /// both rows are listed.
     pub fn sweep_to(&mut self, card: &CardRef, shown: &[CardRef]) -> bool {
         let Some(sweep) = &self.sweep else {
             return false;
@@ -154,9 +163,14 @@ impl Selection {
     pub fn retain(&mut self, there: &HashSet<&CardRef>) -> bool {
         let before = self.cards.len();
         self.cards.retain(|card| there.contains(card));
-        if let Some(sweep) = &mut self.sweep {
-            sweep.before.retain(|card| there.contains(card));
-        }
+        self.sweep = self
+            .sweep
+            .take()
+            .filter(|sweep| there.contains(&sweep.from))
+            .map(|mut sweep| {
+                sweep.before.retain(|card| there.contains(card));
+                sweep
+            });
         if self
             .anchor
             .as_ref()
@@ -266,7 +280,7 @@ mod tests {
     fn a_drag_does_to_the_rows_it_passes_what_it_did_to_the_first_and_undoes_it_going_back() {
         let shown = rows(6);
         let mut selection = Selection::default();
-        selection.insert(&shown[3]);
+        selection.toggle(&shown[3]);
         let drag = |selection: &mut Selection, from: usize| {
             selection.begin_sweep(&shown[from]);
             selection.toggle(&shown[from]);
@@ -291,5 +305,19 @@ mod tests {
         drag(&mut selection, 3);
         assert!(selection.sweep_to(&shown[1], &shown));
         assert_eq!(picked(&selection), [0]);
+        selection.end_sweep();
+
+        // The keyboard only ever adds, and lets go of what it leaves again.
+        selection.begin_range(&shown[0]);
+        assert!(selection.sweep_to(&shown[2], &shown));
+        assert!(selection.sweep_to(&shown[1], &shown));
+        assert_eq!(picked(&selection), [0, 1]);
+        let still: HashSet<_> = shown[1..].iter().collect();
+        selection.retain(&still);
+        assert_eq!(
+            selection.sweeping_from(),
+            None,
+            "a sweep ends with the row it began on"
+        );
     }
 }

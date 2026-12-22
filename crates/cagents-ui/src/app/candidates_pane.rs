@@ -309,6 +309,9 @@ impl Cagents {
                 crate::ui_controls::reveal_near_top(control, widget::Id::new(LIST_ID), KEPT_ABOVE)
                     .map(cosmic::Action::App)
             }
+            Effect::LeaveKeyboardOn(row) => {
+                crate::interaction::leave_keyboard_on(row).map(cosmic::Action::App)
+            }
             Effect::ReturnFocus(opener) => {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }

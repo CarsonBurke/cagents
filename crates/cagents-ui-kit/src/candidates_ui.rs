@@ -20,6 +20,7 @@ pub mod selection;
 mod tests;
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
@@ -338,6 +339,9 @@ impl Action {
 #[derive(Debug, Clone)]
 pub enum Effect {
     Focus(widget::Id),
+    /// Leave the keyboard on this line of the list, which a press acted on,
+    /// as [`crate::interaction::leave_keyboard_on`] does.
+    LeaveKeyboardOn(widget::Id),
     /// Hand the keyboard back to this control, which opened a popover just
     /// dismissed, as [`crate::ui_controls::return_focus`] does.
     ReturnFocus(widget::Id),
@@ -425,6 +429,10 @@ pub struct State {
     unfolded: Option<bool>,
     /// When the person last did something here, which holds the rows still.
     touched: Option<Instant>,
+    /// Whether they scrolled the list since this was last looked at, and
+    /// how far down it is, which the list notes as it moves.
+    scrolled: Cell<bool>,
+    scroll_y: Cell<f32>,
     /// The open menu: its opener's identity.
     menu: Option<&'static str>,
     cursor: Option<Cursor>,
@@ -541,6 +549,7 @@ impl State {
         if self.board.as_ref().map(Arc::as_ptr) == board.map(Arc::as_ptr) {
             return;
         }
+        self.note_scroll();
         let held = self.holds(Instant::now());
         self.board = board.cloned();
         self.reread(held);
@@ -637,8 +646,16 @@ impl State {
 
     pub fn update(&mut self, action: Action) -> Vec<Effect> {
         self.now_ms = now_ms();
+        self.note_scroll();
         if !action.is_reply() && !matches!(action, Action::Refresh | Action::Tick) {
             self.touched = Some(Instant::now());
+            // Anything else the person does settles the rows being swept.
+            if !matches!(
+                action,
+                Action::Extend(_) | Action::CheckTo(_) | Action::CheckEnd
+            ) {
+                self.selection.end_sweep();
+            }
         }
         match action {
             Action::Query(query) => {
@@ -757,10 +774,10 @@ impl State {
             },
             Action::Click(card) => {
                 if self.modifiers.shift() || self.modifiers.control() || self.modifiers.logo() {
-                    self.check(card);
-                    Vec::new()
+                    self.check(card)
                 } else {
-                    self.open(card)
+                    let show = self.open(card);
+                    self.left_on().into_iter().chain(show).collect()
                 }
             }
             Action::Check(card) => {
@@ -770,8 +787,7 @@ impl State {
                 if sweeps {
                     self.selection.begin_sweep(&card);
                 }
-                self.check(card);
-                Vec::new()
+                self.check(card)
             }
             Action::CheckTo(card) => {
                 if self.selection.sweep_to(&card, &self.shown) {
@@ -781,7 +797,7 @@ impl State {
             }
             Action::CheckEnd => {
                 self.selection.end_sweep();
-                Vec::new()
+                self.left_on().into_iter().collect()
             }
             Action::CheckProject(project) => {
                 let listed = self
@@ -965,6 +981,13 @@ impl State {
         self.board.is_some() && (self.list.loaded() || self.list.error().is_some())
     }
 
+    /// Scrolling the list is doing something here, though it sends nothing.
+    fn note_scroll(&mut self) {
+        if self.scrolled.take() {
+            self.touched = Some(Instant::now());
+        }
+    }
+
     /// Whether the rows hold their places as the work changes: while some
     /// are selected, and for a while after the person did anything here.
     fn holds(&self, now: Instant) -> bool {
@@ -1088,9 +1111,9 @@ impl State {
     }
 
     /// The line a key acts on: the keyboard's, or the first before it has
-    /// moved. None while a page covers the list.
+    /// moved. None while a page covers the list, or before it is drawn.
     fn current(&self) -> Option<(usize, Line)> {
-        if self.page.is_some() {
+        if self.page.is_some() || !self.ready() {
             return None;
         }
         let line = self.cursor_line().or_else(|| self.first_stop())?;
@@ -1122,7 +1145,7 @@ impl State {
     }
 
     fn step(&mut self, step: isize) -> Vec<Effect> {
-        if self.page.is_some() {
+        if self.page.is_some() || !self.ready() {
             return Vec::new();
         }
         let stops: Vec<_> = self.stops().collect();
@@ -1141,22 +1164,46 @@ impl State {
         self.go_to(next)
     }
 
-    /// Shift with an arrow: every row from the one the keyboard leaves to the
-    /// one it reaches joins the selection.
+    /// Shift with an arrow: every row from the one the keyboard was on when
+    /// Shift went down to the one it reaches joins the selection, and going
+    /// back lets go of those it leaves.
     fn extend(&mut self, step: isize) -> Vec<Effect> {
-        let from = self.cursor_line();
+        if self.selection.sweeping_from().is_none()
+            && let (Some(_), Some(Cursor::Card(card))) = (self.cursor_line(), &self.cursor)
+        {
+            self.selection.begin_range(card);
+        }
         let effects = self.step(step);
         if !effects.is_empty()
-            && let Some(to) = self.cursor_line()
+            && let Some(card) = self.swept_to().cloned()
         {
-            let from = from.unwrap_or(to);
-            for line in &self.lines[from.min(to)..=from.max(to)] {
-                if let Line::Row(row) = line {
-                    self.selection.insert(&self.rows[*row].card);
-                }
+            if self.selection.sweeping_from().is_none() {
+                self.selection.begin_range(&card);
             }
+            self.selection.sweep_to(&card, &self.shown);
         }
         effects
+    }
+
+    /// The last row the keyboard has swept: the one it is on, or on the line
+    /// that folds the old rows away, the row it passed to get there.
+    fn swept_to(&self) -> Option<&CardRef> {
+        let to = self.cursor_line()?;
+        let row = |line: &Line| match line {
+            Line::Row(row) => Some(&self.rows[*row].card),
+            Line::Project(_) | Line::Old => None,
+        };
+        let from_below = self.selection.sweeping_from().is_some_and(|from| {
+            self.lines[to..]
+                .iter()
+                .filter_map(row)
+                .any(|card| card == from)
+        });
+        if from_below {
+            self.lines[to..].iter().find_map(row)
+        } else {
+            self.lines[..=to].iter().rev().find_map(row)
+        }
     }
 
     /// Opens a row's work, leaving the keyboard on the row.
@@ -1167,16 +1214,26 @@ impl State {
         vec![Effect::Show(card)]
     }
 
+    /// Leaves the keyboard on the row a press just acted on, so that no key
+    /// goes to another that had it.
+    fn left_on(&self) -> Option<Effect> {
+        match &self.cursor {
+            Some(Cursor::Card(card)) => Some(Effect::LeaveKeyboardOn(row_id(card))),
+            Some(Cursor::Old) | None => None,
+        }
+    }
+
     /// Selects a row or takes it out, or with Shift held, selects from the
     /// last row toggled or opened, as a file list does. The keyboard carries
     /// on from there.
-    fn check(&mut self, card: CardRef) {
+    fn check(&mut self, card: CardRef) -> Vec<Effect> {
         if self.modifiers.shift() {
             self.selection.extend_to(&card, &self.shown);
         } else {
             self.selection.toggle(&card);
         }
         self.cursor = Some(Cursor::Card(card));
+        self.left_on().into_iter().collect()
     }
 
     /// The keyboard's modifiers, which decide what a click on a row does.
@@ -1337,7 +1394,7 @@ impl State {
         let Event::KeyPressed { key, modifiers, .. } = event else {
             return None;
         };
-        if self.menu.is_some() {
+        if self.menu.is_some() || (self.page.is_none() && !self.ready()) {
             return None;
         }
         let key = key.as_ref();

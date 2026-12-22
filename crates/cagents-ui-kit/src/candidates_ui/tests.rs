@@ -580,7 +580,8 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     assert!(
         passing.starts_with(
             "Open Keep labels upright, open pull request #48, \
-             Labels stay upright while the map turns., 3 files, "
+             Labels stay upright while the map turns., Checks: 3 passed, \
+             3 files, 40 lines added, 2 lines removed, "
         ),
         "{passing}"
     );
@@ -591,13 +592,16 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
         pull_request.checks.as_mut().unwrap().failed = 2;
     });
     let failing = name(&item);
-    assert!(failing.contains("#48, 2 checks fail, 3 files"), "{failing}");
+    assert!(
+        failing.contains("#48, 2 checks fail, Checks: 2 failing, 3 passed, 3 files"),
+        "{failing}"
+    );
     set(&mut item, |pull_request| {
         pull_request.mergeable = Some(false);
     });
     let conflicting = name(&item);
     assert!(
-        conflicting.contains("#48, Has merge conflicts, 3 files"),
+        conflicting.contains("#48, Has merge conflicts, Checks: 2 failing, 3 passed, 3 files"),
         "{conflicting}"
     );
     item.sessions = vec![work::Session {
@@ -608,7 +612,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     }];
     let asking = name(&item);
     assert!(
-        asking.contains("#48, Waiting for your answer, 3 files"),
+        asking.contains("#48, Waiting for your answer, Has merge conflicts, Checks: "),
         "{asking}"
     );
 
@@ -1158,9 +1162,10 @@ fn a_projects_mark_selects_all_of_its_rows_and_lets_them_go() {
 fn a_click_opens_and_ctrl_or_shift_clicks_select() {
     let mut state = inbox();
     state.set_modifiers(Modifiers::CTRL);
+    let effects = state.update(Action::Click(filed(2)));
     assert!(
-        state.update(Action::Click(filed(2))).is_empty(),
-        "a Ctrl-click never opens"
+        matches!(&effects[..], [Effect::LeaveKeyboardOn(row)] if *row == row_id(&filed(2))),
+        "a Ctrl-click never opens: {effects:?}"
     );
     state.set_modifiers(Modifiers::SHIFT);
     state.update(Action::Click(filed(4)));
@@ -1171,7 +1176,11 @@ fn a_click_opens_and_ctrl_or_shift_clicks_select() {
     state.set_modifiers(Modifiers::empty());
     let effects = state.update(Action::Click(filed(5)));
     assert!(
-        matches!(&effects[..], [Effect::Show(card)] if *card == filed(5)),
+        matches!(
+            &effects[..],
+            [Effect::LeaveKeyboardOn(row), Effect::Show(card)]
+                if *row == row_id(&filed(5)) && *card == filed(5)
+        ),
         "{effects:?}"
     );
     assert_eq!(
@@ -1275,7 +1284,11 @@ fn dragging_down_the_marks_selects_the_rows_passed() {
     state.update(Action::CheckTo(card("atlas", "b")));
     assert_eq!(picked(&state), ["First", "Second"]);
     assert_eq!(current(&state).as_deref(), Some("Second"));
-    state.update(Action::CheckEnd);
+    let effects = state.update(Action::CheckEnd);
+    assert!(
+        matches!(&effects[..], [Effect::LeaveKeyboardOn(row)] if *row == row_id(&card("atlas", "b"))),
+        "{effects:?}"
+    );
     state.update(Action::CheckTo(card("comet", "c")));
     assert_eq!(picked(&state), ["First", "Second"], "the drag was over");
 
@@ -1284,6 +1297,69 @@ fn dragging_down_the_marks_selects_the_rows_passed() {
     state.update(Action::Check(card("comet", "c")));
     state.update(Action::CheckTo(card("atlas", "b")));
     assert_eq!(picked(&state), ["First", "Second", "Third"]);
+}
+
+/// Shift with the arrows selects from the row it began on to the one it
+/// reaches, so going back lets rows go, but not those selected before.
+#[test]
+fn shift_and_the_arrows_select_up_to_the_row_reached() {
+    let (none, shift) = (Modifiers::empty(), Modifiers::SHIFT);
+    let mut state = viewing(two_projects(), Vec::new());
+    press(&mut state, "End", none);
+    press(&mut state, "Up", none);
+    press(&mut state, " ", none);
+    assert_eq!(picked(&state), ["Third"]);
+    press(&mut state, "Home", none);
+    press(&mut state, "Down", shift);
+    press(&mut state, "Down", shift);
+    assert_eq!(picked(&state), ["First", "Second", "Third"]);
+    press(&mut state, "Up", shift);
+    press(&mut state, "Up", shift);
+    assert_eq!(picked(&state), ["First", "Third"]);
+    // On to the line that folds the old rows away, and back.
+    press(&mut state, "End", shift);
+    assert_eq!(picked(&state), ["First", "Second", "Third"]);
+    press(&mut state, "Home", shift);
+    assert_eq!(picked(&state), ["First", "Third"]);
+
+    // Any other key settles it: the next begins where the keyboard is.
+    press(&mut state, "Down", shift);
+    press(&mut state, "Down", none);
+    press(&mut state, "Up", shift);
+    assert_eq!(picked(&state), ["First", "Second", "Third"]);
+    press(&mut state, "Down", shift);
+    assert_eq!(picked(&state), ["First", "Second", "Third"]);
+}
+
+/// Before the list is drawn, no key acts on rows nobody sees.
+#[test]
+fn keys_wait_for_the_list() {
+    let mut state = State::default();
+    state.show_board(Some(&Arc::new(two_projects())));
+    for key in ["Down", " ", "Enter"] {
+        assert!(state.key(&pressing(key, Modifiers::empty())).is_none());
+    }
+    assert!(state.key(&pressing("a", Modifiers::CTRL)).is_none());
+    assert!(state.update(Action::OpenCurrent).is_empty());
+    assert!(state.update(Action::Step(1)).is_empty());
+    read(&mut state, Ok(Vec::new()));
+    assert_eq!(press(&mut state, "Down", Modifiers::empty()).len(), 1);
+}
+
+/// Reading down the list with the wheel keeps the rows where they are, as
+/// anything else done there does.
+#[test]
+fn scrolling_holds_the_rows() {
+    let mut state = viewing(two_projects(), Vec::new());
+    let long_ago = Instant::now().checked_sub(SETTLED * 2);
+    state.touched = long_ago;
+    assert!(!state.holds(Instant::now()));
+    state.update(Action::Tick);
+    assert!(!state.holds(Instant::now()), "nobody did anything");
+    state.scrolled.set(true);
+    state.update(Action::Tick);
+    assert!(state.holds(Instant::now()));
+    assert!(!state.scrolled.get());
 }
 
 #[test]
