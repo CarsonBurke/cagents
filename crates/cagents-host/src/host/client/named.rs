@@ -528,19 +528,15 @@ fn dispatch(
             reply::<CandidateItems>(frame, proof, CandidateItemsReply(records), Vec::new())
         }
         Some(CandidateRun::CAPABILITY) => {
-            use crate::candidates::runs::RunRequest;
             let mut request = payload::<CandidateRun>(frame)?;
             if request.authority.presenter().is_none()
                 && let Some(presenter) = host.client_standing().presenter(client_id)
             {
                 request.authority.presented_by(presenter);
             }
-            let candidates = match &request.request {
-                RunRequest::List => candidate_reader(host, client_id)?,
-                RunRequest::Start(_) | RunRequest::Stop { .. } | RunRequest::PutAway { .. } => {
-                    candidate_writer(host, client_id, &request.authority)?
-                }
-            };
+            // What the person's agents said is theirs to read, so listing the
+            // runs is admitted as changing them is.
+            let candidates = candidate_writer(host, client_id, &request.authority)?;
             let response = candidates.process_run(host, request.authority, request.request)?;
             reply::<CandidateRun>(frame, proof, CandidateRunReply(response), Vec::new())
         }

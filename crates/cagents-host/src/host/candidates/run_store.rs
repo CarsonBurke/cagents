@@ -16,7 +16,7 @@ use crate::{
         runs::{ItemState, Part, PartItem, PartState, Run, Start},
     },
     chat::Attachment,
-    model::RunId,
+    model::{AgentId, RunId},
 };
 
 use super::store::{Store, commit_change, database, decode, encode};
@@ -27,7 +27,7 @@ type Result<T> = std::result::Result<T, String>;
 
 /// How many runs a list has at most, and about how many bytes of them. It
 /// always has the newest.
-const MAX_RUNS: usize = 50;
+pub(super) const MAX_RUNS: usize = 50;
 const MAX_LIST_BYTES: usize = 4 * 1024 * 1024;
 
 /// How much of a run's prompt is shown, in characters.
@@ -38,9 +38,11 @@ pub(super) const TAKEN_BACK: &str = "Stopped before it started";
 /// Nobody has the part, and nobody is being started for it.
 const UNSTARTED: &str =
     "agent_run IS NULL AND json_extract(state, '$.kind') IN ('waiting', 'out_of_usage')";
-/// The index on these serves only a query that says it in the same words.
-const UNFINISHED: &str =
+pub(super) const UNFINISHED: &str =
     "json_extract(state, '$.kind') NOT IN ('done', 'failed', 'stopped', 'not_started')";
+/// The index on these serves only a query that says it in the same words.
+const FOLLOWED: &str = "(guarded=1
+    OR json_extract(state, '$.kind') NOT IN ('done', 'failed', 'stopped', 'not_started'))";
 
 /// Where the conversation of a part starts, and what it is called.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,13 +74,18 @@ pub(super) struct NewPart {
     pub(super) opening: std::result::Result<(Opening, String), String>,
 }
 
-/// A part whose state can still change.
+/// A part whose state can still change, or whose agent is kept from going on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct OpenPart {
     pub(super) id: PartId,
     pub(super) run: Uuid,
     /// The person stopped the run.
     pub(super) stopped: bool,
+    /// The person told its agent something else since.
+    pub(super) theirs: bool,
+    /// It was stopped, but its agent left something running or scheduled that
+    /// can start it again.
+    pub(super) guarded: bool,
     pub(super) part: Part,
     pub(super) opening: Opening,
     /// What its agent was asked to do, once that was accepted.
@@ -114,14 +121,16 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
              state TEXT NOT NULL,
              conversation TEXT,
              agent_run TEXT,
+             theirs INTEGER NOT NULL DEFAULT 0,
+             guarded INTEGER NOT NULL DEFAULT 0,
              items TEXT NOT NULL,
              opening TEXT,
              list TEXT,
              last_message TEXT
          );
          CREATE INDEX IF NOT EXISTS item_run_parts_run ON item_run_parts(run, sequence);
-         CREATE INDEX IF NOT EXISTS item_run_parts_unfinished
-             ON item_run_parts(sequence) WHERE {UNFINISHED};
+         CREATE INDEX IF NOT EXISTS item_run_parts_followed
+             ON item_run_parts(sequence) WHERE {FOLLOWED};
          CREATE TABLE IF NOT EXISTS item_run_comments (
              comment INTEGER PRIMARY KEY REFERENCES item_comments(sequence),
              part INTEGER NOT NULL REFERENCES item_run_parts(sequence),
@@ -200,19 +209,23 @@ impl Store {
         .transpose()
     }
 
-    /// The runs that were not put away, newest first.
+    /// The runs that were not put away, newest first. Those that are not over
+    /// come before others when there are too many for one list.
     pub(super) fn runs(&self) -> Result<Vec<Run>> {
         let db = self.connection();
         let newest = db
-            .prepare_cached(
-                "SELECT sequence FROM item_runs WHERE put_away=0 ORDER BY sequence DESC LIMIT ?1",
-            )
+            .prepare_cached(&format!(
+                "SELECT sequence, EXISTS(SELECT 1 FROM item_run_parts
+                     WHERE run=item_runs.sequence AND {UNFINISHED}) AS unfinished
+                 FROM item_runs WHERE put_away=0
+                 ORDER BY unfinished DESC, sequence DESC LIMIT ?1"
+            ))
             .map_err(database)?
             .query_map([MAX_RUNS], |row| row.get(0))
             .map_err(database)?
             .collect::<rusqlite::Result<Vec<i64>>>()
             .map_err(database)?;
-        let mut runs = Vec::new();
+        let mut runs: Vec<(i64, Run)> = Vec::new();
         let mut bytes = 0;
         for sequence in newest {
             let run = read_run(db, sequence)?;
@@ -220,9 +233,10 @@ impl Store {
             if bytes > MAX_LIST_BYTES && !runs.is_empty() {
                 break;
             }
-            runs.push(run);
+            runs.push((sequence, run));
         }
-        Ok(runs)
+        runs.sort_unstable_by_key(|(sequence, _)| std::cmp::Reverse(*sequence));
+        Ok(runs.into_iter().map(|(_, run)| run).collect())
     }
 
     /// Records that the person stopped a run, and takes back what has not
@@ -261,7 +275,7 @@ impl Store {
             .map_err(database)?;
         for (id, mut part) in unstarted {
             part.set_state(taken_back());
-            write_part(&tx, id, &part, None, None)?;
+            write_part(&tx, id, &part, None, false, None)?;
         }
         let run = read_run(&tx, run)?;
         if tx.total_changes() > before {
@@ -285,14 +299,14 @@ impl Store {
         Ok(())
     }
 
-    /// The parts whose state can still change, oldest first.
+    /// The parts there is still something to see to for, oldest first.
     pub(super) fn open_parts(&self) -> Result<Vec<OpenPart>> {
         self.connection()
             .prepare_cached(&format!(
                 "SELECT items, state, conversation, p.sequence, r.id, r.stopped, opening,
-                     agent_run
+                     agent_run, theirs, guarded
                  FROM item_run_parts p JOIN item_runs r ON r.sequence = p.run
-                 WHERE {UNFINISHED} ORDER BY p.sequence"
+                 WHERE {FOLLOWED} ORDER BY p.sequence"
             ))
             .map_err(database)?
             .query_map([], |row| {
@@ -303,9 +317,19 @@ impl Store {
                     stopped: row.get(5)?,
                     opening: decode(row, 6)?,
                     agent_run: optional(row, 7, read_id)?.map(RunId::from_uuid),
+                    theirs: row.get(8)?,
+                    guarded: row.get(9)?,
                 })
             })
             .map_err(database)?
+            // One that can't be read must not keep the others waiting.
+            .filter(|part| match part {
+                Err(rusqlite::Error::FromSqlConversionFailure(_, _, error)) => {
+                    tracing::warn!(%error, "a part of a run on candidates can't be read");
+                    false
+                }
+                _ => true,
+            })
             .collect::<rusqlite::Result<_>>()
             .map_err(database)
     }
@@ -321,6 +345,35 @@ impl Store {
             )
             .map_err(database)?
             .query_row([part.0], |row| Ok((decode(row, 0)?, row.get(1)?)))
+            .map_err(database)
+    }
+
+    /// Records that the person told `agent` something else than what a part is
+    /// about.
+    pub(super) fn take_over(&mut self, agent: AgentId) -> Result<()> {
+        self.connection()
+            .execute(
+                &format!(
+                    "UPDATE item_run_parts SET theirs=1 WHERE {FOLLOWED}
+                         AND theirs=0 AND json_extract(conversation, '$.agent')=?1"
+                ),
+                [agent.to_string()],
+            )
+            .map_err(database)?;
+        Ok(())
+    }
+
+    /// Whether the person told the agent of `run` something else since.
+    pub(super) fn is_taken_over(&self, run: RunId) -> Result<bool> {
+        self.connection()
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM item_run_parts WHERE {FOLLOWED}
+                         AND theirs=1 AND agent_run=?1)"
+                ),
+                [run.to_string()],
+                |row| row.get(0),
+            )
             .map_err(database)
     }
 
@@ -369,7 +422,14 @@ impl Store {
         if is_unstarted && is_stopped(&tx, open.id)? {
             part.set_state(taken_back());
         }
-        write_part(&tx, open.id, &part, open.agent_run, last_message)?;
+        write_part(
+            &tx,
+            open.id,
+            &part,
+            open.agent_run,
+            open.guarded,
+            last_message,
+        )?;
         if tx.total_changes() > before {
             commit_change(tx, revision)?;
         }
@@ -418,23 +478,25 @@ fn write_part(
     id: PartId,
     part: &Part,
     agent_run: Option<RunId>,
+    guarded: bool,
     last_message: Option<&str>,
 ) -> Result<()> {
     let changed = tx
         .execute(
             "UPDATE item_run_parts
              SET state=?2, items=?3, conversation=?4, agent_run=?5,
-                 last_message=coalesce(?6, last_message)
+                 last_message=coalesce(?6, last_message), guarded=?7
              WHERE sequence=?1
                  AND (state IS NOT ?2 OR items IS NOT ?3 OR conversation IS NOT ?4
-                     OR agent_run IS NOT ?5)",
+                     OR agent_run IS NOT ?5 OR guarded IS NOT ?7)",
             params![
                 id.0,
                 encode(&part.state)?,
                 encode(&part.items)?,
                 part.conversation.as_ref().map(encode).transpose()?,
                 agent_run.map(|run| run.to_string()),
-                last_message
+                last_message,
+                guarded
             ],
         )
         .map_err(database)?;

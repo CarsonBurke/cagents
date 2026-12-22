@@ -136,7 +136,28 @@ pub(in crate::host) fn interactive(
             return Ok(ServerResponse::Accepted);
         }
     }
-    apply(request)
+    let redirects = claims
+        && matches!(
+            &request,
+            ClientRequest::ChatCommand { command, .. }
+            | ClientRequest::ChatDeliver { command, .. }
+                if redirects(command)
+        );
+    let applied = apply(request)?;
+    if redirects {
+        crate::host::candidates::runs::runner::taken_over(host, agent.id);
+    }
+    Ok(applied)
+}
+
+/// Whether the person has the agent do something with `command`, rather than
+/// let it go on with what it is at.
+fn redirects(command: &Command) -> bool {
+    command.gives_work()
+        && !matches!(
+            command,
+            Command::Answer { .. } | Command::ResumeAfterLogin { .. }
+        )
 }
 
 fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {

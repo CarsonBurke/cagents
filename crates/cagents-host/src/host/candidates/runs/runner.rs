@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::{
     agent::ActivityState,
     agent_execution::{
-        AcceptanceError, Accepted, Authority, Destination, HostedSession, Origin,
+        AcceptanceError, Accepted, Authority, Destination, HostedSession, Origin, State,
         concurrency::LimitReached, truncate,
     },
     candidates::runs::{Conversation, ItemState, Makers, PartState},
@@ -33,6 +33,7 @@ use crate::{
         wake::Wake,
         work,
     },
+    model::AgentId,
     terminal_ipc::ProtocolError,
 };
 
@@ -68,6 +69,7 @@ const FOLDER_GONE: &str = "Its folder is no longer there";
 const AFTER_UPDATE: &str = "Starts after the cagents update";
 const AT_WORK: &str = "An agent is still at work on it";
 const ASKING: &str = "An agent there is waiting for you";
+const OTHERS_FIRST: &str = "Starts once the agents ahead of it have started";
 const LOST_TRACK: &str = "cagents no longer has a record of its agent";
 
 pub(in crate::host) fn start(host: &SharedHost) -> Result<Watching, String> {
@@ -91,12 +93,26 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Watching, String> {
 /// Tells it that an agent or its conversation may have moved on. Nothing
 /// while no part is unfinished.
 pub(in crate::host) fn wake(host: &SharedHost) {
-    if let Some(handle) = host
-        .services()
+    if let Some(handle) = watching(host) {
+        handle.0.wake.notify();
+    }
+}
+
+fn watching(host: &SharedHost) -> Option<Handle> {
+    host.services()
         .candidate_runs()
         .filter(|handle| handle.0.watching.load(Ordering::Acquire))
+}
+
+/// Tells it that the person gave `agent` something to do themselves. Stopping
+/// a run leaves the conversation alone from then on, once it is done with what
+/// the run gave it.
+pub(in crate::host) fn taken_over(host: &SharedHost, agent: AgentId) {
+    if watching(host).is_some()
+        && let Some(candidates) = host.services().candidates()
+        && let Err(error) = candidates.store().take_over(agent)
     {
-        handle.0.wake.notify();
+        tracing::warn!(%error, %agent, "could not keep that the person took an agent over");
     }
 }
 
@@ -145,6 +161,8 @@ struct Memory {
     asked_to_stop: HashMap<PartId, Instant>,
     /// When allowance was last looked for in vain.
     without_allowance: HashMap<PartId, Instant>,
+    /// Since when a conversation can't be seen.
+    unseen_since_ms: HashMap<PartId, u64>,
 }
 
 impl Handle {
@@ -189,6 +207,7 @@ impl Handle {
         let ids: HashSet<PartId> = open.iter().map(|open| open.id).collect();
         memory.asked_to_stop.retain(|id, _| ids.contains(id));
         memory.without_allowance.retain(|id, _| ids.contains(id));
+        memory.unseen_since_ms.retain(|id, _| ids.contains(id));
 
         let mut look = Look {
             host,
@@ -201,7 +220,7 @@ impl Handle {
     }
 }
 
-/// One look at the unfinished parts.
+/// One look at the parts there is something to see to for.
 struct Look<'a> {
     host: &'a SharedHost,
     registry: SharedRegistry,
@@ -224,66 +243,99 @@ impl From<AcceptanceError> for Unstarted {
     }
 }
 
+/// What parts that wait are weighed against, in the order they were asked for.
+struct Room {
+    /// An update of cagents keeps new agents from starting.
+    held: bool,
+    busy: Vec<(PathBuf, ActivityState)>,
+    starting: usize,
+    makers: Makers,
+    /// Why a run has no allowance to start agents with.
+    spent: HashMap<Uuid, PartState>,
+}
+
 impl Look<'_> {
     /// Brings every part up to date, starts what can start, and says when to
-    /// look again.
+    /// look again. A part that something is wrong with keeps no other waiting.
     fn see_to(&mut self, mut open: Vec<OpenPart>) -> Result<Duration, String> {
+        let mut next = FOLLOW;
         for open in &mut open {
-            self.follow(open)?;
+            if let Err(error) = self.follow(open) {
+                tracing::warn!(%error, part = ?open.id, "could not follow an agent of a run");
+                next = RETRY;
+            }
         }
         open.retain(|open| !open.part.state.is_final());
-        let waits = |open: &OpenPart| open.agent_run.is_none() && !open.stopped;
-        if !open.iter().any(waits) {
-            return Ok(FOLLOW);
-        }
-        let held = mailbox::defers_for_update(self.host);
-        let busy = work::busy_folders(self.host);
-        let mut starting = open
+        if open
             .iter()
-            .filter(|open| open.agent_run.is_some() && open.part.state == PartState::Starting)
-            .count();
-        let mut makers = Makers::default();
-        let mut spent: HashMap<Uuid, PartState> = HashMap::new();
+            .any(|open| open.stopped && open.agent_run.is_some())
+        {
+            next = STOP_AGAIN;
+        }
+        if !open.iter().any(waits) {
+            return Ok(next);
+        }
+        let mut room = Room {
+            held: mailbox::defers_for_update(self.host),
+            busy: work::busy_folders(self.host),
+            starting: open
+                .iter()
+                .filter(|open| open.agent_run.is_some() && open.part.state == PartState::Starting)
+                .count(),
+            makers: Makers::default(),
+            spent: HashMap::new(),
+        };
         for open in &mut open {
             if waits(open) {
-                let next = if held {
-                    Some(waiting(AFTER_UPDATE))
-                } else if let Some(reason) = blocked(open, &makers, &busy) {
-                    Some(waiting(reason))
-                } else if let Some(state) = spent.get(&open.run) {
-                    // It would start the same way as the one that couldn't.
-                    self.memory
-                        .without_allowance
-                        .insert(open.id, Instant::now());
-                    Some(state.clone())
-                } else if self.waits_for_allowance(open) {
-                    None
-                } else if starting >= MAX_STARTING {
-                    Some(PartState::Waiting { reason: None })
-                } else if let Some(limit) = self.at_limit()? {
-                    Some(waiting(&for_a_slot(&limit)))
-                } else {
-                    if !self.start(open)? {
-                        return Ok(HELD_BACK);
+                match self.start_if_room(open, &mut room) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(HELD_BACK),
+                    Err(error) => {
+                        tracing::warn!(%error, part = ?open.id, "could not start an agent of a run");
+                        next = next.min(RETRY);
                     }
-                    if open.agent_run.is_some() {
-                        starting += 1;
-                    } else if matches!(open.part.state, PartState::OutOfUsage { .. }) {
-                        spent.insert(open.run, open.part.state.clone());
-                    }
-                    None
-                };
-                if let Some(state) = next {
-                    self.set(open, state)?;
                 }
             }
-            makers.add(&open.part);
+            room.makers.add(&open.part);
         }
-        Ok(FOLLOW)
+        Ok(next)
+    }
+
+    /// Starts a part that waits, or says what it waits for. False when the
+    /// daemon is about to exit.
+    fn start_if_room(&mut self, open: &mut OpenPart, room: &mut Room) -> Result<bool, String> {
+        let state = if room.held {
+            waiting(AFTER_UPDATE)
+        } else if let Some(reason) = blocked(open, &room.makers, &room.busy) {
+            waiting(reason)
+        } else if let Some(state) = room.spent.get(&open.run) {
+            // It would start the same way as the one that couldn't.
+            self.memory
+                .without_allowance
+                .insert(open.id, Instant::now());
+            state.clone()
+        } else if self.waits_for_allowance(open) {
+            return Ok(true);
+        } else if room.starting >= MAX_STARTING {
+            waiting(OTHERS_FIRST)
+        } else if let Some(limit) = self.at_limit()? {
+            waiting(&for_a_slot(&limit))
+        } else {
+            let is_open = self.start(open)?;
+            if open.agent_run.is_some() {
+                room.starting += 1;
+            } else if matches!(open.part.state, PartState::OutOfUsage { .. }) {
+                room.spent.insert(open.run, open.part.state.clone());
+            }
+            return Ok(is_open);
+        };
+        self.set(open, state)?;
+        Ok(true)
     }
 
     /// Finds out where a part stands that was being started or has an agent,
-    /// and stops that when the person stopped its run.
+    /// and stops that when the person stopped its run. Once such a part is
+    /// over, keeps its agent from going on by itself for as long as it may.
     fn follow(&mut self, open: &mut OpenPart) -> Result<(), String> {
         let Some(id) = open.agent_run else {
             if open.part.state == PartState::Starting {
@@ -301,13 +353,18 @@ impl Look<'_> {
                 Some(run) => {
                     let agent = registry.agent(run.agent)?;
                     let ended = agent.closed || registry.agent_process_ended(agent.id)?;
-                    let theirs = registry.agent_is_interactive(agent.id)?;
-                    Some((run, agent, ended, theirs))
+                    let latest = registry.latest_agent_run_state(agent.id)?;
+                    let was_given_more = latest.is_some_and(|(latest, _)| latest != id);
+                    Some((run, agent, ended, open.theirs || was_given_more))
                 }
                 None => None,
             }
         };
         let Some((run, agent, ended, theirs)) = found else {
+            if open.guarded {
+                open.guarded = false;
+                return self.save(open);
+            }
             let at_unix_ms = now_ms();
             let reason = Some(LOST_TRACK.into());
             return self.set(open, PartState::Failed { at_unix_ms, reason });
@@ -319,9 +376,18 @@ impl Look<'_> {
             }
             _ => None,
         };
+        if ended || handle.is_some() {
+            self.memory.unseen_since_ms.remove(&open.id);
+        }
         let conversation = match &handle {
             _ if ended => progress::Conversation::Ended,
-            None => progress::Conversation::Unseen,
+            None => progress::Conversation::Unseen {
+                since_ms: *self
+                    .memory
+                    .unseen_since_ms
+                    .entry(open.id)
+                    .or_insert_with(now_ms),
+            },
             Some(handle) => match handle.activity() {
                 ActivityState::Working => progress::Conversation::Working,
                 state if state.waits_on_user() => progress::Conversation::NeedsYou,
@@ -336,6 +402,20 @@ impl Look<'_> {
                 }
             },
         };
+        let may_go_on = !theirs && progress::may_go_on(&run, &conversation, now_ms());
+        if open.guarded {
+            if !may_go_on {
+                open.guarded = false;
+                return self.save(open);
+            }
+            if matches!(
+                conversation,
+                progress::Conversation::Working | progress::Conversation::NeedsYou
+            ) {
+                self.stop(open, agent.id);
+            }
+            return Ok(());
+        }
         let state = progress::state(&run, &conversation, open.stopped, theirs, now_ms());
         let session = session.map(HostedSession::id);
         let mut next = open.clone();
@@ -344,6 +424,7 @@ impl Look<'_> {
         }
         let is_done = matches!(state, PartState::Done { .. });
         next.part.set_state(state);
+        next.guarded = open.stopped && may_go_on && next.part.state.is_final();
         let mut last_message = None;
         if is_done {
             let went_on = progress::has_gone_on(&run, &conversation);
@@ -367,13 +448,17 @@ impl Look<'_> {
             self.candidates.notify_if_changed(self.host);
             *open = next;
         }
-        if open.stopped && !open.part.state.is_final() {
+        if open.guarded {
+            // What was stopped until now was its turn. This is what it left.
+            self.memory.asked_to_stop.remove(&open.id);
+        }
+        if open.guarded || open.stopped && !open.part.state.is_final() {
             self.stop(open, agent.id);
         }
         Ok(())
     }
 
-    fn stop(&mut self, open: &OpenPart, agent: crate::model::AgentId) {
+    fn stop(&mut self, open: &OpenPart, agent: AgentId) {
         let Some(run) = open.agent_run else {
             return;
         };
@@ -381,8 +466,10 @@ impl Look<'_> {
         if asked.is_some_and(|asked| asked.elapsed() < STOP_AGAIN) {
             return;
         }
+        // Asked at the last moment, as they can take it over meanwhile.
+        let is_taken_over = || self.candidates.store().is_taken_over(run);
         // One that is still being started may take this only the next time.
-        if let Err(error) = agent_execution::stop_work(self.host, agent, run) {
+        if let Err(error) = agent_execution::stop_work(self.host, agent, run, is_taken_over) {
             tracing::debug!(%error, %run, "could not stop an agent of a run yet");
         }
         self.memory.asked_to_stop.insert(open.id, Instant::now());
@@ -535,6 +622,10 @@ impl Look<'_> {
     }
 }
 
+fn waits(open: &OpenPart) -> bool {
+    open.agent_run.is_none() && !open.stopped
+}
+
 /// Keeps with each item what the agent's last message says of it.
 fn tell_apart(open: &mut OpenPart, message: &str) {
     let folders = open.opening.items.iter().map(|item| item.folder.as_deref());
@@ -601,8 +692,17 @@ fn not_started(reason: &str) -> PartState {
 }
 
 fn for_a_slot(limit: &LimitReached) -> String {
-    match limit.limit {
+    let mut reason = match limit.limit {
         1 => "Starts when the agent at work is done".into(),
         limit => format!("Starts when one of the {limit} agents at work is done"),
+    };
+    // Nothing else tells the person why nobody seems to be at work.
+    if limit
+        .holders
+        .iter()
+        .any(|holder| holder.state == State::Interrupted)
+    {
+        reason.push_str(". One that was cut off counts until you close it");
     }
+    reason
 }

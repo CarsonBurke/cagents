@@ -352,8 +352,25 @@ while IFS= read -r frame; do
           ;;
       esac
       printf '{"type":"assistant","uuid":"message-%s","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"SERVICE_RESULT_%s"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n" "$n"
+      case "$frame" in
+        # Ends its turn with a command still running in the background.
+        *LEAVE_RUNNING*)
+          printf '{"type":"system","subtype":"background_tasks_changed","uuid":"left-%s","session_id":"%s","tasks":[{"task_id":"left","task_type":"local_bash","description":"Watch"}]}\n' "$n" "$session"
+          ;;
+      esac
       printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
       case "$frame" in
+        # What was left running wakes it, for a turn that stays open.
+        *LEAVE_RUNNING_AND_WAKE*)
+          attempts=0
+          while [ ! -e "$HOME/../resume-turn" ]; do
+            attempts=$((attempts + 1))
+            [ "$attempts" -lt 1000 ] || exit 1
+            sleep 0.01
+          done
+          held=1
+          printf '{"type":"stream_event","uuid":"woken-start","event":{"type":"message_start","message":{"id":"woken-message","usage":{"input_tokens":7}}}}\n'
+          ;;
         *SELF_RESUMED_TURN*)
           attempts=0
           while [ ! -e "$HOME/../resume-turn" ]; do

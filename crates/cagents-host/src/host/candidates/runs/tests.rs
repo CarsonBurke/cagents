@@ -3,11 +3,14 @@ use std::path::PathBuf;
 use super::*;
 use crate::{
     agent::Provider,
+    agent_execution::HostedSession,
     candidates::runs::{ItemState, PartState},
+    chat::{Command, PromptMode},
     host::{
         agent_execution::tests::{eventually, fixture, isolated},
-        candidates::run_store::TAKEN_BACK,
+        candidates::run_store::{MAX_RUNS, TAKEN_BACK},
     },
+    terminal_ipc::ClientRequest,
 };
 
 fn item(branch: &str) -> ItemRef {
@@ -394,6 +397,144 @@ fn stopping_a_run_interrupts_its_agent_and_takes_back_what_waited() {
     assert_eq!(runs.iter().map(|run| run.id).collect::<Vec<_>>(), [second]);
 }
 
+/// Runs `prompt` and stops it once its agent rests, with a command still
+/// running in the background.
+fn stop_at_rest(host: &SharedHost, handle: &Handle, root: &Path, prompt: &str) -> Run {
+    let id = save(handle, root, prompt, &[item("fix")]);
+    runner::runs_changed(host);
+    let session = || {
+        let conversation = read(handle, id).parts[0].conversation.clone()?;
+        let agent = agent_execution::registry(host).unwrap();
+        let agent = agent.lock().unwrap().agent(conversation.agent?).unwrap();
+        match agent.session? {
+            HostedSession::Chat(session) => host.chat_presentation().live_chat_handle(&session),
+            _ => None,
+        }
+    };
+    let rests = || {
+        session().is_some_and(|chat| {
+            chat.is_idle() && chat.finished_at().is_some() && chat.background_tasks() == Some(1)
+        })
+    };
+    eventually(rests, "the agent never came to rest");
+    eventually(
+        || {
+            let registry = agent_execution::registry(host).unwrap();
+            let run = handle.store().open_parts().unwrap()[0].agent_run.unwrap();
+            let run = registry.lock().unwrap().agent_run(run).unwrap();
+            run.state.is_terminal()
+        },
+        "the agent's run never ended",
+    );
+    eventually(
+        || read(handle, id).parts[0].state == PartState::Working,
+        "the part never waited for what its agent left running",
+    );
+    let stop = RunRequest::Stop { id };
+    handle
+        .process_run(host, Authority::default(), stop)
+        .unwrap();
+    until_over(handle, id)
+}
+
+#[test]
+fn an_agent_of_a_stopped_run_does_not_go_on_by_itself() {
+    if isolated("host::candidates::runs::tests::an_agent_of_a_stopped_run_does_not_go_on_by_itself")
+        .is_some()
+    {
+        return;
+    }
+    let (host, handle, root) = daemon();
+    let watching = runner::start(&host).unwrap();
+    let over = stop_at_rest(&host, &handle, &root, "LEAVE_RUNNING_AND_WAKE");
+    assert!(!root.join("interrupts").exists());
+    // The next daemon sees to it as well.
+    drop(watching);
+    let _watching = runner::start(&host).unwrap();
+    std::fs::write(root.join("resume-turn"), "").unwrap();
+    eventually(
+        || lines(&root.join("interrupts")) > 0,
+        "the agent went on after its run was stopped",
+    );
+    assert_eq!(read(&handle, over.id), over);
+}
+
+#[test]
+fn stopping_a_run_leaves_alone_what_the_person_told_its_agent() {
+    if isolated(
+        "host::candidates::runs::tests::stopping_a_run_leaves_alone_what_the_person_told_its_agent",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, handle, root) = daemon();
+    let _watching = runner::start(&host).unwrap();
+    let over = stop_at_rest(&host, &handle, &root, "LEAVE_RUNNING");
+    assert!(handle.store().open_parts().unwrap()[0].guarded);
+    let agent = over.parts[0].conversation.as_ref().unwrap().agent.unwrap();
+    let registry = agent_execution::registry(&host).unwrap();
+    let agent = registry.lock().unwrap().agent(agent).unwrap();
+    let Some(HostedSession::Chat(session)) = agent.session else {
+        panic!("a part has a chat");
+    };
+    let chat_id = session.id;
+    let command = Command::Prompt {
+        text: "HOLD_UNTIL_INTERRUPT".into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Send,
+    };
+    for request in [
+        ClientRequest::ChatAttach { session },
+        ClientRequest::ChatCommand { chat_id, command },
+    ] {
+        crate::host::chat::process(&host, 17, request).unwrap();
+    }
+    eventually(
+        || root.join("turn-open").exists(),
+        "the person's prompt never arrived",
+    );
+    eventually(
+        || handle.store().open_parts().unwrap().is_empty(),
+        "the conversation was never left to the person",
+    );
+    assert!(!root.join("interrupts").exists());
+}
+
+#[test]
+fn a_part_that_cant_be_read_keeps_no_other_waiting() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("candidates.sqlite3");
+    let handle = Handle::at(&path).unwrap();
+    let items = [item("fix"), item("tidy")];
+    save(&handle, directory.path(), "Check this", &items);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE item_run_parts SET opening='{}' WHERE sequence=1",
+            [],
+        )
+        .unwrap();
+    let open = handle.store().open_parts().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].part.items[0].item, items[1]);
+}
+
+#[test]
+fn a_run_that_is_not_over_never_leaves_the_list() {
+    let directory = tempfile::tempdir().unwrap();
+    let handle = Handle::at(&directory.path().join("candidates.sqlite3")).unwrap();
+    let save = |prompt| save(&handle, directory.path(), prompt, &[item("fix")]);
+    let first = save("Check this");
+    for _ in 0..MAX_RUNS {
+        let run = save("Check again");
+        handle.store().stop_run(run).unwrap();
+    }
+    let runs = handle.store().runs().unwrap();
+    assert_eq!(runs.len(), MAX_RUNS);
+    assert_eq!(runs.last().unwrap().id, first);
+}
+
 #[test]
 fn an_agent_gets_what_is_attached_and_its_own_name_for_a_skill() {
     if isolated(
@@ -480,6 +621,8 @@ fn a_comment_waits_again_when_nobody_got_its_item() {
         record.comments[0].given.map(|given| given.run)
     };
     assert_eq!(given(&store), Some(start.id));
+    let refused = store.remove_comment(&subject, comment.id, 3).unwrap_err();
+    assert!(refused.contains("Stop it there first"), "{refused}");
 
     // One that was stopped while it was about to be told why it waits stays
     // stopped.
@@ -493,4 +636,6 @@ fn a_comment_waits_again_when_nobody_got_its_item() {
     let (_, run) = store.saved_run(start.id).unwrap().unwrap();
     assert!(run.is_over(), "{run:?}");
     assert!(!store.claim_part(open.id).unwrap());
+    let left = store.remove_comment(&subject, comment.id, 4).unwrap();
+    assert!(left.comments.is_empty());
 }

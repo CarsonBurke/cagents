@@ -1267,24 +1267,43 @@ fn interrupt_run(
 
 /// Stops, for the person, what an agent the daemon started for them does:
 /// `run` with the subagents it started, or, once that ended, what its
-/// conversation went on with by itself. Leaves a conversation alone that they
-/// took over after the run, as what it does then is what they told it.
-pub(super) fn stop_work(host: &SharedHost, agent: AgentId, run: RunId) -> Result<(), String> {
+/// conversation goes on with by itself: a turn, subagents in the background
+/// and its schedule. Leaves alone what it was given to do after the run, by
+/// another run or, as `is_taken_over` tells, by the person.
+pub(super) fn stop_work(
+    host: &SharedHost,
+    agent: AgentId,
+    run: RunId,
+    is_taken_over: impl FnOnce() -> Result<bool, String>,
+) -> Result<(), String> {
     let gate = agent_gate(host, agent);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let registry = registry(host)?;
-    let (record, run, interactive) = {
+    let (record, run, is_queued, latest) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         (
             store.agent(agent)?,
             store.agent_run(run)?,
-            store.agent_is_interactive(agent)?,
+            store.agent_run_is_queued(run)?,
+            store.latest_agent_run_state(agent)?,
         )
     };
     let handle = match &record.session {
         Some(HostedSession::Chat(session)) => live_chat(host, session),
         _ => None,
     };
+    if is_queued {
+        // No dispatcher has it, so there is nobody to withdraw it from.
+        if finish_failure_registry(
+            &registry,
+            run.id,
+            State::Cancelled,
+            UNDELIVERED_CANCELLATION.into(),
+        ) {
+            announce(host, &registry);
+        }
+        return Ok(());
+    }
     if !run.state.is_terminal() {
         return interrupt_run(
             host,
@@ -1296,10 +1315,37 @@ pub(super) fn stop_work(host: &SharedHost, agent: AgentId, run: RunId) -> Result
             true,
         );
     }
-    match handle.filter(|handle| !interactive && !handle.is_idle()) {
-        Some(handle) => handle.interrupt_owned(None, true),
-        None => Ok(()),
+    let Some(handle) = handle else {
+        return Ok(());
+    };
+    if latest.is_some_and(|(latest, _)| latest != run.id) || is_taken_over()? {
+        return Ok(());
     }
+    let left = handle.background_stops();
+    let mut stopped = Ok(());
+    if !handle.is_idle() {
+        stopped = handle.interrupt_owned(None, true);
+    }
+    if left.separately {
+        for id in left.subagents {
+            stopped = stopped.and(handle.command(Command::StopSubagent { id }));
+        }
+    }
+    drop(dispatch);
+    let is_scheduled = handle
+        .schedule_pending_until()
+        .is_some_and(|until| until > now());
+    if is_scheduled
+        && handle.stops_schedule()
+        && let Some(HostedSession::Chat(session)) = &record.session
+    {
+        stopped = stopped.and(super::schedules::stop(
+            host,
+            session.id,
+            &chat::schedule::Stop::All,
+        ));
+    }
+    stopped
 }
 
 /// Checks that the daemon still carries on, for `accepted`, the turn a
@@ -1588,7 +1634,8 @@ fn withdraw_undelivered(
     Ok(true)
 }
 
-const UNDELIVERED_CANCELLATION: &str = "Cancelled before the provider received the prompt";
+pub(super) const UNDELIVERED_CANCELLATION: &str =
+    "Cancelled before the provider received the prompt";
 const WITHDRAWN: &str = "Withdrawn by an interrupt before it was sent";
 
 /// Waits, without the agent's gate, until a bound provider can take its

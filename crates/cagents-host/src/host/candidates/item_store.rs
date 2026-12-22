@@ -84,18 +84,25 @@ struct Kept {
     text: Option<String>,
     place: Option<String>,
     reworded: bool,
-    /// Whether a run took it to an agent.
+    /// Whether a run took it, for an agent.
     given: bool,
+    /// Whether the agent is yet to be done with it.
+    in_hand: bool,
     /// Whether it is among the comments of the item in question.
     on_item: bool,
 }
 
 fn kept(tx: &Transaction<'_>, item: &Subject, id: Uuid) -> Result<Option<Kept>> {
     tx.query_row(
-        "SELECT text, place, reworded,
-                EXISTS(SELECT 1 FROM item_run_comments WHERE comment=sequence),
+        &format!(
+            "SELECT text, place, reworded,
+                EXISTS(SELECT 1 FROM item_run_comments WHERE comment=c.sequence),
+                EXISTS(SELECT 1 FROM item_run_comments g
+                    JOIN item_run_parts p ON p.sequence = g.part
+                    WHERE g.comment=c.sequence AND {UNFINISHED}),
                 ((project=?2 AND key IN (?3, ?4)) OR pull_request=?5) IS TRUE
-         FROM item_comments WHERE id=?1",
+             FROM item_comments c WHERE id=?1"
+        ),
         params![
             id.to_string(),
             item.project(),
@@ -109,7 +116,8 @@ fn kept(tx: &Transaction<'_>, item: &Subject, id: Uuid) -> Result<Option<Kept>> 
                 place: row.get(1)?,
                 reworded: row.get(2)?,
                 given: row.get(3)?,
-                on_item: row.get(4)?,
+                in_hand: row.get(4)?,
+                on_item: row.get(5)?,
             })
         },
     )
@@ -168,7 +176,7 @@ impl Store {
                 return Ok(());
             }
             if given {
-                return Err("An agent was already given this comment. Leave another one.".into());
+                return Err("A run already took this comment. Leave another one.".into());
             }
             if kept != was {
                 return Err("That comment was changed meanwhile".into());
@@ -183,6 +191,8 @@ impl Store {
     }
 
     /// Removes a comment, or keeps one that is yet to arrive from coming.
+    /// Refused while a run is at it, as its agent does what it says all the
+    /// same.
     pub(super) fn remove_comment(
         &mut self,
         item: &Subject,
@@ -193,6 +203,9 @@ impl Store {
             None => insert(tx, item, id, at_unix_ms, None),
             Some(Kept { on_item: false, .. }) => Err("That comment is on another candidate".into()),
             Some(Kept { text: None, .. }) => Ok(()),
+            Some(Kept { in_hand: true, .. }) => {
+                Err("A run is at work on this comment. Stop it there first.".into())
+            }
             Some(_) => {
                 tx.execute(
                     "UPDATE item_comments SET text=NULL, place=NULL WHERE id=?1",

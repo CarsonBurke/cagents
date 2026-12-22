@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::{
     agent_execution::{Run, State},
     candidates::runs::PartState,
-    host::candidates::run_store::TAKEN_BACK,
+    host::{agent_execution::UNDELIVERED_CANCELLATION, candidates::run_store::TAKEN_BACK},
 };
 
 /// A turn that ended this long after the agent's run is another one. The two
@@ -16,6 +16,9 @@ const SAME_TURN_MS: u64 = 1000;
 /// running or scheduled. A schedule that never ends would keep the part open
 /// for good.
 const MAY_GO_ON: Duration = Duration::from_secs(60 * 60);
+/// How long one that can't be seen is given to come back, as after the daemon
+/// restarted.
+const MAY_COME_BACK: Duration = Duration::from_secs(3 * 60);
 
 const LOST: &str = "The agent's process stopped before it was done";
 
@@ -34,11 +37,14 @@ pub(super) enum Conversation {
     /// Its process ended.
     Ended,
     /// It can't be seen now, as while a new daemon takes it over.
-    Unseen,
+    Unseen {
+        since_ms: u64,
+    },
 }
 
 /// Where the part stands that `run` was started for. `stopped` says that the
-/// person stopped the part, and `theirs` that they took the conversation over.
+/// person stopped the part, and `theirs` that its conversation was given
+/// something else to do since.
 pub(super) fn state(
     run: &Run,
     conversation: &Conversation,
@@ -54,9 +60,14 @@ pub(super) fn state(
         State::Running if *conversation == Conversation::NeedsYou => return PartState::NeedsYou,
         State::Running => return PartState::Working,
         State::Waiting => return PartState::NeedsYou,
-        State::Cancelled if !was_sent => {
+        State::Cancelled if run.result.diagnostic.as_deref() == Some(UNDELIVERED_CANCELLATION) => {
+            let reason = if stopped {
+                TAKEN_BACK
+            } else {
+                UNDELIVERED_CANCELLATION
+            };
             return PartState::NotStarted {
-                reason: TAKEN_BACK.into(),
+                reason: reason.into(),
             };
         }
         State::Failed if !was_sent => {
@@ -68,36 +79,23 @@ pub(super) fn state(
         // One that was lost while it was being sent may well have arrived.
         State::Succeeded | State::Failed | State::Cancelled | State::Interrupted => {}
     }
-    let run_finished_ms = run.finished_ms.unwrap_or(run.accepted_ms);
-    // What a conversation does after the person took it over is what they told
-    // it, so there is nothing left of the part to wait for once they stop it.
+    // What a conversation does with something else it was given is not the
+    // part's, so there is nothing left to wait for once that is stopped.
     let conversation = if stopped && theirs {
         &Conversation::Ended
     } else {
         conversation
     };
-    let (finished_ms, failure) = match conversation {
+    let failure = match conversation {
         Conversation::Working => return PartState::Working,
         Conversation::NeedsYou => return PartState::NeedsYou,
-        Conversation::Resting {
-            finished_ms: Some(finished_ms),
-            failure,
-            ..
-        } => (*finished_ms, failure.as_ref()),
-        Conversation::Resting { .. } | Conversation::Ended | Conversation::Unseen => (0, None),
+        Conversation::Resting { failure, .. } => failure.as_ref(),
+        Conversation::Ended | Conversation::Unseen { .. } => None,
     };
-    let at_unix_ms = run_finished_ms.max(finished_ms);
-    let may_go_on = matches!(
-        conversation,
-        Conversation::Resting {
-            may_go_on: true,
-            ..
-        } | Conversation::Unseen
-    );
-    let waited = Duration::from_millis(now_ms.saturating_sub(at_unix_ms));
-    if may_go_on && !stopped && waited < MAY_GO_ON {
+    if !stopped && may_go_on(run, conversation, now_ms) {
         return PartState::Working;
     }
+    let at_unix_ms = rested_ms(run, conversation);
     // Any later turn is what the agent went on with by itself, and tells how
     // the work went rather than the first one does.
     let went_on = has_gone_on(run, conversation);
@@ -115,7 +113,8 @@ pub(super) fn state(
     }
     match run.state {
         State::Succeeded => PartState::Done { at_unix_ms },
-        State::Cancelled => PartState::Stopped { at_unix_ms },
+        // The daemon says why when it was not a person who cancelled it.
+        State::Cancelled if run.result.diagnostic.is_none() => PartState::Stopped { at_unix_ms },
         State::Interrupted => PartState::Failed {
             at_unix_ms,
             reason: Some(run.result.diagnostic.clone().unwrap_or_else(|| LOST.into())),
@@ -124,6 +123,31 @@ pub(super) fn state(
             at_unix_ms,
             reason: run.result.diagnostic.clone(),
         },
+    }
+}
+
+/// Whether the conversation can do more by itself after `run` ended.
+pub(super) fn may_go_on(run: &Run, conversation: &Conversation, now_ms: u64) -> bool {
+    let (since_ms, limit) = match conversation {
+        Conversation::Working | Conversation::NeedsYou => return true,
+        Conversation::Resting {
+            may_go_on: true, ..
+        } => (rested_ms(run, conversation), MAY_GO_ON),
+        Conversation::Unseen { since_ms } => (*since_ms, MAY_COME_BACK),
+        Conversation::Resting { .. } | Conversation::Ended => return false,
+    };
+    Duration::from_millis(now_ms.saturating_sub(since_ms)) < limit
+}
+
+/// When the last turn known of ended.
+fn rested_ms(run: &Run, conversation: &Conversation) -> u64 {
+    let run_finished_ms = run.finished_ms.unwrap_or(run.accepted_ms);
+    match conversation {
+        Conversation::Resting {
+            finished_ms: Some(finished_ms),
+            ..
+        } => run_finished_ms.max(*finished_ms),
+        _ => run_finished_ms,
     }
 }
 
@@ -147,6 +171,7 @@ mod tests {
     use crate::model::{AgentId, RunId};
 
     const SENT: Option<&str> = Some("turn");
+    const UNSEEN: Conversation = Conversation::Unseen { since_ms: 11_000 };
 
     fn run(state: State, key: Option<&str>, diagnostic: Option<&str>) -> Run {
         let finished = state.is_terminal().then_some(10_000);
@@ -196,18 +221,8 @@ mod tests {
     fn a_part_follows_the_run_of_its_agent_until_that_is_over() {
         let at_rest = resting(false, 500, None);
         for (state, key, conversation, expected) in [
-            (
-                State::Accepted,
-                None,
-                &Conversation::Unseen,
-                PartState::Starting,
-            ),
-            (
-                State::Accepted,
-                SENT,
-                &Conversation::Unseen,
-                PartState::Working,
-            ),
+            (State::Accepted, None, &UNSEEN, PartState::Starting),
+            (State::Accepted, SENT, &UNSEEN, PartState::Working),
             (State::Running, SENT, &at_rest, PartState::Working),
             (
                 State::Running,
@@ -235,8 +250,20 @@ mod tests {
     #[test]
     fn a_prompt_that_was_never_sent_leaves_the_part_unstarted() {
         let gone = &Conversation::Ended;
+        let withdrawn = run(State::Cancelled, None, Some(UNDELIVERED_CANCELLATION));
+        assert_eq!(soon(&withdrawn, gone, true), not_started(TAKEN_BACK));
         for (state, diagnostic, expected) in [
-            (State::Cancelled, Some("Withdrawn"), not_started(TAKEN_BACK)),
+            (
+                State::Cancelled,
+                Some(UNDELIVERED_CANCELLATION),
+                not_started(UNDELIVERED_CANCELLATION),
+            ),
+            // It may have arrived before the daemon exited.
+            (
+                State::Cancelled,
+                Some("The agent's process stopped"),
+                failed(10_000, Some("The agent's process stopped")),
+            ),
             (State::Failed, Some("Signed out"), not_started("Signed out")),
             (State::Failed, None, not_started("It could not be started")),
             (State::Interrupted, None, failed(10_000, Some(LOST))),
@@ -256,7 +283,7 @@ mod tests {
         for (conversation, expected) in [
             (Conversation::Working, PartState::Working),
             (Conversation::NeedsYou, PartState::NeedsYou),
-            (Conversation::Unseen, PartState::Working),
+            (UNSEEN, PartState::Working),
             (resting(true, 10_000, None), PartState::Working),
             (resting(false, 10_400, None), done(10_400)),
             (Conversation::Ended, done(10_000)),
@@ -273,12 +300,17 @@ mod tests {
                 "{conversation:?}"
             );
         }
-        let hour = MAY_GO_ON.as_millis() as u64;
-        for conversation in [resting(true, 10_000, None), Conversation::Unseen] {
-            assert_eq!(
-                state(&succeeded, &conversation, false, false, 10_000 + hour),
-                done(10_000)
-            );
+        for (conversation, since_ms, limit) in [
+            (resting(true, 10_000, None), 10_000, MAY_GO_ON),
+            (UNSEEN, 11_000, MAY_COME_BACK),
+        ] {
+            let limit = since_ms + limit.as_millis() as u64;
+            for (now_ms, expected) in [(limit - 1, PartState::Working), (limit, done(10_000))] {
+                assert_eq!(
+                    state(&succeeded, &conversation, false, false, now_ms),
+                    expected
+                );
+            }
         }
         for (state, diagnostic, expected) in [
             (
@@ -311,7 +343,7 @@ mod tests {
         for (run, conversation, expected) in [
             (&interrupted, Conversation::Working, PartState::Working),
             (&interrupted, resting(true, 10_000, None), stopped(10_000)),
-            (&interrupted, Conversation::Unseen, stopped(10_000)),
+            (&interrupted, UNSEEN, stopped(10_000)),
             // It came back before the person stopped it.
             (
                 &succeeded,
