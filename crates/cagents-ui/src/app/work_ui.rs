@@ -92,7 +92,7 @@ impl Cagents {
         Task::batch([follow_up, effect])
     }
 
-    fn work_effect(&mut self, effect: Effect) -> Task<Message> {
+    pub(super) fn work_effect(&mut self, effect: Effect) -> Task<Message> {
         match effect {
             Effect::Focus(control) => {
                 iced::widget::operation::focus(control).map(cosmic::Action::App)

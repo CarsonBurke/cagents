@@ -14,7 +14,10 @@ use std::{
 use crate::{
     candidates::{Candidate, State as CandidateState},
     settings::PullRequestFilter,
-    work::{Board, Column, DAY_MS, Item, ItemKey, PullRequestState, Size},
+    work::{
+        Board, Column, ConversationPullRequest, ConversationPullRequests, DAY_MS, Item, ItemKey,
+        PullRequestState, Size,
+    },
     work_ui::CardRef,
 };
 
@@ -28,6 +31,10 @@ pub struct Row {
     pub item: Option<usize>,
     /// The candidate filed from it, by position among the daemon's.
     pub filed: Option<usize>,
+    /// Its pull request, by position in the list of the conversation whose
+    /// work is shown, where the board has no card for it: one merged since
+    /// its branch was deleted, or of a project that isn't open.
+    pub listed: Option<usize>,
     /// What it does, in the best words anyone has for it.
     pub title: String,
     /// Whether other work in its project goes by the same words, so that
@@ -35,8 +42,14 @@ pub struct Row {
     pub namesake: bool,
     /// Whether it has an open pull request, rather than being only here.
     pub pull_request: bool,
+    /// Whether its pull request was merged. Only a conversation's work lists
+    /// such, and folds it away.
+    pub merged: bool,
     /// Untouched for so long that the list folds it away.
     pub old: bool,
+    /// Whether it is among the work shown, which is all of it unless the list
+    /// shows one conversation's.
+    pub shown: bool,
     /// An agent is at work on it, or waits there for the person.
     pub worked_on: bool,
     /// When it last changed, or zero when nothing says.
@@ -51,6 +64,12 @@ impl Row {
     /// The row's identity among the list's widgets.
     pub fn widget_key(&self) -> u64 {
         self.card.widget_key()
+    }
+
+    /// Whether there is anything here to act on together with other work,
+    /// rather than only a pull request to open.
+    pub fn selectable(&self) -> bool {
+        self.listed.is_none()
     }
 }
 
@@ -134,6 +153,145 @@ pub fn rows(board: &Board, candidates: &[Candidate], summaries: &[Option<String>
     );
     tell_namesakes_apart(&mut rows);
     rows
+}
+
+/// Shows only the work `list` says one conversation did, as the inspector's
+/// Work section has it: each pull request it worked on and each worktree it
+/// edited for none of them. That includes what no longer is a candidate, and
+/// pull requests the board has no card for.
+pub fn show_conversation(rows: &mut Vec<Row>, board: &Board, list: &ConversationPullRequests) {
+    let mut by_card: HashMap<CardRef, usize> = HashMap::with_capacity(rows.len());
+    for (index, row) in rows.iter_mut().enumerate() {
+        row.shown = false;
+        by_card.insert(row.card.clone(), index);
+    }
+    let mut by_url: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_path: HashMap<&Path, usize> = HashMap::new();
+    // Each repository's project, by what its pull requests' addresses begin
+    // with.
+    let mut projects: HashMap<&str, &Path> = HashMap::new();
+    for (index, item) in board.items.iter().enumerate() {
+        if let Some(pull_request) = &item.pull_request {
+            by_url.entry(&pull_request.url).or_default().push(index);
+            if let Some((repository, _)) = pull_request.url.rsplit_once("/pull/") {
+                projects.insert(repository, &item.project);
+            }
+        }
+        if let Some(worktree) = &item.worktree {
+            by_path.insert(&worktree.path, index);
+        }
+    }
+    let own = list
+        .worktrees
+        .iter()
+        .find_map(|worktree| by_path.get(worktree.path.as_path()))
+        .map(|index| board.items[*index].project.as_path());
+    let in_own = |row: &ConversationPullRequest| {
+        list.repository
+            .as_ref()
+            .is_some_and(|repository| repository.same_repository(&row.repository))
+    };
+    let mut show = |rows: &mut Vec<Row>, index: usize| {
+        let item = &board.items[index];
+        let place = *by_card.entry(CardRef::of(item)).or_insert_with(|| {
+            rows.push(Row {
+                merged: item
+                    .pull_request
+                    .as_ref()
+                    .is_some_and(|pull_request| pull_request.state == PullRequestState::Merged),
+                ..of_item(index, item, None, None)
+            });
+            rows.len() - 1
+        });
+        let row = &mut rows[place];
+        row.shown = true;
+        // Asked for by name, it isn't folded away for its age.
+        row.old = false;
+    };
+    let mut with_pull_request = HashSet::new();
+    for (index, row) in list.pull_requests.iter().enumerate() {
+        if !row.relation.worked_on() {
+            continue;
+        }
+        if in_own(row) {
+            with_pull_request.insert(row.number);
+        }
+        let url = row.url();
+        match by_url.get(url.as_str()) {
+            Some(items) => {
+                for item in items {
+                    show(rows, *item);
+                }
+            }
+            None => {
+                let project = url
+                    .rsplit_once("/pull/")
+                    .and_then(|(repository, _)| projects.get(repository).copied())
+                    .or_else(|| own.filter(|_| in_own(row)));
+                rows.push(of_listed(index, row, project));
+            }
+        }
+    }
+    for worktree in &list.worktrees {
+        // The same work as its pull request, which is listed.
+        if worktree
+            .pull_request
+            .is_some_and(|number| with_pull_request.contains(&number))
+        {
+            continue;
+        }
+        if let Some(item) = by_path.get(worktree.path.as_path()) {
+            show(rows, *item);
+        }
+    }
+    tell_namesakes_apart(rows);
+}
+
+/// A pull request a conversation worked on that the board has no card for.
+fn of_listed(index: usize, listed: &ConversationPullRequest, project: Option<&Path>) -> Row {
+    let pull_request = listed.pull_request.as_ref();
+    let state = pull_request.map(|pull_request| pull_request.state);
+    let number = listed.number;
+    let title = pull_request.map_or_else(
+        || format!("Pull request #{number}"),
+        |pull_request| pull_request.title.clone(),
+    );
+    let diff = listed.diff.unwrap_or_default();
+    Row {
+        search: format!(
+            "{title}\n{}\n#{number} pull request",
+            listed.repository.name
+        )
+        .to_lowercase(),
+        card: CardRef {
+            // A repository that isn't open here has no path. Its name is one
+            // no project has, as theirs are absolute.
+            project: project.map_or_else(
+                || PathBuf::from(&listed.repository.owner).join(&listed.repository.name),
+                Path::to_owned,
+            ),
+            // Git forbids the colon in a branch's name.
+            key: ItemKey::Branch(format!("pull:{number}")),
+        },
+        item: None,
+        filed: None,
+        listed: Some(index),
+        title,
+        namesake: false,
+        pull_request: state == Some(PullRequestState::Open),
+        merged: state == Some(PullRequestState::Merged),
+        old: false,
+        shown: true,
+        worked_on: false,
+        touched_ms: pull_request
+            .and_then(crate::work::PullRequest::updated_at_unix_ms)
+            .unwrap_or_default(),
+        size: Size {
+            additions: diff.additions,
+            deletions: diff.deletions,
+            files: listed.changed_files.unwrap_or_default(),
+        },
+    }
 }
 
 /// The candidate that speaks for each branch, by project: the one still open,
@@ -220,10 +378,13 @@ fn of_item(
         card: CardRef::of(item),
         item: Some(index),
         filed: filed.map(|(index, _)| index),
+        listed: None,
         title,
         namesake: false,
         pull_request,
+        merged: false,
         old: item.column == Column::Stale,
+        shown: true,
         worked_on: item.has_live_agent(),
         touched_ms: item.touched_at_unix_ms().unwrap_or_default(),
         size,
@@ -243,10 +404,13 @@ fn of_candidate(
         card: card(candidate),
         item: None,
         filed: Some(index),
+        listed: None,
         title: candidate.title.clone(),
         namesake: false,
         pull_request: false,
+        merged: false,
         old: candidate.updated_ms < old_before,
+        shown: true,
         worked_on: false,
         touched_ms: candidate.updated_ms,
         size: Size::default(),
@@ -354,26 +518,22 @@ impl Filter {
         }
     }
 
-    /// Whether it lets any of these rows through.
-    pub fn finds_any(&self, rows: &[Row]) -> bool {
-        self.matches(rows).contains(&true)
-    }
-
     pub fn has_project(&self, row: &Row) -> bool {
         self.project
             .as_ref()
             .is_none_or(|project| *project == row.card.project)
     }
 
-    /// The rows that match, one answer per row: every word of the query is
-    /// in one of a row's facts.
-    fn matches(&self, rows: &[Row]) -> Vec<bool> {
+    /// The rows that match, one answer per row and whether or not it is
+    /// among the work shown: every word of the query is in one of a row's
+    /// facts.
+    pub fn matches(&self, rows: &[Row]) -> Vec<bool> {
         let query = self.query.to_lowercase();
         let words: Vec<_> = query.split_whitespace().collect();
         rows.iter()
             .map(|row| {
                 self.has_project(row)
-                    && self.pull_requests.admits(row.pull_request)
+                    && self.pull_requests.admits(row.pull_request || row.merged)
                     && (row.worked_on || !self.worked_on)
                     && words.iter().all(|word| row.search.contains(word))
             })
@@ -394,7 +554,9 @@ pub struct Group {
 pub struct Listing {
     /// Those someone touched lately, by project.
     pub groups: Vec<Group>,
-    /// The rest, which one line at the end folds away.
+    /// Those merged, and those untouched for long, which each fold away
+    /// behind one line at the end.
+    pub merged: Vec<usize>,
     pub old: Vec<usize>,
 }
 
@@ -402,7 +564,7 @@ pub struct Listing {
 #[derive(Debug, Clone, Default)]
 pub struct Standing {
     recent: Vec<CardRef>,
-    old: HashSet<CardRef>,
+    folded: HashSet<CardRef>,
 }
 
 impl Listing {
@@ -422,17 +584,18 @@ impl Listing {
             .collect();
         let matches = filter.matches(rows);
         let mut recent = Vec::with_capacity(rows.len());
+        let mut merged = Vec::new();
         let mut old = Vec::new();
         for (index, row) in rows.iter().enumerate() {
+            let matches = matches[index] && row.shown;
             if let Some(place) = places.get(&row.card) {
                 recent.push((index, *place));
-            } else if matches[index] && !row.old {
+            } else if row.merged || row.old {
+                if matches || standing.is_some_and(|standing| standing.folded.contains(&row.card)) {
+                    if row.merged { &mut merged } else { &mut old }.push(index);
+                }
+            } else if matches {
                 recent.push((index, usize::MAX));
-            } else if row.old
-                && (matches[index]
-                    || standing.is_some_and(|standing| standing.old.contains(&row.card)))
-            {
-                old.push(index);
             }
         }
         // The projects as the sidebar has them, then those not open here.
@@ -461,6 +624,7 @@ impl Listing {
                 latest(b),
             ))
         });
+        merged.sort_by(|a, b| latest(a).cmp(&latest(b)));
         old.sort_by(|a, b| latest(a).cmp(&latest(b)));
         let groups = recent
             .chunk_by(|(a, _), (b, _)| rows[*a].card.project == rows[*b].card.project)
@@ -469,7 +633,11 @@ impl Listing {
                 rows: group.iter().map(|(index, _)| *index).collect(),
             })
             .collect();
-        Self { groups, old }
+        Self {
+            groups,
+            merged,
+            old,
+        }
     }
 
     /// Where each row stands now, for the next listing to keep.
@@ -477,17 +645,14 @@ impl Listing {
         let card = |index: &usize| rows[*index].card.clone();
         Standing {
             recent: self.recent().map(|index| card(&index)).collect(),
-            old: self.old.iter().map(card).collect(),
+            folded: self.merged.iter().chain(&self.old).map(card).collect(),
         }
     }
 
     /// Whether what is listed is of several projects, so that a row apart
     /// from its project's others says which it is of.
     pub fn several_projects(&self, rows: &[Row]) -> bool {
-        let mut projects = self
-            .recent()
-            .chain(self.old.iter().copied())
-            .map(|row| &rows[row].card.project);
+        let mut projects = self.all().map(|row| &rows[row].card.project);
         let first = projects.next();
         self.groups.len() > 1 || projects.any(|project| Some(project) != first)
     }
@@ -496,6 +661,28 @@ impl Listing {
     pub fn recent(&self) -> impl Iterator<Item = usize> + '_ {
         self.groups.iter().flat_map(|group| &group.rows).copied()
     }
+
+    /// Every row the filter lets through, folded away or not.
+    fn all(&self) -> impl Iterator<Item = usize> + '_ {
+        self.recent()
+            .chain(self.merged.iter().copied())
+            .chain(self.old.iter().copied())
+    }
+
+    /// The rows `fold` folds away.
+    pub fn folded(&self, fold: Fold) -> &[usize] {
+        match fold {
+            Fold::Merged => &self.merged,
+            Fold::Old => &self.old,
+        }
+    }
+}
+
+/// Rows that wait behind one line at the end of the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fold {
+    Merged,
+    Old,
 }
 
 /// One line of the list.
@@ -504,13 +691,14 @@ pub enum Line {
     /// The name of a project, over its rows, by position among the groups.
     Project(usize),
     Row(usize),
-    /// How many old rows there are, folding them away or listing them below.
-    Old,
+    /// How many rows of a kind there are, folding them away or listing them
+    /// below.
+    Fold(Fold),
 }
 
 /// The list's lines from top to bottom. A project is named only among
-/// others, and the old rows follow their line while `unfolded`.
-pub fn lines(listing: &Listing, unfolded: bool) -> Vec<Line> {
+/// others, and folded rows follow their line where `unfolds` says so.
+pub fn lines(listing: &Listing, unfolds: impl Fn(Fold) -> bool) -> Vec<Line> {
     let mut lines = Vec::new();
     let named = listing.groups.len() > 1;
     for (index, group) in listing.groups.iter().enumerate() {
@@ -519,10 +707,14 @@ pub fn lines(listing: &Listing, unfolded: bool) -> Vec<Line> {
         }
         lines.extend(group.rows.iter().copied().map(Line::Row));
     }
-    if !listing.old.is_empty() {
-        lines.push(Line::Old);
-        if unfolded {
-            lines.extend(listing.old.iter().copied().map(Line::Row));
+    for fold in [Fold::Merged, Fold::Old] {
+        let rows = listing.folded(fold);
+        if rows.is_empty() {
+            continue;
+        }
+        lines.push(Line::Fold(fold));
+        if unfolds(fold) {
+            lines.extend(rows.iter().copied().map(Line::Row));
         }
     }
     lines
@@ -543,7 +735,7 @@ impl Counts {
         let mut counts = Self::default();
         for row in rows
             .iter()
-            .filter(|row| !row.old && filter.has_project(row))
+            .filter(|row| row.shown && !row.old && !row.merged && filter.has_project(row))
         {
             counts.all += 1;
             counts.worked_on += usize::from(row.worked_on);
@@ -569,7 +761,7 @@ pub struct Figures {
 impl Figures {
     pub fn of(rows: &[Row], listing: &Listing) -> Self {
         let mut most = Size::default();
-        for index in listing.recent().chain(listing.old.iter().copied()) {
+        for index in listing.all() {
             let size = &rows[index].size;
             most.additions = most.additions.max(size.additions);
             most.deletions = most.deletions.max(size.deletions);
@@ -594,10 +786,11 @@ pub(super) mod tests {
     use crate::{
         agent::{ActivityState, Provider},
         candidates::StewardMode,
+        github_identity::GitHubRepoKey,
         model::TerminalId,
         work::{
-            Activity, ActivitySource, Comparison, Dirty, Forge, Head, Project, PullRequest,
-            Session, Worktree,
+            Activity, ActivitySource, Comparison, ConversationWorktree, Dirty, Forge, Head,
+            Project, PullRequest, Relation, Session, TranscriptCoverage, Worktree,
         },
     };
 
@@ -704,6 +897,61 @@ pub(super) mod tests {
             last_viewed_ms: None,
             worktree_gone: false,
             session_ended: false,
+        }
+    }
+
+    /// A pull request a conversation opened in `repository`, as its list has
+    /// it.
+    pub fn opened(repository: &str, pull_request: PullRequest) -> ConversationPullRequest {
+        ConversationPullRequest {
+            repository: GitHubRepoKey::new("github.com", None, "someone", repository).unwrap(),
+            number: pull_request.number,
+            relation: Relation::Created,
+            by_subagent: false,
+            current_branch: false,
+            pull_request: Some(PullRequest {
+                url: format!(
+                    "https://github.com/someone/{repository}/pull/{}",
+                    pull_request.number
+                ),
+                ..pull_request
+            }),
+            observed_at_unix_ms: Some(NOW),
+            diff: None,
+            checks: Vec::new(),
+            changed_files: None,
+        }
+    }
+
+    /// A worktree a conversation edited, whose branch heads `pull_request`.
+    pub fn edited(item: &Item, pull_request: Option<u64>) -> ConversationWorktree {
+        ConversationWorktree {
+            path: item.worktree.as_ref().unwrap().path.clone(),
+            branch: item.branch.clone(),
+            by_subagent: false,
+            changed_paths: None,
+            diff: None,
+            pull_request,
+            last_activity_unix_ms: None,
+            head_comparison: None,
+        }
+    }
+
+    /// What a conversation of the repository `something` did.
+    pub fn conversation(
+        pull_requests: Vec<ConversationPullRequest>,
+        worktrees: Vec<ConversationWorktree>,
+    ) -> ConversationPullRequests {
+        ConversationPullRequests {
+            generated_at_unix_ms: NOW,
+            repository: Some(
+                GitHubRepoKey::new("github.com", None, "someone", "something").unwrap(),
+            ),
+            pull_requests,
+            transcript: TranscriptCoverage::Complete,
+            forge_error: None,
+            worktrees,
+            issues: Vec::new(),
         }
     }
 
@@ -888,11 +1136,11 @@ pub(super) mod tests {
                 vec!["Left alone".to_owned()],
             )
         );
-        let folded = lines(&listing, false);
+        let folded = lines(&listing, |_| false);
         assert_eq!(folded.len(), 7);
         assert_eq!(folded[0], Line::Project(0));
-        assert_eq!(folded[6], Line::Old);
-        assert_eq!(lines(&listing, true).len(), 8);
+        assert_eq!(folded[6], Line::Fold(Fold::Old));
+        assert_eq!(lines(&listing, |_| true).len(), 8);
 
         let one = Filter {
             project: Some("/atlas/.git".into()),
@@ -900,7 +1148,7 @@ pub(super) mod tests {
         };
         let listing = Listing::of(&rows, &board, &one, None);
         assert_eq!(
-            lines(&listing, false).first(),
+            lines(&listing, |_| false).first(),
             Some(&Line::Row(3)),
             "a single project needs no name over its rows"
         );
@@ -1064,8 +1312,8 @@ pub(super) mod tests {
             ..Filter::default()
         };
         assert!(found(&local).is_empty());
-        assert!(!local.finds_any(&rows));
-        assert!(local.typed().finds_any(&rows));
+        assert!(!local.matches(&rows).contains(&true));
+        assert!(local.typed().matches(&rows).contains(&true));
         assert_eq!(
             Counts::of(&rows, &local),
             Counts {
@@ -1074,6 +1322,93 @@ pub(super) mod tests {
                 local: 1,
                 pull_requests: 1
             }
+        );
+    }
+
+    /// The inspector's Work section counts what the conversation did, wherever
+    /// it is and however old: its list here has the same work, once each.
+    #[test]
+    fn a_conversations_work_is_what_it_did_and_nothing_else() {
+        let mut with_pull_request = branch("atlas", "feat/labels", "wip", 1);
+        with_pull_request.pull_request = Some(pull_request(48, "Keep labels upright"));
+        let mut old = branch("atlas", "fix/seam", "Close the seam", 24 * 30);
+        old.column = Column::Stale;
+        // Nothing of its own yet, so it is no candidate.
+        let mut started = branch("atlas", "idea", "Only started", 1);
+        started.comparison.as_mut().unwrap().ahead = 0;
+        let list = conversation(
+            vec![
+                opened("something", pull_request(48, "Keep labels upright")),
+                opened(
+                    "something",
+                    PullRequest {
+                        state: PullRequestState::Merged,
+                        ..pull_request(41, "Turn the map")
+                    },
+                ),
+                opened("elsewhere", pull_request(7, "In another repository")),
+                ConversationPullRequest {
+                    relation: Relation::Mentioned,
+                    ..opened("something", pull_request(3, "Only named"))
+                },
+            ],
+            vec![
+                edited(&with_pull_request, Some(48)),
+                edited(&old, None),
+                edited(&started, None),
+            ],
+        );
+        let board = board(
+            &["atlas"],
+            vec![
+                branch("atlas", "other", "Someone else's", 1),
+                with_pull_request,
+                old,
+                started,
+            ],
+        );
+        let mut rows = rows(&board, &[], &[]);
+        show_conversation(&mut rows, &board, &list);
+        let shown = || rows.iter().filter(|row| row.shown);
+        let mut titles: Vec<_> = shown().map(|row| row.title.as_str()).collect();
+        titles.sort_unstable();
+        assert_eq!(
+            titles,
+            [
+                "Close the seam",
+                "In another repository",
+                "Keep labels upright",
+                "Only started",
+                "Turn the map",
+            ]
+        );
+        assert!(shown().all(|row| !row.old), "it was asked for by name");
+        let named = |title: &str| rows.iter().find(|row| row.title == title).unwrap();
+        assert!(named("Turn the map").merged);
+        assert_eq!(
+            named("Turn the map").card.project,
+            Path::new("/atlas/.git"),
+            "a merged pull request is listed with its project's others"
+        );
+        let elsewhere = named("In another repository");
+        assert_eq!(elsewhere.card.project, Path::new("someone/elsewhere"));
+        assert!(elsewhere.pull_request && !elsewhere.selectable());
+        assert!(named("Close the seam").selectable());
+
+        // Its project isn't on the board, but is listed after those that are.
+        let listing = Listing::of(&rows, &board, &Filter::default(), None);
+        let projects: Vec<_> = listing
+            .groups
+            .iter()
+            .map(|group| group.project.to_str().unwrap())
+            .collect();
+        assert_eq!(projects, ["/atlas/.git", "someone/elsewhere"]);
+        assert_eq!(listing.merged.len(), 1);
+        assert!(listing.old.is_empty());
+        assert_eq!(
+            Counts::of(&rows, &Filter::default()).all,
+            4,
+            "merged work isn't among what is left to do"
         );
     }
 

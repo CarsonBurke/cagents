@@ -6407,6 +6407,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
             ProjectMenus {
                 editors: &editors,
                 device,
+                candidates: true,
             },
             Some(1),
         )
@@ -6436,6 +6437,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 "{device:?}"
             );
             assert_eq!(offers(ProjectCommand::NewWorktreeFromBranch), row.is_some());
+            assert_eq!(offers(ProjectCommand::Candidates), row.is_none());
             assert_eq!(
                 offers(ProjectCommand::PullRequest),
                 github_ready && row.is_some(),
@@ -8915,6 +8917,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     external_editors: SharedRevisioned::default(),
                     file_management: false,
                     device: None,
+                    hides_candidates: false,
                 };
                 for selection in &selections {
                     for controls_expanded in [false, true] {

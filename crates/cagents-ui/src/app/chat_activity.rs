@@ -85,7 +85,7 @@ impl Cagents {
     /// The mounted inspectors' conversations, each read on its own thread.
     /// Two panes showing one conversation share its reads.
     pub(super) fn chat_activity_subscription(&self) -> Subscription<Message> {
-        let mut conversations: Vec<TerminalId> = self.watched_conversations().collect();
+        let mut conversations: Vec<TerminalId> = self.inspected_conversations().collect();
         conversations.sort_unstable();
         conversations.dedup();
         Subscription::batch(conversations.into_iter().map(subscription)).map(Message::ChatActivity)

@@ -16,9 +16,9 @@ use cosmic::{
 };
 
 use super::{
-    Action, Cursor, FILTER_ID, LIST_ID, PROJECT_CONTROL_ID, Seen, State, author, candidates, files,
-    old_id, row_id,
-    rows::{self, Group, Line, Row},
+    Action, Chat, Cursor, FILTER_ID, LIST_ID, PROJECT_CONTROL_ID, Seen, State, author, candidates,
+    files, fold_id, row_id,
+    rows::{self, Fold, Group, Line, Row},
 };
 use crate::{
     agent::Provider,
@@ -38,8 +38,11 @@ use crate::{
 };
 
 /// The narrowest the filter field may be before the controls after it wrap
-/// beneath.
+/// beneath, and how much more it needs to name a conversation.
 const FILTER_MIN_WIDTH: f32 = 176.0;
+const CHIP_MIN_WIDTH: f32 = 132.0;
+/// How much of a conversation's name the filter field shows.
+const CHIP_NAME_CHARACTERS: usize = 28;
 const MENU_WIDTH: f32 = 280.0;
 
 /// How tall a row is: what the work does, over a line about it.
@@ -99,7 +102,12 @@ impl<'a> View<'a> {
     /// and what of it could not be read.
     pub(super) fn header(&self) -> Element<'a, Action> {
         let state = self.state;
-        let mut toolbar = ui_controls::field_toolbar(self.filter_field(), FILTER_MIN_WIDTH);
+        let min_width = if state.chat.is_some() {
+            FILTER_MIN_WIDTH + CHIP_MIN_WIDTH
+        } else {
+            FILTER_MIN_WIDTH
+        };
+        let mut toolbar = ui_controls::field_toolbar(self.filter_field(), min_width);
         if let Some(picker) = self.project_picker() {
             toolbar = toolbar.push(picker);
         }
@@ -133,9 +141,13 @@ impl<'a> View<'a> {
             0 => "Filter candidates".to_owned(),
             count => format!("Filter {}", candidates(count)),
         };
-        let mut field = ui_controls::field::search(name, state.filter.query.as_str())
-            .id(widget::Id::new(FILTER_ID))
-            .width(Length::Fill);
+        let query = state.filter.query.as_str();
+        let mut field = match &state.chat {
+            Some(chat) => ui_controls::field::search_within("Filter", query, self.chip(chat)),
+            None => ui_controls::field::search(name, query),
+        }
+        .id(widget::Id::new(FILTER_ID))
+        .width(Length::Fill);
         if !self.modal_open {
             field = field
                 .on_input(Action::Query)
@@ -144,7 +156,79 @@ impl<'a> View<'a> {
                 field = field.trailing_icon(ui_controls::field::clear(Action::ClearFilter));
             }
         }
-        crate::interaction::focused_escape(field, || Action::ClearFilter)
+        let leaves_chat = state.chat.is_some() && query.is_empty();
+        crate::interaction::focused_key(field, move |event| {
+            use iced::keyboard::{Event, Key, key::Named};
+            match event {
+                Event::KeyPressed {
+                    key: Key::Named(Named::Escape),
+                    ..
+                } => Some(Action::ClearFilter),
+                Event::KeyPressed {
+                    key: Key::Named(Named::Backspace),
+                    ..
+                } if leaves_chat => Some(Action::ShowRest { typing: true }),
+                _ => None,
+            }
+        })
+    }
+
+    /// The conversation whose work is shown: its name moves there, and its
+    /// cross shows everyone's again.
+    fn chip(&self, chat: &'a Chat) -> Element<'a, Action> {
+        let name = chat.name.as_str();
+        let shown = match name.char_indices().nth(CHIP_NAME_CHARACTERS) {
+            Some((end, _)) => Cow::Owned(format!("{}…", name[..end].trim_end())),
+            None => Cow::Borrowed(name),
+        };
+        let mut label = Vec::with_capacity(2);
+        label.extend(chat.provider.map(|provider| {
+            ui_controls::passive_icon(
+                ui_controls::provider_icon(provider),
+                design::COMPACT_ICON_SIZE,
+            )
+        }));
+        label.push(
+            design::caption(shown)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+        );
+        let open = widget::button::custom(
+            widget::container(
+                widget::row::with_children(label)
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center),
+            )
+            .center_y(Length::Fill),
+        )
+        .name(format!("Open the chat {name}"))
+        .class(ui_controls::control_style(false, None))
+        .padding(Padding::ZERO.left(space::XS))
+        .height(Length::Fill)
+        .on_press_maybe(self.gated(Action::OpenChat));
+        let close = widget::button::custom(
+            widget::container(widget::icon(Icon::Close.handle()).size(design::COMPACT_ICON_SIZE))
+                .center(Length::Fill),
+        )
+        .name("Show everything")
+        .class(ui_controls::control_style(false, None))
+        .padding(0)
+        .width(design::LINE_BODY)
+        .height(Length::Fill)
+        .on_press_maybe(self.gated(Action::ShowRest { typing: true }));
+        widget::container(
+            widget::row::with_children(vec![
+                tooltip(open, format!("Open the chat\n{name}")),
+                tooltip(close, "Show everything"),
+            ])
+            .spacing(space::XXS),
+        )
+        .class(design::surface(
+            Some(|theme| design::ink_tint(theme, 0.10)),
+            [design::RADIUS_XS; 4],
+            false,
+        ))
+        .into()
     }
 
     /// The project shown, opening the projects there is work in. With one
@@ -356,7 +440,12 @@ impl<'a> View<'a> {
                 .map(|action| Action::Work(Box::new(action)));
         }
         if !state.ready() {
-            return work_ui::reading();
+            return match &state.chat {
+                Some(_) if state.list.loaded() || state.list.error().is_some() => {
+                    work_ui::reading_as("Reading what this chat did…")
+                }
+                Some(_) | None => work_ui::reading(),
+            };
         }
         if state.lines.is_empty() {
             return self.empty();
@@ -382,7 +471,7 @@ impl<'a> View<'a> {
                 match state.lines[index] {
                     Line::Project(group) => view.heading(&state.listing.groups[group]),
                     Line::Row(row) => view.row(&state.rows[row], place, count, &calendar, &marks),
-                    Line::Old => view.old(place, count),
+                    Line::Fold(fold) => view.fold(fold, place, count),
                 }
             })
             .spacing(design::BORDER_WIDTH)
@@ -414,7 +503,7 @@ impl<'a> View<'a> {
     fn empty(&self) -> Element<'a, Action> {
         let state = self.state;
         let query = state.filter.query.trim();
-        let hidden = state.filter.typed().finds_any(&state.rows);
+        let hidden = state.filter.typed().matches(&state.rows).contains(&true);
         if hidden || !query.is_empty() {
             let mut nothing = if query.is_empty() {
                 placeholder(self.hiding()).icon(Icon::Inbox.handle())
@@ -428,6 +517,12 @@ impl<'a> View<'a> {
                 );
             }
             return crate::interaction::space_presses(nothing);
+        }
+        if state.chat.is_some() {
+            return placeholder("This chat has no work yet")
+                .icon(Icon::Branch.handle())
+                .detail("Worktrees it changes and pull requests it opens appear here.")
+                .into();
         }
         if state
             .board
@@ -451,6 +546,11 @@ impl<'a> View<'a> {
     fn hiding(&self) -> Cow<'static, str> {
         let state = self.state;
         let nothing = match (state.filter.worked_on, state.filter.pull_requests) {
+            (false, PullRequestFilter::Any)
+                if state.chat.is_some() && state.filter.project.is_none() =>
+            {
+                "This chat has no work yet"
+            }
             (false, PullRequestFilter::Any) => "Nothing",
             (false, PullRequestFilter::With) => "Nothing with a pull request",
             (false, PullRequestFilter::Without) => "Nothing without a pull request",
@@ -479,11 +579,17 @@ impl<'a> View<'a> {
         let state = self.state;
         let name = state.facts.project_name(&group.project);
         let total = group.rows.len();
-        let picked = group
-            .rows
-            .iter()
-            .filter(|row| state.selection.contains(&state.rows[**row].card))
+        let selectable = || {
+            group
+                .rows
+                .iter()
+                .map(|row| &state.rows[*row])
+                .filter(|row| row.selectable())
+        };
+        let picked = selectable()
+            .filter(|row| state.selection.contains(&row.card))
             .count();
+        let every = selectable().count();
         let words = |text: String, class: TextClass| {
             design::body(text)
                 .class(cosmic::theme::Text::Custom(class))
@@ -501,11 +607,15 @@ impl<'a> View<'a> {
         widget::row::with_children(vec![
             row_mark(
                 ui_controls::passive_icon(self.picture(&group.project), design::LEADING_ICON_SIZE),
-                Checked::of(picked, total),
+                Checked::of(picked, every),
                 format!("Select all of {name}"),
             )
             .width(MARK_WIDTH)
-            .on_press_maybe(self.gated(Action::CheckProject(group.project.clone())))
+            .on_press_maybe(
+                (every > 0)
+                    .then(|| Action::CheckProject(group.project.clone()))
+                    .and_then(|action| self.gated(action)),
+            )
             .into(),
             design::body(name)
                 .font(cosmic::font::semibold())
@@ -519,20 +629,28 @@ impl<'a> View<'a> {
         .into()
     }
 
-    /// How much work nobody touched for long, listing it below or folding it
-    /// away.
-    fn old(&self, place: usize, count: usize) -> Element<'a, Action> {
-        let unfolded = self.state.unfolds();
-        let number = self.state.listing.old.len();
+    /// How much work was merged, or nobody touched for long, listing it below
+    /// or folding it away.
+    fn fold(&self, fold: Fold, place: usize, count: usize) -> Element<'a, Action> {
+        let unfolded = self.state.unfolds(fold);
+        let number = self.state.listing.folded(fold).len();
+        let (glyph, words) = match fold {
+            Fold::Merged => (
+                ui_controls::pull_request_state_glyph(
+                    Some(WorktreePullRequestState::Merged),
+                    design::LEADING_ICON_SIZE,
+                ),
+                "merged",
+            ),
+            Fold::Old => (
+                ui_controls::passive_icon(Icon::History.handle(), design::LEADING_ICON_SIZE),
+                "older",
+            ),
+        };
         let button = widget::button::custom(
             widget::row::with_children(vec![
-                widget::container(ui_controls::passive_icon(
-                    Icon::History.handle(),
-                    design::LEADING_ICON_SIZE,
-                ))
-                .center_x(MARK_WIDTH)
-                .into(),
-                design::body(format!("{number} older"))
+                widget::container(glyph).center_x(MARK_WIDTH).into(),
+                design::body(format!("{number} {words}"))
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
@@ -554,12 +672,15 @@ impl<'a> View<'a> {
             "{} {number} older",
             if unfolded { "Hide" } else { "Show" }
         ))
-        .id(old_id())
-        .class(row_style(self.state.cursor == Some(Cursor::Old), false))
+        .id(fold_id(fold))
+        .class(row_style(
+            self.state.cursor == Some(Cursor::Fold(fold)),
+            false,
+        ))
         .padding(0)
         .width(Length::Fill)
         .height(OLD_HEIGHT)
-        .on_press_maybe(self.gated(Action::Old(!unfolded)));
+        .on_press_maybe(self.gated(Action::Fold(fold, !unfolded)));
         option_of(button, false, place, count)
     }
 
@@ -602,8 +723,8 @@ impl<'a> View<'a> {
         }));
 
         let mut about = Vec::with_capacity(6);
-        if row.old && state.several_projects && state.facts.avatars.contains_key(&row.card.project)
-        {
+        let folded = row.old || row.merged;
+        if folded && state.several_projects && state.facts.avatars.contains_key(&row.card.project) {
             about.push(tooltip(
                 ui_controls::passive_icon(
                     self.picture(&row.card.project),
@@ -625,7 +746,11 @@ impl<'a> View<'a> {
                 .region(&hover)
                 .line_center(TITLE_CENTER)
                 .width(MARK_WIDTH)
-                .on_press_maybe(self.gated(Action::Check(row.card.clone())))
+                .on_press_maybe(
+                    row.selectable()
+                        .then(|| Action::Check(row.card.clone()))
+                        .and_then(|action| self.gated(action)),
+                )
                 .sweep(sweep, Action::CheckTo(row.card.clone()))
                 .into(),
             widget::column::with_children(vec![
@@ -674,16 +799,16 @@ impl<'a> View<'a> {
         let filed = row.filed.and_then(|filed| state.candidates.get(filed));
         let pull_request = item
             .and_then(|item| Some((item, item.pull_request.as_ref()?)))
-            .filter(|_| row.pull_request)
+            // One closed says nothing of commits made since.
+            .filter(|(_, pull_request)| row.pull_request || pull_request.contains_local_head)
             .map(|(item, pull_request)| {
-                let state = WorktreePullRequestState::from_work(pull_request);
                 let (holds, evidence) = self.work.card_holds(&row.card, item);
-                Known {
-                    pull_request,
-                    state,
-                    holds,
-                    confirmed: holds.shows(state) && evidence.shows(state),
-                }
+                Known::new(row, pull_request, holds, evidence)
+            })
+            .or_else(|| {
+                let listed = state.listed(row)?;
+                let holds = self.work.holds_since(listed.observed_at_unix_ms);
+                Some(Known::new(row, listed.pull_request.as_ref()?, holds, holds))
             });
         Entry {
             row,
@@ -701,7 +826,8 @@ impl<'a> View<'a> {
         let state = self.state;
         let row = entry.row;
         let mut lead = Vec::new();
-        if row.old && state.several_projects && !state.facts.avatars.contains_key(&row.card.project)
+        let folded = row.old || row.merged;
+        if folded && state.several_projects && !state.facts.avatars.contains_key(&row.card.project)
         {
             lead.push(state.facts.project_name(&row.card.project).into_owned());
         }
@@ -943,13 +1069,26 @@ impl<'a> View<'a> {
     }
 }
 
-/// An open pull request, and how far what GitHub last said of it still holds.
+/// A pull request, and how far what GitHub last said of it still holds.
 struct Known<'a> {
     pull_request: &'a PullRequest,
     state: WorktreePullRequestState,
     holds: Holds,
-    /// Whether its checks, and whether it merges, are known as of now.
+    /// Whether it is open, and its checks and whether it merges are known as
+    /// of now.
     confirmed: bool,
+}
+
+impl<'a> Known<'a> {
+    fn new(row: &Row, pull_request: &'a PullRequest, holds: Holds, evidence: Holds) -> Self {
+        let state = WorktreePullRequestState::from_work(pull_request);
+        Self {
+            pull_request,
+            state,
+            holds,
+            confirmed: row.pull_request && holds.shows(state) && evidence.shows(state),
+        }
+    }
 }
 
 /// A row with what it is about looked up.
@@ -957,7 +1096,7 @@ struct Entry<'a> {
     row: &'a Row,
     item: Option<&'a Item>,
     filed: Option<&'a Candidate>,
-    /// Its pull request, while that is open.
+    /// Its pull request, unless that closed and work went on since.
     pull_request: Option<Known<'a>>,
 }
 

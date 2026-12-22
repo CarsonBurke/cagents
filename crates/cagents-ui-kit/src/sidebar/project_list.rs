@@ -151,6 +151,7 @@ pub(super) struct SidebarProjectsProps {
     modal_open: bool,
     drawn_followed_card: Option<CardId>,
     device: Option<String>,
+    hides_candidates: bool,
     nav: FastEq<NavigationListState>,
     unavailable_projects: FastEq<Vec<UnavailableProject>>,
     project_ranks: FastEq<HashMap<PathBuf, usize>>,
@@ -170,6 +171,7 @@ impl SidebarProjectsProps {
             modal_open,
             drawn_followed_card: state.drawn_followed_card(),
             device: model.device.clone(),
+            hides_candidates: model.hides_candidates,
             nav: FastEq(state.nav.clone()),
             unavailable_projects: FastEq(model.unavailable_projects.clone()),
             project_ranks: FastEq(model.project_ranks.clone()),
@@ -182,6 +184,7 @@ impl SidebarProjectsProps {
         ProjectMenus {
             editors: &self.external_editors,
             device: self.device.as_deref(),
+            candidates: !self.hides_candidates,
         }
     }
 

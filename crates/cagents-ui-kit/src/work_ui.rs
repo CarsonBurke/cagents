@@ -1014,6 +1014,12 @@ impl State {
         )
     }
 
+    /// What a read of GitHub at `read_at` still vouches for, of a pull
+    /// request the board has no card for.
+    pub(crate) fn holds_since(&self, read_at: Option<u64>) -> Holds {
+        Holds::at(self.held_at, read_at)
+    }
+
     /// What the board's reads of GitHub still vouch for of `item`'s pull
     /// request state.
     #[cfg(test)]
@@ -2403,10 +2409,15 @@ fn open_name(item: &Item, holds: Holds) -> String {
 
 /// Says that the work is being read, where there is nothing to show yet.
 pub(crate) fn reading<'a, Message: Clone + 'a>() -> Element<'a, Message> {
+    reading_as("Reading your work…")
+}
+
+/// The same, for a view that waits for something else.
+pub(crate) fn reading_as<'a, Message: Clone + 'a>(words: &'static str) -> Element<'a, Message> {
     widget::container(
         widget::row::with_children(vec![
             crate::ui_controls::activity_spinner(14.0, design::muted_color),
-            design::body("Reading your work…")
+            design::body(words)
                 .class(cosmic::theme::Text::Custom(design::muted_text))
                 .into(),
         ])

@@ -550,7 +550,7 @@ place of changes.
 A long list folds its merged pull requests into one **Merged** row; press it to
 list them. The search button on the Work header, shown on hover or focus, finds
 work by title, branch, folder or number, folded rows included. **Escape**
-clears it.
+clears it. The button beside it opens the list as [candidates](#candidates).
 
 PRs the conversation only mentioned are left out unless **Settings →
 Appearance → Mentioned pull requests** is on. They then fold under
@@ -705,6 +705,14 @@ The filter finds rows that have every word you type in their title, description,
 project, branch, pull request number, Linear ticket or the agents working
 there. The buttons beneath it keep only what an agent is on, what has no pull
 request yet, or pull requests.
+
+To go through one conversation's work, press **Open in Candidates** on the
+Work header of its inspector. The filter field names the conversation, and the
+list follows it: work it starts later joins, and what it merged folds into one
+line. Pull requests of repositories that aren't open in Projects are listed too;
+they open, but can't be selected. The cross beside the name, `Escape`, or
+`Backspace` in the empty field brings the rest back. A project's right-click
+menu has **Open in Candidates** as well.
 
 An agent can file its branch for review with `cagents candidates create`, which
 gives the row a title and description of its own and a page to read them on. A

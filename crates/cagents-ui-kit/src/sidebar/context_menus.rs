@@ -15,6 +15,8 @@ pub enum ProjectCommand {
     NewTerminal,
     NewChannel,
     NewWorktree,
+    /// Lists the project's work alone in Candidates.
+    Candidates,
     RepositoryUrl,
     OpenEditor(String),
     Delete,
@@ -74,6 +76,7 @@ fn project_menu_group(command: &ProjectCommand) -> u8 {
         ProjectCommand::CopyPath | ProjectCommand::CopyBranch => 1,
         ProjectCommand::Reveal
         | ProjectCommand::OpenEditor(_)
+        | ProjectCommand::Candidates
         | ProjectCommand::RepositoryUrl
         | ProjectCommand::PullRequest => 2,
         ProjectCommand::MoveUp | ProjectCommand::MoveDown | ProjectCommand::ResetSidebarOrder => 3,
@@ -90,6 +93,7 @@ fn project_menu_icon(command: &ProjectCommand) -> Icon {
         | ProjectCommand::CopyBranch => Icon::Branch,
         ProjectCommand::CopyPath => Icon::CopyPath,
         ProjectCommand::Reveal | ProjectCommand::OpenEditor(_) => Icon::OpenFolder,
+        ProjectCommand::Candidates => Icon::DraftPullRequest,
         ProjectCommand::RepositoryUrl => Icon::Browser,
         ProjectCommand::PullRequest => Icon::Changes,
         ProjectCommand::MoveUp => Icon::ChevronUp,
@@ -100,12 +104,13 @@ fn project_menu_icon(command: &ProjectCommand) -> Icon {
 }
 
 /// What a window's project and checkout menus can offer beyond the row
-/// itself: this computer's external editors, and the device the window
-/// works on, if it isn't this computer.
+/// itself: this computer's external editors, the device the window works on,
+/// if it isn't this computer, and whether the window offers candidates.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ProjectMenus<'a> {
     pub(super) editors: &'a [SidebarEditor],
     pub(super) device: Option<&'a str>,
+    pub(super) candidates: bool,
 }
 
 /// The commands a device window's menu offers for a project row
@@ -127,6 +132,7 @@ pub fn device_menu_commands(
                 ProjectMenus {
                     editors: &[],
                     device: Some(device),
+                    candidates: true,
                 },
                 selection_count,
             )
@@ -186,6 +192,13 @@ pub(super) fn project_menu_commands(
             }
         }
     } else {
+        if git && menus.candidates {
+            commands.push((
+                "Open in Candidates".into(),
+                None,
+                ProjectCommand::Candidates,
+            ));
+        }
         commands.push(("Move project up".into(), None, ProjectCommand::MoveUp));
         commands.push(("Move project down".into(), None, ProjectCommand::MoveDown));
         commands.push((
@@ -274,6 +287,7 @@ pub(super) fn context_controls_with_display<'a>(
     use widget::menu::{Item, items};
     let editors = menus.editors.to_vec();
     let device = menus.device.map(str::to_owned);
+    let candidates = menus.candidates;
     if modal_open || selection_count.is_none() {
         return content.into();
     }
@@ -286,6 +300,7 @@ pub(super) fn context_controls_with_display<'a>(
             ProjectMenus {
                 editors: &editors,
                 device: device.as_deref(),
+                candidates,
             },
             selection_count,
         );

@@ -1691,6 +1691,11 @@ impl Cagents {
                             before,
                         }));
                     }
+                    ProjectCommand::Candidates => {
+                        return self.show_candidates(crate::candidates_ui::Only::Project(
+                            target.repository,
+                        ));
+                    }
                     ProjectCommand::OpenEditor(editor_id) => {
                         return self.launch_editor(target.path, None, &editor_id);
                     }

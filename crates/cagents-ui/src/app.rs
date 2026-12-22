@@ -1759,6 +1759,7 @@ impl Application for Cagents {
         // offer them.
         app.work_ui.offer_candidates(app.candidates_enabled());
         app.worktrees_ui.offer_candidates(app.candidates_enabled());
+        app.sidebar_model.hides_candidates = !app.candidates_enabled();
         app.sidebar_state
             .set_show_worktree_changes_icons(app.settings.show_worktree_changes_icons);
         app.account_ui.set_turned_off(&app.settings);

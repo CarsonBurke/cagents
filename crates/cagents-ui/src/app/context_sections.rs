@@ -1300,18 +1300,21 @@ impl Cagents {
     }
 
     /// What the Work header shows on hover or focus: copying its pull
-    /// requests, when it lists any, and searching it.
+    /// requests, when it lists any, searching it, and opening it in
+    /// Candidates, when the window offers those.
     fn work_header_controls(&self, card: CardId) -> Element<'_, Message> {
-        if !self.copies_work(card) {
-            return self.work_search_button(card);
+        let mut controls = Vec::with_capacity(3);
+        if self.copies_work(card) {
+            controls.push(self.work_copy_button(card));
         }
-        widget::row::with_children(vec![
-            self.work_copy_button(card),
-            self.work_search_button(card),
-        ])
-        .spacing(space::XXS)
-        .align_y(Alignment::Center)
-        .into()
+        controls.push(self.work_search_button(card));
+        if self.candidates_enabled() {
+            controls.push(self.work_candidates_button(card));
+        }
+        widget::row::with_children(controls)
+            .spacing(space::XXS)
+            .align_y(Alignment::Center)
+            .into()
     }
 
     /// The control that copies `card`'s Work pull requests as the settings
@@ -1359,6 +1362,16 @@ impl Cagents {
             .selected(open)
             .on_press_maybe((!self.modal_is_open()).then_some(Message::PullRequestUi(
                 pull_request_ui::Action::SearchWork(card),
+            )))
+            .into()
+    }
+
+    /// The control that lists `card`'s work alone in Candidates.
+    fn work_candidates_button(&self, card: CardId) -> Element<'_, Message> {
+        crate::ui_controls::icon_button(Icon::DraftPullRequest, "Open in Candidates")
+            .dense()
+            .on_press_maybe((!self.modal_is_open()).then_some(Message::PullRequestUi(
+                pull_request_ui::Action::OpenInCandidates(card),
             )))
             .into()
     }

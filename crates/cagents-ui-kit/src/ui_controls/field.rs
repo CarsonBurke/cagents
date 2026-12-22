@@ -54,6 +54,25 @@ pub fn search<'a, Message: Clone + 'static>(
         ))
 }
 
+/// A [`search`] field within something `chip` names, such as one
+/// conversation's work: the chip stands before the text and is no taller than
+/// its line.
+pub fn search_within<'a, Message: Clone + 'static>(
+    placeholder: impl Into<Cow<'a, str>>,
+    value: impl Into<Cow<'a, str>>,
+    chip: impl Into<Element<'a, Message>>,
+) -> TextInput<'a, Message> {
+    search(placeholder, value).leading_icon(
+        widget::row::with_children(vec![
+            super::icon_slot(widget::icon(Icon::Search.handle()).size(design::ROW_ICON_SIZE)),
+            widget::container(chip).height(LINE_HEIGHT).into(),
+        ])
+        .spacing(design::list::GAP)
+        .align_y(cosmic::iced::Alignment::Center)
+        .into(),
+    )
+}
+
 /// The trailing control that empties a field, for `.trailing_icon(..)`.
 ///
 /// COSMIC's own `on_clear` button is taller than a dense row and a field

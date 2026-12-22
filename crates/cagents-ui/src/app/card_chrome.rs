@@ -217,6 +217,8 @@ impl Cagents {
         }
         // `view` cannot rebuild the chrome cache itself, so refresh it here.
         let chrome = projection_stage!("chrome", self.sync_chrome());
+        // The filter field names its chat as the chrome now does.
+        projection_stage!("candidates_chat", self.sync_candidates_chat());
         // The open palette lists panes by their chrome's titles.
         projection_stage!("palette", self.refresh_palette());
         let terminal_probes =

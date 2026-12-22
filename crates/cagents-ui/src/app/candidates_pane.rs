@@ -9,7 +9,7 @@ use super::*;
 use crate::agent_execution::{Operation, Reply, directory::Scope};
 use crate::candidates::{self as wire, CandidateId, Request, Response};
 use crate::candidates_ui::{
-    Action, Dismissals, Effect, LIST_ID, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
+    Action, Dismissals, Effect, LIST_ID, Listed, MAX_LISTED, Only, Session, TIMELINE_PAGE, git,
     page::{Action as PageAction, Effect as PageEffect, Shown},
 };
 use crate::work_ui::{CardRef, Destination};
@@ -41,6 +41,7 @@ impl Cagents {
         self.work_ui.offer_candidates(enabled);
         self.worktrees_ui.offer_candidates(enabled);
         self.agents_ui.offer_candidates(enabled);
+        self.sidebar_model.hides_candidates = !enabled;
         if enabled {
             return if (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
                 && self.work_pane_visible()
@@ -159,6 +160,56 @@ impl Cagents {
         Task::batch([layout, opened, shown, page])
     }
 
+    /// Shows the Work pane on this work alone, letting go of whatever else
+    /// narrowed the list.
+    pub(super) fn show_candidates(&mut self, only: Only) -> Task<Message> {
+        if !self.candidates_enabled() {
+            return Task::none();
+        }
+        let opened = self.open_candidates(None);
+        let effects = self.candidates_ui.show_only(only);
+        // An inspector may hold what the conversation did already.
+        self.sync_candidates_chat();
+        let mut tasks = vec![opened];
+        tasks.extend(
+            effects
+                .into_iter()
+                .map(|effect| self.candidates_effect(effect)),
+        );
+        Task::batch(tasks)
+    }
+
+    /// The Work pane on screen, and the conversation whose work alone it
+    /// lists.
+    pub(super) fn listed_conversation(&self) -> Option<(CardId, TerminalId)> {
+        let conversation = self.candidates_ui.chat()?;
+        if !self.candidates_enabled() || !self.work_ui.shows_candidates() {
+            return None;
+        }
+        Some((self.visible_work_pane()?, conversation))
+    }
+
+    /// Hands the view what the conversation it lists is called now, as its
+    /// pane shows it, and what it did.
+    pub(super) fn sync_candidates_chat(&mut self) {
+        let Some(conversation) = self.candidates_ui.chat() else {
+            return;
+        };
+        let named = self.durable.cards.iter().find_map(|card| match &card.kind {
+            CardKind::Chat(session) if session.id == conversation => Some((
+                self.card_display_title(card).to_owned(),
+                session.launch.provider,
+            )),
+            _ => None,
+        });
+        self.candidates_ui.show_chat(
+            named
+                .as_ref()
+                .map(|(name, provider)| (name.as_str(), *provider)),
+            self.pull_request_inspector.conversation_list(conversation),
+        );
+    }
+
     /// Reads what the view shows when it comes on screen.
     pub(super) fn candidates_shown(&mut self) -> Task<Message> {
         if !self.candidates_enabled() {
@@ -273,11 +324,19 @@ impl Cagents {
     /// Whether an open Work pane is on screen, the only place that lists
     /// candidates or links worktrees to them, or shows the agents.
     pub(super) fn work_pane_visible(&self) -> bool {
-        self.durable.cards.iter().any(|card| {
-            card.kind == CardKind::Work
-                && card.existence.is_open()
-                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-        })
+        self.visible_work_pane().is_some()
+    }
+
+    fn visible_work_pane(&self) -> Option<CardId> {
+        self.durable
+            .cards
+            .iter()
+            .find(|card| {
+                card.kind == CardKind::Work
+                    && card.existence.is_open()
+                    && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
+            })
+            .map(|card| card.id)
     }
 
     /// Reads the list or the open page again when the sooner falls due,
@@ -313,6 +372,19 @@ impl Cagents {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
             Effect::Show(card) => self.open_candidate(card),
+            Effect::OpenPullRequest {
+                project,
+                number,
+                url,
+            } => self.work_effect(crate::work_ui::Effect::OpenPullRequest {
+                project,
+                number,
+                url,
+            }),
+            // Session links find the chat in whichever window shows it.
+            Effect::OpenChat(chat) => {
+                self.handle_chat_ui(chat_ui::Action::OpenSession(chat.to_string()))
+            }
             Effect::Work(action) => self.update_work_ui(*action),
             Effect::SavePullRequestFilter(filter) => self.save_pull_request_filter(filter),
             Effect::List(ticket, known) => candidates_read(

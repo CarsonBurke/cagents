@@ -31,7 +31,7 @@ use cosmic::{Element, iced, widget};
 pub use page::{COMPOSER_ID, Destination, Draft, Outgoing, Page, PageTab, TIMELINE_PAGE};
 pub use selection::Selection;
 
-use rows::{Counts, Figures, Filter, Line, Listing, Row, Standing};
+use rows::{Counts, Figures, Filter, Fold, Line, Listing, Row, Standing};
 
 use crate::{
     agent::{ActivityState, Provider},
@@ -42,7 +42,7 @@ use crate::{
     settings::PullRequestFilter,
     sidebar::SidebarProject,
     ui_controls::{Icon, listbox::option_id},
-    work::Board,
+    work::{Board, ConversationPullRequests, TranscriptCoverage},
     work_ui::{self, CardRef},
 };
 
@@ -227,6 +227,25 @@ impl std::ops::DerefMut for ListRead {
     }
 }
 
+/// The work to show when the list is opened from elsewhere in the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Only {
+    /// One project's, by its repository.
+    Project(PathBuf),
+    /// What one conversation did, wherever that is.
+    Conversation(TerminalId),
+}
+
+/// The conversation whose work is shown, which the filter field names.
+#[derive(Debug)]
+struct Chat {
+    id: TerminalId,
+    name: String,
+    provider: Option<Provider>,
+    /// What it did, once the daemon has said.
+    work: Option<Arc<ConversationPullRequests>>,
+}
+
 /// Each candidate that was to be dismissed, and how that came out.
 pub type Dismissals = Vec<(CandidateId, Result<Box<Candidate>, String>)>;
 
@@ -247,8 +266,16 @@ pub enum Action {
     /// Lets go of every choice that narrows the list, but not of what is
     /// typed.
     ShowAll,
-    /// Lists the work nobody touched for long, or folds it away.
-    Old(bool),
+    /// Shows everyone's work again beside the conversation's that is shown.
+    /// `typing` is whether that came from the filter field, which then keeps
+    /// the keyboard.
+    ShowRest {
+        typing: bool,
+    },
+    /// Moves to the conversation whose work is shown.
+    OpenChat,
+    /// Lists the rows of a kind, or folds them away.
+    Fold(Fold, bool),
     /// Escape closed an open menu: focus goes back to what opened it.
     Dismiss(widget::Id),
     /// Reads what was filed and the open page again now: Try again, or a
@@ -264,7 +291,7 @@ pub enum Action {
     Step(isize),
     /// The keyboard moves by this many lines, selecting what it passes.
     Extend(isize),
-    /// Opens the work under the keyboard, or the line of old rows.
+    /// Opens the work under the keyboard, or what its line folds away.
     OpenCurrent,
     /// Selects the row under the keyboard, or takes it out.
     ToggleCurrent,
@@ -347,6 +374,14 @@ pub enum Effect {
     RevealAfter(widget::Id),
     /// Open this work.
     Show(CardRef),
+    /// Open this pull request, which the board has no card for.
+    OpenPullRequest {
+        project: PathBuf,
+        number: u64,
+        url: String,
+    },
+    /// Move to this conversation.
+    OpenChat(TerminalId),
     /// Hand the Work board what one of its parts here was asked to do.
     Work(Box<work_ui::Action>),
     /// Remember the pull request filter, which the Worktrees view shares.
@@ -387,8 +422,8 @@ pub enum Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Cursor {
     Card(CardRef),
-    /// The line that folds the old rows away.
-    Old,
+    /// The line that folds these rows away.
+    Fold(Fold),
 }
 
 #[derive(Debug, Default)]
@@ -409,20 +444,24 @@ pub struct State {
     /// All the work there is to go through, listed or not.
     rows: Vec<Row>,
     filter: Filter,
+    /// The conversation whose work alone is shown, if any.
+    chat: Option<Chat>,
     /// The rows the filter lets through, in order.
     listing: Listing,
     /// What is drawn from top to bottom, and each line's identity among the
     /// list's widgets.
     lines: Vec<Line>,
     keys: Vec<u64>,
-    /// The cards on those lines, in order, for ranges and select all.
+    /// The cards on those lines that can be selected, in order, for ranges
+    /// and select all.
     shown: Vec<CardRef>,
     counts: Counts,
     figures: Figures,
     several_projects: bool,
-    /// Whether the old rows are listed, once the person chose. Until then
-    /// they are only where the filter leaves nothing else.
-    unfolded: Option<bool>,
+    /// Whether the merged and the old rows are listed, once the person
+    /// chose. Until then they are only where the filter leaves nothing else.
+    merged_unfolded: Option<bool>,
+    old_unfolded: Option<bool>,
     /// When the person last did something here, which holds the rows still.
     touched: Option<Instant>,
     /// The open menu: its opener's identity.
@@ -679,24 +718,40 @@ impl State {
                 Vec::new()
             }
             Action::ShowAll => {
-                // The Worktrees view shares this one.
-                let saved = (self.filter.pull_requests != PullRequestFilter::Any)
-                    .then_some(Effect::SavePullRequestFilter(PullRequestFilter::Any));
-                self.filter = self.filter.typed();
-                self.relist();
+                let saved = self.widen(self.filter.typed());
+                self.chat = None;
+                self.reread(false);
                 // The button that had the keyboard went with the choices.
                 let mut effects = self.resume();
                 effects.extend(saved);
                 effects
             }
-            Action::Old(open) => {
-                self.unfolded = Some(open);
-                self.set_lines();
-                self.cursor = Some(Cursor::Old);
-                vec![if open {
-                    Effect::RevealAfter(old_id())
+            Action::ShowRest { typing } => {
+                if self.chat.take().is_none() {
+                    return Vec::new();
+                }
+                self.show_afresh();
+                if typing {
+                    vec![Effect::Focus(widget::Id::new(FILTER_ID))]
                 } else {
-                    Effect::Reveal(old_id())
+                    // The row the keyboard is on may now be far down the
+                    // list.
+                    self.resume()
+                }
+            }
+            Action::OpenChat => self
+                .chat
+                .iter()
+                .map(|chat| Effect::OpenChat(chat.id))
+                .collect(),
+            Action::Fold(fold, open) => {
+                *self.unfolded(fold) = Some(open);
+                self.set_lines();
+                self.cursor = Some(Cursor::Fold(fold));
+                vec![if open {
+                    Effect::RevealAfter(fold_id(fold))
+                } else {
+                    Effect::Reveal(fold_id(fold))
                 }]
             }
             Action::Dismiss(opener) => {
@@ -744,15 +799,17 @@ impl State {
             Action::Extend(step) => self.extend(step),
             Action::OpenCurrent => match self.current() {
                 Some((_, Line::Row(row))) => self.open(self.rows[row].card.clone()),
-                Some((_, Line::Old)) => self.update(Action::Old(!self.unfolds())),
+                Some((_, Line::Fold(fold))) => self.update(Action::Fold(fold, !self.unfolds(fold))),
                 Some((_, Line::Project(_))) | None => Vec::new(),
             },
             Action::ToggleCurrent => match self.current() {
                 Some((line, Line::Row(row))) => {
-                    self.selection.toggle(&self.rows[row].card);
+                    if self.rows[row].selectable() {
+                        self.selection.toggle(&self.rows[row].card);
+                    }
                     self.go_to(line)
                 }
-                Some((_, Line::Old)) => self.update(Action::Old(!self.unfolds())),
+                Some((_, Line::Fold(fold))) => self.update(Action::Fold(fold, !self.unfolds(fold))),
                 Some((_, Line::Project(_))) | None => Vec::new(),
             },
             Action::Click(card) => {
@@ -789,9 +846,10 @@ impl State {
                     .groups
                     .iter()
                     .filter(|group| group.project == project)
-                    .flat_map(|group| &group.rows);
-                self.selection
-                    .toggle_all(listed.map(|row| &self.rows[*row].card));
+                    .flat_map(|group| &group.rows)
+                    .map(|row| &self.rows[*row])
+                    .filter(|row| row.selectable());
+                self.selection.toggle_all(listed.map(|row| &row.card));
                 Vec::new()
             }
             Action::SelectAll => {
@@ -835,8 +893,8 @@ impl State {
                 // the page may never have been on.
                 if let Some(card) = self.card_of(page.id()) {
                     self.cursor = Some(Cursor::Card(card));
-                    if self.cursor_line().is_none() && !self.unfolds() {
-                        self.unfolded = Some(true);
+                    if self.cursor_line().is_none() && !self.unfolds(Fold::Old) {
+                        self.old_unfolded = Some(true);
                         self.set_lines();
                     }
                 }
@@ -893,6 +951,95 @@ impl State {
             }
             Action::Work(action) => vec![Effect::Work(action)],
         }
+    }
+
+    /// Lists everything `filter` lets through from here on, answering the
+    /// pull request filter to save, which the Worktrees view shares, where
+    /// that lets go of one.
+    fn widen(&mut self, filter: Filter) -> Option<Effect> {
+        self.menu = None;
+        let saved = (self.filter.pull_requests != filter.pull_requests)
+            .then_some(Effect::SavePullRequestFilter(filter.pull_requests));
+        self.filter = filter;
+        saved
+    }
+
+    /// Shows only this work, from elsewhere in the window, letting go of
+    /// whatever else narrowed the list and leaving an open page.
+    pub fn show_only(&mut self, only: Only) -> Vec<Effect> {
+        self.now_ms = now_ms();
+        self.touched = Some(Instant::now());
+        self.leave_page();
+        self.cursor = None;
+        let mut filter = Filter::default();
+        let chat = match only {
+            Only::Project(project) => {
+                filter.project = Some(project);
+                None
+            }
+            Only::Conversation(id) => Some(
+                self.chat
+                    .take()
+                    .filter(|chat| chat.id == id)
+                    .unwrap_or_else(|| Chat {
+                        id,
+                        name: String::new(),
+                        provider: None,
+                        work: None,
+                    }),
+            ),
+        };
+        let saved = self.widen(filter);
+        self.chat = chat;
+        self.show_afresh();
+        let mut effects = self.resume();
+        effects.extend(saved);
+        effects
+    }
+
+    /// The conversation whose work is shown, for the application to watch
+    /// and hand over with [`Self::show_chat`].
+    pub fn chat(&self) -> Option<TerminalId> {
+        self.chat.as_ref().map(|chat| chat.id)
+    }
+
+    /// Takes what the conversation shown is called now, while its pane is
+    /// there to say, and what it did.
+    pub fn show_chat(
+        &mut self,
+        named: Option<(&str, Provider)>,
+        work: Option<&Arc<ConversationPullRequests>>,
+    ) {
+        let held = self.holds(Instant::now());
+        let Some(chat) = &mut self.chat else {
+            return;
+        };
+        if let Some((name, provider)) = named {
+            if chat.name != name {
+                name.clone_into(&mut chat.name);
+            }
+            chat.provider = Some(provider);
+        }
+        // What the daemon said last stands until it says something else. It
+        // names nothing before it has read what the chat wrote.
+        let Some(work) = work.filter(|work| {
+            let unread = work.transcript == TranscriptCoverage::Pending
+                && work.pull_requests.is_empty()
+                && work.worktrees.is_empty();
+            !unread && chat.work.as_ref() != Some(*work)
+        }) else {
+            return;
+        };
+        let first = chat.work.replace(Arc::clone(work)).is_none();
+        self.reread(held && !first);
+    }
+
+    /// Works out and lists what is shown now, after it stopped or started
+    /// being one conversation's.
+    fn show_afresh(&mut self) {
+        self.merged_unfolded = None;
+        self.old_unfolded = None;
+        self.reread(false);
     }
 
     fn toggle(&mut self, menu: &'static str, open: bool) -> Vec<Effect> {
@@ -959,10 +1106,13 @@ impl State {
     }
 
     /// Whether there is everything a first look at the list needs: the
-    /// board, and what was filed or that it can't be read. Drawn sooner, its
-    /// rows would move as the rest arrived.
+    /// board, what was filed or that it can't be read, and what the
+    /// conversation shown did. Drawn sooner, its rows would move as the rest
+    /// arrived.
     fn ready(&self) -> bool {
-        self.board.is_some() && (self.list.loaded() || self.list.error().is_some())
+        self.board.is_some()
+            && (self.list.loaded() || self.list.error().is_some())
+            && self.chat.as_ref().is_none_or(|chat| chat.work.is_some())
     }
 
     /// Whether the rows hold their places as the work changes: while some
@@ -985,6 +1135,12 @@ impl State {
             .as_ref()
             .map(|board| rows::rows(board, &self.candidates, &self.summaries))
             .unwrap_or_default();
+        if let Some(chat) = &self.chat
+            && let Some(work) = &chat.work
+            && let Some(board) = &self.board
+        {
+            rows::show_conversation(&mut self.rows, board, work);
+        }
         if !self.selection.is_empty() {
             self.selection
                 .retain(&self.rows.iter().map(|row| &row.card).collect());
@@ -1000,10 +1156,12 @@ impl State {
 
     /// Lists the rows afresh, in answer to someone who asked for others.
     fn relist(&mut self) {
-        // Old rows folded away for being all there was show again when they
-        // are for another filter.
-        if self.unfolded == Some(false) {
-            self.unfolded = None;
+        // Rows folded away for being all there was show again when they are
+        // for another filter.
+        for unfolded in [&mut self.merged_unfolded, &mut self.old_unfolded] {
+            if *unfolded == Some(false) {
+                *unfolded = None;
+            }
         }
         self.arrange(None);
         if self.cursor_line().is_none() {
@@ -1025,28 +1183,42 @@ impl State {
         self.set_lines();
     }
 
-    fn unfolds(&self) -> bool {
-        self.unfolded
-            .unwrap_or_else(|| self.filter.narrows() && self.listing.groups.is_empty())
+    fn unfolded(&mut self, fold: Fold) -> &mut Option<bool> {
+        match fold {
+            Fold::Merged => &mut self.merged_unfolded,
+            Fold::Old => &mut self.old_unfolded,
+        }
+    }
+
+    fn unfolds(&self, fold: Fold) -> bool {
+        match fold {
+            Fold::Merged => self.merged_unfolded,
+            Fold::Old => self.old_unfolded,
+        }
+        .unwrap_or_else(|| {
+            self.listing.groups.is_empty() && (self.filter.narrows() || self.chat.is_some())
+        })
     }
 
     fn set_lines(&mut self) {
-        self.lines = rows::lines(&self.listing, self.unfolds());
+        self.lines = rows::lines(&self.listing, |fold| self.unfolds(fold));
         self.keys = self
             .lines
             .iter()
             .map(|line| match line {
                 Line::Project(group) => heading_key(&self.listing.groups[*group].project),
                 Line::Row(row) => self.rows[*row].widget_key(),
-                Line::Old => OLD_KEY,
+                Line::Fold(fold) => fold_key(*fold),
             })
             .collect();
         self.shown = self
             .lines
             .iter()
             .filter_map(|line| match line {
-                Line::Row(row) => Some(self.rows[*row].card.clone()),
-                Line::Project(_) | Line::Old => None,
+                Line::Row(row) if self.rows[*row].selectable() => {
+                    Some(self.rows[*row].card.clone())
+                }
+                Line::Row(_) | Line::Project(_) | Line::Fold(_) => None,
             })
             .collect();
     }
@@ -1074,7 +1246,7 @@ impl State {
         let cursor = self.cursor.as_ref()?;
         self.lines.iter().position(|line| match (line, cursor) {
             (Line::Row(row), Cursor::Card(card)) => self.rows[*row].card == *card,
-            (Line::Old, Cursor::Old) => true,
+            (Line::Fold(line), Cursor::Fold(cursor)) => line == cursor,
             _ => false,
         })
     }
@@ -1082,7 +1254,7 @@ impl State {
     fn cursor_at(&self, line: usize) -> Option<Cursor> {
         match self.lines[line] {
             Line::Row(row) => Some(Cursor::Card(self.rows[row].card.clone())),
-            Line::Old => Some(Cursor::Old),
+            Line::Fold(fold) => Some(Cursor::Fold(fold)),
             Line::Project(_) => None,
         }
     }
@@ -1115,7 +1287,7 @@ impl State {
                 self.selection.anchor_at(card);
                 row_id(card)
             }
-            Cursor::Old => old_id(),
+            Cursor::Fold(fold) => fold_id(*fold),
         };
         self.cursor = Some(cursor);
         vec![Effect::Reveal(control)]
@@ -1151,7 +1323,9 @@ impl State {
         {
             let from = from.unwrap_or(to);
             for line in &self.lines[from.min(to)..=from.max(to)] {
-                if let Line::Row(row) = line {
+                if let Line::Row(row) = line
+                    && self.rows[*row].selectable()
+                {
                     self.selection.insert(&self.rows[*row].card);
                 }
             }
@@ -1164,16 +1338,39 @@ impl State {
         self.menu = None;
         self.selection.anchor_at(&card);
         self.cursor = Some(Cursor::Card(card.clone()));
-        vec![Effect::Show(card)]
+        let listed = self
+            .rows
+            .iter()
+            .find(|row| row.card == card)
+            .and_then(|row| self.listed(row));
+        vec![match listed {
+            Some(listed) => Effect::OpenPullRequest {
+                project: card.project,
+                number: listed.number,
+                url: listed.url(),
+            },
+            None => Effect::Show(card),
+        }]
+    }
+
+    /// A row's pull request as the conversation shown lists it, where the
+    /// board has no card for it.
+    fn listed(&self, row: &Row) -> Option<&crate::work::ConversationPullRequest> {
+        let work = self.chat.as_ref()?.work.as_ref()?;
+        work.pull_requests.get(row.listed?)
     }
 
     /// Selects a row or takes it out, or with Shift held, selects from the
     /// last row toggled or opened, as a file list does. The keyboard carries
     /// on from there.
     fn check(&mut self, card: CardRef) {
-        if self.modifiers.shift() {
+        let selectable = self
+            .rows
+            .iter()
+            .any(|row| row.card == card && row.selectable());
+        if selectable && self.modifiers.shift() {
             self.selection.extend_to(&card, &self.shown);
-        } else {
+        } else if selectable {
             self.selection.toggle(&card);
         }
         self.cursor = Some(Cursor::Card(card));
@@ -1311,8 +1508,9 @@ impl State {
     /// much of it is recent.
     fn projects(&self) -> Vec<(&Path, usize)> {
         let mut counts: HashMap<&Path, usize> = HashMap::new();
-        for row in &self.rows {
-            *counts.entry(row.card.project.as_path()).or_default() += usize::from(!row.old);
+        for row in self.rows.iter().filter(|row| row.shown) {
+            *counts.entry(row.card.project.as_path()).or_default() +=
+                usize::from(!row.old && !row.merged);
         }
         let mut projects: Vec<_> = self
             .board
@@ -1330,8 +1528,9 @@ impl State {
     /// The key the view answers while it has the keyboard and nothing in it
     /// took the key. The arrows, Home and End walk the list, selecting with
     /// Shift; Enter opens the row, Space selects it, Ctrl+A selects every
-    /// row listed and Escape clears the selection. On a candidate's page,
-    /// Escape goes back and `c` writes feedback.
+    /// row listed and Escape clears the selection, then shows everyone's work
+    /// beside a conversation's. On a candidate's page, Escape goes back and
+    /// `c` writes feedback.
     pub fn key(&self, event: &iced::keyboard::Event) -> Option<Action> {
         use iced::keyboard::{Event, Key, key::Named};
         let Event::KeyPressed { key, modifiers, .. } = event else {
@@ -1383,6 +1582,9 @@ impl State {
             Key::Character(" ") => Some(Action::ToggleCurrent),
             Key::Named(Named::Enter) => Some(Action::OpenCurrent),
             Key::Named(Named::Escape) if !self.selection.is_empty() => Some(Action::ClearSelection),
+            Key::Named(Named::Escape) if self.chat.is_some() => {
+                Some(Action::ShowRest { typing: false })
+            }
             _ => None,
         }
     }
@@ -1423,13 +1625,21 @@ fn row_id(card: &CardRef) -> widget::Id {
     option_id(format!("candidates.row.{:016x}", card.widget_key()))
 }
 
-/// The control that folds the old rows away, likewise.
-fn old_id() -> widget::Id {
-    option_id("candidates.old")
+/// The control that folds rows of a kind away, likewise.
+fn fold_id(fold: Fold) -> widget::Id {
+    option_id(match fold {
+        Fold::Merged => "candidates.merged",
+        Fold::Old => "candidates.old",
+    })
 }
 
-/// The identity of the old rows' line among the list's widgets.
-const OLD_KEY: u64 = 0;
+/// The identity of a fold's line among the list's widgets.
+fn fold_key(fold: Fold) -> u64 {
+    match fold {
+        Fold::Merged => 1,
+        Fold::Old => 0,
+    }
+}
 
 /// The identity of a project's name among the list's widgets.
 fn heading_key(project: &Path) -> u64 {

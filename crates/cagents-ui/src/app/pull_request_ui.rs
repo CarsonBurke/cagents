@@ -147,6 +147,8 @@ pub enum Action {
     /// Open `card`'s Work search, or close it while it is open and empty,
     /// from the Work header's search button.
     SearchWork(CardId),
+    /// List the work of the pane's conversation alone in Candidates.
+    OpenInCandidates(CardId),
     /// The text of `card`'s Work search changed.
     SearchWorkInput {
         card: CardId,
@@ -340,7 +342,8 @@ pub(super) struct WorkSummary {
 #[derive(Debug, Default)]
 pub struct State {
     /// The conversation of each chat pane whose inspector has been shown,
-    /// with the work chosen in it, while the pane stays in the workspace.
+    /// with the work chosen in it, while the pane stays in the workspace, and
+    /// of the Work pane while it lists one conversation's work.
     conversations: HashMap<CardId, conversation::State>,
     /// The work chosen in each conversation, whichever pane chose it.
     choices: conversation::Choices,
@@ -430,6 +433,7 @@ impl Cagents {
             }
         }
         self.show_candidates_board();
+        self.sync_candidates_chat();
     }
 
     /// Shows the pull requests a poll just listed for `project` as the newest
@@ -486,6 +490,7 @@ impl Cagents {
                     }
                     self.label_chat_pull_request_links(conversation);
                 }
+                self.sync_candidates_chat();
                 self.place_inspected_work();
                 // Its Work rows link to the candidates filed from their
                 // worktrees.
@@ -509,6 +514,12 @@ impl Cagents {
                 self.context_sections.merged_shown = !self.context_sections.merged_shown;
                 self.save_settings_task(false)
             }
+            Action::OpenInCandidates(card) => match self.pane_conversation(card) {
+                Some(conversation) => {
+                    self.show_candidates(crate::candidates_ui::Only::Conversation(conversation))
+                }
+                None => Task::none(),
+            },
             Action::SearchWork(card) => {
                 // An open search is focused again; one left empty closed as
                 // the press took focus from it, so this opens it anew.
@@ -915,7 +926,7 @@ impl Cagents {
     /// asked about: a draft, or a chat this window is still starting or
     /// attaching to, is not one the daemon hosts yet, and is watched once it
     /// answers with it.
-    pub(super) fn watched_conversations(&self) -> impl Iterator<Item = TerminalId> + '_ {
+    pub(super) fn inspected_conversations(&self) -> impl Iterator<Item = TerminalId> + '_ {
         self.mounted_inspectors().filter_map(|card| {
             let conversation = self.pane_conversation(card)?;
             self.chat_unhosted(card, conversation)
@@ -924,9 +935,16 @@ impl Cagents {
         })
     }
 
-    /// The mounted inspectors' conversations' pull requests and edited
-    /// worktrees, pushed by the daemon. A closed inspector watches nothing,
-    /// and two panes showing one conversation share its watch.
+    /// The conversations whose work is on screen: the mounted inspectors',
+    /// and the one whose work alone the Work pane lists as candidates.
+    fn watched_conversations(&self) -> impl Iterator<Item = TerminalId> + '_ {
+        self.inspected_conversations()
+            .chain(self.listed_conversation().map(|(_, listed)| listed))
+    }
+
+    /// Those conversations' pull requests and edited worktrees, pushed by the
+    /// daemon. A closed inspector watches nothing, and two panes showing one
+    /// conversation share its watch.
     pub(super) fn conversation_pull_request_subscription(&self) -> Subscription<Message> {
         let mut conversations: Vec<TerminalId> = self.watched_conversations().collect();
         conversations.sort_unstable();
@@ -935,13 +953,14 @@ impl Cagents {
             .map(|watch| Message::PullRequestUi(Action::Conversation(watch)))
     }
 
-    /// Whether a mounted inspector watches `conversation`'s pull requests.
+    /// Whether an inspector or the candidates on screen watch
+    /// `conversation`'s pull requests.
     pub(super) fn inspector_watches(&self, conversation: TerminalId) -> bool {
         self.watched_conversations()
             .any(|watched| watched == conversation)
     }
 
-    /// Conversations with a current list in a mounted inspector. Compute this
+    /// Conversations on screen with a current list. Compute this
     /// once per label sync, rather than scanning every inspector for each chat.
     /// Keeps up to 8 entries inline on the stack so routine updates perform
     /// zero heap allocations.
@@ -969,12 +988,14 @@ impl Cagents {
         watched
     }
 
-    /// Follows each mounted inspector's conversation, and forgets the panes
-    /// that have left the workspace.
+    /// Follows each mounted inspector's conversation and the one whose work
+    /// the Work pane lists, and forgets the panes that have left the
+    /// workspace.
     pub(super) fn sync_pull_request_inspector(&mut self) {
         let shown: Vec<(CardId, TerminalId)> = self
             .mounted_inspectors()
             .filter_map(|card| Some((card, self.pane_conversation(card)?)))
+            .chain(self.listed_conversation())
             .collect();
         let conversations = &mut self.pull_request_inspector.conversations;
         for (card, conversation) in shown {
@@ -2185,6 +2206,43 @@ mod tests {
         app.sync_pull_request_inspector();
         assert!(app.pull_request_inspector.conversation(other_id).is_none());
         assert!(app.pull_request_inspector.conversation(chat).is_some());
+    }
+
+    /// From the Work header, the candidates list that conversation's work, and
+    /// go on hearing of it when its own inspector is closed.
+    #[test]
+    fn a_conversations_work_opens_in_candidates_which_then_follow_it() {
+        let (
+            mut app,
+            Panes {
+                conversation, chat, ..
+            },
+        ) = conversation_app();
+        app.settings.candidates_enabled = true;
+        drop(app.workspace.resize_viewport(2400.0));
+        app.sync_pull_request_inspector();
+        drop(app.handle_pull_request_ui(listed(conversation, 1, &[(4, Relation::Created)], true)));
+        drop(app.handle_pull_request_ui(Action::OpenInCandidates(chat)));
+        assert!(app.work_ui.shows_candidates());
+        assert_eq!(app.candidates_ui.chat(), Some(conversation));
+
+        drop(app.set_pane_inspector_open(chat, false));
+        app.settle_pane_inspectors();
+        app.sync_pull_request_inspector();
+        assert_eq!(app.inspected_conversations().count(), 0);
+        assert!(app.inspector_watches(conversation));
+        let (work, _) = app.listed_conversation().unwrap();
+        drop(app.handle_pull_request_ui(listed(
+            conversation,
+            2,
+            &[(4, Relation::Created), (5, Relation::Created)],
+            false,
+        )));
+        let followed = app.pull_request_inspector.conversation(work).unwrap();
+        assert_eq!(followed.latest_list().unwrap().2.pull_requests.len(), 2);
+
+        drop(app.update_candidates_ui(crate::candidates_ui::Action::ShowRest { typing: false }));
+        assert!(!app.inspector_watches(conversation));
     }
 
     #[test]

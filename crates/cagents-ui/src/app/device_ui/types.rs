@@ -154,6 +154,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
             | ProjectCommand::NewChannel
             | ProjectCommand::CopyPath
             | ProjectCommand::CopyBranch
+            | ProjectCommand::Candidates
             | ProjectCommand::MoveUp
             | ProjectCommand::MoveDown
             | ProjectCommand::ResetSidebarOrder

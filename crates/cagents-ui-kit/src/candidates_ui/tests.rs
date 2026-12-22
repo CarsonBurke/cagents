@@ -9,7 +9,7 @@ use cosmic::iced::{
 use iced_accessibility::accesskit::Role;
 
 use super::{
-    rows::tests::{NOW, board, branch, pull_request},
+    rows::tests::{NOW, board, branch, conversation, edited, opened, pull_request},
     *,
 };
 use crate::{
@@ -109,7 +109,7 @@ fn listed(candidates: Vec<Candidate>) -> State {
 }
 
 /// The list from top to bottom: a project's name after `# `, a row's title,
-/// and how many old rows there are.
+/// and how many merged and old rows there are.
 fn shown(state: &State) -> Vec<String> {
     state
         .lines
@@ -120,7 +120,8 @@ fn shown(state: &State) -> Vec<String> {
                 format!("# {}", state.facts.project_name(project))
             }
             Line::Row(row) => state.rows[*row].title.clone(),
-            Line::Old => format!("{} older", state.listing.old.len()),
+            Line::Fold(Fold::Merged) => format!("{} merged", state.listing.merged.len()),
+            Line::Fold(Fold::Old) => format!("{} older", state.listing.old.len()),
         })
         .collect()
 }
@@ -169,6 +170,139 @@ fn press(state: &mut State, key: &str, modifiers: Modifiers) -> Vec<Effect> {
         .key(&pressing(key, modifiers))
         .unwrap_or_else(|| panic!("{key} is left to the window"));
     state.update(action)
+}
+
+/// The list of [`two_projects`], opened from the Work section of a
+/// conversation that has done `work`.
+fn from_chat(work: ConversationPullRequests) -> State {
+    let mut state = viewing(two_projects(), Vec::new());
+    state.show_only(Only::Conversation(session(9)));
+    state.show_chat(
+        Some(("Rounding tiles", Provider::Claude)),
+        Some(&Arc::new(work)),
+    );
+    state
+}
+
+fn merged(number: u64, title: &str) -> crate::work::PullRequest {
+    crate::work::PullRequest {
+        state: crate::work::PullRequestState::Merged,
+        ..pull_request(number, title)
+    }
+}
+
+/// A conversation's work follows the conversation: what narrowed the list
+/// before lets go, work it starts later joins, and leaving it by the keyboard
+/// keeps the row the keyboard was on.
+#[test]
+fn a_conversations_work_is_listed_alone_until_the_person_leaves_it() {
+    let none = Modifiers::empty();
+    let second = branch("atlas", "b", "Second", 2);
+    let third = branch("comet", "c", "Third", 3);
+    let did = |worktrees| {
+        conversation(
+            vec![opened("something", merged(41, "Turn the map"))],
+            worktrees,
+        )
+    };
+    let mut state = viewing(two_projects(), Vec::new());
+    state.update(Action::Query("nothing like it".into()));
+    state.show_only(Only::Conversation(session(9)));
+    assert!(state.filter.query.is_empty());
+    assert_eq!(state.chat(), Some(session(9)));
+    assert!(!state.ready(), "the daemon has yet to say what it did");
+
+    // Before it has read what the chat wrote, the daemon names nothing.
+    let unread = ConversationPullRequests {
+        transcript: TranscriptCoverage::Pending,
+        ..conversation(Vec::new(), Vec::new())
+    };
+    let named = Some(("Rounding tiles", Provider::Claude));
+    state.show_chat(named, Some(&Arc::new(unread.clone())));
+    assert!(!state.ready());
+    state.show_chat(named, Some(&Arc::new(did(vec![edited(&second, None)]))));
+    assert!(state.ready());
+    assert_eq!(shown(&state), ["Second", "1 merged"]);
+    let controls = header_controls(&state);
+    for name in ["Open the chat Rounding tiles", "Show everything"] {
+        assert!(controls.iter().any(|found| found == name), "{controls:?}");
+    }
+
+    // It goes on, and a daemon that starts again takes none of it back.
+    let more = did(vec![edited(&third, None), edited(&second, None)]);
+    state.show_chat(None, Some(&Arc::new(more)));
+    state.show_chat(None, Some(&Arc::new(unread)));
+    let listed = ["# atlas", "Second", "# comet", "Third", "1 merged"];
+    assert_eq!(shown(&state), listed);
+
+    // A merged pull request opens, but there is nothing here to select.
+    press(&mut state, "End", none);
+    press(&mut state, "Enter", none);
+    press(&mut state, "Down", none);
+    assert_eq!(current(&state).as_deref(), Some("Turn the map"));
+    press(&mut state, " ", none);
+    assert!(picked(&state).is_empty());
+    let effects = press(&mut state, "Enter", none);
+    assert!(
+        matches!(
+            &effects[..],
+            [Effect::OpenPullRequest { number: 41, url, .. }] if url.ends_with("/pull/41")
+        ),
+        "{effects:?}"
+    );
+    state.update(Action::SelectAll);
+    assert_eq!(picked(&state), ["Second", "Third"]);
+
+    // Escape lets go of the selection first, then of the conversation.
+    press(&mut state, "Home", none);
+    press(&mut state, "Escape", none);
+    assert_eq!(state.chat(), Some(session(9)));
+    press(&mut state, "Escape", none);
+    assert_eq!(state.chat(), None);
+    assert_eq!(
+        shown(&state),
+        ["# atlas", "First", "Second", "# comet", "Third", "1 older"]
+    );
+    assert_eq!(current(&state).as_deref(), Some("Second"));
+    assert!(state.key(&pressing("Escape", none)).is_none());
+}
+
+/// A conversation that only has merged work shows it, rather than a line that
+/// folds everything away.
+#[test]
+fn a_conversations_merged_work_shows_when_there_is_nothing_else() {
+    let mut state = from_chat(conversation(
+        vec![opened("something", merged(41, "Turn the map"))],
+        Vec::new(),
+    ));
+    assert_eq!(shown(&state), ["1 merged", "Turn the map"]);
+    state.update(Action::ShowRest { typing: true });
+    assert_eq!(state.chat(), None);
+
+    let nothing = from_chat(conversation(Vec::new(), Vec::new()));
+    assert!(
+        accessible_nodes(&nothing)
+            .iter()
+            .any(|node| node.node().label() == Some("This chat has no work yet"))
+    );
+}
+
+/// Opened for a project, the list lets go of a conversation's work and of the
+/// filters that would hide some of the project's.
+#[test]
+fn a_projects_work_is_listed_alone() {
+    let mut state = from_chat(conversation(Vec::new(), Vec::new()));
+    state.update(Action::PullRequests(PullRequestFilter::With));
+    let effects = state.show_only(Only::Project("/comet/.git".into()));
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SavePullRequestFilter(PullRequestFilter::Any)
+        )),
+        "{effects:?}"
+    );
+    assert_eq!(state.chat(), None);
+    assert_eq!(shown(&state), ["Third"]);
 }
 
 /// Before both the board and what was filed are read, a list of either would

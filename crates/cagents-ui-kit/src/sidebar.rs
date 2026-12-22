@@ -283,6 +283,9 @@ pub struct SidebarModel {
     /// The device whose projects this window shows, or `None` for this
     /// computer. Its menus offer only what runs there.
     pub device: Option<String>,
+    /// Whether the window does not offer candidates, so a project's menu
+    /// doesn't lead to them.
+    pub hides_candidates: bool,
     /// Revisioned and `Arc`-backed so the navigation list can snapshot and
     /// recognize an unchanged project list in O(1) on every frame.
     pub projects: SharedRevisioned<Vec<SidebarProject>>,
@@ -465,6 +468,7 @@ impl SidebarModel {
             external_editors: SharedRevisioned::default(),
             file_management: false,
             device: None,
+            hides_candidates: false,
         }
     }
 
@@ -492,6 +496,7 @@ impl SidebarModel {
             external_editors: SharedRevisioned::default(),
             file_management: false,
             device: None,
+            hides_candidates: false,
         }
     }
 
@@ -499,6 +504,7 @@ impl SidebarModel {
         ProjectMenus {
             editors: &self.external_editors,
             device: self.device.as_deref(),
+            candidates: !self.hides_candidates,
         }
     }
 
