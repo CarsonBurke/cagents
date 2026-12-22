@@ -490,22 +490,12 @@ impl Cagents {
         self.start_chat_draft_for_account(target, None)
     }
 
-    #[cfg(test)]
     pub(super) fn start_chat_draft_for_account(
         &mut self,
         target: Target,
         account: Option<Account>,
     ) -> Task<Message> {
-        self.start_chat_draft_as_with_notice(target, account, TerminalId::new(), None)
-    }
-
-    pub(super) fn start_chat_draft_for_account_with_notice(
-        &mut self,
-        target: Target,
-        account: Option<Account>,
-        route_notice: Option<AccountRouteNotice>,
-    ) -> Task<Message> {
-        self.start_chat_draft_as_with_notice(target, account, TerminalId::new(), route_notice)
+        self.start_chat_draft_as(target, account, TerminalId::new())
     }
 
     /// Starts the draft under `id`, the identity its account was routed and
@@ -516,17 +506,7 @@ impl Cagents {
         account: Option<Account>,
         id: TerminalId,
     ) -> Task<Message> {
-        self.start_chat_draft_as_with_notice(target, account, id, None)
-    }
-
-    pub(super) fn start_chat_draft_as_with_notice(
-        &mut self,
-        target: Target,
-        account: Option<Account>,
-        id: TerminalId,
-        route_notice: Option<AccountRouteNotice>,
-    ) -> Task<Message> {
-        self.start_chat_draft_with(target, account, draft_start_backend(), id, route_notice)
+        self.start_chat_draft_with(target, account, draft_start_backend(), id)
     }
 
     #[cfg(test)]
@@ -536,7 +516,7 @@ impl Cagents {
         account: Option<Account>,
         backend: Option<(String, String, String)>,
     ) -> Task<Message> {
-        self.start_chat_draft_with(target, account, backend, TerminalId::new(), None)
+        self.start_chat_draft_with(target, account, backend, TerminalId::new())
     }
 
     fn start_chat_draft_with(
@@ -545,7 +525,6 @@ impl Cagents {
         account: Option<Account>,
         backend: Option<(String, String, String)>,
         id: TerminalId,
-        route_notice: Option<AccountRouteNotice>,
     ) -> Task<Message> {
         if self.shared_views.reopening.is_some() {
             return self.decline_send(target, SendRefusal::WorkspaceReopening, WORKSPACE_REFUSAL);
@@ -820,7 +799,6 @@ impl Cagents {
             model,
             expected_permission,
             automatic_account,
-            route_notice,
         };
         if let Some((shown, account)) = verify_route {
             return self.check_device_draft_start(pending, shown, account);
@@ -1598,7 +1576,6 @@ impl Cagents {
         runtime.view_refused = None;
         runtime.model_picker = None;
         runtime.close_account_picker();
-        runtime.account_route_notice = pending.route_notice;
         runtime.set_session(pending.candidate.clone());
         // The checkpoint saves the candidate here. Only the host's reservation
         // publishes it to the shared pane, together with its draft lineage.
@@ -2374,7 +2351,6 @@ impl Cagents {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
-        runtime.account_route_notice = None;
         runtime.set_session(source);
         self.replace_chat_conversation(target.card, canonical.clone());
         self.adopt_shared_draft_session(target.card, &canonical)
