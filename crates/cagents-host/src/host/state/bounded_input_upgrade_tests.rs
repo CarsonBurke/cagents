@@ -875,6 +875,63 @@ fn restore_keeps_partial_originals_and_raw_prefix_reachable_after_commit_or_stor
     }
 }
 
+/// Damages the published layout, so every source publication refuses.
+/// Returns what [`repair_authorities`] needs.
+fn damage_authorities(fault: &rusqlite::Connection) -> String {
+    let sql = authorities_sql(fault);
+    fault
+        .execute_batch("ALTER TABLE agent_authorities RENAME TO unavailable_agent_authorities")
+        .unwrap();
+    sql
+}
+
+fn authorities_sql(fault: &rusqlite::Connection) -> String {
+    fault
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='agent_authorities'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn repair_authorities(fault: &mut rusqlite::Connection, authority_sql: &str) {
+    // Renaming back quotes the table name in sqlite_schema.
+    // Recreate its exact original DDL and preserve every
+    // actual row instead; published-layout admission remains
+    // strict throughout.
+    let repair = fault
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    repair.execute_batch(authority_sql).unwrap();
+    repair
+        .execute_batch(
+            "INSERT INTO agent_authorities(token, session_id, source)
+             SELECT token, session_id, source FROM unavailable_agent_authorities",
+        )
+        .unwrap();
+    let rows_preserved: bool = repair
+        .query_row(
+            "SELECT NOT EXISTS(
+                SELECT token, session_id, source FROM unavailable_agent_authorities
+                EXCEPT SELECT token, session_id, source FROM agent_authorities
+             ) AND (SELECT count(*) FROM agent_authorities) =
+                   (SELECT count(*) FROM unavailable_agent_authorities)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        rows_preserved,
+        "repair must preserve every actual authority row"
+    );
+    repair
+        .execute_batch("DROP TABLE unavailable_agent_authorities")
+        .unwrap();
+    repair.commit().unwrap();
+    assert_eq!(authorities_sql(fault), authority_sql);
+}
+
 /// A Registry failure met by orphan restoration after the holder committed and
 /// its reader activated. Each fault is real persisted state, not an injected
 /// result or a synthetic source DTO.
@@ -935,20 +992,10 @@ fn orphan_registry_failure_holds_only_an_unpublished_original_until_explicit_clo
             .unwrap()
             .install_model(crate::host::model::Registry::at(&registry_path).unwrap());
         let mut fault = rusqlite::Connection::open(&registry_path).unwrap();
-        let authority_sql: String = fault
-            .query_row(
-                "SELECT sql FROM sqlite_schema WHERE type='table' AND name='agent_authorities'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let mut authority_sql = String::new();
         match registry_fault {
             OrphanRegistryFault::None => {}
-            OrphanRegistryFault::DamagedLayout => fault
-                .execute_batch(
-                    "ALTER TABLE agent_authorities RENAME TO unavailable_agent_authorities",
-                )
-                .unwrap(),
+            OrphanRegistryFault::DamagedLayout => authority_sql = damage_authorities(&fault),
             OrphanRegistryFault::UnreadableAuthority => {
                 fault
                     .execute(
@@ -1057,47 +1104,7 @@ fn orphan_registry_failure_holds_only_an_unpublished_original_until_explicit_clo
                         crate::host::model::Registry::at(&registry_path).is_err(),
                         "the damaged published layout must remain refused"
                     );
-                    // Renaming back quotes the table name in sqlite_schema.
-                    // Recreate its exact original DDL and preserve every
-                    // actual row instead; published-layout admission remains
-                    // strict throughout.
-                    let repair = fault
-                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                        .unwrap();
-                    repair.execute_batch(&authority_sql).unwrap();
-                    repair
-                        .execute_batch(
-                            "INSERT INTO agent_authorities(token, session_id, source)
-                             SELECT token, session_id, source FROM unavailable_agent_authorities",
-                        )
-                        .unwrap();
-                    let rows_preserved: bool = repair
-                        .query_row(
-                            "SELECT NOT EXISTS(
-                                SELECT token, session_id, source FROM unavailable_agent_authorities
-                                EXCEPT SELECT token, session_id, source FROM agent_authorities
-                             ) AND (SELECT count(*) FROM agent_authorities) =
-                                   (SELECT count(*) FROM unavailable_agent_authorities)",
-                            [],
-                            |row| row.get(0),
-                        )
-                        .unwrap();
-                    assert!(
-                        rows_preserved,
-                        "repair must preserve every actual authority row"
-                    );
-                    repair
-                        .execute_batch("DROP TABLE unavailable_agent_authorities")
-                        .unwrap();
-                    repair.commit().unwrap();
-                    let repaired_sql: String = fault
-                        .query_row(
-                            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='agent_authorities'",
-                            [],
-                            |row| row.get(0),
-                        )
-                        .unwrap();
-                    assert_eq!(repaired_sql, authority_sql);
+                    repair_authorities(&mut fault, &authority_sql);
                 }
                 OrphanRegistryFault::UnreadableAuthority => {
                     assert_eq!(
@@ -1160,6 +1167,109 @@ fn orphan_registry_failure_holds_only_an_unpublished_original_until_explicit_clo
         drop(handle);
         drop(lease.take());
     }
+}
+
+/// Its holder keeps an exited terminal's result, so its adoption can fail to
+/// publish like a live one's. It has no work left to protect, but it still has
+/// to be closed, and startup must not wait for that.
+#[test]
+fn an_exited_original_whose_publication_fails_is_held_like_a_live_one() {
+    const NAME: &str = "an_exited_original_whose_publication_fails_is_held_like_a_live_one";
+    if isolated(NAME) {
+        return;
+    }
+    const EXITING_CHILD: &str = r#"
+import os, pathlib, time
+os.write(1, b'STABLE_INPUT_READY')
+while not pathlib.Path('exit-gate').exists(): time.sleep(.005)
+"#;
+    let root = std::env::current_dir().unwrap();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let mut proof = proof("exited-original");
+    let mut lease = Some(crate::daemon::HostLease::acquire(&paths, &proof).unwrap());
+    let original = host(proof.clone());
+    let directory = holder_directory().unwrap();
+    // The exited one is met first or last; neither order may stop the other.
+    let mut originals = Vec::new();
+    for (name, script) in [
+        ("exits", EXITING_CHILD),
+        ("live", QUERY_CHILD),
+        ("exits-too", EXITING_CHILD),
+    ] {
+        let case = root.join(name);
+        fs::create_dir(&case).unwrap();
+        let source = source(&case, script);
+        let handle = spawn(&original, &source);
+        wait_text(&handle, "STABLE_INPUT_READY");
+        let owner = handle.holder_identity().unwrap().clone();
+        let processes = OriginalProcesses::pin(&owner);
+        handle
+            .carry(crate::terminal::holder::socket(&directory, source.id))
+            .unwrap();
+        let exits = script == EXITING_CHILD;
+        if exits {
+            fs::write(case.join("exit-gate"), b"exit").unwrap();
+            crate::test_timing::eventually("the carried program's exit", || {
+                !owner.root.is_current()
+            });
+        }
+        originals.push((source.id, owner, processes, exits));
+    }
+    drop(lease.take());
+
+    proof.host_incarnation = HostIncarnation::new("exited-original-successor");
+    lease = Some(crate::daemon::HostLease::acquire(&paths, &proof).unwrap());
+    let successor = host(proof);
+    let registry_path = root.join("registry.sqlite3");
+    successor
+        .lock()
+        .unwrap()
+        .install_model(crate::host::model::Registry::at(&registry_path).unwrap());
+    let mut fault = rusqlite::Connection::open(&registry_path).unwrap();
+    let authority_sql = damage_authorities(&fault);
+    restore_orphaned_holders(&successor).unwrap();
+    for (id, owner, _, exits) in &originals {
+        let handle = successor.lock().unwrap().terminals[id].handle.clone();
+        assert_eq!(handle.holder_identity(), Some(owner));
+        if *exits {
+            crate::test_timing::eventually("the adopted result", || handle.is_completed());
+        }
+    }
+    {
+        let state = successor.lock().unwrap();
+        assert_eq!(state.startup_recovery(), None);
+        for (id, ..) in &originals {
+            assert!(state.original_hold(*id).is_some());
+        }
+    }
+    assert_eq!(
+        successor.startup_state(),
+        crate::terminal_ipc::StartupState::Ready
+    );
+
+    repair_authorities(&mut fault, &authority_sql);
+    // As `cagents terminal close` ends each one.
+    for (id, owner, processes, _) in &mut originals {
+        for request in [
+            ClientRequest::Attach {
+                terminal_id: *id,
+                after_generation: 0,
+                after_event_sequence: 0,
+            },
+            ClientRequest::ShutdownTerminal { terminal_id: *id },
+        ] {
+            super::super::client::process_request(&successor, 0, request).unwrap();
+        }
+        processes.confirm_closed();
+        assert!(!crate::daemon::holder_registry::retirement_pending(owner).unwrap());
+        assert_eq!(successor.lock().unwrap().original_hold(*id), None);
+    }
+    assert!(!successor.lifecycle().holds_originals());
+    successor.lock().unwrap().request_shutdown();
+    assert!(successor.lock().unwrap().is_shutting_down());
+    drop(successor);
+    drop(original);
+    drop(lease.take());
 }
 
 // Streams paced output while counting any stop/continue or resize it is

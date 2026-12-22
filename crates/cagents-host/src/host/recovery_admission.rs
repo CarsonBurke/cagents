@@ -568,14 +568,6 @@ fn admit_access(
 /// finished. Everything else restored, so nothing beside it waits.
 fn admit_beside_held(state: &HostState, access: &Access<'_>) -> Result<(), ProtocolError> {
     let by_id = |id: TerminalId| Some((id, state.original_hold(id)?));
-    let by_chat = |session: &Session| {
-        by_id(session.id)
-            .or_else(|| by_id(session.terminal.as_ref()?.id))
-            .or_else(|| {
-                let id = session.launch.session_id.as_deref()?;
-                held_conversation(state, session.launch.provider, Some(id))
-            })
-    };
     let held = match access {
         Access::Open | Access::Close(_) | Access::Held => None,
         Access::Everything => state.held_originals().next(),
@@ -588,7 +580,7 @@ fn admit_beside_held(state: &HostState, access: &Access<'_>) -> Result<(), Proto
             source,
             replacement,
         } => by_id(*source).or_else(|| by_id(replacement.id)),
-        Access::StartChat(session) | Access::HandOff(session) => by_chat(session),
+        Access::StartChat(session) | Access::HandOff(session) => held_chat(state, session),
         Access::Spawn(session) => {
             by_id(session.id).or_else(|| held_selection(state, &session.launch))
         }
@@ -621,6 +613,26 @@ pub(super) fn admit_original(state: &HostState, id: TerminalId) -> Result<(), Pr
 /// every route to one, including those whose request does not carry the launch.
 pub(super) fn admit_launch(state: &HostState, launch: &LaunchRecipe) -> Result<(), ProtocolError> {
     held_selection(state, launch).map_or(Ok(()), |held| Err(refusal_beside_held(held)))
+}
+
+/// Refuses to start a provider for `session` when that would open the
+/// conversation of an original held by itself. Checked where a conversation's
+/// start is reserved, so it covers every route to one: an agent's own resume
+/// names another conversation than the one it opens.
+pub(super) fn admit_chat(state: &HostState, session: &Session) -> Result<(), ProtocolError> {
+    held_chat(state, session).map_or(Ok(()), |held| Err(refusal_beside_held(held)))
+}
+
+/// The original held by itself that `session` is, is paired with, or would
+/// open the conversation of, and why it is held.
+fn held_chat<'a>(state: &'a HostState, session: &Session) -> Option<(TerminalId, &'a str)> {
+    let by_id = |id: TerminalId| Some((id, state.original_hold(id)?));
+    by_id(session.id)
+        .or_else(|| by_id(session.terminal.as_ref()?.id))
+        .or_else(|| {
+            let id = session.launch.session_id.as_deref()?;
+            held_conversation(state, session.launch.provider, Some(id))
+        })
 }
 
 /// The original held by itself whose conversation `launch` would open, or

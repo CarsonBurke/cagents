@@ -890,6 +890,26 @@ fn a_single_held_terminal_refuses_only_what_reaches_it() {
         session.launch = resumed;
         session.resume_hint = None;
     }
+    // Resuming a stopped agent starts the conversation it last ran, which the
+    // request names only by its agent, so the reservation refuses that too.
+    let second = claude(&root, Some(HELD.into()));
+    let refusal = crate::host::chat::process(
+        &host,
+        1,
+        ClientRequest::ChatStart {
+            session: second.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .expect_err("a resume opened a second writer");
+    assert!(refusal.message.ends_with(REASON), "{refusal:?}");
+    {
+        let state = host.lock().unwrap();
+        assert!(!state.is_live(&second.id));
+        admit_chat(&state, &claude(&root, Some(OTHER.into()))).unwrap();
+    }
     let channel = crate::model::ChannelId::new();
     let pending = |session: TerminalSession| crate::workspace_model::views::Pane {
         id: crate::model::CardId::new(),

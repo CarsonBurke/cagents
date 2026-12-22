@@ -1495,31 +1495,26 @@ pub(in crate::host) fn restore_orphaned_holders_preserving(
         })();
         if let Err(error) = restored {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            // A failed source publication returns before the inheritance is
-            // recorded. Record it on the worker this attempt installed, live
-            // or already completed, so it keeps the lineage and recovery facts
-            // of an original whose later restoration failed. Recording it
-            // also releases client 0.
-            let inherited = match unrecorded.take() {
-                Some((recovery, screen_lost)) if state.terminals.contains_key(&record.terminal) => {
-                    Some(state.record_adopted_original(
+            if state.terminals.contains_key(&record.terminal) {
+                // A failed source publication returns before the inheritance
+                // is recorded. Record it on the worker this attempt installed,
+                // live or already completed, so it keeps the lineage and
+                // recovery facts of an original whose later restoration
+                // failed. Recording it also releases client 0.
+                let inherited = unrecorded.take().map(|(recovery, screen_lost)| {
+                    state.record_adopted_original(
                         &recovery,
                         screen_lost,
                         recovery.source.resume_hint.as_deref(),
-                    ))
-                }
-                _ => None,
-            };
-            if state
-                .terminals
-                .get(&record.terminal)
-                .is_some_and(|terminal| !terminal.handle.is_completed())
-            {
+                    )
+                });
                 // Adoption may already have committed and activated the
                 // reader before its publication or lineage failed. Hold that
-                // exact live owner alone and forbid automatic execution; this
+                // exact owner alone and forbid automatic execution; this
                 // does not claim its already-active prefix is still unparsed.
-                // Nothing about it affects the originals after it.
+                // Nothing about it affects the originals after it. One that
+                // has exited keeps its custody too, and startup would wait
+                // for that without a hold.
                 let mut message = format!(
                     "Orphan terminal {} retained its original owner after restore failed: {error}",
                     record.terminal
@@ -1538,10 +1533,6 @@ pub(in crate::host) fn restore_orphaned_holders_preserving(
                 state.hold_original(record.terminal, message);
                 tracing::warn!(terminal = %record.terminal, %error, "orphan adoption retained original ownership; the terminal is held until it is closed");
                 continue;
-            }
-            if let Some(Err(lineage)) = inherited {
-                tracing::warn!(terminal = %record.terminal, error = %lineage.message,
-                    "completed orphan could not record its lineage");
             }
             drop(state);
             tracing::warn!(terminal = %record.terminal, %error, "could not adopt orphaned terminal; preserved its holder");
@@ -3024,14 +3015,10 @@ pub(super) fn adopt_carried_terminal(
                 Err(failure) => {
                     error = failure.message;
                     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-                    if !hosted_before
-                        && state
-                            .terminals
-                            .get(&id)
-                            .is_some_and(|record| !record.handle.is_completed())
-                    {
-                        // This attempt installed a live worker before failing:
-                        // the holder committed to it, or its commit is
+                    if !hosted_before && state.terminals.contains_key(&id) {
+                        // This attempt installed a worker before failing, even
+                        // if its program has exited since: the holder
+                        // committed to it, or its commit is
                         // ambiguous. Either way, never adopt again or retry
                         // its source publication automatically. Keep this
                         // exact original for inspection and explicit Close,
@@ -3055,19 +3042,6 @@ pub(super) fn adopt_carried_terminal(
                             "adopted a carried terminal whose source publication failed; it is held until it is closed");
                         state.hold_original(id, message);
                         return true;
-                    }
-                    // A worker this attempt installed that already completed
-                    // keeps its final screen; it still inherits the lineage.
-                    if !hosted_before
-                        && state.terminals.contains_key(&id)
-                        && let Err(lineage) = state.record_adopted_original(
-                            &previous,
-                            screen_lost,
-                            terminal.source.resume_hint.as_deref(),
-                        )
-                    {
-                        tracing::warn!(terminal = %id, error = %lineage.message,
-                            "completed carried terminal could not record its lineage");
                     }
                     if state.startup_recovery().is_some() || state.original_hold(id).is_some() {
                         return false; // never re-adopt an ACK-ambiguous original

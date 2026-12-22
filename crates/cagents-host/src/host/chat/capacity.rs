@@ -701,6 +701,9 @@ impl Reservation {
                 "This exact conversation is already starting",
             ));
         }
+        if needs_slot {
+            super::super::recovery_admission::admit_chat(&state, source)?;
+        }
         // A resident that already holds a slot keeps it for its own
         // recovery; replacing a history reader with a writer needs one.
         if needs_slot && retrying.is_none() && !holding(&state, &source.id) {
