@@ -1122,9 +1122,15 @@ after its last reported run finished. During that hour it still checks the
 newest tips, reports failures, and bisects breakages. When the window opens,
 it uses the newest checked commit. Once a main fetch is due, the test pass
 yields after its current lane and saves completed results for that revision.
-The next tick checks main before resuming that pass. A release can request
-an exact commit's tests without waiting for the window and reuse its saved
-code results. It retries lanes with infrastructure or fixture-marker refusals.
+The next tick checks main before resuming that pass. Two hours after its first
+attempt to run a lane, the pass stops giving way: it joins the ordinary build
+queue and runs its remaining lanes in one tick, and an evidence build of a
+newer tip waits for it. Main is then checked again when the pass ends, so on a
+busy host a steady run of merges can't put off a test verdict all day, and a
+compile break waits at most one pass to be reported. A release that asks for
+another commit's tests meanwhile also waits for the pass to end. A release can request an
+exact commit's tests without waiting for the window and reuse its saved code
+results. It retries lanes with infrastructure or fixture-marker refusals.
 
 Each pass runs every lane's tests in the ordinary test profile on the
 sentinel's warm build directory:
@@ -1160,6 +1166,9 @@ counts consecutive deferrals for the same marker paths, devices and inodes
 across commits. It records the fourth such failure and names the stray marker
 as a possible cause in the issue. A recorded verdict or a change in the marker
 set starts a new count. Other outside-code stops preserve the count.
+
+An error that stops the watcher itself opens a separate issue, **Main Rust
+build sentinel: watcher error**. The next completed tick comments and closes it.
 
 Once the checks are done, the sentinel bisects any check failures and reports
 a test verdict still waiting to be sent. If the tip compiled, it then builds
@@ -1262,7 +1271,8 @@ that checkout and preserves `target/` and ignored files. A tracked change or
 an untracked file that Git cannot clean stops the checkout and names the path.
 An unexpected watcher error appears in the service journal and on a dedicated
 **Main Rust build sentinel: watcher error** issue. The watcher reports an
-identical active error once and comments when a later tick completes.
+identical active error once, then comments on the issue and closes it when a
+later tick completes.
 State and full per-commit lane logs live in
 `~/.local/state/cagents-main-sentinel` (`--state` overrides it). A failed check
 creates or updates one issue titled **Main Rust build sentinel: compilation
@@ -1436,8 +1446,18 @@ and blocks in the kernel. Remote compilation continues without a local slot.
 | `CAGENTS_BUILD_LOCAL_SYNC_SLOTS` | `2` | Concurrent local file phases. Set the same value for every client on the laptop. |
 | `CAGENTS_BUILD_LOCAL_SYNC_LOCK` | `/var/tmp/cagents-offload-local-UID.lock` | Lock file prefix. Clients must use the same prefix to share slots. |
 | `CAGENTS_BUILD_TRANSPORT_TIMEOUT_SECONDS` | `180` | Wall-clock limit for each transfer attempt. A failed connection gets one retry where the transfer can be repeated safely. |
-| `CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS` | `7200` | Wall-clock limit for a long-lived remote command or lease connection. |
+| `CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS` | `7200` | Wall-clock limit for a command in its build slot, including its wait for memory shares there, and for the lease of the slot. The wait for the slot does not count. |
 | `CAGENTS_BUILD_TRACE` | unset | `1` prints when each phase of an offloaded command ends (locating the checkout, the lease, comparing and sending sources, the command, taking results back), in seconds since the client started. |
+
+A build waits for its slot as long as it takes. When its caller ends or
+cancels it, it leaves the line at once, and the same checkout's next build
+within 15 minutes takes its place in line again, whatever the command. So a
+caller with a time limit of its own can run the command again without going to
+the back. The build host also takes a waiting build out of the line when
+nothing has come from its caller for three minutes, as after a power cut.
+The gate of a native evidence build runs on the build host itself, and so
+leaves the line only once the connection to it closes. A build that already has
+its slot ends with its caller.
 
 SSH probes the server every 15 seconds and gives up after four unanswered
 probes. The transfer deadline also covers a stuck local SSH proxy, including
@@ -1465,8 +1485,8 @@ through its jobserver. `CAGENTS_BUILD_REMOTE_JOBS` sets
 a build's `CARGO_BUILD_JOBS` there. A request from the same worktree
 and directory for the same build as one building now, a command that runs
 nothing there, waits for that slot rather than build it again in another,
-outside the queue meanwhile, and then gets back in line: once it ends, little
-is left to compile. A build copies the checkout's tracked and untracked,
+outside the queue meanwhile, and then takes its place there again: once it
+ends, little is left to compile. A build copies the checkout's tracked and untracked,
 non-ignored files into the selected slot and removes the slot's other files.
 It prefers the worktree's own slots, with build output first and then by most
 recent lease. Among slots from other worktrees it prefers the one with build
@@ -1497,7 +1517,9 @@ same-build or own-slot wait outside the queue. Trimming, source sync, memory
 admission and command execution happen after this interval. The `waited`
 field still records only own-slot wait in seconds. A missing `queue_ms`
 value in older records means the duration is unknown. Requests cancelled
-before a grant are outside this population.
+before a grant are outside this population. `returned` in `leases.log` marks a
+build that took over the place in line of its checkout's earlier one; its
+`queue_ms` counts only its own wait.
 
 For a direct offloaded `build`, `check`, `clippy` or `test` lease,
 `holds.log` can also carry
@@ -3041,6 +3063,56 @@ cooldowns between requests, or apply a GraphQL reset to REST. One gh command
 may create multiple contents, and independent repositories do not share this
 slot; this is not enforcement of an account-wide GitHub quota.
 
+### Testing ready pull requests together
+
+When several pull requests are ready, test them as one instead of queueing
+every lane for each:
+
+```sh
+scripts/merge-train 1234 1240 my-local-branch --evidence ~/.local/state/cev/train
+```
+
+`scripts/merge-train` merges each one's pushed head, or a local branch's, in
+the order given onto the current `origin/main`, checks the union out in
+`.worktrees/merge-train`, and starts `mise run test:LANE` once for every lane
+the changes reach. The build host may still run them one after another, in the
+slot that already holds this checkout's output. It works out the lanes as
+`scripts/land-pr` does. The union is never pushed. A change that conflicts is
+left out, naming the files and which of the others edit them, and the rest go
+on. `--merge-only` stops there, which takes seconds and compiles nothing. Leave
+the worktree alone while lanes run: a lane reads its sources when its turn
+comes, and none counts if they changed.
+
+The report lists the exact head tested for each change and the result of each
+lane it reaches. For a failed lane it names the compiler errors and failing
+tests, with the changes that edit those files. Treat that as a place to look:
+one change can break another's test, and `main` may fail the same test, which
+its [test sentinel](#watching-main-after-merges) or a rerun of that one test
+tells you. Tell the owner, leave the change out and run the train again rather
+than wait for a fix.
+
+A lane that passes on the union counts as that lane for every head in the
+report, as long as they all land. One may pass only because another is there,
+so if you drop one, check whether the rest use anything it adds. Say in the PR
+that the lane ran on the integration, then land each change by itself with
+`scripts/land-pr NUMBER --expect-head SHA`. A push after the train
+needs only what its own difference calls for: nothing for a comment or a
+script, the module's tests for a contained edit, another train for the rest.
+`main` moves as they land, so build the next train rather than adding to this
+one.
+
+`--evidence TASK` also builds the union as that task's after side. Each change
+then captures its own states from it, in its own task:
+
+```sh
+scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs \
+    pair --before origin/main --after UNION --after-from train --steps pr1234-prs.sh
+```
+
+One train runs at a time per repository, and a full one can take hours in the
+queue, so start it in the background. Its logs stay in
+`.git/merge-train/`. Offline coverage: `python3 -I -B tests/merge_train.py`.
+
 ### Landing a pull request
 
 Once CI is green and the reviewer is satisfied, land the PR with:
@@ -3634,6 +3706,15 @@ scripts/native-evidence stop
   sent as differences from the task's previous ones. Any other revision builds
   in a shared slot on the host. Capture the before side at the start of the
   work, while the tip you capture it from is still among the six.
+- **One After build for several tasks.** `pair --after SOURCE --after-from TASK`,
+  or `build SIDE SOURCE --from TASK`, copies the executables that TASK's after
+  side already holds on the host instead of compiling. It takes only a
+  finished browserless build of exactly SOURCE's commit, made without compiler
+  settings such as `RUSTFLAGS`, and refuses any other. An integration of
+  several changes is then built once and each change captured from it in a
+  task of its own, with its own steps and fixture, up to as many at once as
+  there are native slots. Say in the PR that the After images show that
+  integration rather than the branch alone.
 - **One tool.** Both sides run the `native-evidence` and synthetic provider of
   the checkout you run it from, copied to `.worktrees/cev-TASK-tool`, as a local
   run would. Each side has its own source checkout on the host, including

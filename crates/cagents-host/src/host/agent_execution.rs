@@ -28,7 +28,7 @@ pub(super) use account_selection::selected_account;
 mod commands;
 pub(super) use commands::{command_recipient_mode, submit_command};
 mod directory;
-pub(super) use directory::{live_sessions, named};
+pub(super) use directory::{live_session, live_sessions, named};
 pub(super) mod mailbox;
 pub(super) mod observations;
 mod ownership;
@@ -40,7 +40,7 @@ pub(in crate::host) mod settings;
 pub(super) use resume::{resume_after_boot, stage_stopped_login_prompt};
 pub(super) mod terminals;
 mod transcript;
-pub(super) use transcript::Rollouts;
+pub(super) use transcript::{Conversation, Rollouts, conversation, conversation_id, sessions};
 pub(super) mod working_directory;
 #[cfg(target_os = "linux")]
 pub(in crate::host) use ownership::claims_deferred_interaction;

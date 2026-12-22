@@ -680,7 +680,7 @@ impl State {
             }
             Action::Remove => {
                 self.removing = matches!(self.open, Open::Command(_));
-                self.removing.then(|| Effect::Focus(remove_cancel_id()))
+                self.removing.then(|| Effect::Focus(remove_confirm_id()))
             }
             Action::CancelRemove => {
                 self.removing = false;
@@ -923,8 +923,8 @@ fn remove_id() -> widget::Id {
 fn keep_editing_id() -> widget::Id {
     widget::Id::new("commands.discard.keep")
 }
-fn remove_cancel_id() -> widget::Id {
-    widget::Id::new("commands.remove.cancel")
+fn remove_confirm_id() -> widget::Id {
+    widget::Id::new("commands.remove.confirm")
 }
 
 /// What a command runs on, as its page and the palette name it.
@@ -1406,10 +1406,10 @@ impl State {
                         .into(),
                         widget::row::with_children(vec![
                             crate::ui_controls::button::secondary("Cancel")
-                                .id(remove_cancel_id())
                                 .on_press_maybe((!busy).then_some(Action::CancelRemove))
                                 .into(),
                             crate::ui_controls::button::destructive("Remove command")
+                                .id(remove_confirm_id())
                                 .on_press_maybe((!busy).then_some(Action::ConfirmRemove))
                                 .into(),
                         ])

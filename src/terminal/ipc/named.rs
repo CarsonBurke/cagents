@@ -429,6 +429,43 @@ impl Operation for CandidateSteward {
     type Reply = CandidateStewardReply;
 }
 
+/// Which session holds each card on the Work board of `scope`; see
+/// [`crate::work::holders`]. JSON-encoded, so what is told of a holder can
+/// grow. An older daemon knows no holders, and a caller then shows none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkHolders {
+    #[serde(with = "automation_reply_json")]
+    pub scope: crate::work::Scope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkHoldersReply(
+    #[serde(with = "automation_reply_json")] pub crate::work::holders::Holders,
+);
+
+impl Operation for WorkHolders {
+    const CAPABILITY: Capability = Capability::WorkHolders;
+    type Reply = WorkHoldersReply;
+}
+
+/// One pull request or card, and who worked on it; see
+/// [`crate::work::show`]. JSON-encoded as [`WorkHolders`] is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkShow {
+    /// Whose session the answer marks as the one that asks.
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub asked: crate::work::show::Asked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkShowReply(#[serde(with = "automation_reply_json")] pub crate::work::show::Shown);
+
+impl Operation for WorkShow {
+    const CAPABILITY: Capability = Capability::WorkShow;
+    type Reply = WorkShowReply;
+}
+
 /// Reads and keeps what the person did with items of the Work board: the
 /// comments they left and their last look. JSON, so a field added later is
 /// left out by a peer that doesn't know it.
@@ -1589,6 +1626,168 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    /// Compares the frames of `request` and `reply` with those recorded for
+    /// their capability, or records them with CAGENTS_RECORD_WIRE_FORMAT=1.
+    fn match_recording<R>(request: R, reply: R::Reply)
+    where
+        R: Operation + PartialEq + std::fmt::Debug,
+        R::Reply: PartialEq + std::fmt::Debug,
+    {
+        let feature = R::CAPABILITY;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities")
+            .join(format!("{}.json", feature.name()));
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let framed = NamedEnvelope::new(318, 41, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<R>().unwrap(), request);
+        let response = NamedEnvelope::new(318, 41, proof, feature, &reply).unwrap();
+        assert_eq!(response.decode_payload::<R::Reply>().unwrap(), reply);
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", framed), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    /// A session with everything there is to say of one that worked on a
+    /// card. A field added later needs a default, so that either side may be
+    /// the older one.
+    fn contributor() -> crate::work::holders::Contributor {
+        use crate::{
+            agent::Provider,
+            agent_execution::{
+                Lineage,
+                directory::{PromptCache, TtlBasis, UsageLimit},
+            },
+            work::{
+                Relation,
+                holders::{Contributor, Standing},
+            },
+        };
+        Contributor {
+            session: TerminalId::from_uuid(uuid::Uuid::from_u128(2)),
+            lineage: Lineage(TerminalId::from_uuid(uuid::Uuid::from_u128(1))),
+            provider: Some(Provider::Claude),
+            title: Some("Fix the login page".into()),
+            state: Standing::Limited,
+            account: Some("claude/system".parse().unwrap()),
+            limit: Some(UsageLimit {
+                summary: "Claude weekly limit reached".into(),
+                reset: None,
+                resets_at: Some(1_800_000_000),
+            }),
+            cache: Some(PromptCache {
+                requested_at: 1_799_000_000_000,
+                ttl_ms: 3_600_000,
+                basis: TtlBasis::Reported,
+                context_tokens: 120_000,
+            }),
+            relation: Relation::Pushed,
+            first_at_unix_ms: 1_798_000_000_000,
+            last_at_unix_ms: 1_799_000_000_000,
+            by_subagent: true,
+            moved_on: false,
+        }
+    }
+
+    #[test]
+    fn work_holders_frames_match_the_recording() {
+        use crate::work::{
+            ItemKey, Scope,
+            holders::{Held, Holders},
+        };
+        match_recording(
+            WorkHolders {
+                scope: Scope::Project("/work/project/.git".into()),
+            },
+            WorkHoldersReply(Holders {
+                cards: vec![Held {
+                    project: "/work/project/.git".into(),
+                    key: ItemKey::Branch("fix/login".into()),
+                    holder: contributor(),
+                }],
+                reading: true,
+            }),
+        );
+    }
+
+    #[test]
+    fn work_show_frames_match_the_recording() {
+        use crate::{
+            agent_execution::Authority,
+            github_identity::GitHubRepoKey,
+            work::{
+                CheckOutcome, Column, PullRequestState, Relation, Review, Scope,
+                holders::{Contributor, Standing},
+                show::{Asked, Occupant, Place, PullRequest, Shown, Subject},
+            },
+        };
+        let holder = contributor();
+        match_recording(
+            WorkShow {
+                authority: Authority::session("token".into()),
+                asked: Asked {
+                    scope: Scope::All,
+                    subject: Subject::PullRequest {
+                        repository: Some(
+                            GitHubRepoKey::new("github.com", None, "acme", "app").unwrap(),
+                        ),
+                        number: 7,
+                    },
+                },
+            },
+            WorkShowReply(Shown {
+                project: Some(Place {
+                    repository: "/work/project/.git".into(),
+                    name: "project".into(),
+                    root: Some("/work/project".into()),
+                }),
+                branch: Some("fix/login".into()),
+                worktree: Some("/work/project/.worktrees/login".into()),
+                column: Some(Column::InReview),
+                pull_request: Some(PullRequest {
+                    number: 7,
+                    title: Some("Fix the login page".into()),
+                    url: Some("https://github.com/acme/app/pull/7".into()),
+                    state: Some(PullRequestState::Open),
+                    draft: true,
+                    checks: Some(CheckOutcome::Passing),
+                    review: Some(Review::Required),
+                }),
+                others: vec![Contributor {
+                    relation: Relation::Reviewed,
+                    ..holder.clone()
+                }],
+                present: vec![Occupant {
+                    session: holder.session,
+                    lineage: holder.lineage,
+                    provider: holder.provider,
+                    title: holder.title.clone(),
+                    state: Standing::Working,
+                }],
+                asker: Some(holder.lineage),
+                holder: Some(holder),
+                reading: true,
+                forge_error: Some("GitHub did not answer".into()),
+            }),
+        );
     }
 
     #[test]
@@ -3268,6 +3467,119 @@ mod tests {
         let response = NamedEnvelope::new(318, 46, proof, feature, &checked).unwrap();
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", &request), ("response", &response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn worktree_deletion_frames_match_the_recording() {
+        use crate::worktree_deletion::{
+            Confirmed, Content, Deleted, Reply, Request, Review, Session, SessionKind,
+        };
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/worktree.deletion.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let session = Session {
+            id: TerminalId::from_uuid(uuid::Uuid::from_u128(7)),
+            kind: SessionKind::Chat,
+            working: true,
+        };
+        let snapshot = crate::worktree_content::Snapshot {
+            refname: "refs/cagents/snapshots/1-0123456789ab".into(),
+            oid: "0".repeat(40),
+        };
+        let inspection = crate::worktree_content::Inspection {
+            path: "/project/.worktrees/feature".into(),
+            branch: Some("feature".into()),
+            head: Some("1".repeat(40)),
+            verdict: crate::worktree_content::Verdict::Unsaved {
+                uncommitted: true,
+                unreachable: false,
+                beyond_snapshot: true,
+            },
+            landed_in: None,
+            staged: 1,
+            modified: 2,
+            untracked: 3,
+            untracked_bytes: 4,
+            filtered: vec!["notes.ipynb".into()],
+            nested: vec!["vendor/".into()],
+            ignored: vec![crate::worktree_content::IgnoredEntry {
+                path: ".env".into(),
+                directory: false,
+            }],
+            ignored_total: 1,
+            token: Some("token".into()),
+        };
+        let feature = Request::CAPABILITY;
+        let review = Request::Review {
+            repository: "/project".into(),
+            path: "/project/.worktrees/feature".into(),
+        };
+        let delete = Request::Delete(Box::new(Confirmed {
+            repository: "/project".into(),
+            path: "/project/.worktrees/feature".into(),
+            token: "token".into(),
+            sessions: vec![session],
+            discard: true,
+            delete_branch: false,
+        }));
+        let reviewed = |content| {
+            Reply::Reviewed(Box::new(Review {
+                content,
+                merged_pull_request: Some(12),
+                unpushed: Some(2),
+                sessions: vec![session],
+            }))
+        };
+        let inspected = reviewed(Content::Inspected(inspection));
+        let missing = reviewed(Content::Missing {
+            branch: None,
+            token: "missing".into(),
+        });
+        let changed = Reply::Changed {
+            reason: "changed".into(),
+        };
+        let deleted = Reply::Deleted(Box::new(Deleted {
+            worktree: Some(crate::worktree_cleanup::RemovedWorktree {
+                common_dir: "/project/.git".into(),
+                admin_dir: "/project/.git/worktrees/feature".into(),
+                path: "/project/.worktrees/feature".into(),
+                branch: Some("refs/heads/feature".into()),
+            }),
+            snapshot: Some(snapshot),
+            deleted_branch: None,
+            branch_error: Some("kept".into()),
+        }));
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for request in [&review, &delete] {
+            let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, request).unwrap();
+            assert_eq!(framed.decode_payload::<Request>().unwrap(), *request);
+        }
+        for reply in [&inspected, &missing, &changed, &deleted] {
+            let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, reply).unwrap();
+            assert_eq!(framed.decode_payload::<Reply>().unwrap(), *reply);
+        }
+        let request = NamedEnvelope::new(319, 47, proof.clone(), feature, &delete).unwrap();
+        let response = NamedEnvelope::new(319, 47, proof, feature, &inspected).unwrap();
         for (name, envelope) in [("request", &request), ("response", &response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();

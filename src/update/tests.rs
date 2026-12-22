@@ -150,6 +150,24 @@ fn only_an_update_that_kept_the_daemon_puts_the_previous_build_back() {
 }
 
 #[test]
+fn a_failed_preparation_gives_the_installers_own_reason() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("update.log");
+    let earlier = "cagents-install: a reason from before\n";
+    fs::write(&log, earlier).unwrap();
+    let from = earlier.len() as u64;
+    assert_eq!(installer_reason(&log, from), None);
+    let full = "cagents 1.2.3 needs 900 MiB free in /home, which has 100 MiB; free some space, then try again";
+    fs::write(
+        &log,
+        format!("{earlier}cagents-install: checking\ncagents-install: {full}\ntar: unrelated\n"),
+    )
+    .unwrap();
+    assert_eq!(installer_reason(&log, from).as_deref(), Some(full));
+    assert_eq!(installer_reason(&directory.path().join("missing"), 0), None);
+}
+
+#[test]
 #[cfg_attr(
     not(target_os = "linux"),
     ignore = "self-update is Linux-only: it relies on memfd seals and /proc"

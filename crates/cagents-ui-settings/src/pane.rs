@@ -227,6 +227,21 @@ fn confirmation_setting<'a>(kind: settings::Confirmation, asks: bool) -> Setting
             "Ask before closing a terminal with a foreground program or background jobs. Idle shells close immediately.",
             "active_processes terminal",
         ),
+        settings::Confirmation::DeleteChannel => (
+            "Confirm deleting a channel",
+            "Ask before deleting a channel and closing its conversations and terminals. Unsaved editors are always asked about.",
+            "delete_channel",
+        ),
+        settings::Confirmation::RemoveProject => (
+            "Confirm removing a project",
+            "Ask before removing a project and closing its channels. Its files stay where they are.",
+            "remove_project",
+        ),
+        settings::Confirmation::DeleteSidebarSelection => (
+            "Confirm deleting several at once",
+            "Ask before deleting several selected channels or removing several projects. Deleting worktrees always asks.",
+            "delete_selection channels projects",
+        ),
     };
     settings_widgets::toggle(label, detail, asks, move |ask| Action::SettingsChanged {
         field: SettingsField::Confirm(kind),
@@ -823,7 +838,7 @@ fn settings_category_controls<'a>(
                 ),
                 settings_group(
                     "Confirmations",
-                    "Questions asked before routine closes. Turn one back on here after choosing Don't ask again.",
+                    "Questions asked before closing or deleting. Turn one back on here after choosing Don't ask again.",
                     settings::Confirmation::ALL
                         .into_iter()
                         .map(|kind| {

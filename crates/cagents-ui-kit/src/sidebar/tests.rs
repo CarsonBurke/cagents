@@ -4199,6 +4199,14 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
         vec![SidebarAction::DeleteRow(row)],
         "a focused row outside the selection is its own target"
     );
+    let mut held = key();
+    if let Event::Keyboard(keyboard::Event::KeyPressed { repeat, .. }) = &mut held {
+        *repeat = true;
+    }
+    assert!(
+        dispatch(&mut element, &mut tree, held, target).is_empty(),
+        "one press deletes once, however long it is held"
+    );
     assert!(
         dispatch(
             &mut element,

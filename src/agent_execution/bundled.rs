@@ -69,6 +69,8 @@ const BUNDLED: &[&str] = &[
     "114535c898dc9e0e5f5835430b8b351df81c7a3fb65dd146e424db465a4ba8ee",
     // #7829, #7831: agents arrange panes, channels and projects.
     "925fea6047711bae842d9c9e625c8903ad9346060c60e59ba9caf6ce87a1ea39",
+    // #7498: `work show` says which session holds a pull request.
+    "5c3f572a7b0ede4b4d13ebf9f53acb01e91f291625f9db8872da8812dc42d084",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

@@ -7,7 +7,7 @@
 
 use crate::pull_request_signals::{self, Reference, Relation, Signal, shell_quote};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 #[cfg(test)]
 mod tests;
@@ -15,6 +15,9 @@ mod tests;
 /// Calls still waiting for their results. A transcript whose calls never
 /// complete cannot grow this without bound.
 const PENDING: usize = 512;
+/// How long after its start a Codex thread forked from another may still be
+/// writing out what it copied from it.
+const COPYING_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Format {
@@ -22,18 +25,31 @@ pub(super) enum Format {
     Codex,
 }
 
-/// One signal, and whether a subagent rather than the conversation itself
-/// produced it.
+/// One signal, and what produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Found {
     pub signal: Signal,
+    /// A subagent rather than the conversation itself produced it.
     pub by_subagent: bool,
+    pub origin: Origin,
+}
+
+/// When and where a signal's work was done, as far as the transcript says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Origin {
+    pub at_unix_ms: Option<u64>,
+    /// The working directory of the command or edit.
+    pub directory: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 enum Call {
     Shell {
         script: String,
+    },
+    /// Files to edit, which it does only if its result says so.
+    Edit {
+        paths: Vec<String>,
     },
     /// A delegated agent: its result is its report, read as prose.
     Agent,
@@ -43,13 +59,42 @@ enum Call {
     },
 }
 
+impl Call {
+    /// Whether its result can show that something was done to a pull
+    /// request, rather than only name one.
+    fn may_be_work(&self) -> bool {
+        match self {
+            Call::Shell { script } => script.contains("git") || script.contains("gh"),
+            Call::Edit { paths } => !paths.is_empty(),
+            Call::Agent => false,
+            Call::Tool { name, .. } => name.to_ascii_lowercase().contains("pull"),
+        }
+    }
+}
+
+/// What the first line of a Codex thread's file says about all of it.
+#[derive(Debug, Default)]
+struct Thread {
+    directory: Option<String>,
+    /// The thread that started this one, when it is a subagent's.
+    parent: Option<String>,
+    /// When it was forked from another thread. Codex copies that thread's
+    /// calls into the new file, stamped with this moment.
+    forked_at_unix_ms: Option<u64>,
+}
+
 /// One transcript file's reading state between lines.
 #[derive(Debug)]
 pub(super) struct Reader {
     format: Format,
     /// Every line of this file is a subagent's.
     subagent: bool,
-    pending: HashMap<String, Call>,
+    /// Read what was done and pass over what was only said.
+    work_only: bool,
+    /// Unanswered calls, each with the directory it was made in.
+    pending: HashMap<String, (Call, Option<String>)>,
+    thread: Option<Thread>,
+    threads: BTreeSet<String>,
 }
 
 impl Reader {
@@ -57,11 +102,44 @@ impl Reader {
         Self {
             format,
             subagent,
+            work_only: false,
             pending: HashMap::new(),
+            thread: None,
+            threads: BTreeSet::new(),
         }
     }
 
+    /// A reader of what a conversation did, for reading whole histories:
+    /// it takes no prose, and skips lines that cannot hold work without
+    /// parsing them. Give it a Codex file's first line even when the
+    /// reading starts further on.
+    pub fn work_only(format: Format, subagent: bool) -> Self {
+        Self {
+            work_only: true,
+            ..Self::new(format, subagent)
+        }
+    }
+
+    /// Whether every call read so far has its result, so a new reader that
+    /// starts at the next line would find the same as this one.
+    pub fn settled(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// The Codex threads this one started or directed since last asked. A
+    /// subagent also reports to the thread that started it, which is not one.
+    pub fn take_threads(&mut self) -> BTreeSet<String> {
+        let mut threads = std::mem::take(&mut self.threads);
+        if let Some(parent) = self.thread.as_ref().and_then(|own| own.parent.as_ref()) {
+            threads.remove(parent);
+        }
+        threads
+    }
+
     pub fn line(&mut self, line: &[u8], out: &mut Vec<Found>) {
+        if self.work_only && !self.may_be_work(line) {
+            return;
+        }
         let Ok(value) = serde_json::from_slice::<Value>(line) else {
             return;
         };
@@ -71,27 +149,88 @@ impl Reader {
         }
     }
 
-    fn remember(&mut self, id: &str, call: Call) {
-        if id.is_empty() {
+    /// Whether `line` may hold work, from its bytes alone. Most of a
+    /// transcript is output and prose, which this passes over an order of
+    /// magnitude faster than parsing does.
+    fn may_be_work(&self, line: &[u8]) -> bool {
+        let has = |text: &str| memchr::memmem::find(line, text.as_bytes()).is_some();
+        let answers = || self.pending.keys().any(|id| has(id));
+        match self.format {
+            Format::Claude => has(r#""tool_use""#) || (has(r#""tool_result""#) && answers()),
+            Format::Codex if has(r#""item_completed""#) => {
+                (has(r#""CommandExecution""#) && (has("git") || has("gh")))
+                    || (has(r#""McpToolCall""#) && has("pull"))
+                    || has(r#""FileChange""#)
+                    || has(r#""SubAgentActivity""#)
+                    || has(r#""CollabAgentToolCall""#)
+            }
+            Format::Codex => {
+                has(r#""function_call""#)
+                    || has(r#""local_shell_call""#)
+                    || (has(r#""custom_tool_call""#) && has("apply_patch"))
+                    || (has(r#"call_output""#) && answers())
+                    || (self.thread.is_none() && has(r#""session_meta""#))
+            }
+        }
+    }
+
+    /// What `text` points at, when what was said is read.
+    fn said(&self, text: &str) -> Vec<Signal> {
+        if self.work_only {
+            Vec::new()
+        } else {
+            prose(text)
+        }
+    }
+
+    /// What a shell command did or, when what was said is read too, points at.
+    fn ran(&self, script: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
+        if self.work_only {
+            pull_request_signals::work(script, output, succeeded)
+        } else {
+            pull_request_signals::command(script, output, succeeded)
+        }
+    }
+
+    fn remember(&mut self, id: &str, call: Call, directory: Option<&str>) {
+        if id.is_empty() || (self.work_only && !call.may_be_work()) {
             return;
         }
         if self.pending.len() >= PENDING {
-            // Calls this old will not be answered; their results would only
-            // have refined a signal, never been the only one.
+            // Calls this old will not be answered.
             self.pending.clear();
         }
-        self.pending.insert(id.to_owned(), call);
+        self.pending
+            .insert(id.to_owned(), (call, directory.map(str::to_owned)));
     }
 
-    fn settle(&mut self, id: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
-        match self.pending.remove(id) {
-            Some(Call::Shell { script }) => {
-                pull_request_signals::command(&script, output, succeeded)
+    /// What the call `id` points at now that it has its result, and the
+    /// directory it was made in.
+    fn settle(
+        &mut self,
+        id: &str,
+        output: &str,
+        succeeded: Option<bool>,
+    ) -> (Vec<Signal>, Option<String>) {
+        let Some((call, directory)) = self.pending.remove(id) else {
+            return (Vec::new(), None);
+        };
+        let signals = match call {
+            Call::Shell { script } => self.ran(&script, output, succeeded),
+            Call::Edit { paths } => {
+                // Codex doesn't always say how its patch command exited.
+                if succeeded.unwrap_or_else(|| output.contains("Success. Updated")) {
+                    edits(paths.iter().map(String::as_str))
+                } else {
+                    Vec::new()
+                }
             }
-            Some(Call::Agent) => pull_request_signals::prose(output),
-            Some(Call::Tool { name, input }) => pull_request_signals::tool(&name, &input, output),
-            None => Vec::new(),
-        }
+            Call::Agent => pull_request_signals::prose(output),
+            Call::Tool { name, input } => {
+                pull_request_signals::tool(&name, &input, output, succeeded)
+            }
+        };
+        (signals, directory)
     }
 
     fn claude(&mut self, value: &Value, out: &mut Vec<Found>) {
@@ -100,22 +239,33 @@ impl Reader {
         if value["isMeta"] == true || value["isCompactSummary"] == true {
             return;
         }
-        let by_subagent = self.subagent || value["isSidechain"] == true;
-        let mut signals = Vec::new();
+        // Copied from the conversation this one was forked from.
+        if self.work_only && !value["forkedFrom"].is_null() {
+            return;
+        }
+        let mut line = Line {
+            at_unix_ms: stamp(value),
+            by_subagent: self.subagent || value["isSidechain"] == true,
+            out,
+        };
+        let directory = value["cwd"].as_str();
         let content = &value["message"]["content"];
         match value["type"].as_str() {
             Some("user") => {
                 if let Some(text) = content.as_str() {
-                    signals.extend(prose(text));
+                    line.found(self.said(text), directory);
                 }
                 for block in content.as_array().into_iter().flatten() {
                     match block["type"].as_str() {
-                        Some("text") => signals.extend(prose(block["text"].as_str().unwrap_or(""))),
+                        Some("text") => {
+                            line.found(self.said(block["text"].as_str().unwrap_or("")), directory);
+                        }
                         Some("tool_result") => {
                             let output = block_text(&block["content"]);
                             let succeeded = Some(block["is_error"] != true);
                             let id = block["tool_use_id"].as_str().unwrap_or("");
-                            signals.extend(self.settle(id, &output, succeeded));
+                            let (signals, directory) = self.settle(id, &output, succeeded);
+                            line.found(signals, directory.as_deref());
                         }
                         _ => {}
                     }
@@ -124,32 +274,32 @@ impl Reader {
             Some("assistant") => {
                 for block in content.as_array().into_iter().flatten() {
                     match block["type"].as_str() {
-                        Some("text") => signals.extend(prose(block["text"].as_str().unwrap_or(""))),
+                        Some("text") => {
+                            line.found(self.said(block["text"].as_str().unwrap_or("")), directory);
+                        }
                         Some("tool_use") => {
                             let id = block["id"].as_str().unwrap_or("");
                             let input = &block["input"];
                             match block["name"].as_str().unwrap_or("") {
                                 "Bash" => {
                                     if let Some(script) = input["command"].as_str() {
-                                        self.remember(
-                                            id,
-                                            Call::Shell {
-                                                script: script.to_owned(),
-                                            },
-                                        );
+                                        let script = script.to_owned();
+                                        self.remember(id, Call::Shell { script }, directory);
                                     }
                                 }
                                 "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
                                     let path = input["file_path"]
                                         .as_str()
                                         .or_else(|| input["notebook_path"].as_str());
-                                    signals.extend(path.and_then(edited));
+                                    let paths = path.into_iter().map(str::to_owned).collect();
+                                    self.remember(id, Call::Edit { paths }, directory);
                                 }
                                 "Agent" | "Task" => {
                                     // What it was asked to do names pull
                                     // requests the conversation pointed it at.
-                                    signals.extend(prose(input["prompt"].as_str().unwrap_or("")));
-                                    self.remember(id, Call::Agent);
+                                    let prompt = input["prompt"].as_str().unwrap_or("");
+                                    line.found(self.said(prompt), directory);
+                                    self.remember(id, Call::Agent, directory);
                                 }
                                 // Reads and searches name files, not work.
                                 "Read" | "Grep" | "Glob" | "LS" | "TodoWrite" | "WebSearch" => {}
@@ -159,6 +309,7 @@ impl Reader {
                                         name: name.to_owned(),
                                         input: input.to_string(),
                                     },
+                                    directory,
                                 ),
                             }
                         }
@@ -168,18 +319,40 @@ impl Reader {
             }
             _ => {}
         }
-        out.extend(signals.into_iter().map(|signal| Found {
-            signal,
-            by_subagent,
-        }));
     }
 
     fn codex(&mut self, value: &Value, out: &mut Vec<Found>) {
+        let payload = &value["payload"];
+        let at_unix_ms = stamp(value);
+        if value["type"] == "session_meta" {
+            // Only the first is this thread's; the rest are copied.
+            self.thread.get_or_insert_with(|| Thread {
+                directory: payload["cwd"].as_str().map(str::to_owned),
+                parent: payload["parent_thread_id"].as_str().map(str::to_owned),
+                forked_at_unix_ms: at_unix_ms.filter(|_| payload["forked_from_id"].is_string()),
+            });
+            return;
+        }
+        if self.work_only && self.copied(at_unix_ms) {
+            return;
+        }
+        let mut line = Line {
+            at_unix_ms,
+            by_subagent: self.subagent,
+            out,
+        };
+        if value["type"] == "event_msg" && payload["type"] == "item_completed" {
+            self.codex_item(&payload["item"], &mut line);
+            return;
+        }
         if value["type"] != "response_item" {
             return;
         }
-        let payload = &value["payload"];
-        let mut signals = Vec::new();
+        let directory = self
+            .thread
+            .as_ref()
+            .and_then(|thread| thread.directory.clone());
+        let directory = directory.as_deref();
         match payload["type"].as_str() {
             Some("message") => {
                 let role = payload["role"].as_str();
@@ -194,7 +367,7 @@ impl Reader {
                         {
                             continue;
                         }
-                        signals.extend(prose(text));
+                        line.found(self.said(text), directory);
                     }
                 }
             }
@@ -205,43 +378,127 @@ impl Reader {
                 let parsed = serde_json::from_str::<Value>(arguments).unwrap_or(Value::Null);
                 match name {
                     "apply_patch" => {
-                        signals.extend(patch_files(parsed["input"].as_str().unwrap_or("")));
+                        let patch = parsed["input"].as_str().unwrap_or("");
+                        self.remember(id, patches(patch), directory);
                     }
-                    _ => match codex_script(&parsed) {
-                        Some(script) => self.remember(id, Call::Shell { script }),
+                    _ => match codex_call(&parsed) {
+                        Some(script) => self.remember(id, Call::Shell { script }, directory),
                         None => self.remember(
                             id,
                             Call::Tool {
                                 name: name.to_owned(),
                                 input: arguments.to_owned(),
                             },
+                            directory,
                         ),
                     },
                 }
             }
             Some("local_shell_call") => {
                 let id = payload["call_id"].as_str().unwrap_or("");
-                if let Some(script) = codex_script(&payload["action"]) {
-                    self.remember(id, Call::Shell { script });
+                if let Some(script) = codex_call(&payload["action"]) {
+                    self.remember(id, Call::Shell { script }, directory);
                 }
             }
             Some("custom_tool_call") if payload["name"] == "apply_patch" => {
-                signals.extend(patch_files(payload["input"].as_str().unwrap_or("")));
+                let id = payload["call_id"].as_str().unwrap_or("");
+                let patch = payload["input"].as_str().unwrap_or("");
+                self.remember(id, patches(patch), directory);
             }
             Some(
                 "function_call_output" | "local_shell_call_output" | "custom_tool_call_output",
             ) => {
                 let id = payload["call_id"].as_str().unwrap_or("");
                 let (output, succeeded) = codex_output(&payload["output"]);
-                signals.extend(self.settle(id, &output, succeeded));
+                let (signals, directory) = self.settle(id, &output, succeeded);
+                line.found(signals, directory.as_deref());
             }
             _ => {}
         }
-        out.extend(signals.into_iter().map(|signal| Found {
+    }
+
+    /// An item Codex completed. Current versions have the model write
+    /// scripts that run commands and edit files, and record what those did
+    /// here only.
+    fn codex_item(&mut self, item: &Value, line: &mut Line<'_>) {
+        let directory = item["cwd"]
+            .as_str()
+            .map(|cwd| cwd.strip_prefix("file://").unwrap_or(cwd));
+        match item["type"].as_str() {
+            Some("CommandExecution") => {
+                if let Some(script) = codex_script(&item["command"], directory) {
+                    let output = item["aggregated_output"].as_str().unwrap_or("");
+                    let succeeded = item["exit_code"].as_i64().map(|code| code == 0);
+                    line.found(self.ran(&script, output, succeeded), directory);
+                }
+            }
+            Some("FileChange") if item["status"] == "completed" => {
+                let paths = item["changes"].as_object().into_iter().flatten();
+                let directory = self
+                    .thread
+                    .as_ref()
+                    .and_then(|thread| thread.directory.as_deref());
+                line.found(edits(paths.map(|(path, _)| path.as_str())), directory);
+            }
+            Some("McpToolCall") => {
+                let name = item["tool"].as_str().unwrap_or("");
+                let output = block_text(&item["result"]["content"]);
+                let succeeded = match item["status"].as_str() {
+                    Some("completed") => Some(true),
+                    Some("failed") => Some(false),
+                    _ => None,
+                };
+                let input = item["arguments"].to_string();
+                let signals = pull_request_signals::tool(name, &input, &output, succeeded);
+                line.found(signals, directory);
+            }
+            Some("SubAgentActivity") => {
+                self.threads
+                    .extend(item["agent_thread_id"].as_str().map(str::to_owned));
+            }
+            Some("CollabAgentToolCall") => {
+                let threads = item["receiver_thread_ids"].as_array().into_iter().flatten();
+                self.threads
+                    .extend(threads.filter_map(|thread| Some(thread.as_str()?.to_owned())));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether a line stamped `at_unix_ms` was copied from the thread this
+    /// one was forked from.
+    fn copied(&self, at_unix_ms: Option<u64>) -> bool {
+        self.thread
+            .as_ref()
+            .and_then(|thread| thread.forked_at_unix_ms)
+            .is_some_and(|forked| at_unix_ms.is_none_or(|at| at < forked + COPYING_MS))
+    }
+}
+
+/// What the signals of one transcript line have in common.
+struct Line<'a> {
+    at_unix_ms: Option<u64>,
+    by_subagent: bool,
+    out: &'a mut Vec<Found>,
+}
+
+impl Line<'_> {
+    fn found(&mut self, signals: Vec<Signal>, directory: Option<&str>) {
+        self.out.extend(signals.into_iter().map(|signal| Found {
             signal,
-            by_subagent: self.subagent,
+            by_subagent: self.by_subagent,
+            origin: Origin {
+                at_unix_ms: self.at_unix_ms,
+                directory: directory.map(str::to_owned),
+            },
         }));
     }
+}
+
+/// When a line was written.
+fn stamp(value: &Value) -> Option<u64> {
+    let at = value["timestamp"].as_str()?.parse::<jiff::Timestamp>();
+    u64::try_from(at.ok()?.as_millisecond()).ok()
 }
 
 /// Prose with harness framing removed: slash-command wrappers carry no one's
@@ -284,34 +541,57 @@ fn block_text(content: &Value) -> String {
 
 /// A file edited at `path` points at whatever branch its directory has
 /// checked out.
-pub(super) fn edited(path: &str) -> Option<Signal> {
+fn edited(path: &str) -> Option<Signal> {
     let directory = std::path::Path::new(path).parent()?.to_str()?;
     Some(Signal {
         reference: Reference::CurrentBranch {
             directory: (!directory.is_empty()).then(|| directory.to_owned()),
         },
         relation: Relation::Edited,
+        directory: None,
     })
 }
 
-fn patch_files(patch: &str) -> Vec<Signal> {
-    let mut signals = patch
-        .lines()
-        .filter_map(|line| {
-            ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
-                .iter()
-                .find_map(|prefix| line.strip_prefix(prefix))
-        })
-        .filter_map(|path| edited(path.trim()))
-        .collect::<Vec<_>>();
+/// The branches files edited at `paths` point at, each once.
+pub(super) fn edits<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<Signal> {
+    let mut signals = paths.into_iter().filter_map(edited).collect::<Vec<_>>();
     signals.sort_by(|a, b| a.reference.cmp(&b.reference));
     signals.dedup();
     signals
 }
 
-/// The shell text of a Codex command call, in the directory it ran in.
-fn codex_script(arguments: &Value) -> Option<String> {
-    let script = match &arguments["command"] {
+/// The files a Codex patch changes.
+fn patched(patch: &str) -> impl Iterator<Item = &str> {
+    patch.lines().filter_map(|line| {
+        ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+            .map(str::trim)
+    })
+}
+
+/// Applying a Codex patch.
+fn patches(patch: &str) -> Call {
+    Call::Edit {
+        paths: patched(patch).map(str::to_owned).collect(),
+    }
+}
+
+/// The shell text of a Codex command call's arguments.
+fn codex_call(arguments: &Value) -> Option<String> {
+    let command = match &arguments["command"] {
+        Value::String(_) | Value::Array(_) => &arguments["command"],
+        _ => &arguments["cmd"],
+    };
+    let directory = arguments["workdir"]
+        .as_str()
+        .or_else(|| arguments["working_directory"].as_str());
+    codex_script(command, directory)
+}
+
+/// The shell text of a Codex command, in the directory it ran in.
+fn codex_script(command: &Value, directory: Option<&str>) -> Option<String> {
+    let script = match command {
         Value::String(script) => script.clone(),
         Value::Array(words) => {
             let words = words
@@ -335,17 +615,12 @@ fn codex_script(arguments: &Value) -> Option<String> {
                     .join(" "),
             }
         }
-        _ => arguments["cmd"].as_str()?.to_owned(),
+        _ => return None,
     };
-    Some(
-        match arguments["workdir"]
-            .as_str()
-            .or_else(|| arguments["working_directory"].as_str())
-        {
-            Some(directory) => format!("cd {} && {script}", shell_quote(directory)),
-            None => script,
-        },
-    )
+    Some(match directory {
+        Some(directory) => format!("cd {} && {script}", shell_quote(directory)),
+        None => script,
+    })
 }
 
 /// A Codex call's output text and whether it succeeded: structured as

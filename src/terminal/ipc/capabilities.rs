@@ -54,6 +54,9 @@ pub enum Capability {
     RemoveAgentName,
     AgentSettings,
     Arrange,
+    WorktreeDeletion,
+    WorkHolders,
+    WorkShow,
     CandidateItems,
 }
 
@@ -100,6 +103,9 @@ impl Capability {
         Self::RemoveAgentName,
         Self::AgentSettings,
         Self::Arrange,
+        Self::WorktreeDeletion,
+        Self::WorkHolders,
+        Self::WorkShow,
         Self::CandidateItems,
     ];
 
@@ -146,6 +152,9 @@ impl Capability {
             Self::RemoveAgentName => "workspace.agent_name.remove.v1",
             Self::AgentSettings => "agent.settings.v1",
             Self::Arrange => "workspace.arrange.v1",
+            Self::WorktreeDeletion => "worktree.deletion.v1",
+            Self::WorkHolders => "work.holders.v1",
+            Self::WorkShow => "work.show.v1",
             Self::CandidateItems => "candidate.items.v1",
         }
     }

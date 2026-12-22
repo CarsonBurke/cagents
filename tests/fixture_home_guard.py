@@ -83,6 +83,7 @@ CASES = (
     Case("provider-stdout-noise.py", "CODEX_HOME", "codex-pipe", name="stdout_noise_codex_config"),
     Case("claude-long-history.py", "HOME", "long-history"),
     Case("claude-damaged-history.py", "HOME", "damaged-history"),
+    Case("claude-steered-history.py", "HOME", "steered-history"),
     Case("conversation-work.py", "HOME", "conversation"),
     Case("candidates-triage.py", "HOME", "candidates"),
     Case("live-agent-status-seed.py", "HOME", "status-seed"),
@@ -107,7 +108,8 @@ SCENES = (
     "plan-card-scene.sh", "plan-reopen-scene.sh",
     "reasoning-row-scene.sh",
     "seed-refusal-scene.sh", "sidebar-rail-scene.sh", "spawn-label-attention-scene.sh",
-    "spawn-placement-scene.sh", "stranded-agent-scene.sh", "transcript-rhythm-scene.sh",
+    "spawn-placement-scene.sh", "stranded-agent-scene.sh", "streaming-chats-scene.sh",
+    "transcript-rhythm-scene.sh",
     "unnamed-agent-thread-scene.sh",
     "update-resume-scene.sh", "waiting-agent-scene.sh", "worked-fold-scene.sh",
 )
@@ -127,9 +129,12 @@ NOT_APPLICABLE = {
     "saved-commands-scene.sh": "all writes go through native-evidence env",
     "model-picker-scene.sh": "all writes go through native-evidence env/cli",
     "composer-attachments-scene.sh": "all writes go through native-evidence env/nested",
+    "file-drag-source.py": "window that offers the given URIs to a drag; reads and writes no files",
     "notification-server.py": "notification recorder on the session bus; writes only the record, cursor and shot paths native-evidence gives it",
     "many-subagents-frames.py": "generates a static JSONL asset from an explicit output path",
     "activity-timeline-scene/frames.py": "writes only the frames path the guarded scene gives it",
+    "streaming-chats-scene/frames.py": "writes only the frames path the guarded scene gives it",
+    "streaming-chats-scene/summary.py": "read-only log summarizer; no provider or app state",
     "worked-fold-scene/frames.py": "writes only the frames path the guarded scene gives it",
     "codex-transcript-benchmark.py": "creates JSONL assets in an explicit output directory",
     "check-claude-resume-history.py": "unittest harness creates invented fixture roots",
@@ -370,7 +375,7 @@ class Home(unittest.TestCase):
                        "-T", "-o", "BatchMode=yes", "--", "fixture-device", "true"]
         elif mode == "long-history":
             command.extend((str(self.home / "project"), "--turns", "129"))
-        elif mode == "damaged-history":
+        elif mode in ("damaged-history", "steered-history"):
             command.append(str(self.home / "project"))
         elif mode == "status-seed":
             command.append(str(self.home))
@@ -1506,6 +1511,7 @@ class NewWriterContracts(Home):
             ("cleared-terminal-recovery", ["history", str(self.home)]),
             ("claude-long-history", [str(self.home / "project"), "--turns", "129"]),
             ("claude-damaged-history", [str(self.home / "project")]),
+            ("claude-steered-history", [str(self.home / "project")]),
         ):
             with self.subTest(script=script):
                 self.assert_untouched([sys.executable, "-I", str(FIXTURES / f"{script}.py"), *arguments],

@@ -177,10 +177,7 @@ pub(in crate::host) fn live_sessions(host: &SharedHost) -> Vec<Live> {
     hosted_sessions(host, false)
 }
 
-pub(in crate::host::agent_execution) fn live_session(
-    host: &SharedHost,
-    id: TerminalId,
-) -> Option<Live> {
+pub(in crate::host) fn live_session(host: &SharedHost, id: TerminalId) -> Option<Live> {
     let session = if let Some((provider, directory, handle, retiring)) =
         host.chat_presentation().hosted_entry(id)
     {

@@ -331,6 +331,7 @@ fn board_item() -> ItemRef {
         project: "/repo/.git".into(),
         key: crate::work::ItemKey::Branch("fix".into()),
         pull_request: None,
+        worktree: None,
     }
 }
 
@@ -1389,6 +1390,7 @@ fn candidate_writes_decline_readmission_once_exit_is_reserved() {
             let seen = ItemRequest::Seen {
                 item: board_item(),
                 head: None,
+                at_unix_ms: None,
             };
             send.send([
                 handle

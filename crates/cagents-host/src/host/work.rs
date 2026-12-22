@@ -13,15 +13,17 @@
 //! Requests assemble a board from the latest facts without spawning a
 //! process unless they ask for a fresh one. A publisher thread sends windows
 //! that watch the board each changed board as soon as a scan, poll, pin or
-//! session changes it.
+//! session changes it. Another thread reads what each session's conversation
+//! did to pull requests and branches, so a card can say who holds it.
 mod board;
 mod census;
 mod conversations;
 mod forge;
+mod holders;
 mod items;
 pub(in crate::host) mod merged_notices;
 mod merges;
-mod removal;
+pub(in crate::host) mod removal;
 mod scan;
 mod store;
 mod tickets;
@@ -859,8 +861,11 @@ struct Publication {
     watchers: BTreeMap<ClientId, Weak<DeliveryQueue>>,
     revision: u64,
     /// The last board sent, with its generation time cleared. A successful
-    /// pin write clears it so the next board confirms the write by revision.
+    /// pin write clears it so the next board confirms the write by revision,
+    /// and so does news of who holds the cards, which windows then ask for.
     sent: Option<Board>,
+    /// Which holders the last board was sent with.
+    holders: u64,
 }
 
 impl Publication {
@@ -915,6 +920,8 @@ struct Inner {
     store: Mutex<Option<store::Store>>,
     /// The pull requests of conversations a window is watching.
     conversations: conversations::Conversations,
+    /// Which session last worked on each pull request and branch.
+    holders: holders::Holders,
     cancellation: CancellationToken,
 }
 
@@ -969,6 +976,13 @@ impl Service {
                 .spawn(move || conversations.conversation_loop())
                 .map_err(|error| error.to_string())?,
         );
+        let holders = handle.clone();
+        service.threads.push(
+            std::thread::Builder::new()
+                .name("work-holders".into())
+                .spawn(move || holders.holder_loop())
+                .map_err(|error| error.to_string())?,
+        );
         let publisher = handle.clone();
         service.threads.push(
             std::thread::Builder::new()
@@ -1009,6 +1023,7 @@ impl Drop for Service {
         self.handle.0.forge.stop();
         self.handle.0.publisher.stop();
         self.handle.0.conversations.signal.stop();
+        self.handle.0.holders.signal.stop();
         self.handle.0.jobs.stop();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
@@ -1284,6 +1299,7 @@ impl Handle {
             publisher: Signal::default(),
             publication: Mutex::new(Publication::default()),
             jobs: Jobs::default(),
+            holders: holders::Holders::new(store.is_some()),
             store: Mutex::new(store),
             conversations: conversations::Conversations::default(),
             cancellation: CancellationToken::new(),
@@ -1479,10 +1495,32 @@ impl Handle {
         Ok(self.assemble(host, &selected))
     }
 
+    /// The board of `scope` as last read, for one question about it: it waits
+    /// for a project's first scan, but doesn't have GitHub polled as a board
+    /// somebody looks at does.
+    fn glance(&self, host: &SharedHost, scope: &Scope) -> Result<Board, String> {
+        let (selected, shared) = self.trackable_projects(true, || self.resolve(host, scope))?;
+        self.wait_for(&selected, false, false, shared);
+        Ok(self.assemble(host, &selected))
+    }
+
     /// Waits, within a bound, for what a board of `selected` needs: each
     /// project's first scan, and with `fresh` a scan and a forge poll that
-    /// start after this call.
-    fn settle(&self, selected: &[ModelProject], fresh: bool, mut shared: MutexGuard<'_, Shared>) {
+    /// start after this call. It also has GitHub polled for projects that
+    /// nobody has read for a while.
+    fn settle(&self, selected: &[ModelProject], fresh: bool, shared: MutexGuard<'_, Shared>) {
+        self.wait_for(selected, fresh, true, shared);
+    }
+
+    /// As [`settle`](Self::settle); without `watched`, GitHub is only polled
+    /// where that is waited for.
+    fn wait_for(
+        &self,
+        selected: &[ModelProject],
+        fresh: bool,
+        watched: bool,
+        mut shared: MutexGuard<'_, Shared>,
+    ) {
         let deadline = Instant::now() + if fresh { FRESH_WAIT } else { FIRST_SCAN_WAIT };
         let targets = {
             let mut targets = Vec::new();
@@ -1530,7 +1568,8 @@ impl Handle {
                 });
                 // Unread, listings go stale for minutes; the first read in a
                 // while refreshes them without waiting for the answer.
-                if tracked.failures == 0
+                if watched
+                    && tracked.failures == 0
                     && !tracked.paused()
                     && tracked.forge != Forge::NotGitHub
                     && tracked
@@ -1732,6 +1771,11 @@ impl Handle {
                 }
             };
         drop(shared);
+        let holders = self.0.holders.revision();
+        if publication.holders != holders {
+            publication.holders = holders;
+            publication.sent = None;
+        }
         let board = self.assemble(host, &selected);
         publication.offer(host, &board, None);
         let watched = !publication.watchers.is_empty();
