@@ -903,7 +903,10 @@ pub(super) fn snapshot_file_rows(snapshot: &RepositorySnapshot) -> Vec<FileRow> 
         } else {
             &statuses.files
         };
-        if let Some(status) = statuses.get(row.path.as_path()) {
+        // An ignored file that Git calls deleted is one it was told to forget.
+        if let Some(status) = statuses.get(row.path.as_path())
+            && !(row.ignored && *status == TreeGitStatus::Deleted)
+        {
             row.git_status = Some(*status);
             row.chrome.accessible_name = format!(
                 "{}, {}",

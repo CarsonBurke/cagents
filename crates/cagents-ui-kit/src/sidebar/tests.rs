@@ -14236,6 +14236,18 @@ fn a_file_changed_in_several_ways_shows_the_most_telling_one() {
         assert_eq!(statuses, cases.map(|(.., status)| Some(status)));
         snapshot.status.entries.reverse();
     }
+
+    // Forgotten and then ignored, the file is still there.
+    let ignored = repo_path("deleted");
+    snapshot.files.paths.retain(|path| *path != ignored);
+    snapshot.files.ignored = vec![ignored.clone()];
+    let model = SourceControlModel::ready(main_key(), &snapshot);
+    let row = model
+        .files
+        .iter()
+        .find(|row| row.path == ignored)
+        .unwrap();
+    assert_eq!((row.ignored, row.git_status), (true, None));
 }
 
 #[test]
