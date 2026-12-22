@@ -95,7 +95,7 @@ impl Serialize for StoredCensus {
 impl<'de> Deserialize<'de> for StoredCensus {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let original = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        // As bytes, which is how every other record is read: `from_str` would
+        // As bytes, like the recovery records that hold it: `from_str` would
         // compile the whole census again for a second reader.
         let value =
             serde_json::from_slice(original.get().as_bytes()).map_err(serde::de::Error::custom)?;
