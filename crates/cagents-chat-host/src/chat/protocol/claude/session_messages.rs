@@ -1424,8 +1424,7 @@ impl Claude {
                 step.events.push(Event::Usage(self.usage.clone()));
             }
             if let Some(error) = frame["error"].as_str() {
-                let message =
-                    chat::failure::claude_error_report(error, &content_text(&message["content"]));
+                let message = self.login.report(error, &content_text(&message["content"]));
                 if child.is_none() {
                     self.login.said(Some(&message));
                 }

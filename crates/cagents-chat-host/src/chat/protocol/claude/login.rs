@@ -6,6 +6,7 @@
 //! prompt, so its answer says whether the login this conversation runs on is
 //! accepted now.
 use super::*;
+use crate::chat::claude_login::{self, ClaudeLogin};
 
 /// Marks a usage request that checks the login, on the retained copy only.
 pub(super) const CHECKS: &str = "_cagents_login_check";
@@ -14,9 +15,18 @@ const STILL_REFUSED: &str =
     "Claude still can't use this account. Finish signing in, then try again";
 const UNCONFIRMED: &str = "Claude couldn't confirm the sign-in just now. Try again in a moment";
 
+/// How long a check may go unanswered before another may take its place.
+const CHECK_GRACE: Duration = Duration::from_secs(30);
+
 #[derive(Default)]
 pub(super) struct Login {
-    /// The report of a refused login, while it is the last thing the main
+    /// The launch gives Claude credentials of its own.
+    launched_with: bool,
+    /// Claude says that it uses a key that isn't from its login.
+    keyed: bool,
+    /// When Claude was last asked whether its login works.
+    asked: Option<Instant>,
+    /// The report of refused credentials, while it is the last thing the main
     /// conversation says.
     refused: Option<String>,
     /// Such a report that ends the history this process resumed, until the
@@ -25,11 +35,41 @@ pub(super) struct Login {
 }
 
 impl Login {
+    pub(super) fn new(recipe: &crate::model::LaunchRecipe) -> Self {
+        Self {
+            launched_with: crate::account::credential_overrides(Provider::Claude)
+                .iter()
+                .any(|name| recipe.environment.contains_key(*name)),
+            ..Self::default()
+        }
+    }
+
+    /// Where Claude says its key is from. A key that its own sign-in stored,
+    /// or none, is its login's.
+    pub(super) fn keyed_by(&mut self, source: &str) {
+        self.keyed = matches!(source, "ANTHROPIC_API_KEY" | "apiKeyHelper");
+    }
+
+    /// The report of an assistant message marked with `code`. The code says
+    /// only that credentials were refused, so it is told apart here where
+    /// they weren't the saved login.
+    pub(super) fn report(&self, code: &str, text: &str) -> String {
+        let external = code == claude_login::REFUSED && (self.launched_with || self.keyed);
+        chat::failure::claude_error_report(
+            if external {
+                claude_login::EXTERNAL_REFUSED
+            } else {
+                code
+            },
+            text,
+        )
+    }
+
     /// Records what the main conversation says next: `report` is the message
     /// when the API marked it as failed.
     pub(super) fn said(&mut self, report: Option<&str>) {
         self.refused = report
-            .filter(|report| chat::requires_sign_in(Provider::Claude, report))
+            .filter(|report| ClaudeLogin::parse(report).is_some())
             .map(str::to_owned);
     }
 
@@ -50,7 +90,10 @@ impl Login {
 
     /// The history the process resumed has been replayed.
     pub(super) fn resumed(&mut self) {
-        self.reopened = self.refused.take();
+        self.reopened = self
+            .refused
+            .take()
+            .filter(|report| chat::requires_sign_in(Provider::Claude, report));
     }
 }
 
@@ -58,12 +101,15 @@ impl Claude {
     /// Asks whether the login that failed this conversation is accepted now.
     /// Nothing is sent again.
     pub(super) fn verify_login(&mut self, failure: String) -> Result<Step, String> {
-        if self.activity.is_busy()
-            || self
-                .controls
-                .values()
-                .any(|request| request.get(CHECKS).is_some())
-        {
+        let asking = self
+            .controls
+            .values()
+            .any(|request| request.get(CHECKS).is_some())
+            && self
+                .login
+                .asked
+                .is_some_and(|asked| asked.elapsed() < CHECK_GRACE);
+        if self.activity.is_busy() || asking {
             return Err("Finish the active turn or login verification before resuming".into());
         }
         if !chat::requires_sign_in(Provider::Claude, &failure) {
@@ -84,6 +130,10 @@ impl Claude {
     }
 
     fn ask_login(&mut self, failure: String, reopened: bool) -> Result<Step, String> {
+        // One whose answer was lost gives way.
+        self.controls
+            .retain(|_, request| request.get(CHECKS).is_none());
+        self.login.asked = Some(Instant::now());
         self.control(json!({
             "subtype": "get_usage",
             CHECKS: {
@@ -181,6 +231,71 @@ mod tests {
         assert_eq!(errors(&closed), [LIMIT]);
     }
 
+    /// Claude words a refused key and a refused login the same, and only the
+    /// second is answered by signing in.
+    #[test]
+    fn a_refused_key_from_the_environment_is_not_a_login_to_renew() {
+        const BARE: &str = "Failed to authenticate. API Error: 401 Invalid credentials";
+        let refused = json!({"type":"assistant","uuid":"a","error":"authentication_failed","message":{"id":"a","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":BARE}]}});
+        let ends = |mut adapter: Claude| {
+            adapter.receive(refused.clone()).unwrap();
+            let closed = adapter.receive(result("r", BARE)).unwrap();
+            let [error] = errors(&closed)[..] else {
+                panic!("one closing error")
+            };
+            ClaudeLogin::parse(error)
+        };
+        let keyed = |source: &str| {
+            let mut adapter = Claude::default();
+            adapter
+                .receive(json!({"type":"system","subtype":"init","session_id":"s","apiKeySource":source}))
+                .unwrap();
+            adapter
+        };
+        assert_eq!(ends(Claude::default()), Some(ClaudeLogin::Refused));
+        assert_eq!(ends(keyed("none")), Some(ClaudeLogin::Refused));
+        assert_eq!(
+            ends(keyed("/login managed key")),
+            Some(ClaudeLogin::Refused)
+        );
+        assert_eq!(ends(keyed("apiKeyHelper")), Some(ClaudeLogin::External));
+        assert_eq!(
+            ends(keyed("ANTHROPIC_API_KEY")),
+            Some(ClaudeLogin::External)
+        );
+        let launched = Claude {
+            login: Login {
+                launched_with: true,
+                ..Login::default()
+            },
+            ..Claude::default()
+        };
+        assert_eq!(ends(launched), Some(ClaudeLogin::External));
+    }
+
+    #[test]
+    fn a_check_whose_answer_was_lost_gives_way_to_the_next() {
+        let mut adapter = Claude {
+            ready: true,
+            ..Claude::default()
+        };
+        let command = || Command::ResumeAfterLogin {
+            failure: report(),
+            expected: None,
+        };
+        let lost = adapter.command(command()).unwrap();
+        adapter.login.asked = Instant::now().checked_sub(CHECK_GRACE);
+        let asked = adapter.command(command()).unwrap();
+        let accepted = json!({"subtype":"success","response":{"rate_limits_available":false}});
+        let late = adapter.receive(answer(&lost, accepted.clone())).unwrap();
+        assert!(late.events.is_empty());
+        let checked = adapter.receive(answer(&asked, accepted)).unwrap();
+        assert_eq!(
+            checked.events,
+            [Event::LoginRecovered { failure: report() }]
+        );
+    }
+
     #[test]
     fn signing_in_is_verified_on_the_running_process_without_a_prompt() {
         let quota = json!({"subtype":"success","response":{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":12.0,"resets_at":"2026-12-23T00:00:00Z"}}}});
@@ -195,8 +310,17 @@ mod tests {
                 Some(UNCONFIRMED),
             ),
             (
-                json!({"subtype":"success","response":{"rate_limits_available":false}}),
+                json!({"subtype":"error","error":"OAuth access token could not be refreshed: another Claude Code process is holding the refresh lock"}),
                 Some(UNCONFIRMED),
+            ),
+            (
+                json!({"subtype":"success","response":{"rate_limits_available":true}}),
+                Some(UNCONFIRMED),
+            ),
+            // Billed for what it uses, with no plan limits to read.
+            (
+                json!({"subtype":"success","response":{"rate_limits_available":false}}),
+                None,
             ),
         ] {
             let mut adapter = Claude {

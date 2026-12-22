@@ -118,6 +118,22 @@ fn claude_s_code_names_a_refused_login_in_words_not_seen_before() {
     ] {
         assert_eq!(coded(text), Some(External), "{text}");
     }
+    // The adapter's own code for a key it knows Claude was given, which the
+    // words don't tell from a login. Words that name the login still win.
+    let given = |text: &str| {
+        claude_login::ClaudeLogin::parse(&failure::claude_error_report(
+            claude_login::EXTERNAL_REFUSED,
+            text,
+        ))
+    };
+    assert_eq!(
+        given("Failed to authenticate. API Error: 401 Invalid credentials"),
+        Some(External)
+    );
+    assert_eq!(
+        given("Login expired · Please run /login"),
+        Some(claude_login::ClaudeLogin::Expired)
+    );
     assert_eq!(
         claude_login::ClaudeLogin::parse(&failure::claude_error_report(
             "invalid_request",

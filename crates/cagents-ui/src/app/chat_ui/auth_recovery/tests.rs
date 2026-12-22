@@ -207,6 +207,47 @@ fn a_reopened_chat_knows_its_message_was_not_answered() {
         None
     );
     assert_eq!(show(vec![ask()]), None);
+    // Sent into work already under way, which it doesn't answer for.
+    let steer = item(
+        "more:0",
+        chat::Role::User,
+        ItemContent::Text {
+            text: "And sort them".into(),
+            thinking: false,
+            phase: chat::Phase::Steer,
+        },
+    );
+    assert_eq!(
+        show(vec![
+            ask(),
+            presentation_text("work", "I renamed the file."),
+            steer,
+            refused("refused")
+        ]),
+        Some(Unfinished)
+    );
     // An agent that quotes the words was not refused.
     assert_eq!(show(vec![ask(), presentation_text("quote", EXPIRED)]), None);
+}
+
+/// A message can be refused before it reaches the conversation. The turn
+/// before it was answered, and must not read as cut short.
+#[test]
+fn a_message_that_never_reached_the_chat_leaves_the_turn_before_it_answered() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    let error = "Your access token could not be refreshed. Please log out and sign in again.";
+    assert!(chat::requires_sign_in(Provider::Codex, error));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = false;
+        snapshot.turn_generation = 1;
+        snapshot.items = vec![
+            asked("ask", "Tidy the notes"),
+            presentation_text("work", "Done."),
+        ];
+        snapshot.error = Some(error.into());
+    });
+    publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.signed_in_turn, Some(1));
+    assert_eq!(runtime.unanswered(), None);
 }

@@ -10,7 +10,11 @@
 
 /// The code Claude gives an assistant message whose request was refused for
 /// its credentials.
-const REFUSED: &str = "authentication_failed";
+pub const REFUSED: &str = "authentication_failed";
+
+/// The code the adapter gives such a report instead when it knows that Claude
+/// was given a key or token of its own, which the words often don't say.
+pub const EXTERNAL_REFUSED: &str = "external_authentication_failed";
 
 /// Why Claude couldn't use the credentials it started with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,8 +47,9 @@ impl ClaudeLogin {
             .find(|(words, _)| said.starts_with(words))
             .map(|(_, login)| *login)
             .or_else(|| {
-                (code == Some(REFUSED)).then(|| {
-                    if EXTERNAL.iter().any(|word| said.contains(word)) {
+                let external = code == Some(EXTERNAL_REFUSED);
+                (external || code == Some(REFUSED) || said.starts_with(UNATTRIBUTED)).then(|| {
+                    if external || EXTERNAL.iter().any(|word| said.contains(word)) {
                         Self::External
                     } else {
                         Self::Refused
@@ -103,10 +108,6 @@ const KNOWN: &[(&str, ClaudeLogin)] = &[
         "failed to authenticate: oauth token revoked",
         ClaudeLogin::Refused,
     ),
-    (
-        "failed to authenticate. api error: 401",
-        ClaudeLogin::Refused,
-    ),
     ("login expired please run /login", ClaudeLogin::Expired),
     (
         "login reached its time limit please run /login",
@@ -135,6 +136,9 @@ const KNOWN: &[(&str, ClaudeLogin)] = &[
         ClaudeLogin::Unrenewed,
     ),
 ];
+
+/// How a report opens that says only that the credentials were refused.
+const UNATTRIBUTED: &str = "failed to authenticate. api error: 401";
 
 /// What names a credential that isn't the saved login, in a report that
 /// opens with none of the [`KNOWN`] words.

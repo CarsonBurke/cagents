@@ -495,14 +495,21 @@ pub(super) fn probe_usage(
 }
 
 /// Whether the login a running Claude asked its usage with was accepted, from
-/// the answer. `None` where that can't be told: the service failed, or the
-/// account has no usage to report.
+/// the answer. `None` where that can't be told: the service failed, or another
+/// process was renewing the login just then.
+///
+/// An account without plan limits, such as one billed for what it uses, says
+/// that it has none; one that is signed out answers with an error instead.
 pub fn login_accepted(answer: Result<&Value, &str>) -> Option<bool> {
     match answer {
-        Ok(response) => {
-            (parse_usage(response, 0).status != UsageStatus::Unavailable).then_some(true)
+        Ok(response) => (response["rate_limits_available"].as_bool() == Some(false)
+            || parse_usage(response, 0).status != UsageStatus::Unavailable)
+            .then_some(true),
+        Err(message) => {
+            let unrenewed = crate::chat::claude_login::ClaudeLogin::parse(message)
+                == Some(crate::chat::claude_login::ClaudeLogin::Unrenewed);
+            (!unrenewed && error_status(message) == Some(UsageStatus::NeedsLogin)).then_some(false)
         }
-        Err(message) => (error_status(message) == Some(UsageStatus::NeedsLogin)).then_some(false),
     }
 }
 

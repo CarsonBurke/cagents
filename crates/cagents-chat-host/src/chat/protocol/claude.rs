@@ -375,7 +375,7 @@ fn create_inner(
             forced_history,
             turn_unsupported_content: false,
             turn_visible_content: false,
-            login: login::Login::default(),
+            login: login::Login::new(&launch.recipe),
             cwd: launch.recipe.working_directory.clone(),
             history,
             history_error,
@@ -2939,6 +2939,7 @@ impl Claude {
                 // own, which never names this; only `system/init` speaks for
                 // the input transport.
                 if subtype == "init" {
+                    self.login.keyed_by(string(frame, "apiKeySource"));
                     self.send_now_advertised =
                         frame["capabilities"]
                             .as_array()

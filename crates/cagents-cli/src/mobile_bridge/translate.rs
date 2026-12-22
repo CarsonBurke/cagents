@@ -284,12 +284,22 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
     let Some(login) = login else {
         return Cow::Borrowed(message);
     };
-    let action = if login.renewed_by_sign_in() {
-        "Sign in to the account on your computer to continue."
-    } else {
-        login.action()
+    let action = match login {
+        ClaudeLogin::Expired | ClaudeLogin::SignedOut | ClaudeLogin::Refused => {
+            "Sign in to the account on your computer to continue."
+        }
+        ClaudeLogin::External => login.action(),
+        ClaudeLogin::Unrenewed => "Try again, or open this chat on your computer.",
     };
     Cow::Owned(format!("{}. {action}", login.summary()))
+}
+
+/// The login `item` is Claude's own report of having refused.
+fn refused_login(provider: Provider, item: &chat::Item) -> Option<ClaudeLogin> {
+    (provider == Provider::Claude)
+        .then(|| chat::failure::provider_error_text(provider, item))
+        .flatten()
+        .and_then(ClaudeLogin::parse)
 }
 
 /// How a settled conversation's last turn ended, `outcome` as kept since
@@ -891,7 +901,12 @@ impl Mirror {
                 next.insert(source.id.clone(), (source.clone(), held.clone()));
                 continue;
             }
-            let current = item(source, &self.place);
+            let mut current = item(source, &self.place);
+            if let (Some(login), api::ItemBody::Delivery { body, .. }) =
+                (refused_login(self.provider, source), &mut current.body)
+            {
+                *body = format!("{}.", login.summary());
+            }
             match held {
                 Some((_, held)) if !reset => {
                     if held != current {

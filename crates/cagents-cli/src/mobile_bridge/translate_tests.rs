@@ -162,6 +162,20 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
         "The model is overloaded"
     );
     assert_eq!(shown(cagents::agent::Provider::Codex, &report), report);
+
+    // The transcript has the same report, in the terminal's words.
+    let mut said = text("refused", chat::failure::reported_text(&report));
+    assert!(chat::failure::mark_provider_error(
+        cagents::agent::Provider::Claude,
+        &mut said
+    ));
+    let update = Mirror::new(cagents::agent::Provider::Claude, place())
+        .update("s", &snapshot(vec![said]), true)
+        .unwrap();
+    let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
+        panic!("a report")
+    };
+    assert_eq!(body, "Claude sign-in expired.");
 }
 
 #[test]

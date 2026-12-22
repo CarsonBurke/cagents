@@ -798,8 +798,11 @@ impl State {
             }
             // One failure reported twice, as an item and as its adapter's
             // report, reads as whichever says what it was: only the report
-            // may carry the code that does.
-            if incident.kind.is_none() && meta.kind.is_some() {
+            // may carry the code that does. Where both say, as of refused
+            // credentials, the code tells whose they were.
+            let reported = !matches!(incident.sources.last(), Some(Source::Item(_)))
+                && incident.kind == meta.kind;
+            if meta.kind.is_some() && (incident.kind.is_none() || reported) {
                 incident.summary = meta.summary;
                 incident.guidance = meta.guidance;
                 incident.kind = meta.kind;
