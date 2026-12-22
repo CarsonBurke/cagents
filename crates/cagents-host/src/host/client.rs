@@ -170,6 +170,15 @@ impl From<ProtocolError> for WireFailure {
     }
 }
 
+impl From<WaitFailure> for WireFailure {
+    fn from(failure: WaitFailure) -> Self {
+        match failure {
+            WaitFailure::Busy => control_gate::busy().into(),
+            WaitFailure::Abandoned => Self::Abandoned,
+        }
+    }
+}
+
 impl From<crate::agent_execution::AcceptanceError> for WireFailure {
     fn from(error: crate::agent_execution::AcceptanceError) -> Self {
         agent_acceptance_refusal(error).into()
@@ -206,11 +215,7 @@ impl WireFailure {
     fn reply(self) -> ProtocolError {
         match self {
             Self::Refused(error) => error,
-            Self::Abandoned => ProtocolError::new(
-                ProtocolErrorCode::NotAdmitted,
-                "The client withdrew the request while it was waiting for the daemon",
-                false,
-            ),
+            Self::Abandoned => control_gate::withdrawn(),
         }
     }
 }
@@ -1606,14 +1611,14 @@ fn exclusive_patience(request: &ClientRequest) -> Option<Duration> {
         ClientRequest::PrepareConfirmedUpgrade { .. } => Some(Duration::from_secs(30)),
         // The chat connection's `return_terminal` waits forty seconds.
         ClientRequest::ChatReturnTerminal { .. } => Some(Duration::from_secs(20)),
-        // An account switch reads its attach connection for seventy seconds.
-        ClientRequest::ChatRecoverAccount {
-            idle_generation: Some(_),
-            ..
-        } => Some(Duration::from_secs(35)),
         _ => None,
     }
 }
+
+/// How long an automatic account switch keeps trying to be admitted, at first
+/// and again before it closes the original: half of the seventy seconds its
+/// client reads the attach connection for.
+const ACCOUNT_SWITCH_PATIENCE: Duration = Duration::from_secs(35);
 
 /// Requests answered from HostState and a send to the terminal worker. They
 /// launch nothing and change no ownership, so they are admitted beside a
@@ -1996,6 +2001,49 @@ pub(in crate::host) fn process_wire_request(
             false,
         ));
     }
+    // Moving an idle conversation to another account copies its history,
+    // closes it and waits for the provider to open it there, which takes
+    // seconds. The switch fences that conversation and leaves the gate for the
+    // slow parts, so nothing else waits for it. Its client can take it back
+    // until the original closes.
+    if let ClientRequest::ChatRecoverAccount {
+        source,
+        replacement,
+        idle_generation: Some(generation),
+        execution_environment,
+    } = &request
+    {
+        // Compiled only into debug builds, and inert outside a native-evidence
+        // fixture that asks for it.
+        #[cfg(debug_assertions)]
+        super::fixture_hold::hold_from_switch(&gate);
+        let until = Instant::now() + ACCOUNT_SWITCH_PATIENCE;
+        let withdrawn = || stream.is_some_and(|stream| request_abandoned(stream, true));
+        let shared = gate.shared_until_while_connected(until, withdrawn)?;
+        admission(&request, || admit_shared_request(host, client_id, &request))?;
+        let response = super::chat::recover_account(
+            host,
+            client_id,
+            source.clone(),
+            replacement.clone(),
+            Some(super::chat::AutomaticSwitch {
+                generation: *generation,
+                shared: Some(shared),
+                until,
+                withdrawn: &withdrawn,
+            }),
+            execution_environment.clone(),
+        )
+        .map_err(|failure| {
+            if failure.code == ProtocolErrorCode::NotAdmitted && withdrawn() {
+                WireFailure::Abandoned
+            } else {
+                failure.into()
+            }
+        })?;
+        let extras = dispatch::chat_attachment_extras(host, &response);
+        return Ok((response.into(), extras, false));
+    }
     // Install only the physical token under a short writer. Provider and
     // registry work runs outside global admission while related starts refuse.
     if let ClientRequest::DeviceOperation {
@@ -2078,20 +2126,7 @@ pub(in crate::host) fn process_wire_request(
         Some(patience) => {
             let deadline = Instant::now() + patience;
             let exclusive = if let Some(stream) = stream {
-                let automatic_switch = matches!(
-                    request,
-                    ClientRequest::ChatRecoverAccount {
-                        idle_generation: Some(_),
-                        ..
-                    }
-                );
-                gate.exclusive_until_while_connected(deadline, || {
-                    request_abandoned(stream, automatic_switch)
-                })
-                .map_err(|failure| match failure {
-                    WaitFailure::Busy => control_gate::busy().into(),
-                    WaitFailure::Abandoned => WireFailure::Abandoned,
-                })?
+                gate.exclusive_until_while_connected(deadline, || request_abandoned(stream, false))?
             } else {
                 gate.exclusive_until(deadline)
                     .ok_or_else(control_gate::busy)?
@@ -2124,9 +2159,7 @@ pub(in crate::host) fn process_wire_request(
         None => (None, Some(gate.shared())),
     };
     let mut sandbox_approval = None;
-    match admission(&request, || {
-        admit_shared_request_or_challenge(host, client_id, &request)
-    })? {
+    match admit_shared_request_or_challenge(host, client_id, &request)? {
         super::agent_execution::terminals::AdmissionOutcome::Admitted => {}
         super::agent_execution::terminals::AdmissionOutcome::AdmittedOutsideSandbox => {
             // The calling process was proved unconfined outside its provider's
@@ -2148,9 +2181,7 @@ pub(in crate::host) fn process_wire_request(
             if stream.is_some_and(|stream| request_abandoned(stream, false)) {
                 return Err(WireFailure::Abandoned);
             }
-            admission(&request, || {
-                admit_shared_request_after_sandbox_approval(host, client_id, &request)
-            })?;
+            admit_shared_request_after_sandbox_approval(host, client_id, &request)?;
             sandbox_approval = Some(uuid::Uuid::new_v4());
         }
     }

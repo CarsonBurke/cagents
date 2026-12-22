@@ -1229,21 +1229,23 @@ reply by up to 30 seconds, so the send can wait, be cancelled, or time out.
 If `fixture-rate-limits-audit` exists, the peer appends one line at the start
 of each stdio usage read.
 
-To make that switch meet a busy daemon, create `.cagents-fixture-hold-preflight`
-in the fixture `HOME` and run `cli daemon preflight`; its client gives up
-after a few seconds. A debug daemon whose `HOME` is inside a native-evidence
-task keeps that preflight in ordinary admission while the file exists, for at
-most two minutes, as a slow request would, so a switch sent meanwhile waits at
-the control gate for its deadline and is refused there. A marker reading
-`exclusive` holds the daemon as a long operation such as an update does, so
-even the switch's connection waits. Remove the file to
-free the daemon. Release builds and any other home ignore it.
+To make that switch meet a busy daemon, create `.cagents-fixture-hold-switch`
+in the fixture `HOME`. In a debug daemon whose `HOME` is inside a
+native-evidence task, a switch that arrives while the file exists finds the
+control gate held, as by a long operation such as an update, for at most two
+minutes: it waits there for its deadline and is refused. To have the daemon
+busy before the switch reaches it, so that even its connection waits, write
+`exclusive` to `.cagents-fixture-hold-preflight` instead and run `cli daemon
+preflight`; its client gives up after a few seconds, and the daemon keeps the
+gate held. Without that word the preflight is held as a slow ordinary request,
+which only requests that need the daemon to themselves wait for. Remove the
+file to free the daemon. Release builds and any other home ignore both.
 [`tests/fixtures/account-switch-busy-scene.sh`](../tests/fixtures/account-switch-busy-scene.sh)
 prepares both accounts and plays the refused switch, sending again once the
 daemon is free; see the script for its seed and the exit variant. With
 `CANCEL=1` the scene cancels the waiting send instead, checks that the message
 is still in the composer with nothing reported, frees the daemon and sends it
-again. With the `exclusive` marker that cancel lands before the switch reached
+again. With `VARIANT=exclusive` that cancel lands before the switch reached
 the daemon; otherwise the daemon withdraws the switch it was holding.
 
 A switch the daemon refuses for a reason of its own needs no hold. Its

@@ -40,6 +40,18 @@ fn holders(state: &HostState) -> usize {
         .count()
 }
 
+/// Starts, closes and releases under way. A conversation changing accounts is
+/// one of them, first as its original and then as the session taking it over.
+fn reserved(state: &HostState) -> impl Iterator<Item = &TerminalId> {
+    state.chat_spawning.keys().filter(|id| {
+        !state.account_moves.get(id).is_some_and(|successor| {
+            holding(state, successor)
+                || state.chat_spawning.contains_key(successor)
+                || state.native_actor_startups.contains_key(successor)
+        })
+    })
+}
+
 /// Distinct slots in use: residents that can hold provider work, plus each
 /// start, close or startup custody not already counted through its resident.
 /// A start that replaces a history reader counts, since it will run.
@@ -47,11 +59,7 @@ fn holders(state: &HostState) -> usize {
 /// those fences share the same `chat_spawning` accounting as writer starts.
 pub(in crate::host) fn usage(state: &HostState) -> usize {
     holders(state)
-        + state
-            .chat_spawning
-            .keys()
-            .filter(|id| !holding(state, id))
-            .count()
+        + reserved(state).filter(|id| !holding(state, id)).count()
         + state
             .native_actor_startups
             .keys()
@@ -60,7 +68,7 @@ pub(in crate::host) fn usage(state: &HostState) -> usize {
 }
 
 fn pending(state: &HostState) -> usize {
-    state.chat_spawning.len()
+    reserved(state).count()
         + state
             .native_actor_startups
             .keys()
@@ -70,6 +78,17 @@ fn pending(state: &HostState) -> usize {
 
 /// How many slots the refusal suggests adding when it names the setting.
 const SUGGESTED_INCREASE: usize = 32;
+
+/// Whether another start of `session`'s conversation is under way. The session
+/// taking a conversation over on another account starts while its original,
+/// already closed, stays reserved.
+pub(super) fn starting_elsewhere(state: &HostState, session: &Session) -> bool {
+    state.chat_spawning.iter().any(|(id, pending)| {
+        *id != session.id
+            && state.account_moves.get(id) != Some(&session.id)
+            && same_conversation(&pending.launch, &session.launch)
+    })
+}
 
 pub(super) fn require_available(state: &HostState) -> Result<(), ProtocolError> {
     let used = usage(state);
@@ -692,18 +711,17 @@ impl Reservation {
                 "This exact conversation already owns work; attach to its existing chat",
             ));
         }
-        if state
-            .chat_spawning
-            .values()
-            .any(|pending| same_conversation(&pending.launch, &source.launch))
-        {
+        if starting_elsewhere(&state, source) {
             return Err(retryable_unavailable(
                 "This exact conversation is already starting",
             ));
         }
         // A resident that already holds a slot keeps it for its own
-        // recovery; replacing a history reader with a writer needs one.
-        if needs_slot && retrying.is_none() && !holding(&state, &source.id) {
+        // recovery, and a session taking a conversation over on another
+        // account has its original's. Replacing a history reader with a
+        // writer needs one.
+        let takes_over = state.account_moves.values().any(|id| *id == source.id);
+        if needs_slot && retrying.is_none() && !takes_over && !holding(&state, &source.id) {
             require_available(&state)?;
         }
         state.chat_spawning.insert(source.id, source.clone());
