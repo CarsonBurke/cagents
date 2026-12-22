@@ -1231,6 +1231,8 @@ pub(super) mod tests {
         let spec = Accounts::spec(request);
         let accounts = Accounts::new();
         let Accounts { default, other, .. } = &accounts;
+        // The provider's own sign-in, which was never read.
+        let system = Account::system(Accounts::PROVIDER).id();
         let stale = accounts.now - crate::account::schedule::DISPLAY_STALE_AFTER - 1;
         let read_first = || {
             let selection = AccountSelection::installation().unwrap();
@@ -1250,14 +1252,14 @@ pub(super) mod tests {
             accounts.reported(default, out, 1.0, 0.0, stale);
             assert_eq!(
                 read_first(),
-                Some(BTreeSet::from([default.id(), other.id()]))
+                Some(BTreeSet::from([default.id(), other.id(), system.clone()]))
             );
         }
         accounts.reported(default, UsageStatus::Ok, 0.9, 0.0, stale);
         assert_eq!(read_first(), None, "nothing says it is out");
         accounts.reported(default, UsageStatus::Limited, 1.0, 0.0, stale);
         accounts.keep(other, UsageStatus::Ok, 0.0);
-        assert_eq!(read_first(), Some(BTreeSet::from([default.id()])));
+        assert_eq!(read_first(), Some(BTreeSet::from([default.id(), system])));
     }
 
     /// Chats sent together spread across equally measured accounts: each
