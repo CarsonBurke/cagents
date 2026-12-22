@@ -3433,6 +3433,27 @@ class RemoteRun(unittest.TestCase):
             self.assertEqual(agent["retire"](base, 1, None), slots[1])
             (stuck / "kept").chmod(0o700)
 
+    def test_a_remover_ends_past_an_entry_it_cannot_even_examine(self):
+        # As a damaged file system answers for it.
+        damaged = textwrap.dedent("""
+            import errno, os
+            def failing(call):
+                def called(path, *arguments, **options):
+                    if os.path.basename(os.fspath(path)) == "1-1-damaged":
+                        raise OSError(errno.EIO, "damaged")
+                    return call(path, *arguments, **options)
+                return called
+            os.stat, os.lstat, os.unlink = map(failing, (os.stat, os.lstat, os.unlink))
+        """)
+        for turn in ("wait", "idle"):
+            with self.subTest(turn=turn), self.slots() as base:
+                slots = [Path(base, f"slot-{index}") for index in range(2)]
+                for slot, name in zip(slots, ("1-1-damaged", "1-1-target")):
+                    (slot / "evicted" / name).mkdir(parents=True)
+                subprocess.run([sys.executable, "-c", damaged + agent_scope()["REMOVER"], turn, *map(str, slots)],
+                               check=True, timeout=HANG_GUARD)
+                self.assertEqual([len(list((slot / "evicted").iterdir())) for slot in slots], [1, 0])
+
     def test_a_checkout_whose_slot_was_emptied_takes_a_warm_one_on_a_short_disk(self):
         with self.slots() as base:
             for index, owner in enumerate(("key", "checkout-1", "checkout-2")):

@@ -18,8 +18,9 @@ output: it keeps the incremental compilation state of the crates the slot
 compiled most recently, within CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB, and
 every few hours drops compiled units no build has looked at for days. Below
 twice the host's floor it empties the slot leased least recently, or keeps a
-quarter as much in its own and every slot no lease holds. `--trim-slots FLOOR_GIB [--wait]` does the same to this
-host's own idle slots for scripts/build-disk-guard. With
+quarter as much in its own and every slot no lease holds.
+`--trim-slots FLOOR_GIB [--wait]` trims this host's own idle slots the same
+way, emptying none, for scripts/build-disk-guard. With
 CAGENTS_BUILD_REMOTE_LOOPBACK=1, the build host's own
 commands build in its slots too, as another host's would, through a local
 stand-in for ssh. While the host is unreachable, does not answer or is low
@@ -1111,7 +1112,7 @@ DEPENDENCY_IDLE = 3 * 86400
 # for at least a day, and a lane that builds daily keeps it.
 WORKSPACE_IDLE = 48 * 3600
 # How often a slot's compiled dependencies are looked through for those, unless
-# the disk is below twice the floor.
+# the disk is short and emptying another slot is not enough.
 DEPENDENCY_SWEEPS = 6 * 3600
 
 
@@ -1652,18 +1653,20 @@ def sweep_dependencies(slot, cutoff, workspace_cutoff=0):
 # and looks again after. One a build waits for takes no turn: it removes
 # beside an idle remover rather than after it, each passing over what the
 # other has removed. One that is stopped leaves the rest to the next, and
-# what one can't delete stays while it goes on with everything else.
+# what one can't delete, which it tries once, stays while it goes on with
+# everything else.
 REMOVER = """
 import fcntl, os, shutil, sys
-def drain(evicted, stuck):
+def drain(evicted, tried):
     while True:
         try:
-            names = [name for name in os.listdir(evicted) if name not in stuck]
+            names = [name for name in os.listdir(evicted) if name not in tried]
         except OSError:
             return
         if not names:
             return
         for name in names:
+            tried.add(name)
             path = os.path.join(evicted, name)
             if os.path.isdir(path) and not os.path.islink(path):
                 shutil.rmtree(path, ignore_errors=True)
@@ -1672,27 +1675,25 @@ def drain(evicted, stuck):
                     os.unlink(path)
                 except OSError:
                     pass
-            if os.path.lexists(path):
-                stuck.add(name)
-def left(evicted, stuck):
+def left(evicted, tried):
     try:
-        return any(name not in stuck for name in os.listdir(evicted))
+        return any(name not in tried for name in os.listdir(evicted))
     except OSError:
         return False
 waited = sys.argv[1] == "wait"
 for slot in sys.argv[2:]:
     evicted = os.path.join(slot, "evicted")
-    stuck = set()
+    tried = set()
     if waited:
-        drain(evicted, stuck)
+        drain(evicted, tried)
         continue
-    while left(evicted, stuck):
+    while left(evicted, tried):
         with open(os.path.join(slot, "evicted.lock"), "a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 break
-            drain(evicted, stuck)
+            drain(evicted, tried)
 """
 
 
