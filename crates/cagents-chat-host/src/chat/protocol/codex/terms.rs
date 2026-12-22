@@ -7,8 +7,41 @@
 use super::*;
 use serde::Deserialize;
 
+/// The most characters of a remembered rule its label shows. The terms under
+/// the answers have all of it.
+const NAMED_RULE_CHARS: usize = 40;
+
+/// The answers to a request, no two with the same label.
+pub(super) fn choices<'a>(
+    decisions: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) -> Vec<Choice> {
+    let mut choices: Vec<_> = decisions
+        .into_iter()
+        .map(|(id, value)| Choice {
+            id: id.clone(),
+            label: decision_label(id, value),
+            description: decision_terms(id, value),
+        })
+        .collect();
+    // Two long rules can share both the ends their labels show, and a rule
+    // this version can't read has no name to show.
+    let labels: Vec<_> = choices.iter().map(|choice| choice.label.clone()).collect();
+    for (index, choice) in choices.iter_mut().enumerate() {
+        let same = |labels: &[String]| {
+            labels
+                .iter()
+                .filter(|label| **label == choice.label)
+                .count()
+        };
+        if same(&labels) > 1 {
+            choice.label = format!("{} ({})", labels[index], same(&labels[..=index]));
+        }
+    }
+    choices
+}
+
 /// What a decision is called.
-pub(super) fn decision_label(id: &str, value: &Value) -> String {
+fn decision_label(id: &str, value: &Value) -> String {
     // A decision with terms is an object keyed by its name.
     let mut names = value.as_object().into_iter().flatten().map(|(key, _)| key);
     let name = match (value.as_str(), names.next(), names.next()) {
@@ -33,24 +66,62 @@ pub(super) fn decision_label(id: &str, value: &Value) -> String {
         "grant-turn" => "Grant for this turn",
         "grant-session" => "Grant for session",
         "submit" => "Submit answers",
-        "acceptWithExecpolicyAmendment" => "Allow and remember",
-        "applyNetworkPolicyAmendment" => match network_rule(value) {
-            Some(NetworkRule {
-                action: NetworkAction::Allow,
-                ..
-            }) => "Allow and remember",
-            Some(NetworkRule {
-                action: NetworkAction::Deny,
-                ..
-            }) => "Deny and remember",
-            None => return words(name),
-        },
+        "acceptWithExecpolicyAmendment" => {
+            return match command_rule(value) {
+                Some(command) => {
+                    format!(
+                        "{} {}",
+                        chat::ALLOW_AND_REMEMBER,
+                        shortened_middle(&command)
+                    )
+                }
+                None => chat::ALLOW_AND_REMEMBER.into(),
+            };
+        }
+        "applyNetworkPolicyAmendment" => {
+            return match network_rule(value) {
+                Some(NetworkRule { host, action }) => {
+                    let remember = match action {
+                        NetworkAction::Allow => chat::ALLOW_AND_REMEMBER,
+                        NetworkAction::Deny => chat::DENY_AND_REMEMBER,
+                    };
+                    format!("{remember} {}", shortened_start(&host))
+                }
+                None => words(name),
+            };
+        }
         // A decision this version doesn't know is named by its own words:
         // `{"acceptWithFilePolicy": …}` is offered as Accept with file
         // policy.
         other => return words(other),
     }
     .into()
+}
+
+/// `text` with its middle left out where it is long: a command's program is at
+/// its start, and what it acts on is usually at its end.
+fn shortened_middle(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= NAMED_RULE_CHARS {
+        return text.into();
+    }
+    let tail = (NAMED_RULE_CHARS - 1) / 2;
+    text.chars()
+        .take(NAMED_RULE_CHARS - 1 - tail)
+        .chain(std::iter::once('…'))
+        .chain(text.chars().skip(count - tail))
+        .collect()
+}
+
+/// `host` with its start left out where it is long: its end says whose it is.
+fn shortened_start(host: &str) -> String {
+    let count = host.chars().count();
+    if count <= NAMED_RULE_CHARS {
+        return host.into();
+    }
+    std::iter::once('…')
+        .chain(host.chars().skip(count - (NAMED_RULE_CHARS - 1)))
+        .collect()
 }
 
 /// Whether a decision is one Codex offered, known here by its place among
@@ -66,17 +137,8 @@ pub(super) fn decision_terms(id: &str, value: &Value) -> String {
     let Some(decision) = value.as_object().filter(|_| offered(id)) else {
         return String::new();
     };
-    if let Ok(Rule {
-        accept: Prefix { command },
-    }) = Rule::deserialize(value)
-        && !command.is_empty()
-        && command.iter().all(|word| one_line(word))
-    {
-        let command: Vec<_> = command
-            .iter()
-            .map(|word| crate::pull_request_signals::shell_quote(word))
-            .collect();
-        return format!("Remembers commands starting with: {}", command.join(" "));
+    if let Some(command) = command_rule(value) {
+        return format!("Remembers commands starting with: {command}");
     }
     if let Some(NetworkRule { host, action }) = network_rule(value) {
         return match action {
@@ -140,10 +202,13 @@ pub(super) fn permissions_in_words(value: &Value) -> String {
         )
 }
 
-/// Whether `text` stays on the line it is written into. A name that breaks out
-/// of its line could pass for terms of its own, so it reads as Codex sent it.
+/// Whether `text` stays on the line it is written into, in the order it is
+/// written. A name that breaks out of its line, or turns it around, could pass
+/// for terms of its own, so it reads as Codex sent it.
 fn one_line(text: &str) -> bool {
-    !text.chars().any(char::is_control)
+    !text.chars().any(|c| {
+        c.is_control() || crate::names::is_bidi_control(c) || matches!(c, '\u{2028}' | '\u{2029}')
+    })
 }
 
 /// A detail this version has no words for, under its own name.
@@ -180,6 +245,21 @@ struct Rule {
 struct Prefix {
     #[serde(rename = "execpolicy_amendment")]
     command: Vec<String>,
+}
+
+/// The start of every command a decision would remember to allow, as it would
+/// be typed.
+fn command_rule(value: &Value) -> Option<String> {
+    let Rule {
+        accept: Prefix { command },
+    } = Rule::deserialize(value).ok()?;
+    (!command.is_empty() && command.iter().all(|word| one_line(word))).then(|| {
+        command
+            .iter()
+            .map(|word| crate::pull_request_signals::shell_quote(word))
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
 }
 
 fn network_rule(value: &Value) -> Option<NetworkRule> {

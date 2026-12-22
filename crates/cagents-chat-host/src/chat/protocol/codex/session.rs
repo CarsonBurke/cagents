@@ -2269,14 +2269,7 @@ impl Codex {
                 return Ok(());
             }
         };
-        let choices = actions
-            .iter()
-            .map(|(id, value)| Choice {
-                id: id.clone(),
-                label: terms::decision_label(id, value),
-                description: terms::decision_terms(id, value),
-            })
-            .collect();
+        let choices = terms::choices(&actions);
         step.events.push(Event::Request(Request {
             kind: match &kind {
                 RequestKind::Decision | RequestKind::Permissions => chat::RequestKind::Approval,

@@ -97,6 +97,25 @@ class DecisionTest {
     }
 
     @Test
+    fun aRememberedRuleIsReadByItsStartWhateverItNames() {
+        // terms.rs names the command or the host each rule covers.
+        val decision = Decision(
+            claudeBash.copy(
+                actions = listOf(
+                    choice("decision-0", "Allow once"),
+                    choice("decision-1", "Allow and remember npm run cancel-jobs", "Remembers commands starting with: npm run cancel-jobs"),
+                    choice("decision-2", "Deny and remember always.example.com", "Remembers to refuse network access to always.example.com"),
+                ),
+            ),
+        )
+        assertEquals("decision-0", decision.primary?.id)
+        assertEquals(listOf("decision-1"), decision.alternatives.map { it.id })
+        assertEquals(listOf("decision-2"), decision.refusals.map { it.id })
+        // What each rule covers is written out, a refusal's as well as a grant's.
+        assertEquals(listOf("decision-1", "decision-2"), decision.described.map { it.id })
+    }
+
+    @Test
     fun aCodexCommandIsReadAsCodexSendsItWhateverItHolds() {
         val decision = Decision(
             PendingRequest(

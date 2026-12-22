@@ -1182,14 +1182,13 @@ private fun Actions(
                             label = action.label.ifBlank { action.id } + if (takesNote) "…" else "",
                             enabled = live && !(revised && (action == primary || action in decision.alternatives)),
                             sending = sending == action.id,
-                            modifier = Modifier.weight(1f).fillMaxRowHeight(),
+                            modifier = (if (action.namesRule) Modifier.fillMaxWidth() else Modifier.weight(1f)).fillMaxRowHeight(),
                         ) {
                             if (takesNote) state.setNoting(request.id, action.id) else send(action, answered, "")
                         }
                     }
                 }
-                // What a scoped grant would allow, so "Always allow" is never a blind choice.
-                decision.alternatives.filter { it.description.isNotBlank() }.forEach { action ->
+                decision.described.forEach { action ->
                     Text(
                         "${action.label.ifBlank { action.id }}: ${action.description}",
                         style = MaterialTheme.typography.bodySmall,

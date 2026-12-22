@@ -287,16 +287,23 @@ const ALSO_WIDTH: f32 = 112.0;
 
 /// Whether a command was turned away before it ran, so that its output is what
 /// the provider said of it rather than anything the command printed. One that
-/// failed by running left an exit status.
+/// failed by running usually left an exit status, but some agents report a
+/// failure without one, so output set in columns is taken to be printed.
 fn never_ran(content: &ItemContent) -> bool {
-    matches!(
-        content,
+    match content {
         ItemContent::Command {
-            status: ToolStatus::Denied | ToolStatus::Failed,
+            status: ToolStatus::Denied,
             exit_code: None,
             ..
-        }
-    )
+        } => true,
+        ItemContent::Command {
+            status: ToolStatus::Failed,
+            exit_code: None,
+            output,
+            ..
+        } => !output.contains('\t') && !output.contains("  "),
+        _ => false,
+    }
 }
 
 /// [`code_frame`] with `also` shown beside its Copy while it is hovered,
@@ -1980,6 +1987,14 @@ mod tests {
         assert!(!never_ran(&command(ToolStatus::Failed, Some(1))));
         assert!(!never_ran(&command(ToolStatus::Succeeded, None)));
         assert!(!never_ran(&command(ToolStatus::Running, None)));
+        // An agent that reports no exit status may have run it.
+        for printed in ["PID   COMMAND\n1     init", "a.rs\t12"] {
+            let mut printing = command(ToolStatus::Failed, None);
+            if let ItemContent::Command { output, .. } = &mut printing {
+                *output = printed.into();
+            }
+            assert!(!never_ran(&printing), "{printed:?}");
+        }
     }
 
     /// The agents' states a call came back with are not drawn, but an agent

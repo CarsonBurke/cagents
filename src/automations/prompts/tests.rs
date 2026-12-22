@@ -352,8 +352,24 @@ fn a_lasting_permission_is_never_chosen_or_offered() {
             label: "Always".into(),
             description: "Allow from now on".into(),
         },
+        // Codex names what it would remember.
+        choice("decision-2", "Allow and remember npm install"),
+        choice("decision-3", "Deny and remember registry.npmjs.org"),
+        chat::Choice {
+            id: "decision-4".into(),
+            label: "Accept for folder".into(),
+            description: "path: /srv".into(),
+        },
     ];
-    for lasting in ["allow_session", "decision-1", "proceed_always"] {
+    let lasting = [
+        "allow_session",
+        "decision-1",
+        "proceed_always",
+        "decision-2",
+        "decision-3",
+        "decision-4",
+    ];
+    for lasting in lasting {
         let lasting = verdict(&format!(
             r#"{{"prompts":[{{"ref":"P1","decision":"answer","action":"{lasting}","reason":"ok"}}]}}"#
         ));
@@ -370,7 +386,7 @@ fn a_lasting_permission_is_never_chosen_or_offered() {
         transcript: String::new(),
     }]);
     assert!(prompt.contains("`allow`"));
-    for lasting in ["allow_session", "decision-1", "proceed_always"] {
+    for lasting in lasting {
         assert!(
             !prompt.contains(&format!("`{lasting}`")),
             "{lasting} offered"

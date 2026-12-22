@@ -12532,6 +12532,72 @@ fn a_grant_that_is_remembered_is_the_broadest_answer() {
     );
 }
 
+/// What an answer remembers is named on its button, whatever words the name
+/// holds, and written out beneath the answers, where a keyboard reaches it.
+#[test]
+fn what_an_approval_would_remember_is_named_and_written_out() {
+    let answer = |id: &str, label: &str, terms: &str| chat::Choice {
+        id: id.into(),
+        label: label.into(),
+        description: terms.into(),
+    };
+    let request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "codex".into(),
+        title: "Command approval".into(),
+        description: "npm run cancel-jobs".into(),
+        fields: vec![],
+        actions: vec![
+            answer("decision-0", "Allow once", ""),
+            answer(
+                "decision-1",
+                "Allow and remember npm run cancel-jobs",
+                "Remembers commands starting with: npm run cancel-jobs",
+            ),
+            answer(
+                "decision-2",
+                "Allow and remember deny.example.com",
+                "Remembers to allow network access to deny.example.com",
+            ),
+            answer(
+                "decision-3",
+                "Deny and remember every.example.com",
+                "Remembers to refuse network access to every.example.com",
+            ),
+        ],
+    };
+    assert_eq!(
+        ordered_answers(&request)
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect::<Vec<_>>(),
+        ["decision-3", "decision-0", "decision-1", "decision-2"]
+    );
+    let answers = Answers::new();
+    let answer_context = AnswerContext::fixture(TerminalId::new());
+    for surface in [RequestSurface::Transcript, RequestSurface::Permissions] {
+        let mut element = request_view(
+            Target {
+                card: CardId::new(),
+                generation: 1,
+            },
+            &answer_context,
+            &request,
+            &answers,
+            false,
+            None,
+            true,
+            surface,
+            None,
+        );
+        let said = super::super::test_support::texts(&mut element, iced::Size::new(520.0, 1000.0));
+        for choice in &request.actions[1..] {
+            let terms = format!("{}: {}", choice.label, choice.description);
+            assert!(said.contains(&terms), "{terms}: {said:?}");
+        }
+    }
+}
+
 /// A plan is approved by its primary answer, in the provider's order, with
 /// keeping it planning last. Once the reader says what should change, only
 /// keeping it planning sends that: it becomes primary, Enter sends it, and
