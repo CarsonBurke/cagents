@@ -2401,9 +2401,18 @@ impl AppSettings {
         self.usage_history.get(provider.executable()).copied()
     }
 
-    pub fn set_usage_history_shown(&mut self, provider: crate::agent::Provider, shown: bool) {
-        self.usage_history
-            .insert(provider.executable().to_owned(), shown);
+    /// `None` leaves whether it shows to whether there is any.
+    pub fn set_usage_history_shown(
+        &mut self,
+        provider: crate::agent::Provider,
+        shown: Option<bool>,
+    ) {
+        if let Some(shown) = shown {
+            self.usage_history
+                .insert(provider.executable().to_owned(), shown);
+        } else {
+            self.usage_history.remove(provider.executable());
+        }
     }
 
     /// The permission mode last chosen in a conversation of `provider`,

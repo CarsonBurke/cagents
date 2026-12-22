@@ -4180,15 +4180,23 @@ fn usage_history_choices_merge_per_provider_and_start_unchosen() {
 
     // Two windows each choose for a different provider from the same base.
     let mut claude = base.clone();
-    claude.set_usage_history_shown(Provider::Claude, false);
+    claude.set_usage_history_shown(Provider::Claude, Some(false));
     save_merged(&path, &base, &claude).unwrap();
     let mut codex = base.clone();
-    codex.set_usage_history_shown(Provider::Codex, true);
+    codex.set_usage_history_shown(Provider::Codex, Some(true));
     save_merged(&path, &base, &codex).unwrap();
     let saved = load(&path).unwrap();
     assert_eq!(saved.usage_history_shown(Provider::Claude), Some(false));
     assert_eq!(saved.usage_history_shown(Provider::Codex), Some(true));
     assert_eq!(saved.usage_history_shown(Provider::Antigravity), None);
+
+    // Taking one back leaves the other.
+    let mut unchosen = saved.clone();
+    unchosen.set_usage_history_shown(Provider::Claude, None);
+    save_merged(&path, &saved, &unchosen).unwrap();
+    let saved = load(&path).unwrap();
+    assert_eq!(saved.usage_history_shown(Provider::Claude), None);
+    assert_eq!(saved.usage_history_shown(Provider::Codex), Some(true));
 }
 
 #[test]

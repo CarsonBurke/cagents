@@ -462,7 +462,7 @@ mod tests {
             initial.usage_history_shown(crate::agent::Provider::Codex),
             None
         );
-        settings.set_usage_history_shown(crate::agent::Provider::Codex, false);
+        settings.set_usage_history_shown(crate::agent::Provider::Codex, Some(false));
         settings::save(&path, &settings).unwrap();
         let observed = observe(&mut stream, &arm_failures).await;
         assert_eq!(

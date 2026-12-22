@@ -2391,7 +2391,10 @@ impl Cagents {
             }
             Action::History(provider) => {
                 let shown = !self.shows_usage_history(provider);
-                self.settings.set_usage_history_shown(provider, shown);
+                // Closing an empty history only puts it away, and doesn't hide
+                // the readings that arrive later, or that another device has.
+                let chosen = (shown != self.has_usage_history(provider)).then_some(shown);
+                self.settings.set_usage_history_shown(provider, chosen);
                 self.save_settings_task(false)
             }
             Action::ProviderMenu(provider) => {
@@ -2415,13 +2418,15 @@ impl Cagents {
     pub(super) fn shows_usage_history(&self, provider: Provider) -> bool {
         self.settings
             .usage_history_shown(provider)
-            .unwrap_or_else(|| {
-                self.account_ui
-                    .forecasts
-                    .providers
-                    .get(&provider)
-                    .is_some_and(forecast::ProviderForecast::has_history)
-            })
+            .unwrap_or_else(|| self.has_usage_history(provider))
+    }
+
+    fn has_usage_history(&self, provider: Provider) -> bool {
+        self.account_ui
+            .forecasts
+            .providers
+            .get(&provider)
+            .is_some_and(forecast::ProviderForecast::has_history)
     }
 
     pub(super) fn account_probed(&mut self, reply: Reply) -> Task<Message> {

@@ -2074,6 +2074,10 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
             "width {width}: {shown:?}"
         );
     }
+    assert_eq!(
+        app.settings.usage_history_shown(Provider::Claude),
+        Some(true)
+    );
     // Folded, the heading stays and its accounts go.
     drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
     let folded = texts(&app, 1_400.0);
@@ -2085,6 +2089,10 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     assert!(!folded.contains(&unavailable), "{folded:?}");
     drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
     assert!(texts(&app, 1_400.0).contains(&account_name(&app)));
+    // Putting an empty history away is no choice to hide what comes later.
+    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
+    assert!(!texts(&app, 1_400.0).contains(&unavailable));
+    assert_eq!(app.settings.usage_history_shown(Provider::Claude), None);
 }
 
 /// A provider with usage history shows it without being asked, even when
@@ -2100,6 +2108,8 @@ fn usage_history_shows_by_default_until_hidden() {
         app.settings_path = Some(path.clone());
         app.settings_write_blocked = false;
     }
+    // One cagents added stays listed while its CLI is missing.
+    app.account_ui.add_managed_fixture(Provider::Claude, 8802);
     let now = 1_790_000_000_000;
     app.account_ui.now_ms = now;
     let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
