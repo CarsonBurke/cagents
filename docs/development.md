@@ -1737,7 +1737,8 @@ where the slot's path would go, including in debug information and
 `env!("CARGO_MANIFEST_DIR")`, isn't kept, and `unit-store.jsonl` there says
 which. Every crate above it then compiles in each slot too, so keep such paths
 out of library code. A slot asks for everything again once when it adopts the
-store, and after a command that turned the store off.
+store, and for a profile where a command without the store, or an older gate,
+has since compiled something.
 
 | Setting | Default | Effect |
 | --- | --- | --- |

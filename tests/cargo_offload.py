@@ -3602,10 +3602,10 @@ class Trim(unittest.TestCase):
         with patch.dict(repair.__globals__, {"remove_evicted": lambda _slots: None}):
             return repair(str(self.slot), str(build), epoch)
 
-    def share_units(self, build, **environment):
+    def share_units(self, build, epoch="epoch", **environment):
         share = self.agent["share_units"]
         with patch.dict(share.__globals__, {"remove_evicted": self.removed.append}):
-            share(str(self.slot), str(build), environment)
+            share(str(self.slot), str(build), environment, epoch)
 
     def trim(self, budget, pressed=False):
         return self.agent["trim"](str(self.slot), budget, pressed)
@@ -3656,16 +3656,39 @@ class Trim(unittest.TestCase):
         fingerprint = build / "debug/.fingerprint/cached-1"
         off = self.slot.parent / "unit-store/off"
         off.parent.mkdir()
-        def share(**environment):
+        def share(epoch="epoch", **environment):
             fingerprint.mkdir(parents=True, exist_ok=True)
-            self.share_units(build, **environment)
+            library = build / "debug/deps/libcached-1.rmeta"
+            library.parent.mkdir(exist_ok=True)
+            library.touch()
+            self.share_units(build, epoch, **environment)
             return fingerprint.exists()
-        self.assertEqual([share(), share()], [False, True])
+        # Another epoch: an older gate leased the slot meanwhile.
+        self.assertEqual([share(), share(), share("later"), share("later")], [False, True, False, True])
+        self.assertFalse(share())
         self.assertEqual([share(CAGENTS_UNIT_STORE="0"), share(), share()], [True, False, True])
         off.touch()
         self.assertTrue(share())
         off.unlink()
         self.assertFalse(share())
+
+    def test_a_profile_the_unit_store_can_still_trace_stays_after_an_older_gate(self):
+        build = self.slot / "src/target"
+        self.share_units(build)
+        kept, lost = build / "debug", build / "dev-runtime"
+        for profile in (kept, lost):
+            (profile / ".fingerprint").mkdir(parents=True)
+            (profile / "deps").mkdir()
+            for name in ("liba-1.rmeta", "libb-2.rmeta"):
+                (profile / "deps" / name).touch()
+                os.setxattr(profile / "deps" / name, "user.cagents.below", b"digest")
+        os.removexattr(lost / "deps/libb-2.rmeta", "user.cagents.below")
+        self.share_units(build, "later")
+        self.assertEqual([(profile / ".fingerprint").exists() for profile in (kept, lost)], [True, False])
+
+    def test_the_attribute_a_slot_looks_for_is_the_one_the_unit_store_leaves(self):
+        store = (ROOT / "scripts/cargo_unit_store.py").read_text()
+        self.assertIn('BELOW_ATTRIBUTE = "user.cagents.below"', store)
 
     def test_a_slot_that_cannot_take_up_the_unit_store_still_builds(self):
         build = self.slot / "src/target"

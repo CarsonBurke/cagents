@@ -1192,16 +1192,21 @@ def interrupted_incremental(crate):
                    if entry.name == "thin-lto-past-keys.bin" or entry.name.endswith(".pre-lto.bc"))
 
 
-def incremental_epoch(slot):
-    """The cache epoch, valid while every intervening lease used this check."""
+def lease_epoch(slot, name):
+    """The epoch in the slot's file `name`, valid while every intervening
+    lease kept that file: one by an older gate starts another."""
     try:
-        with open(os.path.join(slot, "incremental-epoch")) as file:
+        with open(os.path.join(slot, name)) as file:
             stamp, epoch = file.read().split()
         if int(stamp) == os.stat(os.path.join(slot, "owner")).st_mtime_ns:
             return epoch
     except (OSError, ValueError):
         pass
     return str(time.time_ns())
+
+
+INCREMENTAL_EPOCH = "incremental-epoch"
+UNIT_STORE_EPOCH = "unit-store-epoch"
 
 
 def repair_incremental(slot, build, epoch):
@@ -1247,7 +1252,20 @@ def repair_incremental(slot, build, epoch):
 UNIT_STORE_MARKER = ".cagents-unit-store"
 
 
-def adopt_unit_store(slot, build):
+def traceable(profile):
+    """Whether the unit store knows what every library in `profile` came from.
+    `BELOW_ATTRIBUTE` in cargo_unit_store.py is what it leaves on each."""
+    deps = os.path.join(profile, "deps")
+    for name in os.listdir(deps) if os.path.isdir(deps) else ():
+        if name.endswith(".rmeta"):
+            try:
+                os.getxattr(os.path.join(deps, name), "user.cagents.below")
+            except OSError:
+                return False
+    return True
+
+
+def adopt_unit_store(slot, build, epoch):
     """Has Cargo build everything in this slot again, once, through the unit store.
 
     Slots compiled their dependencies separately, and rustc doesn't always
@@ -1256,14 +1274,25 @@ def adopt_unit_store(slot, build):
     first take the stored one. The outputs go too: Cargo would reuse none of
     them, and the sweep finds an output by its fingerprint.
 
+    A command that didn't use the store, being told not to or run by an older
+    gate, starts another `epoch`. What it compiled can't be shared, nor can
+    anything built on that, so each profile where it left something goes.
+
     An error here costs shared units, not the build."""
     marker = os.path.join(build, UNIT_STORE_MARKER)
     # What wrappers killed under earlier leases left.
     shutil.rmtree(os.path.join(build, ".cagents-units"), ignore_errors=True)
-    if os.path.exists(marker):
+    try:
+        with open(marker) as file:
+            adopted = file.read().strip()
+    except OSError:
+        adopted = None
+    if adopted == epoch:
         return
     try:
         for profile in layout.profile_directories(build):
+            if adopted is not None and traceable(profile):
+                continue
             if not any(os.path.isdir(os.path.join(profile, name)) for name in (".fingerprint", "deps")):
                 continue  # Some tool's directory, not Cargo's.
             for name in (".fingerprint", "deps", "build", "examples"):
@@ -1276,26 +1305,28 @@ def adopt_unit_store(slot, build):
                         pass
                     evict(slot, path)
         os.makedirs(build, exist_ok=True)
-        with open(marker, "w"):
-            pass
+        with open(marker, "w") as file:
+            file.write(epoch + "\n")
     except (OSError, ValueError) as error:
         print(f"cargo-gate: this slot does not share compiled units yet: {error}", file=sys.stderr, flush=True)
     # Make room now: the build about to run writes all of it again.
     remove_evicted([slot])
 
 
-def share_units(slot, build, environment):
+def share_units(slot, build, environment, epoch):
     """Has this slot use the unit store unless the command or the host turned
-    it off. A command without it leaves units the store knows nothing of, so
-    the next that uses it takes it up anew."""
+    it off."""
     if (environment.get("CAGENTS_UNIT_STORE", "1") not in ("", "0")
             and not os.path.exists(os.path.join(os.path.dirname(slot), "unit-store", "off"))):
-        adopt_unit_store(slot, build)
+        adopt_unit_store(slot, build, epoch)
         return
-    try:
-        os.unlink(os.path.join(build, UNIT_STORE_MARKER))
-    except OSError:
-        pass  # It never took the store up.
+    marker = os.path.join(build, UNIT_STORE_MARKER)
+    if os.path.exists(marker):
+        try:
+            with open(marker, "w"):
+                pass  # Names no epoch.
+        except OSError:
+            pass
 
 
 def trim(slot, budget, pressed):
@@ -2522,7 +2553,7 @@ if command == "lease":
                     os.utime(os.path.join(directory, name), (now, now), follow_symlinks=False)
                 except OSError:
                     pass
-    epoch = incremental_epoch(slot)
+    epochs = {name: lease_epoch(slot, name) for name in (INCREMENTAL_EPOCH, UNIT_STORE_EPOCH)}
     with open(owner, "w") as file:
         file.write(key + "\n")
     # Held from here, as another lease reads its time from the owner.
@@ -2530,8 +2561,9 @@ if command == "lease":
     granted_ns = time.monotonic_ns()
     with open(marker, "w") as file:
         file.write(stamp() + "\n")
-    with open(os.path.join(slot, "incremental-epoch"), "w") as file:
-        file.write(f"{stamp()} {epoch}\n")
+    for name, epoch in epochs.items():
+        with open(os.path.join(slot, name), "w") as file:
+            file.write(f"{stamp()} {epoch}\n")
     # Files a command's settings name on the calling host, copied in beside
     # the checkout: from the checkout's ignored files, or its target.
     for inputs in ("checkout", "target"):
@@ -2890,10 +2922,10 @@ elif command in ("run", "run-client"):
         build_dir = os.path.realpath(directories["build"]) if directories else None
         if (build_dir and os.path.commonpath([os.path.realpath(base), build_dir])
                 == os.path.realpath(base)
-                and repair_incremental(base, build_dir, incremental_epoch(base))):
+                and repair_incremental(base, build_dir, lease_epoch(base, INCREMENTAL_EPOCH))):
             environment["CAGENTS_BUILD_OFFLOAD_BUILD_DIR"] = build_dir
             environment["CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"] = json.dumps(described["members"])
-            share_units(base, build_dir, environment)
+            share_units(base, build_dir, environment, lease_epoch(base, UNIT_STORE_EPOCH))
         else:
             # The configured build directory may be shared with commands
             # outside this slot. Do not read or modify its incremental cache.
