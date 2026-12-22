@@ -1096,6 +1096,14 @@ struct DismissalState {
     /// The presses [`OutsidePress`] closed the popover for that the window's
     /// tree is still to see: the overlay sees a whole batch of events first.
     answered: usize,
+    /// The part of the anchor in view, from the anchor's own corner. What is
+    /// beyond it, such as the end of a pane scrolled beneath the sidebar, is
+    /// covered by something else, whose presses are outside the popover.
+    ///
+    /// The window's tree notes it because there the anchor and what clips it
+    /// are in one space; the viewport an overlay is given in a scrolled pane
+    /// may not be in the window's.
+    visible: Option<iced::Rectangle>,
 }
 
 impl DismissalState {
@@ -1186,7 +1194,7 @@ struct OutsidePress<'a, Message> {
     outside: &'a Message,
     /// Whether `content` is the popover, so a press on it is not outside.
     in_window: bool,
-    /// The anchor in the window, whose presses are left to the [`Dismissal`].
+    /// The anchor in view in the window, whose presses are left to the [`Dismissal`].
     anchor: Option<iced::Rectangle>,
     answered: &'a mut usize,
 }
@@ -1419,7 +1427,11 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         {
             shell.publish(outside.clone());
         }
-        let over_anchor = cursor.is_over(layout.bounds());
+        let bounds = layout.bounds();
+        tree.state.downcast_mut::<DismissalState>().visible = bounds
+            .intersection(viewport)
+            .map(|visible| visible - iced::Vector::new(bounds.x, bounds.y));
+        let over_anchor = cursor.is_over(bounds);
         let answered = Self::is_press(event) && {
             let presses = &mut tree.state.downcast_mut::<DismissalState>().answered;
             let answered = *presses > 0;
@@ -1565,13 +1577,20 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         let Some(outside) = &self.outside else {
             return content;
         };
+        let state = tree.state.downcast_mut::<DismissalState>();
+        let anchor = (self.closes != Outside::Menu).then(|| {
+            let bounds = layout.bounds() + translation;
+            state.visible.map_or(bounds, |visible| {
+                visible + iced::Vector::new(bounds.x, bounds.y)
+            })
+        });
         Some(iced::advanced::overlay::Element::new(Box::new(
             OutsidePress {
                 content,
                 outside,
                 in_window: self.in_window,
-                anchor: (self.closes != Outside::Menu).then(|| layout.bounds() + translation),
-                answered: &mut tree.state.downcast_mut::<DismissalState>().answered,
+                anchor,
+                answered: &mut state.answered,
             },
         )))
     }
