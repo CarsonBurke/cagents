@@ -1521,9 +1521,10 @@ before a grant are outside this population. `returned` in `leases.log` marks a
 build that took over the place in line of its checkout's earlier one; its
 `queue_ms` counts only its own wait.
 
-For a direct offloaded `build`, `check`, `clippy` or `test` lease,
-`holds.log` can also carry
-`phases`. `sync_ms` covers the client source-copy pipeline. `prepare_ms`
+For an offloaded `build`, `check`, `clippy` or `test` lease, and for a
+`cargo-gate exec --hold` or `test-lib` hold, `holds.log` can also carry
+`phases`; a hold's are the sums over its commands. `lanes` names the
+isolated graphs they built. `sync_ms` covers the client source-copy pipeline. `prepare_ms`
 covers host preparation before the command, including the wait for a slot
 trim. `share_wait_ms` is memory admission after the lease and is independent
 of the own-slot wait in `leases.log`. `conditional_shares` counts extra shares
@@ -1559,6 +1560,15 @@ belonged to another worktree and had a distance of zero. `probe_fresh`
 confirms that Cargo completed through the compiler guard without compiling.
 `unit_store` counts the compiler units the [shared store](#compiled-units-shared-between-slots)
 served (`hit`), compiled (`miss`), then `kept` or `refused`, and the time spent on that.
+
+`compiles.jsonl` beside the slots records every compile of a second or more, in
+leases and holds alike: its slot, lane, package and mode, whether rustc or
+Clippy ran, its CPU time with its linker's, and why the shared store has no
+use for it. `source` is a digest of the command and the files it read, with the
+slot's own path taken out, so compiles that share it repeat one another
+unless a crate below them changed. `scripts/build-throughput` adds up
+the CPU time that was repeated in the same slot (`again_here_cpu_s`) and in
+another (`again_elsewhere_cpu_s`).
 
 A slot's checkout path never changes,
 so a worktree reuses what any other built in that slot and recompiles only

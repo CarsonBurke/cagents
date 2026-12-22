@@ -1,4 +1,4 @@
-"""Best-effort phase measurements for a single leased Cargo operation."""
+"""Best-effort measurements of a lease's Cargo commands and of each compile."""
 
 import contextlib
 import fcntl
@@ -21,7 +21,9 @@ RECORD_BYTES = 512
 SUMMARY_BYTES = 8 * 1024
 MAX_DURATION_MS = 7 * 24 * 60 * 60 * 1000
 DURATIONS = {"sync_ms", "prepare_ms", "build_ms", "probe_ms", "share_wait_ms", "combined_ms"}
-REPEATED = {"build_ms", "combined_ms", "probe_ms", "share_wait_ms", "conditional_shares"}
+# A hold runs several commands, whose times add up.
+REPEATED = {"sync_ms", "prepare_ms", "build_ms", "combined_ms", "probe_ms", "share_wait_ms",
+            "conditional_shares"}
 CONDITIONAL_BLOCKERS = {"host_memory", "slice_memory", "pressure", "settling", "swap_unknown",
                         "memory_unavailable", "reservation"}
 # A build's memory forecast and the peak it reached; a hold reports its largest.
@@ -30,6 +32,11 @@ RUN_MARKERS = {"run_started_ns", "run_finished_ns"}
 PACKAGE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}")
 VERSION = re.compile(r"[0-9][a-zA-Z0-9.+-]{0,47}")
 STORE_OUTCOMES = {"hit", "miss", "kept", "refused"}
+# The compiles of every slot, one line each: see `record_compile`.
+COMPILES = "compiles.jsonl"
+COMPILES_BYTES = 16 * 1024 * 1024
+LANE = "CAGENTS_BUILD_LANE"
+LANES = ("cli", "host", "ui")
 MODES = {"test", "lib", "bin", "build-script", "proc-macro"}
 POLL_SECONDS = 0.2
 POLL_NS = int(POLL_SECONDS * 1_000_000_000)
@@ -108,6 +115,8 @@ def valid(event, values):
         return type(value) is int and -255 <= value <= 255
     if event == "probe_fresh":
         return value is True
+    if event == "lane":
+        return value in LANES
     return False
 
 
@@ -144,6 +153,7 @@ def summarize(path):
     run = {}
     groups = {}
     blockers = set()
+    lanes = set()
     for line in data.splitlines():
         if not line or len(line) > RECORD_BYTES:
             continue
@@ -170,8 +180,16 @@ def summarize(path):
             store["ms"] = store.get("ms", 0) + elapsed
         elif event in RUN_MARKERS:
             run[event] = values[0]
+            start, finish = run.get("run_started_ns"), run.get("run_finished_ns")
+            if start is not None and finish is not None and start <= finish:
+                run.clear()
+                duration = summary.get("run_ms", 0) + (finish - start) // 1_000_000
+                if number(duration):
+                    summary["run_ms"] = duration
         elif event == "conditional_blocker":
             blockers.add(values[0])
+        elif event == "lane":
+            lanes.add(values[0])
         elif event in REPEATED:
             summary[event] = summary.get(event, 0) + values[0]
         elif event in BYTES:
@@ -180,11 +198,8 @@ def summarize(path):
             summary[event] = values[0]
     if blockers:
         summary["conditional_blockers"] = sorted(blockers)
-    start, finish = run.get("run_started_ns"), run.get("run_finished_ns")
-    if start is not None and finish is not None and start <= finish:
-        duration = (finish - start) // 1_000_000
-        if number(duration):
-            summary["run_ms"] = duration
+    if lanes:
+        summary["lanes"] = sorted(lanes)
     if len(data) >= COMPILER_BYTES:
         summary["journal_full"] = True
     if groups:
@@ -203,6 +218,48 @@ def summarize(path):
                 compiler["omitted_units"] += group["units"]
                 break
     return summary if len(summary) > 1 else None
+
+
+def lane(arguments):
+    """The lane a Cargo command builds, as scripts/cargo-gate tells it."""
+    found, selecting = "cli", False
+    for argument in arguments:
+        if argument == "--":
+            break
+        name, equal, value = argument.partition("=")
+        if selecting:
+            names = argument
+        elif argument == "--all-features":
+            names = "ui"
+        elif equal and name in ("--features", "--bin", "--package"):
+            names = value
+        elif argument[:2] in ("-F", "-p") and len(argument) > 2:
+            names = argument[2:]
+        else:
+            names = ""
+        selecting = not selecting and argument in ("--features", "-F", "--bin", "--package", "-p")
+        for name in re.split(r"[,\s]+", names):
+            if name.rpartition("/")[2] == "ui" or name.startswith("cagents-ui"):
+                return "ui"
+            if name.rpartition("/")[2] == "host" or name in (
+                    "cagentsd", "cagents-host", "cagents-chat-host", "cagents-terminal-host"):
+                found = "host"
+    return found
+
+
+def record_compile(slot, row):
+    """Adds one compile to the record all slots share. Once it is full, it
+    takes the place of the one before it."""
+    path = Path(slot).parent / COMPILES
+    line = json.dumps(row, separators=(",", ":")).encode() + b"\n"
+    with contextlib.suppress(OSError):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+        if os.stat(path).st_size >= COMPILES_BYTES:
+            os.replace(path, path.with_name(COMPILES + ".old"))
 
 
 def option(arguments, name):
