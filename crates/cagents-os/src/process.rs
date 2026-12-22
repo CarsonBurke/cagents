@@ -1376,6 +1376,17 @@ mod tests {
             ssh("").reported_detail(),
             "fatal: Could not read from remote repository."
         );
+        // Likewise a command Git ran in each submodule.
+        assert_eq!(
+            ProcessFailure {
+                stderr: b"vendor/a: permission denied\n\
+                          fatal: run_command returned non-zero status for vendor/a\n.\n"
+                    .to_vec(),
+                ..failure.clone()
+            }
+            .reported_detail(),
+            "vendor/a: permission denied"
+        );
         assert_eq!(failure.stderr_excerpt(10), "fatal: una");
         // Every other kind is this program's to describe.
         let timed_out = ProcessFailure {

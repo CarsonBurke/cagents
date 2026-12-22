@@ -53,6 +53,8 @@ pub(super) fn is_git_epilogue(line: &str) -> bool {
         "Please make sure you have the correct access rights",
         "and the repository exists.",
         "error: failed to push some refs to ",
+        // What `git submodule foreach` says of the command it ran.
+        "fatal: run_command returned non-zero status",
         "hint:",
     ]
     .iter()
