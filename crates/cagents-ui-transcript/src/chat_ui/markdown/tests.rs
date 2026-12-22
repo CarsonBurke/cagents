@@ -898,6 +898,79 @@ fn files_without_a_line_are_links_where_they_read_as_files() {
     );
 }
 
+/// Names an answer gives files without saying where they are, and the words
+/// that only look like them.
+#[test]
+fn names_link_where_only_a_file_is_named_so() {
+    let named = |text: &str| -> Vec<String> {
+        links(&Content::parse(text))
+            .into_iter()
+            .map(|(shown, destination)| {
+                assert_eq!(shown, destination);
+                shown
+            })
+            .collect()
+    };
+    for file in [
+        "index.ts",
+        "app.js",
+        "server.js",
+        "vite.config.ts",
+        "main.c",
+        "utils.h",
+        "config.json",
+        "output.log",
+        ".gitignore",
+        ".env.example",
+        "Makefile",
+        "Dockerfile",
+        "__init__.py",
+        "file:///tmp/out.pdf",
+    ] {
+        assert_eq!(named(&format!("Open `{file}` next.")), [file]);
+    }
+    for word in [
+        "template.HTML",
+        "g.Go",
+        "ruamel.yaml",
+        "django.utils.html",
+        "Next.js",
+        "node.js",
+        "three.js",
+        "@/components/Button.vue",
+        "$lib/foo.ts",
+        "/api/users.json",
+        "localhost/index.html",
+        ".env",
+        ".items",
+        "_.html",
+        "file:///",
+    ] {
+        assert_eq!(named(&format!("Use `{word}` there.")), [""; 0], "{word}");
+    }
+    assert_eq!(
+        named(
+            "Sources/App.swift, Models/User.cs and Docs/guide.md changed. Wrote report.html. \
+             See file:///tmp/out.pdf and README.md, or main.rs, app.js and Makefile."
+        ),
+        [
+            "Sources/App.swift",
+            "Models/User.cs",
+            "Docs/guide.md",
+            "report.html",
+            "file:///tmp/out.pdf",
+            "README.md",
+        ]
+    );
+    assert_eq!(
+        named(
+            "The /api/users.json endpoint, Java/ASP.NET, React/Next.js, Slack/Discord.py, \
+             me@site.md, lxml.html, @/components/Button.vue and $lib/foo.ts stay words."
+        ),
+        [""; 0]
+    );
+}
+
 /// An answer that arrives a few bytes at a time links what the whole
 /// answer links, including a position whose line arrives last.
 #[test]
