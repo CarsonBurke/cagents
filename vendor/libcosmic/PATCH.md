@@ -225,8 +225,12 @@ against a fake `org.freedesktop.portal.FileChooser` on a private session bus.
 operations, so a button there ignored every press and Tab. It now updates and
 operates the leading element before the text, as it already updated the
 trailing one, and `leading_a11y_nodes` returns what it holds for the
-application's own field to announce. cagents' Candidates filter keeps the
-conversation it is narrowed to there, with a button that lets it go.
+application's own field to announce. It is held to half the field, so that a
+long name there leaves room to type. The pointer's shape over either element
+is asked for with that element's own layout, where the text's was passed: a
+row or container of controls there found no child to look at and panicked.
+cagents' Candidates filter keeps the conversation it is narrowed to there,
+with a button that lets it go.
 
-`ui_controls::field::tests::controls_before_the_text_are_pressed_reached_and_announced`
+`ui_controls::field::tests::controls_before_the_text_are_pressed_hovered_reached_and_announced`
 in `crates/cagents-ui-kit` covers it.

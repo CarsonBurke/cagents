@@ -41,7 +41,7 @@ use crate::{
 /// beneath, and how much more it needs to name a conversation.
 const FILTER_MIN_WIDTH: f32 = 176.0;
 const CHIP_MIN_WIDTH: f32 = 132.0;
-/// How much of a conversation's name the filter field shows.
+/// The most the filter field shows of a conversation's name.
 const CHIP_NAME_CHARACTERS: usize = 28;
 const MENU_WIDTH: f32 = 280.0;
 
@@ -179,10 +179,6 @@ impl<'a> View<'a> {
     /// cross shows everyone's again.
     fn chip(&self, chat: &'a Chat) -> Element<'a, Action> {
         let name = chat.name.as_str();
-        let shown = match name.char_indices().nth(CHIP_NAME_CHARACTERS) {
-            Some((end, _)) => Cow::Owned(format!("{}…", name[..end].trim_end())),
-            None => Cow::Borrowed(name),
-        };
         let mut label = Vec::with_capacity(2);
         label.extend(chat.provider.map(|provider| {
             ui_controls::passive_icon(
@@ -191,8 +187,9 @@ impl<'a> View<'a> {
             )
         }));
         label.push(
-            design::caption(shown)
-                .wrapping(iced::widget::text::Wrapping::None)
+            FadeText::caption(name)
+                .class(cosmic::theme::Text::Default)
+                .limit(CHIP_NAME_CHARACTERS)
                 .into(),
         );
         let open = widget::button::custom(
@@ -218,13 +215,12 @@ impl<'a> View<'a> {
         .width(design::LINE_BODY)
         .height(Length::Fill)
         .on_press_maybe(self.gated(Action::ShowRest { typing: true }));
-        widget::container(
-            widget::row::with_children(vec![
-                tooltip(open, format!("Open the chat\n{name}")),
-                tooltip(close, "Show everything"),
-            ])
-            .spacing(space::XXS),
-        )
+        // The name gives way where the field is narrow, and never its cross.
+        widget::container(ui_controls::trailing(
+            tooltip(open, format!("Open the chat\n{name}")),
+            tooltip(close, "Show everything"),
+            space::XXS,
+        ))
         .class(design::surface(
             Some(|theme| design::ink_tint(theme, 0.10)),
             [design::RADIUS_XS; 4],

@@ -244,7 +244,7 @@ mod tests {
     /// them and not the field, Tab stops on them first, and assistive
     /// technology finds them outside the field.
     #[test]
-    fn controls_before_the_text_are_pressed_reached_and_announced() {
+    fn controls_before_the_text_are_pressed_hovered_reached_and_announced() {
         use crate::ui_controls::accessibility_probe::{
             control_bounds, focusable_bounds, headless_renderer,
         };
@@ -309,6 +309,24 @@ mod tests {
         };
         assert_eq!(press(cross.center()), [Said::Everything]);
         assert!(press(Point::new(250.0, whole.center_y())).is_empty());
+
+        let hover = |at: Point| {
+            element.as_widget().mouse_interaction(
+                &tree,
+                layout::Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &Rectangle::with_size(size),
+                &renderer,
+            )
+        };
+        assert_eq!(hover(cross.center()), mouse::Interaction::Pointer);
+        // The magnifier before it, and the text after it.
+        let magnifier = Point::new((whole.x + cross.x) / 2.0, whole.center_y());
+        assert_ne!(hover(magnifier), mouse::Interaction::Pointer);
+        assert_eq!(
+            hover(Point::new(250.0, whole.center_y())),
+            mouse::Interaction::Text
+        );
     }
 
     /// A multiline form field is drawn in the field's shape and insets, and

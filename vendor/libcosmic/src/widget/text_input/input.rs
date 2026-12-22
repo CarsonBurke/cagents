@@ -1216,6 +1216,8 @@ where
         viewport: &Rectangle,
         renderer: &crate::Renderer,
     ) -> mouse::Interaction {
+        // What stands beside the text is laid out in nodes of its own.
+        let offset = layout.virtual_offset();
         let layout = self.text_layout(layout);
         let mut index = 0;
         if let (Some(leading_icon), Some(tree)) =
@@ -1226,7 +1228,7 @@ where
             if cursor_position.is_over(leading_icon_layout.bounds()) {
                 return leading_icon.as_widget().mouse_interaction(
                     tree,
-                    layout,
+                    leading_icon_layout.with_virtual_offset(offset),
                     cursor_position,
                     viewport,
                     renderer,
@@ -1254,7 +1256,7 @@ where
                 {
                     return trailing_icon.as_widget().mouse_interaction(
                         tree,
-                        layout,
+                        trailing_icon_layout.with_virtual_offset(offset),
                         cursor_position,
                         viewport,
                         renderer,
@@ -1439,10 +1441,14 @@ pub fn layout<Message>(
         let (leading_icon_width, mut leading_icon) =
             if let Some((icon, tree)) = leading_icon.zip(children.get_mut(c_i)) {
                 let size = icon.as_widget().size();
+                // Half the field is left for the text.
                 let icon_node = icon.as_widget_mut().layout(
                     tree,
                     renderer,
-                    &Limits::NONE.width(size.width).height(size.height),
+                    &Limits::NONE
+                        .max_width(limits.max().width / 2.0)
+                        .width(size.width)
+                        .height(size.height),
                 );
                 text_input_height = text_input_height.max(icon_node.bounds().height);
                 c_i += 1;
