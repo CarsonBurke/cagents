@@ -7,11 +7,10 @@
 //! the conversation's project, its worktrees and branches, and the pull
 //! requests its forge poll found. Only pull requests the board does not hold,
 //! or holds open while its listing fails, are looked up, through the same `gh`
-//! budget: those only mentioned in one request per repository, the few worked
-//! on one at a time. Those reads have a thread of their own, so a list never
-//! waits for GitHub to say what the transcript already does. What was read
-//! last is kept while GitHub cannot be reached, and the newest read of a pull
-//! request is the one shown.
+//! budget and many to a request. Those reads have a thread of their own, so a
+//! list never waits for GitHub to say what the transcript already does. What
+//! was read last is kept while GitHub cannot be reached, and the newest read of
+//! a pull request is the one shown.
 
 use super::{
     super::{
@@ -79,8 +78,8 @@ const EDITED_DIRECTORIES: usize = 256;
 /// Subagent transcripts read per conversation, the most recently written
 /// first.
 const SUBAGENTS: usize = 256;
-/// Forge reads per pass, across every watched conversation: a single pull
-/// request or branch, or a batch of mentioned pull requests.
+/// Requests to GitHub per pass, across every watched conversation, each
+/// about dozens of pull requests or branches of one repository.
 const LOOKUPS_PER_PASS: usize = 4;
 /// Edited worktrees diffed in one pass; the rest wait for the next.
 const MEASURES_PER_PASS: usize = 4;
@@ -97,11 +96,9 @@ const MENTIONED_OPEN_FOR: Duration = Duration::from_secs(10 * 60);
 const FINISHED_FOR: Duration = Duration::from_secs(30 * 60);
 const NOT_A_PULL_REQUEST_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 const BRANCH_MISSING_FOR: Duration = Duration::from_secs(10 * 60);
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
-/// A batch of mentioned pull requests asks about up to fifty at once, and a
-/// branch is found by listing its pull requests, so either may take longer
-/// than one read, but not hold up the pass much more.
-const LISTING_TIMEOUT: Duration = Duration::from_secs(15);
+/// A request asks about dozens of pull requests at once, so it may take some
+/// seconds, but not hold up the pass much more.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(super) struct Conversations {
@@ -128,8 +125,6 @@ struct State {
     observed: BTreeMap<PullRequestKeyOrd, Observed>,
     /// Which pull request heads a branch, by (base repository, branch).
     branches: BTreeMap<(RepoKeyOrd, String), BranchLookup>,
-    /// Branches whose last lookup failed.
-    failed_branches: BTreeMap<(RepoKeyOrd, String), FailedBranch>,
     forge_error: Option<String>,
     /// The line totals of edited worktrees' uncommitted changes, by path,
     /// with the status they were measured at.
@@ -147,9 +142,7 @@ impl State {
     /// Shared lookups and measurements can serve several inspectors.
     /// Reconcile after I/O against live and recent watches.
     fn prune_caches(&mut self) {
-        let has_lookups = !self.observed.is_empty()
-            || !self.branches.is_empty()
-            || !self.failed_branches.is_empty();
+        let has_lookups = !self.observed.is_empty() || !self.branches.is_empty();
         if !has_lookups && self.measured.is_empty() && self.heads.is_empty() {
             return;
         }
@@ -173,8 +166,9 @@ impl State {
             };
             let mut keep = |reference: &Reference| {
                 let result = resolve_using(reference, facts, |branch| {
+                    let found = self.branches.get(branch)?;
                     branches.insert(branch.clone());
-                    self.branches.get(branch)
+                    Some(found)
                 });
                 if let Resolved::Key(key) = result
                     && self.observed.contains_key(&key)
@@ -231,7 +225,6 @@ impl State {
             }
         }
         self.branches.retain(|key, _| branches.contains(key));
-        self.failed_branches.retain(|key, _| branches.contains(key));
         self.measured
             .retain(|path, _| measured.contains(path.as_path()));
     }
@@ -328,24 +321,19 @@ impl State {
                     {
                         continue;
                     }
-                    Resolved::Branch { base, head, branch } => {
-                        let asked = (RepoKeyOrd::from(&base), branch);
-                        if let Some(due) = self
-                            .failed_branches
-                            .get(&asked)
-                            .map(FailedBranch::retry_at)
-                            .filter(|&due| due > now)
-                        {
-                            sooner(&mut cached_deadline, due);
-                            continue;
-                        }
-                        let (base, branch) = asked;
-                        Lookup::Branch {
-                            base,
-                            head: RepoKeyOrd::from(&head),
-                            branch,
-                        }
+                    Resolved::Branch {
+                        again: Some(due), ..
+                    } if due > now => {
+                        sooner(&mut cached_deadline, due);
+                        continue;
                     }
+                    Resolved::Branch {
+                        base, head, branch, ..
+                    } => Lookup::Branch {
+                        base: RepoKeyOrd::from(&base),
+                        head: RepoKeyOrd::from(&head),
+                        branch,
+                    },
                     Resolved::Deferred(due) => {
                         sooner(&mut cached_deadline, due);
                         continue;
@@ -370,10 +358,90 @@ impl State {
         match lookup {
             Lookup::PullRequest(key) => self.observed.get(key).map_or(0, |read| read.failures),
             Lookup::Branch { base, branch, .. } => self
-                .failed_branches
+                .branches
                 .get(&(base.clone(), branch.clone()))
-                .map_or(0, |failed| failed.failures),
+                .map_or(0, |lookup| lookup.failures),
         }
+    }
+
+    /// The requests that answer `lookups`, in the order given, each about one
+    /// repository. What failed before is asked apart from the rest: were it
+    /// what fails a request, nothing else would be answered beside it.
+    fn requests(&self, lookups: impl IntoIterator<Item = (Relation, Lookup)>) -> Vec<Request> {
+        let mut requests = Vec::<Request>::new();
+        for (relation, lookup) in lookups {
+            let failed = self.lookup_failures(&lookup) > 0;
+            match lookup {
+                Lookup::PullRequest(key) => {
+                    // Only an open pull request that was worked on lists its
+                    // checks.
+                    let checks = relation.worked_on() && !self.finished(&key);
+                    let batch = if checks {
+                        crate::github::PULL_REQUEST_CHECKS_BATCH
+                    } else {
+                        crate::github::PULL_REQUEST_NUMBER_BATCH
+                    };
+                    let room = requests
+                        .iter_mut()
+                        .find_map(|request| match &mut request.asked {
+                            Asked::Numbers {
+                                checks: listed,
+                                numbers,
+                            } if *listed == checks
+                                && numbers.len() < batch
+                                && request.failed == failed
+                                && request.repository == key.repository =>
+                            {
+                                Some(numbers)
+                            }
+                            _ => None,
+                        });
+                    match room {
+                        Some(numbers) => numbers.push(key.number),
+                        None => requests.push(Request {
+                            repository: key.repository,
+                            failed,
+                            asked: Asked::Numbers {
+                                checks,
+                                numbers: vec![key.number],
+                            },
+                        }),
+                    }
+                }
+                Lookup::Branch { base, head, branch } => {
+                    let asked = (relation, (&head).into(), branch);
+                    let room = requests
+                        .iter_mut()
+                        .find_map(|request| match &mut request.asked {
+                            Asked::Branches(branches)
+                                if branches.len() < crate::github::BRANCH_HEAD_BATCH
+                                    && request.failed == failed
+                                    && request.repository == base =>
+                            {
+                                Some(branches)
+                            }
+                            _ => None,
+                        });
+                    match room {
+                        Some(branches) => branches.push(asked),
+                        None => requests.push(Request {
+                            repository: base,
+                            failed,
+                            asked: Asked::Branches(vec![asked]),
+                        }),
+                    }
+                }
+            }
+        }
+        requests
+    }
+
+    /// Whether pull request `key` was merged or closed when last read.
+    fn finished(&self, key: &PullRequestKeyOrd) -> bool {
+        self.observed
+            .get(key)
+            .and_then(|read| read.pull_request.as_ref())
+            .is_some_and(|read| read.state != crate::work::PullRequestState::Open)
     }
 
     /// Ends the backoff. The pass that asked says at its end which error,
@@ -386,7 +454,7 @@ impl State {
 
     fn recovered(&mut self) {
         self.succeeded();
-        self.failed_branches.clear();
+        self.branches.retain(|_, lookup| lookup.failures == 0);
         self.forge_error = None;
     }
 
@@ -450,10 +518,13 @@ impl Observed {
     }
 }
 
+/// Which pull request GitHub said heads a branch, if any, or that it gave no
+/// answer the last `failures` times.
 #[derive(Debug, Clone)]
 struct BranchLookup {
     number: Option<u64>,
     checked: Instant,
+    failures: u32,
 }
 
 /// When in a pass lists are sent: with what is known before Git is asked
@@ -462,22 +533,6 @@ struct BranchLookup {
 enum Publish {
     BeforeGit,
     Settled,
-}
-
-/// A branch GitHub gave no answer about. It waits as long as its own failures
-/// say, however other lookups fare, and no row shows it meanwhile, so lists
-/// say why.
-#[derive(Debug, Clone)]
-struct FailedBranch {
-    failures: u32,
-    checked: Instant,
-    error: String,
-}
-
-impl FailedBranch {
-    fn retry_at(&self) -> Instant {
-        self.checked + backoff(self.failures)
-    }
 }
 
 struct Watched {
@@ -1083,6 +1138,8 @@ enum Resolved {
         base: GitHubRepoKey,
         head: GitHubRepoKey,
         branch: String,
+        /// When to ask, after GitHub last gave no answer.
+        again: Option<Instant>,
     },
     Deferred(Instant),
     Nothing,
@@ -1857,57 +1914,25 @@ impl Handle {
         lookups: impl IntoIterator<Item = (Relation, Lookup)>,
     ) -> NextPass {
         let mut pass = Pass::default();
-        // Pull requests only mentioned show their state and title, which one
-        // aliased query per repository reads for up to fifty at one point.
-        // What the conversations worked on goes first, as ranked, but leaves
-        // a read for those: a conversation's prose names them by the dozen,
-        // and they would otherwise wait whole passes behind slower single
-        // reads.
-        let (mentioned, single): (Vec<_>, Vec<_>) =
-            lookups.into_iter().partition(|(relation, lookup)| {
-                !relation.worked_on() && matches!(lookup, Lookup::PullRequest(_))
-            });
-        let mut batches = BTreeMap::<RepoKeyOrd, Vec<u64>>::new();
-        for (_, lookup) in mentioned {
-            if let Lookup::PullRequest(key) = lookup {
-                batches
-                    .entry(key.repository.clone())
-                    .or_default()
-                    .push(key.number);
-            }
-        }
-        // A failure ends the pass, so what failed before goes after the
-        // batches, as `due_lookups` ranks it after what has not.
-        let (worked_on, single): (Vec<_>, Vec<_>) = {
-            let state = self.conversations();
-            single.into_iter().partition(|(relation, lookup)| {
-                relation.worked_on() && state.lookup_failures(lookup) == 0
-            })
-        };
-        let kept_for_batches = usize::from(!batches.is_empty());
-        for (relation, lookup) in worked_on {
-            let failed = self.run_single(gh, &mut pass, relation, lookup, kept_for_batches);
-            pass.publish(self);
-            if failed {
-                return pass.next;
-            }
-        }
-        for (repository, numbers) in batches {
+        let requests = self.conversations().requests(lookups);
+        for Request {
+            repository, asked, ..
+        } in requests
+        {
             let repository = GitHubRepoKey::from(&repository);
-            for numbers in numbers.chunks(crate::github::PULL_REQUEST_NUMBER_BATCH) {
-                if !pass.admits(&repository, 0) {
-                    break;
-                }
-                let failed = self.run_batch(gh, &mut pass, &repository, numbers);
-                pass.publish(self);
-                if failed {
-                    return pass.next;
-                }
+            if !pass.admits(&repository) {
+                continue;
             }
-        }
-        for (relation, lookup) in single {
-            let failed = self.run_single(gh, &mut pass, relation, lookup, 0);
-            pass.publish(self);
+            let failed = match asked {
+                Asked::Numbers { checks, numbers } => {
+                    self.read_numbers(gh, &mut pass, &repository, &numbers, checks)
+                }
+                Asked::Branches(branches) => {
+                    self.read_branches(gh, &mut pass, &repository, &branches)
+                }
+            };
+            // Each answer shows as it arrives.
+            self.0.conversations.signal.notify();
             if failed {
                 return pass.next;
             }
@@ -1915,23 +1940,28 @@ impl Handle {
         pass.finish(self)
     }
 
-    /// Reads one batch of `repository`'s mentioned `numbers`, issues or pull
-    /// requests,
-    /// and says whether its failure ends the pass.
-    fn run_batch<E: crate::repository::ProcessExecutor>(
+    /// Reads `repository`'s `numbers`, issues or pull requests, with the
+    /// `checks` of each pull request where they show, and says whether its
+    /// failure ends the pass.
+    fn read_numbers<E: crate::repository::ProcessExecutor>(
         &self,
         gh: &GitHubService<E>,
         pass: &mut Pass,
         repository: &GitHubRepoKey,
         numbers: &[u64],
+        checks: bool,
     ) -> bool {
         let key = |number| PullRequestKeyOrd {
             repository: repository.into(),
             number,
         };
+        let cancellation = &self.0.cancellation;
         let reading = crate::github::Reading::start();
-        let (answers, failure) =
-            gh.view_numbered(repository, numbers, LISTING_TIMEOUT, &self.0.cancellation);
+        let (answers, failure) = if checks {
+            gh.view_numbered_with_checks(repository, numbers, LOOKUP_TIMEOUT, cancellation)
+        } else {
+            gh.view_numbered(repository, numbers, LOOKUP_TIMEOUT, cancellation)
+        };
         let read = failure.is_none().then(|| reading.finish()).flatten();
         let mut state = self.conversations();
         let mut answered = false;
@@ -1958,16 +1988,16 @@ impl Handle {
                         None,
                         &reading,
                         None,
-                        false,
+                        checks,
                         &mut pass.next,
                     );
                     continue;
                 }
                 crate::github::Numbered::Unanswered => {
-                    // GitHub answered the batch but not this one, as when
+                    // GitHub answered the request but not this one, as when
                     // its answer can't be read; it waits as a failed read
                     // does, rather than being asked again each pass.
-                    if failure.is_none() && !self.0.cancellation.is_cancelled() {
+                    if failure.is_none() && !cancellation.is_cancelled() {
                         unanswered(&mut state, key(number));
                     }
                     continue;
@@ -1980,7 +2010,7 @@ impl Handle {
                 found,
                 &reading,
                 read,
-                false,
+                checks,
                 &mut pass.next,
             );
         }
@@ -2000,96 +2030,87 @@ impl Handle {
         })
     }
 
-    /// Reads one pull request or branch, and says whether its failure ends
-    /// the pass. It runs only while `kept` reads remain for others.
-    fn run_single<E: crate::repository::ProcessExecutor>(
+    /// Reads which pull requests `branches` open against `repository`, and
+    /// says whether its failure ends the pass.
+    fn read_branches<E: crate::repository::ProcessExecutor>(
         &self,
         gh: &GitHubService<E>,
         pass: &mut Pass,
-        relation: Relation,
-        lookup: Lookup,
-        kept: usize,
+        repository: &GitHubRepoKey,
+        branches: &[(Relation, GitHubRepoKey, String)],
     ) -> bool {
+        let base = RepoKeyOrd::from(repository);
+        // Named, as a chat names them, without saying at which commit.
+        let heads = branches
+            .iter()
+            .map(|(_, head, branch)| crate::github::BranchHead {
+                head_repository: head.clone(),
+                branch: branch.clone(),
+                head_oid: String::new(),
+            })
+            .collect::<Vec<_>>();
         let cancellation = &self.0.cancellation;
-        let repository = lookup.repository();
-        if !pass.admits(&repository, kept) {
-            return false;
-        }
         let reading = crate::github::Reading::start();
-        let result = match &lookup {
-            Lookup::Branch { head, branch, .. } => gh.resolve_branch(
-                &repository,
-                &head.into(),
-                branch,
-                None,
-                LISTING_TIMEOUT,
-                cancellation,
-            ),
-            Lookup::PullRequest(key) => gh
-                .view_with_timeout(&key.into(), cancellation, LOOKUP_TIMEOUT)
-                .map(Some),
-        };
-        let read = result.is_ok().then(|| reading.finish()).flatten();
-        let found = match result {
-            Ok(found) => {
-                self.conversations().succeeded();
-                found
-            }
-            Err(error) if answered(&error) => None,
-            Err(error) => {
-                return pass.failed(self, &repository, &error, |state| match &lookup {
-                    Lookup::PullRequest(key) => unanswered(state, key.clone()),
-                    Lookup::Branch { base, branch, .. } => {
-                        let failures = state.lookup_failures(&lookup).saturating_add(1);
-                        state.failed_branches.insert(
-                            (base.clone(), branch.clone()),
-                            FailedBranch {
-                                failures,
-                                checked: Instant::now(),
-                                error: error.reported_detail(),
-                            },
-                        );
-                    }
-                });
-            }
-        };
+        let (answers, failure) =
+            gh.read_branch_heads(repository, &heads, Some(LOOKUP_TIMEOUT), cancellation);
+        let read = failure.is_none().then(|| reading.finish()).flatten();
+        let checked = Instant::now();
         let mut state = self.conversations();
-        match lookup {
-            Lookup::Branch { base, branch, .. } => {
-                if let Some(found) = &found
-                    && let Ok(key) = PullRequestKey::new(repository, found.number)
-                {
-                    let observed = observed_now(found, reading.at_unix_ms, read);
-                    if let Some(due) = observed.refresh_at(relation.worked_on()) {
-                        sooner(&mut pass.next.deadline, due);
+        for ((relation, _, branch), answer) in branches.iter().zip(&answers) {
+            let asked = (base.clone(), branch.clone());
+            let number = match answer {
+                crate::github::BranchPullRequest::Found(found) => {
+                    // An open one that was worked on is still to be read
+                    // with its checks, so it is due at once.
+                    let mut observed = observed_now(found, reading.at_unix_ms, read);
+                    if relation.worked_on() && found.state.0 == "OPEN" {
+                        observed.checked = None;
                     }
-                    state.observed.insert((&key).into(), observed);
+                    let known = state
+                        .observed
+                        .entry(PullRequestKeyOrd {
+                            repository: base.clone(),
+                            number: found.number,
+                        })
+                        .or_insert(observed);
+                    sooner(
+                        &mut pass.next.deadline,
+                        known.refresh_at(relation.worked_on()).unwrap_or(checked),
+                    );
+                    Some(found.number)
                 }
-                let checked = Instant::now();
-                if found.is_none() {
+                crate::github::BranchPullRequest::Missing => {
                     sooner(&mut pass.next.deadline, checked + BRANCH_MISSING_FOR);
+                    None
                 }
-                let asked = (base, branch);
-                state.failed_branches.remove(&asked);
-                state.branches.insert(
-                    asked,
-                    BranchLookup {
-                        number: found.map(|found| found.number),
-                        checked,
-                    },
-                );
-            }
-            Lookup::PullRequest(key) => record(
-                &mut state,
-                key,
-                found,
-                &reading,
-                read,
-                relation.worked_on(),
-                &mut pass.next,
-            ),
+                crate::github::BranchPullRequest::Unanswered => {
+                    if failure.is_none() && !cancellation.is_cancelled() {
+                        unanswered_branch(&mut state, asked);
+                    }
+                    continue;
+                }
+            };
+            state.succeeded();
+            state.branches.insert(
+                asked,
+                BranchLookup {
+                    number,
+                    checked,
+                    failures: 0,
+                },
+            );
         }
-        false
+        drop(state);
+        let Some(error) = failure else {
+            return false;
+        };
+        pass.failed(self, repository, &error, |state| {
+            for ((_, _, branch), answer) in branches.iter().zip(&answers) {
+                if matches!(answer, crate::github::BranchPullRequest::Unanswered) {
+                    unanswered_branch(state, (base.clone(), branch.clone()));
+                }
+            }
+        })
     }
 }
 
@@ -2101,6 +2122,17 @@ fn unanswered(state: &mut State, key: PullRequestKeyOrd) {
     entry.failures = entry.failures.saturating_add(1);
 }
 
+/// As [`unanswered`], for a branch.
+fn unanswered_branch(state: &mut State, asked: (RepoKeyOrd, String)) {
+    let entry = state.branches.entry(asked).or_insert(BranchLookup {
+        number: None,
+        checked: Instant::now(),
+        failures: 0,
+    });
+    entry.checked = Instant::now();
+    entry.failures = entry.failures.saturating_add(1);
+}
+
 /// One pass's requests: the hosts whose quota is spent, and how many reads
 /// it has made of [`LOOKUPS_PER_PASS`].
 #[derive(Default)]
@@ -2108,15 +2140,13 @@ struct Pass {
     checked_hosts: BTreeSet<String>,
     limited: BTreeMap<String, polling::RateLimit>,
     reads: usize,
-    /// How many of `reads` the lists have been told of.
-    published: usize,
     next: NextPass,
 }
 
 impl Pass {
-    /// Whether another read of `repository` may run in this pass, leaving
-    /// `kept` reads for others, and counts it when it may.
-    fn admits(&mut self, repository: &GitHubRepoKey, kept: usize) -> bool {
+    /// Whether another read of `repository` may run in this pass, and counts
+    /// it when it may.
+    fn admits(&mut self, repository: &GitHubRepoKey) -> bool {
         let authority = repository.authority();
         // A transport worker binds the credential context. Use its
         // published budget here without reading the credentials for a
@@ -2129,21 +2159,12 @@ impl Pass {
         if self.limited.contains_key(&authority) {
             return false;
         }
-        if self.reads + kept >= LOOKUPS_PER_PASS {
+        if self.reads >= LOOKUPS_PER_PASS {
             sooner(&mut self.next.deadline, Instant::now() + TICK);
             return false;
         }
         self.reads += 1;
         true
-    }
-
-    /// Has the lists sent again when a read was made since they last were,
-    /// so each answer shows as it arrives.
-    fn publish(&mut self, work: &Handle) {
-        if self.published != self.reads {
-            self.published = self.reads;
-            work.0.conversations.signal.notify();
-        }
     }
 
     /// Takes a read's failure, and reports whether it ends the pass. A
@@ -2185,13 +2206,16 @@ impl Pass {
         // A spent quota is said once, not each time nothing can be asked.
         let changed = {
             let mut state = work.conversations();
-            let error = limited.or_else(|| {
-                let failed = state.failed_branches.values().next()?;
-                Some(failed.error.clone())
-            });
-            let changed = state.forge_error != error;
-            state.forge_error = error;
-            changed
+            // No row says that a branch went unanswered, so what failed stands
+            // until each is.
+            let unanswered = state.branches.values().any(|lookup| lookup.failures > 0);
+            if limited.is_none() && unanswered {
+                false
+            } else {
+                let changed = state.forge_error != limited;
+                state.forge_error = limited;
+                changed
+            }
         };
         if changed {
             work.0.conversations.signal.notify();
@@ -2257,13 +2281,21 @@ enum Lookup {
     },
 }
 
-impl Lookup {
-    fn repository(&self) -> GitHubRepoKey {
-        match self {
-            Self::PullRequest(key) => (&key.repository).into(),
-            Self::Branch { base, .. } => base.into(),
-        }
-    }
+/// A request that answers many lookups in one repository.
+struct Request {
+    repository: RepoKeyOrd,
+    /// Whether each of its lookups failed when last asked.
+    failed: bool,
+    asked: Asked,
+}
+
+/// What a request asks.
+enum Asked {
+    /// What each number is, with the checks of a pull request, which shows
+    /// them, or only what they come to.
+    Numbers { checks: bool, numbers: Vec<u64> },
+    /// Which pull request each head repository's branch opens.
+    Branches(Vec<(Relation, GitHubRepoKey, String)>),
 }
 
 /// What a pull request's row shows beyond its state: the lines it changes
@@ -2377,23 +2409,6 @@ fn finished_at(found: &crate::github::PullRequest) -> Option<u64> {
     u64::try_from(at.as_millisecond()).ok()
 }
 
-/// GitHub answered that this number names no pull request: an issue, or
-/// nothing at all. Neither changes soon.
-/// GitHub answered about this one pull request or branch: it is not one,
-/// its repository does not exist or is hidden, or several match. Unlike a
-/// failure to reach GitHub, this says nothing about any other lookup.
-fn answered(error: &GitHubError) -> bool {
-    let text = match error {
-        GitHubError::Process(failure) => String::from_utf8_lossy(&failure.stderr).into_owned(),
-        GitHubError::InvalidResponse { source, .. } => return answered(source),
-        GitHubError::Inspection(_) | GitHubError::Validation(_) => return true,
-        error => error.to_string(),
-    };
-    text.contains("Could not resolve to a PullRequest")
-        || text.contains("Could not resolve to a Repository")
-        || text.contains("no pull requests found")
-}
-
 /// A conversation's references, worked-on first, strongest first, then most
 /// recent.
 fn ranked(watched: &Watched) -> impl Iterator<Item = (&Reference, &Aggregate)> + '_ {
@@ -2451,13 +2466,20 @@ fn resolve_using<'a>(
                 repository: base.into(),
                 number: *number,
             }),
-            Some(BranchLookup { checked, .. }) if checked.elapsed() < BRANCH_MISSING_FOR => {
+            Some(BranchLookup {
+                checked,
+                failures: 0,
+                ..
+            }) if checked.elapsed() < BRANCH_MISSING_FOR => {
                 Resolved::Deferred(*checked + BRANCH_MISSING_FOR)
             }
-            _ => Resolved::Branch {
+            lookup => Resolved::Branch {
                 base: base.clone(),
                 head: head.unwrap_or(base).clone(),
                 branch: name.to_owned(),
+                again: lookup
+                    .filter(|lookup| lookup.failures > 0)
+                    .map(|lookup| lookup.checked + backoff(lookup.failures)),
             },
         }
     };

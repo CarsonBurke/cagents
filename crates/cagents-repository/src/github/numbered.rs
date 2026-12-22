@@ -2,17 +2,21 @@
 //!
 //! A conversation names pull requests and issues by number far more often
 //! than any listing shows them, and GitHub numbers both together, so `#N`
-//! may be either. `gh pr view` reads one pull request at a time, with its
-//! checks' connection, at several points and a process each. Here each number
-//! is an aliased `issueOrPullRequest(number:)` object of scalar fields, which
-//! GitHub prices by the connections a query pages through, so a batch costs
-//! one point and one process whichever each number turns out to be.
-use super::branch_heads::{BRANCH_HEAD_FIELDS, decode_branch_pull_request};
+//! may be either. `gh pr view` reads one pull request at a time, at several
+//! points and a process each. Here each number is an aliased
+//! `issueOrPullRequest(number:)` object. GitHub prices a query by the
+//! connections it pages through, so a batch costs one point and one process
+//! whichever each number turns out to be, also when it lists the checks of
+//! each pull request, one connection apiece.
+use super::branch_heads::{HEAD_CHECKS, ROW_FIELDS, decode_branch_pull_request};
 use super::*;
 use std::collections::HashSet;
 
 /// Numbers asked about per request, as many as a branch batch.
 pub const PULL_REQUEST_NUMBER_BATCH: usize = super::BRANCH_HEAD_BATCH;
+/// Numbers asked about per request that lists checks, which GitHub computes
+/// per pull request and takes far longer over.
+pub const PULL_REQUEST_CHECKS_BATCH: usize = 10;
 
 /// What an issue's reference shows: no connection, so it adds no cost.
 const ISSUE_FIELDS: &str = "number title state stateReason url updatedAt author{login}";
@@ -144,6 +148,30 @@ impl<E: ProcessExecutor> GitHubService<E> {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> (Vec<Numbered>, Option<GitHubError>) {
+        self.read_numbered(repository, numbers, false, timeout, cancellation)
+    }
+
+    /// As [`Self::view_numbered`], with every check of each pull request and
+    /// one request per [`PULL_REQUEST_CHECKS_BATCH`] numbers. It always asks
+    /// GitHub: a shared answer may be from a read that listed no checks.
+    pub fn view_numbered_with_checks(
+        &self,
+        repository: &GitHubRepoKey,
+        numbers: &[u64],
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> (Vec<Numbered>, Option<GitHubError>) {
+        self.read_numbered(repository, numbers, true, timeout, cancellation)
+    }
+
+    fn read_numbered(
+        &self,
+        repository: &GitHubRepoKey,
+        numbers: &[u64],
+        checks: bool,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> (Vec<Numbered>, Option<GitHubError>) {
         let mut answers = numbers
             .iter()
             .map(|&number| {
@@ -165,14 +193,17 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 ))
             })
             .flatten();
-        let disk_keys = shared_ctx.as_ref().map(|(_, credential)| {
-            askable_indices
-                .iter()
-                .map(|&index| {
-                    repo_cache::numbered_fingerprint(credential, repository, numbers[index])
-                })
-                .collect::<Vec<_>>()
-        });
+        let disk_keys = shared_ctx
+            .as_ref()
+            .filter(|_| !checks)
+            .map(|(_, credential)| {
+                askable_indices
+                    .iter()
+                    .map(|&index| {
+                        repo_cache::numbered_fingerprint(credential, repository, numbers[index])
+                    })
+                    .collect::<Vec<_>>()
+            });
         let mut asked = Vec::with_capacity(askable_indices.len());
         if let (Some((root, _)), Some(keys)) = (&shared_ctx, &disk_keys) {
             let cached = repo_cache::lookup_numbered_batch(root, keys, polling::now());
@@ -196,7 +227,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let mut failure = None;
         let mut updates = Vec::new();
         let mut discovered_prs = Vec::new();
-        for batch in asked.chunks(PULL_REQUEST_NUMBER_BATCH) {
+        let batch = if checks {
+            PULL_REQUEST_CHECKS_BATCH
+        } else {
+            PULL_REQUEST_NUMBER_BATCH
+        };
+        for batch in asked.chunks(batch) {
             if cancellation.is_cancelled() {
                 break;
             }
@@ -204,7 +240,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .iter()
                 .map(|&index| numbers[index])
                 .collect::<Vec<_>>();
-            match self.numbered_batch(repository, &batch_numbers, timeout, cancellation) {
+            match self.numbered_batch(repository, &batch_numbers, checks, timeout, cancellation) {
                 Ok(found) => {
                     let recorded_at = polling::now();
                     for (&index, answer) in batch.iter().zip(found) {
@@ -270,6 +306,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         &self,
         repository: &GitHubRepoKey,
         numbers: &[u64],
+        checks: bool,
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<Vec<Numbered>, GitHubError> {
@@ -288,9 +325,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
         // and `null` in the data, not a failed batch. So is a
         // repository that doesn't exist or isn't visible, as an agent's
         // placeholder `owner/repo#5` names: every number in it names none.
-        let data = self.graphql_allowing_not_found(
+        let mut data = self.graphql_allowing_not_found(
             repository,
-            &numbered_query(numbers.len()),
+            &numbered_query(numbers.len(), checks),
             variables,
             cancellation,
             GraphQlRead {
@@ -298,31 +335,56 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 timeout: Some(timeout),
             },
         )?;
-        let Some(found) = data.get("repository").filter(|found| !found.is_null()) else {
+        let Some(found) = data.get_mut("repository").filter(|found| !found.is_null()) else {
             return Ok(numbers.iter().map(|_| Numbered::Missing).collect());
         };
         Ok(names
             .iter()
             .zip(numbers)
-            .map(|(name, &number)| match found.get(name) {
-                Some(serde_json::Value::Null) => Numbered::Missing,
-                Some(node) => decode_numbered(node, repository, number),
-                None => Numbered::Unanswered,
+            .map(|(name, &number)| {
+                match found.get_mut(name).map(serde_json::Value::take) {
+                    Some(serde_json::Value::Null) => Numbered::Missing,
+                    Some(mut node) => {
+                        // Checks past the first page that can't be read still
+                        // count toward the rollup's own state.
+                        if checks
+                            && let Err(error) =
+                                self.read_more_checks(repository, &mut node, cancellation)
+                        {
+                            tracing::debug!(target: "cagents::github::numbered", %error, number, "further checks could not be read");
+                        }
+                        decode_numbered(node, repository, number, checks)
+                    }
+                    None => Numbered::Unanswered,
+                }
             })
             .collect())
     }
 }
 
 /// One alias's answer, which must be of the number asked.
-fn decode_numbered(node: &serde_json::Value, repository: &GitHubRepoKey, number: u64) -> Numbered {
+fn decode_numbered(
+    mut node: serde_json::Value,
+    repository: &GitHubRepoKey,
+    number: u64,
+    checks: bool,
+) -> Numbered {
     match node.get("__typename").and_then(serde_json::Value::as_str) {
-        Some("PullRequest") => match decode_branch_pull_request(node.clone(), repository) {
-            Ok(found) if found.number == number => Numbered::PullRequest(Box::new(found)),
-            _ => Numbered::Unanswered,
-        },
+        Some("PullRequest") => {
+            let found = if checks {
+                super::authored::list_checks(&mut node);
+                decode_browser_pull_request(node, repository)
+            } else {
+                decode_branch_pull_request(node, repository)
+            };
+            match found {
+                Ok(found) if found.number == number => Numbered::PullRequest(Box::new(found)),
+                _ => Numbered::Unanswered,
+            }
+        }
         // An issue is no pull request, whatever else it says; one whose
         // state this can't read is left unlabelled rather than asked again.
-        Some("Issue") => Issue::decode(node)
+        Some("Issue") => Issue::decode(&node)
             .filter(|found| found.number == number)
             .map_or(Numbered::Missing, |found| Numbered::Issue(Box::new(found))),
         _ => Numbered::Unanswered,
@@ -335,14 +397,19 @@ fn askable(number: u64) -> bool {
 }
 
 /// One aliased `issueOrPullRequest` object per number, each named by a
-/// variable.
-fn numbered_query(numbers: usize) -> String {
+/// variable, with each pull request's checks or only what they come to.
+fn numbered_query(numbers: usize, checks: bool) -> String {
+    let checks = if checks {
+        super::authored::REVIEW
+    } else {
+        HEAD_CHECKS
+    };
     let mut parameters = String::new();
     let mut objects = String::new();
     for index in 0..numbers {
         parameters.push_str(&format!(",$p{index}:Int!"));
         objects.push_str(&format!(
-            " p{index}:issueOrPullRequest(number:$p{index}){{__typename ...on PullRequest{{{BRANCH_HEAD_FIELDS}}} ...on Issue{{{ISSUE_FIELDS}}}}}"
+            " p{index}:issueOrPullRequest(number:$p{index}){{__typename ...on PullRequest{{{ROW_FIELDS} {checks}}} ...on Issue{{{ISSUE_FIELDS}}}}}"
         ));
     }
     format!(
@@ -520,6 +587,48 @@ mod tests {
             }
         }
         assert_eq!(queries[2].matches(":issueOrPullRequest(").count(), 20);
+    }
+
+    #[test]
+    fn a_batch_that_lists_checks_lists_every_check_of_ten_pull_requests() {
+        let mut pulls = (1..=11)
+            .map(|number| {
+                let mut pull = pull_request(number, "OPEN");
+                pull.as_object_mut().unwrap().remove("headRef");
+                pull["commits"] = serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {
+                    "state": "FAILURE",
+                    "contexts": {"totalCount": 2, "pageInfo": {"hasNextPage": false}, "nodes": [
+                        {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED",
+                         "conclusion": "FAILURE",
+                         "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}}},
+                        {"__typename": "StatusContext", "context": "deploy", "state": "SUCCESS"},
+                    ]},
+                }}}]});
+                pull
+            })
+            .collect::<Vec<_>>();
+        pulls.push(issue(12, "OPEN", None));
+        let forge = forge(pulls, false);
+        let service = GitHubService::new("gh", forge.clone());
+        let numbers = (1..=12).collect::<Vec<_>>();
+        let (answers, failure) = service.view_numbered_with_checks(
+            &repository(),
+            &numbers,
+            TIMEOUT,
+            &CancellationToken::new(),
+        );
+        assert!(failure.is_none(), "{failure:?}");
+        for answer in &answers[..11] {
+            let Numbered::PullRequest(found) = answer else {
+                panic!("{answer:?}");
+            };
+            let checks = found.check_summaries();
+            assert_eq!(checks.len(), 2, "{checks:?}");
+            assert_eq!(checks[0].state.0, "FAILURE");
+        }
+        assert!(matches!(&answers[11], Numbered::Issue(issue) if issue.number == 12));
+        // Before, each was its own `gh pr view`.
+        assert_eq!(forge.queries.lock().unwrap().len(), 2);
     }
 
     #[test]
