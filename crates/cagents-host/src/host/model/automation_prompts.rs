@@ -158,6 +158,17 @@ pub(crate) struct Legacy {
     pub(crate) settled: Vec<Settled>,
 }
 
+/// Whether the automation `id` is started by permission prompts.
+pub(super) fn answers_prompts(db: &rusqlite::Connection, id: Uuid) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM automations
+         WHERE id = ?1 AND json_type(record, '$.definition.permission_prompt') IS NOT NULL)",
+        [id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
 fn encode(value: &impl serde::Serialize) -> Result<String, String> {
     serde_json::to_string(value).map_err(|error| error.to_string())
 }

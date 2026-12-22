@@ -42,7 +42,11 @@ pub struct Status {
     /// those left for them or whose run failed, and those already
     /// waiting when the automation was turned on. Kept for a day after each
     /// was last seen.
-    pub left: Vec<Left>,
+    pub left: Vec<PromptRef>,
+    /// The prompts a run is deciding now. One an automation covers that is
+    /// in neither list waits for its next run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deciding: Vec<PromptRef>,
 }
 
 /// The automation that answers one session's prompts.
@@ -57,9 +61,9 @@ pub struct Coverage {
     pub on: bool,
 }
 
-/// A prompt no automation will answer.
+/// A prompt waiting in a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Left {
+pub struct PromptRef {
     pub session: TerminalId,
     pub request_id: String,
 }
@@ -74,11 +78,20 @@ impl Status {
 
     /// The IDs of `session`'s prompts that no automation will answer.
     pub fn left_in(&self, session: TerminalId) -> impl Iterator<Item = &str> {
-        self.left
-            .iter()
-            .filter(move |left| left.session == session)
-            .map(|left| left.request_id.as_str())
+        requests_in(&self.left, session)
     }
+
+    /// The IDs of `session`'s prompts that a run is deciding now.
+    pub fn deciding_in(&self, session: TerminalId) -> impl Iterator<Item = &str> {
+        requests_in(&self.deciding, session)
+    }
+}
+
+fn requests_in(prompts: &[PromptRef], session: TerminalId) -> impl Iterator<Item = &str> {
+    prompts
+        .iter()
+        .filter(move |prompt| prompt.session == session)
+        .map(|prompt| prompt.request_id.as_str())
 }
 
 /// What an automation did about one prompt.

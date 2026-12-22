@@ -49,7 +49,7 @@ impl Cagents {
             CardRuntime::Chat(runtime) => Some((runtime.session.id, runtime.waiting_requests())),
             _ => None,
         });
-        if !self.prompt_answering.deciding(waiting) {
+        if !self.prompt_answering.undecided(waiting) {
             return Subscription::none();
         }
         cosmic::iced::time::every(REFRESH).map(|_| Message::PromptAnswering(Action::Refresh))

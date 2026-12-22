@@ -35,7 +35,7 @@ use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
     automations::{
         Firing, PromptScope, Request, Response,
-        prompts::{self as shared, Coverage, Decision, Left, Outcome, Status},
+        prompts::{self as shared, Coverage, Decision, Outcome, PromptRef, Status},
     },
     chat,
     host::{
@@ -69,11 +69,15 @@ const LOST: &str = "The automation's run could not be read";
 const TAKEN_OVER: &str = "You took over the automation's session";
 
 pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
+    if host.services().automations().is_none() {
+        return Err("automations are not running, so none could decide them".into());
+    }
     let handle = Handle(Arc::new(Inner {
         host: Arc::downgrade(host),
         watching: AtomicBool::new(true),
         wake: Wake::default(),
         work: Mutex::default(),
+        deciding: Mutex::default(),
     }));
     let owner = handle.clone();
     let thread = std::thread::Builder::new()
@@ -132,6 +136,9 @@ struct Inner {
     watching: AtomicBool,
     wake: Wake,
     work: Mutex<Work>,
+    /// The prompts runs were deciding at the last look, for a reader that
+    /// must not wait behind `work`, which is held while a run starts.
+    deciding: Mutex<Vec<PromptRef>>,
 }
 
 #[derive(Default)]
@@ -267,6 +274,10 @@ impl Handle {
         self.0.work.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn deciding(&self) -> std::sync::MutexGuard<'_, Vec<PromptRef>> {
+        self.0.deciding.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn run(&self) {
         let restored = now().and_then(|now| {
             let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
@@ -309,6 +320,8 @@ impl Handle {
                 }
             };
             drop(host);
+            let deciding = self.work().ledger.deciding();
+            *self.deciding() = deciding;
             if !self.0.wake.wait(observed, next) {
                 return;
             }
@@ -1026,6 +1039,13 @@ pub(in crate::host) fn process(host: &SharedHost, request: Request) -> Result<Re
 /// none will.
 fn status(host: &SharedHost, registry: &agent_execution::SharedRegistry) -> Result<Status, String> {
     let now = now()?;
+    let answering = handle(host);
+    // Never started, so no prompt will be decided however the automations
+    // are set. One still reopening the workspace is about to start it.
+    if answering.is_none() && !crate::host::workspace_reopening(host) {
+        return Ok(Status::default());
+    }
+    let deciding = answering.map_or_else(Vec::new, |handle| handle.deciding().clone());
     let live: Vec<(TerminalId, std::path::PathBuf)> = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1069,6 +1089,7 @@ fn status(host: &SharedHost, registry: &agent_execution::SharedRegistry) -> Resu
     Ok(Status {
         sessions,
         left: still_shown(host, settled),
+        deciding,
     })
 }
 
@@ -1177,7 +1198,7 @@ fn keep_settled(
 fn still_shown(
     host: &SharedHost,
     settled: Vec<crate::host::model::automation_prompts::Settled>,
-) -> Vec<Left> {
+) -> Vec<PromptRef> {
     let mut sessions: BTreeMap<TerminalId, Vec<chat::Request>> = BTreeMap::new();
     for prompt in settled {
         sessions
@@ -1202,7 +1223,7 @@ fn still_shown(
                 .unwrap_or_default()
                 .into_iter()
                 .filter(move |request| shown.contains(request))
-                .map(move |request| Left {
+                .map(move |request| PromptRef {
                     session,
                     request_id: request.id,
                 })

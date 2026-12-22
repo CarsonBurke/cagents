@@ -426,6 +426,53 @@ fn a_scheduled_firing_waiting_for_a_slot_keeps_its_schedule_and_skips_what_overl
     ));
 }
 
+/// The agents that hold every slot may be the ones stopped on the prompts the
+/// run would decide, so it can't wait for one of them.
+#[test]
+fn a_run_answering_prompts_starts_though_others_hold_every_slot() {
+    use crate::automations::{PromptScope, Trigger, When};
+    let (mut registry, _directory, mut definition) = fixture();
+    slot_wait_hold(&mut registry, &definition);
+    let scheduled = registry
+        .create_automation(definition.clone(), 100, test_identity())
+        .unwrap();
+    definition.when = When::PermissionPrompt {
+        scope: PromptScope::Everywhere,
+    };
+    let answering = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let mut claim = |now_ms| {
+        registry
+            .claim_automation(
+                answering.id,
+                answering.execution_revision,
+                None,
+                Trigger::PermissionPrompts {
+                    request: Uuid::new_v4(),
+                    prompts: 1,
+                },
+                None,
+                false,
+                Some("## Prompt P1"),
+                now_ms,
+            )
+            .unwrap()
+    };
+    assert!(claim(200).accepted.is_some());
+    // Still one run of its own at a time.
+    assert_eq!(
+        claim(210).firing.skip,
+        Some(crate::automations::SkipReason::Overlap)
+    );
+    // Any other automation waits.
+    assert!(
+        slot_wait_claim(&mut registry, scheduled.id, 220)
+            .firing
+            .awaits_agent_slot()
+    );
+}
+
 #[test]
 fn a_waiting_firing_says_which_limit_it_waits_on() {
     use crate::agent_execution::concurrency::{LimitReached, Scope};

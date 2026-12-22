@@ -1026,7 +1026,7 @@ ended and its prompts are tried once more, then left for you. Prompts still
 undecided when cagents restarts are decided afterwards. Each decision appears in the
 session's transcript, such as "Approved by Permission reviewer: …", and under
 **Decisions** on the automation's page, where selecting one opens its
-session. A waiting prompt says whether an automation is still deciding it or has
+session. A waiting prompt says whether an automation is deciding it, will decide it or has
 left it for you, and offers **Turn off for this session**, which holds for the
 sessions that resume it; the session's permissions menu has the same switch.
 Only you can change these settings; an agent's request is refused.

@@ -11,7 +11,11 @@ use std::collections::BTreeMap;
 
 use uuid::Uuid;
 
-use crate::{automations::prompts::MAX_PROMPTS_PER_TURN, chat, model::TerminalId};
+use crate::{
+    automations::prompts::{MAX_PROMPTS_PER_TURN, PromptRef},
+    chat,
+    model::TerminalId,
+};
 
 /// A prompt, by the session it stopped and its provider's request ID.
 pub(super) type Key = (TerminalId, String);
@@ -315,6 +319,18 @@ impl Ledger {
             self.settled.insert(key.clone(), (request.clone(), now_ms));
         }
         (turn, settled)
+    }
+
+    /// Every prompt a turn is deciding now.
+    pub(super) fn deciding(&self) -> Vec<PromptRef> {
+        self.prompts
+            .iter()
+            .filter(|(_, tracked)| tracked.reviewing)
+            .map(|((session, request), _)| PromptRef {
+                session: *session,
+                request_id: request.clone(),
+            })
+            .collect()
     }
 
     /// Whether anything is waiting on a decision.

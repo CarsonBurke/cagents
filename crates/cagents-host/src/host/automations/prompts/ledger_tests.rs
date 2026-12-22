@@ -103,11 +103,16 @@ fn a_prompt_waits_as_long_as_its_decision_takes() {
     let mut ledger = Ledger::default();
     ledger.observe(to_a([(session, first.clone())]), none(), 0);
     let turn = start(&mut ledger, A);
+    let deciding = [PromptRef {
+        session,
+        request_id: "r1".into(),
+    }];
     // An hour on, the first is still being decided and one behind it waits.
     let later = 60 * 60 * 1000;
     let shown = || to_a([(session, first.clone()), (session, second.clone())]);
     assert!(ledger.observe(shown(), none(), 1_000).is_empty());
     assert!(ledger.observe(shown(), none(), later).is_empty());
+    assert_eq!(ledger.deciding(), deciding);
     assert!(ledger.turn_is_live(A));
     ledger.end_turn(A);
     let (_, key, expected) = &turn.prompts[0];
