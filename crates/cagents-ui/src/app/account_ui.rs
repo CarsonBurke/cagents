@@ -1267,7 +1267,18 @@ struct AccountState {
     /// This window's explicit re-login intent lasts through its terminal,
     /// including browser handoffs that outlive the usual polling grace.
     sign_in_terminal: Option<TerminalId>,
+    confirmed: LoginConfirmed,
     reset: resets::State,
+}
+
+/// How often this window has read an account as signed in, for conversations
+/// to tell a reading made since their sign-in failed from an older one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::app) struct LoginConfirmed {
+    /// Readings that found it signed in.
+    pub(in crate::app) readings: u64,
+    /// Those that followed a sign-in, or a reading that found it signed out.
+    pub(in crate::app) sign_ins: u64,
 }
 
 enum QueuedProbes {
@@ -1303,6 +1314,7 @@ impl AccountState {
             limit_wake: None,
             next_limit_wake: 0,
             sign_in_terminal: None,
+            confirmed: LoginConfirmed::default(),
             reset: resets::State::default(),
         }
     }
@@ -1314,6 +1326,13 @@ impl AccountState {
 
     fn usage(&self) -> &Usage {
         self.probe.usage()
+    }
+
+    fn login_confirmed(&self) -> bool {
+        let usage = self.usage();
+        usage.snapshot.as_ref().is_some_and(|snapshot| {
+            crate::account::probe::confirms_login(usage.identity.as_ref(), snapshot.status)
+        })
     }
 
     fn schedule(&self) -> &Schedule {

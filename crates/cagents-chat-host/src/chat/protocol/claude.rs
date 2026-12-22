@@ -3526,9 +3526,9 @@ mod blocked_calls;
 mod events;
 mod history;
 mod history_branches;
-mod login;
 #[cfg(test)]
 mod history_tests;
+mod login;
 mod narration;
 mod oversized_result;
 mod plan;

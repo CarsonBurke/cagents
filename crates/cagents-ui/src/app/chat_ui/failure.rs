@@ -308,9 +308,7 @@ impl Exchanges {
             let place = match exchanges.places.get(scope) {
                 Some(place) => *place,
                 None => {
-                    exchanges
-                        .places
-                        .insert(scope.clone(), exchanges.list.len());
+                    exchanges.places.insert(scope.clone(), exchanges.list.len());
                     exchanges.list.push(Exchange {
                         scope: scope.clone(),
                         first: exchanges.list.len(),
@@ -386,9 +384,9 @@ impl Exchanges {
 
     /// The scope failures in `scope` are kept under.
     fn shared<'a>(&'a self, scope: &'a str) -> &'a str {
-        self.places.get(scope).map_or(scope, |place| {
-            &self.list[self.list[*place].first].scope
-        })
+        self.places
+            .get(scope)
+            .map_or(scope, |place| &self.list[self.list[*place].first].scope)
     }
 
     /// How many attempts `incident` gathered, and the item that reported the
@@ -946,6 +944,19 @@ impl State {
             })
             .map(|incident| (incident.key.clone(), None))
             .collect::<Vec<_>>();
+        (!episode.is_empty()).then_some(episode)
+    }
+
+    /// The current failure signing in again would mend.
+    fn active_sign_in(&self) -> Option<LimitEpisode> {
+        let episode: LimitEpisode = self
+            .incidents
+            .iter()
+            .filter(|incident| {
+                incident.kind == Some(FailureKind::Authentication) && incident.current()
+            })
+            .map(|incident| (incident.key.clone(), None))
+            .collect();
         (!episode.is_empty()).then_some(episode)
     }
 
@@ -1674,15 +1685,24 @@ impl Runtime {
     }
 
     /// Asks for the account to be read again when the conversation newly
-    /// reports something the account's chip should show: a usage limit, or
-    /// for an ACP provider, a sign-in it needs or an allowance it lacks.
+    /// reports something the account's chip should show: a usage limit, a
+    /// sign-in it needs or, for an ACP provider, an allowance it lacks.
     pub(super) fn observe_visible_limit(&mut self) {
         if !self.visible.load(Ordering::Relaxed) {
             return;
         }
         let provider = self.session.launch.provider;
         let episode = if matches!(provider, Provider::Claude | Provider::Codex) {
-            self.failure_ui.active_limit_episode()
+            // A failed sign-in is read again too: the account's row says so,
+            // and the conversation recovers by itself if it already works.
+            let episode: LimitEpisode = self
+                .failure_ui
+                .active_limit_episode()
+                .into_iter()
+                .chain(self.auth_error().and(self.failure_ui.active_sign_in()))
+                .flatten()
+                .collect();
+            (!episode.is_empty()).then_some(episode)
         } else if provider.speaks_acp() {
             let attention = self.failure_ui.active_account_attention();
             // Antigravity's chip reads its quota too, which a reached limit

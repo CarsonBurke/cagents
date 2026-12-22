@@ -436,6 +436,51 @@ impl<Editor> History<Editor> {
     }
 }
 
+/// The last message the reader sent, as the composer would send it again.
+/// `None` when the conversation no longer has all of it, such as a document
+/// kept only by its title: what is left would be another message.
+pub fn last_sent(provider: Provider, items: &[Arc<chat::Item>]) -> Option<Prompt> {
+    let typed = |item: &chat::Item| {
+        item.role == chat::Role::User && !matches!(item.content, ItemContent::Delivery { .. })
+    };
+    let last = items.iter().rposition(|item| typed(item))?;
+    let key = |item: &chat::Item| message_key(provider, &item.id).map(str::to_owned);
+    let carrier = key(&items[last]);
+    let first = items[..last]
+        .iter()
+        .rposition(|item| carrier.is_none() || !typed(item) || key(item) != carrier)
+        .map_or(0, |before| before + 1);
+    let mut text = None;
+    let mut attachments = Vec::new();
+    for item in &items[first..=last] {
+        match &item.content {
+            ItemContent::Text { text: said, .. } if text.is_none() => text = Some(said.clone()),
+            ItemContent::Image {
+                path, reference, ..
+            } => attachments.push(match reference {
+                Some(reference) if reference.validate().is_ok() => Attachment {
+                    path: path.into(),
+                    reference: Some(reference.clone()),
+                },
+                None if path.starts_with('/') => Attachment::file(path),
+                _ => return None,
+            }),
+            _ => return None,
+        }
+    }
+    let text = match text {
+        Some(text) if !text.trim().is_empty() => text.trim_end_matches('\n').to_owned(),
+        // An image is named in the text it goes with.
+        _ => attachments
+            .iter()
+            .filter_map(|attachment| attachment.reference.as_ref())
+            .map(chat::ImageReference::token)
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    (!text.is_empty() || !attachments.is_empty()).then_some(Prompt { text, attachments })
+}
+
 /// IDs below are constructed by cagents' provider decoders, not image labels
 /// or model prose. Strip only the final canonical block suffix, retaining any
 /// delimiters inside the provider's opaque message identity. This groups

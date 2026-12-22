@@ -3408,6 +3408,7 @@ impl Cagents {
         // mounted visible chats are inspected by this bounded handoff.
         let limit_usage =
             projection_stage!("chat_limit_accounts", self.refresh_chat_limit_accounts());
+        let signed_in = projection_stage!("chat_sign_ins", self.check_signed_in_chats());
         // After everything above that may open, end or close a terminal or
         // change the accounts, so the frame looks the sign-ins up.
         projection_stage!("sign_ins", self.sync_sign_ins());
@@ -3426,6 +3427,7 @@ impl Cagents {
             keyboard,
             preview,
             limit_usage,
+            signed_in,
         ])
     }
 }

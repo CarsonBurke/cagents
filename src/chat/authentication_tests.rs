@@ -106,7 +106,10 @@ fn claude_s_code_names_a_refused_login_in_words_not_seen_before() {
             text,
         ))
     };
-    assert_eq!(coded("Your account needs to sign in once more."), Some(Refused));
+    assert_eq!(
+        coded("Your account needs to sign in once more."),
+        Some(Refused)
+    );
     assert_eq!(coded(""), Some(Refused));
     for text in [
         "The API key in ANTHROPIC_API_KEY was rejected",

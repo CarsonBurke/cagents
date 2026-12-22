@@ -10,7 +10,8 @@ use super::*;
 /// Marks a usage request that checks the login, on the retained copy only.
 pub(super) const CHECKS: &str = "_cagents_login_check";
 
-const STILL_REFUSED: &str = "Claude still can't use this account. Finish signing in, then try again";
+const STILL_REFUSED: &str =
+    "Claude still can't use this account. Finish signing in, then try again";
 const UNCONFIRMED: &str = "Claude couldn't confirm the sign-in just now. Try again in a moment";
 
 #[derive(Default)]
@@ -100,30 +101,30 @@ impl Claude {
             return;
         }
         let failure = string(check, "failure").to_owned();
-        let accepted = crate::account::claude::login_accepted(
-            if string(response, "subtype") == "error" {
+        let accepted =
+            crate::account::claude::login_accepted(if string(response, "subtype") == "error" {
                 Err(string(response, "error"))
             } else {
                 Ok(&response["response"])
-            },
-        );
-        step.events.push(match (accepted, check["reopened"] == true) {
-            (Some(false), true) => Event::Error {
-                message: failure,
-                fatal: false,
-            },
-            (_, true) => return,
-            (Some(true), false) => Event::LoginRecovered { failure },
-            (accepted, false) => Event::LoginVerificationFailed {
-                failure,
-                detail: if accepted.is_some() {
-                    STILL_REFUSED
-                } else {
-                    UNCONFIRMED
-                }
-                .into(),
-            },
-        });
+            });
+        step.events
+            .push(match (accepted, check["reopened"] == true) {
+                (Some(false), true) => Event::Error {
+                    message: failure,
+                    fatal: false,
+                },
+                (_, true) => return,
+                (Some(true), false) => Event::LoginRecovered { failure },
+                (accepted, false) => Event::LoginVerificationFailed {
+                    failure,
+                    detail: if accepted.is_some() {
+                        STILL_REFUSED
+                    } else {
+                        UNCONFIRMED
+                    }
+                    .into(),
+                },
+            });
     }
 }
 
@@ -242,7 +243,9 @@ mod tests {
         adapter.login.resumed();
         let mut asked = Step::default();
         adapter.check_reopened_login(&mut asked);
-        let checked = adapter.receive(answer(&asked, refused_again.clone())).unwrap();
+        let checked = adapter
+            .receive(answer(&asked, refused_again.clone()))
+            .unwrap();
         assert_eq!(errors(&checked), [report()]);
 
         // Not answered plainly, it is left to the next message.
@@ -250,7 +253,10 @@ mod tests {
         let mut asked = Step::default();
         adapter.check_reopened_login(&mut asked);
         let checked = adapter
-            .receive(answer(&asked, json!({"subtype":"error","error":"overloaded"})))
+            .receive(answer(
+                &asked,
+                json!({"subtype":"error","error":"overloaded"}),
+            ))
             .unwrap();
         assert!(checked.events.is_empty());
 

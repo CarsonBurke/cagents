@@ -126,7 +126,10 @@ const KNOWN: &[(&str, ClaudeLogin)] = &[
         "your sign-in was not accepted. run `claude auth login`",
         ClaudeLogin::Refused,
     ),
-    ("invalid api key fix external api key", ClaudeLogin::External),
+    (
+        "invalid api key fix external api key",
+        ClaudeLogin::External,
+    ),
     (
         "oauth access token could not be refreshed:",
         ClaudeLogin::Unrenewed,

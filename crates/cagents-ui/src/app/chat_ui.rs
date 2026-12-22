@@ -220,6 +220,7 @@ mod text_copy;
 mod thumbnails;
 mod tool_text;
 mod turn;
+mod unanswered;
 mod update_held;
 mod update_recovery;
 mod view;
@@ -4209,6 +4210,10 @@ pub(super) struct Runtime {
     usage_limit: Option<crate::agent_execution::directory::UsageLimit>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
+    sign_in_check: Option<auth_recovery::Check>,
+    /// The turn whose refused sign-in was found to work again, after which
+    /// nothing says why its message has no answer.
+    signed_in_turn: Option<u64>,
     /// How the provider addresses this conversation's subagents, as the
     /// daemon last said: what a message card resolves its recipient through.
     agent_addresses: crate::chat::client::AgentAddresses,

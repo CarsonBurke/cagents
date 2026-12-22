@@ -545,6 +545,15 @@ impl<'a> Failure<'a> {
                 limit_name(reached).to_ascii_lowercase(),
                 reset.to_ascii_lowercase()
             )),
+            // Claude words one refused sign-in differently from one request
+            // to the next, and signing in answers them all. Read from the
+            // words alone, which the item it repeats has too.
+            None if super::claude_login::ClaudeLogin::parse(text).is_some_and(|login| {
+                provider == Provider::Claude && login.renewed_by_sign_in()
+            }) =>
+            {
+                Cow::Borrowed("claude:sign-in")
+            }
             // The adapter's report of an error and the item it repeats
             // are one failure.
             None => Cow::Borrowed(text),
