@@ -3270,19 +3270,27 @@ cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares
 one read of the issue per two minutes, after a search that finds its number
 once. If a touched lane is failing, the landing is refused (exit 5), naming the
 lanes, the failing commit and the issue. The lanes, not the issue's state,
-decide: a fix that says "Fixes #N" closes the issue on merge while another lane
-may still fail, and the sentinel clears the list when every lane passes. Until
+decide, and the sentinel clears the list when every lane passes. Until
 that retest, a lane counts as fixed when a commit on `main` after the failing
-one, and in the PR's merge base, links the issue with a closing keyword and
+one, and in the PR's merge base, says it repairs the issue and
 touches that lane; the landing goes ahead with a note.
 
-The landing also goes ahead when the PR description or one of its commits links
-the issue with a GitHub closing keyword outside code (`Fixes #3839`); a link
+The landing also goes ahead when the PR description or one of its commits says,
+outside code, that it repairs the issue (`Repairs #3839`); a line
 only in the description is added to the squash message, so later landings see
 the fix. `--allow-red-main` lands a change that cannot make those failures
 worse. A sentinel that cannot be read, a report last read more than a day ago,
 or no merge base with `main` does not block the landing; the script says so. A
 snapshot kept from an earlier read still applies while a refresh fails.
+
+Only the sentinel closes its issues (this one, **Main Rust build sentinel:
+compilation failure** and **Main Rust build sentinel: watcher error**), once
+`main` passes. A fix that lands may not be enough, and an issue closed early
+says `main` is healthy when nobody has checked. `Fixes #3839` still works as a
+way to say so: the script changes a closing keyword for one of these issues to
+`Repairs` in the squash message and the PR's description, says it did, and
+lands. It reads each issue a PR would close to tell which these are; a PR that
+closes none costs no read.
 
 Per the merge policy, it does not bring the branch up to date with `main`
 merely because `main` moved, and it compiles nothing. When the branch
