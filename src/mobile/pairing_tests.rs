@@ -252,6 +252,30 @@ fn only_a_phone_still_paired_is_renewed() {
 }
 
 #[test]
+fn a_line_that_already_names_its_phone_needs_no_change_to_a_linked_file() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = AuthorizedKeys::in_home(home.path());
+    let key = phone_key();
+    let cli = home.path().join("cagents");
+    fs::write(&cli, "").unwrap();
+    let managed = home.path().join("managed_keys");
+    let manage = || {
+        fs::rename(keys.path(), &managed).unwrap();
+        std::os::unix::fs::symlink(&managed, keys.path()).unwrap();
+    };
+    keys.add_phone(&key, "Pixel 9", &bridge_command(&cli, &key).unwrap())
+        .unwrap();
+    manage();
+    keys.renew_phone(&key, &cli).unwrap();
+    // One that needs a change says so.
+    fs::remove_file(keys.path()).unwrap();
+    let older = format!("{} daemon bridge --mobile", cli.display());
+    keys.add_phone(&key, "Pixel 9", &older).unwrap();
+    manage();
+    assert!(keys.renew_phone(&key, &cli).is_err());
+}
+
+#[test]
 fn renewing_a_phone_keeps_what_was_added_to_its_line_by_hand() {
     let key = phone_key().openssh();
     let older = "/x/cagents daemon bridge --mobile";

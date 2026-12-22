@@ -105,7 +105,7 @@ impl Phone {
         let (end, ended) = mpsc::channel();
         let served = thread::spawn(move || {
             let mut input = BufReader::new(bridge_end);
-            serve(&socket, claim, &mut input, &outbox, move || {
+            serve(&socket, claim, None, &mut input, &outbox, move || {
                 end.send(()).unwrap()
             })
         });

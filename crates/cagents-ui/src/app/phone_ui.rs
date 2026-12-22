@@ -118,6 +118,14 @@ impl Question {
 const ALLOWS: &str = "It will be able to read your conversations, answer approvals, send \
      messages and start agents in your projects, as you. You can remove it here at any time.";
 
+/// Of a phone in `authorized_keys` that nobody allowed, whose name is only
+/// what its line says.
+const NOT_PAIRED_HERE: &str = "It wasn't paired here: its key was added to authorized_keys. \
+     Allow it only if you added it.";
+
+const REPLACED: &str = "Pairing stopped: another request took the place of the phone's. If \
+     you try again, check that the key shown here is the one on your phone.";
+
 /// A pairing that has begun: its one-time key is authorized.
 #[derive(Debug)]
 pub struct Started {
@@ -384,6 +392,24 @@ impl Cagents {
                 if pairing.ending {
                     return Task::none();
                 }
+                // The question is about the phone it shows: one that takes
+                // that phone's place isn't what the person is answering.
+                if let (Progress::Requested(asked), Progress::Requested(now)) =
+                    (&pairing.progress, &progress)
+                    && asked != now
+                {
+                    pairing.ending = true;
+                    self.phone_ui.busy = true;
+                    let started = pairing.started.clone();
+                    return blocking(
+                        move || {
+                            started.session.finish(Outcome::Cancelled)?;
+                            Err(REPLACED.into())
+                        },
+                        Action::Finished,
+                        Err,
+                    );
+                }
                 let arrived = matches!(progress, Progress::Requested(_))
                     && !matches!(pairing.progress, Progress::Requested(_));
                 let over = matches!(
@@ -444,7 +470,7 @@ impl Cagents {
                             .and_then(|cli| pairing::bridge_command(&cli, &request.key))
                             .and_then(|command| {
                                 let phone = request.key.fingerprint();
-                                phones::allow(
+                                phones::pair(
                                     &mut host::daemon()?,
                                     &phone,
                                     &Allowed::asked(),
@@ -566,14 +592,15 @@ impl Cagents {
                             Question::Allow => {
                                 let cli =
                                     pairing::installed_cli().map_err(|error| error.to_string())?;
-                                phones::allow(
+                                phones::allow_paired(
                                     &mut host::daemon()?,
-                                    &phone.key.fingerprint(),
+                                    &keys,
+                                    &phone,
                                     &Allowed::asked(),
-                                    || keys.renew_phone(&phone.key, &cli),
+                                    &cli,
                                 )?;
                                 Ok(Some(format!(
-                                    "{} is allowed. It can connect now.",
+                                    "{} is allowed. Connect to this computer from it again.",
                                     phone.name
                                 )))
                             }
@@ -780,7 +807,7 @@ impl Cagents {
                 widget::column::with_children(vec![
                     design::heading(format!("Allow “{}” to connect?", request.name)).into(),
                     design::body(ALLOWS).into(),
-                    fingerprint_text(format!("Phone key {}", request.key.fingerprint())),
+                    key_to_check(&request.key.fingerprint()),
                     widget::container(actions).align_right(Length::Fill).into(),
                 ])
                 .spacing(space::S)
@@ -1026,8 +1053,15 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
                         })
                         .into(),
                         design::body(ALLOWS).into(),
-                        fingerprint_text(format!("Phone key {fingerprint}")),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(
+                        allowed
+                            .is_none()
+                            .then(|| design::body(NOT_PAIRED_HERE).into()),
+                    )
+                    .chain([fingerprint_text(format!("Phone key {fingerprint}"))])
+                    .collect(),
                     crate::ui_controls::button::primary("Allow"),
                 ),
             };
@@ -1126,6 +1160,17 @@ fn fingerprint_text(text: String) -> Element<'static, Message> {
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
         .into()
+}
+
+/// The key of the phone that asks to pair, for the person to compare with
+/// the phone's own screen: its name can be anyone's.
+fn key_to_check(fingerprint: &str) -> Element<'static, Message> {
+    widget::column::with_children(vec![
+        design::body("Check that your phone shows this key:").into(),
+        fingerprint_text(fingerprint.to_owned()),
+    ])
+    .spacing(space::XXS)
+    .into()
 }
 
 /// The start of a fingerprint, enough to tell two keys apart.
@@ -1440,6 +1485,45 @@ mod tests {
         assert!(!app.phone_popover_open());
         assert_eq!(app.phone_ui.asking, None);
         assert_eq!(app.phone_ui.details, None);
+    }
+
+    /// Allowing answers for the phone the question showed, so a request that
+    /// takes its place ends the pairing instead of changing the question.
+    #[test]
+    fn a_request_that_replaces_the_one_asked_about_ends_the_pairing() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let request = |seed: u8| {
+            Progress::Requested(pairing::Request {
+                key: pairing::PublicKey::ed25519(&[seed; 32]),
+                name: "Pixel 9".into(),
+            })
+        };
+        let session = pairing::Pairing::start(
+            AuthorizedKeys::in_home(home.path()),
+            std::path::Path::new("/x/cagents"),
+            home.path(),
+            SystemTime::now(),
+        )
+        .unwrap();
+        app.phone_ui.pairing = Some(Pairing {
+            started: Arc::new(Started {
+                session,
+                code: None,
+            }),
+            progress: Progress::Waiting,
+            ending: false,
+        });
+        drop(app.update_phone(Action::Progressed(request(1))));
+        drop(app.update_phone(Action::Progressed(request(1))));
+        assert!(!app.phone_ui.pairing.as_ref().unwrap().ending);
+
+        drop(app.update_phone(Action::Progressed(request(2))));
+        let pairing = app.phone_ui.pairing.as_ref().unwrap();
+        assert!(pairing.ending);
+        assert_eq!(pairing.progress, request(1));
+        assert_eq!(app.update_phone(Action::Allow).units(), 0);
+        assert_eq!(app.phone_ui.joining, None);
     }
 
     /// Each question takes the keyboard to its answer, and gives it back to

@@ -15,23 +15,44 @@ use serde::{Serialize, de::DeserializeOwned};
 /// More than any record this daemon keeps this way.
 const MAX_BYTES: u64 = 256 * 1024;
 
+/// Why a record that is there wasn't loaded.
+pub(super) enum LoadError {
+    /// The file couldn't be read, which may pass.
+    Unread(String),
+    /// What it holds isn't the record, and never will be.
+    Damaged(String),
+}
+
+impl From<LoadError> for String {
+    fn from(error: LoadError) -> Self {
+        match error {
+            LoadError::Unread(error) | LoadError::Damaged(error) => error,
+        }
+    }
+}
+
 /// The record at `path`, or `None` when there is no file.
-pub(super) fn load<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+pub(super) fn load<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, LoadError> {
+    let unread =
+        |error: io::Error| LoadError::Unread(format!("could not read {}: {error}", path.display()));
     let file = match crate::secure_file::open_existing_private_file_readonly(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("could not read {}: {error}", path.display())),
+        Err(error) => return Err(unread(error)),
     };
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        .map_err(unread)?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err(format!("{} is larger than it can be", path.display()));
+        return Err(LoadError::Damaged(format!(
+            "{} is larger than it can be",
+            path.display()
+        )));
     }
     serde_json::from_slice(&bytes)
         .map(Some)
-        .map_err(|error| format!("{} is not readable: {error}", path.display()))
+        .map_err(|error| LoadError::Damaged(format!("{} is not readable: {error}", path.display())))
 }
 
 /// Replaces the record at `path`, creating its directory if needed.

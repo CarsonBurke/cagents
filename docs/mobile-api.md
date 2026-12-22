@@ -54,13 +54,13 @@ these in their own terminal:
 
 ```sh
 cagents mobile phones                          # each phone and what it may do
-cagents mobile allow PHONE [--follow-only]     # by name or key fingerprint
+cagents mobile allow PHONE [--follow-only]     # by key fingerprint, or name once allowed
 cagents mobile remove PHONE
 ```
 
 A phone nobody allowed gets a `not_allowed` error (without an `id`) in answer
-to its `hello`, and the bridge exits. So does one whose line names another
-phone. A phone that may not start work is served without it: its welcome lists
+to its `hello`, and the bridge exits. So does one whose line in
+`authorized_keys` names another phone. A phone that may not start work is served without it: its welcome lists
 `start_work` in `withheld` (see [Features](#features)). When the person allows
 a phone more or less, or removes it, the bridges it has open say goodbye and
 exit; the next connection is served what the person allows by then.
@@ -70,26 +70,32 @@ phone may do beyond following and answering, such as `start_work`, and has
 only what the question the person answered told them of: when cagents learns to
 let phones do more, no phone may until the person is asked again. A name this
 cagents doesn't know is kept and allows nothing. The daemon reads the record
-only as it starts, and serves no phone if it can't. The first daemon to keep
-one starts it with the phones already in `authorized_keys`, each allowed what
-its line said then.
+as it starts and goes by its own copy from then on. While it can't read the
+record it serves no phone, and it tries again when a phone connects or the
+person looks. A record that is damaged is set aside as
+`phone-access.damaged.json`, and no phone is allowed until the person allows it
+again. When there is no record, the daemon starts one with the phones in
+`authorized_keys` whose lines don't name them, from before there was a record,
+each allowed what its line says.
 
 A line without `--phone`, from an earlier cagents or written by hand, still
 works once the person allows its phone. It says the most the phone may do:
 only following with `--mobile` alone, starting work too with `--mobile
 --start-work`. Because such bridges can't be told apart, one is served only
-while every phone whose line says the same is allowed. **Allow** in the phone
-menu, or `cagents mobile allow`, adds `--phone` to the line.
+while every phone whose line says the same is allowed. `cagents mobile allow`
+adds `--phone` to the line, and so does **Allow…** in the phone menu, shown for
+a phone that isn't allowed all it could be.
 
 A cagents from before `--phone` refuses the flag, so after a downgrade a phone
 paired with it can't connect, and the older desktop doesn't list it to remove:
 remove the phone before downgrading, or remove its line from
 `authorized_keys` by hand.
 
-This keeps a program that runs as the person, such as an agent, from allowing
-a phone by writing `authorized_keys`. It isn't a boundary against a program
-with the person's full access to the computer, to which SSH itself offers
-other ways in.
+So a line in `authorized_keys` isn't enough to be served, and an agent can't
+answer for the person. This isn't a boundary against a program with the
+person's full access to their files and processes: a line says which phone it
+is for without proving it, the record is an ordinary file while no daemon runs,
+and SSH itself offers such a program other ways in.
 
 The bridge exits, closing the connection, whenever its daemon stops or is
 replaced; after an update, the next connection runs the updated bridge. A

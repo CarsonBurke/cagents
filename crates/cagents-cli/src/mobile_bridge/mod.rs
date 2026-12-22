@@ -150,7 +150,8 @@ pub fn serve_bridge(claim: Claim) -> io::Result<()> {
         thread::sleep(CLOSING);
         std::process::exit(0)
     };
-    match serve(&socket, claim, &mut input, &outbox, end) {
+    let ssh = std::env::var("SSH_CONNECTION").ok();
+    match serve(&socket, claim, ssh.as_deref(), &mut input, &outbox, end) {
         Ok(()) => outbox.exit(),
         Err(message) => outbox.close(message),
     }
@@ -162,10 +163,11 @@ pub fn serve_bridge(claim: Claim) -> io::Result<()> {
 
 /// The phone's side of the session: negotiate, then answer each request.
 /// Returns the reason the bridge stops, when the phone isn't what ended it.
-/// `end` runs once what the phone may do has changed and it was told so.
+/// `ssh` is sshd's own account of the connection. `end` runs once what the phone may do has changed and it was told so.
 fn serve(
     socket: &Path,
     claim: Claim,
+    ssh: Option<&str>,
     input: &mut impl BufRead,
     outbox: &Outbox,
     end: impl FnOnce() + Send + 'static,
@@ -216,9 +218,7 @@ fn serve(
     }
     let mut control = ControlClient::connect(socket)
         .map_err(|error| format!("Could not reach the computer's cagents daemon: {error}"))?;
-    if let Ok(connection) = std::env::var("SSH_CONNECTION")
-        && let Some(endpoints) = ssh_endpoints(&connection)
-    {
+    if let Some(endpoints) = ssh.and_then(ssh_endpoints) {
         control
             .register_mobile_bridge(endpoints)
             .map_err(|error| format!("Could not register the phone connection: {error}"))?;

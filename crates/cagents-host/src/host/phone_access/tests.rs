@@ -38,7 +38,7 @@ impl Computer {
 
     /// As a daemon does when it starts.
     fn start(&self) {
-        self.phones.install(open(self.record(), self.keys.clone()));
+        self.phones.open(self.record(), Ok(self.keys.clone()));
     }
 
     fn started() -> Self {
@@ -48,7 +48,10 @@ impl Computer {
     }
 
     fn ask(&self, client: ClientId, request: Request) -> (Result<Reply, String>, Vec<ClientId>) {
-        let (reply, ended) = answer(&mut self.phones.lock(), client, request);
+        let mut ended = Vec::new();
+        let reply = self
+            .phones
+            .answer(client, request, |clients| ended = clients);
         (reply.map_err(|error| error.message), ended)
     }
 
@@ -197,27 +200,83 @@ fn removing_or_changing_a_phone_ends_its_open_bridges() {
 }
 
 #[test]
-fn a_record_that_cannot_be_read_serves_no_phone() {
+fn a_damaged_record_allows_no_phone_until_the_person_allows_it_again() {
     let computer = Computer::new();
     computer.keys.add_phone(&key(1), "Phone", FOLLOW).unwrap();
     computer.start();
+    let follow = Claim::Unnamed(Allowed::follow());
+    assert!(computer.connect(1, follow.clone()).is_ok());
     std::fs::write(computer.record(), "{").unwrap();
+    // The line isn't adopted again, now or by a later daemon.
+    for _ in 0..2 {
+        computer.start();
+        assert!(computer.connect(1, follow.clone()).is_err());
+    }
+    let aside = computer.record().with_extension("damaged.json");
+    assert_eq!(std::fs::read_to_string(aside).unwrap(), "{");
+    computer.allow(&key(1), Allowed::follow());
+    assert!(computer.connect(1, follow).is_ok());
+}
+
+#[test]
+fn a_record_that_could_not_be_read_is_read_once_it_can_be() {
+    let computer = Computer::started();
+    computer.allow(&key(1), Allowed::asked());
+    let shown = |mode| {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(computer.record(), mode).unwrap();
+    };
+    shown(0o644);
     computer.start();
-    assert!(
-        computer
-            .connect(1, Claim::Unnamed(Allowed::follow()))
-            .is_err()
-    );
-    let phone = key(1).fingerprint();
-    let allowed = Allowed::follow();
-    assert!(
-        computer
-            .ask(0, Request::Allow { phone, allowed })
-            .0
-            .is_err()
-    );
-    // It is left for the person to look at.
-    assert_eq!(std::fs::read_to_string(computer.record()).unwrap(), "{");
+    assert!(computer.connect_named(1, &key(1)).is_err());
+    assert!(computer.ask(0, Request::List).0.is_err());
+    // Without another start.
+    shown(0o600);
+    assert_eq!(computer.connect_named(1, &key(1)), Ok(Allowed::asked()));
+}
+
+#[test]
+fn a_removal_that_could_not_be_saved_holds_and_is_saved_when_asked_again() {
+    let computer = Computer::started();
+    computer.allow(&key(1), Allowed::asked());
+    computer.allow(&key(2), Allowed::asked());
+    computer.connect_named(11, &key(1)).unwrap();
+    computer.connect_named(12, &key(2)).unwrap();
+
+    let data = computer.record().parent().unwrap().to_owned();
+    let moved = data.with_extension("moved");
+    std::fs::rename(&data, &moved).unwrap();
+    std::fs::write(&data, "").unwrap();
+    let remove = Request::Remove {
+        phone: key(1).fingerprint(),
+    };
+    let (reply, ended) = computer.ask(0, remove.clone());
+    assert!(reply.is_err());
+    assert_eq!(ended, [11]);
+    let narrow = Request::Allow {
+        phone: key(2).fingerprint(),
+        allowed: Allowed::follow(),
+    };
+    let (reply, ended) = computer.ask(0, narrow);
+    assert!(reply.is_err());
+    assert_eq!(ended, [12]);
+    // Nothing is given that the file doesn't say.
+    let give = Request::Allow {
+        phone: key(3).fingerprint(),
+        allowed: Allowed::follow(),
+    };
+    assert!(computer.ask(0, give).0.is_err());
+    assert!(computer.connect_named(13, &key(1)).is_err());
+    assert_eq!(computer.connect_named(14, &key(2)), Ok(Allowed::follow()));
+    assert!(computer.connect_named(15, &key(3)).is_err());
+
+    std::fs::remove_file(&data).unwrap();
+    std::fs::rename(&moved, &data).unwrap();
+    assert_eq!(computer.ask(0, remove).0, Ok(Reply::Recorded));
+    computer.start();
+    assert!(computer.connect_named(16, &key(1)).is_err());
+    assert_eq!(computer.connect_named(17, &key(2)), Ok(Allowed::follow()));
 }
 
 #[test]

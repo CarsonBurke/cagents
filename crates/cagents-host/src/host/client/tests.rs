@@ -7082,6 +7082,75 @@ fn only_the_persons_connection_reaches_phone_access_and_a_removed_phones_closes(
     }
 }
 
+/// When something else manages `authorized_keys`, the person can still allow
+/// a phone in it and cut one off.
+#[test]
+fn a_phone_in_a_linked_authorized_keys_can_be_allowed_and_cut_off() {
+    use crate::{
+        control::ControlClient,
+        mobile::{
+            access::{Allowed, Claim, Reply, Request},
+            pairing::{AuthorizedKeys, PublicKey},
+            phones,
+        },
+    };
+
+    let (_, host) = panic_test_host("phones-linked-keys");
+    let home = tempfile::tempdir().unwrap();
+    let keys = AuthorizedKeys::in_home(home.path());
+    let record = home.path().join("data").join("phones.json");
+    host.phone_access().open(record, Ok(keys.clone()));
+    let mut daemons = Vec::new();
+    let mut connect = |client_id| {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        daemons.push(thread::spawn(move || serve(peer, client_id, host)));
+        ControlClient::from_stream(client).unwrap()
+    };
+    let recorded = |daemon: &mut ControlClient| phones::recorded(daemon).unwrap().len();
+
+    let key = PublicKey::ed25519(&[1; 32]);
+    let cli = std::path::Path::new("/x/cagents");
+    keys.add_phone(&key, "Pixel 9", "/x/cagents daemon bridge --mobile")
+        .unwrap();
+    let managed = home.path().join("managed_keys");
+    std::fs::rename(keys.path(), &managed).unwrap();
+    std::os::unix::fs::symlink(&managed, keys.path()).unwrap();
+    let phone = keys.phones().unwrap().remove(0);
+
+    let mut person = connect(1);
+    let error =
+        phones::allow_paired(&mut person, &keys, &phone, &Allowed::asked(), cli).unwrap_err();
+    assert!(error.starts_with("Pixel 9 is allowed, but"), "{error}");
+    let mut bridge = connect(2);
+    let claim = Claim::Unnamed(Allowed::follow());
+    assert_eq!(
+        bridge.phone_access(Request::Connect { claim }).unwrap(),
+        Some(Reply::Connected(Allowed::follow()))
+    );
+
+    let error = phones::unpair(Ok(connect(3)), &keys, &key).unwrap_err();
+    assert!(
+        error.starts_with("The phone can no longer connect"),
+        "{error}"
+    );
+    bridge.wait_until_closed();
+    assert_eq!(recorded(&mut person), 0);
+    assert_eq!(keys.phones().unwrap(), [phone]);
+
+    // A pairing whose line can't be written allows nothing.
+    let error = phones::pair(&mut person, &key.fingerprint(), &Allowed::asked(), || {
+        Err::<(), _>("The line can't be written.".into())
+    })
+    .unwrap_err();
+    assert_eq!(error, "The line can't be written.");
+    assert_eq!(recorded(&mut person), 0);
+    drop(person);
+    for daemon in daemons {
+        daemon.join().unwrap();
+    }
+}
+
 #[test]
 fn device_relay_statuses_requires_negotiation_and_person_standing() {
     use crate::{

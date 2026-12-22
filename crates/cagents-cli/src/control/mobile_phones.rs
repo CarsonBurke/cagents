@@ -17,35 +17,30 @@ use cagents::{
 
 pub(super) fn execute(command: MobileCommand) -> Result<CommandOutput, AppError> {
     let keys = AuthorizedKeys::of_user().map_err(error)?;
-    let paired = keys
+    let phones = keys
         .phones()
         .map_err(|cause| error(format!("Could not read {}: {cause}", keys.path().display())))?;
     match command {
         MobileCommand::Phones => {
             let mut daemon = control_daemon_client()?;
             let recorded = phones::recorded(&mut daemon).map_err(error)?;
-            let paired = phones::paired(&mut daemon, paired).map_err(error)?;
+            let paired = phones::paired(&mut daemon, phones).map_err(error)?;
             Ok(list(&paired, &recorded))
         }
         MobileCommand::Allow { phone, follow_only } => {
-            let allowed = if follow_only {
-                Allowed::follow()
-            } else {
-                Allowed::asked()
-            };
             let cli = pairing::installed_cli().map_err(error)?;
             allow(
                 &mut control_daemon_client()?,
                 &keys,
-                &paired,
+                &phones,
                 &phone,
-                allowed,
+                follow_only,
                 &cli,
             )
         }
         MobileCommand::Remove { phone } => {
             let daemon = control_daemon_client().map_err(|error| error.message);
-            remove(daemon, &keys, &paired, &phone)
+            remove(daemon, &keys, &phones, &phone)
         }
         MobileCommand::Notify { .. } => unreachable!("handled by mobile_notify"),
     }
@@ -125,27 +120,46 @@ fn list(paired: &[Paired], recorded: &[AllowedPhone]) -> CommandOutput {
     }
 }
 
+/// Asks the person to go by the key of a phone that isn't allowed yet.
+fn unfamiliar(name: &str, fingerprint: &str, follow_only: bool) -> String {
+    let follow_only = if follow_only { " --follow-only" } else { "" };
+    format!(
+        "{name} isn't allowed yet, and that name is only what its line in authorized_keys says. \
+         If you added its key, {fingerprint}, run:\n  \
+         cagents mobile allow {fingerprint}{follow_only}"
+    )
+}
+
 fn allow(
     daemon: &mut ControlClient,
     keys: &AuthorizedKeys,
     paired: &[Phone],
     wanted: &str,
-    allowed: Allowed,
+    follow_only: bool,
     cli: &Path,
 ) -> Result<CommandOutput, AppError> {
+    let allowed = if follow_only {
+        Allowed::follow()
+    } else {
+        Allowed::asked()
+    };
     let (name, phone, runs) = match phones::find(paired.iter(), wanted) {
         Ok(phone) => {
             let fingerprint = phone.key.fingerprint();
-            phones::allow(daemon, &fingerprint, &allowed, || {
-                keys.renew_phone(&phone.key, cli)
-            })
-            .map_err(error)?;
+            // Whoever writes the line chooses the name.
+            if wanted != fingerprint {
+                let known = phones::paired(daemon, vec![phone.clone()]).map_err(error)?;
+                if known.iter().any(|paired| paired.allowed.is_none()) {
+                    return Err(error(unfamiliar(&phone.name, &fingerprint, follow_only)));
+                }
+            }
+            phones::allow_paired(daemon, keys, phone, &allowed, cli).map_err(error)?;
             (Some(phone.name.as_str()), fingerprint, None)
         }
         // Set up in a file only sshd reads, or not yet.
         Err(_) if access::is_fingerprint(wanted) => {
             let runs = pairing::bridge_command_for(cli, wanted).map_err(error)?;
-            phones::allow(daemon, wanted, &allowed, || Ok(())).map_err(error)?;
+            phones::allow(daemon, wanted, &allowed).map_err(error)?;
             (None, wanted.to_owned(), Some(runs))
         }
         Err(message) => return Err(error(message)),

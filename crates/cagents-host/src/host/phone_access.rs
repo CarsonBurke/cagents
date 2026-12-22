@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     agent_execution::terminals::{Guardrail, admit_person_only},
-    private_store,
+    private_store::{self, LoadError},
     state::{ClientId, SharedHost},
 };
 use crate::{
@@ -69,16 +69,47 @@ impl Record {
     }
 }
 
-/// The record as this daemon opened it.
-struct Open {
+/// Where the record is kept, and the lines it is about.
+#[derive(Clone)]
+struct Source {
     path: PathBuf,
     keys: AuthorizedKeys,
-    record: Record,
+}
+
+impl Source {
+    fn load(&self) -> Result<Record, String> {
+        let Self { path, keys } = self;
+        let record = match private_store::load(path) {
+            Ok(Some(record)) => return Ok(record),
+            Ok(None) => {
+                let phones = keys.phones().map_err(|error| {
+                    format!("could not read {}: {error}", keys.path().display())
+                })?;
+                Record::adopting(&phones)
+            }
+            // Which phones it allowed is lost, so none is until the person
+            // allows it again.
+            Err(LoadError::Damaged(error)) => {
+                let aside = path.with_extension("damaged.json");
+                std::fs::rename(path, &aside)
+                    .map_err(|cause| format!("{error}, and could not be set aside: {cause}"))?;
+                tracing::warn!(%error, aside = %aside.display(), "phones must be allowed again");
+                Record::default()
+            }
+            Err(LoadError::Unread(error)) => return Err(error),
+        };
+        private_store::save(path, &record)?;
+        Ok(record)
+    }
 }
 
 struct State {
-    /// Or why no phone can be served or allowed.
-    open: Result<Open, String>,
+    /// Or why there is nowhere to keep it.
+    source: Result<Source, String>,
+    /// Or why it is unknown, which is looked into again when someone asks.
+    record: Result<Record, String>,
+    /// Whether the file may not say what `record` does.
+    unsaved: bool,
     /// Each connection that holds a phone's bridge open.
     bridges: BTreeMap<ClientId, Claim>,
     /// Those among them being closed.
@@ -87,59 +118,207 @@ struct State {
 
 impl Default for State {
     fn default() -> Self {
+        let error = "this cagents service has no saved state to keep it in".to_owned();
         Self {
-            open: Err("this daemon keeps no record of them".into()),
+            source: Err(error.clone()),
+            record: Err(error),
+            unsaved: false,
             bridges: BTreeMap::new(),
             ended: BTreeSet::new(),
         }
     }
 }
 
-/// Leaf-locked: nothing else is locked while this is.
 #[derive(Clone, Default)]
-pub(crate) struct SharedPhoneAccess(Arc<Mutex<State>>);
+pub(crate) struct SharedPhoneAccess {
+    /// Held across a change to the record or a reading of it, with the disk
+    /// work that takes. Taken before `state`.
+    changing: Arc<Mutex<()>>,
+    /// Held only for what is in memory, and with nothing else locked after
+    /// it: a client disconnects with the host locked.
+    state: Arc<Mutex<State>>,
+}
 
 impl SharedPhoneAccess {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    fn changing(&self) -> MutexGuard<'_, ()> {
+        self.changing.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Opens the record at `path`, starting it if there is none. Without it
     /// no phone is served, and why is logged and told to whoever asks.
     pub(super) fn open(&self, path: PathBuf, keys: io::Result<AuthorizedKeys>) {
-        let opened = keys
-            .map_err(|error| error.to_string())
-            .and_then(|keys| open(path, keys));
-        self.install(opened);
+        let source = keys
+            .map(|keys| Source { path, keys })
+            .map_err(|error| error.to_string());
+        self.state().source = source;
+        self.load(&self.changing());
     }
 
-    fn install(&self, opened: Result<Open, String>) {
-        if let Err(error) = &opened {
+    fn load(&self, _changing: &MutexGuard<'_, ()>) {
+        let source = self.state().source.clone();
+        let record = source.and_then(|source| source.load());
+        if let Err(error) = &record {
             tracing::warn!(%error, "phones cannot connect: which are allowed is unknown");
         }
-        self.lock().open = opened;
+        let mut state = self.state();
+        state.record = record;
+        state.unsaved = false;
+    }
+
+    /// Tries again to read a record that couldn't be.
+    fn recover(&self, changing: &MutexGuard<'_, ()>) {
+        if self.state().record.is_err() {
+            self.load(changing);
+        }
     }
 
     pub(super) fn disconnect(&self, client: ClientId) {
-        let mut state = self.lock();
+        let mut state = self.state();
         state.bridges.remove(&client);
         state.ended.remove(&client);
     }
-}
 
-fn open(path: PathBuf, keys: AuthorizedKeys) -> Result<Open, String> {
-    let record = match private_store::load(&path)? {
-        Some(record) => record,
-        None => {
-            let phones = keys
-                .phones()
-                .map_err(|error| format!("could not read {}: {error}", keys.path().display()))?;
-            let record = Record::adopting(&phones);
-            private_store::save(&path, &record)?;
-            record
+    /// Answers `request`, having `end` close the connections it ends.
+    fn answer(
+        &self,
+        client: ClientId,
+        request: Request,
+        end: impl FnOnce(Vec<ClientId>),
+    ) -> Result<Reply, ProtocolError> {
+        match request {
+            Request::List => {
+                if self.state().record.is_err() {
+                    self.recover(&self.changing());
+                }
+                let state = self.state();
+                let record = state.record.as_ref().map_err(|error| unusable(error))?;
+                let phones = record
+                    .phones
+                    .iter()
+                    .map(|(phone, entry)| AllowedPhone {
+                        phone: phone.clone(),
+                        allowed: entry.abilities.clone(),
+                    })
+                    .collect();
+                Ok(Reply::Phones(phones))
+            }
+            Request::Allow { phone, allowed } => {
+                if !access::is_fingerprint(&phone) {
+                    return Err(invalid("That isn't a phone key's fingerprint"));
+                }
+                if !allowed.is_well_formed() {
+                    return Err(invalid("That isn't something a phone can be allowed"));
+                }
+                self.change(&phone, Some(allowed), end)
+            }
+            Request::Remove { phone } => self.change(&phone, None, end),
+            Request::Connect { claim } => self.connect(client, claim),
         }
-    };
-    Ok(Open { path, keys, record })
+    }
+
+    /// Has `phone` allowed exactly `allowed`. What it takes away is gone
+    /// whether or not the file can say so; what it gives is given only once
+    /// the file says so.
+    fn change(
+        &self,
+        phone: &str,
+        allowed: Option<Allowed>,
+        end: impl FnOnce(Vec<ClientId>),
+    ) -> Result<Reply, ProtocolError> {
+        let changing = self.changing();
+        self.recover(&changing);
+        let (path, next, gives) = {
+            let mut state = self.state();
+            let state = &mut *state;
+            let source = state.source.as_ref().map_err(|error| unusable(error))?;
+            let record = state.record.as_mut().map_err(|error| unusable(error))?;
+            let before = record.allowed(phone);
+            if before == allowed && !state.unsaved {
+                return Ok(Reply::Recorded);
+            }
+            let gives = match (&before, &allowed) {
+                (_, None) => false,
+                (None, Some(_)) => true,
+                (Some(before), Some(allowed)) => !before.includes(allowed),
+            };
+            let mut next = record.clone();
+            match &allowed {
+                Some(allowed) => next.phones.insert(
+                    phone.to_owned(),
+                    Entry {
+                        abilities: allowed.clone(),
+                    },
+                ),
+                None => next.phones.remove(phone),
+            };
+            if next.phones.len() > MAX_PHONES {
+                return Err(invalid(format!(
+                    "cagents keeps at most {MAX_PHONES} phones; remove one first"
+                )));
+            }
+            let path = source.path.clone();
+            if !gives {
+                *record = next.clone();
+            }
+            // Until the save below says otherwise.
+            state.unsaved = true;
+            (path, next, gives)
+        };
+        // The connections of a phone allowed less go before the disk work.
+        let mut end = Some(end);
+        let mut end_bridges = || {
+            let ended = self.state().end(phone);
+            if let Some(end) = end.take() {
+                end(ended);
+            }
+        };
+        if !gives {
+            end_bridges();
+        }
+        private_store::save(&path, &next).map_err(|error| unusable(&error))?;
+        {
+            let mut state = self.state();
+            state.unsaved = false;
+            if gives {
+                state.record = Ok(next);
+            }
+        }
+        if gives {
+            end_bridges();
+        }
+        Ok(Reply::Recorded)
+    }
+
+    fn connect(&self, client: ClientId, claim: Claim) -> Result<Reply, ProtocolError> {
+        if self.state().record.is_err() {
+            self.recover(&self.changing());
+        }
+        let Source { keys, .. } = self
+            .state()
+            .source
+            .clone()
+            .map_err(|error| unusable(&error))?;
+        let phones = keys.phones().map_err(|error| {
+            unusable(&format!(
+                "could not read {}: {error}",
+                keys.path().display()
+            ))
+        })?;
+        let mut state = self.state();
+        // One being closed isn't allowed again on the same connection.
+        if state.ended.contains(&client) {
+            return Err(refused("What this phone may do here changed."));
+        }
+        let record = state.record.as_ref().map_err(|error| unusable(error))?;
+        let allowed =
+            access::admit(&claim, &phones, |phone| record.allowed(phone)).map_err(refused)?;
+        state.bridges.insert(client, claim);
+        Ok(Reply::Connected(allowed))
+    }
 }
 
 fn unusable(error: &str) -> ProtocolError {
@@ -161,104 +340,11 @@ pub(super) fn process(
     request: Request,
 ) -> Result<Reply, ProtocolError> {
     admit_person_only(host, client, Guardrail::Phones)?;
-    let (reply, ended) = answer(&mut host.phone_access().lock(), client, request);
-    for delivery in host.watchers().deliveries_for(&ended) {
-        delivery.abort("what its phone may do changed");
-    }
-    reply
-}
-
-/// The answer, and the connections to close.
-fn answer(
-    state: &mut State,
-    client: ClientId,
-    request: Request,
-) -> (Result<Reply, ProtocolError>, Vec<ClientId>) {
-    let open = match &mut state.open {
-        Ok(open) => open,
-        Err(error) => return (Err(unusable(error)), Vec::new()),
-    };
-    match request {
-        Request::List => {
-            let phones = open
-                .record
-                .phones
-                .iter()
-                .map(|(phone, entry)| AllowedPhone {
-                    phone: phone.clone(),
-                    allowed: entry.abilities.clone(),
-                })
-                .collect();
-            (Ok(Reply::Phones(phones)), Vec::new())
+    host.phone_access().answer(client, request, |ended| {
+        for delivery in host.watchers().deliveries_for(&ended) {
+            delivery.abort("what its phone may do changed");
         }
-        Request::Allow { phone, allowed } => {
-            if !access::is_fingerprint(&phone) {
-                return (
-                    Err(invalid("That isn't a phone key's fingerprint")),
-                    Vec::new(),
-                );
-            }
-            if !allowed.is_well_formed() {
-                return (
-                    Err(invalid("That isn't something a phone can be allowed")),
-                    Vec::new(),
-                );
-            }
-            if open.record.allowed(&phone).as_ref() == Some(&allowed) {
-                return (Ok(Reply::Recorded), Vec::new());
-            }
-            let mut next = open.record.clone();
-            next.phones
-                .insert(phone.clone(), Entry { abilities: allowed });
-            if next.phones.len() > MAX_PHONES {
-                return (
-                    Err(invalid(format!(
-                        "cagents keeps at most {MAX_PHONES} phones; remove one first"
-                    ))),
-                    Vec::new(),
-                );
-            }
-            if let Err(error) = private_store::save(&open.path, &next) {
-                return (Err(unusable(&error)), Vec::new());
-            }
-            open.record = next;
-            (Ok(Reply::Recorded), state.end(&phone))
-        }
-        Request::Remove { phone } => {
-            if open.record.phones.remove(&phone).is_none() {
-                return (Ok(Reply::Recorded), Vec::new());
-            }
-            // Removed here whether or not the file can say so.
-            let saved = private_store::save(&open.path, &open.record);
-            let reply = saved
-                .map(|()| Reply::Recorded)
-                .map_err(|error| unusable(&error));
-            (reply, state.end(&phone))
-        }
-        Request::Connect { claim } => {
-            // One being closed isn't allowed again on the same connection.
-            if state.ended.contains(&client) {
-                return (
-                    Err(refused("What this phone may do here changed.")),
-                    Vec::new(),
-                );
-            }
-            let phones = match open.keys.phones() {
-                Ok(phones) => phones,
-                Err(error) => {
-                    let error = format!("could not read {}: {error}", open.keys.path().display());
-                    return (Err(unusable(&error)), Vec::new());
-                }
-            };
-            match access::admit(&claim, &phones, |phone| open.record.allowed(phone)) {
-                Ok(allowed) => {
-                    state.bridges.insert(client, claim);
-                    (Ok(Reply::Connected(allowed)), Vec::new())
-                }
-                Err(message) => (Err(refused(message)), Vec::new()),
-            }
-        }
-    }
+    })
 }
 
 fn refused(message: &str) -> ProtocolError {

@@ -805,8 +805,19 @@ impl AuthorizedKeys {
     /// Have the line of a phone already paired name it ([`bridge_command`]),
     /// leaving the rest of the line as it is, and the `cagents` it runs too
     /// unless that is gone, when it runs `cli`. A phone that is no longer
-    /// paired isn't paired by this.
+    /// paired isn't paired by this. A line that needs none of it is left
+    /// alone, whatever manages the file.
     pub fn renew_phone(&self, key: &PublicKey, cli: &Path) -> Result<(), String> {
+        let named = Claim::Phone(key.fingerprint());
+        let current = |phone: &Phone| {
+            phone.claim == named && phone.restricted && phone.missing_executable.is_none()
+        };
+        if self.phones().is_ok_and(|phones| {
+            let mut own = phones.iter().filter(|phone| phone.key == *key).peekable();
+            own.peek().is_some() && own.all(current)
+        }) {
+            return Ok(());
+        }
         self.edit(|current| {
             let own = current
                 .lines()

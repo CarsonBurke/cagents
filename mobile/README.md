@@ -132,10 +132,12 @@ by hand instead**:
    The command must be the absolute path of the installed `cagents`. With
    `command=` and `restrict`, the key can run the bridge and nothing else.
 3. Allow the phone on the computer: press **Allow…** beside it in the phone
-   menu in the status bar, or run this in a terminal of your own:
+   menu in the status bar, or run these in a terminal of your own. The first
+   lists the phone with its key's fingerprint, for the second:
 
    ```sh
-   cagents mobile allow cagents-phone
+   cagents mobile phones
+   cagents mobile allow SHA256:...
    ```
 
    It can then read your conversations, answer approvals, send messages and
