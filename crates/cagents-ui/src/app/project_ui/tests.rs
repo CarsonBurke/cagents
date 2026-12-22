@@ -1799,7 +1799,7 @@ fn a_worktree_with_uncommitted_changes_is_asked_about_from_cancel() {
                 delete_confirm_id()
             }
         );
-        assert_eq!(app.worktrees_lose_work([(project, linked.id)]), dirty);
+        assert_eq!(app.worktree_loss(project, linked.id).is_some(), dirty);
     }
 }
 

@@ -279,10 +279,21 @@ pub(in crate::app) mod tests {
             );
             assert_eq!(app.sidebar_selection_focus(), blocked.then(close_focus_id));
         }
-        let (mut app, _directory) = select_worktrees();
-        app.settings.set_asks(skip, false);
-        drop(app.begin_sidebar_group_delete());
-        assert!(app.sidebar_selection_ui.dialog.is_some());
+        for dirty in [false, true] {
+            let (mut app, _directory) = select_worktrees();
+            app.settings.set_asks(skip, false);
+            let last = app.sidebar_model.projects[0].worktrees.last_mut().unwrap();
+            last.dirty = dirty.then_some(crate::repository::DirtyState {
+                untracked: 1,
+                ..Default::default()
+            });
+            drop(app.begin_sidebar_group_delete());
+            assert!(app.sidebar_selection_ui.dialog.is_some());
+            assert_eq!(
+                app.sidebar_selection_focus(),
+                Some(if dirty { close_focus_id() } else { focus_id() })
+            );
+        }
     }
 
     /// A tick counts once the group goes, and not when it was held back.
@@ -970,17 +981,23 @@ impl Cagents {
                 self.selected_row_target(target.row)
                     .is_ok_and(|current| current.blocker.is_none())
             })
-            && !self.worktrees_lose_work(dialog.targets.iter().filter_map(
-                |target| match target.row {
-                    SelectionRow::Worktree(project, worktree) => Some((project, worktree)),
-                    _ => None,
-                },
-            ));
+            && !dialog
+                .targets
+                .iter()
+                .any(|target| self.selected_row_loss(target.row).is_some());
         Some(
             dialog
                 .question()
                 .initial_focus_if(ready, close_focus_id(), focus_id()),
         )
+    }
+
+    /// What deleting `row` loses that isn't committed or saved.
+    fn selected_row_loss(&self, row: SelectionRow) -> Option<String> {
+        match row {
+            SelectionRow::Worktree(project, worktree) => self.worktree_loss(project, worktree),
+            SelectionRow::Project(_) | SelectionRow::Channel(_) | SelectionRow::Card(_) => None,
+        }
     }
 
     fn focus_sidebar_selection(&self) -> Task<Message> {
@@ -1227,8 +1244,9 @@ impl Cagents {
                 .iter()
                 .zip(blockers.iter().cloned())
                 .map(|(target, blocker)| {
-                    let detail: Element<'_, Message> = match blocker {
-                        Some(blocker) => widget::text::caption(blocker)
+                    let warning = blocker.or_else(|| self.selected_row_loss(target.row));
+                    let detail: Element<'_, Message> = match warning {
+                        Some(warning) => widget::text::caption(warning)
                             .class(cosmic::theme::Text::Custom(design::warning_text))
                             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                             .width(Length::Fill)

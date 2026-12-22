@@ -173,13 +173,20 @@ fn dont_ask_again_is_remembered_by_deleting_and_forgotten_by_cancelling() {
 /// with it isn't kept either.
 #[test]
 fn a_tick_on_a_refused_deletion_is_forgotten() {
-    let (mut app, channel, _survivor, _card) = channel_with_a_conversation();
+    let (mut app, channel, _survivor, card) = channel_with_a_conversation();
     drop(app.handle_channel_ui(Action::Delete(channel)));
     drop(app.update(Message::DontAskAgain(CONFIRMATION, true)));
-    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+    app.shared_views.requested_transfers.insert(
+        uuid::Uuid::new_v4(),
+        shared_views::RequestedTransfer {
+            card,
+            created_channel: None,
+        },
+    );
     drop(app.handle_channel_ui(Action::ConfirmDelete));
-    app.set_workspace_reopening(None);
+    assert!(!app.channel_ui.modal_open(), "the deletion was tried");
     assert!(app.settings.asks(CONFIRMATION));
+    assert!(!app.dialogs.dont_ask_again.contains(&CONFIRMATION));
     assert!(!app.channel_ui.is_deleting(channel));
 }
 
@@ -1536,10 +1543,13 @@ fn discarding_the_named_editor_completes_the_confirmed_deletion_and_cancel_keeps
         let (mut app, doomed, _conversation, editor) =
             channel_with_an_editor(RepositoryRuntime::dirty_fixture);
         drop(app.handle_channel_ui(Action::Delete(doomed)));
+        drop(app.update(Message::DontAskAgain(CONFIRMATION, true)));
         drop(app.handle_channel_ui(Action::ConfirmDelete));
+        assert!(app.settings.asks(CONFIRMATION), "nothing is deleted yet");
         if discard {
             drop(app.update(Message::DiscardAndCloseRepository(editor)));
             assert!(app.dialogs.dirty_repository_close.is_none());
+            assert!(!app.settings.asks(CONFIRMATION));
             assert!(
                 app.channel_ui.is_deleting(doomed),
                 "the deletion the user confirmed goes ahead"

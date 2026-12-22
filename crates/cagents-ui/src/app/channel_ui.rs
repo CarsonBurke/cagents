@@ -2568,7 +2568,6 @@ impl Cagents {
         }
     }
 
-    /// Why `cards` cannot be deleted with their channel yet, if anything.
     /// Whether channel `id`, just asked to be deleted, is going or gone rather
     /// than refused.
     pub(super) fn channel_deletion_started(&self, id: ChannelId) -> bool {
@@ -2576,6 +2575,7 @@ impl Cagents {
             || !self.durable.channels.iter().any(|channel| channel.id == id)
     }
 
+    /// Why `cards` cannot be deleted with their channel yet, if anything.
     pub(super) fn channel_deletion_blocker(&self, cards: &[CardId]) -> Option<&'static str> {
         if cards.iter().any(|card| self.pane_transfer_pending(*card)) {
             Some("Wait for the pane move to finish before deleting this channel.")

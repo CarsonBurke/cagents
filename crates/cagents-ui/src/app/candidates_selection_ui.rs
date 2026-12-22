@@ -180,7 +180,12 @@ impl Cagents {
     /// Where the open dismissal question takes the keyboard back.
     pub(super) fn candidates_dismissal_focus(&self) -> Option<widget::Id> {
         let dialog = self.candidates_selection_ui.dialog.as_ref()?;
-        let ready = !dialog.device_holds() && self.dismissal_blockers(dialog).is_empty();
+        let loses_work = dialog.delete_worktrees
+            && dialog
+                .worktrees()
+                .any(|(project, worktree, _)| self.worktree_loss(project, worktree).is_some());
+        let ready =
+            !dialog.device_holds() && !loses_work && self.dismissal_blockers(dialog).is_empty();
         Some(dialog.focus_target(ready))
     }
 

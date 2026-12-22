@@ -1829,11 +1829,12 @@ impl Cagents {
                 }
                 if self.project_ui.closing.contains_key(&project_id) {
                     let retry = if self.project_ui.close_failed.remove(&project_id) {
+                        let remember = self.commit_confirmation(REMOVAL);
                         self.project_ui.close_requested_here.insert(project_id);
                         self.project_ui
                             .close_started
                             .insert(project_id, Instant::now());
-                        self.complete_closed_projects()
+                        Task::batch([remember, self.complete_closed_projects()])
                     } else {
                         Task::none()
                     };
@@ -2911,16 +2912,11 @@ impl Cagents {
         Some(format!("The branch {branch} is kept."))
     }
 
-    /// Whether deleting any of `worktrees` loses work that isn't committed or
-    /// saved, as far as this window knows.
-    pub(super) fn worktrees_lose_work(
-        &self,
-        worktrees: impl IntoIterator<Item = (ProjectId, WorktreeId)>,
-    ) -> bool {
-        worktrees.into_iter().any(|(project, worktree)| {
-            self.project_target(project, Some(worktree))
-                .is_some_and(|target| self.worktree_deletion_warning(&target).is_some())
-        })
+    /// What deleting `worktree` loses that isn't committed or saved, as far
+    /// as this window knows.
+    pub(super) fn worktree_loss(&self, project: ProjectId, worktree: WorktreeId) -> Option<String> {
+        self.project_target(project, Some(worktree))
+            .and_then(|target| self.worktree_deletion_warning(&target))
     }
 
     fn worktree_deletion_warning(&self, target: &Target) -> Option<String> {
