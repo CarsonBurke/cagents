@@ -261,8 +261,8 @@ reopen, before the run goes on: it would start again by itself, perhaps with
 other permissions than it had.
 
 Codex can refuse a turn at the limit before it begins. An agent's run is then
-sent again whole, since the conversation never had its prompt. In your own
-chat the message stays as unsent, for you to send again.
+sent again whole, since the conversation never had its prompt. Your own chat
+waits for you to send the message again.
 
 The daemon fences the exact idle actor, transfers only that conversation's
 history to the alternate home, and requires the provider to confirm the same
