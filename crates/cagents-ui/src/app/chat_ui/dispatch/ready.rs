@@ -446,7 +446,10 @@ impl Cagents {
                     runtime.logical_prose.release();
                     runtime.resume_source_pinned = false;
                     runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
+                    runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
                     runtime.show(visible);
+                    // It may have asked since it was attached.
+                    runtime.follow_waiting(activity.state);
                     // Show the new connection's state at once, as a
                     // new runtime does, rather than the ended one's
                     // until the next publication: a resumed card must
@@ -481,7 +484,10 @@ impl Cagents {
                         runtime.hold_update_prompts(prompts);
                     }
                     runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
+                    runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
                     runtime.show(visible);
+                    // It may have asked since it was attached.
+                    runtime.follow_waiting(activity.state);
                     let reconnected_requests = runtime.snapshot.requests.clone();
                     let reconnected_hydrated = runtime.is_hydrated_live();
                     if let Some(CardRuntime::Terminal(terminal)) = self
