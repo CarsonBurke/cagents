@@ -2613,24 +2613,50 @@ for integration targets, broader suites and explicit ignored-test workflows.
 
 #### Rust lanes in CI
 
-`.github/workflows/rust.yml` builds, lints and tests the `cli` and `editor`
-lanes on GitHub's hosted runners, taking no build slot on fw16. The `host`,
-`ui`, `dictate` and `cef` lanes, native evidence and every measurement still
-need fw16.
+`.github/workflows/rust.yml` builds, lints and tests the `cli`, `editor`, `ui`
+and `host` lanes on GitHub's hosted runners, taking no build slot on fw16. The
+`dictate` and `cef` lanes, native evidence and every measurement still need
+fw16. Each lane is one job, `Rust LANE`, that runs what `mise run test:LANE`
+runs, so it also fails on a warning from the workspace's crates.
 
-A pull request runs the covered lanes its merge result changes something in, by
-the rule `scripts/land-pr` uses, or both when it changes how the lanes run in CI.
-A file under `scripts/` counts only for lanes that build Rust which uses it:
-`scripts/script_reads.py` finds the scripts Rust names as a whole string literal,
-such as `"scripts/cef-dist"`, with what they import. Each lane runs without the
-scripts it isn't known to use, so a test that needs one of those fails.
-Write the path as one literal, or name it in that file's `OTHERS`.
-Each lane is one job and one check, `Rust cli` or `Rust editor`, that runs what
-`mise run test:LANE` runs, so it also fails on a warning from the workspace's
-crates. A lane the change can't affect builds nothing: its job passes seconds
-after it starts, and its log says `needed=false`. A newer push cancels the older
-run. `scripts/land-pr` also waits for a run that has listed no check yet, as one
-does while the run it supersedes is ending.
+A pull request runs `cli` and `editor`, each when its merge result changes
+something in that lane by the rule `scripts/land-pr` uses, and both when it
+changes how lanes run in CI. A file under `scripts/` counts only for lanes that
+build Rust which uses it: `scripts/script_reads.py` finds the scripts Rust names
+as a whole string literal, such as `"scripts/cef-dist"`, with what they import.
+Each lane runs without the scripts it isn't known to use, so a test that needs
+one of those fails. Write the path as one literal, or name it in that file's
+`OTHERS`.
+
+A lane the change can't affect builds nothing: its job passes seconds after it
+starts, and its log says `needed=false`. A newer push cancels the older run.
+`scripts/land-pr` also waits for a run that has listed no check yet, as one does
+while the run it supersedes is ending.
+
+The `ui` and `host` lanes hold a runner for much longer, so they run only when
+asked for: once for the head that goes to review, or for a merge train's union.
+Ask with a pull request's number, or a branch:
+
+```sh
+scripts/rust-ci request NUMBER
+scripts/rust-ci request NUMBER --lanes host
+scripts/rust-ci request merge-train/NAME --lanes cli,editor,ui,host
+```
+
+It prints the run, which tests the exact head the pull request or branch had,
+without merging `main` into it, and runs every lane you name whether or not the
+change affects it. The branch must already contain this version of the workflow,
+and can't be a fork's.
+
+Read the result from the run. `scripts/gh-pr-status` and `scripts/land-pr` don't
+look at requested runs, so a pull request can show green and land while its
+requested `ui` or `host` lane is failing or still running.
+
+Some tests pass without checking anything when a tool they need is missing. The
+workflow installs those the lanes are known to need, including fish as the login
+shell. The job's summary and `verdict.json` name each test that still skipped,
+found by what it printed, and those need fw16. When you write such a test, have it
+print `skipped: ` and the reason, and add its tool to the workflow.
 
 `scripts/land-pr` refuses a pull request when its merge with the current `main`
 needs a lane CI has not run on its head: the head was last pushed before CI
@@ -2646,17 +2672,6 @@ A failed job's summary names the compiler errors and failed tests. Its
 `verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a
 read-only token, no secrets and no cache. They wait only for a runner, which they
 share with releases, Pages and the script contracts.
-
-To test a commit that isn't a pull request, such as a merge train's union, push
-it to a branch under `merge-train/` and name it when starting the workflow:
-
-```sh
-gh workflow run rust.yml -R CarsonBurke/cagents --ref merge-train/NAME -f lanes=cli,editor -f sha=SHA
-```
-
-It is refused unless that branch is at exactly SHA, and the branch must contain
-the workflow. The job of a lane you didn't name passes without running anything,
-so take each lane's result from its own `verdict.json`.
 
 #### Script contracts
 
