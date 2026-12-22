@@ -1013,9 +1013,11 @@ pub(in crate::host) fn process(host: &SharedHost, request: Request) -> Result<Re
 fn status(host: &SharedHost, registry: &agent_execution::SharedRegistry) -> Result<Status, String> {
     let now = now()?;
     let answering = handle(host);
-    // Never started, so no prompt will be decided however the automations
-    // are set. One still reopening the workspace is about to start it.
-    if answering.is_none() && !crate::host::workspace_reopening(host) {
+    // Never started, so no automation here decides anything however it is
+    // set. One still reopening the workspace is about to start it.
+    let runs = answering.is_some() || crate::host::workspace_reopening(host);
+    let elsewhere = host.services().prompt_offers().decider();
+    if !runs && elsewhere.is_none() {
         return Ok(Status::default());
     }
     let Progress { deciding, retrying } =
@@ -1034,10 +1036,14 @@ fn status(host: &SharedHost, registry: &agent_execution::SharedRegistry) -> Resu
         })
         .collect();
     let registry_guard = registry.lock().unwrap_or_else(|p| p.into_inner());
-    let answerers = registry_guard.prompt_answerers()?;
+    let answerers = if runs {
+        registry_guard.prompt_answerers()?
+    } else {
+        Vec::new()
+    };
     let (settled, _) = registry_guard.settled_prompts(now, SETTLED_RETENTION_MS)?;
     let mut sessions = Vec::new();
-    if !answerers.is_empty() && !live.is_empty() {
+    if (!answerers.is_empty() || elsewhere.is_some()) && !live.is_empty() {
         let opt_outs: BTreeSet<TerminalId> =
             registry_guard.prompt_opt_outs()?.into_iter().collect();
         let own = registry_guard.prompt_answering_automations()?;
@@ -1047,14 +1053,20 @@ fn status(host: &SharedHost, registry: &agent_execution::SharedRegistry) -> Resu
             if answers_prompts(&registry_guard, session, &own)? {
                 continue;
             }
-            let Some(answerer) = route(&answerers, places.project(&directory).as_deref()) else {
-                continue;
+            // One here comes before a linked computer's.
+            let (automation, name) = match route(&answerers, places.project(&directory).as_deref())
+            {
+                Some(answerer) => (answerer.id, answerer.name.clone()),
+                None => match &elsewhere {
+                    Some(decider) => (decider.automation, decider.name.clone()),
+                    None => continue,
+                },
             };
             let lineage = lineages.get(&session).map_or(session, |lineage| lineage.0);
             sessions.push(Coverage {
                 session,
-                automation: answerer.id,
-                name: answerer.name.clone(),
+                automation,
+                name,
                 on: !opt_outs.contains(&session) && !opt_outs.contains(&lineage),
             });
         }

@@ -24,9 +24,23 @@ pub enum Request {
     /// The prompts waiting here for an automation elsewhere, as soon as they
     /// are no longer those the reply `seen` gave, or
     /// [`Reply::Unchanged`] after [`crate::device_trust::RELAY_WATCH`].
-    Watch { seen: Option<String> },
+    Watch {
+        seen: Option<String>,
+        /// Who decides them, which the prompts here say.
+        by: Decider,
+    },
     /// What an automation decided about one prompt.
     Answer(Answer),
+    /// No automation will decide this prompt, as when its run failed: it
+    /// stays the person's, and isn't offered again.
+    Leave { session: TerminalId, digest: String },
+}
+
+/// The automation on the linked computer that decides a device's prompts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decider {
+    pub automation: Uuid,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +48,7 @@ pub enum Reply {
     Waiting(Waiting),
     Unchanged,
     Answered(Answered),
+    Left,
 }
 
 /// Every prompt waiting on a device for an automation elsewhere.
@@ -61,9 +76,8 @@ pub struct Answer {
     pub id: Uuid,
     pub session: TerminalId,
     pub digest: String,
-    /// The automation that decided it, and its name, for the session's note.
-    pub automation: Uuid,
-    pub by: String,
+    /// Who decided it, for the session's note.
+    pub by: Decider,
     pub verdict: Verdict,
 }
 

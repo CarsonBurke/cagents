@@ -1853,7 +1853,7 @@ mod tests {
     fn device_prompts_frames_match_the_recording() {
         use crate::automations::prompts::{
             Outcome, PromptContext, Task, Verdict, VerdictKind,
-            remote::{Answer, Answered, Offer, Reply, Request, Waiting, digest},
+            remote::{Answer, Answered, Decider, Offer, Reply, Request, Waiting, digest},
         };
 
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
@@ -1898,12 +1898,15 @@ mod tests {
                 transcript: "ran: git status".into(),
             },
         };
+        let by = Decider {
+            automation: id(3),
+            name: "Permission reviewer".into(),
+        };
         let answer = Request::Answer(Answer {
             id: id(2),
             session,
             digest: offer.digest.clone(),
-            automation: id(3),
-            by: "Permission reviewer".into(),
+            by: by.clone(),
             verdict: Verdict {
                 reference: "P1".into(),
                 decision: VerdictKind::Answer,
@@ -1931,20 +1934,27 @@ mod tests {
 
         for (request, json) in [
             (
-                Request::Watch { seen: None },
-                serde_json::json!({"Watch": {"seen": null}}),
-            ),
-            (
                 Request::Watch {
                     seen: Some("seen".into()),
+                    by,
                 },
-                serde_json::json!({"Watch": {"seen": "seen"}}),
+                serde_json::json!({"Watch": {"seen": "seen", "by": {
+                    "automation": id(3), "name": "Permission reviewer"
+                }}}),
+            ),
+            (
+                Request::Leave {
+                    session,
+                    digest: "digest".into(),
+                },
+                serde_json::json!({"Leave": {"session": id(1), "digest": "digest"}}),
             ),
         ] {
             assert_eq!(serde_json::to_value(&request).unwrap(), json);
         }
         for (reply, json) in [
             (Reply::Unchanged, serde_json::json!("Unchanged")),
+            (Reply::Left, serde_json::json!("Left")),
             (
                 Reply::Answered(Answered {
                     outcome: Outcome::Deferred,

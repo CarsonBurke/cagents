@@ -65,6 +65,7 @@ impl Device {
     fn watch(&self, seen: Option<&str>) -> Waiting {
         let request = Request::Watch {
             seen: seen.map(str::to_owned),
+            by: reviewer(),
         };
         match serve(&self.host, CLIENT, request).unwrap() {
             Reply::Waiting(waiting) => waiting,
@@ -82,6 +83,14 @@ impl Device {
         match serve(&self.host, CLIENT, Request::Answer(answer.clone())).unwrap() {
             Reply::Answered(answered) => answered,
             reply => panic!("{reply:?}"),
+        }
+    }
+
+    fn status(&self) -> crate::automations::prompts::Status {
+        let request = crate::automations::Request::PromptAnswering;
+        match super::super::process(&self.host, request).unwrap() {
+            crate::automations::Response::PromptAnswering(status) => status,
+            response => panic!("{response:?}"),
         }
     }
 
@@ -145,13 +154,19 @@ fn verdict(decision: VerdictKind, action: Option<&str>) -> Verdict {
     }
 }
 
+fn reviewer() -> Decider {
+    Decider {
+        automation: Uuid::from_u128(3),
+        name: "Permission\nreviewer".into(),
+    }
+}
+
 fn answer(offer: &Offer, verdict: Verdict) -> Answer {
     Answer {
         id: Uuid::new_v4(),
         session: offer.session,
         digest: offer.digest.clone(),
-        automation: Uuid::new_v4(),
-        by: "Permission\nreviewer".into(),
+        by: reviewer(),
         verdict,
     }
 }
@@ -244,6 +259,29 @@ fn an_answer_an_automation_here_could_not_give_is_refused_and_the_prompt_left() 
     let left = device.answer(&answer(&offer, verdict(VerdictKind::Defer, None)));
     assert_eq!(left.outcome, Outcome::Deferred);
     assert!(device.watch(None).prompts.is_empty());
+
+    // One the laptop couldn't decide, as when its run failed.
+    let mut submit = device.submit.clone();
+    submit.idempotency_key = "third".into();
+    ask(&device.host, submit);
+    let Offer {
+        session, digest, ..
+    } = device.offer();
+    let request = Request::Leave { session, digest };
+    assert_eq!(serve(&device.host, CLIENT, request).unwrap(), Reply::Left);
+    assert!(device.watch(None).prompts.is_empty());
+
+    // The prompts here say whose they are, and who decides the next.
+    let status = device.status();
+    assert_eq!(status.left.len(), 3);
+    assert_eq!(status.sessions.len(), 3);
+    assert!(
+        status
+            .sessions
+            .iter()
+            .all(|covered| covered.on && covered.name == "Permission reviewer on laptop"),
+        "{status:?}"
+    );
     assert_eq!(device.decisions(), "");
 }
 
@@ -336,6 +374,10 @@ fn only_a_linked_computers_daemon_is_given_prompts() {
     }
     let (host, _, _) = fixture();
     let _delivery = host.lock().unwrap().register_client(CLIENT);
-    let error = serve(&host, CLIENT, Request::Watch { seen: None }).unwrap_err();
+    let request = Request::Watch {
+        seen: None,
+        by: reviewer(),
+    };
+    let error = serve(&host, CLIENT, request).unwrap_err();
     assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
 }

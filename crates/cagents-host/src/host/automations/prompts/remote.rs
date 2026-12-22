@@ -7,12 +7,12 @@
 //! must be one an automation may give.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Mutex,
+        Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use uuid::Uuid;
@@ -24,7 +24,7 @@ use super::{
 use crate::{
     automations::prompts::{
         Decision, Outcome,
-        remote::{Answer, Answered, Offer, Reply, Request, Waiting, digest},
+        remote::{Answer, Answered, Decider, Offer, Reply, Request, Waiting, digest},
     },
     device_trust::RELAY_WATCH,
     host::{
@@ -43,6 +43,9 @@ const WATCH_BYTES: usize = MAX_FRAME_BYTES / 2;
 /// How many answers are remembered, for one sent again.
 const REMEMBERED: usize = 256;
 const NAME_CHARS: usize = 128;
+/// How long after a watch ends its computer still counts as deciding: longer
+/// than it takes to ask again.
+const WATCH_GAP: Duration = Duration::from_secs(30);
 
 /// What the linked computers whose automations answer prompts here share.
 #[derive(Default)]
@@ -51,7 +54,15 @@ pub(in crate::host) struct Offers {
     /// while none does.
     watching: AtomicUsize,
     wake: Wake,
+    /// The computers that watch, or did until just now.
+    watchers: Mutex<BTreeMap<Uuid, Watcher>>,
     answered: Mutex<VecDeque<(Uuid, Answered)>>,
+}
+
+struct Watcher {
+    by: Decider,
+    watches: usize,
+    ended: Instant,
 }
 
 impl Offers {
@@ -62,17 +73,46 @@ impl Offers {
         }
     }
 
-    fn watch(&self) -> Watching<'_> {
+    fn watchers(&self) -> MutexGuard<'_, BTreeMap<Uuid, Watcher>> {
+        self.watchers.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn watch(&self, peer: Uuid, by: Decider) -> Watching<'_> {
         self.watching.fetch_add(1, Ordering::AcqRel);
-        Watching(self)
+        let mut watchers = self.watchers();
+        let watches = watchers.get(&peer).map_or(0, |watcher| watcher.watches);
+        watchers.insert(
+            peer,
+            Watcher {
+                by,
+                watches: watches + 1,
+                ended: Instant::now(),
+            },
+        );
+        Watching { offers: self, peer }
+    }
+
+    /// The automation of a linked computer that decides the prompts offered
+    /// now, if any does.
+    pub(super) fn decider(&self) -> Option<Decider> {
+        let mut watchers = self.watchers();
+        watchers.retain(|_, watcher| watcher.watches > 0 || watcher.ended.elapsed() < WATCH_GAP);
+        watchers.values().next().map(|watcher| watcher.by.clone())
     }
 }
 
-struct Watching<'a>(&'a Offers);
+struct Watching<'a> {
+    offers: &'a Offers,
+    peer: Uuid,
+}
 
 impl Drop for Watching<'_> {
     fn drop(&mut self) {
-        self.0.watching.fetch_sub(1, Ordering::AcqRel);
+        self.offers.watching.fetch_sub(1, Ordering::AcqRel);
+        if let Some(watcher) = self.offers.watchers().get_mut(&self.peer) {
+            watcher.watches -= 1;
+            watcher.ended = Instant::now();
+        }
     }
 }
 
@@ -91,19 +131,41 @@ pub(in crate::host) fn serve(
     request: Request,
 ) -> Result<Reply, ProtocolError> {
     let peer = relaying(host, client)?;
+    let named = |by: Decider| -> Result<Decider, ProtocolError> {
+        let computer = trust::peer_label_at(&trust::trust_path()?, peer);
+        Ok(Decider {
+            name: name(&by.name, computer.as_deref()),
+            ..by
+        })
+    };
     match request {
-        Request::Watch { seen } => watch(host, client, seen.as_deref()),
+        Request::Watch { seen, by } => {
+            let offers = host.services().prompt_offers();
+            let _watching = offers.watch(peer, named(by)?);
+            watch(host, client, &offers, seen.as_deref())
+        }
         Request::Answer(answer) => {
-            let computer = trust::peer_label_at(&trust::trust_path()?, peer);
-            answer_once(host, computer.as_deref(), answer).map(Reply::Answered)
+            let by = named(answer.by)?;
+            answer_once(host, Answer { by, ..answer }).map(Reply::Answered)
+        }
+        Request::Leave { session, digest } => {
+            let registry = agent_execution::registry(host).map_err(internal)?;
+            if let Some(request) = pending(host, session, &digest) {
+                let now = super::now().map_err(internal)?;
+                keep_settled(&registry, &[((session, request.id.clone()), request)], now);
+            }
+            Ok(Reply::Left)
         }
     }
 }
 
-fn watch(host: &SharedHost, client: ClientId, seen: Option<&str>) -> Result<Reply, ProtocolError> {
+fn watch(
+    host: &SharedHost,
+    client: ClientId,
+    offers: &Offers,
+    seen: Option<&str>,
+) -> Result<Reply, ProtocolError> {
     let registry = agent_execution::registry(host).map_err(internal)?;
-    let offers = host.services().prompt_offers();
-    let _watching = offers.watch();
     let deadline = Instant::now() + RELAY_WATCH;
     loop {
         // Read before looking, so a prompt that appears meanwhile ends the
@@ -120,10 +182,10 @@ fn watch(host: &SharedHost, client: ClientId, seen: Option<&str>) -> Result<Repl
             return Err(ProtocolError::daemon_shutdown_committed());
         }
         let offered = offered(host, &registry).map_err(internal)?;
-        let named = name(&offered);
-        if seen != Some(named.as_str()) {
+        let current = exactly(&offered);
+        if seen != Some(current.as_str()) {
             return Ok(Reply::Waiting(Waiting {
-                seen: named,
+                seen: current,
                 prompts: describe(host, &registry, offered),
             }));
         }
@@ -136,7 +198,7 @@ fn watch(host: &SharedHost, client: ClientId, seen: Option<&str>) -> Result<Repl
 }
 
 /// Names exactly the prompts `offered`.
-fn name(offered: &[(TerminalId, chat::Request)]) -> String {
+fn exactly(offered: &[(TerminalId, chat::Request)]) -> String {
     let prompts: Vec<String> = offered
         .iter()
         .map(|(session, request)| format!("{session} {}", digest(request)))
@@ -222,12 +284,22 @@ fn offered(
     Ok(offered)
 }
 
-/// Applies `answer`, decided on the linked `computer`, unless it was before.
-fn answer_once(
-    host: &SharedHost,
-    computer: Option<&str>,
-    answer: Answer,
-) -> Result<Answered, ProtocolError> {
+/// The prompt `digest` names, while `session` still waits on it.
+fn pending(host: &SharedHost, session: TerminalId, digest: &str) -> Option<chat::Request> {
+    let handle = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chats
+        .get(&session)
+        .map(|record| record.handle())?;
+    handle
+        .requests()
+        .into_iter()
+        .find(|request| self::digest(request) == digest)
+}
+
+/// Applies `answer` unless it was before.
+fn answer_once(host: &SharedHost, answer: Answer) -> Result<Answered, ProtocolError> {
     let offers = host.services().prompt_offers();
     // Held until it is applied, so one sent again meanwhile finds it.
     let mut answered = offers.answered.lock().unwrap_or_else(|p| p.into_inner());
@@ -235,7 +307,7 @@ fn answer_once(
         return Ok(answered.clone());
     }
     let id = answer.id;
-    let became = apply(host, computer, answer)?;
+    let became = apply(host, answer)?;
     if answered.len() >= REMEMBERED {
         answered.pop_front();
     }
@@ -243,27 +315,12 @@ fn answer_once(
     Ok(became)
 }
 
-fn apply(
-    host: &SharedHost,
-    computer: Option<&str>,
-    answer: Answer,
-) -> Result<Answered, ProtocolError> {
+fn apply(host: &SharedHost, answer: Answer) -> Result<Answered, ProtocolError> {
     let registry = agent_execution::registry(host).map_err(internal)?;
     if mailbox::refuses_for_update(host) {
         return Err(later());
     }
-    let handle = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .get(&answer.session)
-        .map(|record| record.handle());
-    let Some(expected) = handle.and_then(|handle| {
-        handle
-            .requests()
-            .into_iter()
-            .find(|request| digest(request) == answer.digest)
-    }) else {
+    let Some(expected) = pending(host, answer.session, &answer.digest) else {
         return Ok(unanswered(
             Outcome::Superseded,
             "The prompt was answered before the automation's answer reached it",
@@ -279,7 +336,7 @@ fn apply(
     let now = super::now().map_err(internal)?;
     let key = (answer.session, expected.id.clone());
     let by = By {
-        automation: answer.automation,
+        automation: answer.by.automation,
         firing: None,
         agent: None,
     };
@@ -293,8 +350,14 @@ fn apply(
                 reason: resolution.reason,
                 ..decision(&key, &expected, by, now)
             };
-            let name = noted_as(&answer.by, computer);
-            let decision = send(host, &key, &expected, resolution.answer, decision, &name);
+            let decision = send(
+                host,
+                &key,
+                &expected,
+                resolution.answer,
+                decision,
+                &answer.by.name,
+            );
             if decision.reason == NOT_ACCEPTING {
                 return Err(later());
             }
@@ -318,8 +381,8 @@ fn unanswered(outcome: Outcome, reason: &str) -> Answered {
     }
 }
 
-/// How the session's note names an automation on `computer`.
-fn noted_as(automation: &str, computer: Option<&str>) -> String {
+/// How prompts and notes here name an automation on `computer`.
+fn name(automation: &str, computer: Option<&str>) -> String {
     let name = automation.split_whitespace().collect::<Vec<_>>().join(" ");
     let name: String = name.chars().take(NAME_CHARS).collect();
     match computer {

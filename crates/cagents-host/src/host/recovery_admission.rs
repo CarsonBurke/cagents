@@ -451,7 +451,7 @@ pub(super) fn admit_device_prompts(
     use crate::automations::prompts::remote::Request as R;
     let access = match request {
         R::Watch { .. } => Access::Open,
-        R::Answer(_) => Access::Held,
+        R::Answer(_) | R::Leave { .. } => Access::Held,
     };
     admit_access(host, access, false)
 }
