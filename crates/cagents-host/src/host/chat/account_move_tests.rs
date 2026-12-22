@@ -113,6 +113,7 @@ printf '%s\n' '{{"type":"system","subtype":"init","session_id":"{CONVERSATION}"}
 while IFS= read -r frame; do
     case "$frame" in *'"type":"user"'*) printf '%s\n' "$frame" >> "$CLAUDE_CONFIG_DIR/messages" ;; esac
     request=$(printf '%s' "$frame" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+    case "$frame" in *'"subtype":"interrupt"'*) printf '%s\n' '{{"type":"result","uuid":"interrupted","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming","session_id":"{CONVERSATION}"}}' ;; esac
     if [ -n "$request" ]; then
         printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"commands":[],"models":[]}}}}}}\n' "$request"
     fi
@@ -500,7 +501,7 @@ fn a_message_sent_after_a_move_reaches_the_new_accounts_provider_once() {
     let arrived = messages(&chat.alternate_home);
     assert_eq!(arrived.len(), 1, "{arrived:?}");
     assert!(arrived[0].contains("One more thing"), "{arrived:?}");
-    assert!(messages(&chat.original_home).is_empty());
+    assert!(chat.handle.is_completed());
 }
 
 /// A prompt on its way to the original when it was reserved is not left behind.

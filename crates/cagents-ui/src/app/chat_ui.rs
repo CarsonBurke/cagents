@@ -925,7 +925,8 @@ impl AccountRouteNotice {
 
     /// Why the conversation left the expected account, where that account is why,
     /// as the start of a sentence. `exact` gives the time beside the day it
-    /// is back.
+    /// is back. The line outlasts what it tells, so anything but a reset
+    /// still to come is in the past.
     fn left_because(&self, calendar: &crate::ui_controls::Calendar, exact: bool) -> Option<String> {
         let previous = self
             .previous_label
@@ -941,18 +942,20 @@ impl AccountRouteNotice {
                         calendar.until(at)
                     }
                 })
-                .map_or_else(String::new, |until| format!(" until {until}"))
         };
         match self.cause {
-            RouteCause::Out { until: reset } => Some(format!("{previous} is out{}", until(reset))),
-            RouteCause::SignedOut => Some(format!("{previous} isn't signed in")),
-            RouteCause::ModelOut { until: reset } => Some(format!(
-                "{previous} has no usage left for this model{}",
-                until(reset)
-            )),
-            RouteCause::Unavailable => {
-                Some(format!("{previous} can't take this conversation right now"))
-            }
+            RouteCause::Out { until: reset } => Some(match until(reset) {
+                Some(until) => format!("{previous} is out until {until}"),
+                None => format!("{previous} was out"),
+            }),
+            RouteCause::SignedOut => Some(format!("{previous} wasn't signed in")),
+            RouteCause::ModelOut { until: reset } => Some(match until(reset) {
+                Some(until) => {
+                    format!("{previous} has no usage left for this model until {until}")
+                }
+                None => format!("{previous} had no usage left for this model"),
+            }),
+            RouteCause::Unavailable => Some(format!("{previous} couldn't take this conversation")),
             RouteCause::Default | RouteCause::Compared => None,
         }
     }

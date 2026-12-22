@@ -6820,11 +6820,11 @@ fn account_route_notice_formats_every_reason_in_user_terms() {
             "first@invalid is out until Saturday at 12:00, so",
         ),
         // Unknown, or already past by the time it is read.
-        (None, "first@invalid is out.", "first@invalid is out, so"),
+        (None, "first@invalid was out.", "first@invalid was out, so"),
         (
             Some(now_ms),
-            "first@invalid is out.",
-            "first@invalid is out, so",
+            "first@invalid was out.",
+            "first@invalid was out, so",
         ),
     ] {
         let notice = out(until);
@@ -6843,7 +6843,7 @@ fn account_route_notice_formats_every_reason_in_user_terms() {
     let signed_out = make(RoutingReason::SelectedAccount, RouteCause::SignedOut);
     assert_eq!(
         signed_out.summary_with(&calendar),
-        "Started on second@invalid. first@invalid isn't signed in."
+        "Started on second@invalid. first@invalid wasn't signed in."
     );
     let default = make(RoutingReason::SelectedAccount, RouteCause::Default);
     assert_eq!(
@@ -6878,13 +6878,13 @@ fn account_route_notice_formats_every_reason_in_user_terms() {
     let unavailable = make(RoutingReason::SelectedAccount, RouteCause::Unavailable);
     assert_eq!(
         unavailable.summary_with(&calendar),
-        "Started on second@invalid. first@invalid can't take this conversation right now."
+        "Started on second@invalid. first@invalid couldn't take this conversation."
     );
     let mut unnamed = out(None);
     unnamed.previous_label = None;
     assert_eq!(
         unnamed.summary_with(&calendar),
-        "Started on second@invalid. The other account is out."
+        "Started on second@invalid. The other account was out."
     );
 
     // Defensive variants (PaceSurplus, MissingUsage, SelectedAccount, UserOverride)
@@ -6984,6 +6984,7 @@ fn routed_draft_installs_toggles_dismisses_and_clears_routing_notice() {
     let default = app.known_account(&alternate).unwrap();
     app.choose_accounts_for_test(|registry| registry.set_default(&default));
     report_codex_quota(&mut app, &alternate, false);
+    report_codex_quota(&mut app, &initial_account, true);
     send_and_route(
         &mut app,
         shown_target,
@@ -8475,6 +8476,21 @@ fn a_sole_account_that_is_out_still_sends() {
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.composer_note(), None);
     assert_eq!(runtime.composer.text().trim(), "");
+}
+
+/// The provider's own sign-in isn't another account until someone uses it.
+#[test]
+fn a_new_chat_on_the_only_account_someone_uses_is_sent() {
+    let (mut app, card, target) = draft_app();
+    let only = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let default = app.known_account(&only).unwrap();
+    app.choose_accounts_for_test(|registry| registry.set_default(&default));
+    report_codex_quota(&mut app, &only, false);
+    chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text("Hello"));
+    assert!(!app.draft_routes_through_daemon(target));
+    // Used too, it is.
+    report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), true);
+    assert!(app.draft_routes_through_daemon(target));
 }
 
 #[test]
