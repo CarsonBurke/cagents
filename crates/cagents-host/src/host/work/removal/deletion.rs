@@ -423,7 +423,7 @@ pub(in crate::host) fn delete(
             };
             return Ok(changed(&match &snapshot {
                 Some(snapshot) => format!(
-                    "{reason} What it held before is saved in {}.",
+                    "{reason} The unsaved work from before is saved in {}.",
                     snapshot.refname
                 ),
                 None => reason.into(),
