@@ -28892,6 +28892,8 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
         let mut competing = handle.session();
         competing.reset_owned_codex_listener();
         competing.id = TerminalId::new();
+        // One that nobody chose the account for, so it can move again below.
+        account::routing::Hold::Preferred.record(&mut competing.launch.recipe);
         // A different durable owner wins before this candidate can commit.
         let store = app.session.as_ref().unwrap().operation_store();
         store
