@@ -2015,6 +2015,9 @@ pub mod fixture {
                 review: None,
                 updated_at: String::new(),
                 read: None,
+                size: None,
+                created_at: None,
+                mergeable: None,
             }),
             // Just read, whenever the test runs.
             observed_at_unix_ms: Some(u64::MAX),

@@ -10,8 +10,6 @@ pub mod commands;
 pub mod git;
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod github;
-#[doc(hidden)]
-pub mod github_failure;
 pub mod github_file;
 pub mod github_identity;
 #[doc(hidden)]
@@ -21,6 +19,7 @@ pub mod github_status;
 pub mod peer_encoding;
 pub mod project_location;
 pub mod review;
+pub mod timestamp;
 pub mod worktree_cleanup;
 pub mod worktree_content;
 

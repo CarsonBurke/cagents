@@ -462,6 +462,20 @@ fn a_device_github_request_runs_under_a_deadline() {
         },
     };
     assert!(DeadlineExecutor::for_request(&create).is_some());
+    // A commit's hooks end soon enough for the window to hear what they said.
+    let commit = RepositoryRequest::Commit {
+        request: cagents::repository::CommitRequest {
+            worktree: "/srv".into(),
+            message: "subject".into(),
+        },
+        amend: false,
+    };
+    let commit = DeadlineExecutor::for_request(&commit).unwrap();
+    let budget = commit
+        .deadline
+        .saturating_duration_since(std::time::Instant::now());
+    assert!(budget < cagents::control::DEVICE_OPERATION_DEADLINE);
+    assert!(commit.per_command < budget);
 
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now() + Duration::from_secs(60),

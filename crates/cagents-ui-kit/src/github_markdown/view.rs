@@ -411,7 +411,7 @@ mod tests {
     use super::*;
     use crate::{
         settings::SyntaxTheme,
-        ui_controls::accessibility_probe::{control_bounds, headless_renderer},
+        ui_controls::accessibility_probe::{control_bounds, headless_renderer_in},
     };
     use cosmic::iced::{
         Color, Rectangle, Size,
@@ -476,7 +476,7 @@ mod tests {
             "Opens it.\n\n## Testing\n\nRan every case. Twice, on both machines.",
             None,
         );
-        let mut renderer = headless_renderer();
+        let mut renderer = headless_renderer_in(cosmic::font::default());
         let folded = turn(&article);
         // Its heading, and as much of its text as is certain to be the first
         // sentence's.
@@ -501,7 +501,8 @@ mod tests {
         let open = turn(&article);
         assert_eq!((open.x, open.y), (folded.x, folded.y));
         for ((at, before), (_, after)) in before.into_iter().zip(looks(&article)) {
-            assert!(before == after, "scale and offset {at:?}");
+            let moved = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+            assert_eq!(moved, 0, "pixels, at scale and offset {at:?}");
         }
     }
 }

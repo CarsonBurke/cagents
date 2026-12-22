@@ -6,6 +6,10 @@ pub mod identity;
 mod image;
 #[cfg(target_os = "macos")]
 pub mod inspect;
+mod output;
+/// The line that stands for what a command run with
+/// [`CommandSpec::keep_output_ends`] printed and wasn't kept.
+pub use output::DROPPED as OUTPUT_DROPPED;
 mod poll;
 pub mod stat;
 #[cfg(target_os = "macos")]
@@ -232,6 +236,9 @@ pub const SIGKILL: i32 = 9;
 /// holding the child's stdout or stderr, and the caller of a mutation holds
 /// that repository's mutation lock for the whole call.
 pub const CLEANUP_GRACE: Duration = Duration::from_millis(500);
+/// How long a command that has exited waits for output from a process it left
+/// behind, when only the ends of that output are kept.
+const LINGERING_OUTPUT: Duration = Duration::from_secs(2);
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_STDOUT_LIMIT: usize = 16 * 1024 * 1024;
 pub const DEFAULT_STDERR_LIMIT: usize = 4 * 1024 * 1024;
@@ -342,6 +349,7 @@ pub struct CommandSpec {
     pub timeout: Option<Duration>,
     pub stdout_limit: usize,
     pub stderr_limit: usize,
+    keeps_output_ends: bool,
     // Borrowed only during execute; the journal holds a scoped SH lock. The
     // child opens its independent SH description after fork and retains it across exec.
     pub inherited_lease: Option<i32>,
@@ -363,6 +371,7 @@ impl CommandSpec {
             timeout: Some(DEFAULT_COMMAND_TIMEOUT),
             stdout_limit: DEFAULT_STDOUT_LIMIT,
             stderr_limit: DEFAULT_STDERR_LIMIT,
+            keeps_output_ends: false,
             inherited_lease: None,
             inherited_files: Vec::new(),
             held_directory: None,
@@ -423,6 +432,21 @@ impl CommandSpec {
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
+    }
+
+    /// Lets the command run for as long as it takes. For one a person can
+    /// cancel, such as a commit whose hooks run a test suite.
+    pub fn without_timeout(mut self) -> Self {
+        self.timeout = None;
+        self
+    }
+
+    /// Keeps only the start and end of long output, instead of stopping a
+    /// command that prints more than its limit. For one whose output is read
+    /// by a person and only when it fails, such as a commit's hooks.
+    pub fn keep_output_ends(mut self) -> Self {
+        self.keeps_output_ends = true;
+        self.output_limits(FAILURE_EXCERPT_LIMIT, FAILURE_EXCERPT_LIMIT)
     }
 
     pub fn output_limits(mut self, stdout_limit: usize, stderr_limit: usize) -> Self {
@@ -647,7 +671,9 @@ impl fmt::Display for ProcessFailure {
         if self.kind == ProcessFailureKind::Refused {
             return formatter.write_str(&self.message);
         }
-        write!(formatter, "{}: {}", self.program.display(), self.message)
+        let reason = self.exit_reason();
+        let reason = reason.as_deref().unwrap_or(&self.message);
+        write!(formatter, "{}: {reason}", self.program.display())
     }
 }
 
@@ -660,52 +686,17 @@ impl std::error::Error for ProcessFailure {}
 pub const FAILURE_DETAIL_LIMIT: usize = 200;
 
 impl ProcessFailure {
-    /// The process's own first word on why it failed: the first non-empty line
-    /// of stderr, trimmed and bounded.
-    ///
-    /// A status code alone is not something anyone can act on, and everything
-    /// that is — a GraphQL error naming the repository `gh` could not resolve,
-    /// a missing scope, a rate limit, `fatal: not a git repository` — the
-    /// process writes here, where [`Display`](fmt::Display) then replaces it
-    /// with `{program}: {message}`. `None` means the process said nothing at
-    /// all, which is the only case in which the exit status is the best there
-    /// is.
-    ///
-    /// One line, because a process's stderr is regularly several: `gh`'s
-    /// unauthenticated message alone is two sentences, and pasting a paragraph
-    /// into a one-line notice shows the user neither.
-    ///
-    /// A method on the failure rather than a free function per caller: the
-    /// `gh` surface and the `git` surface had a character-for-character
-    /// identical copy each, with a bound apiece that nothing kept equal.
-    ///
-    /// Raw, and it stays raw: this answers what the process wrote, not what a
-    /// notice should say. Whether those words describe the fault at all
-    /// depends on [`Self::kind`], and that judgement lives in
-    /// [`Self::reported_detail`] - a caller reading stderr to recognise a
-    /// sentence it knows, as `github::is_no_checks` does, must not have that
-    /// judgement applied behind its back.
-    ///
-    /// The bound is taken at a character boundary, because stderr is arbitrary
-    /// bytes and `char_indices().nth(n)` yields the start of the (n+1)-th
-    /// character - never the middle of one.
-    pub fn stderr_line(&self) -> Option<String> {
-        let text = String::from_utf8_lossy(&self.stderr);
-        let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-        Some(match line.char_indices().nth(FAILURE_DETAIL_LIMIT) {
-            Some((index, _)) => format!("{}\u{2026}", &line[..index]),
-            None => line.to_owned(),
-        })
-    }
-
     /// What to report about this failure, in whichever words actually describe
     /// it.
     ///
     /// [`ProcessFailureKind::Exit`] is the one kind whose own `message` says
-    /// nothing: `Display` renders it as `{program}: process exited with status
-    /// 4`, a number standing in for the two sentences `gh` wrote about
-    /// how to log in, or for `fatal: not a git repository`. So it is the one
-    /// kind whose stderr is preferred, and only when there is some.
+    /// nothing: `process exited with status 4` is a number standing in for
+    /// the two sentences `gh` wrote about how to log in, or for `fatal: not a
+    /// git repository`. So it is the one kind whose stderr is preferred, and
+    /// only when there is some. [`Display`](fmt::Display) prefers it too,
+    /// after the program's name.
+    ///
+    /// Never quotes a credential, such as one in a remote's address.
     ///
     /// Every other kind is named by this program rather than by the process: a
     /// timeout, a cancellation, a spawn that never happened, an output limit,
@@ -722,10 +713,86 @@ impl ProcessFailure {
     /// this very rule; one helper holding the whole rule is what stops the two
     /// from drifting apart again.
     pub fn reported_detail(&self) -> String {
+        self.exit_reason().unwrap_or_else(|| self.to_string())
+    }
+
+    /// The line of stderr that explains an exit, fit to be shown.
+    fn exit_reason(&self) -> Option<String> {
         if self.kind != ProcessFailureKind::Exit {
-            return self.to_string();
+            return None;
         }
-        self.stderr_line().unwrap_or_else(|| self.to_string())
+        self.stderr_reason()
+    }
+
+    /// The line of stderr most likely to say why the process failed: Git's
+    /// `fatal:` or `error:`, or else the first that says anything of its own.
+    /// SSH warns before it gives its reason, so of what it said the last.
+    /// Fit to be shown: bounded, and without credentials.
+    ///
+    /// One line, because a process's stderr is regularly several: `gh`'s
+    /// unauthenticated message alone is two sentences, and pasting a paragraph
+    /// into a one-line notice shows the user neither.
+    ///
+    /// Whether it describes the fault at all depends on [`Self::kind`], which
+    /// [`Self::reported_detail`] judges. `None` means the process said
+    /// nothing, the only case in which its exit status is the best there is.
+    pub fn stderr_reason(&self) -> Option<String> {
+        let mut first = None;
+        let mut last = None;
+        let mut bare = None;
+        for line in output::readable(&self.stderr) {
+            if line.starts_with(output::UNREADABLE_REMOTE) && last.is_some() {
+                first = last;
+                break;
+            }
+            if output::is_git_progress(&line)
+                || output::is_git_epilogue(&line)
+                || output::is_decoration(&line)
+            {
+                bare.get_or_insert(line);
+            } else if line.starts_with("fatal:") || line.starts_with("error:") {
+                first = Some(line);
+                break;
+            } else {
+                first.get_or_insert_with(|| line.clone());
+                last = Some(line);
+            }
+        }
+        let line = first.or(bare)?;
+        Some(output::bounded(
+            line.trim_start().to_owned(),
+            FAILURE_DETAIL_LIMIT,
+        ))
+    }
+
+    /// The start of stderr as one log entry of at most `limit` characters,
+    /// without credentials.
+    pub fn stderr_excerpt(&self, limit: usize) -> String {
+        let mut excerpt = String::new();
+        for line in output::readable(&self.stderr) {
+            if !excerpt.is_empty() {
+                excerpt.push('\n');
+            }
+            excerpt.push_str(&line);
+            if excerpt.len() >= limit {
+                break;
+            }
+        }
+        if let Some((end, _)) = excerpt.char_indices().nth(limit) {
+            excerpt.truncate(end);
+        }
+        excerpt
+    }
+
+    /// Everything the process printed that is kept, stdout then stderr, as
+    /// lines a person can read: no credentials, escape sequences or
+    /// overwritten progress. Bounded, keeping the start and more of the end.
+    pub fn output_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = output::readable(&self.stdout)
+            .chain(output::readable(&self.stderr))
+            .collect();
+        output::shorten(&mut lines);
+        lines
     }
 }
 
@@ -1228,8 +1295,15 @@ fn output_limit_message(
     }
 }
 
+/// The start of `output`, in whole lines: half an address would hide that the
+/// rest of it is a password.
 fn failure_excerpt(mut output: Vec<u8>) -> Vec<u8> {
-    output.truncate(FAILURE_EXCERPT_LIMIT);
+    if output.len() > FAILURE_EXCERPT_LIMIT {
+        output.truncate(FAILURE_EXCERPT_LIMIT);
+        if let Some(end) = output.iter().rposition(|byte| *byte == b'\n') {
+            output.truncate(end + 1);
+        }
+    }
     output
 }
 
@@ -1257,6 +1331,106 @@ mod tests {
             "gh: process was terminated by signal 9"
         );
         assert_eq!(failure(None, None), "gh: process exited unsuccessfully");
+    }
+
+    #[test]
+    fn a_failed_exit_is_described_by_what_the_process_said() {
+        let failure = ProcessOutput {
+            exit_code: Some(128),
+            signal: None,
+            success: false,
+            stdout: b"progress\n".to_vec(),
+            stderr: b"\nfatal: unable to access 'https://me:secret@example.invalid/a.git/'\n"
+                .to_vec(),
+        }
+        .require_success(Path::new("git"))
+        .unwrap_err();
+        let said = "fatal: unable to access 'https://[redacted]@example.invalid/a.git/'";
+        assert_eq!(failure.to_string(), format!("git: {said}"));
+        assert_eq!(failure.reported_detail(), said);
+        assert_eq!(failure.output_lines(), ["progress", said]);
+        // Git says what it is about to do before it says why it couldn't.
+        let worktree = |rest: &str| ProcessFailure {
+            stderr: format!("Preparing worktree (new branch 'n')\n{rest}").into_bytes(),
+            ..failure.clone()
+        };
+        assert_eq!(
+            worktree("fatal: '/w/n' already exists\n").to_string(),
+            "git: fatal: '/w/n' already exists"
+        );
+        assert_eq!(
+            worktree("setup: npm is not installed\n").to_string(),
+            "git: setup: npm is not installed"
+        );
+        assert_eq!(
+            worktree("").to_string(),
+            "git: Preparing worktree (new branch 'n')"
+        );
+        // SSH says why, and Git only that it was SSH.
+        let ssh = |said: &str| ProcessFailure {
+            stderr: format!(
+                "{said}fatal: Could not read from remote repository.\n\n\
+                 Please make sure you have the correct access rights\n\
+                 and the repository exists.\n"
+            )
+            .into_bytes(),
+            ..failure.clone()
+        };
+        assert_eq!(
+            ssh("ssh: connect to host example.invalid port 22: Connection refused\r\n")
+                .reported_detail(),
+            "ssh: connect to host example.invalid port 22: Connection refused"
+        );
+        assert_eq!(
+            ssh(
+                "Warning: Permanently added 'example.invalid' (ED25519) to the list of known hosts.\r\n\
+                 git@example.invalid: Permission denied (publickey).\r\n"
+            )
+            .reported_detail(),
+            "git@example.invalid: Permission denied (publickey)."
+        );
+        assert_eq!(
+            ssh("remote: \nremote: ========\nremote: \n\
+                 remote: ERROR: The project could not be found.\n\
+                 remote: \nremote: ========\nremote: \n")
+            .reported_detail(),
+            "remote: ERROR: The project could not be found."
+        );
+        assert_eq!(
+            ssh("fatal: '/w/n' does not appear to be a git repository\n").reported_detail(),
+            "fatal: '/w/n' does not appear to be a git repository"
+        );
+        assert_eq!(
+            ssh("").reported_detail(),
+            "fatal: Could not read from remote repository."
+        );
+        // Likewise a command Git ran in each submodule.
+        assert_eq!(
+            ProcessFailure {
+                stderr: b"vendor/a: permission denied\n\
+                          fatal: run_command returned non-zero status for vendor/a\n.\n"
+                    .to_vec(),
+                ..failure.clone()
+            }
+            .reported_detail(),
+            "vendor/a: permission denied"
+        );
+        assert_eq!(
+            ProcessFailure {
+                stderr: b"fatal: run_command returned non-zero status for vendor/a\n.\n".to_vec(),
+                ..failure.clone()
+            }
+            .reported_detail(),
+            "fatal: run_command returned non-zero status for vendor/a"
+        );
+        assert_eq!(failure.stderr_excerpt(10), "fatal: una");
+        // Every other kind is this program's to describe.
+        let timed_out = ProcessFailure {
+            kind: ProcessFailureKind::TimedOut,
+            message: "operation timed out after 2s".into(),
+            ..failure
+        };
+        assert_eq!(timed_out.to_string(), "git: operation timed out after 2s");
     }
 
     #[test]

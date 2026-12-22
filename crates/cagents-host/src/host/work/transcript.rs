@@ -102,9 +102,11 @@ impl Reader {
         }
         let by_subagent = self.subagent || value["isSidechain"] == true;
         let mut signals = Vec::new();
-        let content = &value["message"]["content"];
+        let steered = crate::agent::claude::queued_prompt(value);
+        let content = steered.unwrap_or(&value["message"]["content"]);
         match value["type"].as_str() {
-            Some("user") => {
+            Some("attachment") if steered.is_none() => {}
+            Some("user" | "attachment") => {
                 if let Some(text) = content.as_str() {
                     signals.extend(prose(text));
                 }

@@ -284,6 +284,15 @@ pub struct GitHubHeadRepository {
 
 /// Source identity is never inferred from the PR's base repository or author.
 impl PullRequest {
+    /// Keeps only the first sentence of its description. A listing is held
+    /// in memory, on disk and in caches other processes read, and shows no
+    /// more of it than that.
+    pub fn summarize(&mut self) {
+        if let Some(body) = self.body.take() {
+            self.summary = crate::work::first_sentence(&body);
+        }
+    }
+
     pub fn head_repository_key(&self) -> Option<GitHubRepoKey> {
         GitHubRepoKey::new(
             self.url.host_str()?,
@@ -319,6 +328,10 @@ pub struct PullRequest {
     pub title: String,
     #[serde(default)]
     pub body: Option<String>,
+    /// The first sentence of its description, in a listing that kept no more
+    /// of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     pub state: RemoteValue,
     #[serde(default)]
     pub is_draft: bool,
@@ -1443,9 +1456,7 @@ impl GitHubError {
     /// it is shown, and kept in what the daemon sends its windows.
     pub fn reported_detail(&self) -> String {
         match self {
-            Self::Process(failure) => {
-                crate::github_failure::without_credentials(&failure.reported_detail())
-            }
+            Self::Process(failure) => failure.reported_detail(),
             other => other.to_string(),
         }
     }
