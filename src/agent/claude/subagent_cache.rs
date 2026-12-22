@@ -22,9 +22,9 @@ const LIFETIME: &str = "1h";
 const SETTING: &str = "subagentPromptCacheTtl";
 
 /// Settings that leave the lifetime to Claude Code, whatever their value. The
-/// first names a gateway to sign in to, which may refuse the hour. The second
-/// names a program that computes settings cagents does not see.
-const DECIDING_SETTINGS: [&str; 2] = ["forceLoginGatewayUrl", "policyHelper"];
+/// first names a gateway to sign in to, which may refuse the hour. The others
+/// name programs that compute settings cagents does not see.
+const DECIDING_SETTINGS: [&str; 3] = ["forceLoginGatewayUrl", "policyHelper", "policyHelpers"];
 
 /// Variables that leave the lifetime to Claude Code, whatever their value. The
 /// first three choose it. The rest send requests to a gateway or a cloud
@@ -42,8 +42,13 @@ const DECIDING_VARIABLES: [&str; 10] = [
     "CLAUDE_CODE_USE_VERTEX",
 ];
 
-/// The variables to add to `environment`, which is exactly what `launch` will
-/// start Claude with, or `None` where the lifetime is not cagents' to choose.
+/// The variables among [`DECIDING_VARIABLES`] that a chat never receives from
+/// the person's environment (#8814). They are the person's choice all the same.
+pub const NOT_PASSED_TO_CHATS: [&str; 2] = ["ENABLE_PROMPT_CACHING_1H", "FORCE_PROMPT_CACHING_5M"];
+
+/// The variables to add to what `launch` will start Claude with, or `None`
+/// where the lifetime is not cagents' to choose. `environment` is what Claude
+/// starts with, and any choice of the person's that won't reach it.
 pub fn variables(
     launch: &LaunchRecipe,
     environment: impl Fn(&str) -> Option<String>,
@@ -324,6 +329,10 @@ mod tests {
                 true,
             ),
             (r#"{"policyHelper":{"path":"/opt/policy"}}"#, true),
+            (
+                r#"{"policyHelpers":{"linux":{"path":"/opt/policy"}}}"#,
+                true,
+            ),
             (r#"{"env":{"ENABLE_PROMPT_CACHING_1H":"1"}}"#, true),
             (r#"{"env":{"FORCE_PROMPT_CACHING_5M":"1"}}"#, true),
             (r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#, true),

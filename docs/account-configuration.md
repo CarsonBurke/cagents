@@ -263,8 +263,8 @@ wait more than five minutes, or your provider refuses the hour, set
 every account from the next session you start. cagents asks for the hour with
 `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`, which overrides an agent definition's
 own `cacheTtl`, and leaves it out where your environment already sets it, a
-settings file chooses a lifetime, or either points Claude Code at a gateway or
-cloud provider.
+settings file chooses a lifetime or runs a policy helper, or either points Claude
+Code at a gateway or cloud provider.
 
 Claude's default user MCP file is `~/.claude.json`. With `CLAUDE_CONFIG_DIR` set,
 it is `.claude.json` inside that directory. Only the top-level `mcpServers` map
