@@ -48,7 +48,7 @@ fn opened_from(forge: &Forge, snapshot: &forge::Snapshot) -> OpenedFrom {
     heads
         .into_iter()
         .map(|head| {
-            let mut from_it: Vec<_> = snapshot.from_branch(head).collect();
+            let mut from_it: Vec<_> = snapshot.of_branch(head).collect();
             from_it.sort_by_key(|pull_request| pull_request.number);
             let opened = from_it
                 .into_iter()
