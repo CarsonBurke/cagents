@@ -969,10 +969,10 @@ impl Attempt<'_> {
                 .into_iter()
                 .flat_map(|accounts| accounts.keys().cloned())
                 .collect();
-            left.insert(current.id());
             if let Some(pick) = &self.pick {
                 left = accounts.but(pick.account);
             }
+            left.insert(current.id());
             let reservations = Arc::clone(self.host.account_reservations());
             let mut routing = account_selection::Routing::lock(&reservations);
             let accounts = accounts.with_load(self.host, &mut routing);
@@ -1324,38 +1324,22 @@ pub(in crate::host) fn continue_on(
         .mailbox()
         .ok_or("cagents can't move conversations now. Restart cagents, then try again.")?;
     let gone = "This conversation isn't open any more. Reopen it, then try again.";
-    let (session, stopped) = {
+    let (provider, handle) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state.chats.get(&chat).ok_or(gone)?;
-        (record.current_session(), record.handle())
+        (record.session().launch.provider, record.handle())
     };
-    // Its process may have been paused since the limit stopped it, which
-    // leaves only this one to say so.
-    let limit = super::current_chat_limit(session.launch.provider, &stopped).unwrap_or_else(|| {
-        UsageLimit {
-            summary: String::new(),
-            reset: None,
-            resets_at: None,
-        }
-    });
-    let unsent = refused_before_it_began(stopped.failure().as_deref());
-    let paused = stopped.provider_parked() || stopped.is_completed();
-    let chat = if paused {
-        let reopened = mailbox::with_control(host, || {
-            resume::reopen(host, &session, resume::Basis::Prompt)
-        })
-        .unwrap_or_else(|| Err("cagents is closing or updating".into()))
-        .map_err(|error| {
-            tracing::warn!(%chat, %error, "a paused conversation could not be reopened to move it");
-            "This conversation is paused and couldn't be reopened. Resume it, then try again."
-        })?;
-        reopened.session.id
-    } else {
-        chat
-    };
-    let handle = host.chat_presentation().handle(chat).ok_or(gone)?;
-    if paused && until(READY, &handle, |snapshot| snapshot.ready).is_none() {
-        return Err("This conversation is still being reopened. Try again in a moment.".into());
+    // The process it left has the same failure. Only where it went can move.
+    if handle.is_completed() {
+        return Err(gone.into());
+    }
+    let limit = super::current_chat_limit(provider, &handle);
+    let unsent = refused_before_it_began(handle.failure().as_deref());
+    if limit.is_none() && !unsent {
+        return Err(
+            "This conversation isn't stopped at a usage limit any more. Send a message to go on."
+                .into(),
+        );
     }
     stays_for(host, chat, &handle)?;
     let turn = Turn::of(host, chat).ok_or(gone)?;
@@ -1367,7 +1351,11 @@ pub(in crate::host) fn continue_on(
         chat,
         stop: Stop::new(turn, handle.finished_at().unwrap_or_else(now)),
         run: None,
-        limit: &limit,
+        limit: limit.as_ref().unwrap_or(&UsageLimit {
+            summary: String::new(),
+            reset: None,
+            resets_at: None,
+        }),
         pick: Some(Pick { account, unsent }),
     };
     let end = attempt.carry(&done);

@@ -88,8 +88,8 @@ impl ControlClient {
         &mut self,
         request: crate::terminal_ipc::named::ChatContinueOn,
     ) -> Result<Option<crate::terminal_ipc::named::ChatContinueOnReply>, ControlError> {
-        // It may wait for another move, reopen a paused conversation, and
-        // then takes as long as a provider does to start.
+        // It may wait for another conversation's move, and then takes as long
+        // as a provider does to start.
         self.request_named_until(request, Instant::now() + CONTINUE_TIMEOUT)
     }
 
