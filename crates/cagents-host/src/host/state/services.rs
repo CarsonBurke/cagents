@@ -1,6 +1,6 @@
 //! Lock-independent handles for daemon background services and runtime
 //! subsystems (`work`, `candidates`, `schedules`, `automations`,
-//! `prompt_answering`, `merge_automations`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
+//! `prompt_answering`, `prompt_offers`, `merge_automations`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
 //! `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
 //! `channel_titles`, `workspace_registry`, `execution_registry`, `mailbox`,
 //! `mailbox_seal`, and `notifications`).
@@ -26,6 +26,7 @@ struct Inner {
     schedules_failed: Option<String>,
     automations: Option<super::super::automations::Handle>,
     prompt_answering: Option<super::super::automations::prompts::Handle>,
+    prompt_offers: Arc<super::super::automations::prompts::Offers>,
     merge_automations: Option<super::super::automations::merges::Handle>,
     merged_worktree_notices: Option<super::super::work::merged_notices::Handle>,
     browser_cdp: Option<Arc<super::super::browser_cdp::Bridge>>,
@@ -53,6 +54,7 @@ impl Default for Inner {
             schedules_failed: None,
             automations: None,
             prompt_answering: None,
+            prompt_offers: Arc::default(),
             merge_automations: None,
             merged_worktree_notices: None,
             browser_cdp: None,
@@ -181,6 +183,15 @@ impl ServiceHandles {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .prompt_answering
+            .clone()
+    }
+
+    /// The prompts linked computers' automations answer here.
+    pub(in crate::host) fn prompt_offers(&self) -> Arc<super::super::automations::prompts::Offers> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .prompt_offers
             .clone()
     }
 

@@ -1,0 +1,333 @@
+//! The device's side of answering its prompts with a linked computer's
+//! automations; see [`crate::automations::prompts::remote`].
+//!
+//! It offers only the prompts no automation here answers, and holds a
+//! decision to what one here is held to: the prompt must still wait,
+//! unchanged, in a session answering isn't turned off for, and the answer
+//! must be one an automation may give.
+
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
+
+use uuid::Uuid;
+
+use super::{
+    By, IDLE_RECHECK, Key, NOT_ACCEPTING, Places, SETTLED_RETENTION_MS, agent_execution,
+    answers_prompts, chat, context, decision, keep_settled, route, send, shared, waiting,
+};
+use crate::{
+    automations::prompts::{
+        Decision, Outcome,
+        remote::{Answer, Answered, Offer, Reply, Request, Waiting, digest},
+    },
+    device_trust::RELAY_WATCH,
+    host::{
+        agent_execution::mailbox::{self, relay::relaying},
+        device_trust as trust,
+        state::{ClientId, SharedHost},
+        wake::Wake,
+    },
+    model::TerminalId,
+    terminal_ipc::{MAX_FRAME_BYTES, ProtocolError, ProtocolErrorCode},
+};
+
+/// How much one answer to a watch carries, leaving the rest of a frame for
+/// its envelope. Prompts past it are given once others are answered.
+const WATCH_BYTES: usize = MAX_FRAME_BYTES / 2;
+/// How many answers are remembered, for one sent again.
+const REMEMBERED: usize = 256;
+const NAME_CHARS: usize = 128;
+
+/// What the linked computers whose automations answer prompts here share.
+#[derive(Default)]
+pub(in crate::host) struct Offers {
+    /// How many of them wait for prompts; lets a session's wake cost nothing
+    /// while none does.
+    watching: AtomicUsize,
+    wake: Wake,
+    answered: Mutex<VecDeque<(Uuid, Answered)>>,
+}
+
+impl Offers {
+    /// Tells whoever watches that the prompts to offer may have changed.
+    pub(in crate::host) fn changed(&self) {
+        if self.watching.load(Ordering::Acquire) > 0 {
+            self.wake.notify();
+        }
+    }
+
+    fn watch(&self) -> Watching<'_> {
+        self.watching.fetch_add(1, Ordering::AcqRel);
+        Watching(self)
+    }
+}
+
+struct Watching<'a>(&'a Offers);
+
+impl Drop for Watching<'_> {
+    fn drop(&mut self) {
+        self.0.watching.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn internal(error: impl ToString) -> ProtocolError {
+    ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
+}
+
+/// An answer to send again: nothing became of it yet.
+fn later() -> ProtocolError {
+    ProtocolError::new(ProtocolErrorCode::DaemonBusy, NOT_ACCEPTING, true)
+}
+
+pub(in crate::host) fn serve(
+    host: &SharedHost,
+    client: ClientId,
+    request: Request,
+) -> Result<Reply, ProtocolError> {
+    let peer = relaying(host, client)?;
+    match request {
+        Request::Watch { seen } => watch(host, client, seen.as_deref()),
+        Request::Answer(answer) => {
+            let computer = trust::peer_label_at(&trust::trust_path()?, peer);
+            answer_once(host, computer.as_deref(), answer).map(Reply::Answered)
+        }
+    }
+}
+
+fn watch(host: &SharedHost, client: ClientId, seen: Option<&str>) -> Result<Reply, ProtocolError> {
+    let registry = agent_execution::registry(host).map_err(internal)?;
+    let offers = host.services().prompt_offers();
+    let _watching = offers.watch();
+    let deadline = Instant::now() + RELAY_WATCH;
+    loop {
+        // Read before looking, so a prompt that appears meanwhile ends the
+        // wait below.
+        let observed = offers.wake.generation().unwrap_or_default();
+        relaying(host, client)?;
+        // Refused rather than answered, so the linked computer waits before
+        // asking a stopping daemon again.
+        if host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shutting_down()
+        {
+            return Err(ProtocolError::daemon_shutdown_committed());
+        }
+        let offered = offered(host, &registry).map_err(internal)?;
+        let named = name(&offered);
+        if seen != Some(named.as_str()) {
+            return Ok(Reply::Waiting(Waiting {
+                seen: named,
+                prompts: describe(host, &registry, offered),
+            }));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(Reply::Unchanged);
+        }
+        offers.wake.wait(observed, Some(left.min(IDLE_RECHECK)));
+    }
+}
+
+/// Names exactly the prompts `offered`.
+fn name(offered: &[(TerminalId, chat::Request)]) -> String {
+    let prompts: Vec<String> = offered
+        .iter()
+        .map(|(session, request)| format!("{session} {}", digest(request)))
+        .collect();
+    crate::digest::sha256_hex(prompts.join("\n"))
+}
+
+/// Each of `offered` with what a run is told about it, as many as one answer
+/// carries. One whose session closed meanwhile is left out.
+fn describe(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    offered: Vec<(TerminalId, chat::Request)>,
+) -> Vec<Offer> {
+    let mut left = WATCH_BYTES;
+    offered
+        .into_iter()
+        .filter_map(|(session, request)| {
+            let prompt = context(host, registry, session, &request, String::new())
+                .inspect_err(|error| {
+                    tracing::debug!(%error, %session, "a prompt can no longer be offered");
+                })
+                .ok()?;
+            let offer = Offer {
+                session,
+                digest: digest(&request),
+                prompt,
+            };
+            let bytes = serde_json::to_string(&offer).ok()?.len();
+            left = left.checked_sub(bytes)?;
+            Some(offer)
+        })
+        .collect()
+}
+
+/// The prompts waiting here that an automation elsewhere may answer: none of
+/// a session an automation here covers or runs, none answering is turned off
+/// for, and none already left for the person.
+fn offered(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+) -> Result<Vec<(TerminalId, chat::Request)>, String> {
+    let waiting = waiting(host);
+    if waiting.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = super::now()?;
+    let mut offered = Vec::new();
+    // Those to keep as the person's: what waits while answering is off for
+    // its session, and what is kept already but would soon be forgotten.
+    let mut left: Vec<(Key, chat::Request)> = Vec::new();
+    {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let answerers = registry.prompt_answerers()?;
+        let own = registry.prompt_answering_automations()?;
+        let places = Places::new(&registry, &answerers)?;
+        let opt_outs: BTreeSet<TerminalId> = registry.prompt_opt_outs()?.into_iter().collect();
+        let (settled, _) = registry.settled_prompts(now, SETTLED_RETENTION_MS)?;
+        for (session, directory, requests) in waiting {
+            if answers_prompts(&registry, session, &own)?
+                || route(&answerers, places.project(&directory).as_deref()).is_some()
+            {
+                continue;
+            }
+            let lineage = registry
+                .session_lineage(session)?
+                .map_or(session, |lineage| lineage.0);
+            let off = opt_outs.contains(&session) || opt_outs.contains(&lineage);
+            for request in requests {
+                let settled_at = settled
+                    .iter()
+                    .find(|settled| settled.session == session && settled.request == request)
+                    .map(|settled| settled.at_ms);
+                match settled_at {
+                    Some(at) if now.saturating_sub(at) < SETTLED_RETENTION_MS / 2 => {}
+                    None if !off => offered.push((session, request)),
+                    _ => left.push(((session, request.id.clone()), request)),
+                }
+            }
+        }
+    }
+    keep_settled(registry, &left, now);
+    Ok(offered)
+}
+
+/// Applies `answer`, decided on the linked `computer`, unless it was before.
+fn answer_once(
+    host: &SharedHost,
+    computer: Option<&str>,
+    answer: Answer,
+) -> Result<Answered, ProtocolError> {
+    let offers = host.services().prompt_offers();
+    // Held until it is applied, so one sent again meanwhile finds it.
+    let mut answered = offers.answered.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, answered)) = answered.iter().find(|(id, _)| *id == answer.id) {
+        return Ok(answered.clone());
+    }
+    let id = answer.id;
+    let became = apply(host, computer, answer)?;
+    if answered.len() >= REMEMBERED {
+        answered.pop_front();
+    }
+    answered.push_back((id, became.clone()));
+    Ok(became)
+}
+
+fn apply(
+    host: &SharedHost,
+    computer: Option<&str>,
+    answer: Answer,
+) -> Result<Answered, ProtocolError> {
+    let registry = agent_execution::registry(host).map_err(internal)?;
+    if mailbox::refuses_for_update(host) {
+        return Err(later());
+    }
+    let handle = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chats
+        .get(&answer.session)
+        .map(|record| record.handle());
+    let Some(expected) = handle.and_then(|handle| {
+        handle
+            .requests()
+            .into_iter()
+            .find(|request| digest(request) == answer.digest)
+    }) else {
+        return Ok(unanswered(
+            Outcome::Superseded,
+            "The prompt was answered before the automation's answer reached it",
+        ));
+    };
+    let offered = offered(host, &registry).map_err(internal)?;
+    if !offered.contains(&(answer.session, expected.clone())) {
+        return Ok(unanswered(
+            Outcome::Withdrawn,
+            "The prompt is no longer an automation's to answer from another computer",
+        ));
+    }
+    let now = super::now().map_err(internal)?;
+    let key = (answer.session, expected.id.clone());
+    let by = By {
+        automation: answer.automation,
+        firing: None,
+        agent: None,
+    };
+    let became = match shared::resolve(&expected, &answer.verdict) {
+        Err(error) => unanswered(Outcome::Failed, &error),
+        Ok(resolution) => {
+            let decision = Decision {
+                id: answer.id,
+                outcome: resolution.outcome,
+                action: resolution.action,
+                reason: resolution.reason,
+                ..decision(&key, &expected, by, now)
+            };
+            let name = noted_as(&answer.by, computer);
+            let decision = send(host, &key, &expected, resolution.answer, decision, &name);
+            if decision.reason == NOT_ACCEPTING {
+                return Err(later());
+            }
+            Answered {
+                outcome: decision.outcome,
+                action: decision.action,
+                reason: decision.reason,
+            }
+        }
+    };
+    // Whatever came of it, it isn't offered again.
+    keep_settled(&registry, &[(key, expected)], now);
+    Ok(became)
+}
+
+fn unanswered(outcome: Outcome, reason: &str) -> Answered {
+    Answered {
+        outcome,
+        action: None,
+        reason: reason.into(),
+    }
+}
+
+/// How the session's note names an automation on `computer`.
+fn noted_as(automation: &str, computer: Option<&str>) -> String {
+    let name = automation.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name: String = name.chars().take(NAME_CHARS).collect();
+    match computer {
+        Some(computer) => format!("{name} on {computer}"),
+        None => name,
+    }
+}
+
+#[cfg(test)]
+#[path = "remote_tests.rs"]
+mod tests;

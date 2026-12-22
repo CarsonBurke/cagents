@@ -382,6 +382,23 @@ impl Operation for crate::device_trust::Relay {
     type Reply = crate::device_trust::RelayReply;
 }
 
+/// Answers a device's waiting prompts with a linked computer's automations:
+/// see [`crate::automations::prompts::remote`].
+#[derive(Serialize, Deserialize)]
+pub struct DevicePrompts(
+    #[serde(with = "automation_reply_json")] pub crate::automations::prompts::remote::Request,
+);
+
+#[derive(Serialize, Deserialize)]
+pub struct DevicePromptsReply(
+    #[serde(with = "automation_reply_json")] pub crate::automations::prompts::remote::Reply,
+);
+
+impl Operation for DevicePrompts {
+    const CAPABILITY: Capability = Capability::DevicePrompts;
+    type Reply = DevicePromptsReply;
+}
+
 /// Lists this computer's current mail-relay link states for linked devices:
 /// see [`crate::device_trust::RelayStatuses`].
 impl Operation for crate::device_trust::RelayStatuses {
@@ -1827,6 +1844,131 @@ mod tests {
             assert_eq!(encoded, vec![3, wire_index, 1]);
             assert_eq!(postcard::from_bytes::<RelayReply>(&encoded).unwrap(), reply);
         }
+    }
+
+    /// Two linked computers' daemons may be of different releases, so what
+    /// carries a device's prompts and their answers is pinned, and a prompt
+    /// this release can't read holds up no other.
+    #[test]
+    fn device_prompts_frames_match_the_recording() {
+        use crate::automations::prompts::{
+            Outcome, PromptContext, Task, Verdict, VerdictKind,
+            remote::{Answer, Answered, Offer, Reply, Request, Waiting, digest},
+        };
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/device.prompts.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = DevicePrompts::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let id = uuid::Uuid::from_u128;
+        let session = TerminalId::from_uuid(id(1));
+        let request = crate::chat::Request {
+            kind: crate::chat::RequestKind::Approval,
+            id: "permission-1".into(),
+            title: "Run a command".into(),
+            description: "cargo test".into(),
+            fields: Vec::new(),
+            actions: vec![crate::chat::Choice {
+                id: "allow".into(),
+                label: "Allow".into(),
+                description: String::new(),
+            }],
+        };
+        let offer = Offer {
+            session,
+            digest: digest(&request),
+            prompt: PromptContext {
+                reference: String::new(),
+                request,
+                provider: crate::agent::Provider::Claude,
+                directory: "/work/parser".into(),
+                permission_mode: Some("default".into()),
+                title: Some("Fix the parser".into()),
+                task: Some(Task {
+                    text: "Fix the parser".into(),
+                    by_person: true,
+                }),
+                transcript: "ran: git status".into(),
+            },
+        };
+        let answer = Request::Answer(Answer {
+            id: id(2),
+            session,
+            digest: offer.digest.clone(),
+            automation: id(3),
+            by: "Permission reviewer".into(),
+            verdict: Verdict {
+                reference: "P1".into(),
+                decision: VerdictKind::Answer,
+                action: Some("allow".into()),
+                answers: Vec::new(),
+                reason: "It only runs the tests".into(),
+            },
+        });
+        let waiting = Reply::Waiting(Waiting {
+            seen: "seen".into(),
+            prompts: vec![offer.clone()],
+        });
+        let sent =
+            NamedEnvelope::new(311, 42, proof.clone(), feature, DevicePrompts(answer)).unwrap();
+        let answered =
+            NamedEnvelope::new(311, 42, proof, feature, DevicePromptsReply(waiting.clone()))
+                .unwrap();
+        for (name, envelope) in [("request", &sent), ("response", &answered)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
+        }
+        let decoded = answered.decode_payload::<DevicePromptsReply>().unwrap();
+        assert_eq!(decoded.0, waiting);
+
+        for (request, json) in [
+            (
+                Request::Watch { seen: None },
+                serde_json::json!({"Watch": {"seen": null}}),
+            ),
+            (
+                Request::Watch {
+                    seen: Some("seen".into()),
+                },
+                serde_json::json!({"Watch": {"seen": "seen"}}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&request).unwrap(), json);
+        }
+        for (reply, json) in [
+            (Reply::Unchanged, serde_json::json!("Unchanged")),
+            (
+                Reply::Answered(Answered {
+                    outcome: Outcome::Deferred,
+                    action: None,
+                    reason: "Unsure".into(),
+                }),
+                serde_json::json!({"Answered": {
+                    "outcome": "Deferred", "action": null, "reason": "Unsure"
+                }}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&reply).unwrap(), json);
+        }
+
+        let mut newer = serde_json::to_value(&waiting).unwrap();
+        let prompts = newer["Waiting"]["prompts"].as_array_mut().unwrap();
+        let mut unknown = prompts[0].clone();
+        unknown["prompt"]["request"]["kind"] = "Telepathy".into();
+        prompts.insert(0, unknown);
+        prompts[1]["prompt"]["added_later"] = true.into();
+        let Reply::Waiting(read) = serde_json::from_value(newer).unwrap() else {
+            panic!("a waiting reply");
+        };
+        assert_eq!(read.prompts, [offer]);
     }
 
     #[test]

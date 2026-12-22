@@ -15,6 +15,7 @@
 //! history, and stop when it is turned off.
 
 mod ledger;
+mod remote;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,6 +31,7 @@ use uuid::Uuid;
 
 pub(super) use self::ledger::SETTLED_RETENTION_MS;
 use self::ledger::{Claim, Key, Ledger, Routed, Turn};
+pub(in crate::host) use self::remote::{Offers, serve};
 use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
     automations::{
@@ -66,6 +68,7 @@ const RESTORED_RETENTION_MS: u64 = 30 * SETTLED_RETENTION_MS;
 const STALLED: &str = "The automation's run stopped responding";
 const LOST: &str = "The automation's run could not be read";
 const TAKEN_OVER: &str = "You took over the automation's session";
+const NOT_ACCEPTING: &str = "The daemon stopped accepting work before it could answer";
 
 pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
     if host.services().automations().is_none() {
@@ -91,8 +94,10 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
 }
 
 /// Tells it a session's prompts or activity may have changed. Nothing while
-/// no automation answers prompts: it has nothing to watch.
+/// no automation answers prompts, here or on a linked computer: it has
+/// nothing to watch.
 pub(in crate::host) fn wake(host: &SharedHost) {
+    host.services().prompt_offers().changed();
     if let Some(handle) = handle(host).filter(|handle| handle.0.watching.load(Ordering::Acquire)) {
         handle.wake();
     }
@@ -100,6 +105,7 @@ pub(in crate::host) fn wake(host: &SharedHost) {
 
 /// Tells it the automations may have changed: one turned on, off or edited.
 pub(in crate::host) fn automations_changed(host: &SharedHost) {
+    host.services().prompt_offers().changed();
     if let Some(handle) = handle(host) {
         handle.wake();
     }
@@ -285,6 +291,14 @@ struct By {
 }
 
 impl By {
+    fn decided(decision: &Decision) -> Self {
+        Self {
+            automation: decision.automation.unwrap_or_default(),
+            firing: decision.firing,
+            agent: decision.reviewer,
+        }
+    }
+
     fn turn(automation: Uuid, turn: &Turn, agent: Option<AgentId>) -> Self {
         Self {
             automation,
@@ -796,18 +810,14 @@ impl Handle {
         pending: PendingAnswer,
     ) -> Decision {
         let PendingAnswer {
-            ref key,
-            ref expected,
+            key,
+            expected,
             answer,
             decision,
             revision,
-            ref name,
+            name,
         } = pending;
-        let by = By {
-            automation: decision.automation.unwrap_or_default(),
-            firing: decision.firing,
-            agent: decision.reviewer,
-        };
+        let by = By::decided(&decision);
         let still_on = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let lineage = registry
@@ -823,86 +833,9 @@ impl Handle {
                 })
         };
         if !still_on {
-            return withdrawn(key, expected, by, decision.at_ms);
+            return withdrawn(&key, &expected, by, decision.at_ms);
         }
-        let Some(sent) = chat::now_ms() else {
-            return failed(
-                key,
-                expected,
-                "The system clock is outside the supported range",
-                by,
-                decision.at_ms,
-            );
-        };
-        let result = answer_session(
-            host,
-            key.0,
-            chat::ReviewedAnswer {
-                expected: expected.clone(),
-                answer,
-                declines: decision.outcome == Outcome::Denied,
-                note: shared::note(&decision, name),
-                // Well inside the wait for the session's reply, so an answer
-                // it gives up on is refused rather than applied later.
-                expires_at_ms: sent.saturating_add(ANSWER_DELIVERY_MS),
-            },
-        );
-        let at = decision.at_ms;
-        match result {
-            Ok(()) => decision,
-            Err(chat::runtime::Rejection::Refused(reason)) if reason == chat::REVIEW_SUPERSEDED => {
-                superseded(key, expected, by, at)
-            }
-            Err(chat::runtime::Rejection::Refused(reason))
-                if reason == chat::REVIEW_DECLINES_OTHERWISE =>
-            {
-                // Its reason argues for the other answer, so neither is
-                // given in its name.
-                failed(
-                    key,
-                    expected,
-                    "Its answer would do the opposite of what it decided",
-                    by,
-                    at,
-                )
-            }
-            Err(chat::runtime::Rejection::Refused(reason)) if reason == chat::REVIEW_LATE => {
-                failed(
-                    key,
-                    expected,
-                    "The session didn't take the answer in time",
-                    by,
-                    at,
-                )
-            }
-            Err(chat::runtime::Rejection::Refused(reason)) if reason == chat::REVIEW_LASTING => {
-                failed(
-                    key,
-                    expected,
-                    "It chose a lasting permission, which only you can give",
-                    by,
-                    at,
-                )
-            }
-            Err(chat::runtime::Rejection::Unacknowledged(error)) => {
-                // Its answer expired before the wait for the reply ended, so
-                // the session all but surely refused it: the prompt is the
-                // person's. Had it landed, its note says so.
-                tracing::warn!(%error, session = %key.0, "an automation's answer to a prompt is unconfirmed");
-                failed(
-                    key,
-                    expected,
-                    "The session didn't confirm the answer in time, so the prompt was left for you",
-                    by,
-                    at,
-                )
-            }
-            Err(error) => {
-                let error = String::from(error);
-                tracing::warn!(%error, session = %key.0, "an automation could not answer a prompt");
-                failed(key, expected, &error, by, at)
-            }
-        }
+        send(host, &key, &expected, answer, decision, &name)
     }
 
     /// Records what became of a turn's prompts when its answer could no
@@ -1369,16 +1302,8 @@ impl Places {
     }
 }
 
-/// Every prompt live sessions wait on that an automation covers, other than
-/// those of the automations' own sessions: those it may answer, each with
-/// the automation it goes to, and those of sessions answering is turned
-/// off for.
-fn scan(
-    host: &SharedHost,
-    registry: &agent_execution::SharedRegistry,
-    answerers: &[Answerer],
-    opt_outs: &[TerminalId],
-) -> Result<(Vec<Routed>, Vec<(TerminalId, chat::Request)>), String> {
+/// Every live session that waits on prompts, with its directory and them.
+fn waiting(host: &SharedHost) -> Vec<(TerminalId, std::path::PathBuf, Vec<chat::Request>)> {
     // Read the actors outside the host lock: an actor publishing an update
     // takes it.
     let candidates: Vec<(TerminalId, std::path::PathBuf, chat::runtime::Handle)> = {
@@ -1396,13 +1321,26 @@ fn scan(
             })
             .collect()
     };
-    let waiting: Vec<(TerminalId, std::path::PathBuf, Vec<chat::Request>)> = candidates
+    candidates
         .into_iter()
         .filter_map(|(session, directory, handle)| {
             let requests = handle.requests();
             (!requests.is_empty()).then_some((session, directory, requests))
         })
-        .collect();
+        .collect()
+}
+
+/// Every prompt live sessions wait on that an automation covers, other than
+/// those of the automations' own sessions: those it may answer, each with
+/// the automation it goes to, and those of sessions answering is turned
+/// off for.
+fn scan(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    answerers: &[Answerer],
+    opt_outs: &[TerminalId],
+) -> Result<(Vec<Routed>, Vec<(TerminalId, chat::Request)>), String> {
+    let waiting = waiting(host);
     if waiting.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -1480,15 +1418,9 @@ fn context(
                 _ => None,
             })
     });
-    let mut request = request.clone();
-    // A secret's prefilled value is never shown to anyone, the automation
-    // included.
-    for field in request.fields.iter_mut().filter(|field| field.secret) {
-        field.initial.clear();
-    }
     Ok(shared::PromptContext {
         reference,
-        request,
+        request: shared::without_secrets(request),
         provider,
         directory,
         permission_mode: snapshot
@@ -1505,6 +1437,93 @@ fn context(
     })
 }
 
+/// Sends `decision`, with the `answer` it gives if any, to its session in the
+/// name of the automation `name`, and returns it as it ended.
+fn send(
+    host: &SharedHost,
+    key: &Key,
+    expected: &chat::Request,
+    answer: Option<chat::Command>,
+    decision: Decision,
+    name: &str,
+) -> Decision {
+    let by = By::decided(&decision);
+    let at = decision.at_ms;
+    let Some(sent) = chat::now_ms() else {
+        return failed(
+            key,
+            expected,
+            "The system clock is outside the supported range",
+            by,
+            at,
+        );
+    };
+    let result = answer_session(
+        host,
+        key.0,
+        chat::ReviewedAnswer {
+            expected: expected.clone(),
+            answer,
+            declines: decision.outcome == Outcome::Denied,
+            note: shared::note(&decision, name),
+            // Well inside the wait for the session's reply, so an answer
+            // it gives up on is refused rather than applied later.
+            expires_at_ms: sent.saturating_add(ANSWER_DELIVERY_MS),
+        },
+    );
+    match result {
+        Ok(()) => decision,
+        Err(chat::runtime::Rejection::Refused(reason)) if reason == chat::REVIEW_SUPERSEDED => {
+            superseded(key, expected, by, at)
+        }
+        Err(chat::runtime::Rejection::Refused(reason))
+            if reason == chat::REVIEW_DECLINES_OTHERWISE =>
+        {
+            // Its reason argues for the other answer, so neither is
+            // given in its name.
+            failed(
+                key,
+                expected,
+                "Its answer would do the opposite of what it decided",
+                by,
+                at,
+            )
+        }
+        Err(chat::runtime::Rejection::Refused(reason)) if reason == chat::REVIEW_LATE => failed(
+            key,
+            expected,
+            "The session didn't take the answer in time",
+            by,
+            at,
+        ),
+        Err(chat::runtime::Rejection::Refused(reason)) if reason == chat::REVIEW_LASTING => failed(
+            key,
+            expected,
+            "It chose a lasting permission, which only you can give",
+            by,
+            at,
+        ),
+        Err(chat::runtime::Rejection::Unacknowledged(error)) => {
+            // Its answer expired before the wait for the reply ended, so
+            // the session all but surely refused it: the prompt is the
+            // person's. Had it landed, its note says so.
+            tracing::warn!(%error, session = %key.0, "an automation's answer to a prompt is unconfirmed");
+            failed(
+                key,
+                expected,
+                "The session didn't confirm the answer in time, so the prompt was left for you",
+                by,
+                at,
+            )
+        }
+        Err(error) => {
+            let error = String::from(error);
+            tracing::warn!(%error, session = %key.0, "an automation could not answer a prompt");
+            failed(key, expected, &error, by, at)
+        }
+    }
+}
+
 /// Sends the automation's answer to `session`'s actor, which applies it only
 /// while the prompt it decided still waits.
 fn answer_session(
@@ -1518,8 +1537,7 @@ fn answer_session(
     // retained reservation does not cross the socket. Local actors take a
     // bounded queue entry here. Neither path waits for its acknowledgment.
     let gate = crate::host::client::control_gate(host);
-    let unavailable =
-        || Rejection::Refused("The daemon stopped accepting work before it could answer".into());
+    let unavailable = || Rejection::Refused(NOT_ACCEPTING.into());
     let admission = gate.try_shared().ok_or_else(unavailable)?;
     if crate::host::client::ensure_control_open(host).is_err()
         || agent_execution::mailbox::refuses_for_update(host)

@@ -3951,6 +3951,7 @@ impl HostState {
         self.claude_settings.clear();
         self.shutdown_signal.send_replace(());
         self.mail_posted.notify();
+        self.services.prompt_offers().changed();
         self.services.sandbox_approvals().withdraw_all();
     }
 

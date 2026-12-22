@@ -688,10 +688,11 @@ pub(in crate::host) fn process_with(
     {
         tracing::warn!(%error, "cannot forget a computer's sessions' lineages");
     }
-    // A relay of an ended peer stops watching; and this computer's own
+    // A relay of an ended peer stops watching for mail and prompts; and this computer's own
     // relays follow its links once they change.
     if ended.is_some() {
         host.mail_posted().notify();
+        host.services().prompt_offers().changed();
     }
     if relinked {
         super::agent_execution::mailbox::links_changed(host);

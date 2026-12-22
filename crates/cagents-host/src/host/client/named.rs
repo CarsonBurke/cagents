@@ -8,11 +8,11 @@ use crate::terminal_ipc::named::{
     AutomationWithVisibilityReply, CandidateList, CandidateRevision, CandidateSteward,
     CandidateStewardReply, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
     ChatAutomations, ChatChildren, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
-    ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
-    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    ChatPendingRequestsReply, DevicePrompts, DevicePromptsReply, MobileSessions, NamedEnvelope,
+    Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SessionListing, TerminalHookActivity,
+    UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -64,8 +64,12 @@ pub(super) fn serve(
         return false;
     }
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
-    // A connection that relays a linked computer's mail may do nothing else.
-    if capability != Some(crate::device_trust::Relay::CAPABILITY) && host.peers().relays(client_id)
+    // A connection a linked computer's daemon proved relays its sessions'
+    // mail and its automations' answers, and may do nothing else.
+    if !matches!(
+        capability,
+        Some(crate::device_trust::Relay::CAPABILITY | DevicePrompts::CAPABILITY)
+    ) && host.peers().relays(client_id)
     {
         return push_error(
             delivery,
@@ -375,6 +379,15 @@ fn dispatch(
             let relayed =
                 super::super::agent_execution::mailbox::relay::serve(host, client_id, request)?;
             reply::<crate::device_trust::Relay>(frame, proof, relayed, Vec::new())
+        }
+        Some(DevicePrompts::CAPABILITY) => {
+            let DevicePrompts(request) = payload::<DevicePrompts>(frame)?;
+            // Held for neither request: a watch only waits, and an answer
+            // takes its own admission for the session it reaches.
+            super::ensure_control_open(host)?;
+            super::super::recovery_admission::admit_device_prompts(host, &request)?;
+            let answered = super::super::automations::prompts::serve(host, client_id, request)?;
+            reply::<DevicePrompts>(frame, proof, DevicePromptsReply(answered), Vec::new())
         }
         Some(AgentSchedule::CAPABILITY) => {
             let AgentSchedule { authority, request } = payload::<AgentSchedule>(frame)?;

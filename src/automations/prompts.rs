@@ -14,6 +14,8 @@
 //! long as its decision takes: the person can answer it at any time, and an
 //! answer is taken only while that very prompt still waits.
 
+pub mod remote;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -350,9 +352,10 @@ fn excerpt_line(item: &chat::Item) -> Option<String> {
 }
 
 /// Everything the automation is told about one prompt.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptContext {
     /// How the automation's reply names this prompt.
+    #[serde(skip)]
     pub reference: String,
     pub request: chat::Request,
     pub provider: Provider,
@@ -365,8 +368,18 @@ pub struct PromptContext {
     pub transcript: String,
 }
 
+/// `request` without what its secret fields are filled in with, which is
+/// never shown to anyone, an automation included.
+pub fn without_secrets(request: &chat::Request) -> chat::Request {
+    let mut request = request.clone();
+    for field in request.fields.iter_mut().filter(|field| field.secret) {
+        field.initial.clear();
+    }
+    request
+}
+
 /// What a session was asked to do, and who asked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub text: String,
     /// Whether the person wrote it, rather than another agent that started
@@ -502,14 +515,14 @@ fn fenced(text: &str) -> String {
     format!("{fence}\n{}\n{fence}", text.trim_end())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerdictKind {
     Answer,
     Defer,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verdict {
     #[serde(rename = "ref")]
     pub reference: String,
