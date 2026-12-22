@@ -18,6 +18,7 @@ pub mod github_status;
 pub mod peer_encoding;
 pub mod project_location;
 pub mod review;
+pub mod timestamp;
 pub mod worktree_cleanup;
 pub mod worktree_content;
 
