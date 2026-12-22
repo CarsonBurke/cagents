@@ -641,7 +641,7 @@ fn the_rows_are_options_the_keyboard_moves_through_and_keep_their_node() {
     state.update(Action::Step(1));
     let effects = state.update(Action::Step(1));
     let focused = match effects.as_slice() {
-        [Effect::Reveal(id)] => NodeId::from(A11yId::from(id.clone())),
+        [Effect::Reveal(id), Effect::Show(_)] => NodeId::from(A11yId::from(id.clone())),
         effects => panic!("{effects:?}"),
     };
     state.update(Action::ToggleCurrent);
@@ -1488,7 +1488,11 @@ fn keys_wait_for_the_list() {
     assert!(state.update(Action::OpenCurrent).is_empty());
     assert!(state.update(Action::Step(1)).is_empty());
     read(&mut state, Ok(Vec::new()));
-    assert_eq!(press(&mut state, "Down", Modifiers::empty()).len(), 1);
+    let effects = press(&mut state, "Down", Modifiers::empty());
+    assert!(
+        matches!(effects[..], [Effect::Reveal(_), Effect::Show(_)]),
+        "{effects:?}"
+    );
 }
 
 /// Reading down the list with the wheel keeps the rows where they are, as
