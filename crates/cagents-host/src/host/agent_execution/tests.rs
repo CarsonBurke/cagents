@@ -5056,6 +5056,10 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
     let accepted = submit(&host, &owner, request.clone()).unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     let agent = accepted.agent.id;
+    let mut beside = request.clone();
+    beside.idempotency_key = "beside".into();
+    let beside = submit(&host, &owner, beside).unwrap();
+    assert_eq!(settled(&host, beside.run.id).state, State::Succeeded);
     let saved = registry(&host)
         .unwrap()
         .lock()
@@ -5081,10 +5085,13 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
         state.chats.remove(&session.id).unwrap()
     };
     let courier = mailbox::Courier::start(&host).unwrap();
-    let mut follow_up = request;
-    follow_up.destination = Destination::Existing(agent);
-    follow_up.idempotency_key = "follow-up".into();
-    let next = submit(&host, &owner, follow_up).unwrap();
+    let prompt = |agent, key: &str| {
+        let mut follow_up = request.clone();
+        follow_up.destination = Destination::Existing(agent);
+        follow_up.idempotency_key = key.into();
+        submit(&host, &owner, follow_up).unwrap()
+    };
+    let next = prompt(agent, "follow-up");
     let run = || {
         registry(&host)
             .unwrap()
@@ -5093,10 +5100,10 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
             .agent_run(next.run.id)
             .unwrap()
     };
-    assert_eq!(run().state, State::Queued, "{:?}", run());
+    assert_eq!(run().state, State::Accepted, "{:?}", run());
     let refused = process(
         &host,
-        owner,
+        owner.clone(),
         Operation::Control {
             agent,
             command: Control::Interrupt {
@@ -5106,7 +5113,12 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
     )
     .unwrap_err();
     assert!(refused.contains("the console did not start"), "{refused}");
-    assert_eq!(prompts(root), 1);
+    // The conversation beside it goes on as if nothing were held.
+    let other = prompt(beside.agent.id, "beside-follow-up");
+    let other = settled(&host, other.run.id);
+    assert_eq!(other.state, State::Succeeded, "{other:?}");
+    assert_eq!(run().state, State::Accepted, "{:?}", run());
+    assert_eq!(prompts(root), 3);
 
     {
         let mut state = host.lock().unwrap();
@@ -5115,7 +5127,7 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
     }
     let next = settled(&host, next.run.id);
     assert_eq!(next.state, State::Succeeded, "{next:?}");
-    assert_eq!(prompts(root), 2);
+    assert_eq!(prompts(root), 4);
     drop(courier);
 }
 
