@@ -40,7 +40,7 @@ struct Limited {
     root: PathBuf,
     accounts: Accounts,
     chat: chat::Session,
-    /// The conversation's ID with its provider, once that has confirmed it.
+    /// The ID its provider was given for the conversation.
     conversation: OnceLock<String>,
     /// Dropped first, so no move outlives its host.
     courier: Option<Courier>,
@@ -175,12 +175,15 @@ impl Limited {
 
     /// The conversation's transcript under `account`.
     fn history(&self, account: &Account) -> PathBuf {
+        // It confirms that only with its first turn, which comes too late for
+        // a move that follows the turn.
         let conversation = self.conversation.get_or_init(|| {
-            let handle = self.handle(self.chat.id);
-            eventually("the provider naming the conversation", || {
-                handle.confirmed_session_id().is_some()
-            });
-            handle.confirmed_session_id().unwrap()
+            let arguments = std::fs::read_to_string(self.root.join("claude-arguments")).unwrap();
+            arguments
+                .lines()
+                .find_map(|argument| argument.strip_prefix("--session-id="))
+                .expect("a new conversation is given its ID")
+                .to_owned()
         });
         let project: String = self
             .chat
