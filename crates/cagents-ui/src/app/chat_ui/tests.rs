@@ -13400,12 +13400,17 @@ fn recalled_local_commands_return_to_the_unsent_draft() {
             live_chat_for_provider(&mut app, Provider::Claude, Some("local-commands"))
         };
         let original = "Unsent draft\nwith a second line";
-        let attachment = Attachment::file("/workspace/attachment.txt");
+        // A side question can't carry the files the draft keeps.
+        let attachments = if command.starts_with("/btw") {
+            vec![]
+        } else {
+            vec![Attachment::file("/workspace/attachment.txt")]
+        };
         write(&mut app, card, original);
         let target = chat_runtime(&app, card).target;
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.history.seed_texts(&[command]);
-        runtime.attach([attachment.path.clone()]);
+        runtime.attach(attachments.iter().map(|attachment| attachment.path.clone()));
         let capabilities = &mut Arc::make_mut(&mut runtime.snapshot).capabilities;
         capabilities.permission_modes = vec!["manual".into(), "auto".into()];
         capabilities.side_questions = true;
@@ -13416,7 +13421,7 @@ fn recalled_local_commands_return_to_the_unsent_draft() {
 
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.composer.text(), original, "{command}");
-        assert_eq!(runtime.attachments, [attachment.clone()], "{command}");
+        assert_eq!(runtime.attachments, attachments, "{command}");
         assert_eq!(runtime.permission_picker, command == "/permissions");
         assert_eq!(runtime.side_question.is_some(), command.starts_with("/btw"));
         assert_eq!(app.resume_ui.open, resumes);
@@ -13428,7 +13433,14 @@ fn recalled_local_commands_return_to_the_unsent_draft() {
         assert!(written.contains("with a second line"), "{written:?}");
         let saved = app.persistent_workspace();
         assert_eq!(saved.chat_drafts[&card], written);
-        assert_eq!(saved.chat_draft_attachments[&card], [attachment]);
+        assert_eq!(
+            saved
+                .chat_draft_attachments
+                .get(&card)
+                .cloned()
+                .unwrap_or_default(),
+            attachments
+        );
     }
 }
 
