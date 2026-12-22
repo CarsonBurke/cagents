@@ -200,6 +200,7 @@ impl Outcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Decision {
     pub id: Uuid,
     /// The linked device the session is on, or none for this computer.
@@ -230,6 +231,46 @@ pub struct Decision {
     /// The run of the automation that decided it, when one started.
     #[serde(default)]
     pub firing: Option<Uuid>,
+}
+
+/// The layout the numbered protocol recorded, as [`BaselineStatus`] is.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Decision", rename = "Decision")]
+struct BaselineDecision {
+    id: Uuid,
+    #[serde(skip)]
+    device: Option<String>,
+    session: TerminalId,
+    request_id: String,
+    prompt: String,
+    outcome: Outcome,
+    action: Option<String>,
+    reason: String,
+    at_ms: u64,
+    reviewer: Option<AgentId>,
+    summary: String,
+    automation: Option<Uuid>,
+    firing: Option<Uuid>,
+}
+
+impl Serialize for Decision {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            Decision::serialize(self, serializer)
+        } else {
+            BaselineDecision::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Decision {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            Decision::deserialize(deserializer)
+        } else {
+            BaselineDecision::deserialize(deserializer)
+        }
+    }
 }
 
 impl Decision {

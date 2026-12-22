@@ -9,6 +9,7 @@ use crate::{
     model::{AgentId, ChannelId, RunId},
 };
 
+pub(crate) mod added;
 pub mod builtin;
 pub mod merges;
 pub mod prompts;
@@ -121,9 +122,12 @@ pub enum Request {
         limit: usize,
     },
     /// The linked devices, and whether automations here answer the prompts
-    /// waiting on each.
+    /// waiting on each. Like the one below, it is carried by [`added`], and
+    /// stays behind every variant that isn't.
+    #[serde(skip)]
     PromptDevices,
     /// Lets them answer one device's prompts, or stops them.
+    #[serde(skip)]
     SetPromptDevice {
         device: String,
         allowed: bool,
@@ -169,6 +173,8 @@ pub enum Response {
     Audit(LifecyclePage),
     PromptAnswering(prompts::Status),
     PromptDecisions(Vec<prompts::Decision>),
+    /// Carried by [`added`], and stays behind every variant that isn't.
+    #[serde(skip)]
     PromptDevices(Vec<prompts::PromptDevice>),
 }
 

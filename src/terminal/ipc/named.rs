@@ -180,7 +180,7 @@ impl Operation for AutomationWithVisibility {
 #[derive(Serialize, Deserialize)]
 pub struct AutomationJson {
     pub authority: crate::agent_execution::Authority,
-    #[serde(with = "automation_reply_json")]
+    #[serde(with = "automation_json")]
     pub operation: crate::automations::Request,
 }
 
@@ -192,7 +192,7 @@ impl Operation for AutomationJson {
 /// Use the map-based representation so definitions and rows carry visibility.
 #[derive(Serialize, Deserialize)]
 pub struct AutomationWithVisibilityReply(
-    #[serde(with = "automation_reply_json")] pub crate::automations::Response,
+    #[serde(with = "automation_json")] pub crate::automations::Response,
 );
 
 /// Reads a firing's saved definition, including its visibility.
@@ -268,6 +268,29 @@ mod v1_pane {
         deserializer: D,
     ) -> Result<T, D::Error> {
         crate::terminal_ipc::decoding_from(PROTOCOL, || T::deserialize(deserializer))
+    }
+}
+
+/// An automation request or reply, with those the numbered protocol doesn't
+/// record.
+mod automation_json {
+    use crate::automations::added::Json;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+
+    pub(super) fn serialize<T: Json, S: Serializer>(
+        message: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        message
+            .to_json()
+            .map_err(ser::Error::custom)?
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, T: Json, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        T::from_json(&String::deserialize(deserializer)?).map_err(de::Error::custom)
     }
 }
 
