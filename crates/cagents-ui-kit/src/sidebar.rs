@@ -31,11 +31,11 @@ use crate::{
     model::{CardId, ChannelId, ProjectId, ProjectKind, ProjectState, WorktreeId},
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
-        ConflictKind, DiffBasis, DirtyState, DiscardRequest, HISTORY_PAGE_SIZE, HeadState,
-        InProgressOperation, Oid, OperationKind, PathSelection, PushTarget, RemoteRecord, RepoPath,
-        RepositoryId, RepositoryInfo, RepositorySnapshot, SnapshotDigest, StatusSnapshot,
-        TrackingState, ValidatedBranchName, ValidatedRefName, WorktreeRecord, build_file_tree,
-        build_file_tree_with_directories,
+        ConflictKind, DiffBasis, DirtyState, DiscardRequest, Discarded, HISTORY_PAGE_SIZE,
+        HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PushTarget,
+        RemoteRecord, RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SavedDiscard,
+        SnapshotDigest, StatusSnapshot, TrackingState, ValidatedBranchName, ValidatedRefName,
+        WorktreeRecord, build_file_tree, build_file_tree_with_directories,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -2676,6 +2676,8 @@ pub enum MutationKind {
     Stage,
     Unstage,
     Discard,
+    /// Undoing a discard.
+    RestoreDiscarded,
     Commit,
     Push,
     /// Abandoning a merge, rebase, cherry-pick or revert.
@@ -2692,6 +2694,7 @@ impl MutationKind {
             Self::Stage => "Staging…",
             Self::Unstage => "Unstaging…",
             Self::Discard => "Discarding…",
+            Self::RestoreDiscarded => "Restoring…",
             Self::Commit => "Committing…",
             Self::Push => "Pushing…",
             Self::Abort => "Aborting…",
@@ -3679,6 +3682,9 @@ pub struct SidebarState {
     files_page: usize,
     publish: Option<PublishDraft>,
     discard: Option<DiscardConfirmation>,
+    /// Each worktree's discards that can be undone, latest last. Kept for the
+    /// window's life, so moving between worktrees does not lose the offer.
+    discard_undos: HashMap<ActiveWorktreeKey, Vec<SavedDiscard>>,
     git_confirmation: Option<GitConfirmation>,
     panel_selection: Option<PanelSelection>,
 }
@@ -4006,6 +4012,14 @@ pub enum SidebarAction {
         request: DiscardRequest,
     },
     CancelDiscard,
+    /// Puts back what the latest discard in this worktree took away.
+    UndoDiscard {
+        key: ActiveWorktreeKey,
+    },
+    /// Stops offering to undo the latest discard in this worktree.
+    DismissDiscardUndo {
+        key: ActiveWorktreeKey,
+    },
     /// Raises the confirmation for staging conflicted paths whose files still
     /// hold conflict markers. The application raises it when Git's stage was
     /// refused for exactly that reason.

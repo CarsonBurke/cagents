@@ -922,6 +922,66 @@ impl Cagents {
             });
     }
 
+    /// Runs a confirmed discard, and reports what it kept for undo.
+    pub(super) fn discard_task(
+        &self,
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        request: crate::repository::DiscardRequest,
+    ) -> Task<Message> {
+        let cancellation = self.mutation_cancellation(&key, operation);
+        cosmic::task::future(async move {
+            let (outcome, undo) = discard_undoably(request, |request| {
+                ask_repository(request, cancellation.clone())
+            })
+            .await;
+            Message::SourceControlDiscarded {
+                key,
+                operation,
+                report: mutation_report(MutationOperation::Discard, outcome),
+                undo,
+            }
+        })
+    }
+
+    pub(super) fn undo_discard_task(
+        &self,
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        recovery: String,
+    ) -> Task<Message> {
+        let cancellation = self.mutation_cancellation(&key, operation);
+        cosmic::task::future(async move {
+            let request = RepositoryRequest::RestoreDiscarded {
+                worktree: key.canonical_path.clone(),
+                recovery: recovery.clone(),
+            };
+            let outcome = ask_repository(request, cancellation)
+                .await
+                .and_then(RepositoryReply::into_discarded);
+            Message::SourceControlDiscardUndone {
+                key,
+                operation,
+                recovery,
+                outcome,
+            }
+        })
+    }
+
+    /// What stops the mutation `operation` runs, as [`Self::cancel_mutation`]
+    /// and a closing window do.
+    fn mutation_cancellation(
+        &self,
+        key: &ActiveWorktreeKey,
+        operation: uuid::Uuid,
+    ) -> CancellationToken {
+        self.source_control_mutations
+            .get(&key.canonical_path)
+            .filter(|mutation| mutation.id == operation)
+            .map(|mutation| mutation.cancellation.clone())
+            .unwrap_or_default()
+    }
+
     /// The task one finished mutation turns into: run `request` where the
     /// worktree is, report what Git did, then re-read the worktree, because
     /// the index is the only authority on what the mutation left behind.
@@ -940,9 +1000,7 @@ impl Cagents {
             .source_control_mutations
             .get(&key.canonical_path)
             .filter(|mutation| mutation.id == operation);
-        let cancellation = mutation
-            .map(|mutation| mutation.cancellation.clone())
-            .unwrap_or_default();
+        let cancellation = self.mutation_cancellation(&key, operation);
         let slow = if mutation.is_some_and(|mutation| mutation.kind.runs_long()) {
             let key = key.clone();
             cosmic::task::future(async move {
@@ -980,3 +1038,75 @@ impl Cagents {
         Task::batch([run, slow])
     }
 }
+
+async fn ask_repository(
+    request: RepositoryRequest,
+    cancellation: CancellationToken,
+) -> Result<RepositoryReply, String> {
+    tokio::task::spawn_blocking(move || {
+        cagents_source_control::answer_repository(request, &cancellation)
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("Git worker failed: {error}")))
+}
+
+/// Discards what `request` names by asking `ask`, and says what can be put
+/// back. The answer may be lost after the files are gone, so what is saved is
+/// read first: only what was not there before is this discard's.
+async fn discard_undoably<Answer>(
+    request: crate::repository::DiscardRequest,
+    ask: impl Fn(RepositoryRequest) -> Answer,
+) -> (
+    Result<crate::repository::MutationOutcome, String>,
+    Option<crate::repository::SavedDiscard>,
+)
+where
+    Answer: Future<Output = Result<RepositoryReply, String>>,
+{
+    let saved = async || {
+        ask(RepositoryRequest::SavedDiscards {
+            worktree: request.worktree.clone(),
+        })
+        .await
+        .and_then(RepositoryReply::into_saved_discards)
+    };
+    let before = match saved().await {
+        Ok(saved) => Some(saved),
+        // The dialog promised an undo it cannot give.
+        Err(error) if crate::repository::predates_request(&error) => {
+            return (Err(UPDATE_TO_DISCARD.to_owned()), None);
+        }
+        // Then nothing saved later can be told from what already was.
+        Err(_) => None,
+    };
+    let answered = ask(RepositoryRequest::DiscardUndoably(request.clone()))
+        .await
+        .and_then(RepositoryReply::into_discarded);
+    let error = match answered {
+        Ok(discarded) => {
+            let undo = discarded.saved();
+            return (Ok(discarded.outcome), undo);
+        }
+        Err(error) => error,
+    };
+    let Some(before) = before else {
+        return (Err(error), None);
+    };
+    let selected = request
+        .tracked
+        .iter()
+        .flat_map(|entry| entry.old_path.iter().chain([&entry.path]))
+        .chain(&request.untracked)
+        .collect::<HashSet<_>>();
+    let undo = saved().await.unwrap_or_default().into_iter().find(|saved| {
+        before.iter().all(|known| known.recovery != saved.recovery)
+            && saved.paths.iter().all(|path| selected.contains(path))
+    });
+    (Err(error), undo)
+}
+
+const UPDATE_TO_DISCARD: &str =
+    "Update cagents on the device to discard changes from here. Nothing was changed.";
+
+#[cfg(test)]
+mod tests;

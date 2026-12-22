@@ -7,6 +7,7 @@ use cagents::repository::{
     },
 };
 use std::{
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
     sync::{
         Arc,
@@ -809,8 +810,6 @@ fn large_membership_census_preserves_real_git_entry_kinds_and_byte_paths() {
 #[cfg(unix)]
 #[test]
 fn unstage_preserves_worktree_head_and_unselected_index_entries() {
-    use std::os::unix::fs::PermissionsExt;
-
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     git(root, &["init", "-b", "feature"]);
@@ -939,7 +938,7 @@ fn unstage_index_lock_refusal_preserves_staged_content() {
 
 #[test]
 fn discard_recovery_restores_bytes_modes_non_utf8_paths_and_nested_directories() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     let fixture = tempfile::tempdir().unwrap();
     let worktree = fixture.path().join("checkout");
@@ -984,15 +983,16 @@ fn discard_recovery_restores_bytes_modes_non_utf8_paths_and_nested_directories()
     fs::remove_dir(worktree.join("new")).unwrap();
     let service = service();
     let index = Index::new(&service);
-    let recoveries = index.discard_recoveries(&worktree).unwrap();
+    let recoveries = index.saved_discards(&worktree).unwrap();
     let [recovery] = recoveries.as_slice() else {
         panic!("expected one retained discard, got {recoveries:?}");
     };
     assert_eq!(recovery.paths, request.untracked);
     assert_eq!(
         index
-            .restore_discarded_untracked(&worktree, &recovery.id, &cancel)
-            .unwrap(),
+            .restore_discarded(&worktree, None, &recovery.recovery, &cancel)
+            .unwrap()
+            .outcome,
         MutationOutcome::Applied {
             paths: request.untracked
         }
@@ -1010,7 +1010,7 @@ fn discard_recovery_restores_bytes_modes_non_utf8_paths_and_nested_directories()
         fs::read_link(worktree.join(link.as_path())).unwrap(),
         Path::new("../missing")
     );
-    assert!(index.discard_recoveries(&worktree).unwrap().is_empty());
+    assert!(index.saved_discards(&worktree).unwrap().is_empty());
 }
 
 #[test]
@@ -1036,13 +1036,14 @@ fn discard_recovery_keeps_a_collision_for_retry_without_overwriting_it() {
         index.discard(&request, &cancel).unwrap(),
         MutationOutcome::Applied { .. }
     ));
-    let recoveries = index.discard_recoveries(&worktree).unwrap();
-    let id = &recoveries[0].id;
+    let recoveries = index.saved_discards(&worktree).unwrap();
+    let id = &recoveries[0].recovery;
     symlink("missing", worktree.join("first")).unwrap();
 
     let outcome = index
-        .restore_discarded_untracked(&worktree, id, &cancel)
-        .unwrap();
+        .restore_discarded(&worktree, None, id, &cancel)
+        .unwrap()
+        .outcome;
     assert!(matches!(outcome, MutationOutcome::PartiallyApplied {
         paths, failures
     } if paths == [path("second")] && matches!(failures.as_slice(), [MutationFailure::Path { path: refused, reason }] if *refused == path("first") && reason.contains("already exists"))));
@@ -1052,15 +1053,16 @@ fn discard_recovery_keeps_a_collision_for_retry_without_overwriting_it() {
     );
     assert_eq!(fs::read(worktree.join("second")).unwrap(), b"saved second");
     assert_eq!(
-        index.discard_recoveries(&worktree).unwrap()[0].paths,
+        index.saved_discards(&worktree).unwrap()[0].paths,
         [path("first")]
     );
 
     fs::remove_file(worktree.join("first")).unwrap();
     assert_eq!(
         index
-            .restore_discarded_untracked(&worktree, id, &cancel)
-            .unwrap(),
+            .restore_discarded(&worktree, None, id, &cancel)
+            .unwrap()
+            .outcome,
         MutationOutcome::Applied {
             paths: vec![path("first")]
         }
@@ -1100,17 +1102,572 @@ fn discard_recovery_still_finds_an_older_store_when_a_nearer_one_becomes_eligibl
     };
 
     discard("older");
-    let original_id = index.discard_recoveries(&worktree).unwrap().remove(0).id;
+    let original_id = index.saved_discards(&worktree).unwrap().remove(0).recovery;
     fs::rename(outer.join(".git"), fixture.path().join("parked-admin")).unwrap();
     discard("newer");
-    assert_eq!(index.discard_recoveries(&worktree).unwrap().len(), 2);
+    assert_eq!(index.saved_discards(&worktree).unwrap().len(), 2);
     assert_eq!(
         index
-            .restore_discarded_untracked(&worktree, &original_id, &cancel)
-            .unwrap(),
+            .restore_discarded(&worktree, None, &original_id, &cancel)
+            .unwrap()
+            .outcome,
         MutationOutcome::Applied {
             paths: vec![path("older")]
         }
     );
     assert_eq!(fs::read(worktree.join("older")).unwrap(), b"older");
+}
+
+/// A checkout with committed `modified`, `deleted`, `link` and
+/// `gone/nested`, each changed since, and an untracked file in a new folder.
+fn mixed_changes(worktree: &Path) -> DiscardRequest {
+    use std::os::unix::fs::symlink;
+
+    fs::create_dir(worktree).unwrap();
+    git(worktree, &["init", "-q"]);
+    git(worktree, &["config", "user.name", "Test"]);
+    git(worktree, &["config", "user.email", "test@example.invalid"]);
+    fs::create_dir(worktree.join("gone")).unwrap();
+    fs::write(worktree.join("modified"), "committed\n").unwrap();
+    fs::write(worktree.join("deleted"), "committed\n").unwrap();
+    fs::write(worktree.join("gone/nested"), "committed\n").unwrap();
+    symlink("modified", worktree.join("link")).unwrap();
+    git(worktree, &["add", "."]);
+    git(worktree, &["commit", "-qm", "base"]);
+
+    fs::write(worktree.join("modified"), "an hour of work\n").unwrap();
+    fs::set_permissions(worktree.join("modified"), fs::Permissions::from_mode(0o711)).unwrap();
+    fs::remove_file(worktree.join("deleted")).unwrap();
+    fs::remove_dir_all(worktree.join("gone")).unwrap();
+    fs::remove_file(worktree.join("link")).unwrap();
+    symlink("elsewhere", worktree.join("link")).unwrap();
+    fs::create_dir(worktree.join("new")).unwrap();
+    fs::write(worktree.join("new/file"), "untracked\n").unwrap();
+    DiscardRequest {
+        worktree: worktree.to_path_buf(),
+        tracked: ["modified", "deleted", "gone/nested", "link"]
+            .map(|name| PathSelection::new(path(name)))
+            .to_vec(),
+        untracked: vec![path("new/file")],
+        confirmed: true,
+    }
+}
+
+fn undoable(outcome: Discarded) -> String {
+    assert!(
+        matches!(outcome.outcome, MutationOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
+    outcome.recovery.expect("the discard kept what it took")
+}
+
+#[test]
+fn undoing_a_discard_restores_tracked_deleted_and_untracked_files_exactly() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let request = mixed_changes(&worktree);
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+    for name in ["modified", "deleted", "gone/nested"] {
+        assert_eq!(fs::read(worktree.join(name)).unwrap(), b"committed\n");
+    }
+    assert!(!worktree.join("new/file").exists());
+    fs::remove_dir(worktree.join("new")).unwrap();
+
+    let restored = index
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap()
+        .outcome;
+    assert!(
+        matches!(&restored, MutationOutcome::Applied { paths } if paths.len() == 5),
+        "{restored:?}"
+    );
+    assert_eq!(
+        fs::read(worktree.join("modified")).unwrap(),
+        b"an hour of work\n"
+    );
+    let mode = |name: &str| fs::metadata(worktree.join(name)).unwrap().mode() & 0o7777;
+    assert_eq!(mode("modified"), 0o711);
+    assert!(!worktree.join("deleted").exists());
+    assert!(!worktree.join("gone").exists());
+    assert_eq!(
+        fs::read_link(worktree.join("link")).unwrap(),
+        Path::new("elsewhere")
+    );
+    assert_eq!(fs::read(worktree.join("new/file")).unwrap(), b"untracked\n");
+    assert_eq!(mode("new"), {
+        fs::create_dir(worktree.join("ordinary")).unwrap();
+        mode("ordinary")
+    });
+    assert!(index.saved_discards(&worktree).unwrap().is_empty());
+}
+
+#[test]
+fn undoing_a_discard_leaves_a_file_changed_since_and_keeps_its_copy() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let request = mixed_changes(&worktree);
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+    fs::write(worktree.join("modified"), "newer work\n").unwrap();
+    fs::write(worktree.join("deleted"), "newer work\n").unwrap();
+
+    let restored = index
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap()
+        .outcome;
+    let MutationOutcome::PartiallyApplied { paths, failures } = &restored else {
+        panic!("{restored:?}");
+    };
+    assert_eq!(paths.len(), 3);
+    assert_eq!(failures.len(), 2);
+    assert!(
+        failures.iter().all(|failure| failure
+            .to_string()
+            .contains("changed after it was discarded")),
+        "{failures:?}"
+    );
+    for name in ["modified", "deleted"] {
+        assert_eq!(fs::read(worktree.join(name)).unwrap(), b"newer work\n");
+    }
+    assert_eq!(
+        index.saved_discards(&worktree).unwrap()[0].paths,
+        [path("modified"), path("deleted")]
+    );
+
+    // With Git's contents back, the copy still can be.
+    git(&worktree, &["restore", "modified"]);
+    let retried = index
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap()
+        .outcome;
+    assert!(
+        matches!(&retried, MutationOutcome::PartiallyApplied { paths, .. } if *paths == [path("modified")]),
+        "{retried:?}"
+    );
+    assert_eq!(
+        fs::read(worktree.join("modified")).unwrap(),
+        b"an hour of work\n"
+    );
+}
+
+/// `git restore` deletes a folder standing at a tracked file's path, or a
+/// file standing at its folder's, with everything in it.
+#[test]
+fn discard_refuses_a_tracked_file_whose_place_other_files_have_taken() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let mut request = mixed_changes(&worktree);
+    fs::create_dir(worktree.join("deleted")).unwrap();
+    fs::write(worktree.join("deleted/unsaved"), "only copy\n").unwrap();
+    fs::write(worktree.join("gone"), "only copy\n").unwrap();
+    request.untracked.clear();
+    let service = service();
+    let index = Index::new(&service);
+    let discarded = index
+        .discard_undoably(&request, &CancellationToken::new())
+        .unwrap();
+    let MutationOutcome::PartiallyApplied { paths, failures } = &discarded.outcome else {
+        panic!("{discarded:?}");
+    };
+    assert_eq!(paths, &[path("modified"), path("link")]);
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert_eq!(
+        fs::read(worktree.join("deleted/unsaved")).unwrap(),
+        b"only copy\n"
+    );
+    assert_eq!(fs::read(worktree.join("gone")).unwrap(), b"only copy\n");
+}
+
+#[test]
+fn a_discard_git_refuses_offers_nothing_to_undo() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let mut request = mixed_changes(&worktree);
+    request.tracked.push(PathSelection::new(path("unknown")));
+    let service = service();
+    let index = Index::new(&service);
+    let discarded = index
+        .discard_undoably(&request, &CancellationToken::new())
+        .unwrap();
+    assert!(
+        matches!(discarded.outcome, MutationOutcome::NotApplied { .. }),
+        "{discarded:?}"
+    );
+    assert_eq!(discarded.recovery, None);
+    assert_eq!(
+        fs::read(worktree.join("modified")).unwrap(),
+        b"an hour of work\n"
+    );
+    assert!(index.saved_discards(&worktree).unwrap().is_empty());
+}
+
+/// Runs Git for real, then `then` with the arguments it just finished.
+struct AfterGit<F>(F);
+
+impl<F: Fn(&[std::ffi::OsString]) + Send + Sync> ProcessExecutor for AfterGit<F> {
+    fn execute(
+        &self,
+        command: &CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        let output = cagents::process::SystemProcessExecutor.execute(command, cancellation);
+        (self.0)(&command.arguments);
+        output
+    }
+}
+
+/// Git calls some of its own files changed the moment it writes them: one
+/// added without its contents, and one whose filter doesn't round-trip.
+#[test]
+fn undoing_a_discard_knows_gits_own_files_by_what_it_writes() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let mut request = mixed_changes(&worktree);
+    fs::write(worktree.join("crlf.txt"), "committed\r\n").unwrap();
+    git(&worktree, &["add", "crlf.txt"]);
+    fs::write(worktree.join(".gitattributes"), "*.txt text\n").unwrap();
+    fs::write(worktree.join("crlf.txt"), "work\n").unwrap();
+    fs::write(worktree.join("intended"), "only copy\n").unwrap();
+    git(&worktree, &["add", "-N", "intended"]);
+    request.tracked = ["crlf.txt", "intended"]
+        .map(|name| PathSelection::new(path(name)))
+        .to_vec();
+    request.untracked.clear();
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+    assert_eq!(fs::read(worktree.join("intended")).unwrap(), b"");
+    let restored = index
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap();
+    assert!(
+        matches!(restored.outcome, MutationOutcome::Applied { .. }),
+        "{restored:?}"
+    );
+    assert_eq!(fs::read(worktree.join("crlf.txt")).unwrap(), b"work\n");
+    assert_eq!(fs::read(worktree.join("intended")).unwrap(), b"only copy\n");
+    assert_eq!(restored.recovery, None);
+}
+
+/// Git makes an empty folder for a deleted submodule. Someone can fill it
+/// again, so there is nothing an undo may take away.
+#[test]
+fn a_discarded_submodule_deletion_offers_nothing_to_undo() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let mut request = mixed_changes(&worktree);
+    let commit = "1111111111111111111111111111111111111111";
+    for name in ["sub", "taken"] {
+        let entry = format!("160000,{commit},{name}");
+        git(&worktree, &["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    fs::write(worktree.join("taken"), "only copy\n").unwrap();
+    request.untracked.clear();
+    let service = service();
+    let index = Index::new(&service);
+    let mut discard = |name| {
+        request.tracked = vec![PathSelection::new(path(name))];
+        index
+            .discard_undoably(&request, &CancellationToken::new())
+            .unwrap()
+    };
+
+    let discarded = discard("sub");
+    assert!(
+        matches!(discarded.outcome, MutationOutcome::Applied { .. }),
+        "{discarded:?}"
+    );
+    assert_eq!(discarded.recovery, None);
+
+    let refused = discard("taken");
+    assert!(
+        matches!(refused.outcome, MutationOutcome::NotApplied { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(refused.recovery, None);
+    assert_eq!(fs::read(worktree.join("taken")).unwrap(), b"only copy\n");
+}
+
+/// A daemon can stop between saving the files and Git's answer.
+#[test]
+fn an_interrupted_discard_can_still_be_undone() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let request = mixed_changes(&worktree);
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+    // As if Git had not reached this one, and had only deleted the other.
+    fs::write(worktree.join("modified"), "an hour of work\n").unwrap();
+    fs::set_permissions(worktree.join("modified"), fs::Permissions::from_mode(0o711)).unwrap();
+    fs::remove_file(worktree.join("link")).unwrap();
+
+    let restored = index
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap();
+    assert!(
+        matches!(&restored.outcome, MutationOutcome::Applied { paths } if paths.len() == 5),
+        "{restored:?}"
+    );
+    assert_eq!(restored.recovery, None);
+    assert_eq!(
+        fs::read(worktree.join("modified")).unwrap(),
+        b"an hour of work\n"
+    );
+    assert_eq!(
+        fs::read_link(worktree.join("link")).unwrap(),
+        Path::new("elsewhere")
+    );
+}
+
+/// Git leaves its lock behind when it is killed. It could also be at work, so
+/// the undo changes nothing and says what the person can check.
+#[test]
+fn an_undo_beside_a_leftover_index_lock_says_so_and_changes_nothing() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let request = mixed_changes(&worktree);
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+    let lock = worktree.join(".git/index.lock");
+    fs::write(&lock, "").unwrap();
+    let undo = || index.restore_discarded(&worktree, None, &recovery, &cancel);
+
+    let refused = undo().unwrap_err().to_string();
+    assert!(
+        refused.contains("index.lock") && refused.contains("cut short"),
+        "{refused}"
+    );
+    assert!(lock.exists());
+    assert_eq!(fs::read(worktree.join("modified")).unwrap(), b"committed\n");
+
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(undo().unwrap().recovery, None);
+    assert_eq!(
+        fs::read(worktree.join("modified")).unwrap(),
+        b"an hour of work\n"
+    );
+}
+
+/// Git converts files by the `.gitattributes` it has restored by then, not by
+/// the one the discard takes away.
+#[test]
+fn a_discard_that_also_restores_attributes_can_be_undone() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let mut request = mixed_changes(&worktree);
+    fs::create_dir(worktree.join("folder")).unwrap();
+    // The first sorts before `.gitattributes`, the others after it.
+    let texts = ["-a.txt", "z.txt", "folder/-a.txt", "folder/z.txt"];
+    let attributes = [".gitattributes", "folder/.gitattributes"];
+    let write = |names: &[&str], contents: &str| {
+        for name in names {
+            fs::write(worktree.join(name), contents).unwrap();
+        }
+    };
+    write(&attributes, "*.txt eol=lf\n");
+    write(&texts, "committed\n");
+    git(&worktree, &["add", "."]);
+    git(&worktree, &["commit", "-qm", "texts"]);
+    write(&attributes, "*.txt eol=crlf\n");
+    write(&texts, "an hour of work\r\n");
+    let names = [&attributes[..], &texts[..]].concat();
+    request.tracked = names
+        .iter()
+        .map(|name| PathSelection::new(path(name)))
+        .collect();
+    request.untracked.clear();
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+    // The restored rule applied, which the one being discarded would not have.
+    assert_eq!(fs::read(worktree.join("z.txt")).unwrap(), b"committed\n");
+    let restored = index
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap();
+    assert!(
+        matches!(&restored.outcome, MutationOutcome::Applied { paths } if paths.len() == names.len()),
+        "{restored:?}"
+    );
+    for name in attributes {
+        assert_eq!(fs::read(worktree.join(name)).unwrap(), b"*.txt eol=crlf\n");
+    }
+    for name in texts {
+        assert_eq!(
+            fs::read(worktree.join(name)).unwrap(),
+            b"an hour of work\r\n",
+            "{name}"
+        );
+    }
+}
+
+/// A build between the discard and its undo made its output from Git's files,
+/// so what comes back has to look newer than that output.
+#[test]
+fn undone_files_are_newer_than_a_build_that_followed_the_discard() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let request = mixed_changes(&worktree);
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+    thread::sleep(std::time::Duration::from_millis(20));
+    let built = fixture.path().join("built");
+    fs::write(&built, "output").unwrap();
+    let changed = |path: &Path| fs::symlink_metadata(path).unwrap().modified().unwrap();
+
+    index
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap();
+    for name in ["modified", "link", "new/file"] {
+        assert!(changed(&worktree.join(name)) >= changed(&built), "{name}");
+    }
+}
+
+/// Enough files that their copies are made durable together.
+#[test]
+fn a_large_discard_can_be_undone() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let mut request = mixed_changes(&worktree);
+    let names = (0..100)
+        .map(|number| format!("many/{number}"))
+        .collect::<Vec<_>>();
+    let write = |contents: &str| {
+        for name in &names {
+            fs::write(worktree.join(name), format!("{contents} {name}\n")).unwrap();
+        }
+    };
+    fs::create_dir(worktree.join("many")).unwrap();
+    write("committed");
+    git(&worktree, &["add", "many"]);
+    git(&worktree, &["commit", "-qm", "many"]);
+    write("work in");
+    request.tracked = names
+        .iter()
+        .map(|name| PathSelection::new(path(name)))
+        .collect();
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+    let holds = |contents: &str| {
+        names.iter().all(|name| {
+            fs::read_to_string(worktree.join(name)).unwrap() == format!("{contents} {name}\n")
+        })
+    };
+    assert!(holds("committed"));
+    let restored = index
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap();
+    assert!(
+        matches!(&restored.outcome, MutationOutcome::Applied { paths } if paths.len() == 101),
+        "{restored:?}"
+    );
+    assert!(holds("work in"));
+}
+
+/// An agent can write a file in the moment after Git restored it.
+#[test]
+fn undoing_a_discard_never_takes_a_write_that_followed_it_for_gits() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let request = mixed_changes(&worktree);
+    let written = worktree.join("modified");
+    let executor = AfterGit(move |arguments: &[std::ffi::OsString]| {
+        if arguments.iter().any(|argument| argument == "restore") {
+            fs::write(&written, "an agent's work\n").unwrap();
+        }
+    });
+    let service = RepositoryService::new("git", Arc::new(executor));
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+
+    let restored = index
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap();
+    assert!(
+        matches!(&restored.outcome, MutationOutcome::PartiallyApplied { paths, .. } if paths.len() == 4),
+        "{restored:?}"
+    );
+    assert_eq!(
+        fs::read(worktree.join("modified")).unwrap(),
+        b"an agent's work\n"
+    );
+    // What is still saved is still named.
+    assert_eq!(restored.recovery.as_ref(), Some(&recovery));
+    assert_eq!(
+        index.saved_discards(&worktree).unwrap(),
+        [SavedDiscard {
+            recovery,
+            paths: vec![path("modified")]
+        }]
+    );
+}
+
+#[test]
+fn a_discard_cancelled_before_git_runs_changes_and_keeps_nothing() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let request = mixed_changes(&worktree);
+    fs::create_dir(worktree.join("deleted")).unwrap();
+    let cancel = CancellationToken::new();
+    let cancelled = cancel.clone();
+    // Git is asked about the folder once the first file is saved.
+    let executor = AfterGit(move |arguments: &[std::ffi::OsString]| {
+        if arguments.iter().any(|argument| argument == "-s") {
+            cancelled.cancel();
+        }
+    });
+    let service = RepositoryService::new("git", Arc::new(executor));
+    let index = Index::new(&service);
+    let discarded = index.discard_undoably(&request, &cancel).unwrap();
+    assert!(
+        matches!(discarded.outcome, MutationOutcome::NotApplied { .. }),
+        "{discarded:?}"
+    );
+    assert_eq!(discarded.recovery, None);
+    assert_eq!(
+        fs::read(worktree.join("modified")).unwrap(),
+        b"an hour of work\n"
+    );
+    assert!(index.saved_discards(&worktree).unwrap().is_empty());
+}
+
+#[test]
+fn undoing_a_discard_twice_says_nothing_is_kept() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let request = mixed_changes(&worktree);
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+    let undo = || {
+        index
+            .restore_discarded(&worktree, None, &recovery, &cancel)
+            .unwrap()
+    };
+    assert_eq!(undo().recovery, None);
+    let again = undo();
+    assert_eq!(again.recovery, None);
+    let MutationOutcome::NotApplied { failure } = again.outcome else {
+        panic!("{again:?}");
+    };
+    assert!(failure.to_string().contains("no longer kept"), "{failure}");
 }

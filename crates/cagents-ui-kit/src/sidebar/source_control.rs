@@ -773,6 +773,7 @@ pub enum MutationOperation {
     MarkResolved,
     Unstage,
     Discard,
+    RestoreDiscarded,
     Commit,
     Push,
     Abort(Option<crate::repository::OperationKind>),
@@ -1033,6 +1034,9 @@ impl MutationReport {
                     }
                     MutationOperation::Unstage => format!("Couldn't unstage changes{in_loc}."),
                     MutationOperation::Discard => format!("Couldn't discard changes{in_loc}."),
+                    MutationOperation::RestoreDiscarded => {
+                        format!("Couldn't restore the discarded files{in_loc}.")
+                    }
                     MutationOperation::Commit => format!("Couldn't commit{in_loc}."),
                     MutationOperation::Push => format!("Couldn't push{in_loc}."),
                     MutationOperation::Abort(kind) => {
@@ -1090,6 +1094,9 @@ impl MutationReport {
                             MutationOperation::Discard => {
                                 format!("Discarded {applied} of {total} files{in_loc}.")
                             }
+                            MutationOperation::RestoreDiscarded => {
+                                format!("Restored {applied} of {total} files{in_loc}.")
+                            }
                             _ => format!("Updated {applied} of {total} files{in_loc}."),
                         }
                     } else {
@@ -1108,6 +1115,9 @@ impl MutationReport {
                             ),
                             MutationOperation::Discard => format!(
                                 "Discarded {files}{in_loc}, but the operation didn't finish cleanly."
+                            ),
+                            MutationOperation::RestoreDiscarded => format!(
+                                "Restored {files}{in_loc}, but the operation didn't finish cleanly."
                             ),
                             _ => format!(
                                 "Updated {files}{in_loc}, but the operation didn't finish cleanly."
@@ -1165,6 +1175,9 @@ impl MutationReport {
                 ),
                 MutationOperation::Discard => format!(
                     "Discarding changes{in_loc} may or may not have finished. Checking what Git holds now."
+                ),
+                MutationOperation::RestoreDiscarded => format!(
+                    "Restoring the discarded files{in_loc} may or may not have finished. Checking what Git holds now."
                 ),
                 MutationOperation::Abort(kind) => format!(
                     "Aborting the {}{in_loc} may or may not have finished. Checking what Git holds now.",

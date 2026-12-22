@@ -1,18 +1,27 @@
-//! Retains untracked files on their original filesystem so discard can move
-//! the directory entry atomically, including a symlink or a non-UTF-8 name.
+//! Keeps what a discard takes away, on the checkout's own filesystem, so it
+//! can be put back.
+//!
+//! An untracked file is moved here, which is atomic and covers a symlink or a
+//! non-UTF-8 name. A tracked file is copied here before Git replaces it. For
+//! those, a second receipt records what Git will write at the path, so undoing
+//! never overwrites a change made since.
 
 use cagents::{
     fs_safety::{self, FileRevision, Root},
-    repository::RepoPath,
+    repository::{RepoPath, SavedDiscard},
 };
 use std::{
+    collections::{BTreeSet, HashMap},
     ffi::{CString, OsStr, OsString},
     fs::{File, Metadata},
     io::{self, Read, Write},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 const MAX_BATCHES: usize = 512;
@@ -22,13 +31,13 @@ const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MANIFEST: &str = "original-paths";
 const PENDING: &str = "pending";
-
-/// One preserved discard in the selected checkout. The batch ID is opaque.
-#[derive(Debug, PartialEq, Eq)]
-pub struct DiscardRecovery {
-    pub id: String,
-    pub paths: Vec<RepoPath>,
-}
+const LEFT: &str = "left-by-git";
+/// Prefixes a checkout of what Git is about to write, only ever read back.
+const EXPORT: &str = "export-";
+/// What a batch holds besides one entry for each path.
+const RECORDS: usize = 3;
+/// More copies than this are flushed together rather than one by one.
+const FLUSH_TOGETHER: usize = 64;
 
 pub(super) struct Store {
     directory: Root,
@@ -36,61 +45,92 @@ pub(super) struct Store {
 }
 
 impl Store {
-    pub(super) fn open(checkout: &Root) -> io::Result<Self> {
-        Self::locate(checkout, true)?.pop().ok_or_else(|| {
+    /// `admin` is the checkout's own Git directory: `.git`, or a linked
+    /// worktree's folder in the main repository.
+    pub(super) fn open(checkout: &Root, admin: &Root) -> io::Result<Self> {
+        if let Some(store) = Self::locate(checkout, true)?.pop() {
+            return Ok(store);
+        }
+        Self::in_repository(checkout, admin, true)?.ok_or_else(|| {
             io::Error::other("no safe recovery directory on the checkout's filesystem")
         })
     }
 
-    pub(super) fn existing(checkout: &Root) -> io::Result<Vec<Self>> {
-        Self::locate(checkout, false)
+    pub(super) fn existing(checkout: &Root, admin: &Root) -> io::Result<Vec<Self>> {
+        let mut stores = Self::locate(checkout, false)?;
+        stores.extend(Self::in_repository(checkout, admin, false)?);
+        Ok(stores)
+    }
+
+    fn name() -> String {
+        // SAFETY: geteuid has no arguments or memory preconditions.
+        format!(".cagents-discard-{}", unsafe { libc::geteuid() })
+    }
+
+    /// The store inside the checkout's own Git directory, for a checkout with
+    /// nowhere to save above it: one mounted by itself, as in a container, in
+    /// a folder the person can't write, or inside another repository, which
+    /// would list the store as a change.
+    fn in_repository(checkout: &Root, admin: &Root, create: bool) -> io::Result<Option<Self>> {
+        if admin.metadata()?.dev() != checkout.metadata()?.dev() {
+            return Ok(None);
+        }
+        Self::open_in(&Self::canonical(admin)?, create)
+    }
+
+    /// `parent` under a stable name, for the private store's path-based setup.
+    fn canonical(parent: &Root) -> io::Result<Root> {
+        let canonical = Root::open_local(&parent.path().canonicalize()?)?;
+        if identity(&canonical.metadata()?) != identity(&parent.metadata()?) {
+            return Err(io::Error::other("the recovery directory's parent changed"));
+        }
+        Ok(canonical)
+    }
+
+    /// The store in `parent`, or `None` when there is none to open.
+    fn open_in(parent: &Root, create: bool) -> io::Result<Option<Self>> {
+        let name = Self::name();
+        let name = Path::new(&name);
+        let directory = if create {
+            fs_safety::create_directories_beneath(parent, name, 0o700).map_err(io::Error::other)?
+        } else {
+            match fs_safety::open_directory_beneath(parent, name) {
+                Ok(directory) => directory,
+                Err(error) if error.is_not_found() => return Ok(None),
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        };
+        fs_safety::verify_recovery_directory_private(&directory, &directory.metadata()?)?;
+        fs_safety::DirectoryNamespace::acquire(&directory)?;
+        let lock = fs_safety::open_or_create_within(&directory, OsStr::new("lock"), 0o600)
+            .map_err(io::Error::other)?;
+        // Listing opens every store up the ancestor chain, and an ancestor's
+        // store (in a shared folder such as /tmp) can be held by another
+        // checkout's discard for a moment. Wait for it rather than failing;
+        // stores are always taken nearest first.
+        lock.lock()?;
+        if create {
+            fs_safety::sync_directory(parent)?;
+        }
+        Ok(Some(Self {
+            directory,
+            _lock: lock,
+        }))
     }
 
     fn locate(checkout: &Root, create: bool) -> io::Result<Vec<Self>> {
-        // SAFETY: geteuid has no arguments or memory preconditions.
-        let uid = unsafe { libc::geteuid() };
-        let name = format!(".cagents-discard-{uid}");
-        let name = Path::new(&name);
         let mut stores = Vec::new();
         for parent in fs_safety::RecoveryParentCandidates::new(Arc::new(checkout.try_clone()?))? {
             let parent = parent?;
             if fs_safety::validate_recovery_parent(&parent, checkout, &[]).is_err() {
                 continue;
             }
-            // Ancestor discovery keeps ".." in its diagnostic path. Use a
-            // stable location for the private store's path-based setup.
-            let canonical = Root::open_local(&parent.path().canonicalize()?)?;
-            if identity(&canonical.metadata()?) != identity(&parent.metadata()?) {
-                return Err(io::Error::other("the recovery directory's parent changed"));
-            }
-            let parent = canonical;
-            let directory = if create {
-                fs_safety::create_directories_beneath(&parent, name, 0o700)
-                    .map_err(io::Error::other)?
-            } else {
-                match fs_safety::open_directory_beneath(&parent, name) {
-                    Ok(directory) => directory,
-                    Err(error) if error.is_not_found() => continue,
-                    Err(error) => return Err(io::Error::other(error)),
-                }
+            // Ancestor discovery keeps ".." in its diagnostic path.
+            let Some(store) = Self::open_in(&Self::canonical(&parent)?, create)? else {
+                continue;
             };
-            fs_safety::verify_recovery_directory_private(&directory, &directory.metadata()?)?;
-            fs_safety::DirectoryNamespace::acquire(&directory)?;
-            fs_safety::validate_recovery_parent(&directory, checkout, &[])?;
-            let lock = fs_safety::open_or_create_within(&directory, OsStr::new("lock"), 0o600)
-                .map_err(io::Error::other)?;
-            // Listing opens every store up the ancestor chain, and an
-            // ancestor's store (in a shared folder such as /tmp) can be held
-            // by another checkout's discard for a moment. Wait for it rather
-            // than failing; stores are always taken nearest first.
-            lock.lock()?;
-            if create {
-                fs_safety::sync_directory(&parent)?;
-            }
-            stores.push(Self {
-                directory,
-                _lock: lock,
-            });
+            fs_safety::validate_recovery_parent(&store.directory, checkout, &[])?;
+            stores.push(store);
             if create {
                 break;
             }
@@ -100,9 +140,24 @@ impl Store {
 
     fn batches(&self) -> io::Result<Vec<OsString>> {
         let names =
-            fs_safety::directory_entries_beneath(&self.directory, Path::new(""), MAX_BATCHES + 1)
+            // Room for the lock, a batch in progress and leftover exports.
+            fs_safety::directory_entries_beneath(&self.directory, Path::new(""), MAX_BATCHES + 32)
                 .map_err(io::Error::other)?;
         Ok(names.into_iter().filter(|name| is_batch_id(name)).collect())
+    }
+
+    /// A private directory on the checkout's filesystem for [`Batch::expect`].
+    pub(super) fn export_directory(&self) -> io::Result<tempfile::TempDir> {
+        // This holds the store's lock, so any other export was interrupted.
+        for entry in std::fs::read_dir(self.directory.path())? {
+            let entry = entry?;
+            if entry.file_name().as_bytes().starts_with(EXPORT.as_bytes()) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        tempfile::Builder::new()
+            .prefix(EXPORT)
+            .tempdir_in(self.directory.path())
     }
 
     fn batch(&self, id: &OsStr) -> io::Result<Root> {
@@ -117,36 +172,32 @@ impl Store {
 
     pub(super) fn begin(&self, checkout: &Root, paths: &[RepoPath]) -> io::Result<Batch> {
         let manifest = encode_manifest(checkout, paths)?;
-        let mut remaining = Quota {
-            files: MAX_FILES,
-            bytes: MAX_BYTES,
-        };
-        let mut batch_count = 0;
+        let mut held = Vec::new();
         for id in self.batches()? {
             let batch = self.batch(&id)?;
-            if batch
-                .metadata()?
-                .modified()?
-                .elapsed()
-                .is_ok_and(|elapsed| elapsed >= RETENTION)
-            {
-                remove_batch(&self.directory, &batch)?;
+            let modified = batch.metadata()?.modified()?;
+            if modified.elapsed().is_ok_and(|elapsed| elapsed >= RETENTION) {
+                // One that can't go must not stop every later discard.
+                let _ = remove_batch(&self.directory, &batch);
                 continue;
             }
-            batch_count += 1;
-            for name in fs_safety::directory_entries_beneath(&batch, Path::new(""), MAX_FILES + 2)
-                .map_err(io::Error::other)?
+            let mut size = Size::default();
+            for name in
+                fs_safety::directory_entries_beneath(&batch, Path::new(""), MAX_FILES + RECORDS)
+                    .map_err(io::Error::other)?
             {
-                let metadata = fs_safety::metadata_beneath(&batch, Path::new(&name))
-                    .map_err(io::Error::other)?;
-                remaining.reserve(metadata.len())?;
+                size.files += 1;
+                size.bytes += fs_safety::metadata_beneath(&batch, Path::new(&name))
+                    .map_err(io::Error::other)?
+                    .len();
             }
+            held.push(Held { modified, id, size });
         }
-        if batch_count >= MAX_BATCHES {
-            return Err(io::Error::other(
-                "discard recovery has reached its batch limit",
-            ));
-        }
+        held.sort_by(|a, b| b.modified.cmp(&a.modified));
+        let mut remaining = Quota {
+            held,
+            own: Size::default(),
+        };
         remaining.reserve(manifest.len() as u64)?;
         remaining.reserve(0)?; // The placeholder used to reject directories atomically.
 
@@ -170,11 +221,12 @@ impl Store {
         Ok(Batch {
             directory,
             remaining,
-            moved: false,
+            kept: false,
         })
     }
 
-    pub(super) fn list(&self, checkout: &Root) -> io::Result<Vec<DiscardRecovery>> {
+    /// The saved discards of this checkout, and when each last changed.
+    pub(super) fn list(&self, checkout: &Root) -> io::Result<Vec<(SystemTime, SavedDiscard)>> {
         let mut recoveries = Vec::new();
         for id in self.batches()? {
             let batch = self.batch(&id)?;
@@ -182,10 +234,11 @@ impl Store {
                 continue;
             };
             if !paths.is_empty() {
-                recoveries.push(DiscardRecovery {
-                    id: id.into_string().expect("validated ASCII batch ID"),
+                let saved = SavedDiscard {
+                    recovery: id.into_string().expect("validated ASCII batch ID"),
                     paths: paths.into_iter().map(|(_, path)| path).collect(),
-                });
+                };
+                recoveries.push((batch.metadata()?.modified()?, saved));
             }
         }
         Ok(recoveries)
@@ -196,12 +249,20 @@ impl Store {
         fs_safety::sync_directory(&self.directory)
     }
 
-    pub(super) fn finish(&self, batch: Batch) -> io::Result<()> {
-        if batch.moved {
-            fs_safety::sync_directory(&batch.directory)
+    /// Whether the batch was worth keeping. Only then does it take the place
+    /// of the oldest ones.
+    pub(super) fn finish(&self, mut batch: Batch) -> io::Result<bool> {
+        if batch.kept {
+            fs_safety::sync_directory(&batch.directory)?;
+            for id in batch.remaining.outgrown() {
+                if let Ok(oldest) = self.batch(&id) {
+                    let _ = remove_batch(&self.directory, &oldest);
+                }
+            }
         } else {
-            self.remove_batch(&batch.directory)
+            self.remove_batch(&batch.directory)?;
         }
+        Ok(batch.kept)
     }
 
     pub(super) fn for_restore(
@@ -227,28 +288,283 @@ impl Store {
 pub(super) struct Batch {
     directory: Root,
     remaining: Quota,
-    moved: bool,
+    /// Whether the batch holds anything a person could want back.
+    kept: bool,
 }
 
-struct Quota {
+#[derive(Clone, Copy, Default)]
+struct Size {
     files: usize,
     bytes: u64,
 }
 
+/// An earlier discard's saved files.
+struct Held {
+    modified: SystemTime,
+    id: OsString,
+    size: Size,
+}
+
+/// What this discard may still save. The newest discard is the likeliest to
+/// be a mistake, so it takes the space of the oldest ones rather than being
+/// refused until they expire.
+struct Quota {
+    /// Newest first.
+    held: Vec<Held>,
+    own: Size,
+}
+
 impl Quota {
     fn reserve(&mut self, bytes: u64) -> io::Result<()> {
-        if self.files == 0 || bytes > self.bytes {
-            return Err(io::Error::other(
-                "discard recovery has reached its storage limit",
-            ));
+        let own = Size {
+            files: self.own.files + 1,
+            bytes: self.own.bytes.saturating_add(bytes),
+        };
+        if own.files > MAX_FILES || own.bytes > MAX_BYTES {
+            return Err(past_limit());
         }
-        self.files -= 1;
-        self.bytes -= bytes;
+        self.own = own;
         Ok(())
+    }
+
+    /// The oldest batches that no longer fit beside this one.
+    fn outgrown(&mut self) -> Vec<OsString> {
+        let mut outgrown = Vec::new();
+        loop {
+            let used = self.held.iter().fold(self.own, |used, held| Size {
+                files: used.files + held.size.files,
+                bytes: used.bytes.saturating_add(held.size.bytes),
+            });
+            if used.files <= MAX_FILES && used.bytes <= MAX_BYTES && self.held.len() < MAX_BATCHES {
+                return outgrown;
+            }
+            match self.held.pop() {
+                Some(oldest) => outgrown.push(oldest.id),
+                None => return outgrown,
+            }
+        }
+    }
+}
+
+fn past_limit() -> io::Error {
+    io::Error::other(format!(
+        "one discard can save at most {} MB in {MAX_FILES} files for undo, and this would pass \
+         that storage limit; discard fewer files, or use git restore in a terminal, which can't \
+         be undone",
+        MAX_BYTES / (1024 * 1024)
+    ))
+}
+
+/// What stands at a tracked path before Git restores it.
+pub(super) enum TrackedEntry {
+    Absent,
+    File {
+        parent: Root,
+        name: OsString,
+        metadata: Box<Metadata>,
+    },
+    Directory,
+}
+
+/// Tells a tracked path's entry apart from a later one, without holding its
+/// folder open: a discard may cover more files than a process may open.
+#[derive(PartialEq)]
+pub(super) enum TrackedStamp {
+    Absent,
+    File((u64, u64), FileRevision),
+    Directory,
+}
+
+impl TrackedEntry {
+    pub(super) fn stamp(&self) -> TrackedStamp {
+        match self {
+            Self::Absent => TrackedStamp::Absent,
+            Self::File { metadata, .. } => {
+                TrackedStamp::File(identity(metadata), FileRevision::from_metadata(metadata))
+            }
+            Self::Directory => TrackedStamp::Directory,
+        }
+    }
+
+    pub(super) fn read(checkout: &Root, path: &RepoPath) -> io::Result<Self> {
+        let (parent, name) = match fs_safety::open_parent_beneath(checkout, path.as_path()) {
+            Ok(found) => found,
+            Err(error) if error.is_not_found() => return Ok(Self::Absent),
+            // Git would delete whatever took the folder's place.
+            Err(error) => {
+                return Err(io::Error::other(format!(
+                    "something else has taken the place of its folder: {error}"
+                )));
+            }
+        };
+        match fs_safety::metadata_beneath(&parent, Path::new(&name)) {
+            Ok(metadata) if metadata.is_dir() => Ok(Self::Directory),
+            Ok(metadata) if metadata.is_file() || metadata.is_symlink() => Ok(Self::File {
+                parent,
+                name,
+                metadata: Box::new(metadata),
+            }),
+            Ok(_) => Err(io::Error::other(
+                "only regular files and symlinks can be discarded",
+            )),
+            Err(error) if error.is_not_found() => Ok(Self::Absent),
+            Err(error) => Err(io::Error::other(error)),
+        }
     }
 }
 
 impl Batch {
+    pub(super) fn id(&self) -> String {
+        self.directory
+            .path()
+            .file_name()
+            .and_then(OsStr::to_str)
+            .expect("validated ASCII batch ID")
+            .to_owned()
+    }
+
+    /// Copies a tracked path's working contents here, leaving the original
+    /// for Git to replace.
+    pub(super) fn save(&mut self, position: usize, entry: &TrackedEntry) -> io::Result<()> {
+        let slot = position.to_string();
+        match entry {
+            TrackedEntry::Absent => {
+                self.remaining.reserve(0)?;
+                fs_safety::open_or_create_within(
+                    &self.directory,
+                    OsStr::new(&absence(OsStr::new(&slot))),
+                    0o600,
+                )
+                .map_err(io::Error::other)?;
+            }
+            TrackedEntry::File {
+                parent,
+                name,
+                metadata,
+            } if metadata.is_symlink() => {
+                self.remaining.reserve(metadata.len())?;
+                let target = fs_safety::read_link_beneath(parent, Path::new(name))
+                    .map_err(io::Error::other)?;
+                let target = CString::new(target.into_os_string().into_encoded_bytes())?;
+                let slot = CString::new(slot)?;
+                // SAFETY: both strings and the retained directory descriptor
+                // outlive symlinkat, and the slot is a single component.
+                if unsafe {
+                    libc::symlinkat(target.as_ptr(), self.directory.descriptor(), slot.as_ptr())
+                } != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            TrackedEntry::File {
+                parent,
+                name,
+                metadata,
+            } => {
+                self.remaining.reserve(metadata.len())?;
+                let input =
+                    fs_safety::open_beneath(parent, Path::new(name)).map_err(io::Error::other)?;
+                if FileRevision::of(&input)? != FileRevision::from_metadata(metadata) {
+                    return Err(changed_while_saving());
+                }
+                // Git gives the file it writes the user's own ownership, so
+                // a group this copy cannot take is no reason to refuse.
+                self.publish_copy(&input, metadata, OsStr::new(&slot), Original::Left)?;
+            }
+            TrackedEntry::Directory => {
+                return Err(io::Error::other("a folder has taken the file's place"));
+            }
+        }
+        self.kept = true;
+        Ok(())
+    }
+
+    /// Drops the copy of a path the discard will not touch after all.
+    pub(super) fn forget(&self, position: usize) -> io::Result<()> {
+        let slot = OsString::from(position.to_string());
+        for name in [absence(&slot), slot] {
+            match fs_safety::unlink_within(&self.directory, &name) {
+                Ok(()) => {}
+                Err(error) if error.is_not_found() => {}
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Leaves nothing to undo, for a discard that changed nothing.
+    pub(super) fn abandon(&mut self) {
+        self.kept = false;
+    }
+
+    /// Records what Git will write at each saved tracked path, by position,
+    /// before it does. Undo replaces exactly that, so it needs no word from a
+    /// discard that was interrupted, and takes nobody else's write for Git's.
+    pub(super) fn expect(&self, written: &[(usize, String)]) -> io::Result<()> {
+        self.flush(written.iter().map(|(position, _)| *position))?;
+        let receipt = written
+            .iter()
+            .map(|(position, written)| format!("{position} {written}\n"))
+            .collect::<String>();
+        let (mut file, temporary) =
+            fs_safety::create_temporary_in(&self.directory, 0o600).map_err(io::Error::other)?;
+        file.write_all(receipt.as_bytes())?;
+        file.sync_all()?;
+        fs_safety::rename_within(&self.directory, &temporary, OsStr::new(LEFT))
+            .map_err(io::Error::other)?;
+        fs_safety::sync_directory(&self.directory)
+    }
+
+    /// Makes the copies [`Self::save`] took durable, before Git replaces the
+    /// originals.
+    fn flush(&self, positions: impl ExactSizeIterator<Item = usize>) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if positions.len() > FLUSH_TOGETHER {
+            let directory = File::open(self.directory.path())?;
+            // SAFETY: the descriptor stays open through the call.
+            return match unsafe { libc::syncfs(directory.as_raw_fd()) } {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            };
+        }
+        for position in positions {
+            let slot = position.to_string();
+            let slot = Path::new(&slot);
+            match fs_safety::metadata_beneath(&self.directory, slot) {
+                Ok(metadata) if metadata.is_file() => {
+                    fs_safety::open_beneath(&self.directory, slot)
+                        .map_err(io::Error::other)?
+                        .sync_all()?;
+                }
+                Ok(_) => {}
+                Err(error) if error.is_not_found() => {}
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Forgets the saved paths that still hold what was saved now that Git
+    /// has run, because it refused or had nothing to do there.
+    pub(super) fn settle<'a>(
+        &mut self,
+        checkout: &Root,
+        saved: impl IntoIterator<Item = (usize, &'a RepoPath)>,
+    ) -> io::Result<()> {
+        let mut kept = false;
+        for (position, path) in saved {
+            let copy = fingerprint(&self.directory, Path::new(&position.to_string()))?;
+            // One that can't be read is no reason to give up its copy.
+            if fingerprint(checkout, path.as_path()).is_ok_and(|now| now == copy) {
+                self.forget(position)?;
+            } else {
+                kept = true;
+            }
+        }
+        self.kept = kept;
+        Ok(())
+    }
+
     pub(super) fn preserve(
         &mut self,
         parent: &Root,
@@ -287,14 +603,14 @@ impl Batch {
                 Err(rollback) => {
                     // Another entry may now occupy the original name. Keep
                     // the moved file rather than replacing that entry.
-                    self.moved = true;
+                    self.kept = true;
                     return Ok(Some(format!(
                         "{error}; the file remains in discard recovery because it could not be put back: {rollback}"
                     )));
                 }
             }
         }
-        self.moved = true;
+        self.kept = true;
         Ok(None)
     }
 
@@ -319,25 +635,39 @@ impl Batch {
         // inode. Publish an independent copy while retaining the moved file
         // until the copy contains a complete, stable revision.
         let input = fs_safety::open_beneath(&self.directory, path).map_err(io::Error::other)?;
-        let revision = FileRevision::from_metadata(&saved);
+        self.publish_copy(&input, &saved, slot, Original::Taken)
+    }
+
+    /// Publishes a complete, stable copy of `input` in `slot`.
+    fn publish_copy(
+        &self,
+        input: &File,
+        saved: &Metadata,
+        slot: &OsStr,
+        original: Original,
+    ) -> io::Result<()> {
+        let revision = FileRevision::from_metadata(saved);
         let (mut copy, temporary) =
             fs_safety::create_temporary_in(&self.directory, 0o600).map_err(io::Error::other)?;
         let result = (|| {
-            let written = io::copy(&mut (&input).take(saved.len() + 1), &mut copy)?;
-            fs_safety::copy_ownership(&input, &copy)?;
+            let written = io::copy(&mut input.take(saved.len() + 1), &mut copy)?;
+            match fs_safety::copy_ownership(input, &copy) {
+                Err(error) if original == Original::Taken => return Err(error),
+                _ => {}
+            }
             copy.set_permissions(saved.permissions())?;
-            fs_safety::copy_access_acl(&input, &copy)?;
+            fs_safety::copy_access_acl(input, &copy)?;
             if copy.metadata()?.mode() != saved.mode() {
                 return Err(io::Error::other(
                     "the filesystem could not preserve the original file mode",
                 ));
             }
-            if written != saved.len() || FileRevision::of(&input)? != revision {
-                return Err(io::Error::other(
-                    "the file changed while it was being copied",
-                ));
+            if written != saved.len() || FileRevision::of(input)? != revision {
+                return Err(changed_while_saving());
             }
-            copy.sync_all()?;
+            if original == Original::Taken {
+                copy.sync_all()?;
+            }
             fs_safety::rename_within(&self.directory, &temporary, slot).map_err(io::Error::other)
         })();
         if result.is_err() {
@@ -347,8 +677,73 @@ impl Batch {
     }
 }
 
+/// Where a copy's original is.
+#[derive(Clone, Copy, PartialEq)]
+enum Original {
+    /// Already moved out of the checkout: the copy has to be complete and
+    /// durable before it replaces it.
+    Taken,
+    /// Still in the checkout until Git replaces it, after [`Batch::flush`].
+    Left,
+}
+
+fn changed_while_saving() -> io::Error {
+    io::Error::other("the file changed while it was being copied")
+}
+
+/// The [`fingerprint`] of a directory, which says nothing of what is in it.
+pub(super) const NOT_A_FILE: &str = "other";
+
+/// The entry that says a tracked path had no file when it was discarded.
+fn absence(slot: &OsStr) -> OsString {
+    let mut name = OsString::from("absent-");
+    name.push(slot);
+    name
+}
+
+/// What stands at `path`, exactly enough to notice any later change Git would
+/// see. Of a file's mode that is only whether its owner may run it.
+pub(super) fn fingerprint(root: &Root, path: &Path) -> io::Result<String> {
+    let metadata = match fs_safety::metadata_beneath(root, path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.is_not_found() => return Ok("absent".into()),
+        Err(error) => return Err(io::Error::other(error)),
+    };
+    if metadata.is_symlink() {
+        let target = fs_safety::read_link_beneath(root, path).map_err(io::Error::other)?;
+        return Ok(format!(
+            "link:{}",
+            blake3::hash(target.as_os_str().as_bytes())
+        ));
+    }
+    if !metadata.is_file() {
+        return Ok(NOT_A_FILE.into());
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(fs_safety::open_beneath(root, path).map_err(io::Error::other)?)?;
+    Ok(format!(
+        "file:{:o}:{}",
+        metadata.mode() & 0o100,
+        hasher.finalize()
+    ))
+}
+
+/// Removes the folders above `path` that are now empty, never the checkout
+/// itself. Git shows no empty folder, so nothing else would say they remain.
+pub(super) fn prune_empty_parents(checkout: &Root, path: &RepoPath) {
+    let mut directory = path.as_path().parent();
+    while let Some(empty) = directory.filter(|path| !path.as_os_str().is_empty()) {
+        let removed = fs_safety::open_parent_beneath(checkout, empty)
+            .and_then(|(parent, name)| fs_safety::remove_directory_within(&parent, &name));
+        if removed.is_err() {
+            return;
+        }
+        directory = empty.parent();
+    }
+}
+
 fn remove_batch(store: &Root, batch: &Root) -> io::Result<()> {
-    for name in fs_safety::directory_entries_beneath(batch, Path::new(""), MAX_FILES + 2)
+    for name in fs_safety::directory_entries_beneath(batch, Path::new(""), MAX_FILES + RECORDS)
         .map_err(io::Error::other)?
     {
         fs_safety::unlink_within(batch, &name).map_err(io::Error::other)?;
@@ -364,17 +759,88 @@ fn remove_batch(store: &Root, batch: &Root) -> io::Result<()> {
     fs_safety::remove_directory_within(store, name).map_err(io::Error::other)
 }
 
+/// Puts one saved path back. `left` is what Git wrote there when the path was
+/// tracked: only exactly that is replaced. [`sync_restored`] makes it durable.
 pub(super) fn restore_path(
     batch: &Root,
     slot: &OsStr,
+    left: Option<&str>,
     checkout: &Root,
     path: &RepoPath,
-) -> io::Result<Option<String>> {
+) -> io::Result<()> {
+    let Some(left) = left else {
+        return return_file(batch, slot, checkout, path);
+    };
+    let changed = || io::Error::other("the file changed after it was discarded");
+    let mut aside = OsString::from("replaced-");
+    aside.push(slot);
+    // Git still has what it wrote, so a leftover costs only space.
+    let drop_replaced = || {
+        if fingerprint(batch, Path::new(&aside)).is_ok_and(|held| held == left) {
+            let _ = fs_safety::unlink_within(batch, &aside);
+        }
+    };
+    let current = fingerprint(checkout, path.as_path())?;
+    if current == fingerprint(batch, Path::new(slot))? {
+        // The discard was interrupted before Git got here, or someone has put
+        // the same thing back.
+        for name in [&absence(slot), &slot.to_owned()] {
+            match fs_safety::unlink_within(batch, name) {
+                Err(error) if !error.is_not_found() => return Err(io::Error::other(error)),
+                _ => {}
+            }
+        }
+        drop_replaced();
+        return Ok(());
+    }
+    // With nothing at the path there is nothing to lose there: the discard or
+    // an earlier undo was interrupted, or the file has been deleted since.
+    if current == "absent" {
+        return_file(batch, slot, checkout, path)?;
+        drop_replaced();
+        return Ok(());
+    }
+    if current != left {
+        return Err(changed());
+    }
+    // Take Git's file away first and look at it again, so that a write
+    // between the check and the replacement is noticed rather than lost.
+    let (parent, name) =
+        fs_safety::open_parent_beneath(checkout, path.as_path()).map_err(io::Error::other)?;
+    fs_safety::rename_new_between(&parent, &name, batch, &aside).map_err(io::Error::other)?;
+    let put_back =
+        |error: io::Error| match fs_safety::rename_new_between(batch, &aside, &parent, &name) {
+            Ok(()) => error,
+            Err(rollback) => io::Error::other(format!(
+                "{error}; the file that was there remains in {}: {rollback}",
+                batch.path().join(&aside).display()
+            )),
+        };
+    match fingerprint(batch, Path::new(&aside)) {
+        Ok(current) if current == left => {}
+        Ok(_) => return Err(put_back(changed())),
+        Err(error) => return Err(put_back(error)),
+    }
+    match fs_safety::metadata_beneath(batch, Path::new(slot)) {
+        Ok(_) => return_file(batch, slot, checkout, path).map_err(put_back)?,
+        // The file had been deleted, so taking Git's away is the undo.
+        Err(error) if error.is_not_found() => {
+            prune_empty_parents(checkout, path);
+            fs_safety::unlink_within(batch, &absence(slot)).map_err(io::Error::other)?;
+        }
+        Err(error) => return Err(put_back(io::Error::other(error))),
+    }
+    drop_replaced();
+    Ok(())
+}
+
+fn return_file(batch: &Root, slot: &OsStr, checkout: &Root, path: &RepoPath) -> io::Result<()> {
     let destination = path.as_path();
     let relative_parent = destination.parent().expect("validated repository path");
-    let parent = fs_safety::create_directories_beneath(checkout, relative_parent, 0o700)
+    let parent = fs_safety::create_directories_beneath(checkout, relative_parent, 0o777)
         .map_err(io::Error::other)?;
     let name = destination.file_name().expect("validated repository path");
+    touch(batch, slot);
     fs_safety::rename_new_between(batch, slot, &parent, name).map_err(|error| {
         if error.is_already_exists() {
             io::Error::new(
@@ -384,24 +850,50 @@ pub(super) fn restore_path(
         } else {
             io::Error::other(error)
         }
-    })?;
-    let synced = (|| {
-        fs_safety::sync_directory(&parent)?;
-        // Persist any recreated directory entries before retiring the receipt.
-        for ancestor in relative_parent.ancestors().skip(1) {
-            if ancestor.as_os_str().is_empty() {
-                fs_safety::sync_directory(checkout)?;
-            } else {
-                let directory = fs_safety::open_directory_beneath(checkout, ancestor)
-                    .map_err(io::Error::other)?;
-                fs_safety::sync_directory(&directory)?;
-            }
+    })
+}
+
+/// Dates a file now. A build since the discard has seen the path without this
+/// content, and would take a file dated before that build as already built.
+fn touch(directory: &Root, name: &OsStr) {
+    let Ok(name) = CString::new(name.as_bytes()) else {
+        return;
+    };
+    // The date matters less than putting the file back, so a failure is let
+    // go. SAFETY: the name is NUL-terminated and the descriptor stays open;
+    // no times means the current time.
+    unsafe {
+        libc::utimensat(
+            directory.descriptor(),
+            name.as_ptr(),
+            std::ptr::null(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+}
+
+/// Makes restored paths durable, with any folders created for them, before
+/// their record is retired.
+pub(super) fn sync_restored(batch: &Root, checkout: &Root, paths: &[RepoPath]) -> io::Result<()> {
+    let folders = paths
+        .iter()
+        .flat_map(|path| path.as_path().ancestors().skip(1))
+        .collect::<BTreeSet<_>>();
+    // Deepest first, so that a folder is durable before its own entry is.
+    for folder in folders.into_iter().rev() {
+        if folder.as_os_str().is_empty() {
+            fs_safety::sync_directory(checkout)?;
+            continue;
         }
-        fs_safety::sync_directory(batch)
-    })();
-    Ok(synced
-        .err()
-        .map(|error| format!("the file was restored but could not be synced: {error}")))
+        match fs_safety::open_directory_beneath(checkout, folder) {
+            Ok(directory) => fs_safety::sync_directory(&directory)?,
+            // Undoing the discard of a deletion takes away the folders that
+            // leaves empty.
+            Err(error) if error.is_not_found() => {}
+            Err(error) => return Err(io::Error::other(error)),
+        }
+    }
+    fs_safety::sync_directory(batch)
 }
 
 fn identity(metadata: &Metadata) -> (u64, u64) {
@@ -416,7 +908,7 @@ fn is_batch_id(name: &OsStr) -> bool {
 
 fn encode_manifest(checkout: &Root, paths: &[RepoPath]) -> io::Result<Vec<u8>> {
     if paths.len() > MAX_FILES {
-        return Err(io::Error::other("discard recovery path list is too large"));
+        return Err(past_limit());
     }
     let metadata = checkout.metadata()?;
     let mut bytes =
@@ -459,23 +951,46 @@ fn retained_paths(batch: &Root, checkout: &Root) -> io::Result<Option<Vec<(OsStr
     let mut paths = Vec::new();
     for (position, name) in fields.enumerate() {
         let slot = OsString::from(position.to_string());
-        match fs_safety::metadata_beneath(batch, Path::new(&slot)) {
-            Ok(metadata) if identity(&metadata) != identity(&marker) => {
-                let path = RepoPath::from_bytes(name).map_err(io::Error::other)?;
-                paths.push((slot, path));
+        for entry in [slot.clone(), absence(&slot)] {
+            match fs_safety::metadata_beneath(batch, Path::new(&entry)) {
+                Ok(metadata) if identity(&metadata) != identity(&marker) => {
+                    let path = RepoPath::from_bytes(name).map_err(io::Error::other)?;
+                    paths.push((slot, path));
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) if error.is_not_found() => {}
+                Err(error) => return Err(io::Error::other(error)),
             }
-            Ok(_) => {}
-            Err(error) if error.is_not_found() => {}
-            Err(error) => return Err(io::Error::other(error)),
         }
     }
     Ok(Some(paths))
 }
 
+/// What Git wrote at each tracked path of the batch, by slot. A path without
+/// a record was untracked, and putting it back refuses to replace anything.
+pub(super) fn left_by_git(batch: &Root) -> io::Result<HashMap<OsString, String>> {
+    let mut receipt = match fs_safety::open_beneath(batch, Path::new(LEFT)) {
+        Ok(receipt) => receipt,
+        Err(error) if error.is_not_found() => return Ok(HashMap::new()),
+        Err(error) => return Err(io::Error::other(error)),
+    };
+    let bytes = fs_safety::read_bounded(&mut receipt, MAX_MANIFEST)?;
+    let text = String::from_utf8(bytes).map_err(io::Error::other)?;
+    text.lines()
+        .map(|line| {
+            let (slot, left) = line
+                .split_once(' ')
+                .ok_or_else(|| io::Error::other("damaged discard recovery record"))?;
+            Ok((slot.into(), left.to_owned()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, time::SystemTime};
+    use std::fs;
 
     /// Checkouts that share a folder share its store. Listing from one
     /// waits while another's discard holds it, rather than failing.
@@ -488,7 +1003,7 @@ mod tests {
             Root::open(&path).unwrap()
         };
         let (first, second) = (open("first"), open("second"));
-        let held = Store::open(&first).unwrap();
+        let held = Store::open(&first, &first).unwrap();
         let shared = identity(&held.directory.metadata().unwrap());
         let (released, waiting) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
@@ -499,7 +1014,7 @@ mod tests {
             });
             // Stores come nearest first; a shared temporary directory above
             // the fixture may hold an unrelated one.
-            let stores = Store::existing(&second).unwrap();
+            let stores = Store::existing(&second, &second).unwrap();
             assert_eq!(
                 stores
                     .first()
@@ -517,7 +1032,7 @@ mod tests {
         let checkout = fixture.path().join("checkout");
         fs::create_dir(&checkout).unwrap();
         let checkout = Root::open(&checkout).unwrap();
-        let store = Store::open(&checkout).unwrap();
+        let store = Store::open(&checkout, &checkout).unwrap();
         let path = RepoPath::parse("oversized").unwrap();
         let file = File::create(checkout.path().join(path.as_path())).unwrap();
         file.set_len(MAX_BYTES + 1).unwrap();
@@ -554,13 +1069,59 @@ mod tests {
         store.finish(next).unwrap();
     }
 
+    /// A full store gives up its oldest discard instead of refusing the new
+    /// one, which for a week would have left no way to discard anything.
+    #[test]
+    fn a_full_store_drops_its_oldest_discard_for_the_newest() {
+        let fixture = tempfile::tempdir().unwrap();
+        let checkout = fixture.path().join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        let checkout = Root::open(&checkout).unwrap();
+        let store = Store::open(&checkout, &checkout).unwrap();
+        let path = RepoPath::parse("large").unwrap();
+        let discard = |age: u64| {
+            let selected = checkout.path().join(path.as_path());
+            fs::write(&selected, vec![b'x'; 16 * 1024]).unwrap();
+            let file = File::open(&selected).unwrap();
+            let mut batch = store.begin(&checkout, std::slice::from_ref(&path)).unwrap();
+            batch
+                .preserve(&checkout, path.as_os_str(), 0, &file.metadata().unwrap())
+                .unwrap();
+            let kept = batch.directory.path().to_owned();
+            assert!(store.finish(batch).unwrap());
+            // Stand in for a large file without writing one.
+            File::options()
+                .write(true)
+                .open(kept.join("0"))
+                .unwrap()
+                .set_len(MAX_BYTES / 2 - 4096)
+                .unwrap();
+            File::open(&kept)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+            kept
+        };
+        let oldest = discard(60);
+        let older = discard(30);
+        // One that keeps nothing costs no earlier discard its place.
+        let mut refused = store.begin(&checkout, std::slice::from_ref(&path)).unwrap();
+        refused.remaining.reserve(MAX_BYTES / 2).unwrap();
+        assert!(!store.finish(refused).unwrap());
+        assert!(oldest.exists());
+        let newest = discard(0);
+        assert!(!oldest.exists());
+        assert!(older.exists());
+        assert!(newest.exists());
+    }
+
     #[test]
     fn recovery_move_refuses_a_directory_swapped_in_for_a_file() {
         let fixture = tempfile::tempdir().unwrap();
         let checkout = fixture.path().join("checkout");
         fs::create_dir(&checkout).unwrap();
         let checkout = Root::open(&checkout).unwrap();
-        let store = Store::open(&checkout).unwrap();
+        let store = Store::open(&checkout, &checkout).unwrap();
         let path = RepoPath::parse("selected").unwrap();
         let selected = checkout.path().join(path.as_path());
         fs::write(&selected, b"file").unwrap();
@@ -577,5 +1138,82 @@ mod tests {
         assert_eq!(fs::read(selected.join("nested")).unwrap(), b"keep");
         store.finish(batch).unwrap();
         assert!(store.list(&checkout).unwrap().is_empty());
+    }
+
+    /// A checkout mounted by itself has nowhere above it to save into, nor
+    /// has one inside another repository. A linked worktree's Git directory is
+    /// in its main repository.
+    #[test]
+    fn a_checkout_with_nowhere_above_it_saves_in_its_own_repository() {
+        saves_in_its_git_directory("checkout/.git");
+        saves_in_its_git_directory("main/.git/worktrees/checkout");
+    }
+
+    fn saves_in_its_git_directory(admin: &str) {
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let path = fixture.path().canonicalize().unwrap().join(name);
+            fs::create_dir_all(&path).unwrap();
+            Root::open(&path).unwrap()
+        };
+        let (checkout, admin) = (folder("checkout"), folder(admin));
+        let in_repository = |create| Store::in_repository(&checkout, &admin, create).unwrap();
+        assert!(in_repository(false).is_none());
+        let store = in_repository(true).unwrap();
+        assert!(store.directory.path().starts_with(admin.path()));
+
+        let path = RepoPath::parse("draft").unwrap();
+        fs::write(checkout.path().join("draft"), "unsaved").unwrap();
+        let metadata = fs::metadata(checkout.path().join("draft")).unwrap();
+        let mut batch = store.begin(&checkout, std::slice::from_ref(&path)).unwrap();
+        batch
+            .preserve(&checkout, path.as_os_str(), 0, &metadata)
+            .unwrap();
+        let id = batch.id();
+        assert!(store.finish(batch).unwrap());
+        drop(store);
+
+        let stores = Store::existing(&checkout, &admin).unwrap();
+        let (batch, paths) = stores
+            .iter()
+            .find_map(|store| store.for_restore(&checkout, &id).unwrap())
+            .unwrap();
+        restore_path(&batch, &paths[0].0, None, &checkout, &path).unwrap();
+        assert_eq!(fs::read(checkout.path().join("draft")).unwrap(), b"unsaved");
+    }
+
+    #[test]
+    fn a_discard_of_too_many_files_is_refused_with_what_to_do() {
+        let fixture = tempfile::tempdir().unwrap();
+        let checkout = Root::open(fixture.path()).unwrap();
+        let paths = (0..=MAX_FILES)
+            .map(|number| RepoPath::parse(&number.to_string()).unwrap())
+            .collect::<Vec<_>>();
+        let refused = encode_manifest(&checkout, &paths).unwrap_err().to_string();
+        assert!(refused.contains("discard fewer files"), "{refused}");
+        assert!(encode_manifest(&checkout, &paths[1..]).is_ok());
+    }
+
+    #[test]
+    fn an_interrupted_undo_can_be_finished() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = |name: &str| {
+            let path = fixture.path().join(name);
+            fs::create_dir(&path).unwrap();
+            Root::open(&path).unwrap()
+        };
+        let (checkout, batch) = (root("checkout"), root("batch"));
+        fs::write(checkout.path().join("file"), "committed").unwrap();
+        let left = fingerprint(&checkout, Path::new("file")).unwrap();
+        fs::rename(
+            checkout.path().join("file"),
+            batch.path().join("replaced-0"),
+        )
+        .unwrap();
+        fs::write(batch.path().join("0"), "work").unwrap();
+        let path = RepoPath::parse("file").unwrap();
+        restore_path(&batch, OsStr::new("0"), Some(&left), &checkout, &path).unwrap();
+        assert_eq!(fs::read(checkout.path().join("file")).unwrap(), b"work");
+        assert!(!batch.path().join("replaced-0").exists());
     }
 }

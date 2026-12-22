@@ -3186,6 +3186,33 @@ impl Cagents {
                 self.source_control_mutation_slow(&key, operation);
                 Task::none()
             }
+            Message::SourceControlDiscarded {
+                key,
+                operation,
+                report,
+                undo,
+            } => {
+                if let Some(undo) = undo {
+                    self.sidebar_state.offer_discard_undo(&key, undo);
+                }
+                handled!(self.index_mutation_settled(key, operation, report, false))
+            }
+            Message::SourceControlDiscardUndone {
+                key,
+                operation,
+                recovery,
+                outcome,
+            } => {
+                if let Ok(outcome) = &outcome {
+                    self.sidebar_state
+                        .settle_discard_undo(&key, &recovery, outcome);
+                }
+                let report = sidebar::mutation_report(
+                    sidebar::MutationOperation::RestoreDiscarded,
+                    outcome.map(|undone| undone.outcome),
+                );
+                handled!(self.index_mutation_settled(key, operation, report, false))
+            }
             Message::StageNeedsConfirmation {
                 key,
                 operation,

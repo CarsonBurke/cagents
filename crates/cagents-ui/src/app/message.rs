@@ -76,6 +76,20 @@ pub enum Message {
         key: ActiveWorktreeKey,
         operation: uuid::Uuid,
     },
+    /// A discard finished, and `undo` names what it kept.
+    SourceControlDiscarded {
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        report: Option<sidebar::MutationReport>,
+        undo: Option<crate::repository::SavedDiscard>,
+    },
+    /// Undoing the discard `recovery` names finished.
+    SourceControlDiscardUndone {
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        recovery: String,
+        outcome: Result<crate::repository::Discarded, String>,
+    },
     /// A stage Git was not asked to run, because conflicted paths in it still
     /// hold conflict markers. The mutation ends as if it reported nothing,
     /// and the user is asked whether to mark them resolved regardless.

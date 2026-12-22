@@ -15220,6 +15220,74 @@ fn a_discard_is_raised_unconfirmed_and_only_the_dialog_can_confirm_it() {
 }
 
 #[test]
+fn a_discard_offers_undo_until_its_files_are_back() {
+    use crate::repository::MutationOutcome;
+    let key = main_key();
+    let mut source = source_control();
+    let mut state = SidebarState::default();
+    let undo = |recovery: &str, names: &[&str]| SavedDiscard {
+        recovery: recovery.into(),
+        paths: names
+            .iter()
+            .map(|name| RepoPath::parse(name).unwrap())
+            .collect(),
+    };
+    let offered = |state: &SidebarState, source: &SourceControlModel| {
+        frame_enter_presses(
+            &headless_renderer(),
+            worktree_panel::source_control_notices(state, source, false, PanelScope::default())
+                .into(),
+        )
+    };
+    let said = |state: &SidebarState, source: &SourceControlModel| {
+        laid_out_texts(
+            worktree_panel::source_control_notices(state, source, false, PanelScope::default())
+                .into(),
+            Size::new(300.0, 200.0),
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect::<Vec<_>>()
+    };
+    let undo_action = SidebarAction::UndoDiscard { key: key.clone() };
+    assert!(!offered(&state, &source).contains(&undo_action));
+
+    state.offer_discard_undo(&key, undo("first", &["src/a.rs"]));
+    state.offer_discard_undo(&key, undo("second", &["b.rs", "c.rs"]));
+    assert!(offered(&state, &source).contains(&undo_action));
+    assert!(said(&state, &source).contains(&"Discarded 2 files.".to_owned()));
+
+    // A command already running against the worktree holds it.
+    source.set_mutation(Some(MutationKind::Stage));
+    assert!(!offered(&state, &source).contains(&undo_action));
+    source.set_mutation(None);
+
+    // What an undo refused stays on offer, then the discard before it.
+    state.settle_discard_undo(
+        &key,
+        "second",
+        &Discarded {
+            outcome: MutationOutcome::PartiallyApplied {
+                paths: vec![RepoPath::parse("b.rs").unwrap()],
+                failures: Vec::new(),
+            },
+            recovery: Some("second".into()),
+        },
+    );
+    assert!(said(&state, &source).contains(&"Discarded c.rs.".to_owned()));
+    // One whose copies are gone cannot block the one before it.
+    state.settle_discard_undo(
+        &key,
+        "second",
+        &Discarded::nothing_saved(MutationOutcome::Applied { paths: Vec::new() }),
+    );
+    assert!(said(&state, &source).contains(&"Discarded a.rs.".to_owned()));
+
+    state.apply(&SidebarAction::DismissDiscardUndo { key: key.clone() });
+    assert!(state.discard_undo(&key).is_none());
+}
+
+#[test]
 fn sidebar_worktree_and_tab_headers_share_the_same_separator_baseline() {
     use cosmic::iced::Point;
     let renderer = headless_renderer();

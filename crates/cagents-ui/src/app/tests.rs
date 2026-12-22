@@ -18511,6 +18511,49 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
             .map(|problem| problem.headline.as_str()),
         Some("Discarded 3 of 4 files.")
     );
+
+    // A finished discard offers its undo, and the undo's outcome retires it.
+    let op = app
+        .begin_mutation(&key, MutationKind::Discard, None)
+        .unwrap();
+    drop(app.update(Message::SourceControlDiscarded {
+        key: key.clone(),
+        operation: op,
+        report: None,
+        undo: Some(crate::repository::SavedDiscard {
+            recovery: "discard-1".into(),
+            paths: vec![RepoPath::parse("a.rs").unwrap()],
+        }),
+    }));
+    assert!(app.sidebar_state.discard_undo(&key).is_some());
+    for (outcome, offered) in [
+        (Err("the device is unreachable".to_owned()), true),
+        (
+            Ok(crate::repository::Discarded::nothing_saved(
+                MutationOutcome::Applied { paths: Vec::new() },
+            )),
+            false,
+        ),
+    ] {
+        let failed = outcome.is_err();
+        drop(app.update(Message::Sidebar(SidebarAction::UndoDiscard {
+            key: key.clone(),
+        })));
+        let op = app.source_control_mutations[&key.canonical_path].id;
+        drop(app.update(Message::SourceControlDiscardUndone {
+            key: key.clone(),
+            operation: op,
+            recovery: "discard-1".into(),
+            outcome,
+        }));
+        assert_eq!(app.sidebar_state.discard_undo(&key).is_some(), offered);
+        if failed {
+            assert_eq!(
+                latest_notice(&app).message,
+                format!("Couldn't restore the discarded files in {shown}.")
+            );
+        }
+    }
 }
 
 #[test]
