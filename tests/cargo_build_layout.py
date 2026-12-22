@@ -236,7 +236,7 @@ class CargoBuildLayout(unittest.TestCase):
         self.assert_unknown(self.directories.profile("debug"))
         # Only a caller that passes over empty strays reads past extensions/.
         self.assert_unknown(self.directories.profile("debug", allow_unfingerprinted=True))
-        profile = self.directories.profile("debug", allow_unfingerprinted=True, pass_empty_strays=True)
+        profile = self.directories.profile("debug", allow_unfingerprinted=True, pass_strays=True)
         self.assertEqual(profile.layout, "legacy")
         self.assertEqual(profile.scratch, (scratch,))
         self.assertEqual([unit.parts for unit in profile.units],
@@ -245,10 +245,15 @@ class CargoBuildLayout(unittest.TestCase):
         # The archive scratch alone is debris only to a caller handling it.
         self.assert_unknown(self.directories.profile("debug"))
         self.assertEqual(self.directories.profile("debug", allow_unfingerprinted=True).scratch, (scratch,))
-        # A stray directory holding anything is still unknown.
+        # So are documentation files, which stylo's build script writes there.
+        self.write(self.build / "debug/doc/stylo/css-properties.html")
+        self.assert_unknown(self.directories.profile("debug", allow_unfingerprinted=True))
+        self.assertTrue(self.directories.profile("debug", allow_unfingerprinted=True,
+                                                 pass_strays=True).known_layout)
+        # A stray directory holding anything else is still unknown.
         self.write(self.build / "debug/extensions/manifest.json")
         self.assert_unknown(self.directories.profile("debug", allow_unfingerprinted=True,
-                                                     pass_empty_strays=True))
+                                                     pass_strays=True))
 
     def test_an_examples_outputs_belong_to_its_unit_and_the_uplifted_copy_to_none(self):
         unit_hash = "0123456789abcdef"
