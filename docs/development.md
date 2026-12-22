@@ -2646,15 +2646,21 @@ anything, so take each lane's result from its own `verdict.json`.
 GitHub's script contracts run the Python suites listed in
 `scripts/script-contracts`. Every job checks out the event's own commit: a pull
 request's merge result, which is also where GitHub reads the workflow from, so
-the suite list and the files it tests always come from the same tree. A
-structure job refuses missing, symlinked or unlisted suites and shell syntax
-errors in seconds, then the suites run as parallel jobs beside formatting and
-the protocol contract. The plan packs the suites into jobs of about two
-minutes by how long each took on a hosted runner, recorded in
-`scripts/script-contracts-durations.json`, and splits a suite longer than
+the suite list and the files it tests always come from the same tree. The
+workflow is four jobs, since every pull request of the account shares its 20
+hosted runners. Each job works out the same plan and runs its own part, five
+suites at once. The first also makes the source checks: it refuses missing,
+symlinked or unlisted suites and shell syntax errors, then checks formatting
+and the protocol contract, before its suites start. When a change needs fewer
+than four jobs, the rest end as soon as they have planned.
+
+The plan packs the suites by how long each took on a hosted runner, recorded
+in `scripts/script-contracts-durations.json`, and splits a suite longer than
 `SHARD_SECONDS` into shards that partition its tests, each with its own
-recorded duration, so a full run takes about as long as its slowest job. The `Script contracts` check passes only when every
-job passed.
+recorded duration, so a full run takes about as long as its slowest job. A
+suite shares its runner with four others, which may be its own shards, so its
+tests must keep files, ports and home directories in places of their own, and
+must not count processes or files that they did not make.
 
 A pull request whose change is only Rust sources (`.rs` files under `src/`,
 `crates/`, `tests/`, `examples/` or `vendor/`) or Markdown, outside
@@ -2663,15 +2669,14 @@ formatting and the protocol checks always run. No suite compiles Rust or
 renders documentation, so most suites cannot be affected by such a change. A
 suite reads one of these files when it is among the suite's `sources`, or
 matches one of its `reads` globs, which scanning suites such as the
-credential guard declare. Any other changed path, any other event, or a diff
-the plan cannot compute runs every suite, and every `main` push runs them all,
-so a dependency the manifest misses is caught as soon as it merges. When a
+credential guard declare. Any other changed path or event runs every suite,
+and every `main` push runs them all, so a dependency the manifest misses is
+caught as soon as it merges. A pull request whose change Git cannot say is
+refused, since each of its jobs has to plan the same suites. When a
 suite starts reading Rust sources or Markdown from the checkout, directly or
 through Git, list them in its `sources` or `reads`; `verify` refuses a `reads`
-glob that matches no file. The structure job runs the planner's own suite,
-`tests/script_contracts.py`, before planning, since the selection could skip
-it. When no suite is selected, the suite jobs are skipped and `Script
-contracts` passes on the remaining jobs.
+glob that matches no file. The first job always runs the planner's own suite,
+`tests/script_contracts.py`, since the selection could skip it.
 
 Run the same steps locally:
 
@@ -2680,20 +2685,23 @@ mise run test:scripts                       # verify, then every group of suites
 mise run test:scripts tooling               # one group
 mise run test:scripts --units '[["native evidence", "2/6"]]' # what one CI job ran
 mise run ci                                 # with formatting and the protocol checks
-python3 -I -B scripts/script-contracts plan # the CI matrix
+python3 -I -B scripts/script-contracts plan # what each CI job runs
 python3 -I -B scripts/script-contracts plan --base origin/main # for this branch's commits
 ```
 
 The groups in `scripts/script-contracts` are for running related suites
 together locally; CI ignores them. Each CI job's log names its units in the
-`UNITS` of its run step.
+`UNITS` of its run step. Locally, suites run one at a time;
+`scripts/script-contracts run --workers N` runs N at once, as CI does, and
+reports each as it ends.
 
 Locally, each suite prints one line, starting with its name as it begins, such
 as `doctor ... ok (10 tests, 1.1s)`. A suite that fails, or is interrupted,
 ends its line with `FAIL (exit N)` or `INTERRUPTED` and is followed by its
 whole output. `mise run test:scripts --verbose tooling` (or
 `scripts/script-contracts run --verbose JOB`) prints what CI's log records
-instead: every test by name, and the SHA-256 of each file the suite tests.
+instead: every test by name, the slowest five with their times, and the
+SHA-256 of each file the suite tests.
 GitHub Actions runs verbose by default.
 
 A new `tests/` file that imports `unittest` must be added to a group, or to

@@ -8,24 +8,31 @@ older-head applicability case to tolerate.
 
   verify            refuse missing, symlinked or unlisted suites and bad shell
                     syntax; every problem is reported at once
-  plan [--event EVENT] [--base REV]
-                    print the CI matrix: the selected suites, a long one split
-                    into shards, packed into jobs of about JOB_SECONDS by the
-                    durations recorded in script-contracts-durations.json. A
-                    pull request whose change is only Rust sources or Markdown
-                    gets just the suites that read a changed file; any other
-                    change, event or unknown diff gets every suite. --base
-                    previews the selection for HEAD's commits since it left REV
+  plan [--event EVENT] [--base REV] [--job N]
+                    print what each CI job runs: the selected suites, a long
+                    one split into shards, packed into at most MAX_JOBS jobs
+                    that each run WORKERS units at once, by the durations
+                    recorded in script-contracts-durations.json. The first job
+                    also makes the source checks, which every run makes. With
+                    --job, print only that job's units, as run --units takes
+                    them; every job of a run plans alike. A pull request whose
+                    change is only Rust sources or Markdown gets just the
+                    suites that read a changed file; any other change or
+                    event gets every suite, and a pull request whose change
+                    Git cannot say is refused. --base previews the selection
+                    for HEAD's commits since it left REV
   protocol-base     print the commit the protocol contract compares with
-  run [--verbose] [--units JSON | GROUP]
+  run [--verbose] [--workers N] [--units JSON | GROUP]
                     run one group's suites, or the [SUITE, "I/N"] units a
                     planned job lists: shard I of N runs every Nth test of the
                     suite, so its shards cover it exactly, and 1/1 runs it
                     whole. Without either, run every group, one after another,
-                    then the source job's suites. Each suite that passes gets
-                    one line, and one that fails or is interrupted its whole
-                    output; --verbose, the default on GitHub Actions, prints
-                    every test, the digest of every file a suite tests and how
+                    then the source checks' suites. --workers runs that many
+                    units at once: one by default, and WORKERS on GitHub
+                    Actions. Each suite that passes gets one line, and one
+                    that fails or is interrupted its whole output; --verbose,
+                    the default on GitHub Actions, prints every test, the
+                    slowest, the digest of every file a suite tests and how
                     long the suite took, as CI's log records
   durations [LOG...]
                     record in script-contracts-durations.json how long each
@@ -35,16 +42,22 @@ older-head applicability case to tolerate.
 """
 
 import argparse
+import collections
+import contextlib
 import hashlib
+import heapq
 import json
 import math
 import os
+import queue
 import re
+import resource
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -372,8 +385,9 @@ JOBS = (
     )),
 )
 
-# Suites CI runs in its source job, which needs the comparison base and rustfmt.
-SOURCE_JOB_FIXTURES = (
+# Suites CI runs with the source checks, whose steps are in the workflow: they
+# need the comparison base and a GitHub token.
+SOURCE_FIXTURES = (
     "tests/protocol_contract.py",
     "tests/check_older_clients.py",
     "tests/check_update_sources.py",
@@ -432,7 +446,8 @@ def main(*_arguments, **_options):
     if not selected:
         print("Empty shard: the suite has fewer tests than its recorded duration makes shards", file=sys.stderr)
         raise SystemExit(2)
-    result = unittest.TextTestRunner(verbosity=verbosity).run(unittest.TestSuite(selected))
+    slowest = {"durations": 5} if verbosity > 1 and sys.version_info >= (3, 12) else {}
+    result = unittest.TextTestRunner(verbosity=verbosity, **slowest).run(unittest.TestSuite(selected))
     raise SystemExit(0 if result.wasSuccessful() else 1)
 
 
@@ -494,14 +509,21 @@ def manifest_problems(jobs):
 # from a full run's logs: a number, or for a sharded suite each shard's, since
 # one slow test can make its shard the longest.
 DURATIONS = Path(__file__).resolve().with_name("script-contracts-durations.json")
-# CI packs suites into jobs of about this many seconds each, splitting a suite
-# longer than SHARD_SECONDS into shards so that it packs too. A suite with no
-# recorded duration counts as UNRECORDED_SECONDS until a run records one.
+# A hosted runner has four cores, and a suite keeps about two thirds of one busy
+# and otherwise waits, so each job runs a few more units at once than that.
+WORKERS = 5
+# Every pull request of the account shares its 20 hosted runners, so a run
+# takes few: about one for each JOB_SECONDS that its units would keep a job's
+# workers busy, up to MAX_JOBS. A suite longer than SHARD_SECONDS is split into
+# shards so that it packs too. A suite with no recorded duration counts as
+# UNRECORDED_SECONDS until a run records one.
+MAX_JOBS = 4
 JOB_SECONDS = 120
 SHARD_SECONDS = 75
 UNRECORDED_SECONDS = 15
-# Hosted runners a full run may take at once, beside its other jobs.
-MAX_JOBS = 16
+# The source checks, such as formatting, are the first job's steps before its
+# units start.
+SOURCE_SECONDS = 60
 
 
 def recorded_durations(path=DURATIONS):
@@ -582,7 +604,7 @@ def files_and_syntax(root, suites, extra_paths=(), extra_syntax=()):
     return problems
 
 
-def verify(root, jobs=JOBS, unscheduled=UNSCHEDULED, source_fixtures=SOURCE_JOB_FIXTURES, shell_syntax=SHELL_SYNTAX,
+def verify(root, jobs=JOBS, unscheduled=UNSCHEDULED, source_fixtures=SOURCE_FIXTURES, shell_syntax=SHELL_SYNTAX,
            durations=None):
     problems = manifest_problems(jobs)
     try:
@@ -619,33 +641,39 @@ def glob_matches(root, glob):
                 yield relative
 
 
+def makespan(seconds, workers):
+    """How long WORKERS take over units of these SECONDS, each starting the next as it finishes one."""
+    busy = [0.0] * workers
+    for length in seconds:
+        heapq.heapreplace(busy, busy[0] + length)
+    return max(busy)
+
+
 def plan(jobs=JOBS, durations=None):
-    """The CI matrix: every suite of JOBS, or each of a long one's shards, packed
-    into jobs of about JOB_SECONDS by recorded duration, the longest first."""
+    """What each CI job runs: every suite of JOBS, or each of a long one's shards,
+    packed into jobs by recorded duration, the longest first. The first makes the
+    source checks too, so there is always one. Same commit, same plan: each job
+    of a run works out its own part."""
     durations = recorded_durations() if durations is None else durations
     units = []
     for suite in (suite for job in jobs for suite in job.suites):
         shards = shard_seconds(suite, durations)
         units += [(seconds, [suite.name, f"{index}/{len(shards)}"]) for index, seconds in enumerate(shards, 1)]
-    if not units:
-        return []
-    # Longest first, each into the least loaded job: within 4/3 of the best
-    # packing into this many jobs, and the slowest job sets the run's time.
+    # Longest first, each into the job with the least work, whose workers also
+    # take the longest first: the slowest job sets the run's time.
     units.sort(key=lambda unit: -unit[0])
-    count = min(MAX_JOBS, len(units), math.ceil(sum(seconds for seconds, _ in units) / JOB_SECONDS))
-    loads = [[0.0, []] for _ in range(count)]
+    work = SOURCE_SECONDS * WORKERS + sum(seconds for seconds, _ in units)
+    count = max(1, min(MAX_JOBS, len(units), math.ceil(work / (JOB_SECONDS * WORKERS))))
+    # The source checks keep a whole job waiting, not one worker.
+    loads = [[SOURCE_SECONDS * WORKERS, []], *([0.0, []] for _ in range(count - 1))]
     for seconds, unit in units:
         load = min(loads, key=lambda load: load[0])
         load[0] += seconds
-        load[1].append(unit)
+        load[1].append((seconds, unit))
 
-    def name(unit):
-        return unit[0] if unit[1] == "1/1" else " ".join(unit)
-
-    # Each job is labelled by its longest unit, which no other job holds.
-    return [{"label": name(packed[0]) + (f" and {len(packed) - 1} more" if len(packed) > 1 else ""),
-             "seconds": round(seconds), "units": packed}
-            for seconds, packed in sorted(loads, key=lambda load: -load[0])]
+    return [{"seconds": round((0 if index else SOURCE_SECONDS) + makespan([seconds for seconds, _ in packed], WORKERS)),
+             "units": [unit for _, unit in packed]}
+            for index, (_, packed) in enumerate(loads)]
 
 
 # The paths a pull request may change without running every suite: Rust
@@ -723,15 +751,17 @@ def select(jobs, changed):
 def changes(root, event=None, base=None):
     """The paths whose suites CI must run: those a pull request's merge result
     changes against its base parent, or HEAD against its merge base with BASE.
-    None, so every suite runs, for any other event or when Git cannot say."""
+    None, so every suite runs, for any other event. A pull request's jobs each
+    ask this, so one that Git cannot answer fails: answering None would plan
+    other jobs than the rest did, and leave units that no job runs."""
     if base is not None:
         return changed_paths(root, base, merge_base=True)
     if event != "pull_request":
         return None
-    try:
-        return changed_paths(root, protocol_base(root, event))
-    except ContractError:
-        return None
+    changed = changed_paths(root, protocol_base(root, event))
+    if changed is None:
+        raise ContractError("Git cannot say what the pull request changes")
+    return changed
 
 
 def parse_shard(suite, text, shards):
@@ -745,14 +775,17 @@ def parse_shard(suite, text, shards):
     return None if count == 1 else (index - 1, count)
 
 
+# A verbose log names every test and, where Python can, the slowest, since a
+# log written when a suite ends does not date its lines.
+VERBOSE = ("-v", *(("--durations", "5") if sys.version_info >= (3, 12) else ()))
+
+
 def command(suite, shard=None, verbose=True):
-    flags = ["-I", "-B"] if suite.isolated else ["-B"]
-    if not verbose:
-        # Unbuffered, so a captured log keeps prints and tracebacks in order
-        # and holds everything written before an interruption.
-        flags.append("-u")
+    # Unbuffered, so a captured log keeps prints and tracebacks in order and
+    # holds everything written before an interruption.
+    flags = ["-I", "-B", "-u"] if suite.isolated else ["-B", "-u"]
     if shard is None:
-        return [sys.executable, *flags, suite.fixture, *(["-v"] if verbose else [])]
+        return [sys.executable, *flags, suite.fixture, *(VERBOSE if verbose else ())]
     index, count = shard
     return [sys.executable, *flags, "-c", SHARD, suite.fixture, str(index), str(count), "2" if verbose else "1"]
 
@@ -773,57 +806,141 @@ def outcome(log, seconds):
 DURATION_MARK = "Script contract duration: "
 
 
-def run_suite(root, suite, shard, verbose):
-    environment = {**os.environ, **dict(suite.env)}
-    name = suite.name if shard is None else f"{suite.name} {shard[0] + 1}/{shard[1]}"
-    if verbose:
-        print(f"::group::{name}" if os.environ.get("GITHUB_ACTIONS") == "true" else f"== {name}", flush=True)
-        for path in (*suite.sources, suite.fixture):
-            print(f"{hashlib.sha256((root / path).read_bytes()).hexdigest()}  {path}", flush=True)
-        started = time.monotonic()
-        returncode = subprocess.run(command(suite, shard), cwd=root, env=environment).returncode
-        seconds = time.monotonic() - started
-        if os.environ.get("GITHUB_ACTIONS") == "true":
-            print("::endgroup::", flush=True)
-        if not returncode:
-            print(DURATION_MARK + json.dumps({"suite": suite.name, "shard": "1/1" if shard is None
-                                              else f"{shard[0] + 1}/{shard[1]}", "seconds": round(seconds, 1)}),
-                  flush=True)
-        return returncode
-    # The name comes first, so a slow or hung suite is named while it runs.
-    print(f"{name} ... ", end="", flush=True)
-    started = time.monotonic()
-    # A file rather than a pipe, so a process the suite leaves behind cannot
-    # hold the run open after the suite itself has exited.
-    with tempfile.TemporaryFile() as captured:
-        def show(verdict):
-            captured.seek(0)
-            log = captured.read().decode(errors="replace")
-            print(verdict, flush=True)
-            sys.stdout.write(log if log.endswith("\n") or not log else log + "\n")
-            sys.stdout.flush()
+def unit_name(suite, shard):
+    return suite.name if shard is None else f"{suite.name} {shard[0] + 1}/{shard[1]}"
 
-        process = subprocess.Popen(command(suite, shard, verbose=False), cwd=root, env=environment,
-                                   stdout=captured, stderr=subprocess.STDOUT)
+
+class RunningUnit:
+    """A suite, or a shard of it, running in its own process."""
+
+    def __init__(self, root, suite, shard, verbose, live):
+        self.root, self.suite, self.shard, self.verbose = root, suite, shard, verbose
+        self.name = unit_name(suite, shard)
+        # A unit running alone prints its name as it starts, and a verbose one
+        # its output as it goes. Units running together are reported whole, one
+        # at a time, as each ends. A verbose log says first that each started,
+        # so a hung one is known however the run ends.
+        self.live = live
+        if live:
+            self.begin()
+        elif verbose:
+            print(f"Started {self.name}", flush=True)
+        # A file rather than a pipe, so a process the suite leaves behind cannot
+        # hold the run open after the suite itself has exited.
+        self.captured = None if live and verbose else tempfile.TemporaryFile()
+        self.started = time.monotonic()
         try:
-            returncode = process.wait()
+            self.process = subprocess.Popen(
+                command(suite, shard, verbose), cwd=root, env={**os.environ, **dict(suite.env)},
+                stdout=self.captured, stderr=None if self.captured is None else subprocess.STDOUT)
         except BaseException:
-            # Interrupted or terminated: say so with what the suite printed, then stop.
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-            show("INTERRUPTED")
+            self.close()
             raise
-        if returncode:
-            show(f"FAIL (exit {returncode})")
-            return returncode
-        captured.seek(0)
-        log = captured.read().decode(errors="replace")
-    print(f"ok ({outcome(log, time.monotonic() - started)})", flush=True)
-    return returncode
+
+    def begin(self):
+        if not self.verbose:
+            print(f"{self.name} ... ", end="", flush=True)
+            return
+        print(f"::group::{self.name}" if os.environ.get("GITHUB_ACTIONS") == "true" else f"== {self.name}", flush=True)
+        for path in (*self.suite.sources, self.suite.fixture):
+            print(f"{hashlib.sha256((self.root / path).read_bytes()).hexdigest()}  {path}", flush=True)
+
+    def close(self):
+        if self.captured is not None:
+            self.captured.close()
+
+    def log(self):
+        if self.captured is None:
+            return ""
+        self.captured.seek(0)
+        return self.captured.read().decode(errors="replace")
+
+    def show(self, verdict=None):
+        """Print what the unit wrote, after VERDICT in a compact run."""
+        if not self.live:
+            self.begin()
+        if verdict is not None:
+            print(verdict)
+        log = self.log()
+        sys.stdout.write(log if log.endswith("\n") or not log else log + "\n")
+        if self.verbose and os.environ.get("GITHUB_ACTIONS") == "true":
+            print("::endgroup::")
+        sys.stdout.flush()
+
+    def finished(self, returncode, seconds):
+        """Report the unit, which exited with RETURNCODE after SECONDS."""
+        if self.verbose:
+            self.show()
+            if returncode:
+                # Outside the group, which a log viewer folds.
+                print(f"{self.name}: FAIL (exit {returncode})", flush=True)
+            else:
+                shard = "1/1" if self.shard is None else f"{self.shard[0] + 1}/{self.shard[1]}"
+                print(DURATION_MARK + json.dumps({"suite": self.suite.name, "shard": shard,
+                                                  "seconds": round(seconds, 1)}), flush=True)
+        elif returncode:
+            self.show(f"FAIL (exit {returncode})")
+        else:
+            if not self.live:
+                self.begin()
+            print(f"ok ({outcome(self.log(), seconds)})", flush=True)
+        self.close()
+
+    def interrupted(self):
+        """Report the unit, which ended because the run was interrupted."""
+        self.show("INTERRUPTED")
+        self.close()
+
+
+def stop(units):
+    """End the units' processes together, killing any that outlast five seconds."""
+    for unit in units:
+        unit.process.terminate()
+    deadline = time.monotonic() + 5
+    for unit in units:
+        try:
+            unit.process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            unit.process.kill()
+            unit.process.wait()
+
+
+def run_units(root, selected, verbose, workers):
+    """Run the (suite, shard) pairs, WORKERS at once, starting them in order.
+    Returns each one's exit status, in the same order."""
+    waiting = collections.deque(enumerate(selected))
+    statuses = [None] * len(selected)
+    running, ended = {}, queue.SimpleQueue()
+
+    def watch(index, unit):
+        returncode = unit.process.wait()
+        ended.put((index, returncode, time.monotonic() - unit.started))
+
+    try:
+        while waiting or running:
+            while waiting and len(running) < workers:
+                index, (suite, shard) = waiting.popleft()
+                running[index] = unit = RunningUnit(root, suite, shard, verbose, live=workers == 1)
+                threading.Thread(target=watch, args=(index, unit), name="watch", daemon=True).start()
+            index, returncode, seconds = ended.get()
+            statuses[index] = returncode
+            running.pop(index).finished(returncode, seconds)
+    except BaseException:
+        # Interrupted, terminated or unable to report: stop what still runs
+        # before anything else, then give the units that had already ended
+        # their verdicts and say what the others had printed.
+        reports = []
+        with contextlib.suppress(queue.Empty):
+            while True:
+                index, returncode, seconds = ended.get_nowait()
+                reports.append((running.pop(index), returncode, seconds))
+        stop(running.values())
+        for unit, returncode, seconds in reports:
+            unit.finished(returncode, seconds)
+        for unit in running.values():
+            unit.interrupted()
+        raise
+    return statuses
 
 
 def planned(units, jobs, durations):
@@ -845,8 +962,8 @@ def planned(units, jobs, durations):
     return resolved
 
 
-def run(root, job_name=None, jobs=JOBS, verbose=None, units=None, durations=None):
-    """Run group JOB_NAME's suites whole, or the units of a planned job."""
+def run(root, job_name=None, jobs=JOBS, verbose=None, units=None, durations=None, workers=1):
+    """Run group JOB_NAME's suites whole, or the units of a planned job, WORKERS at once."""
     if units is not None:
         selected = planned(units, jobs, recorded_durations() if durations is None else durations)
     else:
@@ -858,26 +975,28 @@ def run(root, job_name=None, jobs=JOBS, verbose=None, units=None, durations=None
     if problems:
         raise ContractError("; ".join(problems))
     verbose = default_verbose() if verbose is None else verbose
-    failures = []
-    for suite, shard in selected:
-        returncode = run_suite(root, suite, shard, verbose)
-        if returncode:
-            failures.append((suite.name if shard is None else f"{suite.name} {shard[0] + 1}/{shard[1]}", returncode))
+    started = time.monotonic()
+    statuses = run_units(root, selected, verbose, workers)
+    if verbose and workers > 1:
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        print(f"Ran {len(selected)} units, {workers} at once, in {time.monotonic() - started:.0f}s "
+              f"with {usage.ru_utime + usage.ru_stime:.0f}s of processor time", flush=True)
+    failures = [(unit_name(*unit), status) for unit, status in zip(selected, statuses) if status]
     for name, returncode in failures:
         print(f"Failed: {name} (exit {returncode})", file=sys.stderr)
     return failures[0][1] if failures else 0
 
 
-def run_all(root, jobs=JOBS, source_fixtures=SOURCE_JOB_FIXTURES, verbose=None):
+def run_all(root, jobs=JOBS, source_fixtures=SOURCE_FIXTURES, verbose=None, workers=1):
     """Run every suite CI runs, continuing past failures; the first failure's status."""
     failures = []
     for job in jobs:
-        returncode = run(root, job.name, jobs=jobs, verbose=verbose)
+        returncode = run(root, job.name, jobs=jobs, verbose=verbose, workers=workers)
         if returncode:
             failures.append((job.name, returncode))
     if source_fixtures:
         source = Job("source", tuple(Suite(Path(fixture).stem, fixture) for fixture in source_fixtures))
-        returncode = run(root, source.name, jobs=(source,), verbose=verbose)
+        returncode = run(root, source.name, jobs=(source,), verbose=verbose, workers=workers)
         if returncode:
             failures.append((source.name, returncode))
     for name, returncode in failures:
@@ -907,6 +1026,13 @@ def protocol_base(root, event, before=None, fetch=True):
         if not fetch or git("fetch", "--no-tags", "--depth=1", "origin", before).returncode:
             raise ContractError(f"Cannot fetch the comparison base {before}")
     return before
+
+
+def worker_count(text):
+    """--workers' positive number."""
+    if not text.isdecimal() or not int(text):
+        raise argparse.ArgumentTypeError(f"not a positive number: {text!r}")
+    return int(text)
 
 
 def unit_list(text):
@@ -966,12 +1092,17 @@ def main():
     plan_parser = commands.add_parser("plan")
     plan_parser.add_argument("--event", help="the GitHub event; a pull_request runs only the suites its change affects")
     plan_parser.add_argument("--base", help="preview the plan for HEAD's committed changes since its merge base with BASE")
+    plan_parser.add_argument("--job", type=int, choices=range(1, MAX_JOBS + 1),
+                             help="print only this job's units, none when the plan needs fewer jobs")
     base_parser = commands.add_parser("protocol-base")
     base_parser.add_argument("--event", required=True)
     base_parser.add_argument("--before")
     run_parser = commands.add_parser("run")
     run_parser.add_argument("--verbose", action="store_true", default=None,
                             help="print every test and each tested file's digest (default on GitHub Actions)")
+    run_parser.add_argument("--workers", type=worker_count, metavar="N",
+                            default=WORKERS if default_verbose() else 1,
+                            help=f"units to run at once (default 1, and {WORKERS} on GitHub Actions)")
     run_parser.add_argument("--units", type=unit_list, help='a planned job\'s JSON list of [SUITE, "I/N"] units')
     run_parser.add_argument("job", nargs="?", metavar="group")
     durations_parser = commands.add_parser("durations")
@@ -994,7 +1125,10 @@ def main():
         if args.command == "plan":
             jobs, reason = select(JOBS, changes(root, args.event, args.base))
             print(f"Selected {sum(len(job.suites) for job in jobs)} suites: {reason}", file=sys.stderr)
-            print(json.dumps(plan(jobs), separators=(",", ":")))
+            planned_jobs = plan(jobs)
+            if args.job is not None:
+                planned_jobs = [unit for job in planned_jobs[args.job - 1:args.job] for unit in job["units"]]
+            print(json.dumps(planned_jobs, separators=(",", ":")))
             return 0
         if args.command == "durations":
             lines = [line for log in args.logs for line in log.read_text(errors="replace").splitlines()] \
@@ -1005,8 +1139,8 @@ def main():
         if args.units is not None and args.job is not None:
             raise ContractError("--units lists a planned job's suites; give it or a GROUP, not both")
         if args.units is None and args.job is None:
-            return run_all(root, verbose=args.verbose)
-        return run(root, args.job, verbose=args.verbose, units=args.units)
+            return run_all(root, verbose=args.verbose, workers=args.workers)
+        return run(root, args.job, verbose=args.verbose, units=args.units, workers=args.workers)
     except ContractError as error:
         print(f"Script contracts refused: {error}", file=sys.stderr)
         return 2
