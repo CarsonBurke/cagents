@@ -1127,7 +1127,8 @@ attempt to run a lane, the pass stops giving way: it joins the ordinary build
 queue and runs its remaining lanes in one tick, and an evidence build of a
 newer tip waits for it. Main is then checked again when the pass ends, so on a
 busy host a steady run of merges can't put off a test verdict all day, and a
-compile break waits at most one pass to be reported. A release can request an
+compile break waits at most one pass to be reported. A release that asks for
+another commit's tests meanwhile also waits for the pass to end. A release can request an
 exact commit's tests without waiting for the window and reuse its saved code
 results. It retries lanes with infrastructure or fixture-marker refusals.
 
@@ -1270,7 +1271,8 @@ that checkout and preserves `target/` and ignored files. A tracked change or
 an untracked file that Git cannot clean stops the checkout and names the path.
 An unexpected watcher error appears in the service journal and on a dedicated
 **Main Rust build sentinel: watcher error** issue. The watcher reports an
-identical active error once and comments when a later tick completes.
+identical active error once, then comments on the issue and closes it when a
+later tick completes.
 State and full per-commit lane logs live in
 `~/.local/state/cagents-main-sentinel` (`--state` overrides it). A failed check
 creates or updates one issue titled **Main Rust build sentinel: compilation

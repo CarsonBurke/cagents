@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -1106,27 +1107,64 @@ if Path('warning-' + lane).exists():
         self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
         self.assertTrue(sentinel.read_verdict(self.state, self.first)["passed"])
 
-    def test_an_overdue_pass_interrupted_in_its_tick_keeps_the_lanes_it_finished(self):
-        interrupted = list(sentinel.TEST_LANES)[3]
+    def stopping_at(self, lane, status=None):
         run = subprocess.run
 
-        def stop_at_lane(args, *parameters, **options):
+        def stop(args, *parameters, **options):
             log = getattr(options.get("stdout"), "name", None)
-            if str(log).endswith(f"-test-{interrupted}.log"):
-                raise KeyboardInterrupt
+            if str(log).endswith(f"-test-{lane}.log"):
+                if status is None:
+                    raise KeyboardInterrupt
+                return subprocess.CompletedProcess(args, status)
             return run(args, *parameters, **options)
 
+        return patch.object(sentinel.subprocess, "run", side_effect=stop)
+
+    def test_an_overdue_pass_interrupted_in_its_tick_keeps_the_lanes_it_finished(self):
+        interrupted = list(sentinel.TEST_LANES)[3]
         with self.slow_test_lanes():
             self.tick()
         self.now += sentinel.TEST_PASS_YIELD_LIMIT
-        with (patch.object(sentinel.subprocess, "run", side_effect=stop_at_lane),
-              self.assertRaises(KeyboardInterrupt)):
+        with self.stopping_at(interrupted), self.assertRaises(KeyboardInterrupt):
             self.tick()
         self.now += 120
         self.tick()
         # The interrupted lane never started, so each lane ran exactly once.
         self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
         self.assertTrue(sentinel.read_verdict(self.state, self.first)["passed"])
+
+    def test_a_lane_that_a_restart_stopped_is_not_saved_as_finished(self):
+        first, second, *_ = sentinel.TEST_LANES
+        with self.stopping_at(first, status=128 + signal.SIGTERM):
+            with self.stopping_at(second), self.assertRaises(KeyboardInterrupt):
+                self.tick()
+        progress = json.loads((self.state / "state.json").read_text())["background_tests"]
+        self.assertEqual(progress["lanes"], {})
+
+    def test_a_pass_interrupted_in_its_first_lane_keeps_its_age(self):
+        first = next(iter(sentinel.TEST_LANES))
+        started = self.now
+        with self.stopping_at(first), self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.now += 120
+        self.commit("merge while the host restarts")
+        with self.stopping_at(first), self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        progress = json.loads((self.state / "state.json").read_text())["background_tests"]
+        self.assertEqual(progress["since"], started)
+
+    def test_a_deferred_pass_that_an_exact_request_overtakes_leaves_no_age(self):
+        with patch.dict(os.environ, SENTINEL_YIELD_TEST="cli"):
+            self.tick()
+        tip = self.commit("release")
+        with patch.object(sentinel.time, "time", side_effect=lambda: self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, tip)["passed"])
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertIn("background_tests", state)
+        (self.state / "state.json").write_text(json.dumps({**state, "tested": tip}))
+        self.now += 120
+        self.tick()
+        self.assertNotIn("background_tests", json.loads((self.state / "state.json").read_text()))
 
     def test_a_pass_deferred_onto_newer_tips_keeps_its_age_and_joins_the_queue(self):
         with patch.dict(os.environ, SENTINEL_YIELD_TEST="cli"):

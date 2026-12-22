@@ -1007,6 +1007,9 @@ def test_commit(repository, directory, state, sha, background=False):
             lanes.update(ui_future.result())
             lanes.update(core_future.result())
     else:
+        if background:
+            # The pass's age counts from here, even if a restart ends its first lane.
+            keep_progress(lambda status: status != DEFERRED, deferrals)
         try:
             for index, lane in enumerate(remaining):
                 entry = run_lane(checkout, lane)
@@ -1185,8 +1188,8 @@ def test_main(repository, directory, state):
     # Never regress from a newer passing exact-commit verdict back to an older
     # checked commit while main's check queue catches up.
     if tested and ((tested == sha and verdict is not None) or on_main_after(repository, sha, tested)):
-        if progress.get("sha") == sha:
-            del state["background_tests"]
+        # Nor does a pass deferred on an older tip pass on its age.
+        if state.pop("background_tests", None) is not None:
             save(path, state)
         return
     if verdict is None:
