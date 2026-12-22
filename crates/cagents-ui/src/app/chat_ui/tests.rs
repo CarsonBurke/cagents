@@ -15878,6 +15878,57 @@ fn a_device_window_stages_any_dropped_or_chosen_file() {
     app.settings_ui.reset_confirm = true;
     drop(app.update(Message::ChatUi(Action::Attached(choice, Ok(None)))));
     assert!(!chat_runtime(&app, card).choosing_attachments());
+    app.settings_ui.reset_confirm = false;
+
+    // Neither an empty file nor a folder can be sent. Each is named, and a
+    // Send waiting for the drop doesn't go without them.
+    let files = tempfile::tempdir().unwrap();
+    for name in ["first.py", "second.py"] {
+        std::fs::write(files.path().join(name), "").unwrap();
+    }
+    std::fs::create_dir(files.path().join("folder")).unwrap();
+    let uris: String = ["first.py", "second.py", "folder"]
+        .map(|name| {
+            format!(
+                "{}\r\n",
+                Url::from_file_path(files.path().join(name)).unwrap()
+            )
+        })
+        .concat();
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.replace_draft(text_editor::Content::with_text("Read these"));
+    runtime.replace_attachments(Vec::new());
+    let task = app.handle_chat_ui(Action::Dropped(
+        target,
+        file_drop::Payload::new("text/uri-list".into(), uris.into_bytes()),
+    ));
+    submit(&mut app, card);
+    assert!(
+        chat_runtime(&app, card)
+            .attachment_inserts
+            .admission
+            .has_pending_send()
+    );
+    let answer = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(attachment_inserts::tests::file_answer(task));
+    drop(app.update(answer));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.attachment_inserts.count(), 0);
+    assert!(!runtime.attachment_inserts.admission.has_pending_send());
+    assert!(runtime.commands.is_idle());
+    assert_eq!(runtime.composer.text(), "Read these");
+    let note = runtime.composer_note().expect("what was left out is named");
+    for part in [
+        "Left out folder: ",
+        "first.py is empty.",
+        "second.py is empty.",
+        "Send it again",
+    ] {
+        assert!(note.contains(part), "{part:?} missing from {note:?}");
+    }
 }
 
 #[test]
