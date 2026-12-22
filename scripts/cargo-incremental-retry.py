@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import signal
 import subprocess
 import sys
@@ -47,8 +48,12 @@ NOT_STORED = 75
 LEASE_PHASES = os.environ.get("CAGENTS_BUILD_LEASE_PHASES")
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# The slot this compiles in; its build tells which lane.
+SLOT = os.environ.get("CAGENTS_OFFLOAD_SLOT")
+# Shorter compiles are too many to record and add up to little.
+RECORDED_MS = 1000
 lease_timing = unit_store = None
-if LEASE_PHASES:
+if LEASE_PHASES or SLOT:
     with contextlib.suppress(ImportError):
         import cargo_lease_timing as lease_timing
 with contextlib.suppress(ImportError):
@@ -291,6 +296,35 @@ def note_store(outcome, started):
         lease_timing.record(LEASE_PHASES, "unit_store", outcome, (time.monotonic_ns() - started) // 1_000_000)
 
 
+def recorded(arguments):
+    """Whether to note this command once it has run: a unit Cargo compiles in
+    a slot, rather than a question it asks the compiler."""
+    return (bool(SLOT) and lease_timing is not None and unit_store is not None
+            and lease_timing.unit_for(arguments) is not None and bool(flag(arguments, "--out-dir")))
+
+
+def note_compile(arguments, status, elapsed, store):
+    """Record what this compile took and what it was of, so that the same
+    work done by several slots shows, along with why the store didn't save it."""
+    if elapsed < RECORDED_MS or not recorded(arguments):
+        return
+    package, _, mode, _ = lease_timing.unit_for(arguments)
+    # Rustc and the linker it ran, with every retry.
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
+    crate = flag(arguments, "--crate-name")
+    source = None
+    with contextlib.suppress(OSError, ValueError, unit_store.Unsupported):
+        source = unit_store.source_key(arguments, Path(SLOT).resolve(), Path(
+            flag(arguments, "--out-dir"), f"{crate}{codegen(arguments, 'extra-filename')}.d"))
+    lease_timing.record_compile(SLOT, {
+        "time": int(time.time()), "slot": Path(SLOT).name, "lane": os.environ.get(lease_timing.LANE),
+        "package": package, "crate": crate, "mode": mode,
+        "tool": "clippy" if any(Path(word).name == "clippy-driver" for word in arguments[:2]) else "rustc",
+        "emit": "link" if "link" in flag(arguments, "--emit").split(",") else "metadata",
+        "ms": elapsed, "cpu_ms": round((used.ru_utime + used.ru_stime) * 1000), "status": status,
+        "source": source, "store": store})
+
+
 def crashed(status):
     return status == COMPILER_PANIC or status in COMPILER_CRASHES
 
@@ -367,7 +401,7 @@ def main(arguments):
         arguments = unit.arguments
         note_store("miss", looked)
     target = invocation(arguments)
-    if target is None and not parallel and unit is None:
+    if target is None and not parallel and unit is None and not recorded(arguments):
         os.execvp(arguments[0], arguments)
 
     # Normally Cargo reads JSON diagnostics from rustc's stderr. Pass warnings
@@ -381,6 +415,7 @@ def main(arguments):
     failed = False
     retried = False
     records = []
+    began = time.monotonic_ns()
     launched = launch_time()
     with compiler(arguments) as rustc:
         for record in reports(rustc, unit):
@@ -433,14 +468,18 @@ def main(arguments):
         status, held, undefined, _ = rerun(arguments, forwarded, unit)
         retried = True
 
+    elapsed = (time.monotonic_ns() - began) // 1_000_000
     for line in held:
         forward(line)
+    ended = unit_store.unsupported if unit_store is not None else None
     if unit is not None:
         # Cargo reads the dep-info once this exits. Keep only a compile that
         # went right the first time: its records are what rustc said.
         kept = time.monotonic_ns()
         refused = unit.finish(status, records, keep=not retried)
         note_store("refused" if refused else "kept", kept)
+        ended = refused or "kept"
+    note_compile(arguments, status, elapsed, ended)
     if status < 0:
         ctypes.CDLL(None).prctl(4, 0)  # PR_SET_DUMPABLE
         number = -status

@@ -28,6 +28,7 @@ mod scan;
 mod sizes;
 mod store;
 mod tickets;
+mod ties;
 mod transcript;
 
 use std::{
@@ -2009,6 +2010,7 @@ impl Handle {
         if !stale.is_empty() {
             self.store(|store| store.retain_pins(&job.repository, |item| !stale.contains(item)));
         }
+        self.tie_items(&job.repository);
         self.changed();
         if projection_changed {
             self.projection_changed();
@@ -2229,6 +2231,7 @@ impl Handle {
                 };
             let recovered = listing_recovered(&previous_forge, &tracked.forge);
             drop(shared);
+            self.tie_items(&target.repository);
             self.changed();
             if recovered {
                 self.listing_recovered();
