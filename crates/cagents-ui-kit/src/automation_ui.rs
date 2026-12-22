@@ -2469,8 +2469,7 @@ impl State {
             if let Pending::PromptDevices = pending {
                 // The section stays as it was when this can't be read: a
                 // background service that can't answer for devices has none
-                // to show, and any other failure fails the poll's other
-                // reads, which say so.
+                // to show. `cagents device list` says why links can't be read.
                 if let Ok(Response::PromptDevices(devices)) = result {
                     self.prompt_devices = devices;
                 }
