@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
@@ -68,6 +69,10 @@ fun DestinationScaffold(
     onSettings: () -> Unit,
     /** Starts a new chat, from a button over the content; null where none can start. */
     onNewChat: (() -> Unit)? = null,
+    /** Beside the title. */
+    actions: @Composable RowScope.(link: Link) -> Unit = {},
+    /** In place of the title, its computer and [actions], as while the content is searched. */
+    bar: (@Composable () -> Unit)? = null,
     content: @Composable (link: Link, padding: PaddingValues) -> Unit,
 ) {
     val remote by vm.link.collectAsStateWithLifecycle()
@@ -91,7 +96,7 @@ fun DestinationScaffold(
             },
             topBar = {
                 Column {
-                    TopAppBar(
+                    if (bar != null) bar() else TopAppBar(
                         title = {
                             Column {
                                 Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -104,6 +109,7 @@ fun DestinationScaffold(
                                 )
                             }
                         },
+                        actions = { actions(remote) },
                         scrollBehavior = scrollBehavior,
                     )
                     ConnectionBanner(
