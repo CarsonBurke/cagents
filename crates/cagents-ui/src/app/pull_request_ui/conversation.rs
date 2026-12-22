@@ -2,9 +2,11 @@
 //! and the worktrees it edited, as the daemon infers them from its transcript
 //! and keeps current with GitHub, and the pull requests it only mentioned.
 //!
-//! Each piece of work is one row. Choosing a row makes it what the
-//! inspector's changes and files show, so they always belong to a named
-//! piece of work rather than to whichever card happens to be focused.
+//! Each piece of work is one row, which opens where that work is read: a
+//! pull request in its own pane, a worktree's changes in an editor. Opening
+//! one leaves the rest of the inspector where it was. The inspector's
+//! changes and files follow the work's worktrees, so they always belong to a
+//! named branch rather than to whichever card happens to be focused.
 //!
 //! A chat pane's inspector keeps one [`State`] for the pane's conversation.
 
@@ -21,8 +23,8 @@ use cagents_ui_transcript::chat_ui::pull_request_links::{
 use cagents_work_client as work_client;
 use cosmic::iced::futures::SinkExt;
 
-/// A chosen pull request lists this many of its checks, the ones most in
-/// need of attention first, before pointing at the rest on GitHub.
+/// A pull request lists this many of its checks beneath its row, the ones
+/// most in need of attention first, before pointing at the rest on GitHub.
 const CHECKS_SHOWN: usize = 6;
 /// While GitHub cannot be reached, a row checked longer ago than this says
 /// when it was.
@@ -32,16 +34,6 @@ const STALE_AFTER_MS: u64 = 5 * 60 * 1000;
 /// them on every edit; at most once a minute, a row the user is about to
 /// press stays where it is.
 const RESORT_AFTER_MS: u64 = 60 * 1000;
-
-/// A piece of work the inspector can show the changes and files of.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WorkKey {
-    PullRequest {
-        repository: GitHubRepoKey,
-        number: u64,
-    },
-    Worktree(PathBuf),
-}
 
 /// One row of the Work section.
 #[derive(Debug, Clone, Copy)]
@@ -55,79 +47,57 @@ pub(crate) enum Work<'a> {
     /// A worktree the conversation edited whose branch has no pull request
     /// it worked on.
     Worktree(&'a ConversationWorktree),
-    /// The worktree the conversation runs in, listed when nothing else it
-    /// worked on is checked out, so its changes stay a click away.
-    Here(&'a Path),
 }
 
 impl<'a> Work<'a> {
-    pub(crate) fn key(&self) -> WorkKey {
+    /// Whether it is the pull request `key` names.
+    pub(crate) fn is(&self, key: &PullRequestKey) -> bool {
+        self.pull_request().is_some_and(|row| names(key, row))
+    }
+
+    /// The worktree it was done in, when it has one here.
+    pub(crate) fn checkout(self) -> Option<&'a ConversationWorktree> {
         match self {
-            Self::PullRequest { row, .. } => WorkKey::PullRequest {
-                repository: row.repository.clone(),
-                number: row.number,
-            },
-            Self::Worktree(worktree) => WorkKey::Worktree(worktree.path.clone()),
-            Self::Here(path) => WorkKey::Worktree(path.to_path_buf()),
+            Self::PullRequest { worktree, .. } => worktree,
+            Self::Worktree(worktree) => Some(worktree),
         }
     }
 
-    pub(crate) fn is(&self, key: &WorkKey) -> bool {
-        match (self, key) {
-            (Self::PullRequest { row, .. }, WorkKey::PullRequest { repository, number }) => {
-                row.number == *number && row.repository.same_repository(repository)
-            }
-            (Self::Worktree(_) | Self::Here(_), WorkKey::Worktree(path)) => {
-                self.worktree() == Some(path.as_path())
-            }
-            _ => false,
-        }
-    }
-
-    /// The local worktree its changes and files are read from.
+    /// The folder of that worktree.
     pub(crate) fn worktree(self) -> Option<&'a Path> {
-        match self {
-            Self::PullRequest { worktree, .. } => worktree.map(|worktree| worktree.path.as_path()),
-            Self::Worktree(worktree) => Some(&worktree.path),
-            Self::Here(path) => Some(path),
-        }
+        self.checkout().map(|worktree| worktree.path.as_path())
     }
 
-    /// The branch checked out in its worktree, when it has one here.
+    /// The branch checked out in that worktree.
     pub(crate) fn branch(self) -> Option<&'a str> {
-        match self {
-            Self::PullRequest { worktree, .. } => worktree?.branch.as_deref(),
-            Self::Worktree(worktree) => worktree.branch.as_deref(),
-            Self::Here(_) => None,
-        }
+        self.checkout()?.branch.as_deref()
     }
 
     /// The pull request it is, when it is one.
     pub(crate) fn pull_request(self) -> Option<&'a ConversationPullRequest> {
         match self {
             Self::PullRequest { row, .. } => Some(row),
-            Self::Worktree(_) | Self::Here(_) => None,
-        }
-    }
-
-    /// What its changes are called in the inspector: the branch they are
-    /// on, or the pull request when it has no worktree here.
-    pub(crate) fn scope_label(&self) -> String {
-        match self {
-            Self::PullRequest {
-                worktree: Some(worktree),
-                ..
-            }
-            | Self::Worktree(worktree) => worktree_branch(worktree),
-            Self::PullRequest { row, .. } => format!("#{}", row.number),
-            Self::Here(path) => path
-                .file_name()
-                .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+            Self::Worktree(_) => None,
         }
     }
 }
 
-fn worktree_branch(worktree: &ConversationWorktree) -> String {
+/// The pull request `row` lists.
+fn key_of(row: &ConversationPullRequest) -> PullRequestKey {
+    PullRequestKey {
+        repository: row.repository.clone(),
+        number: row.number,
+    }
+}
+
+/// Whether `row` lists the pull request `key` names.
+fn names(key: &PullRequestKey, row: &ConversationPullRequest) -> bool {
+    row.number == key.number && row.repository.same_repository(&key.repository)
+}
+
+/// What a worktree goes by: the branch checked out there, or its folder
+/// while it is on none.
+pub(super) fn worktree_branch(worktree: &ConversationWorktree) -> String {
     worktree.branch.clone().unwrap_or_else(|| {
         worktree
             .path
@@ -173,9 +143,10 @@ pub struct State {
     /// goes after what is shown, and a worktree found to head a pull
     /// request becomes that pull request's row where it is.
     slots: Vec<Slot>,
-    /// The fallback scope when the conversation's worktree is unavailable.
-    /// The file and change panels follow this work's identity across sorts.
-    default_work: Option<Slot>,
+    /// The worktree the changes and files follow until another is asked
+    /// for, where the conversation doesn't edit the one it runs in. Kept
+    /// across sorts, so they don't change under the reader.
+    followed: Option<PathBuf>,
     /// When the rows were last sorted, by the daemon's clock, which each
     /// list is dated by; `None` before any were shown.
     sorted_at_unix_ms: Option<u64>,
@@ -234,11 +205,10 @@ impl Slot {
     }
 }
 
-/// The work the user chose to show in each conversation they chose any in,
-/// so returning to one shows what they left it showing, in whichever pane
-/// shows it; until then an inspector shows the work where the conversation
-/// runs. Every pane's inspector shares one, so a pane that closes, or a
-/// conversation reopened in another pane, loses nothing chosen in it.
+/// What the user chose in each conversation's inspector, so returning to
+/// one shows what they left it showing, in whichever pane shows it. Every
+/// pane's inspector shares these, so a pane that closes, or a conversation
+/// reopened in another pane, loses nothing chosen in it.
 #[derive(Debug, Default)]
 pub struct Choices(HashMap<TerminalId, Chosen>);
 
@@ -250,11 +220,13 @@ fn unread(list: &ConversationPullRequests) -> bool {
         && list.worktrees.is_empty()
 }
 
-/// Work the user chose, and whether its details are unfolded beneath it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the user chose in one conversation's inspector.
+#[derive(Debug, Default)]
 struct Chosen {
-    key: WorkKey,
-    details: bool,
+    /// The worktree whose changes and files they asked for.
+    worktree: Option<PathBuf>,
+    /// The pull request whose checks are listed beneath its row.
+    checks: Option<PullRequestKey>,
 }
 
 impl State {
@@ -373,17 +345,11 @@ impl State {
 
     /// Every piece of work the conversation did, in the order
     /// [`Self::place`] last placed its rows; work it hasn't placed goes
-    /// last. `here` is the worktree the conversation runs in,
-    /// listed when none of the work is in a worktree Projects lists, which
-    /// `openable` says, so its changes stay a click away.
-    pub(crate) fn work<'a>(
-        &'a self,
-        here: Option<&'a Path>,
-        openable: &dyn Fn(&Path) -> bool,
-    ) -> Vec<Work<'a>> {
+    /// last.
+    pub(crate) fn work(&self) -> Vec<Work<'_>> {
         #[cfg(test)]
         WORK_BUILDS.with(|builds| builds.set(builds.get() + 1));
-        let mut work = self.listed_work(here, openable);
+        let mut work = self.listed_work();
         work.sort_by_cached_key(|work| {
             self.slots
                 .iter()
@@ -393,57 +359,52 @@ impl State {
         work
     }
 
-    /// The work the inspector shows: the one chosen while it is listed in
-    /// `work` or `mentioned`, else the one of `work` where the conversation
-    /// runs, else the fallback work. A mention is shown only once chosen.
-    pub(crate) fn shown<'w>(
+    /// The worktree of `work` the inspector's changes and files show: the
+    /// one asked for, else the one the conversation runs in, `here`, else
+    /// the one they follow. Only a worktree `openable` says Projects lists
+    /// can be shown, so `None` when the work is in none of those.
+    pub(crate) fn changes<'w>(
         &self,
         choices: &Choices,
-        work: &'w [Work<'w>],
-        mentioned: &'w [Work<'w>],
+        work: &[Work<'w>],
         here: Option<&Path>,
         openable: &dyn Fn(&Path) -> bool,
-    ) -> Option<Work<'w>> {
+    ) -> Option<&'w ConversationWorktree> {
+        let at = |path: &Path| {
+            work.iter()
+                .filter_map(|work| work.checkout())
+                .find(|worktree| worktree.path == path && openable(path))
+        };
         self.chosen(choices)
-            .and_then(|chosen| {
-                work.iter()
-                    .chain(mentioned)
-                    .find(|work| work.is(&chosen.key))
-            })
-            .or_else(|| {
-                here.and_then(|here| work.iter().find(|work| work.worktree() == Some(here)))
-            })
-            .or_else(|| self.default_shown(work, openable))
-            .copied()
+            .and_then(|chosen| at(chosen.worktree.as_deref()?))
+            .or_else(|| here.and_then(at))
+            .or_else(|| self.followed_in(work, openable))
     }
 
-    /// Prefer a checkout that can be opened and retain the current fallback
-    /// within that set while it is still listed.
-    fn default_shown<'w>(
+    /// The worktree of `work` the changes and files follow: the one they do
+    /// already, while it is still among those `openable` lists, else the
+    /// first that is.
+    fn followed_in<'w>(
         &self,
-        work: &'w [Work<'w>],
+        work: &[Work<'w>],
         openable: &dyn Fn(&Path) -> bool,
-    ) -> Option<&'w Work<'w>> {
-        let current = self
-            .default_work
-            .as_ref()
-            .and_then(|slot| work.iter().find(|work| slot.names(work)));
-        let checked_out = |work: &Work<'_>| work.worktree().is_some_and(openable);
-        current
-            .filter(|work| checked_out(work))
-            .or_else(|| work.iter().find(|work| checked_out(work)))
-            .or(current)
-            .or_else(|| work.first())
+    ) -> Option<&'w ConversationWorktree> {
+        let mut first = None;
+        for worktree in work.iter().filter_map(|work| work.checkout()) {
+            if !openable(&worktree.path) {
+                continue;
+            }
+            if self.followed.as_ref() == Some(&worktree.path) {
+                return Some(worktree);
+            }
+            first.get_or_insert(worktree);
+        }
+        first
     }
 
     /// The work the latest list names, as the daemon orders it: pull
-    /// requests first, then the worktrees none of them heads, then `here`
-    /// when none of those is in a worktree `openable` says Projects lists.
-    fn listed_work<'a>(
-        &'a self,
-        here: Option<&'a Path>,
-        openable: &dyn Fn(&Path) -> bool,
-    ) -> Vec<Work<'a>> {
+    /// requests first, then the worktrees none of them heads.
+    fn listed_work(&self) -> Vec<Work<'_>> {
         let mut work: Vec<Work<'_>> = self
             .rows()
             .iter()
@@ -454,19 +415,11 @@ impl State {
             })
             .collect();
         work.extend(self.worktrees_alone().map(Work::Worktree));
-        if let Some(here) = here
-            && !work.is_empty()
-            && !work
-                .iter()
-                .any(|work| work.worktree().is_some_and(openable))
-        {
-            work.push(Work::Here(here));
-        }
         work
     }
 
-    /// Fits the latest list, with `here` and `openable` as [`Self::work`]
-    /// takes them, into the rows shown.
+    /// Fits the latest list into the rows shown, and keeps the worktree the
+    /// changes and files follow while `openable` says Projects lists it.
     ///
     /// The first rows shown, and every row once [`RESORT_AFTER_MS`] has
     /// passed since the last sort, are sorted by when their work last
@@ -477,16 +430,18 @@ impl State {
     /// list names for the first time goes last. A row whose work is no
     /// longer listed leaves. Placing the same list again changes nothing
     /// until the next sort is due.
-    pub(super) fn place(&mut self, here: Option<&Path>, openable: &dyn Fn(&Path) -> bool) {
+    pub(super) fn place(&mut self, openable: &dyn Fn(&Path) -> bool) {
         let now = self
             .list
             .as_deref()
             .map_or(0, |list| list.generated_at_unix_ms);
-        let mut listed = self.listed_work(here, openable);
+        let mut listed = self.listed_work();
         let due = self
             .sorted_at_unix_ms
             .is_none_or(|at| now.saturating_sub(at) >= RESORT_AFTER_MS);
-        let default_work = self.default_shown(&listed, openable).map(Slot::of);
+        let followed = self
+            .followed_in(&listed, openable)
+            .map(|worktree| worktree.path.clone());
         let sort = self.slots.is_empty() || due;
         if sort {
             // Stable, so work with the same time, or none, keeps the
@@ -494,7 +449,7 @@ impl State {
             listed.sort_by_cached_key(|work| std::cmp::Reverse(changed_at(work)));
         }
         let listed: Vec<Slot> = listed.iter().map(Slot::of).collect();
-        self.default_work = default_work;
+        self.followed = followed;
         if sort {
             self.slots = listed;
             self.sorted_at_unix_ms = (!self.slots.is_empty()).then_some(now);
@@ -541,72 +496,33 @@ impl State {
         choices.0.get(&self.conversation?)
     }
 
-    /// Chooses `key` to show, unfolding its details when it was not already
-    /// chosen. When `toggle` is set and `key` is already chosen and shown,
-    /// folds or unfolds its details instead; otherwise preserves the row's
-    /// current details state so reopening a review never unexpectedly flips
-    /// hidden checks back open.
-    pub(super) fn choose(&self, choices: &mut Choices, key: WorkKey, toggle: bool) -> bool {
+    /// Shows the changes and files of the conversation's worktree at `path`.
+    pub(super) fn choose_changes(&self, choices: &mut Choices, path: PathBuf) {
+        if let Some(conversation) = self.conversation {
+            choices.0.entry(conversation).or_default().worktree = Some(path);
+        }
+    }
+
+    /// Lists pull request `key`'s checks beneath its row, or folds them
+    /// while they are. One pull request's are listed at a time.
+    pub(super) fn toggle_checks(&self, choices: &mut Choices, key: PullRequestKey) {
         let Some(conversation) = self.conversation else {
-            return false;
+            return;
         };
-        let folds = toggle && self.has_details(&key);
-        match choices.0.get_mut(&conversation) {
-            Some(chosen) if chosen.key == key && folds => {
-                chosen.details = !chosen.details;
-                chosen.details
-            }
-            Some(chosen) if chosen.key == key => chosen.details,
-            _ => {
-                choices
-                    .0
-                    .insert(conversation, Chosen { key, details: true });
-                true
-            }
-        }
+        let Some(row) = self.rows().iter().find(|row| names(&key, row)) else {
+            return;
+        };
+        let listed = self.checks_listed(choices, row);
+        choices.0.entry(conversation).or_default().checks = (!listed).then_some(key);
     }
 
-    /// Folds or unfolds `key`'s checks beneath its Work row independently of
-    /// opening the review pane.
-    pub(super) fn toggle_details(&self, choices: &mut Choices, key: WorkKey) -> bool {
-        let Some(conversation) = self.conversation else {
-            return false;
-        };
-        if !self.has_details(&key) {
-            return false;
-        }
-        match choices.0.get_mut(&conversation) {
-            Some(chosen) if chosen.key == key => {
-                chosen.details = !chosen.details;
-                chosen.details
-            }
-            _ => {
-                choices
-                    .0
-                    .insert(conversation, Chosen { key, details: true });
-                true
-            }
-        }
-    }
-
-    /// Whether the work `key` names lists details beneath its row when
-    /// chosen: an open pull request's checks.
-    fn has_details(&self, key: &WorkKey) -> bool {
-        let WorkKey::PullRequest { repository, number } = key else {
-            return false;
-        };
-        self.rows().iter().any(|row| {
-            row.number == *number
-                && row.repository.same_repository(repository)
-                && lists_checks(row, self.held_at)
-        })
-    }
-
-    /// Whether `work` was chosen and its details are unfolded. Work shown
-    /// only because the conversation runs there stays folded.
-    fn details_open(&self, choices: &Choices, work: Work<'_>) -> bool {
-        self.chosen(choices)
-            .is_some_and(|chosen| chosen.details && work.is(&chosen.key))
+    /// Whether `row`'s checks are listed beneath it.
+    fn checks_listed(&self, choices: &Choices, row: &ConversationPullRequest) -> bool {
+        lists_checks(row, self.held_at)
+            && self
+                .chosen(choices)
+                .and_then(|chosen| chosen.checks.as_ref())
+                .is_some_and(|key| names(key, row))
     }
 
     pub(super) fn rows(&self) -> &[ConversationPullRequest] {
@@ -620,6 +536,14 @@ impl State {
         self.list
             .as_deref()
             .map_or(&[], |list| list.worktrees.as_slice())
+    }
+
+    /// What the edited worktree at `path` goes by.
+    pub(super) fn worktree_label(&self, path: &Path) -> Option<String> {
+        self.worktrees()
+            .iter()
+            .find(|worktree| worktree.path == path)
+            .map(worktree_branch)
     }
 
     /// The edited worktree whose branch `row` heads, shown on the row.
@@ -654,8 +578,6 @@ impl State {
 
     /// How many rows the Work section lists: every pull request the
     /// conversation worked on and every edited worktree none of them shows.
-    /// The worktree it runs in, added only to keep its changes a click away,
-    /// is not work it did.
     pub(crate) fn work_count(&self) -> usize {
         self.work_count
     }
@@ -670,14 +592,14 @@ impl State {
 
     /// Whether the Work section lists anything.
     pub(super) fn lists_work(&self) -> bool {
-        self.rows().iter().any(|row| row.relation.worked_on()) || !self.worktrees().is_empty()
+        self.work_count > 0
     }
 }
 
 /// When `work` last changed, for ordering the Work rows: its worktree's files
 /// or commits, else, for a pull request with no worktree here, when GitHub
-/// last updated it, as the Work board dates its cards. Work with neither,
-/// such as the worktree the conversation runs in, sorts last.
+/// last updated it, as the Work board dates its cards. Work with neither
+/// sorts last.
 fn changed_at(work: &Work<'_>) -> Option<u64> {
     match work {
         Work::PullRequest { row, worktree } => worktree
@@ -691,7 +613,6 @@ fn changed_at(work: &Work<'_>) -> Option<u64> {
                 u64::try_from(updated.ok()?.as_millisecond()).ok()
             }),
         Work::Worktree(worktree) => worktree.last_activity_unix_ms,
-        Work::Here(_) => None,
     }
 }
 
@@ -849,7 +770,7 @@ pub(crate) enum Entry<'w> {
 }
 
 /// Whether `work` is a pull request that merged, as last read.
-fn merged(work: &Work<'_>) -> bool {
+pub(super) fn merged(work: &Work<'_>) -> bool {
     work.pull_request()
         .and_then(|row| row.pull_request.as_ref())
         .is_some_and(|pull_request| pull_request.state == crate::work::PullRequestState::Merged)
@@ -857,7 +778,8 @@ fn merged(work: &Work<'_>) -> bool {
 
 /// Whether `work` matches the search `query`, already lowercased: its
 /// title, number, branch or folder name holds it. A query of digits, with
-/// or without `#`, finds the pull request by number.
+/// or without `#`, finds the pull request by number, and `#` alone, as on
+/// the way to one, every pull request.
 pub(crate) fn matches(work: &Work<'_>, query: &str) -> bool {
     let holds = |text: &str| text.to_lowercase().contains(query);
     if let Some(row) = work.pull_request() {
@@ -866,7 +788,7 @@ pub(crate) fn matches(work: &Work<'_>, query: &str) -> bool {
             Some(number) => (number, true),
             None => (query, false),
         };
-        if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) {
+        if (only || !number.is_empty()) && number.chars().all(|c| c.is_ascii_digit()) {
             if row.number.to_string().starts_with(number) {
                 return true;
             }
@@ -887,24 +809,14 @@ pub(crate) fn matches(work: &Work<'_>, query: &str) -> bool {
             .worktree()
             .and_then(Path::file_name)
             .is_some_and(|name| holds(&name.to_string_lossy()))
-        || holds(&work.scope_label())
-}
-
-/// Whether `work` is one of the merged pull requests a long list folds
-/// away: any merged one but the work `shown`.
-pub(crate) fn folds(work: &Work<'_>, shown: Option<&WorkKey>) -> bool {
-    merged(work) && !shown.is_some_and(|key| work.is(key))
 }
 
 /// The rows a list of `work` draws. With a `query`, already lowercased,
 /// only the work it matches, folded or not, so a search finds merged pull
 /// requests too. Otherwise, when many have merged in a long list, they fold
-/// into one row after the rest, listed beneath it while `merged_open`; the
-/// work `shown` stays among the rest, so what the inspector shows is never
-/// folded away.
+/// into one row after the rest, listed beneath it while `merged_open`.
 pub(crate) fn entries<'w>(
     work: &[Work<'w>],
-    shown: Option<&WorkKey>,
     query: Option<&str>,
     merged_open: bool,
 ) -> Vec<Entry<'w>> {
@@ -915,14 +827,13 @@ pub(crate) fn entries<'w>(
             .map(|work| Entry::Work(*work))
             .collect();
     }
-    let folds = |work: &&Work<'_>| folds(work, shown);
-    let count = work.iter().filter(folds).count();
+    let count = work.iter().filter(|work| merged(work)).count();
     if count < FOLD_MERGED_AT || work.len() < FOLD_LIST_AT {
         return work.iter().map(|work| Entry::Work(*work)).collect();
     }
     let mut entries: Vec<Entry<'w>> = work
         .iter()
-        .filter(|work| !folds(work))
+        .filter(|work| !merged(work))
         .map(|work| Entry::Work(*work))
         .collect();
     entries.push(Entry::Merged {
@@ -930,19 +841,19 @@ pub(crate) fn entries<'w>(
         open: merged_open,
     });
     if merged_open {
-        entries.extend(work.iter().filter(folds).map(|work| Entry::Work(*work)));
+        entries.extend(
+            work.iter()
+                .filter(|work| merged(work))
+                .map(|work| Entry::Work(*work)),
+        );
     }
     entries
 }
 
 /// `card`'s list of `entries`, the Work section's or the Mentioned
-/// section's, with the `shown` row expanded, and marked while `shown_open`
-/// says its changes or files are open beneath, then the list's notes when
-/// `with_note` asks for them. `openable` says whether Projects lists a
-/// worktree, so it can be shown.
-///
-/// Returns the keyed rows, and where after them what the shown work's
-/// changes go, when the list shows it.
+/// section's, then the list's notes when `with_note` asks for them. A row
+/// is marked while `shown` says a pane shows its work. `openable` says
+/// whether Projects lists a worktree, so its changes can be shown.
 ///
 /// Every row is a [`list_row`](crate::ui_controls::list_row) on the shared
 /// list grid.
@@ -951,17 +862,15 @@ pub(super) fn view<'a>(
     state: &State,
     choices: &Choices,
     entries: &[Entry<'_>],
-    shown: Option<&WorkKey>,
-    shown_open: bool,
     with_note: bool,
+    shown: &dyn Fn(&Work<'_>) -> bool,
     openable: &dyn Fn(&Path) -> bool,
     files: &dyn Fn(&ConversationPullRequest) -> Option<u64>,
     reviewable: &dyn Fn(&GitHubRepoKey, u64) -> bool,
     named_branch: &dyn Fn(&ConversationPullRequest) -> bool,
     candidate: &dyn Fn(&Path) -> Option<CandidateLink>,
-) -> (Vec<([u8; 32], Element<'a, Action>)>, Option<usize>) {
+) -> Vec<([u8; 32], Element<'a, Action>)> {
     let mut children = Vec::with_capacity(entries.len() + 2);
-    let mut after_shown = None;
     let list = state.list.as_deref();
     for entry in entries {
         let item = match entry {
@@ -974,12 +883,8 @@ pub(super) fn view<'a>(
                 continue;
             }
         };
-        let chosen = shown.is_some_and(|key| item.is(key));
-        let details = chosen && state.details_open(choices, *item);
-        let review = item
-            .pull_request()
-            .is_some_and(|row| reviewable(&row.repository, row.number));
-        let named = item.pull_request().is_some_and(named_branch);
+        let row = item.pull_request();
+        let checks = row.is_some_and(|row| state.checks_listed(choices, row));
         children.push((
             row_key(*item, b"row\0"),
             work_row(
@@ -987,30 +892,23 @@ pub(super) fn view<'a>(
                 list,
                 state.held_at,
                 *item,
-                chosen && shown_open,
-                details,
+                shown(item),
+                checks,
                 openable,
                 files,
-                review,
-                named,
+                row.is_some_and(|row| reviewable(&row.repository, row.number)),
+                row.is_some_and(named_branch),
                 item.worktree().and_then(candidate),
             ),
         ));
-        if details
-            && let Some(details) = item
-                .pull_request()
-                .and_then(|row| chosen_details(row, state.held_at))
-        {
-            children.push((row_key(*item, b"details\0"), details));
-        }
-        if chosen {
-            after_shown = Some(children.len());
+        if let Some(row) = row.filter(|_| checks) {
+            children.push((row_key(*item, b"checks\0"), check_rows(row)));
         }
     }
     if with_note && let Some(note) = list.and_then(note) {
         children.push((*blake3::hash(b"note").as_bytes(), note));
     }
-    (children, after_shown)
+    children
 }
 
 /// The glyph of a way to copy pull requests.
@@ -1271,13 +1169,15 @@ struct RowParts<'a> {
 }
 
 impl RowParts<'_> {
-    /// The row's accessible name, which says what the row draws and what it
-    /// shows on hover. Checks have their own toggle button on the row, so
-    /// every press of the row itself reviews the work.
-    fn described(&self, _work: Work<'_>, marked: bool, _details: bool) -> String {
+    /// The row's accessible name, which says what pressing it does, what the
+    /// row draws and what it shows on hover. `shown` says a pane shows its
+    /// work already, and `on_github` that a press leaves for GitHub.
+    fn described(&self, shown: bool, on_github: bool) -> String {
         let spoken = &self.spoken;
-        let shown = if marked {
-            format!("{spoken}, shown below")
+        let shown = if shown {
+            format!("{spoken}, shown in a pane")
+        } else if on_github {
+            format!("Show {spoken} on GitHub")
         } else {
             format!("Show {spoken}")
         };
@@ -1304,8 +1204,8 @@ fn row_parts<'a>(
     openable: &dyn Fn(&Path) -> bool,
     files: &dyn Fn(&ConversationPullRequest) -> Option<u64>,
 ) -> RowParts<'a> {
-    // Choosing work in a worktree Projects doesn't list shows none of its
-    // changes; its folder's tooltip says why.
+    // The changes of a worktree Projects doesn't list can't be shown; its
+    // folder's tooltip says so.
     let folder = |path: &Path| {
         let shown = crate::ui_controls::display_path(path);
         if openable(path) {
@@ -1448,40 +1348,20 @@ fn row_parts<'a>(
                 unlisted: unlisted(&worktree.path),
             }
         }
-        Work::Here(path) => {
-            let name = work.scope_label();
-            RowParts {
-                glyph: crate::ui_controls::passive_icon(
-                    crate::sidebar::worktree_icon(),
-                    design::ROW_ICON_SIZE,
-                ),
-                spoken: format!("{name}, where this conversation runs"),
-                name,
-                subtitle_number: None,
-                subtitle_diff: None,
-                files: None,
-                number_detail: Vec::new(),
-                faint_tip: None,
-                label_tip: Some(format!(
-                    "{}\nWhere this conversation runs",
-                    crate::ui_controls::display_path(path)
-                )),
-                marks: Vec::new(),
-                uncommitted: None,
-                uncommitted_mark: false,
-                unlisted: None,
-            }
-        }
     }
 }
 
+/// A row that opens its work: a pull request in its pane when `review` says
+/// this window can show it there, else on GitHub, and a worktree's changes
+/// in an editor. It is marked while `shown` says a pane shows that work, and
+/// `checks` says its checks are listed beneath it.
 fn work_row<'a>(
     card: CardId,
     list: Option<&ConversationPullRequests>,
     now: u64,
     work: Work<'_>,
-    marked: bool,
-    details: bool,
+    shown: bool,
+    checks: bool,
     openable: &dyn Fn(&Path) -> bool,
     files: &dyn Fn(&ConversationPullRequest) -> Option<u64>,
     review: bool,
@@ -1494,7 +1374,7 @@ fn work_row<'a>(
     if let Some(candidate) = &candidate {
         parts.marks.push(candidate.mark());
     }
-    let described = parts.described(work, marked, details);
+    let described = parts.described(shown, work.pull_request().is_some() && !review);
     let RowParts {
         glyph,
         name,
@@ -1527,16 +1407,20 @@ fn work_row<'a>(
     }
     let subtitle = subtitle(subtitle_diff, files, marks, subtitle_number)
         .map(|subtitle| tipped(subtitle, faint_tip));
+    let press = match work {
+        Work::PullRequest { row, .. } => open(row),
+        Work::Worktree(worktree) => Some(Action::OpenChanges {
+            card,
+            path: worktree.path.clone(),
+        }),
+    };
     let mut row = crate::ui_controls::list_row(None, "")
         .label(label)
         .icon_element(glyph)
         .name(described)
-        .selected(marked)
+        .selected(shown)
         .dense()
-        .on_press(Action::Choose {
-            card,
-            key: work.key(),
-        });
+        .on_press_maybe(press);
     if let Some(subtitle) = subtitle {
         row = row.caption_element(subtitle);
     }
@@ -1547,7 +1431,7 @@ fn work_row<'a>(
     let region = crate::ui_controls::hover_reveal::Region::new();
     let mut actions: Vec<Element<'a, Action>> = Vec::with_capacity(4);
     if let Some(pr) = work.pull_request().filter(|row| lists_checks(row, now)) {
-        let (icon, label) = if marked && details {
+        let (icon, label) = if checks {
             (Icon::ChevronUp, format!("Hide checks for #{}", pr.number))
         } else {
             (Icon::ChevronDown, format!("Show checks for #{}", pr.number))
@@ -1557,7 +1441,7 @@ fn work_row<'a>(
                 .dense()
                 .on_press(Action::ToggleChecks {
                     card,
-                    key: work.key(),
+                    key: key_of(pr),
                 })
                 .into(),
         );
@@ -1608,6 +1492,7 @@ fn work_row<'a>(
     let menu = menu_entries(
         card,
         work,
+        work.worktree().is_some_and(openable),
         review,
         named_branch,
         candidate.map(|candidate| candidate.id),
@@ -1775,16 +1660,18 @@ impl widget::menu::Action for MenuAction<'_> {
 }
 
 /// What right-clicking a Work row offers: opening the candidate filed from
-/// its worktree, opening and linking its pull request, then showing, copying
-/// and opening its worktree. Only what the row has is offered: no worktree
-/// entries for a pull request checked out nowhere here, and no branch to copy
-/// from a detached head, or for a pull request whose branch neither its
-/// worktree nor GitHub has named, which `named_branch` says. In a window
-/// on `device`, the worktree is on that device, so its folder opens in the
+/// its worktree, opening and linking its pull request, then showing the
+/// changes in its worktree, when `openable` says they can be, and copying
+/// and opening that. Only what the row has is offered: no worktree entries
+/// for a pull request checked out nowhere here, and no branch to copy from
+/// a detached head, or for a pull request whose branch neither its worktree
+/// nor GitHub has named, which `named_branch` says. In a window on
+/// `device`, the worktree is on that device, so its folder opens in the
 /// device's files rather than in this computer's file manager.
 fn menu_entries(
     card: CardId,
     work: Work<'_>,
+    openable: bool,
     review: bool,
     named_branch: bool,
     candidate: Option<crate::candidates::CandidateId>,
@@ -1829,25 +1716,24 @@ fn menu_entries(
                 copy_icon(format),
                 Action::CopyPullRequests {
                     card,
-                    copying: Copying::One(work.key()),
+                    copying: Copying::One(key_of(row)),
                     format: Some(format),
                 },
             )
         }));
     }
     if let Some(path) = work.worktree() {
-        let divided = !entries.is_empty();
-        entries.push(MenuEntry {
-            divided,
-            ..item(
+        let above = entries.len();
+        if openable {
+            entries.push(item(
                 "Show changes",
                 Icon::Changes,
                 Action::ShowChanges {
                     card,
-                    key: work.key(),
+                    path: path.to_path_buf(),
                 },
-            )
-        });
+            ));
+        }
         if let Some(branch) = work.branch().filter(|_| work.pull_request().is_none()) {
             entries.push(item(
                 "Copy branch",
@@ -1875,19 +1761,9 @@ fn menu_entries(
             divided: false,
             within: None,
         });
+        entries[above].divided = above > 0;
     }
     entries
-}
-
-/// How many dense rows a chosen pull request adds beneath its row: its
-/// checks, and a row for the rest when there are more. Opening it is the
-/// row's own button, so a pull request with no checks to list adds none.
-fn detail_rows(row: &ConversationPullRequest, now: u64) -> usize {
-    if lists_checks(row, now) {
-        row.checks.len().min(CHECKS_SHOWN) + usize::from(row.checks.len() > CHECKS_SHOWN)
-    } else {
-        0
-    }
 }
 
 /// Whether `row`'s checks and review evidence still hold at `now`.
@@ -1901,7 +1777,7 @@ fn row_evidence_confirmed(row: &ConversationPullRequest, now: u64) -> bool {
     state_holds.shows(last_state) && evidence_holds.shows(last_state)
 }
 
-/// Whether a chosen pull request lists its checks: only an open one's
+/// Whether `row` can list its checks: only an open pull request's
 /// confirmed checks still matter.
 fn lists_checks(row: &ConversationPullRequest, now: u64) -> bool {
     !row.checks.is_empty()
@@ -1912,58 +1788,51 @@ fn lists_checks(row: &ConversationPullRequest, now: u64) -> bool {
         && row_evidence_confirmed(row, now)
 }
 
-/// What a chosen pull request adds beneath its row: its checks, the ones
-/// most in need of attention first, or nothing when it has none to list.
-/// Its rows hang from the row's label column, so they read as belonging to
-/// it.
-fn chosen_details<'a>(row: &ConversationPullRequest, now: u64) -> Option<Element<'a, Action>> {
-    if !lists_checks(row, now) {
-        return None;
+/// `row`'s checks, the ones most in need of attention first, as rows of
+/// their own. They hang from the row's label column, so they read as
+/// belonging to it.
+fn check_rows<'a>(row: &ConversationPullRequest) -> Element<'a, Action> {
+    let mut checks: Vec<&Check> = row.checks.iter().collect();
+    checks.sort_by_key(|check| check.state);
+    let mut rows: Vec<Element<'a, Action>> = checks
+        .iter()
+        .take(CHECKS_SHOWN)
+        .map(|check| {
+            crate::ui_controls::list_row(None, check.name.clone())
+                .icon_element(tinted_icon(crate::ui_controls::check_state_look(
+                    check.state,
+                )))
+                .name(format!(
+                    "Open the {} check, {}",
+                    check.name,
+                    crate::ui_controls::check_state_label(check.state)
+                ))
+                .dense()
+                .on_press_maybe(Url::parse(&check.url).ok().map(Action::OpenCheck))
+                .into()
+        })
+        .collect();
+    if checks.len() > CHECKS_SHOWN {
+        let more = checks.len() - CHECKS_SHOWN;
+        rows.push(
+            crate::ui_controls::list_row(Some(Icon::PopOut), format!("{more} more on GitHub"))
+                .name(format!("Open all {} checks on GitHub", checks.len()))
+                .dense()
+                .on_press_maybe(
+                    Url::parse(&format!("{}/checks", row.url()))
+                        .ok()
+                        .map(Action::OpenCheck),
+                )
+                .into(),
+        );
     }
-    let mut rows: Vec<Element<'a, Action>> = Vec::with_capacity(detail_rows(row, now));
-    {
-        let mut checks: Vec<&Check> = row.checks.iter().collect();
-        checks.sort_by_key(|check| check.state);
-        for check in checks.iter().take(CHECKS_SHOWN) {
-            rows.push(
-                crate::ui_controls::list_row(None, check.name.clone())
-                    .icon_element(tinted_icon(crate::ui_controls::check_state_look(
-                        check.state,
-                    )))
-                    .name(format!(
-                        "Open the {} check, {}",
-                        check.name,
-                        crate::ui_controls::check_state_label(check.state)
-                    ))
-                    .dense()
-                    .on_press_maybe(Url::parse(&check.url).ok().map(Action::OpenCheck))
-                    .into(),
-            );
-        }
-        if checks.len() > CHECKS_SHOWN {
-            let more = checks.len() - CHECKS_SHOWN;
-            rows.push(
-                crate::ui_controls::list_row(Some(Icon::PopOut), format!("{more} more on GitHub"))
-                    .name(format!("Open all {} checks on GitHub", checks.len()))
-                    .dense()
-                    .on_press_maybe(
-                        Url::parse(&format!("{}/checks", row.url()))
-                            .ok()
-                            .map(Action::OpenCheck),
-                    )
-                    .into(),
-            );
-        }
-    }
-    Some(
-        widget::container(widget::column::with_children(rows).width(Length::Fill))
-            .padding(Padding {
-                left: list::ICON + list::GAP,
-                ..Padding::ZERO
-            })
-            .width(Length::Fill)
-            .into(),
-    )
+    widget::container(widget::column::with_children(rows).width(Length::Fill))
+        .padding(Padding {
+            left: list::ICON + list::GAP,
+            ..Padding::ZERO
+        })
+        .width(Length::Fill)
+        .into()
 }
 
 /// Whether the row's pull request is in the conversation's own repository.
@@ -1991,7 +1860,7 @@ fn repository_label(repository: &GitHubRepoKey) -> String {
     }
 }
 
-/// Opening the row's pull request, where Projects would open it.
+/// Opening the row's pull request, where the settings send pull requests.
 fn open(row: &ConversationPullRequest) -> Option<Action> {
     Url::parse(&row.url()).ok().map(|url| Action::Open {
         repository: row.repository.clone(),
