@@ -1,0 +1,164 @@
+#!/bin/bash
+# Eight Claude chats that stream at once, three of them side by side, for
+# measuring how the window holds up while many agents work. Each opens on a
+# long finished history, then keeps answering for about ten minutes: a message
+# streamed in deltas, a command, a pause, and again. Offline: the synthetic
+# provider replays frames written by streaming-chats-scene/frames.py.
+#
+# Run on the build host with CAGENTS_EVIDENCE_TASK naming a native-evidence
+# task whose seed has channels, such as `seed --profile realistic`, inside a
+# ready session:
+#
+#   scripts/native-evidence start before --ui-trace --width 1600 --height 1000
+#   tests/fixtures/streaming-chats-scene.sh start [PROJECT]
+#   tests/fixtures/streaming-chats-scene.sh measure before
+#   scripts/native-evidence stop
+#   python3 -I tests/fixtures/streaming-chats-scene/summary.py \
+#       "$CAGENTS_EVIDENCE_TASK/logs/ui-before.log"
+#
+# `start` spawns the chats in PROJECT, the fixture's own project by default:
+# three in the channel "Streams together", each a third of its strip, and one
+# in each of "Stream 4" to "Stream 8". The daemon runs at most eight unsettled
+# runs for one caller, which these fill. `measure` watches, switches channels,
+# scrolls a long transcript and types, for about two minutes, and marks each
+# in the side's UI log; the summary reports each mark's UI thread CPU, frames a
+# second, longest steps and key latency.
+set -euo pipefail
+. "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
+require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
+
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
+: "${CAGENTS_EVIDENCE_TASK:?name a native-evidence task}"
+fixture=$CAGENTS_EVIDENCE_TASK/fixture
+config=$fixture/home/.claude
+together='Streams together'
+
+# Never create a provider directory except inside an existing evidence fixture.
+[ -d "$fixture/bin" ] || {
+    printf '%s\n' 'streaming-chats-scene: start native-evidence first' >&2
+    exit 2
+}
+
+channel() {
+    evidence cli --json channel spawn --repository "$project" --title "$1" |
+        /usr/bin/python3 -I -c 'import json,sys; print(json.load(sys.stdin)["data"]["channel"]["id"])'
+}
+
+# Waits until COUNT turns have taken their frames.
+wait_taken() {
+    for _ in $(seq 60); do
+        if [ "$(grep -c '"frames"' "$config/fixture-turns.jsonl")" -ge "$1" ]; then return 0; fi
+        sleep 1
+    done
+    printf 'streaming-chats-scene: chat %s never started\n' "$1" >&2
+    return 1
+}
+
+# Waits until COUNT chats have finished a streamed message.
+wait_streaming() {
+    local streaming=0
+    for _ in $(seq 180); do
+        streaming=$(grep -rlE '"uuid": ?"streamed-' "$config/projects" 2>/dev/null | wc -l)
+        if [ "$streaming" -ge "$1" ]; then return 0; fi
+        sleep 1
+    done
+    printf 'streaming-chats-scene: only %s of %s chats stream\n' "$streaming" "$1" >&2
+    return 1
+}
+
+cmd_start() {
+    local shared placed n
+    project=${1:-$fixture/home/project}
+    mkdir -p "$config"
+    : >"$config/fixture-turns.jsonl"
+    printf '0.03\n24\n' >"$config/fixture-stream-reply"
+    evidence cli project open "$project" >/dev/null
+    shared=$(channel "$together")
+    for n in 1 2 3 4 5 6 7 8; do
+        /usr/bin/python3 -I "$here/streaming-chats-scene/frames.py" "$n" "$config/fixture-frames.jsonl"
+        placed=$shared
+        [ "$n" -le 3 ] || placed=$(channel "Stream $n")
+        evidence cli agent spawn --provider claude --model haiku --surface chat \
+            --repository "$project" --channel "$placed" --name "stream-$n" \
+            "Work through part $n" >/dev/null
+        wait_taken "$n"
+    done
+    for n in 1 2 3; do
+        evidence cli pane width 1/3 --pane "stream-$n" >/dev/null
+    done
+    wait_streaming 8
+    open "$together"
+}
+
+open() { evidence drive click --observer a11y "Open channel $1" >/dev/null; }
+rest() {
+    evidence drive hover 1,1 >/dev/null
+    sleep "$1"
+}
+
+# The process ID of the UI this fixture's home belongs to, whose main thread
+# has the same one.
+ui_process() {
+    local pid
+    for pid in $(pgrep -f '/cagents-ui$'); do
+        if tr '\0' '\n' 2>/dev/null <"/proc/$pid/environ" | grep -qxF "HOME=$fixture/home"; then
+            printf '%s\n' "$pid"
+            return
+        fi
+    done
+    printf '%s\n' 'streaming-chats-scene: no cagents-ui runs on this fixture' >&2
+    return 1
+}
+
+cmd_measure() {
+    local log=$CAGENTS_EVIDENCE_TASK/logs/ui-$1.log n ui cpu
+    ui=$(ui_process)
+    # The traced phases leave out the shell's presentation, so each mark also
+    # records the time and the UI thread's CPU time so far, in nanoseconds.
+    mark() {
+        read -r cpu _ <"/proc/$ui/task/$ui/schedstat"
+        printf '== mark %s %s %s\n' "$1" "${EPOCHREALTIME/./}000" "$cpu" >>"$log"
+    }
+    open "$together"
+    rest 6
+    evidence shot streams-together
+    mark watch-three
+    rest 20
+    mark switch
+    for n in 4 5 6 7 8 4 6 8; do
+        open "Stream $n"
+        sleep 2
+    done
+    evidence shot streams-switched
+    mark watch-one
+    rest 15
+    open "$together"
+    rest 6
+    mark scroll
+    for n in -10 -10 -10 -10 -10 -10 10 10 10 10 10 10; do
+        evidence drive scroll --at 700,450 v -- "$n" >/dev/null
+    done
+    evidence shot streams-scrolled
+    mark scrolled
+    rest 6
+    evidence drive click --observer a11y 'Message composer' >/dev/null 2>&1 ||
+        evidence drive click 640,950 >/dev/null
+    sleep 1
+    mark type
+    for n in 1 2 3 4; do
+        evidence drive type 'please check how the reader handles a cut frame before the merge ' >/dev/null
+    done
+    evidence shot streams-typed
+    mark end
+}
+
+case ${1:-} in
+    start) cmd_start "${@:2}" ;;
+    measure) cmd_measure "${2:?name the side the session runs}" ;;
+    *)
+        printf '%s\n' 'usage: streaming-chats-scene.sh start [PROJECT] | measure SIDE' >&2
+        exit 2
+        ;;
+esac
