@@ -48,30 +48,36 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
         "Could not resolve hostname",
         "connect to host",
     ];
+    /// How SSH ends when a ProxyCommand or ProxyJump makes its connection. It
+    /// has no address for one, so this says only that the connection ended.
+    /// What made the connection says why, just before.
+    const PROXIED_END: &[&str] = &[
+        "Connection closed by UNKNOWN port",
+        "Connection reset by UNKNOWN port",
+        "Connection to UNKNOWN port",
+    ];
+    /// Lines that come between that reason and the end without explaining it.
+    const PASSED_OVER: &[&str] = &[
+        "stdio forwarding failed",
+        "kex_exchange_identification",
+        "ssh_exchange_identification",
+        "Warning:",
+        "**",
+    ];
+    let starts = |line: &str, with: &[&str]| with.iter().any(|start| line.starts_with(start));
     let mut lines = stderr
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .rev();
     let mut line = lines.next()?;
-    if !OWN.iter().any(|own| line.contains(own)) {
-        return None;
-    }
-    // SSH has no address for a connection that a ProxyCommand or ProxyJump
-    // makes, so its own last line says only that it ended. What made the
-    // connection says why, just before.
-    if line.contains("UNKNOWN port") {
-        // Lines that only repeat that it ended, or that aren't about it.
-        const PASSED_OVER: &[&str] = &[
-            "stdio forwarding failed",
-            "kex_exchange_identification",
-            "ssh_exchange_identification",
-            "Warning:",
-            "**",
-        ];
+    if starts(line, PROXIED_END) {
+        // Each jump host on the way ends like this too.
         line = lines
-            .find(|line| !PASSED_OVER.iter().any(|start| line.starts_with(start)))
+            .find(|line| !starts(line, PROXIED_END) && !starts(line, PASSED_OVER))
             .unwrap_or(line);
+    } else if !OWN.iter().any(|own| line.contains(own)) {
+        return None;
     }
     let reason = line.strip_prefix("ssh: ").unwrap_or(line);
     let reason = reason.trim_end_matches('.');
@@ -139,6 +145,25 @@ mod tests {
                 ssh_reason(&format!("{before}{ENDED}")).as_deref(),
                 Some(reason)
             );
+        }
+        for (stderr, reason) in [
+            // Through two jump hosts, each ends the same way.
+            (
+                "ssh: connect to host jump port 22: Connection refused\r\nConnection closed by UNKNOWN port 65535\r\nConnection closed by UNKNOWN port 65535\r\n",
+                "connect to host jump port 22: Connection refused",
+            ),
+            // The proxy connected, but the device never answered.
+            (
+                "Connection timed out during banner exchange\r\nConnection to UNKNOWN port 65535 timed out\r\n",
+                "Connection timed out during banner exchange",
+            ),
+            // SSH's last line already explains it.
+            (
+                "Authorized users only\nUnable to negotiate with UNKNOWN port 65535: no matching host key type found. Their offer: ssh-ed25519\r\n",
+                "Unable to negotiate with UNKNOWN port 65535: no matching host key type found. Their offer: ssh-ed25519",
+            ),
+        ] {
+            assert_eq!(ssh_reason(stderr).as_deref(), Some(reason));
         }
         // Without a proxy, an earlier warning is still not the cause.
         assert_eq!(
