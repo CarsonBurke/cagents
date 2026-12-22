@@ -163,15 +163,13 @@ fn named<'a>(items: &'a [Item], name: &str) -> Result<&'a Item, AppError> {
 /// The comment whose ID starts with `id`, and the item it is filed under.
 fn one(records: Vec<ItemRecord>, id: &str) -> Result<(ItemRef, Comment), AppError> {
     let wanted = id.to_ascii_lowercase();
-    let mut found = records.into_iter().flat_map(|record| {
+    let found = records.into_iter().flat_map(|record| {
         let ItemRecord { item, comments, .. } = record;
         comments
             .into_iter()
             .filter_map(move |comment| Some((item.clone()?, comment)))
     });
-    let mut matching = found
-        .by_ref()
-        .filter(|(_, comment)| comment.id.to_string().starts_with(&wanted));
+    let mut matching = found.filter(|(_, comment)| comment.id.to_string().starts_with(&wanted));
     match (matching.next(), matching.next()) {
         (Some(comment), None) if !wanted.is_empty() => Ok(comment),
         (None, _) => Err(AppError::new(
