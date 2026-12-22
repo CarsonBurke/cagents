@@ -2933,6 +2933,29 @@ class RemoteRun(unittest.TestCase):
         fcntl.flock(lock, fcntl.LOCK_EX)
         return lock
 
+    def test_a_slots_epochs_last_until_an_older_gate_leases_it(self):
+        with self.slots() as base:
+            slot = Path(base, "slot-0")
+
+            def epochs():
+                lease, lines = self.lease(base, slots=1)
+                lines.next(HANG_GUARD)
+                read = agent_scope()["lease_epoch"]
+                found = [read(str(slot), name) for name in ("incremental-epoch", "unit-store-epoch")]
+                # Each holds for this lease, rather than being made up on reading.
+                self.assertEqual(found, [read(str(slot), name) for name in ("incremental-epoch", "unit-store-epoch")])
+                lease.stdin.close()
+                self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+                return found
+
+            first = epochs()
+            self.assertEqual(epochs(), first)
+            # It writes the owner, and knows of neither file.
+            (slot / "owner").write_text("older-gate\n")
+            later = epochs()
+            self.assertTrue(all(old != new for old, new in zip(first, later)), (first, later))
+            self.assertEqual(epochs(), later)
+
     def test_test_lease_records_the_build_and_run_phases_on_release(self):
         for kind, subcommand, expected in (("test:2:run", "test", True),
                                            ("clippy:2", "clippy", True),
@@ -3675,20 +3698,25 @@ class Trim(unittest.TestCase):
     def test_a_profile_the_unit_store_can_still_trace_stays_after_an_older_gate(self):
         build = self.slot / "src/target"
         self.share_units(build)
-        kept, lost = build / "debug", build / "dev-runtime"
-        for profile in (kept, lost):
+        kept, lost, macro = (build / name for name in ("debug", "dev-runtime", "release"))
+        for profile in (kept, lost, macro):
             (profile / ".fingerprint").mkdir(parents=True)
             (profile / "deps").mkdir()
             for name in ("liba-1.rmeta", "libb-2.rmeta"):
                 (profile / "deps" / name).touch()
                 os.setxattr(profile / "deps" / name, "user.cagents.below", b"digest")
+            (profile / "deps/libm-3.so").touch()
+            if profile != macro:
+                os.setxattr(profile / "deps/libm-3.so", "user.cagents.origin", b"origin")
         os.removexattr(lost / "deps/libb-2.rmeta", "user.cagents.below")
         self.share_units(build, "later")
-        self.assertEqual([(profile / ".fingerprint").exists() for profile in (kept, lost)], [True, False])
+        self.assertEqual([(profile / ".fingerprint").exists() for profile in (kept, lost, macro)],
+                         [True, False, False])
 
     def test_the_attribute_a_slot_looks_for_is_the_one_the_unit_store_leaves(self):
         store = (ROOT / "scripts/cargo_unit_store.py").read_text()
         self.assertIn('BELOW_ATTRIBUTE = "user.cagents.below"', store)
+        self.assertIn('ORIGIN_ATTRIBUTE = "user.cagents.origin"', store)
 
     def test_a_slot_that_cannot_take_up_the_unit_store_still_builds(self):
         build = self.slot / "src/target"

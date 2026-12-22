@@ -1253,13 +1253,14 @@ UNIT_STORE_MARKER = ".cagents-unit-store"
 
 
 def traceable(profile):
-    """Whether the unit store knows what every library in `profile` came from.
-    `BELOW_ATTRIBUTE` in cargo_unit_store.py is what it leaves on each."""
+    """Whether the unit store knows where the crates in `profile` came from,
+    by what it leaves on each one's metadata, and on procedural macros."""
     deps = os.path.join(profile, "deps")
     for name in os.listdir(deps) if os.path.isdir(deps) else ():
-        if name.endswith(".rmeta"):
+        attribute = {".rmeta": "user.cagents.below", ".so": "user.cagents.origin"}.get(os.path.splitext(name)[1])
+        if attribute is not None:
             try:
-                os.getxattr(os.path.join(deps, name), "user.cagents.below")
+                os.getxattr(os.path.join(deps, name), attribute)
             except OSError:
                 return False
     return True
@@ -1295,7 +1296,8 @@ def adopt_unit_store(slot, build, epoch):
                 continue
             if not any(os.path.isdir(os.path.join(profile, name)) for name in (".fingerprint", "deps")):
                 continue  # Some tool's directory, not Cargo's.
-            for name in (".fingerprint", "deps", "build", "examples"):
+            # `deps` last: it is what says an interrupted attempt isn't done.
+            for name in (".fingerprint", "build", "examples", "deps"):
                 path = os.path.join(profile, name)
                 if os.path.isdir(path) and not os.path.islink(path):
                     # This build is a cold one: forecast its memory as such.
@@ -1319,7 +1321,13 @@ def share_units(slot, build, environment, epoch):
     if (environment.get("CAGENTS_UNIT_STORE", "1") not in ("", "0")
             and not os.path.exists(os.path.join(os.path.dirname(slot), "unit-store", "off"))):
         adopt_unit_store(slot, build, epoch)
-        return
+    else:
+        leave_unit_store(build)
+
+
+def leave_unit_store(build):
+    """The next command compiles in `build` without the store, so the one
+    after looks for what it left."""
     marker = os.path.join(build, UNIT_STORE_MARKER)
     if os.path.exists(marker):
         try:
@@ -2920,9 +2928,8 @@ elif command in ("run", "run-client"):
         if described is not None:
             directories = {"target": described["target"], "build": described["build"]}
         build_dir = os.path.realpath(directories["build"]) if directories else None
-        if (build_dir and os.path.commonpath([os.path.realpath(base), build_dir])
-                == os.path.realpath(base)
-                and repair_incremental(base, build_dir, lease_epoch(base, INCREMENTAL_EPOCH))):
+        inside = build_dir and os.path.commonpath([os.path.realpath(base), build_dir]) == os.path.realpath(base)
+        if inside and repair_incremental(base, build_dir, lease_epoch(base, INCREMENTAL_EPOCH)):
             environment["CAGENTS_BUILD_OFFLOAD_BUILD_DIR"] = build_dir
             environment["CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"] = json.dumps(described["members"])
             share_units(base, build_dir, environment, lease_epoch(base, UNIT_STORE_EPOCH))
@@ -2930,6 +2937,8 @@ elif command in ("run", "run-client"):
             # The configured build directory may be shared with commands
             # outside this slot. Do not read or modify its incremental cache.
             environment["CARGO_INCREMENTAL"] = "0"
+            if inside:
+                leave_unit_store(build_dir)
     generation = request.get("generation")
     if (generation is not None and not request.get("operation") and request.get("runs_tests")
             and directories and all(os.path.commonpath([environment[SLOT_MARK], os.path.realpath(path)])
