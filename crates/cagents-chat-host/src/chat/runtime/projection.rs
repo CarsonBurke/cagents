@@ -907,7 +907,7 @@ fn compact(agent: &mut Subagent) {
         while !agent.description.is_char_boundary(end) {
             end -= 1;
         }
-        agent.description.truncate(end);
+        agent.description = crate::chat::cut_markdown::cut(&agent.description, end).into_owned();
     }
 }
 

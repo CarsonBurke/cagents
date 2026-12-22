@@ -1400,6 +1400,10 @@ fn a_rows_text_reads_as_the_message_without_its_markdown() {
     );
     // Only what a tooltip can show is read.
     assert!(plain(&"word ".repeat(10_000)).len() <= 4 * TIP_CHARS);
+    // A span whose end isn't read shows no marker (#8816).
+    let read = plain(&format!("Run `{}` now", "cargo test ".repeat(1_000)));
+    assert!(read.starts_with("Run cargo test"), "{read}");
+    assert!(!read.contains('`'), "{read}");
 }
 
 #[test]

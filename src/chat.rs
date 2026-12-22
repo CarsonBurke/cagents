@@ -9,6 +9,7 @@ pub mod compose;
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub mod coordination;
 #[cfg(any(feature = "ui", feature = "host"))]
+pub mod cut_markdown;
 pub mod draft_permission;
 pub mod edit_preview;
 pub mod failure;
