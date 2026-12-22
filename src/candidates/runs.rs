@@ -101,6 +101,13 @@ pub struct Run {
     pub parts: Vec<Part>,
 }
 
+impl Run {
+    /// Whether nobody is on any of it, or will be.
+    pub fn is_over(&self) -> bool {
+        self.parts.iter().all(|part| part.state.is_final())
+    }
+}
+
 /// What one conversation of a run was given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Part {
@@ -110,6 +117,32 @@ pub struct Part {
     /// Absent until it is known which one it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<Conversation>,
+}
+
+impl Part {
+    /// Has the conversation stand at `state`, and there with it each item it
+    /// is not done with.
+    pub fn set_state(&mut self, state: PartState) {
+        let item = match state {
+            PartState::Waiting { .. } | PartState::Starting => ItemState::Waiting,
+            // One that nobody got yet waits for an account to start with.
+            PartState::OutOfUsage { .. } if self.conversation.is_none() => ItemState::Waiting,
+            PartState::Working | PartState::NeedsYou | PartState::OutOfUsage { .. } => {
+                ItemState::Working
+            }
+            PartState::Done { at_unix_ms } => ItemState::Back {
+                at_unix_ms,
+                words: None,
+            },
+            PartState::Failed { .. } | PartState::Stopped { .. } | PartState::NotStarted { .. } => {
+                ItemState::Unfinished
+            }
+        };
+        for unfinished in self.items.iter_mut().filter(|it| !it.state.is_final()) {
+            unfinished.state = item.clone();
+        }
+        self.state = state;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,6 +582,59 @@ mod tests {
             serde_json::from_value::<ItemState>(later).unwrap(),
             ItemState::Working
         );
+    }
+
+    #[test]
+    fn an_item_stands_where_its_conversation_does_until_it_is_back() {
+        let back = ItemState::Back {
+            at_unix_ms: 4,
+            words: Some("Merged.".into()),
+        };
+        let conversation = Conversation {
+            session: None,
+            agent: None,
+            provider: Provider::Claude,
+            account: None,
+            continued: false,
+        };
+        let out_of_usage = PartState::OutOfUsage {
+            account: None,
+            until_unix_ms: None,
+        };
+        for (state, has_conversation, item_state) in [
+            (PartState::Starting, true, ItemState::Waiting),
+            (PartState::NeedsYou, true, ItemState::Working),
+            (out_of_usage.clone(), true, ItemState::Working),
+            (out_of_usage, false, ItemState::Waiting),
+            (
+                PartState::Done { at_unix_ms: 5 },
+                true,
+                ItemState::Back {
+                    at_unix_ms: 5,
+                    words: None,
+                },
+            ),
+            (
+                PartState::Stopped { at_unix_ms: 5 },
+                true,
+                ItemState::Unfinished,
+            ),
+        ] {
+            let mut part = Part {
+                items: [back.clone(), ItemState::Waiting]
+                    .map(|state| PartItem {
+                        item: item("/app/.git", "fix"),
+                        state,
+                    })
+                    .into(),
+                state: PartState::Waiting { reason: None },
+                conversation: has_conversation.then(|| conversation.clone()),
+            };
+            part.set_state(state.clone());
+            assert_eq!(part.state, state);
+            let states: Vec<_> = part.items.into_iter().map(|it| it.state).collect();
+            assert_eq!(states, [back.clone(), item_state], "{state:?}");
+        }
     }
 
     fn session(number: u128) -> TerminalId {

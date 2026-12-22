@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use crate::{
-    candidates::items::{Comment, ItemRef, Place, Side},
+    candidates::items::{Comment, ItemRef, Lines, Place, Side, Spot},
     work::{ItemKey, branch_display, branch_name},
     workspace_model::{channel_title, channel_title_from_prompt, shorten},
 };
@@ -75,12 +75,16 @@ fn name(entry: &Entry<'_>) -> String {
 
 fn add_comment(lines: &mut Vec<String>, comment: &Comment, head: Option<&str>) {
     let place = comment.place.as_ref();
-    let quote = place
-        .and_then(|place| place.lines.as_ref()?.quote.as_deref())
-        .filter(|quote| !quote.trim().is_empty());
+    let quote = match place {
+        Some(Place::File {
+            lines: Some(Lines { quote, .. }),
+            ..
+        }) => quote.as_deref().filter(|quote| !quote.trim().is_empty()),
+        _ => None,
+    };
     let mut text = comment.text.trim().lines();
     let first = text.next().unwrap_or_default();
-    match (place.map(|place| place_name(place, head)), quote) {
+    match (place.and_then(|place| place_name(place, head)), quote) {
         (Some(place), Some(quote)) => {
             lines.push(format!("  - {place}"));
             lines.extend(quote.lines().map(|line| indented(&format!("> {line}"))));
@@ -98,29 +102,52 @@ fn indented(line: &str) -> String {
     format!("    {line}").trim_end().to_owned()
 }
 
-fn place_name(place: &Place, head: Option<&str>) -> String {
-    let mut name = place.file.display().to_string();
-    if let Some(lines) = &place.lines {
-        name += &format!(":{}", lines.first);
-        if lines.last > lines.first {
-            name += &format!("-{}", lines.last);
+fn place_name(place: &Place, head: Option<&str>) -> Option<String> {
+    match place {
+        Place::File {
+            path,
+            lines,
+            commit,
+        } => {
+            let mut name = path.display().to_string();
+            if let Some(lines) = lines {
+                name += &format!(":{}", lines.first);
+                if lines.last > lines.first {
+                    name += &format!("-{}", lines.last);
+                }
+                if lines.side == Side::Old {
+                    name += " before the change";
+                }
+            }
+            if let Some(commit) = commit.as_deref()
+                && Some(commit) != head
+            {
+                name += &format!(" at {}", commit.get(..10).unwrap_or(commit));
+            }
+            Some(name)
         }
-        if lines.side == Side::Old {
-            name += " before the change";
+        Place::Picture {
+            address,
+            description,
+            spot,
+        } => {
+            let mut name = "picture ".to_owned();
+            if let Some(description) = description.as_deref().and_then(channel_title) {
+                name += &format!("“{description}” ");
+            }
+            name += &format!("<{address}>");
+            if let Some(Spot { across, down }) = spot {
+                name += &format!(", {across}% across and {down}% down");
+            }
+            Some(name)
         }
+        Place::Other => None,
     }
-    if let Some(commit) = place.commit.as_deref()
-        && Some(commit) != head
-    {
-        name += &format!(" at {}", commit.get(..10).unwrap_or(commit));
-    }
-    name
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::candidates::items::Lines;
     use uuid::Uuid;
 
     fn item(key: ItemKey, pull_request: Option<&str>) -> ItemRef {
@@ -146,10 +173,18 @@ mod tests {
     }
 
     fn place(lines: Option<Lines>, commit: Option<&str>) -> Option<Place> {
-        Some(Place {
-            file: "src/quota.rs".into(),
+        Some(Place::File {
+            path: "src/quota.rs".into(),
             lines,
             commit: commit.map(Into::into),
+        })
+    }
+
+    fn picture(description: Option<&str>, spot: Option<Spot>) -> Option<Place> {
+        Some(Place::Picture {
+            address: "https://github.com/after.png".into(),
+            description: description.map(Into::into),
+            spot,
         })
     }
 
@@ -222,23 +257,37 @@ mod tests {
     }
 
     #[test]
-    fn a_comment_says_which_lines_of_which_commit_it_is_on() {
+    fn a_comment_says_what_it_is_on() {
         let head = "a".repeat(40);
         let earlier = "b".repeat(40);
+        let spot = Some(Spot {
+            across: 62,
+            down: 30,
+        });
         for (place, expected) in [
-            (place(None, None), "src/quota.rs"),
+            (place(None, None), "src/quota.rs: "),
             (
                 place(lines(Side::New, 4, 4, None), Some(&head)),
-                "src/quota.rs:4",
+                "src/quota.rs:4: ",
             ),
             (
                 place(lines(Side::New, 4, 6, None), Some(&earlier)),
-                "src/quota.rs:4-6 at bbbbbbbbbb",
+                "src/quota.rs:4-6 at bbbbbbbbbb: ",
             ),
             (
                 place(lines(Side::Old, 4, 4, Some(" \n")), None),
-                "src/quota.rs:4 before the change",
+                "src/quota.rs:4 before the change: ",
             ),
+            (
+                picture(Some("After:\n narrow window"), spot),
+                "picture “After: narrow window” <https://github.com/after.png>, \
+                 62% across and 30% down: ",
+            ),
+            (
+                picture(Some(" "), None),
+                "picture <https://github.com/after.png>: ",
+            ),
+            (Some(Place::Other), ""),
         ] {
             let item = branch("fix");
             let list = list(&[Entry {
@@ -249,7 +298,7 @@ mod tests {
             }]);
             assert_eq!(
                 list,
-                format!("- Branch fix\n  - {expected}: Why?\n    It was fine.")
+                format!("- Branch fix\n  - {expected}Why?\n    It was fine.")
             );
         }
     }

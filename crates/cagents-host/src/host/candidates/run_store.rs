@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     candidates::{
         items::ItemRef,
-        runs::{Conversation, Part, PartState, Run, Start},
+        runs::{ItemState, Part, PartItem, PartState, Run, Start},
     },
     chat::Attachment,
     model::RunId,
@@ -33,11 +33,14 @@ const MAX_LIST_BYTES: usize = 4 * 1024 * 1024;
 /// How much of a run's prompt is shown, in characters.
 const MAX_SHOWN_PROMPT: usize = 4 * 1024;
 
-const TAKEN_BACK: &str = "Taken back before it started";
+const TAKEN_BACK: &str = "Stopped before it started";
 
-const WAITING: &str = "json_extract(state, '$.kind') = 'waiting'";
+/// Nobody has the part, and nobody is being started for it.
+const UNSTARTED: &str =
+    "agent_run IS NULL AND json_extract(state, '$.kind') IN ('waiting', 'out_of_usage')";
 /// The index on these serves only a query that says it in the same words.
-const UNFINISHED: &str = "json_extract(state, '$.kind') NOT IN ('back', 'not_started')";
+const UNFINISHED: &str =
+    "json_extract(state, '$.kind') NOT IN ('done', 'failed', 'stopped', 'not_started')";
 
 /// Where the conversation of a part starts, and what it is called.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,18 +49,27 @@ pub(super) struct Opening {
     pub(super) directory: PathBuf,
     /// Absent to call it by what it is told.
     pub(super) title: Option<String>,
-    /// The linked worktrees its items are in, where nobody else may be at
-    /// work.
-    pub(super) worktrees: Vec<PathBuf>,
+    /// For each of the part's items, in their order.
+    pub(super) items: Vec<AtStart>,
+}
+
+/// Where the work of an item was when its run was saved.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct AtStart {
+    /// The folder it is checked out in, where there is one.
+    pub(super) folder: Option<PathBuf>,
+    /// That folder is a worktree of its own, not the project's main checkout.
+    pub(super) linked: bool,
+    /// Its newest commit.
+    pub(super) head: Option<String>,
 }
 
 pub(super) struct NewPart {
-    pub(super) items: Vec<ItemRef>,
-    /// How its conversation opens, and what follows the person's words there:
-    /// the items, with the comments given. Or why nobody will get them.
+    /// The items, with the comments that go with each.
+    pub(super) items: Vec<(ItemRef, Vec<Uuid>)>,
+    /// How the conversation opens, and what follows the person's words there.
+    /// Or why nobody gets the items.
     pub(super) opening: std::result::Result<(Opening, String), String>,
-    /// The comments that go with the items.
-    pub(super) comments: Vec<Uuid>,
 }
 
 /// A part whose state can still change.
@@ -65,6 +77,8 @@ pub(super) struct NewPart {
 pub(super) struct OpenPart {
     pub(super) id: PartId,
     pub(super) run: Uuid,
+    /// The person stopped the run.
+    pub(super) stopped: bool,
     pub(super) part: Part,
     pub(super) opening: Opening,
     /// What its agent was asked to do, once that was accepted.
@@ -82,14 +96,15 @@ impl std::fmt::Display for PartId {
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     // What can be long comes last in its row, so that the rest is read
-    // without it. A comment is in `item_run_comments` from when its run is
-    // saved for as long as an agent has it or may still get it.
+    // without it. A comment is in `item_run_comments`, with the position of
+    // its item in the part, for as long as an agent has it, may still get it
+    // or is done with it. Any other comment waits.
     tx.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS item_runs (
              sequence INTEGER PRIMARY KEY,
              id TEXT NOT NULL UNIQUE,
              at_ms INTEGER NOT NULL,
-             taken_back INTEGER NOT NULL DEFAULT 0,
+             stopped INTEGER NOT NULL DEFAULT 0,
              put_away INTEGER NOT NULL DEFAULT 0,
              request TEXT NOT NULL
          );
@@ -101,16 +116,18 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
              agent_run TEXT,
              items TEXT NOT NULL,
              opening TEXT,
-             list TEXT
+             list TEXT,
+             last_message TEXT
          );
          CREATE INDEX IF NOT EXISTS item_run_parts_run ON item_run_parts(run, sequence);
          CREATE INDEX IF NOT EXISTS item_run_parts_unfinished
              ON item_run_parts(sequence) WHERE {UNFINISHED};
          CREATE TABLE IF NOT EXISTS item_run_comments (
              comment INTEGER PRIMARY KEY REFERENCES item_comments(sequence),
-             part INTEGER NOT NULL REFERENCES item_run_parts(sequence)
+             part INTEGER NOT NULL REFERENCES item_run_parts(sequence),
+             item INTEGER NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS item_run_comments_part ON item_run_comments(part);"
+         CREATE INDEX IF NOT EXISTS item_run_comments_part ON item_run_comments(part, item);"
     ))
     .map_err(database)
 }
@@ -129,34 +146,39 @@ impl Store {
         )
         .map_err(database)?;
         let run = tx.last_insert_rowid();
-        for part in parts {
-            let (state, opening, list) = match &part.opening {
-                Ok((opening, list)) => (
-                    PartState::Waiting { reason: None },
-                    Some(encode(opening)?),
-                    Some(list),
-                ),
+        for new in parts {
+            let items = new.items.iter().map(|(item, _)| PartItem {
+                item: item.clone(),
+                state: ItemState::Waiting,
+            });
+            let mut part = Part {
+                items: items.collect(),
+                state: PartState::Waiting { reason: None },
+                conversation: None,
+            };
+            let (opening, list) = match &new.opening {
+                Ok((opening, list)) => (Some(encode(opening)?), Some(list)),
                 Err(reason) => {
-                    let reason = reason.clone();
-                    (PartState::NotStarted { reason }, None, None)
+                    part.set_state(PartState::NotStarted {
+                        reason: reason.clone(),
+                    });
+                    (None, None)
                 }
             };
             tx.execute(
                 "INSERT INTO item_run_parts(run, state, items, opening, list)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![run, encode(&state)?, encode(&part.items)?, opening, list],
+                params![
+                    run,
+                    encode(&part.state)?,
+                    encode(&part.items)?,
+                    opening,
+                    list
+                ],
             )
             .map_err(database)?;
-            let part_id = tx.last_insert_rowid();
-            for comment in &part.comments {
-                // One that shows on two items goes with both, and counts as
-                // given with the first.
-                tx.execute(
-                    "INSERT OR IGNORE INTO item_run_comments(comment, part)
-                     SELECT sequence, ?2 FROM item_comments WHERE id=?1",
-                    params![comment.to_string(), part_id],
-                )
-                .map_err(database)?;
+            if new.opening.is_ok() {
+                give_comments(&tx, tx.last_insert_rowid(), &new.items)?;
             }
         }
         let saved = read_run(&tx, run)?;
@@ -203,9 +225,9 @@ impl Store {
         Ok(runs)
     }
 
-    /// Takes back what has not started of a run, and with `put_away` leaves
-    /// it out of the list from now on. `None` when there is no such run.
-    pub(super) fn take_back_run(&mut self, id: Uuid, put_away: bool) -> Result<Option<Run>> {
+    /// Records that the person stopped a run, and takes back what has not
+    /// started of it. `None` when there is no such run.
+    pub(super) fn stop_run(&mut self, id: Uuid) -> Result<Option<Run>> {
         let (tx, revision) = self.begin_tx()?;
         let before = tx.total_changes();
         let Some(run) = tx
@@ -220,24 +242,27 @@ impl Store {
             return Ok(None);
         };
         tx.execute(
-            "UPDATE item_runs SET taken_back=1, put_away=max(put_away, ?2)
-             WHERE sequence=?1 AND (taken_back=0 OR put_away<?2)",
-            params![run, put_away],
-        )
-        .map_err(database)?;
-        tx.execute(
             &format!(
-                "DELETE FROM item_run_comments WHERE part IN
-                     (SELECT sequence FROM item_run_parts WHERE run=?1 AND {WAITING})"
+                "UPDATE item_runs SET stopped=1 WHERE sequence=?1 AND stopped=0
+                     AND EXISTS (SELECT 1 FROM item_run_parts WHERE run=?1 AND {UNFINISHED})"
             ),
             [run],
         )
         .map_err(database)?;
-        tx.execute(
-            &format!("UPDATE item_run_parts SET state=?2 WHERE run=?1 AND {WAITING}"),
-            params![run, encode(&taken_back())?],
-        )
-        .map_err(database)?;
+        let unstarted = tx
+            .prepare(&format!(
+                "SELECT items, state, conversation, sequence FROM item_run_parts
+                 WHERE run=?1 AND {UNSTARTED}"
+            ))
+            .map_err(database)?
+            .query_map([run], |row| Ok((PartId(row.get(3)?), read_part(row)?)))
+            .map_err(database)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(database)?;
+        for (id, mut part) in unstarted {
+            part.set_state(taken_back());
+            write_part(&tx, id, &part, None, None)?;
+        }
         let run = read_run(&tx, run)?;
         if tx.total_changes() > before {
             commit_change(tx, revision)?;
@@ -245,11 +270,27 @@ impl Store {
         Ok(Some(run))
     }
 
+    /// Leaves a run out of the list from now on.
+    pub(super) fn put_away_run(&mut self, id: Uuid) -> Result<()> {
+        let (tx, revision) = self.begin_tx()?;
+        let changed = tx
+            .execute(
+                "UPDATE item_runs SET put_away=1 WHERE id=?1 AND put_away=0",
+                [id.to_string()],
+            )
+            .map_err(database)?;
+        if changed > 0 {
+            commit_change(tx, revision)?;
+        }
+        Ok(())
+    }
+
     /// The parts whose state can still change, oldest first.
     pub(super) fn open_parts(&self) -> Result<Vec<OpenPart>> {
         self.connection()
             .prepare_cached(&format!(
-                "SELECT items, state, conversation, p.sequence, r.id, opening, agent_run
+                "SELECT items, state, conversation, p.sequence, r.id, r.stopped, opening,
+                     agent_run
                  FROM item_run_parts p JOIN item_runs r ON r.sequence = p.run
                  WHERE {UNFINISHED} ORDER BY p.sequence"
             ))
@@ -259,8 +300,9 @@ impl Store {
                     part: read_part(row)?,
                     id: PartId(row.get(3)?),
                     run: read_id(row, 4)?,
-                    opening: decode(row, 5)?,
-                    agent_run: optional(row, 6, read_id)?.map(RunId::from_uuid),
+                    stopped: row.get(5)?,
+                    opening: decode(row, 6)?,
+                    agent_run: optional(row, 7, read_id)?.map(RunId::from_uuid),
                 })
             })
             .map_err(database)?
@@ -293,12 +335,12 @@ impl Store {
             .map_err(database)
     }
 
-    /// Marks a waiting part as starting. False when it was taken back.
+    /// Marks a part nobody has yet as starting. False when it was taken back.
     pub(super) fn claim_part(&mut self, part: PartId) -> Result<bool> {
         let (tx, revision) = self.begin_tx()?;
         let claimed = tx
             .execute(
-                &format!("UPDATE item_run_parts SET state=?2 WHERE sequence=?1 AND {WAITING}"),
+                &format!("UPDATE item_run_parts SET state=?2 WHERE sequence=?1 AND {UNSTARTED}"),
                 params![part.0, encode(&PartState::Starting)?],
             )
             .map_err(database)?;
@@ -308,58 +350,26 @@ impl Store {
         Ok(claimed > 0)
     }
 
-    /// Records what a part nobody has yet waits for. It waits no longer when
-    /// its run was taken back while it was being started.
-    pub(super) fn part_waits(&mut self, part: PartId, reason: Option<String>) -> Result<()> {
-        self.change_part(part, |tx| {
-            let is_taken_back = tx
-                .query_row(
-                    "SELECT r.taken_back
-                     FROM item_run_parts p JOIN item_runs r ON r.sequence = p.run
-                     WHERE p.sequence=?1",
-                    [part.0],
-                    |row| row.get(0),
-                )
-                .map_err(database)?;
-            let state = if is_taken_back {
-                taken_back()
-            } else {
-                PartState::Waiting { reason }
-            };
-            write_part(tx, part, &state, None, None)
-        })
-    }
-
-    /// Records where a part and its conversation stand.
+    /// Records where a part stands, and what its agent said last once it is
+    /// done. A part nobody has yet waits no longer when its run was stopped
+    /// while it was being started.
     pub(super) fn update_part(
         &mut self,
-        part: PartId,
-        state: &PartState,
-        conversation: Option<&Conversation>,
-        agent_run: Option<RunId>,
-    ) -> Result<()> {
-        self.change_part(part, |tx| {
-            write_part(tx, part, state, conversation, agent_run)
-        })
-    }
-
-    /// Applies `change`, and lets go of the part's comments when it leaves it
-    /// with nobody.
-    fn change_part(
-        &mut self,
-        part: PartId,
-        change: impl FnOnce(&Transaction<'_>) -> Result<()>,
+        open: &OpenPart,
+        last_message: Option<&str>,
     ) -> Result<()> {
         let (tx, revision) = self.begin_tx()?;
         let before = tx.total_changes();
-        change(&tx)?;
-        tx.execute(
-            "DELETE FROM item_run_comments WHERE part =
-                 (SELECT sequence FROM item_run_parts
-                  WHERE sequence=?1 AND json_extract(state, '$.kind') = 'not_started')",
-            [part.0],
-        )
-        .map_err(database)?;
+        let mut part = open.part.clone();
+        let is_unstarted = open.agent_run.is_none()
+            && matches!(
+                part.state,
+                PartState::Waiting { .. } | PartState::OutOfUsage { .. }
+            );
+        if is_unstarted && is_stopped(&tx, open.id)? {
+            part.set_state(taken_back());
+        }
+        write_part(&tx, open.id, &part, open.agent_run, last_message)?;
         if tx.total_changes() > before {
             commit_change(tx, revision)?;
         }
@@ -373,25 +383,72 @@ fn taken_back() -> PartState {
     }
 }
 
+fn is_stopped(db: &Connection, part: PartId) -> Result<bool> {
+    db.query_row(
+        "SELECT r.stopped FROM item_run_parts p JOIN item_runs r ON r.sequence = p.run
+         WHERE p.sequence=?1",
+        [part.0],
+        |row| row.get(0),
+    )
+    .map_err(database)
+}
+
+/// Keeps which comments went with which item. One that shows on two items
+/// goes with both, and counts as given with the first.
+fn give_comments(tx: &Transaction<'_>, part: i64, items: &[(ItemRef, Vec<Uuid>)]) -> Result<()> {
+    let mut give = tx
+        .prepare(
+            "INSERT OR IGNORE INTO item_run_comments(comment, part, item)
+             SELECT sequence, ?2, ?3 FROM item_comments WHERE id=?1",
+        )
+        .map_err(database)?;
+    for (position, (_, comments)) in items.iter().enumerate() {
+        for comment in comments {
+            give.execute(params![comment.to_string(), part, position])
+                .map_err(database)?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes what changed of a part, and has the comments on items nobody is
+/// done with wait again.
 fn write_part(
     tx: &Transaction<'_>,
-    part: PartId,
-    state: &PartState,
-    conversation: Option<&Conversation>,
+    id: PartId,
+    part: &Part,
     agent_run: Option<RunId>,
+    last_message: Option<&str>,
 ) -> Result<()> {
-    tx.execute(
-        "UPDATE item_run_parts SET state=?2, conversation=?3, agent_run=?4
-         WHERE sequence=?1
-             AND (state IS NOT ?2 OR conversation IS NOT ?3 OR agent_run IS NOT ?4)",
-        params![
-            part.0,
-            encode(state)?,
-            conversation.map(encode).transpose()?,
-            agent_run.map(|run| run.to_string())
-        ],
-    )
-    .map_err(database)?;
+    let changed = tx
+        .execute(
+            "UPDATE item_run_parts
+             SET state=?2, items=?3, conversation=?4, agent_run=?5,
+                 last_message=coalesce(?6, last_message)
+             WHERE sequence=?1
+                 AND (state IS NOT ?2 OR items IS NOT ?3 OR conversation IS NOT ?4
+                     OR agent_run IS NOT ?5)",
+            params![
+                id.0,
+                encode(&part.state)?,
+                encode(&part.items)?,
+                part.conversation.as_ref().map(encode).transpose()?,
+                agent_run.map(|run| run.to_string()),
+                last_message
+            ],
+        )
+        .map_err(database)?;
+    if changed == 0 {
+        return Ok(());
+    }
+    let mut let_go = tx
+        .prepare("DELETE FROM item_run_comments WHERE part=?1 AND item=?2")
+        .map_err(database)?;
+    for (position, item) in part.items.iter().enumerate() {
+        if item.state == ItemState::Unfinished {
+            let_go.execute(params![id.0, position]).map_err(database)?;
+        }
+    }
     Ok(())
 }
 
