@@ -88,6 +88,20 @@ fun suggestions(draft: String, catalog: Catalog, controls: Controls?, commands: 
 }
 
 /**
+ * Whether the computer takes [draft], sent outright, for a command, which
+ * can't carry photos or files, by the names it lists. It decides itself once
+ * the message is there; this spares sending files ahead of one it refuses.
+ */
+fun runsCommand(draft: String, catalog: Catalog, controls: Controls?, commands: Boolean): Boolean {
+    val words = draft.trim()
+    if (!commands || !words.startsWith('/')) return false
+    val name = words.drop(1).takeWhile { !it.isWhitespace() }
+    if (name.isEmpty() || name.startsWith('/')) return false
+    return (controls?.compact == true && name.equals(COMPACT, ignoreCase = true)) ||
+        catalog.commands.any { it.name.trimStart('/').equals(name, ignoreCase = true) }
+}
+
+/**
  * The reasoning level to ask for with [model]: the current one where the new
  * model offers it, or none, which leaves the provider's default.
  */

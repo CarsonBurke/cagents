@@ -38,8 +38,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.platform.LocalContext
 import dev.cagents.mobile.client.AgentsTree
 import dev.cagents.mobile.client.AttentionInbox
+import dev.cagents.mobile.client.problemText
 import dev.cagents.mobile.client.workHint
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Session
@@ -147,7 +149,9 @@ internal fun SessionRow(
     val openable = opensOnPhone(session)
     val waiting = session.waiting
     val name = sessionName(session)
-    val failure = session.failure?.takeIf { it.isNotBlank() && !waiting && session.activity != Activity.Working }
+    val context = LocalContext.current
+    val problem = remember(session, context, now) { problemText(session, localClock(context, now)) }
+    val failure = problem?.takeIf { !waiting && session.activity != Activity.Working }
     val provider = name.besideIt(session.providerLabel)
     val detail = listOfNotNull(
         when {
@@ -166,7 +170,7 @@ internal fun SessionRow(
         "open it on the computer".takeIf { !openable },
         spokenAge(session.activeAt, now)?.let { "active $it" },
         // Read even while the row shows what it asks instead.
-        session.failure?.takeIf { it.isNotBlank() }?.let { "problem: $it" },
+        problem?.let { "problem: $it" },
     )
     // A session working elsewhere than its channel says where.
     val worktree = when (val own = session.worktree) {

@@ -216,7 +216,9 @@ fn find_provider(
         ControlClient::connect_observing_socket(socket, |stream| lookup.register(stream))
             .map_err(failed)?;
     if control.proof() != proof {
-        return Err(unavailable("The computer's cagents daemon was replaced."));
+        return Err(unavailable(
+            "The computer's cagents background service was replaced.",
+        ));
     }
     control
         .mobile_sessions()

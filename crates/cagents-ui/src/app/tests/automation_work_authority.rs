@@ -352,7 +352,7 @@ fn exercise_app(role: &str) {
         );
         assert!(
             UnixStream::connect(&socket).is_err(),
-            "no daemon was started"
+            "no background service was started"
         );
     }
 }

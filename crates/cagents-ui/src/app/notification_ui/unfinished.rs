@@ -80,7 +80,7 @@ pub(super) fn observe(
     let unfinished = match client.chat_unfinished(Request::Read) {
         Ok(reply) => reply.unwrap_or_default(),
         Err(error @ ControlError::Remote { .. }) => {
-            tracing::debug!(%error, "the daemon did not say which chats are unfinished");
+            tracing::debug!(%error, "the background service did not say which chats are unfinished");
             return Ok(());
         }
         Err(error) => return Err(error.to_string()),

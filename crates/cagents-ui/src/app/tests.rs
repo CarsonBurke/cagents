@@ -3652,17 +3652,20 @@ fn keyed_notices_replace_and_resolve_their_own_report() {
     let first = log.recent().next().unwrap().id;
     log.record(
         TransientNotice::error(Raised::Background, "Could not reopen “Fix parser”.")
-            .with_details("daemon refused")
+            .with_details("background service refused")
             .with_key(key.clone()),
     );
     assert_eq!(log.len(), 2, "re-raising a key replaces its report");
     let replaced = log.recent().next().unwrap();
-    assert_eq!(replaced.notice.details.as_deref(), Some("daemon refused"));
+    assert_eq!(
+        replaced.notice.details.as_deref(),
+        Some("background service refused")
+    );
     assert_ne!(replaced.id, first, "a Dismiss for the old report is stale");
     // An identical report under the same key is a repeat, as unkeyed.
     log.record(
         TransientNotice::error(Raised::Background, "Could not reopen “Fix parser”.")
-            .with_details("daemon refused")
+            .with_details("background service refused")
             .with_key(key.clone()),
     );
     assert_eq!(log.recent().next().unwrap().repeats, 2);
@@ -7699,7 +7702,7 @@ fn daemon_rejection_preserves_identity_until_safe_recovery() {
                 },
                 message: ServerMessage::Error(ProtocolError::new(
                     ProtocolErrorCode::ProofMismatch,
-                    "daemon was replaced",
+                    "background service was replaced",
                     false,
                 )),
             },
@@ -8338,7 +8341,7 @@ fn restored_agents_attach_one_at_a_time_after_visible_cards_start() {
         assert!(app.terminal_adoption.restored_agent_attaches.is_empty());
         assert_eq!(app.card_state(card.id).unwrap().kind, card.kind);
         let result = if index == cards.len() - 1 {
-            Err("the daemon is unavailable".into())
+            Err("the background service is unavailable".into())
         } else {
             Ok(None)
         };
@@ -8606,7 +8609,7 @@ fn a_hibernated_agent_that_loses_its_daemon_is_only_attached_again() {
                 },
                 message: ServerMessage::Error(ProtocolError::new(
                     ProtocolErrorCode::ProofMismatch,
-                    "daemon was replaced",
+                    "background service was replaced",
                     false,
                 )),
             },
@@ -15873,14 +15876,14 @@ fn opening_a_pane_row_reads_every_card_of_its_conversation() {
             sidebar::SelectionRow::Project(project),
             sidebar::SelectionRow::Card(card),
         ],
-        "one row for the conversation"
+        "one row for the chat"
     );
     drop(app.update(Message::Sidebar(SidebarAction::OpenCard { card })));
     assert_eq!(app.workspace.focused(), Some(card));
     assert!(!app.sidebar_state.has_card_update(card));
     assert!(
         !app.sidebar_state.has_card_update(alias_id),
-        "the other card of the conversation is read with it"
+        "the other card of the chat is read with it"
     );
 }
 

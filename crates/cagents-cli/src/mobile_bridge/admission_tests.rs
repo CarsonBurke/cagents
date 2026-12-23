@@ -105,9 +105,15 @@ impl Phone {
         let (end, ended) = mpsc::channel();
         let served = thread::spawn(move || {
             let mut input = BufReader::new(bridge_end);
-            serve(&socket, claim, None, &mut input, &outbox, move || {
-                end.send(()).unwrap()
-            })
+            serve(
+                &socket,
+                claim,
+                None,
+                &mut input,
+                &outbox,
+                Arc::default(),
+                move || end.send(()).unwrap(),
+            )
         });
         line.write_all(
             b"{\"type\":\"hello\",\"api_min\":1,\"api_max\":1,\
@@ -178,7 +184,10 @@ fn a_phone_is_served_what_the_person_allowed_until_the_daemon_ends_it() {
     let api::ServerLine::Welcome(welcome) = phone.told() else {
         panic!("expected a welcome");
     };
-    assert_eq!(welcome.withheld, [api::Feature::StartWork]);
+    assert_eq!(
+        welcome.withheld,
+        [api::Feature::StartWork, api::Feature::Publish]
+    );
     assert!(phone.ended.try_recv().is_err());
 
     drop(lease);
@@ -199,7 +208,10 @@ fn a_daemon_that_keeps_no_record_serves_a_line_as_it_did_but_never_a_named_phone
     let api::ServerLine::Welcome(welcome) = phone.told() else {
         panic!("expected a welcome");
     };
-    assert_eq!(welcome.withheld, [api::Feature::StartWork]);
+    assert_eq!(
+        welcome.withheld,
+        [api::Feature::StartWork, api::Feature::Publish]
+    );
     assert_eq!(phone.hangs_up(), Ok(()));
 
     let phone = Phone::connects(named());

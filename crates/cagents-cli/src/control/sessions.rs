@@ -1968,7 +1968,7 @@ pub(super) fn read_with(client: &mut ControlClient, scope: Scope) -> Result<Sess
         Reply::Context(context) => Ok(context.into_sessions()),
         _ => Err(AppError::new(
             "sessions",
-            "Unexpected reply from the daemon",
+            "Unexpected reply from the background service",
         )),
     }
 }
@@ -2005,14 +2005,14 @@ fn baseline_operation(listed: Selection, answerers: bool) -> Result<Operation, A
         Selection::Scope(scope) => Ok(Operation::SessionsWithPlacement(scope)),
         Selection::Channel(_) if answerers => Err(AppError::new(
             "unsupported",
-            "The running cagents daemon predates listing a channel's permission-answering sessions. Restart cagents to update it.",
+            "The running cagents background service predates listing a channel's permission-answering sessions. Restart cagents to update it.",
         )),
         Selection::Channel(channel) => Ok(Operation::Members(channel)),
     }
 }
 
 fn unexpected_reply() -> AppError {
-    AppError::new("sessions", "Unexpected reply from the daemon")
+    AppError::new("sessions", "Unexpected reply from the background service")
 }
 
 #[cfg(test)]

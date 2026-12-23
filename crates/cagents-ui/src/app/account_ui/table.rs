@@ -855,7 +855,7 @@ fn add_menu_note(claude: bool, codex: bool, antigravity: bool) -> String {
         (false, false) => {}
     }
     if antigravity {
-        note.push_str(" Each Antigravity account keeps its own conversations.");
+        note.push_str(" Each Antigravity account keeps its own chats.");
     }
     note
 }

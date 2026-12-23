@@ -233,7 +233,7 @@ fn refusal(error: ControlError) -> AppError {
 fn unexpected(reply: Reply) -> AppError {
     AppError::new(
         "protocol",
-        format!("The daemon answered a browser request with {reply:?}"),
+        format!("The background service answered a browser request with {reply:?}"),
     )
 }
 
@@ -382,10 +382,9 @@ mod tests {
             .expect_err("an older daemon refuses the connection");
         assert_eq!(error.kind, "daemon_incompatible");
         assert!(
-            error
-                .message
-                .starts_with("The running cagents daemon is older than this cagents command")
-                && error.message.contains("Restart cagents"),
+            error.message.starts_with(
+                "The running cagents background service is older than this cagents command"
+            ) && error.message.contains("Restart cagents"),
             "{}",
             error.message
         );

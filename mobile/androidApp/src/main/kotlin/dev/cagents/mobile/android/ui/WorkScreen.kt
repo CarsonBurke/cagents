@@ -43,7 +43,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -53,7 +55,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
+import dev.cagents.mobile.client.byNextStep
 import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.protocol.NextStepGroup
 import dev.cagents.mobile.protocol.PullRequestState
 import dev.cagents.mobile.protocol.ReviewState
 import dev.cagents.mobile.protocol.Work
@@ -63,7 +67,7 @@ import dev.cagents.mobile.protocol.WorkSize
 
 /**
  * Work in progress across the computer's projects, last touched first, each
- * by what it does and its facts: the pull requests, or one press away the
+ * by what it does and its facts: the pull requests, by what comes next for them, or one press away the
  * branches without one, which are many and seldom say whether they are
  * finished. What nothing has touched for a while folds into the last row. A
  * computer whose cagents doesn't list its work shows its agents' branches.
@@ -136,6 +140,8 @@ private fun WorkList(
     val only = project?.takeIf { chosen -> busy.size > 1 && busy.any { it.id == chosen } }
     val shown = remember(ofKind, only) { if (only == null) ofKind else ofKind.filter { it.project == only } }
     val (stale, fresh) = remember(shown) { shown.partition { it.stale } }
+    fun stateOf(item: WorkItem) = item.sessions.mapNotNull(states::get).minOrNull()
+    val steps = remember(fresh) { byNextStep(fresh) }
     // Each problem once, with whose it is unless it is every project's.
     val problems = remember(work, only) {
         val asked = work.projects.filter { only == null || it.id == only }
@@ -165,7 +171,7 @@ private fun WorkList(
             item,
             // Said only where the list mixes projects.
             projectName = names[item.project].takeIf { only == null && busy.size > 1 },
-            state = item.sessions.mapNotNull(states::get).minOrNull(),
+            state = stateOf(item),
             selected = selected == item.id,
             now = now,
             onOpen = onOpen,
@@ -227,7 +233,15 @@ private fun WorkList(
                     )
                 }
             }
-            rows(fresh)
+            // One group of what the computer says nothing of tells nothing apart.
+            if (branches || steps.keys.singleOrNull() == NextStepGroup.Unknown) {
+                rows(fresh)
+            } else {
+                steps.forEach { (group, items) ->
+                    item(key = "group/$group", contentType = "group") { GroupHeading(groupLabel(group), items.size, Modifier.animateItem()) }
+                    rows(items)
+                }
+            }
             if (stale.isNotEmpty()) {
                 item(key = "older", contentType = "older") {
                     OlderRow(stale.size, all = fresh.isEmpty(), open = older) { older = !older }
@@ -237,6 +251,34 @@ private fun WorkList(
         }
     }
 }
+
+/** The desktop's words for each. */
+internal fun groupLabel(group: NextStepGroup): String = when (group) {
+    NextStepGroup.NeedsYou -> "Needs you"
+    NextStepGroup.ReadyToMerge -> "Ready to merge"
+    NextStepGroup.UnderWay -> "Under way"
+    NextStepGroup.Unknown -> "Everything else"
+}
+
+@Composable
+private fun GroupHeading(label: String, count: Int, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth().clearOfSides().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp).semantics(mergeDescendants = true) { heading() }) {
+        Text(label, style = MaterialTheme.typography.titleSmall)
+        Spacer(Modifier.width(8.dp))
+        Text("$count", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/**
+ * Why the item stands where it does, where its facts don't say so. A computer
+ * that says no next step still says what became of the item's problems.
+ */
+internal fun WorkItem.stepText(): String? =
+    (if (nextStep != null) nextStep?.reason else sentBack?.text)?.replace("`", "")?.ifBlank { null }
+
+/** Whether [stepText] is about something the person has to do. */
+internal val WorkItem.stepNeedsYou: Boolean
+    get() = nextStep?.let { it.group == NextStepGroup.NeedsYou } ?: (sentBack?.needsYou == true)
 
 /** Where what nothing has touched for a while is folded. */
 @Composable
@@ -279,6 +321,7 @@ private fun WorkRow(
             item.title,
             workKind(item.pullRequest),
             state?.let { "agent: ${rowStateLabel(it)}" },
+            item.stepText(),
             item.summary,
             facts.joinToString(", ") { it.spoken },
             spokenAge(item.touchedAt, now)?.let { "last changed $it" },
@@ -320,6 +363,16 @@ private fun WorkRow(
             item.summary?.let {
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
+            item.stepText()?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (item.stepNeedsYou) LocalStatusColors.current.attention else colors.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
             if (facts.isNotEmpty()) {
                 Text(
                     factsText(facts),
@@ -344,7 +397,7 @@ internal data class WorkFact(val text: String, val tone: Tone = Tone.Quiet, val 
  */
 internal fun workFacts(item: WorkItem, project: String?): List<WorkFact> = buildList {
     val pullRequest = item.pullRequest
-    if (pullRequest != null) addAll(pullRequestFacts(pullRequest))
+    if (pullRequest != null) addAll(pullRequestFacts(pullRequest, item.nextStep?.group == NextStepGroup.ReadyToMerge))
     project?.takeIf { it.isNotBlank() }?.let { add(WorkFact(it)) }
     item.size?.let { size ->
         lineCounts(size)?.let { add(WorkFact(it, spoken = "${size.addedLines} lines added, ${size.removedLines} removed")) }
@@ -354,7 +407,8 @@ internal fun workFacts(item: WorkItem, project: String?): List<WorkFact> = build
     if (item.unpushed) add(WorkFact("Not all pushed"))
 }
 
-private fun pullRequestFacts(pullRequest: WorkPullRequest): List<WorkFact> = buildList {
+/** [ready] to merge, it also says which assurances it lacks: neither holds it back. */
+private fun pullRequestFacts(pullRequest: WorkPullRequest, ready: Boolean): List<WorkFact> = buildList {
     when (pullRequest.state) {
         PullRequestState.Merged -> {
             add(WorkFact("Merged"))
@@ -377,6 +431,10 @@ private fun pullRequestFacts(pullRequest: WorkPullRequest): List<WorkFact> = bui
         else if (checks.passed > 0) add(WorkFact("Checks passed", WorkFact.Tone.Success))
     }
     if (pullRequest.review == ReviewState.Approved) add(WorkFact("Approved", WorkFact.Tone.Success))
+    if (ready) {
+        if (pullRequest.review == null) add(WorkFact("Not reviewed"))
+        if (checks == null) add(WorkFact("No checks")) else if (checks.passed == 0) add(WorkFact("Checks skipped"))
+    }
 }
 
 /** "+14 −3", leaving out what is none; null when it changes no line. */

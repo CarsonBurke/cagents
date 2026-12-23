@@ -81,11 +81,16 @@ fn register_in(
     auth: &str,
     signature: &str,
 ) -> Result<(), api::Error> {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as u64);
     push::register(
-        keys, path, challenge, phone, endpoint, p256dh, auth, signature, now_ms,
+        keys,
+        path,
+        challenge,
+        phone,
+        endpoint,
+        p256dh,
+        auth,
+        signature,
+        super::now_unix_ms(),
     )
     .map_err(refused)
 }

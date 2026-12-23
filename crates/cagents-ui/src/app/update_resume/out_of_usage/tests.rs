@@ -75,16 +75,16 @@ fn resume_all_starts_what_was_long_out_of_usage_but_nothing_to_look_at_first() {
 
     let said = texts(&mut app.update_resume_banner(), BANNER);
     for heading in [
-        "The update stopped work in 1 conversation",
-        "1 conversation has had its usage back for over a day",
-        "Look at 1 conversation before you start it again",
+        "The update stopped work in 1 chat",
+        "1 chat has had its usage back for over a day",
+        "Look at 1 chat before you start it again",
     ] {
         assert!(said.iter().any(|text| text == heading), "{said:?}");
     }
     let names = buttons(&app);
     let count = |is: fn(&str) -> bool| names.iter().filter(|name| is(name)).count();
     assert_eq!(
-        count(|name| name == "Resume every conversation listed"),
+        count(|name| name == "Resume every chat listed"),
         1,
         "{names:?}"
     );

@@ -411,10 +411,7 @@ impl Cagents {
         let Some(handle) = runtime.reader().cloned() else {
             return runtime.tell_copy(
                 CopyKey::Failure(key),
-                Some(
-                    "Original diagnostic unavailable: reconnect this conversation before copying"
-                        .into(),
-                ),
+                Some("Original diagnostic unavailable: reconnect this chat before copying".into()),
             );
         };
         let request = FailureRequest {
@@ -524,7 +521,7 @@ impl Cagents {
         let Some(handle) = runtime.reader().cloned() else {
             return runtime.tell_copy(
                 key,
-                Some("Reconnect this conversation before copying all of this text.".into()),
+                Some("Reconnect this chat before copying all of this text.".into()),
             );
         };
         let request = Request {
@@ -847,10 +844,7 @@ mod tests {
             let runtime = app.chat_runtime_mut(target).unwrap();
             assert_eq!(copy_refusal(runtime), Some(chat::TEXT_COPY_CHANGED));
             assert!(!shows_copied(runtime));
-            assert!(
-                runtime.error.is_none(),
-                "a copy is not the conversation's failure"
-            );
+            assert!(runtime.error.is_none(), "a copy is not the chat's failure");
         }
     }
 

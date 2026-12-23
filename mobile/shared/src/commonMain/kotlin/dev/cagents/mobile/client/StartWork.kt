@@ -348,6 +348,10 @@ class WorkStarter(
 fun pairAgainToStartWork(computer: String): String =
     "To start agents from this phone, pair it again on ${computer.ifBlank { "the computer" }}."
 
+/** What a phone whose pairing doesn't allow it is told where it would commit or push. */
+fun pairAgainToPublish(computer: String): String =
+    "To commit and push from this phone, allow it from the phone menu in cagents on ${computer.ifBlank { "the computer" }}."
+
 /**
  * What went wrong with a start, for the person, on [computer]. [withheld]
  * says the computer withholds starting work from this phone, so its refusal

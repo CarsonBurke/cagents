@@ -130,7 +130,7 @@ impl Runtime {
         let revision = self.revision;
         let has_text = self.has_unsent_text();
         widget::column::with_children(vec![
-            design::body("Closed in another window. Your conversation and unsent draft are kept here. Copy the draft into another conversation, or discard its text. Attachments remain until you remove them.").into(),
+            design::body("Closed in another window. Your chat and unsent draft are kept here. Copy the draft into another chat, or discard its text. Attachments remain until you remove them.").into(),
             widget::flex_row(vec![
                 widget::button::custom(design::caption("Copy draft"))
                     .class(crate::ui_controls::control_style(false, None))

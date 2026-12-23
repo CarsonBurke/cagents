@@ -23,9 +23,7 @@ pub enum AutomationCommand {
         wait_seconds: u64,
     },
     /// Read an approval request this conversation proposed.
-    #[command(
-        after_help = "Requests are immutable, and only the proposing conversation can read one."
-    )]
+    #[command(after_help = "Requests are immutable, and only the proposing chat can read one.")]
     Proposal {
         #[arg(help = "The stable resource ID.")]
         id: Uuid,

@@ -33,6 +33,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Psychology
@@ -123,7 +124,13 @@ internal fun TranscriptItem(
     }
 }
 
-/** An image the agent looked at or the person sent: a tap opens it where the computer serves it. */
+/** A name that ends as a file's does, though not a picture's. */
+private val otherFile = Regex("""\.(?!(?:png|jpe?g|gif|webp|bmp|heic|avif|svg|tiff?)$)[a-z0-9]{1,8}$""", RegexOption.IGNORE_CASE)
+
+/** Whether an attachment is a file of another kind than a picture, which the computer names by its file name. */
+internal fun ItemBody.Image.isOtherFile(): Boolean = !available && otherFile.containsMatchIn(description)
+
+/** An image the agent looked at, or an image or a file the person sent: a tap opens it where the computer serves it. */
 @Composable
 private fun ImageRow(id: String, body: ItemBody.Image, onDetail: ((TranscriptDetail) -> Unit)?, hint: String?) {
     val open = onDetail?.takeIf { body.available }
@@ -135,7 +142,12 @@ private fun ImageRow(id: String, body: ItemBody.Image, onDetail: ((TranscriptDet
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Outlined.Image, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Icon(
+                if (body.isOtherFile()) Icons.Outlined.Description else Icons.Outlined.Image,
+                null,
+                Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Spacer(Modifier.width(10.dp))
             Text(
                 body.description.ifBlank { "Image" },

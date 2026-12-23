@@ -2366,26 +2366,24 @@ impl Runtime {
     /// Readiness for the updater's saved-pane gate; no provider is launched here.
     pub(in crate::app) fn restored_pane_ready(&self) -> Result<bool, String> {
         if self.is_draft() {
-            return Err("A hosted conversation became an unstarted draft".into());
+            return Err("A hosted chat became an unstarted draft".into());
         }
         if self.disconnected {
             return Err(self
                 .error
                 .clone()
-                .unwrap_or_else(|| "Conversation is disconnected".into()));
+                .unwrap_or_else(|| "Chat is disconnected".into()));
         }
-        let handle = self
-            .handle()
-            .ok_or("Conversation has no native attachment")?;
+        let handle = self.handle().ok_or("Chat has no native attachment")?;
         if !handle.is_connected() {
-            return Err("Conversation connection closed during recovery".into());
+            return Err("Chat connection closed during recovery".into());
         }
         let snapshot = handle.snapshot();
         if self.is_saved_history_snapshot(&snapshot) {
             return Ok(!snapshot.history_loading);
         }
         if snapshot.exited || snapshot.read_only_reason.is_some() {
-            return Err("Conversation cannot accept a message after recovery".into());
+            return Err("Chat cannot accept a message after recovery".into());
         }
         Ok(snapshot.ready && !snapshot.history_loading)
     }
@@ -3576,6 +3574,7 @@ impl Runtime {
             self.dismiss_image_viewer();
             self.deferred_hold = false;
             self.restore_find_disclosures();
+            self.find_navigation.whole.clear();
             self.find_matches.edit().clear();
             self.find_index = 0;
             self.switch_child_cache(selected.as_deref());
@@ -3774,6 +3773,12 @@ impl Runtime {
             None => Some(&*self.unfolded),
         };
         let is_parent = context.is_none();
+        // What the reader sees first: the rows around the place they asked
+        // for, or those their saved window showed.
+        let reading = is_parent
+            .then(|| self.landing_rows(snapshot))
+            .flatten()
+            .unwrap_or_else(|| self.scroll_memory.reading_rows(context.as_deref()));
         let mut dirty_parent_all =
             is_parent && self.cache_synced_stamp.get() != Some(self.cache.stamp());
         let mut dirty_parent_items: Vec<usize> = Vec::new();
@@ -3926,13 +3931,12 @@ impl Runtime {
         let start = resume.unwrap_or(0).min(items.len());
         let end = resume.map_or(items.len(), |_| start.saturating_add(128).min(items.len()));
         let mut stopped = false;
-        // Admit the rows a returning reader's saved window showed first, then
+        // Admit the rows the reader sees first ahead of the rest, those then
         // from the newest item back: the streaming answer and the rows a
         // reader at the latest edge sees come next, and admission that runs
         // out leaves the oldest history waiting. The cursor stores the
-        // newest-back position; the saved window's rows lead every pass, and
+        // newest-back position; the rows seen first lead every pass, and
         // are cheap to pass over once staged.
-        let reading = self.scroll_memory.reading_rows(context.as_deref());
         let returning: Vec<usize> = (0..items.len())
             .rev()
             .filter(|&index| reading.contains(&items[index].id))

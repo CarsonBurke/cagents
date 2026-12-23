@@ -275,7 +275,7 @@ impl Step {
                     .map_or_else(|| artifact.given_title(), |shown| shown.title.clone()),
             ),
             Kind::Act(act) => match act {
-                Act::Sessions => ("Listed", "live sessions".into()),
+                Act::Sessions => ("Listed", "live chats".into()),
                 Act::Whoami => ("Looked up", "this session".into()),
                 Act::Inbox { waits: false } => ("Checked", "the inbox".into()),
                 Act::Inbox { waits: true } => ("Waited for", "a message".into()),
@@ -805,9 +805,9 @@ fn recipient(
     };
     let phrase = |agents: &[String]| named(agents_phrase(agents, listed));
     match message.kind {
-        OutboundKind::Report => named("the conversation that started it".into()),
+        OutboundKind::Report => named("the chat that started it".into()),
         OutboundKind::Reply => named("a message".into()),
-        _ if message.to == "parent" => named("the session that started it".into()),
+        _ if message.to == "parent" => named("the chat that started it".into()),
         // A `cagents` recipient is a session ID, or a prefix of one.
         _ if reading.cli && is_identifier(&message.to) => Recipient {
             name: String::new(),
@@ -823,7 +823,7 @@ fn recipient(
             agents => phrase(agents),
         },
         _ if message.to == "*" => named("every teammate".into()),
-        _ if message.to.contains(':') => named("another session".into()),
+        _ if message.to.contains(':') => named("another chat".into()),
         _ if message.to.is_empty() => named("an agent".into()),
         _ => phrase(std::slice::from_ref(&message.to)),
     }
@@ -1352,7 +1352,7 @@ fn delivered(delivery: Delivery) -> &'static str {
     match delivery {
         Delivery::Queued => "Queued for its next step",
         Delivery::Resumed => "Resumed it with this message",
-        Delivery::Inbox => "Left in that session's inbox",
+        Delivery::Inbox => "Left in that chat's inbox",
         Delivery::Sent => "Sent",
     }
 }
@@ -1850,7 +1850,7 @@ impl Opens {
     fn label(&self) -> &'static str {
         match self {
             Self::Subagent(_) | Self::Agent(_) => "Open agent",
-            Self::Session(_) => "Open session",
+            Self::Session(_) => "Open chat",
         }
     }
 }
@@ -3614,9 +3614,9 @@ impl Runtime {
                     )),
                     None => rows.push(
                         design::caption(if item.content.status() == Some(ToolStatus::Running) {
-                            "The plan waits for your answer at the end of the conversation."
+                            "The plan waits for your answer at the end of the chat."
                         } else {
-                            "The plan wasn't kept with this conversation."
+                            "The plan wasn't kept with this chat."
                         })
                         .class(cosmic::theme::Text::Custom(design::muted_text))
                         .into(),

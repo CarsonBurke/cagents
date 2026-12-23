@@ -113,7 +113,7 @@ fn a_waiting_conversation_says_when_it_continues_and_what_can_change_that() {
                 ..own
             },
             NOW,
-            "This conversation’s account is out of usage. When it resets isn’t known",
+            "This chat’s account is out of usage. When it resets isn’t known",
             &["Try now", "Don’t continue"],
         ),
         (
@@ -125,7 +125,7 @@ fn a_waiting_conversation_says_when_it_continues_and_what_can_change_that() {
         (
             with(LimitWaitState::Ended),
             NOW,
-            "This conversation won’t continue by itself.",
+            "This chat won’t continue by itself.",
             &["Continue by itself again"],
         ),
         (
@@ -137,13 +137,13 @@ fn a_waiting_conversation_says_when_it_continues_and_what_can_change_that() {
         (
             with(LimitWaitState::Overdue),
             "2026-12-03T17:00:00Z",
-            "Usage came back yesterday at 15:30, so this conversation waits for you to start it.",
+            "Usage came back yesterday at 15:30, so this chat waits for you to start it.",
             &["Start now"],
         ),
         (
             with(LimitWaitState::Unsure),
             later,
-            "can’t tell whether this conversation was already asked to continue.",
+            "can’t tell whether this chat was already asked to continue.",
             &["Start now"],
         ),
     ] {
@@ -184,7 +184,7 @@ fn a_press_is_answered_before_an_older_question() {
     drop(app.ask_limit_wait(target));
     assert!(chat_runtime(&app, target.card).limit_wait.changing);
 
-    let refusal = "This conversation is going on already.";
+    let refusal = "This chat is going on already.";
     answer(&mut app, target, Err(refusal.into()));
     answer(&mut app, target, Ok(vec![waiting]));
     let (words, buttons) = notice(&app, target, NOW, 700.0).unwrap();

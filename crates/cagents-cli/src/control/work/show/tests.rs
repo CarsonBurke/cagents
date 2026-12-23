@@ -114,7 +114,7 @@ fn a_holder_says_what_a_message_to_it_would_meet() {
 
     let exited = text(&held_by(|holder| holder.state = Standing::Exited));
     assert!(
-        exited.ends_with("hint: `cagents transcript 1a2b3c4d` reads its holder's conversation"),
+        exited.ends_with("hint: `cagents transcript 1a2b3c4d` reads its holder's chat"),
         "{exited}"
     );
     for unreachable in [
@@ -125,7 +125,7 @@ fn a_holder_says_what_a_message_to_it_would_meet() {
     }
     assert_eq!(
         holder_context(&held_by(|holder| holder.moved_on = true)),
-        "holds it; has since started another conversation; \"Fix login\""
+        "holds it; has since started another chat; \"Fix login\""
     );
 }
 
@@ -170,7 +170,7 @@ https://github.com/acme/app/pull/7
 
 No session on this computer is known to have worked on it.
 
-The daemon is still reading what earlier sessions did, so someone may be missing.
+The background service is still reading what earlier sessions did, so someone may be missing.
 GitHub could not be read, so this may be out of date: could not resolve host"
     );
     let json = show_json(&unknown, NOW);
@@ -288,7 +288,7 @@ fn a_card_without_a_pull_request_is_named_by_its_branch_or_worktree() {
     };
     assert!(
         text(&card).starts_with(
-            "fix/login\nin progress, no pull request found, in /work/app/.worktrees/login\n\nSESSION"
+            "fix/login\nstarted, no pull request found, in /work/app/.worktrees/login\n\nSESSION"
         ),
         "{}",
         text(&card)
@@ -298,9 +298,8 @@ fn a_card_without_a_pull_request_is_named_by_its_branch_or_worktree() {
         ..card.clone()
     };
     assert!(
-        text(&detached).starts_with(
-            "/work/app/.worktrees/login\nin progress, no pull request found\n\nSESSION"
-        ),
+        text(&detached)
+            .starts_with("/work/app/.worktrees/login\nstarted, no pull request found\n\nSESSION"),
         "{}",
         text(&detached)
     );

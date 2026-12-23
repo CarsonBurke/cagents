@@ -4917,11 +4917,7 @@ pub(super) fn worktree_view(
             followed_by(icon);
         }
         if primary {
-            content = content.push(status_icon(
-                Icon::Home,
-                "Primary worktree",
-                BadgeTone::Neutral,
-            ));
+            content = content.push(status_icon(Icon::Home, "Main checkout", BadgeTone::Neutral));
             followed_by(icon);
         }
         if worktree.detached {

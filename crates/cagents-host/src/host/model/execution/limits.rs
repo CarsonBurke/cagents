@@ -42,6 +42,16 @@ const MOST_STOPS: u32 = 4;
 pub(crate) const NOT_CARRIED_ON: &str =
     "Stopped at a usage limit, and cagents could not carry it on";
 
+/// Cuts of one run closer together than this count as one trouble, such as
+/// work that takes the computer down with it.
+const CUT_AGAIN_WITHIN_MS: u64 = 24 * 60 * 60 * 1000;
+/// How many cuts in one trouble are carried on.
+const MOST_CUTS: u32 = 3;
+/// What a run says that was cut off and did not go on, followed by why where
+/// something kept it from going on.
+const CUT_OFF: &str = "The agent was cut off while it worked on this, so its last step may be incomplete. Inspect the conversation before sending more work";
+const CUT_NOT_CARRIED_ON: &str = "cagents could not carry it on";
+
 /// An accepted run `r` a usage limit stopped, for which nothing has decided
 /// yet how it goes on. Nothing dispatches it.
 pub(super) const HELD: &str = "r.state = 'accepted'
@@ -102,13 +112,64 @@ pub(in crate::host::model) fn downgrade(tx: &Transaction<'_>) -> Result<(), Stri
     .map_err(|error| error.to_string())
 }
 
-/// What a usage limit left of a run it stopped.
+/// A run can be cut off rather than stopped at a limit, unless it was asked to
+/// stop first, and an agent keeps the permission mode it had.
+pub(in crate::host::model) fn migrate_cuts(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "ALTER TABLE agent_run_limits ADD COLUMN cut INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE agent_policies ADD COLUMN permission_mode TEXT;
+         ALTER TABLE agent_runs ADD COLUMN stop_asked INTEGER NOT NULL DEFAULT 0;",
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// An older daemon would take a run that was cut off for one a limit stopped,
+/// so each still waiting ends as it was cut off.
+pub(in crate::host::model) fn downgrade_cuts(tx: &Transaction<'_>) -> Result<(), String> {
+    let now_ms = crate::chat::now_ms().unwrap_or(0);
+    let ended = tx
+        .execute(
+            &format!(
+                "UPDATE agent_runs AS r SET state = 'interrupted', revision = revision + 1,
+                     record = json_set(record,
+                         '$.state', 'Interrupted',
+                         '$.revision', revision + 1,
+                         '$.finished_ms', ?1,
+                         '$.result', (SELECT json(l.result) FROM agent_run_limits l
+                                      WHERE l.run = r.id))
+                 WHERE {AWAITS_CONTINUATION}
+                   AND EXISTS(SELECT 1 FROM agent_run_limits l WHERE l.run = r.id AND l.cut = 1)"
+            ),
+            [now_ms],
+        )
+        .map_err(|error| error.to_string())?;
+    if ended > 0 {
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    tx.execute_batch(
+        "DELETE FROM agent_run_update_resumptions
+             WHERE run IN (SELECT run FROM agent_run_limits WHERE cut = 1);
+         DELETE FROM agent_run_limits WHERE cut = 1;
+         ALTER TABLE agent_run_limits DROP COLUMN cut;
+         ALTER TABLE agent_policies DROP COLUMN permission_mode;
+         ALTER TABLE agent_runs DROP COLUMN stop_asked;",
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// What a usage limit, or being cut off, left of a run it stopped.
 pub(super) struct Stopped {
     stopped_ms: u64,
     stops: u32,
     result: ResultSummary,
     /// What carries the run on. `None` while it is held.
     prompt: Option<String>,
+    /// Whether it was cut off with its process, rather than at a limit.
+    cut: bool,
 }
 
 impl Stopped {
@@ -117,8 +178,22 @@ impl Stopped {
     /// it, so what `result` says of a cancelled prompt, that it was never
     /// sent, is true only of the one to carry it on and gives way to what
     /// stopped the run.
-    pub(super) fn end(self, state: State, result: ResultSummary) -> ResultSummary {
+    ///
+    /// One that was cut off and can't go on is left for a person to look at,
+    /// as nothing proves what it did.
+    pub(super) fn end(self, state: State, result: ResultSummary) -> (State, ResultSummary) {
         let mut ended = self.result;
+        if self.cut {
+            if state != State::Failed {
+                return (state, ended);
+            }
+            let reason = result.diagnostic.unwrap_or_default();
+            let reason = reason.trim().trim_end_matches('.');
+            if !reason.is_empty() {
+                ended.diagnostic = Some(format!("{CUT_OFF}. {CUT_NOT_CARRIED_ON}: {reason}"));
+            }
+            return (State::Interrupted, ended);
+        }
         if state == State::Failed && self.prompt.is_some() {
             let reason = result.diagnostic.unwrap_or_default();
             let reason = reason.trim().trim_end_matches('.');
@@ -128,7 +203,7 @@ impl Stopped {
                 format!("{NOT_CARRIED_ON}: {reason}")
             });
         }
-        ended
+        (state, ended)
     }
 }
 
@@ -136,7 +211,7 @@ impl Stopped {
 pub(super) fn stopped(db: &Connection, run: RunId) -> Result<Option<Stopped>, ExecutionError> {
     let row = db
         .query_row(
-            "SELECT stopped_ms, stops, result, prompt FROM agent_run_limits WHERE run = ?1",
+            "SELECT stopped_ms, stops, result, prompt, cut FROM agent_run_limits WHERE run = ?1",
             [run.to_string()],
             |row| {
                 Ok((
@@ -144,16 +219,18 @@ pub(super) fn stopped(db: &Connection, run: RunId) -> Result<Option<Stopped>, Ex
                     row.get::<_, u32>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, bool>(4)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(stopped_ms, stops, result, prompt)| {
+    row.map(|(stopped_ms, stops, result, prompt, cut)| {
         Ok(Stopped {
             stopped_ms,
             stops,
             result: decode(&result)?,
             prompt,
+            cut,
         })
     })
     .transpose()
@@ -207,7 +284,9 @@ pub(super) fn hold(
         return Ok(None);
     }
     let stops = match stopped(tx, run.id)? {
-        Some(last) if now_ms < last.stopped_ms.saturating_add(RECURS_WITHIN_MS) => last.stops + 1,
+        Some(last) if !last.cut && now_ms < last.stopped_ms.saturating_add(RECURS_WITHIN_MS) => {
+            last.stops + 1
+        }
         _ => 1,
     };
     if stops > MOST_STOPS {
@@ -233,6 +312,65 @@ pub(super) fn hold(
         ],
     )?;
     Ok(Some(run))
+}
+
+/// Takes `run`, whose turn ended with its process and no word of how, back to
+/// the head of its agent's queue, to go on once its conversation is open
+/// again. Its provider must have had its prompt, so that the conversation has
+/// the work. The agent is told that it was cut off and looks at what it had
+/// done first, so asking it again after another cut repeats nothing. `None`
+/// where the daemon doesn't decide what the agent does next, or it was cut off
+/// too often.
+pub(super) fn cut_off(
+    tx: &Transaction<'_>,
+    run: &Run,
+    now_ms: u64,
+) -> Result<Option<Run>, ExecutionError> {
+    if run.provider_key.is_none() || continuation_forgone(tx, run.id)? || stop_asked(tx, run.id)? {
+        return Ok(None);
+    }
+    let agent = read_agent(tx, run.agent)?;
+    let Some(HostedSession::Chat(session)) = &agent.session else {
+        return Ok(None);
+    };
+    if !may_go_on(tx, &agent)? {
+        return Ok(None);
+    }
+    let cuts = match stopped(tx, run.id)? {
+        Some(last) if last.cut && now_ms < last.stopped_ms.saturating_add(CUT_AGAIN_WITHIN_MS) => {
+            last.stops + 1
+        }
+        _ => 1,
+    };
+    if cuts > MOST_CUTS {
+        return Ok(None);
+    }
+    let run = take_back_in(tx, run.clone(), true)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO agent_run_limits(run, session, stopped_ms, stops, result, prompt, cut)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+        params![
+            run.id.to_string(),
+            session.id.to_string(),
+            now_ms,
+            cuts,
+            encode(&ResultSummary {
+                diagnostic: Some(format!("{CUT_OFF}.")),
+                ..Default::default()
+            })?,
+            crate::chat::CONTINUE_AFTER_CUT,
+        ],
+    )?;
+    Ok(Some(run))
+}
+
+/// Whether someone asked that `run` stop, which it had not when last heard of.
+fn stop_asked(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    Ok(db.query_row(
+        "SELECT stop_asked FROM agent_runs WHERE id = ?1",
+        [run.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 /// Whether the daemon decides what `agent` does next in its conversation.
@@ -390,6 +528,125 @@ impl Registry {
         Ok(true)
     }
 
+    /// Whether `run` was cut off with its process, and goes on from there.
+    pub(in crate::host) fn agent_run_was_cut_off(&self, run: RunId) -> Result<bool, String> {
+        Ok(stopped(&self.db, run)?.is_some_and(|stopped| stopped.cut))
+    }
+
+    /// Has every run under way go on with the next daemon, as this one is told
+    /// to end by the computer and takes the agents' processes with it. What
+    /// those still report is about the turn that was cut off. Returns how many
+    /// will.
+    pub(in crate::host) fn cut_off_agent_runs(&mut self, now_ms: u64) -> Result<usize, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let records = tx
+            .prepare(
+                "SELECT record FROM agent_runs r
+                 WHERE state IN ('running', 'waiting')
+                   AND NOT EXISTS(SELECT 1 FROM agent_run_update_suspensions u WHERE u.run = r.id)",
+            )
+            .map_err(|error| error.to_string())?
+            .query_map([], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        let mut cut = 0;
+        for record in records {
+            cut += usize::from(cut_off(&tx, &decode(&record)?, now_ms)?.is_some());
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(cut)
+    }
+
+    /// Someone asks the agent in `chat` to stop, or, where `asked` is false,
+    /// its provider refused to. What it does now doesn't go on by itself if
+    /// its process ends before it has stopped.
+    pub(in crate::host) fn ask_agent_to_stop(
+        &mut self,
+        chat: TerminalId,
+        asked: bool,
+    ) -> Result<(), String> {
+        self.db
+            .execute(
+                "UPDATE agent_runs SET stop_asked = ?2
+                 WHERE state IN ('running', 'waiting') AND stop_asked != ?2
+                   AND agent IN (SELECT id FROM agents WHERE session_id = ?1)",
+                params![chat.to_string(), asked],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Each agent in a turn, with its conversation and the permission mode
+    /// saved for it.
+    pub(in crate::host) fn working_agent_modes(
+        &self,
+    ) -> Result<Vec<(AgentId, TerminalId, Option<String>)>, String> {
+        let rows = self
+            .db
+            .prepare_cached(
+                "SELECT DISTINCT a.id, a.session_id, p.permission_mode
+                 FROM agent_runs r JOIN agents a ON a.id = r.agent
+                 LEFT JOIN agent_policies p ON p.agent = a.id
+                 WHERE r.state IN ('running', 'waiting') AND a.session_id IS NOT NULL",
+            )
+            .map_err(|error| error.to_string())?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        rows.into_iter()
+            .map(|(agent, chat, mode)| {
+                Ok((
+                    agent.parse().map_err(|_| "Invalid stored agent ID")?,
+                    chat.parse().map_err(|_| "Invalid stored session ID")?,
+                    mode,
+                ))
+            })
+            .collect()
+    }
+
+    /// The permission mode `agent` had when last at work, or that a person
+    /// chose for it since.
+    pub(in crate::host) fn agent_chosen_mode(
+        &self,
+        agent: AgentId,
+    ) -> Result<Option<String>, String> {
+        self.db
+            .query_row(
+                "SELECT permission_mode FROM agent_policies WHERE agent = ?1",
+                [agent.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Keeps `mode` as the one `agent` has, for a process that starts when
+    /// nothing else knows it.
+    pub(in crate::host) fn choose_agent_mode(
+        &mut self,
+        agent: AgentId,
+        mode: Option<&str>,
+    ) -> Result<(), String> {
+        self.db
+            .execute(
+                "INSERT INTO agent_policies(agent, permission_mode) VALUES (?1, ?2)
+                 ON CONFLICT(agent) DO UPDATE SET permission_mode = excluded.permission_mode",
+                params![agent.to_string(), mode],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
     /// The only process `run` goes on in, where it goes on past a usage limit.
     pub(in crate::host) fn held_run_goes_on_in(
         &self,
@@ -397,7 +654,7 @@ impl Registry {
     ) -> Result<Option<TerminalId>, String> {
         self.db
             .query_row(
-                "SELECT session FROM agent_run_limits WHERE run = ?1 AND prompt IS NOT NULL",
+                "SELECT session FROM agent_run_limits WHERE run = ?1 AND prompt IS NOT NULL AND cut = 0",
                 [run.to_string()],
                 |row| row.get::<_, String>(0),
             )
@@ -411,8 +668,8 @@ impl Registry {
             .transpose()
     }
 
-    /// What carries `run` on past the usage limit that stopped it, if one
-    /// did.
+    /// What carries `run` on past the usage limit that stopped it, or after it
+    /// was cut off, if either did.
     pub(in crate::host) fn held_run_prompt(&self, run: RunId) -> Result<Option<String>, String> {
         Ok(stopped(&self.db, run)?.and_then(|stopped| stopped.prompt))
     }

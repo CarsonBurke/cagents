@@ -213,6 +213,7 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"], optional = true }
 toml = { workspace = true, features = ["preserve_order"] }
 tungstenite = { workspace = true, features = ["handshake"], optional = true }
+unicode-casefold.workspace = true
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde", "v4"] }
 zstd = { workspace = true, optional = true }

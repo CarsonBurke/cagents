@@ -33,7 +33,7 @@ fn show(file: &Path, title: Option<&str>) -> Result<CommandOutput, AppError> {
     if authority.token().is_none() {
         return Err(AppError::new(
             "permission_denied",
-            "A page is shown in the conversation of the agent session that runs this command. Run it from a session in cagents.",
+            "A page is shown in the chat of the agent session that runs this command. Run it from a session in cagents.",
         ));
     }
     if !artifact::is_page_name(file) {
@@ -74,7 +74,7 @@ fn show(file: &Path, title: Option<&str>) -> Result<CommandOutput, AppError> {
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running cagents daemon predates pages in conversations. Restart cagents to update it.",
+                "The running cagents background service predates pages in chats. Restart cagents to update it.",
             )
         })?;
     Ok(CommandOutput {

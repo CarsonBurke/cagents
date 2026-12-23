@@ -78,7 +78,7 @@ pub enum AccountCommand {
     },
     /// List accounts with their plan and what is left of each.
     #[command(
-        after_help = "One row per active account, and the one your session runs on even if it is archived: its provider and name, default and current markers, plan, and the window that limits it most, with what is left and when it resets. Plans and allowances are the selected daemon's last reading; nothing is probed, so an account it has not read shows unknown. For every window, resets and extra usage, use account info.\n\nEvery --account, and account default, takes an account by its email or label as listed here, by the part of its email before @ (plan1 for plan1@example.com), after its provider where two providers share it (claude/plan1), or by its ID. A name that matches no account, or more than one, is refused with the accounts it could mean."
+        after_help = "One row per active account, and the one your session runs on even if it is archived: its provider and name, default and current markers, plan, and the window that limits it most, with what is left and when it resets. Plans and allowances are the selected background service's last reading; nothing is probed, so an account it has not read shows unknown. For every window, resets and extra usage, use account info.\n\nEvery --account, and account default, takes an account by its email or label as listed here, by the part of its email before @ (plan1 for plan1@example.com), after its provider where two providers share it (claude/plan1), or by its ID. A name that matches no account, or more than one, is refused with the accounts it could mean."
     )]
     List {
         /// Limit rows to claude, codex, agy, muse, or omp; never probe its CLI.
@@ -104,7 +104,7 @@ pub enum AccountCommand {
     Forecasts,
     /// Show each account's plan, usage windows, resets and extra usage in detail.
     #[command(
-        after_help = "Inside a cagents session, also shows the caller's context occupancy and account. Reads the selected daemon's last usage readings and probes no provider unless --refresh asks. For one line per account, use account list."
+        after_help = "Inside a cagents session, also shows the caller's context occupancy and account. Reads the selected background service's last usage readings and probes no provider unless --refresh asks. For one line per account, use account list."
     )]
     Info {
         /// Limit account rows to claude, codex, agy, muse, or omp.

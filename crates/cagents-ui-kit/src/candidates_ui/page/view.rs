@@ -224,9 +224,9 @@ impl Page {
             crate::interaction::tooltip(
                 link(name, self.gated(context, Action::OpenCreatingTurn)),
                 if author.transcript_item.is_some() {
-                    "Open the conversation at the turn that filed this"
+                    "Open the chat at the turn that filed this"
                 } else {
-                    "Open the conversation that filed this"
+                    "Open the chat that filed this"
                 },
             ),
         ];
@@ -244,7 +244,7 @@ impl Page {
         }
         parts.push(muted(age).into());
         if candidate.session_ended {
-            parts.push(muted("· its session has ended").into());
+            parts.push(muted("· its chat has ended").into());
         }
         parts
     }
@@ -616,7 +616,7 @@ impl Page {
                 let body = self.markdown_body(event.sequence, text);
                 let open: Element<'a, Action> = match session {
                     Some(session) => link(
-                        "Open conversation",
+                        "Open chat",
                         self.gated(context, Action::OpenSession(*session)),
                     ),
                     None => widget::Space::new().into(),
@@ -645,7 +645,7 @@ impl Page {
                     muted(match status {
                         SessionStatus::Pending => "was started for this",
                         SessionStatus::Running => "joined this candidate",
-                        SessionStatus::Ended => "worked on this; its session has ended",
+                        SessionStatus::Ended => "worked on this; its chat has ended",
                     })
                     .into(),
                 ];
@@ -723,7 +723,7 @@ impl Page {
             ),
             FeedbackDestination::NewSession { provider, .. } => match provider {
                 Some(provider) => format!("to a new {} session", provider.label()),
-                None => "to a new session".to_owned(),
+                None => "to a new chat".to_owned(),
             },
         };
         let body: Element<'a, Action> = match feedback {
@@ -760,11 +760,9 @@ impl Page {
                 };
                 (label.to_owned(), tone, None)
             }
-            FeedbackDelivery::Started { session, .. } => (
-                "Started a session".to_owned(),
-                design::success_color,
-                *session,
-            ),
+            FeedbackDelivery::Started { session, .. } => {
+                ("Started a chat".to_owned(), design::success_color, *session)
+            }
             FeedbackDelivery::Failed(reason) => (
                 format!("Not delivered: {reason}"),
                 design::warning_color,
@@ -821,7 +819,7 @@ impl Page {
             ));
             if matches!(destination, FeedbackDestination::Author) {
                 actions.push(link(
-                    "Send to a new session",
+                    "Send to a new chat",
                     self.gated(context, Action::Redirect(event.sequence)),
                 ));
             }
@@ -939,7 +937,7 @@ impl Page {
             // worktree can.
             if matches!(outgoing.destination, FeedbackDestination::Author) {
                 row.push(
-                    crate::ui_controls::button::primary("Send to a new session")
+                    crate::ui_controls::button::primary("Send to a new chat")
                         .on_press_maybe(self.gated(context, Action::SendElsewhere))
                         .into(),
                 );
@@ -973,7 +971,7 @@ impl Page {
         match destination {
             Destination::Author => super::super::author_name(candidate, &self.sessions)
                 .unwrap_or_else(|| "The authoring agent".to_owned()),
-            Destination::New(None) => "A new session".to_owned(),
+            Destination::New(None) => "A new chat".to_owned(),
             Destination::New(Some(provider)) => format!("A new {} session", provider.label()),
         }
     }
@@ -984,7 +982,7 @@ impl Page {
         match destination {
             Destination::Author => super::super::author_name(candidate, &self.sessions)
                 .unwrap_or_else(|| "the authoring agent".to_owned()),
-            Destination::New(None) => "a new session".to_owned(),
+            Destination::New(None) => "a new chat".to_owned(),
             Destination::New(Some(provider)) => format!("a new {} session", provider.label()),
         }
     }
@@ -1027,13 +1025,13 @@ impl Page {
             let mut items: Vec<Element<'a, Action>> = Vec::new();
             let author_reason = match &candidate.author {
                 None => Some("You filed this candidate; no agent did"),
-                Some(_) if candidate.session_ended => Some("Its session has ended"),
+                Some(_) if candidate.session_ended => Some("Its chat has ended"),
                 Some(_) => None,
             };
             let author = popover_choice(
                 Icon::Chat.handle(),
                 self.destination_label(candidate, Destination::Author),
-                author_reason.unwrap_or("The agent that filed it, in its own conversation"),
+                author_reason.unwrap_or("The agent that filed it, in its own chat"),
                 destination == Destination::Author,
                 Action::Destination(Destination::Author),
             );
@@ -1046,7 +1044,7 @@ impl Page {
             items.push(
                 popover_choice(
                     Icon::Plus.handle(),
-                    "A new session",
+                    "A new chat",
                     "In its worktree and channel, on a provider chosen for you",
                     destination == Destination::New(None),
                     Action::Destination(Destination::New(None)),

@@ -24,17 +24,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.BottomSheetDefaults
@@ -48,7 +46,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.SnackbarHost
@@ -80,7 +77,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -100,9 +96,9 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 
 /**
- * The conversations the computer's providers keep, the newest first, or what
- * the person searches for: one open on the computer opens on its tab, and any
- * other shows where it left off, to go on with.
+ * The conversations the computer's providers keep, the newest first: one open
+ * on the computer opens on its tab, and any other shows where it left off, to
+ * go on with. They are searched with everything else, from Projects.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -113,6 +109,8 @@ internal fun HistoryScreen(
     onBack: (() -> Unit)?,
     /** Opens a session on its tab. */
     onOpen: (session: String) -> Unit,
+    /** Goes on to search them. */
+    onSearch: () -> Unit,
     onSettings: () -> Unit,
 ) {
     val link by vm.link.collectAsStateWithLifecycle()
@@ -120,19 +118,17 @@ internal fun HistoryScreen(
     val computer = computerName(settings.name, link.host, settings.host).ifBlank { "your computer" }
     val search = vm.history
     val results by search.results.collectAsStateWithLifecycle()
-    var query by rememberSaveable { mutableStateOf("") }
     var project by rememberSaveable { mutableStateOf<String?>(null) }
     val projects = link.projects.orEmpty()
     // One closed since is no longer there to look in.
     val within = project?.takeIf { chosen -> projects.any { it.id == chosen } }
-    val wanted = HistoryQuery(query, within)
+    val wanted = HistoryQuery(project = within)
     // Coming back to the screen, or to the computer, looks again: what it lists may have been gone on with.
     LaunchedEffect(search, link.live) { if (link.live) search.ask(wanted, again = true) }
-    LaunchedEffect(search, wanted) { if (link.live) search.ask(wanted, typing = query.isNotBlank()) }
+    LaunchedEffect(search, wanted) { if (link.live) search.ask(wanted) }
 
     val agents by vm.agents.collectAsStateWithLifecycle()
     var chosen by rememberSaveable(stateSaver = ChosenSaver) { mutableStateOf<SavedConversation?>(null) }
-    val focus = LocalFocusManager.current
     val scope = rememberCoroutineScope()
     chosen?.let { kept ->
         SavedConversationSheet(
@@ -170,6 +166,10 @@ internal fun HistoryScreen(
                             )
                         }
                     },
+                    actions = {
+                        // Projects has nothing to search until one is open.
+                        if (projects.isNotEmpty()) IconButton(onClick = onSearch) { Icon(Icons.Outlined.Search, "Search conversations") }
+                    },
                 )
                 ConnectionBanner(
                     connection = link.connection,
@@ -182,26 +182,6 @@ internal fun HistoryScreen(
                     onReviewHostKey = vm::reviewHostKey,
                 )
                 Column(Modifier.clearOfSides()) {
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { query = it.take(MAX_QUERY) },
-                        placeholder = { Text("Search titles, prompts, replies, branches…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        leadingIcon = { Icon(Icons.Outlined.Search, null) },
-                        trailingIcon = if (query.isEmpty()) {
-                            null
-                        } else {
-                            ({ IconButton(onClick = { query = "" }) { Icon(Icons.Outlined.Close, "Clear search") } })
-                        },
-                        singleLine = true,
-                        shape = CircleShape,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                            .semantics { contentDescription = "Search conversations" }
-                            .escapeLeavesField(focus),
-                    )
                     if (projects.size > 1) {
                         Row(
                             Modifier.horizontalScroll(rememberScrollState()).selectableGroup().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -230,7 +210,7 @@ internal fun HistoryScreen(
             !link.live && results.answersAnother(wanted) -> EmptyState(
                 Icons.Outlined.History,
                 "Not connected",
-                "Your search runs once $computer is connected again.",
+                "These conversations are listed once $computer is connected again.",
                 Modifier.padding(padding),
             )
             results.conversations.isNotEmpty() -> Conversations(
@@ -239,20 +219,7 @@ internal fun HistoryScreen(
                 onAgain = { search.ask(wanted, again = true) },
                 explain = vm::explainHistory,
                 onChoose = { conversation ->
-                    focus.clearFocus()
-                    val open = conversation.session?.takeIf { agents?.tree?.placeOf(it) != null }
-                    if (open == null) {
-                        chosen = conversation
-                    } else {
-                        scope.launch {
-                            // The sheet shows a message that can't go along.
-                            if (vm.resumeMessages.staysBehind(conversation.id, open)) {
-                                chosen = conversation
-                            } else {
-                                onOpen(open)
-                            }
-                        }
-                    }
+                    scope.launch { vm.openFor(conversation)?.let(onOpen) ?: run { chosen = conversation } }
                 },
             )
             results.failure != null -> EmptyState(
@@ -267,16 +234,10 @@ internal fun HistoryScreen(
                 if (results.reading) {
                     EmptyState(Icons.Outlined.History, "Looking for conversations…", "$computer hasn't read them all yet.", Modifier.padding(padding))
                 }
-            results.answers!!.query.isBlank() -> EmptyState(
+            else -> EmptyState(
                 Icons.Outlined.History,
                 if (within == null) "No conversations yet" else "No conversations in ${projects.first { it.id == within }.name.ifBlank { "this project" }} yet",
                 "Conversations with your agents appear here once they have started.",
-                Modifier.padding(padding),
-            )
-            else -> EmptyState(
-                Icons.Outlined.History,
-                "No conversations match “${results.answers!!.query.trim()}”",
-                "Searched ${if (within == null) "the projects open on $computer" else "this project"}.",
                 Modifier.padding(padding),
             )
         }
@@ -287,9 +248,9 @@ internal fun HistoryScreen(
 private const val RECENT_MS = 2 * 60 * 1_000L
 
 /** The most characters looked for: a phrase, not a pasted page. */
-private const val MAX_QUERY = 200
+internal const val MAX_QUERY = 200
 
-private val ChosenSaver: Saver<SavedConversation?, String> = Saver(
+internal val ChosenSaver: Saver<SavedConversation?, String> = Saver(
     save = { chosen -> chosen?.let { Json.encodeToString(SavedConversation.serializer(), it) }.orEmpty() },
     restore = { text -> text.ifEmpty { null }?.let { Json.decodeFromString(SavedConversation.serializer(), it) } },
 )
@@ -307,12 +268,7 @@ private fun Conversations(
     val now = rememberNow()
     // Another question's answers start at the top; the same one's stay where they were read to, as on coming back.
     val list = rememberSaveable(results.answers, saver = LazyListState.Saver) { LazyListState() }
-    // Within a screen of the end, the next are asked for.
-    val latestMore by rememberUpdatedState(onMore)
-    LaunchedEffect(list, results.conversations.size, results.reading, results.searching) {
-        snapshotFlow { list.layoutInfo.run { (visibleItemsInfo.lastOrNull()?.index ?: 0) >= totalItemsCount - AHEAD } }
-            .collect { near -> if (near) latestMore() }
-    }
+    AskForMore(list, results, onMore)
     LazyColumn(
         state = list,
         contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
@@ -324,16 +280,29 @@ private fun Conversations(
         items(results.conversations, key = { it.id }, contentType = { "conversation" }) { conversation ->
             ConversationRow(conversation, showProject, now, onChoose)
         }
-        if (results.more && !results.reading) {
-            item(key = "more", contentType = "more") {
-                val failure = results.failure?.takeIf { results.failedMore }
-                if (failure != null) {
-                    HistoryProblem(explain(failure), onAgain)
-                } else {
-                    Box(Modifier.fillMaxWidth().heightIn(min = 56.dp), Alignment.Center) {
-                        if (results.searching) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                    }
-                }
+        if (results.more && !results.reading) moreConversations(results, explain, onAgain)
+    }
+}
+
+/** Asks for the next conversations once [list] shows within a screen of its end. */
+@Composable
+internal fun AskForMore(list: LazyListState, results: HistoryResults, onMore: () -> Unit) {
+    val latestMore by rememberUpdatedState(onMore)
+    LaunchedEffect(list, results.conversations.size, results.reading, results.searching) {
+        snapshotFlow { list.layoutInfo.run { (visibleItemsInfo.lastOrNull()?.index ?: 0) >= totalItemsCount - AHEAD } }
+            .collect { near -> if (near) latestMore() }
+    }
+}
+
+/** The end of a list with more to come: its next page on its way, or why that failed. */
+internal fun LazyListScope.moreConversations(results: HistoryResults, explain: (Exception) -> String, onAgain: () -> Unit) {
+    item(key = "more", contentType = "more") {
+        val failure = results.failure?.takeIf { results.failedMore }
+        if (failure != null) {
+            HistoryProblem(explain(failure), onAgain)
+        } else {
+            Box(Modifier.fillMaxWidth().heightIn(min = 56.dp), Alignment.Center) {
+                if (results.searching) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
             }
         }
     }
@@ -351,7 +320,7 @@ private fun titleOf(conversation: SavedConversation): String =
  * the search found it, or last.
  */
 @Composable
-private fun ConversationRow(conversation: SavedConversation, showProject: Boolean, now: Long, onChoose: (SavedConversation) -> Unit) {
+internal fun ConversationRow(conversation: SavedConversation, showProject: Boolean, now: Long, onChoose: (SavedConversation) -> Unit) {
     val title = titleOf(conversation)
     val project = conversation.project.takeIf { showProject && it.isNotBlank() }
     // One that is open opens there; whether it could go on without that is for when it has stopped.
@@ -437,7 +406,7 @@ private fun ConversationRow(conversation: SavedConversation, showProject: Boolea
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SavedConversationSheet(
+internal fun SavedConversationSheet(
     vm: MainViewModel,
     conversation: SavedConversation,
     computer: String,
@@ -495,6 +464,7 @@ private fun SavedConversationSheet(
                     Text(
                         listOfNotNull(
                             conversation.providerLabel,
+                            conversation.model,
                             conversation.project.ifBlank { null },
                             relativeAge(conversation.updatedAt, now),
                             conversation.messages.takeIf { it > 0 }?.let { if (it == 1) "1 message" else "$it messages" },
@@ -504,7 +474,14 @@ private fun SavedConversationSheet(
                         modifier = Modifier.weight(1f, fill = false),
                     )
                 }
-                conversation.worktree?.let { WorktreeChip(it) }
+                val worktree = conversation.worktree
+                if (worktree != null) {
+                    WorktreeChip(worktree)
+                } else {
+                    conversation.branch?.let {
+                        Text("On branch $it", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
                 conversation.passage?.let { Said("Found in", it) }
                 conversation.lastPrompt?.let { Said("Asked", it) }
                 conversation.lastReply?.let { Said("Replied", it) }
@@ -604,7 +581,7 @@ private fun Said(by: String, text: String) {
 }
 
 @Composable
-private fun GoOnButton(label: String, busyLabel: String, busy: Boolean, enabled: Boolean, onClick: () -> Unit) {
+internal fun GoOnButton(label: String, busyLabel: String, busy: Boolean, enabled: Boolean, onClick: () -> Unit) {
     Button(onClick = onClick, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 12.dp).heightIn(min = 48.dp)) {
         if (busy) {
             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = LocalContentColor.current)
@@ -616,7 +593,7 @@ private fun GoOnButton(label: String, busyLabel: String, busy: Boolean, enabled:
 
 /** What the sheet can't offer here, and where to go on instead. */
 @Composable
-private fun SheetNote(text: String) {
+internal fun SheetNote(text: String) {
     Text(
         text,
         style = MaterialTheme.typography.bodyMedium,
@@ -627,7 +604,7 @@ private fun SheetNote(text: String) {
 
 /** Why the last search failed, above what the one before found, or the next page did, below what was read. */
 @Composable
-private fun HistoryProblem(message: String, onAgain: () -> Unit) {
+internal fun HistoryProblem(message: String, onAgain: () -> Unit) {
     Surface(
         color = MaterialTheme.colorScheme.errorContainer,
         contentColor = MaterialTheme.colorScheme.onErrorContainer,

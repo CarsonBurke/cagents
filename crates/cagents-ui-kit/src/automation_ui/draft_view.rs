@@ -9,7 +9,7 @@ pub(super) fn decision_row<'a>(
     session: Option<String>,
     calendar: &Calendar,
 ) -> Element<'a, Action> {
-    let mut caption = session.unwrap_or_else(|| "A session not open here".into());
+    let mut caption = session.unwrap_or_else(|| "A chat not open here".into());
     let reason = (!decision.reason.is_empty() && decision.outcome != Outcome::Superseded)
         .then(|| decision.reason.clone());
     if let Some(reason) = &reason {
@@ -304,7 +304,7 @@ impl Draft {
                     Field::Permission,
                 ),
                 crate::design::caption(format!(
-                    "The name of one of {}'s permission modes.",
+                    "The name of one of {}'s permissions.",
                     provider(self.provider).label()
                 ))
                 .into(),

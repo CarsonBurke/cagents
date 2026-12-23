@@ -1453,6 +1453,32 @@ impl LocalHandle {
     ) -> Result<Option<super::super::FileChangeReply>, String> {
         self.0.cache_reader.file_query(command)
     }
+    /// Finds text in the cached conversation, off the actor and its store.
+    /// A search that comes to the oldest cached item has the provider's
+    /// earlier pages read for the next one.
+    pub(crate) fn find(
+        &self,
+        request: &crate::chat::find::Request,
+    ) -> Result<crate::chat::find::Found, String> {
+        use crate::chat::find::{Earlier, Start};
+        let store = || self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        let had_earlier = store().has_provider_earlier();
+        let mut found = self.0.cache_reader.find(request)?;
+        if found.done && !matches!(request.from, Start::After(_)) {
+            let live = !self.0.history_only
+                && !self.0.completed.load(Ordering::Acquire)
+                && !self.0.stop.load(Ordering::Acquire);
+            found.earlier = store().earlier_for_find(live, request.retry);
+            // The last of them may have arrived behind this search.
+            if had_earlier && found.earlier == Earlier::None {
+                found.earlier = Earlier::Loading;
+            }
+            if found.earlier == Earlier::Loading {
+                self.wake();
+            }
+        }
+        Ok(found)
+    }
     /// A diagnostic backing may need to clear itself on failure. Its
     /// caller must let that read run with the owning store.
     pub(super) fn read_text_copy(

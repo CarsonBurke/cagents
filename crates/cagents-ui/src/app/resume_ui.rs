@@ -714,7 +714,7 @@ pub(super) fn focus_id() -> widget::Id {
 /// Why `session` cannot resume: the folder it ran in is gone.
 fn missing_directory(session: &chat::Session) -> String {
     format!(
-        "This conversation ran in {}, which no longer exists. Restore that folder to resume it.",
+        "This chat ran in {}, which no longer exists. Restore that folder to resume it.",
         session.launch.recipe.working_directory.display()
     )
 }
@@ -1512,7 +1512,7 @@ impl Cagents {
                 );
             });
         if let Err(error) = spawned {
-            self.resume_ui.error = Some(format!("Could not look for conversations: {error}"));
+            self.resume_ui.error = Some(format!("Could not look for chats: {error}"));
         }
         // The end is marked whatever ends it, so a listing never waits on
         // an indexer that is gone.
@@ -1695,7 +1695,7 @@ impl Cagents {
         state.loading = false;
         if check.device.as_ref() != crate::device::selected() {
             self.resume_error(
-                "The selected device changed before this conversation opened. Choose it again.",
+                "The selected device changed before this chat opened. Choose it again.",
             );
             return Task::none();
         }
@@ -1731,7 +1731,7 @@ impl Cagents {
             return Task::none();
         };
         let Some(entry) = self.resume_row_entry(row) else {
-            self.resume_error("This conversation can no longer be resumed.");
+            self.resume_error("This chat can no longer be resumed.");
             return Task::none();
         };
         let read_history = entry.session.launch.reads_history_once_gone()
@@ -1898,7 +1898,7 @@ impl Cagents {
         if !self.resume_completion_current(&operation) {
             return;
         }
-        const CHANGED: &str = "The workspace changed. Try reopening the conversation again.";
+        const CHANGED: &str = "The workspace changed. Try reopening the chat again.";
         match operation {
             ResumeOperation::QueuedDraft(_) | ResumeOperation::Channel(_) => {
                 self.resume_ui.queued_draft_check = None;
@@ -2114,11 +2114,9 @@ impl Cagents {
                     .await
                     .unwrap_or_else(|error| {
                         tracing::warn!(%error, "asking the device's agent stopped");
-                        Err(
-                            "The device's agents weren't asked for their conversations. Open \
+                        Err("The device's agents weren't asked for their chats. Open \
                              Resume again."
-                                .to_owned(),
-                        )
+                            .to_owned())
                     });
                     let listened = match answer {
                         Ok(agent) => Listened {
@@ -2357,13 +2355,13 @@ impl Cagents {
                 let agent = account.provider.label();
                 Some(match listing.error? {
                     Unlisted::SignedOut => {
-                        format!("Sign in to {agent} to list its conversations here.")
+                        format!("Sign in to {agent} to list its chats here.")
                     }
                     Unlisted::Failed if listing.conversations.is_empty() => {
-                        format!("{agent} did not list its conversations. Open this again to retry.")
+                        format!("{agent} did not list its chats. Open this again to retry.")
                     }
                     Unlisted::Failed => format!(
-                        "{agent} did not list its conversations, so these are the ones it listed before."
+                        "{agent} did not list its chats, so these are the ones it listed before."
                     ),
                 })
             })
@@ -2371,7 +2369,10 @@ impl Cagents {
                 // An unreachable device is said once, not once per agent,
                 // nor again beside the listing's own failure.
                 if !lines.contains(&line)
-                    && !state.error.as_ref().is_some_and(|error| error.contains(&line))
+                    && !state
+                        .error
+                        .as_ref()
+                        .is_some_and(|error| error.contains(&line))
                 {
                     lines.push(line);
                 }
@@ -2750,7 +2751,7 @@ impl Cagents {
         if !self.resume_ui.loading {
             return false;
         }
-        let error = "A conversation is already opening. Wait for it to open, then try again.";
+        let error = "A chat is already opening. Wait for it to open, then try again.";
         self.resume_error(error);
         if self.resume_ui.open {
             // The first request can close the picker before its error is drawn.
@@ -2872,7 +2873,7 @@ impl Cagents {
         // conversation open elsewhere.
         let returned = self.returned_close_is_hidden(entry.card);
         if entry.open && !local_pending && !returned {
-            self.resume_error("This conversation is open outside this window. Return to its original window before resuming.");
+            self.resume_error("This chat is open outside this window. Return to its original window before resuming.");
             return Task::none();
         }
         if let Some(task) = self.defer_retiring_conversation(&entry, read_history) {
@@ -3152,9 +3153,7 @@ impl Cagents {
                 let ready = crate::terminal::connect_ready_daemon_for_explicit_action()
                     .map_err(|error| error.to_string())?;
                 if ready.socket.as_path() != socket {
-                    return Err(
-                        "The selected service changed while reopening this conversation".into(),
-                    );
+                    return Err("The selected service changed while reopening this chat".into());
                 }
                 Ok(ready.client)
             },
@@ -3458,7 +3457,7 @@ impl Cagents {
             Ok(Some(_)) => {
                 return self.fail_reopening(
                     card,
-                    "The service did not prepare this exact saved conversation. Its original identity was retained.",
+                    "The service did not prepare this exact saved chat. Its original identity was retained.",
                 );
             }
             Ok(None) => {
@@ -3498,7 +3497,7 @@ impl Cagents {
             {
                 return self.fail_reopening(
                     card,
-                    "Close the terminal or switch it to native chat, then retry to recover the queued messages.",
+                    "Close the terminal or switch it to chat, then retry to recover the queued messages.",
                 );
             }
             return self.supersede_reopening(card, existing, opened);
@@ -3827,9 +3826,7 @@ impl Cagents {
         }
         if !same_home {
             self.resume_ui.loading = false;
-            self.resume_error(
-                "The channel changed while reopening. Select the conversation again.",
-            );
+            self.resume_error("The channel changed while reopening. Select the chat again.");
             return Task::none();
         }
         self.complete_resume(ResumeCompletion::Channel(
@@ -3889,7 +3886,7 @@ impl Cagents {
             // The refusal's own notice stands, with its details and severity;
             // the picker, if open, shows its message too.
             Some(message) => self.resume_ui.error = Some(message),
-            None => self.resume_error("Could not open this conversation's workspace."),
+            None => self.resume_error("Could not open this chat's workspace."),
         }
     }
 

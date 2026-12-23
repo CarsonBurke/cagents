@@ -11,7 +11,7 @@
 //! The bridge acts for the person, like the CLI in their own terminal, and
 //! refuses to run in an agent's shell. The API can watch sessions, notices
 //! and conversations, and read their saved output, patches and images. It
-//! can send messages and image attachments, interrupt turns and answer
+//! can send messages with images and files, interrupt turns and answer
 //! requests.
 //!
 //! What the phone may do is what the person allowed it, which the daemon
@@ -26,13 +26,16 @@ mod account_view;
 mod board;
 mod conversation;
 mod details;
+mod files;
 mod history;
 mod overview;
 mod presence;
+mod publish;
 mod push;
 mod terminal;
 mod terminal_history;
 mod translate;
+mod usage;
 mod work;
 
 use std::{
@@ -69,6 +72,10 @@ const MAX_FRESH_READS: usize = 2;
 /// at once: enough to open files while a page is still being read.
 const MAX_BOARD_READS: usize = 4;
 
+/// How many reads of accounts, and of how conversations that ran out of
+/// usage go on, one phone may have under way at once.
+const MAX_USAGE_READS: usize = 4;
+
 /// How many lines may wait for the phone before conversations stop reading
 /// new publications. A slow link then gets fewer, larger updates rather than
 /// a growing queue: each conversation sends what changed since what the
@@ -86,12 +93,15 @@ pub struct Scope {
     /// It may start work: create worktrees and channels and start agents in
     /// open projects.
     pub start_work: bool,
+    /// It may commit, push and open pull requests.
+    pub publish: bool,
 }
 
 impl From<Allowed> for Scope {
     fn from(allowed: Allowed) -> Self {
         Self {
             start_work: allowed.allows(Ability::StartWork),
+            publish: allowed.allows(Ability::Publish),
         }
     }
 }
@@ -100,9 +110,10 @@ impl Scope {
     /// Refuses a call the person hasn't allowed this phone. Every call passes here
     /// before anything is asked of the daemon.
     fn admit(self, call: &api::Call) -> Result<(), api::Error> {
-        let allowed = match call.access() {
-            api::Access::Read | api::Access::Attend | api::Access::Direct => true,
-            api::Access::StartWork => self.start_work,
+        let (allowed, what) = match call.access() {
+            api::Access::Read | api::Access::Attend | api::Access::Direct => return Ok(()),
+            api::Access::StartWork => (self.start_work, "start work"),
+            api::Access::Publish => (self.publish, "commit, push or open pull requests"),
         };
         if allowed {
             return Ok(());
@@ -110,19 +121,22 @@ impl Scope {
         Err(api::Error {
             open_url: None,
             code: api::ErrorCode::NotAllowed,
-            message: "This phone isn't allowed to start work on this computer. Allow it \
-                      from the phone menu in cagents there."
-                .into(),
+            message: format!(
+                "This phone isn't allowed to {what} on this computer. Allow it from the phone \
+                 menu in cagents there."
+            ),
         })
     }
 
     /// The features [`FEATURES`] lists that this pairing doesn't allow.
     fn withheld(self) -> Vec<api::Feature> {
-        if self.start_work {
-            Vec::new()
-        } else {
-            vec![api::Feature::StartWork]
-        }
+        [
+            (self.start_work, api::Feature::StartWork),
+            (self.publish, api::Feature::Publish),
+        ]
+        .into_iter()
+        .filter_map(|(allowed, feature)| (!allowed).then_some(feature))
+        .collect()
     }
 }
 
@@ -143,7 +157,7 @@ fn admitted(socket: &Path, claim: Claim) -> Result<(Scope, Option<ControlClient>
     };
     let mut lease = ControlClient::connect(socket).map_err(|error| {
         Unserved::Lost(format!(
-            "Could not reach the computer's cagents daemon: {error}"
+            "Could not reach the computer's cagents background service: {error}"
         ))
     })?;
     let request = access::Request::Connect {
@@ -156,7 +170,7 @@ fn admitted(socket: &Path, claim: Claim) -> Result<(Scope, Option<ControlClient>
             "The computer's cagents is still running an older version. Restart it there.".into(),
         )),
         (Some(_), _) => Err(Unserved::Lost(
-            "The computer's cagents daemon gave an unexpected answer.".into(),
+            "The computer's cagents background service gave an unexpected answer.".into(),
         )),
     }
 }
@@ -166,22 +180,35 @@ fn admitted(socket: &Path, claim: Claim) -> Result<(Scope, Option<ControlClient>
 pub fn serve_bridge(claim: Claim) -> io::Result<()> {
     let socket = cagents::device::bridge_socket()?;
     let (outbox, lines) = Outbox::new();
+    let files = Arc::new(files::Ledger::default());
+    let unsent = files.clone();
     let writer = thread::Builder::new()
         .name("mobile-write".into())
         .spawn(move || {
             write_lines(lines, io::stdout().lock());
+            unsent.close();
             // Whatever ended the writing ends the bridge, including threads
             // still blocked on the daemon or on standard input.
             std::process::exit(0)
         })?;
     let mut input = io::stdin().lock();
     // A phone that stopped reading would otherwise keep a bridge that ended.
-    let end = || {
+    let unsent = files.clone();
+    let end = move || {
+        unsent.close();
         thread::sleep(CLOSING);
         std::process::exit(0)
     };
     let ssh = std::env::var("SSH_CONNECTION").ok();
-    match serve(&socket, claim, ssh.as_deref(), &mut input, &outbox, end) {
+    match serve(
+        &socket,
+        claim,
+        ssh.as_deref(),
+        &mut input,
+        &outbox,
+        files,
+        end,
+    ) {
         Ok(()) => outbox.exit(),
         Err(message) => outbox.close(message),
     }
@@ -193,13 +220,15 @@ pub fn serve_bridge(claim: Claim) -> io::Result<()> {
 
 /// The phone's side of the session: negotiate, then answer each request.
 /// Returns the reason the bridge stops, when the phone isn't what ended it.
-/// `ssh` is sshd's own account of the connection. `end` runs once what the phone may do has changed and it was told so.
+/// `ssh` is sshd's own account of the connection, and `files` holds what the
+/// phone sends to go with a message. `end` runs once what the phone may do has changed and it was told so.
 fn serve(
     socket: &Path,
     claim: Claim,
     ssh: Option<&str>,
     input: &mut impl BufRead,
     outbox: &Outbox,
+    files: Arc<files::Ledger>,
     end: impl FnOnce() + Send + 'static,
 ) -> Result<(), String> {
     let Some(hello) = read_hello(input, outbox)? else {
@@ -246,8 +275,9 @@ fn serve(
             })
             .map_err(|error| format!("Could not watch the phone's connection: {error}"))?;
     }
-    let mut control = ControlClient::connect(socket)
-        .map_err(|error| format!("Could not reach the computer's cagents daemon: {error}"))?;
+    let mut control = ControlClient::connect(socket).map_err(|error| {
+        format!("Could not reach the computer's cagents background service: {error}")
+    })?;
     if let Some(endpoints) = ssh.and_then(ssh_endpoints) {
         control
             .register_mobile_bridge(endpoints)
@@ -261,6 +291,7 @@ fn serve(
         Daemon::of(&control),
     )));
     let mut bridge = Bridge::new(socket.to_owned(), scope, control, outbox.clone(), offer);
+    bridge.files = files::Files::new(files);
     loop {
         let line = match read_line(input) {
             Ok(Some(line)) => line,
@@ -330,6 +361,8 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::TerminalHistory,
     api::Feature::StartChoices,
     api::Feature::Work,
+    api::Feature::Publish,
+    api::Feature::Usage,
 ];
 
 /// How long the computer waits to take an answer given outside its
@@ -400,6 +433,10 @@ struct Daemon {
     answers_pending: bool,
     /// It searches conversations' histories and goes on with one.
     continues_saved: bool,
+    /// It says how conversations that ran out of usage go on.
+    limit_waits: bool,
+    /// It stores files sent to it in parts.
+    stages_files: bool,
 }
 
 impl Daemon {
@@ -407,14 +444,17 @@ impl Daemon {
         Self {
             answers_pending: control.answers_pending(),
             continues_saved: control.continues_saved_conversations(),
+            limit_waits: control.tells_limit_waits(),
+            stages_files: control.stages_files(),
         }
     }
 }
 
 /// The welcome, offering [`api::Feature::PushWake`] only with this
 /// computer's VAPID key to name, without which a phone couldn't subscribe,
-/// and [`api::Feature::AnswerUnwatched`] and [`api::Feature::History`] only
-/// when the daemon serves them. What `scope` doesn't allow is withheld.
+/// and [`api::Feature::AnswerUnwatched`], [`api::Feature::History`],
+/// [`api::Feature::LimitWaits`] and [`api::Feature::AttachFiles`] only when
+/// the daemon serves them. What `scope` doesn't allow is withheld.
 fn welcome(
     api_version: u32,
     scope: Scope,
@@ -429,6 +469,12 @@ fn welcome(
     }
     if daemon.continues_saved {
         features.push(api::Feature::History);
+    }
+    if daemon.limit_waits {
+        features.push(api::Feature::LimitWaits);
+    }
+    if daemon.stages_files {
+        features.push(api::Feature::AttachFiles);
     }
     if push.is_some() {
         features.push(api::Feature::PushWake);
@@ -727,6 +773,8 @@ struct Bridge {
     conversations: Conversations,
     next_watch: u64,
     upload_slot: Arc<()>,
+    /// The files staged for a message.
+    files: files::Files,
     /// Held while an unwatched answer is being given.
     answer_slot: Arc<()>,
     /// What the phone's pairing allows.
@@ -745,6 +793,13 @@ struct Bridge {
     fresh_slots: Arc<()>,
     /// Held by each read of a branch or pull request.
     board_slots: Arc<()>,
+    /// Held by a commit, a push or a new pull request: one at a time, so that
+    /// none is judged against what another is changing.
+    publish_slot: Arc<()>,
+    /// Held by each read of accounts, or of how a conversation goes on.
+    usage_slots: Arc<()>,
+    /// Held while a conversation is told how to go on.
+    limit_slot: Arc<()>,
     searches: Arc<Mutex<Searches>>,
     /// The person's settings, read for each start.
     settings: work::LoadSettings,
@@ -770,7 +825,7 @@ impl Welcomed {
         if control.proof() != &self.proof {
             return Err(work::error(
                 api::ErrorCode::Unavailable,
-                "The computer's cagents daemon was replaced.",
+                "The computer's cagents background service was replaced.",
             ));
         }
         Ok(control)
@@ -809,12 +864,16 @@ impl Bridge {
             conversations: Arc::default(),
             next_watch: 0,
             upload_slot: Arc::new(()),
+            files: files::Files::default(),
             answer_slot: Arc::new(()),
             work_slot: Arc::new(()),
             resume_slot: Arc::new(()),
             options_slots: Arc::new(()),
             fresh_slots: Arc::new(()),
             board_slots: Arc::new(()),
+            publish_slot: Arc::new(()),
+            usage_slots: Arc::new(()),
+            limit_slot: Arc::new(()),
             searches: Arc::default(),
             settings: work::installation_settings(),
             detail: Arc::default(),
@@ -948,6 +1007,41 @@ impl Bridge {
                     move |control, _| request.run(control),
                 )
             }
+            call @ (api::Call::ReadWorkNext { .. }
+            | api::Call::CommitWork { .. }
+            | api::Call::PushWork { .. }
+            | api::Call::OpenPullRequest { .. }) => {
+                let request = publish::Request::of(call).expect("a step of work");
+                let slot = if request.changes() {
+                    Slot::take(
+                        &self.publish_slot,
+                        1,
+                        "The computer is still committing or pushing other work; try again \
+                         shortly.",
+                    )
+                } else {
+                    Slot::take(
+                        &self.board_slots,
+                        MAX_BOARD_READS,
+                        "The computer is still reading other work; try again shortly.",
+                    )
+                }?;
+                let daemon = self.welcomed();
+                self.apart(id, "mobile-publish", slot, move |control, _| {
+                    let opens = request.opens_pull_request();
+                    let done = request.run(control)?;
+                    if opens {
+                        // The daemon sees commits and pushes by itself, but
+                        // asks GitHub only now and then.
+                        thread::spawn(move || {
+                            if let Ok(mut control) = daemon.connect() {
+                                board::refresh(&mut control);
+                            }
+                        });
+                    }
+                    Ok(done)
+                })
+            }
             api::Call::AcknowledgeNotification { id: notice } => {
                 let notice = uuid::Uuid::parse_str(&notice)
                     .map_err(|_| Failure::Refused(not_found("No such notice.")))?;
@@ -999,9 +1093,8 @@ impl Bridge {
                 session,
                 checkpoint,
             } => {
-                let checkpoint = uuid::Uuid::parse_str(&checkpoint).map_err(|_| {
-                    Failure::Refused(bad_request("Invalid conversation read checkpoint."))
-                })?;
+                let checkpoint = uuid::Uuid::parse_str(&checkpoint)
+                    .map_err(|_| Failure::Refused(bad_request("Invalid chat read checkpoint.")))?;
                 self.to_conversation(&session, conversation::Command::Read { id, checkpoint })
             }
             api::Call::LoadEarlier { session } => {
@@ -1029,11 +1122,12 @@ impl Bridge {
                 name,
                 png_base64,
                 mode,
-            } => self.send_images(
+            } => self.send_attached(
                 id,
                 session,
                 text,
                 vec![api::ImageUpload { name, png_base64 }],
+                files::Taken::default(),
                 mode,
             ),
             api::Call::SendImages {
@@ -1041,7 +1135,28 @@ impl Bridge {
                 text,
                 images,
                 mode,
-            } => self.send_images(id, session, text, images, mode),
+            } => self.send_attached(id, session, text, images, files::Taken::default(), mode),
+            api::Call::StageFile(part) => {
+                let daemon = self.welcomed();
+                self.files
+                    .stage(id, part, daemon, &self.outbox)
+                    .map_err(Failure::Refused)?;
+                Ok(Answered::Later)
+            }
+            api::Call::DiscardFiles { uploads } => {
+                self.files.discard(&uploads).map_err(Failure::Refused)?;
+                Ok(Answered::Now)
+            }
+            api::Call::SendFiles {
+                session,
+                text,
+                images,
+                files,
+                mode,
+            } => {
+                let files = self.files.take(&files).map_err(Failure::Refused)?;
+                self.send_attached(id, session, text, images, files, mode)
+            }
             api::Call::Send {
                 session,
                 text,
@@ -1130,6 +1245,30 @@ impl Bridge {
                     self.start_work(id, request)
                 }
             }
+            api::Call::ReadAccounts {} => {
+                self.apart(id, "mobile-usage", self.usage_slot()?, |control, _| {
+                    usage::read(control)
+                })
+            }
+            api::Call::ReadLimitWait { session } => {
+                let session = parse_session(&session)?;
+                let named = self.scope.start_work;
+                self.apart(id, "mobile-usage", self.usage_slot()?, move |control, _| {
+                    usage::read_wait(control, session, named)
+                })
+            }
+            api::Call::ChangeLimitWait { session, change } => {
+                let session = parse_session(&session)?;
+                let change = usage::change(change).map_err(Failure::Refused)?;
+                let slot = Slot::take(
+                    &self.limit_slot,
+                    1,
+                    "Another conversation is still being asked to go on; try again shortly.",
+                )?;
+                self.apart(id, "mobile-limit", slot, move |control, _| {
+                    usage::change_wait(control, session, change)
+                })
+            }
             api::Call::ListCommands {} | api::Call::RunCommand { .. } => {
                 Err(Failure::Refused(api::Error {
                     open_url: None,
@@ -1184,7 +1323,7 @@ impl Bridge {
             Failure::Refused(api::Error {
                 open_url: None,
                 code: api::ErrorCode::Unavailable,
-                message: format!("Could not follow the conversation: {error}"),
+                message: format!("Could not follow the chat: {error}"),
             })
         })?;
         watching.insert(session, (generation, watch));
@@ -1217,14 +1356,15 @@ impl Bridge {
         self.to_conversation(session, conversation::Command::Chat { id, command })
     }
 
-    /// Send a message with `images` to a watched conversation, which stores
-    /// them and answers; see [`details::upload`].
-    fn send_images(
+    /// Send a message with `images`, which are stored first, and `files` to a
+    /// watched conversation, which answers; see [`details::upload`].
+    fn send_attached(
         &self,
         id: u64,
         session: String,
         text: String,
         images: Vec<api::ImageUpload>,
+        files: files::Taken,
         mode: api::SendMode,
     ) -> Result<Answered, Failure> {
         if mode == api::SendMode::Unknown {
@@ -1238,15 +1378,16 @@ impl Bridge {
             return Err(Failure::Refused(api::Error {
                 open_url: None,
                 code: api::ErrorCode::Unavailable,
-                message: "Another image is still sending.".into(),
+                message: "Another photo or file is still sending.".into(),
             }));
         }
         self.to_conversation(
             &session,
-            conversation::Command::ImagePrompt {
+            conversation::Command::AttachedPrompt {
                 id,
                 text,
                 images,
+                files,
                 mode,
                 slot: self.upload_slot.clone(),
             },
@@ -1299,7 +1440,7 @@ impl Bridge {
             Slot::take(
                 &self.resume_slot,
                 1,
-                "Another conversation is still being resumed; try again shortly.",
+                "Another chat is still being resumed; try again shortly.",
             )
         } else if request.changes() {
             Slot::take(
@@ -1358,6 +1499,14 @@ impl Bridge {
                 })
             })?;
         Ok(Answered::Later)
+    }
+
+    fn usage_slot(&self) -> Result<Slot, Failure> {
+        Slot::take(
+            &self.usage_slots,
+            MAX_USAGE_READS,
+            "The computer is still reading its accounts; try again shortly.",
+        )
     }
 
     /// Searches the histories on a connection of its own, after the search
@@ -1420,14 +1569,14 @@ impl Bridge {
             return Err(Failure::Refused(api::Error {
                 open_url: None,
                 code: api::ErrorCode::NotWatching,
-                message: "Open the conversation before acting on it.".into(),
+                message: "Open the chat before acting on it.".into(),
             }));
         };
         if !watch.send(command) {
             return Err(Failure::Refused(api::Error {
                 open_url: None,
                 code: api::ErrorCode::NotWatching,
-                message: "The conversation is no longer followed; open it again.".into(),
+                message: "The chat is no longer followed; open it again.".into(),
             }));
         }
         Ok(Answered::Later)
@@ -1499,7 +1648,7 @@ fn not_given(error: ControlError) -> api::Error {
     api::Error {
         open_url: None,
         code: api::ErrorCode::Unavailable,
-        message: format!("Couldn't reach the computer's cagents daemon: {error}"),
+        message: format!("Couldn't reach the computer's cagents background service: {error}"),
     }
 }
 
@@ -1533,10 +1682,16 @@ fn unconfirmed_answer(error: ControlError) -> api::Error {
             open_url: None,
             code: api::ErrorCode::OutcomeUnknown,
             message: format!(
-                "The computer's cagents daemon didn't say whether the session took the answer: {error}"
+                "The computer's cagents background service didn't say whether the session took the answer: {error}"
             ),
         },
     }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
 }
 
 fn daemon_lost(error: cagents::control::ControlError) -> Failure {
@@ -1554,7 +1709,7 @@ fn daemon_lost(error: cagents::control::ControlError) -> Failure {
             },
         )),
         error => Failure::DaemonLost(format!(
-            "Lost the connection to the computer's cagents daemon: {error}"
+            "Lost the connection to the computer's cagents background service: {error}"
         )),
     }
 }
