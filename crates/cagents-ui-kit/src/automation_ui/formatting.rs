@@ -152,6 +152,7 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         }
         Pending::RefreshRun { background: true } => "Refreshing run…",
         Pending::Decisions { .. } => "Loading decisions…",
+        Pending::PromptDevices => "Loading linked devices…",
     }
 }
 
