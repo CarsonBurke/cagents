@@ -24,13 +24,13 @@
 # at most. A stopped session keeps no running agent, so `live` runs in every
 # session.
 set -euo pipefail
-: "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
-require_fixture_home HOME "$CAGENTS_EVIDENCE_TASK/fixture/home"
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
 require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
 
 here=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/scripts/native-evidence}" "$@"; }
+: "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 config=$fixture/home/.claude
 frames=$config/fixture-frames.jsonl
