@@ -3537,9 +3537,16 @@ fn close_with_target_inner(
     authority.require_current(host, &target)?;
     // Keep the closed record retryable until durable process retirement succeeds.
     ending.end(host, &source)?;
-    if ending == Ending::Closed {
+    if ending == Ending::Closed
+        && !registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .native_actor_retirement(identity.instance)?
+            .is_some_and(|retirement| retirement.is_pending())
+    {
         // An agent held since the last daemon is still bound to the descriptor
-        // that one issued, which the lineage above covers.
+        // that one issued, which the lineage above covers. An actor that was
+        // never installed keeps the descriptor its intent names.
         for retained in &sources {
             if let crate::agent_execution::HostedSession::Chat(current) = retained
                 && !crate::agent_execution::same_chat_process(current, &source)
