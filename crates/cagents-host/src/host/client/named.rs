@@ -6,13 +6,13 @@ use crate::terminal_ipc::named::{
     AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
     AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
     AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
-    CandidateRevision, ChatAccountRoute,
-    ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
-    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, MobileSessions,
-    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
-    PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
-    TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
+    CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
+    ChatAutomations, ChatChildren, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
+    ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
+    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
+    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
+    WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.

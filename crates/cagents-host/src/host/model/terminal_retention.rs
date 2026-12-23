@@ -842,7 +842,6 @@ mod tests {
                 "automation_builtins_added",
                 "automation_merge_arms",
                 "automation_merge_starts",
-                "automation_steward_receipts",
             ]
             .into_iter()
             .chain(super::super::command_schema::TABLE_NAMES)
