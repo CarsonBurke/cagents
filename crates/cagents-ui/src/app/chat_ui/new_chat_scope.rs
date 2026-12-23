@@ -1154,11 +1154,19 @@ impl Cagents {
         if named.next().is_some() {
             return Err(NoProject::Several);
         }
-        if !self.project_takes_chats(found) {
+        if !self.project_takes_chats(found)
+            || (crate::device::is_remote() && checkout_unread(found))
+        {
             return Err(NoProject::Unreadable);
         }
         Ok(found.id)
     }
+}
+
+/// Whether a device has yet to say where `project` is checked out and its key
+/// doesn't tell either, as a submodule's names a Git directory kept elsewhere.
+pub(super) fn checkout_unread(project: &SidebarProject) -> bool {
+    project.awaits_device_checkouts() && project.folder() == project.repository
 }
 
 /// Leaves `chat` for window `slot`, brings that window forward and waits for

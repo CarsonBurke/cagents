@@ -793,6 +793,15 @@ fn a_devices_window_takes_no_chat_until_it_has_read_the_checkouts() {
         Reception::Open
     );
 
+    // By then only an ordinary checkout's key says which folder it is.
+    let slow = place(&app, shop);
+    let project = &mut app.sidebar_model.projects[slow];
+    let key = std::mem::replace(&mut project.repository, "/super/.git/modules/shop".into());
+    assert!(checkout_unread(project));
+    project.repository = "/workspace/web-shop/.git".into();
+    assert!(!checkout_unread(project));
+    project.repository = key;
+
     let read = place(&app, api);
     app.sidebar_model.projects[read].device_primary = Some(API.into());
     assert_eq!(on_device(&app, 0), Reception::Wait);
