@@ -847,6 +847,9 @@ fn accepted_wait_output(
                                 assert_eq!(id, accepted.agent.id);
                                 true
                             }
+                            agent_execution::Destination::Saved(..) => {
+                                panic!("the CLI resumed a saved conversation")
+                            }
                         };
                         receipt = Some(serde_json::json!({
                             "agent": accepted.agent,

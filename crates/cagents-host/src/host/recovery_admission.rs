@@ -281,6 +281,7 @@ fn agent_access(operation: &AgentOperation) -> Access<'static> {
     match operation {
         O::Status(_)
         | O::Run(_)
+        | O::Submitted(_)
         | O::List
         | O::Directory(_)
         | O::AccountInfo(_)

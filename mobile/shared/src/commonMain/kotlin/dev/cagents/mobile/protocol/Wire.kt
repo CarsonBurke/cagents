@@ -41,8 +41,8 @@ sealed interface ServerLine {
      * An answer: [page] for a detail or a changed file, for starting work
      * what `work.options` offers ([start]), the worktree, channel and agent
      * made, and the agent's [session] once the computer has one, the
-     * [history] of a terminal, and for work in progress its [pullRequest] or
-     * its [changes].
+     * [history] of a terminal, for work in progress its [pullRequest] or its
+     * [changes], or the [saved] conversations found.
      */
     data class Ok(
         val id: Long,
@@ -55,6 +55,7 @@ sealed interface ServerLine {
         val history: TerminalHistory? = null,
         val pullRequest: PullRequestPage? = null,
         val changes: WorkChanges? = null,
+        val saved: SavedConversations? = null,
     ) : ServerLine
 
     /** [id] is null for an error that answers no request. */
@@ -102,6 +103,7 @@ fun decodeServerLine(line: String): ServerLine {
             history = obj["history"]?.let { WireJson.decodeFromJsonElement<TerminalHistory>(it) },
             pullRequest = obj["pull_request"]?.let { WireJson.decodeFromJsonElement<PullRequestPage>(it) },
             changes = obj["changes"]?.let { WireJson.decodeFromJsonElement<WorkChanges>(it) },
+            saved = obj["saved"]?.let { WireJson.decodeFromJsonElement<SavedConversations>(it) },
         )
         "error" -> ServerLine.Error(
             id = obj.long("id"),
@@ -451,6 +453,41 @@ sealed class Call(val op: String) {
             putAnswers(answers)
             if (note.isNotEmpty()) put("note", note)
         }
+    }
+
+    /**
+     * Finds conversations that ran in the computer's open projects, or in
+     * [project], by every word of [query], or the newest without one, after
+     * the first [from].
+     */
+    data class SearchHistory(val query: String = "", val project: String? = null, val from: Int = 0) : Call("history.search") {
+        override fun params() = buildJsonObject {
+            if (query.isNotEmpty()) put("query", query)
+            project?.let { put("project", it) }
+            if (from > 0) put("from", from)
+        }
+
+        override fun toString() = "SearchHistory(${query.length} characters, from $from)"
+    }
+
+    /** Reopens the conversation [session] has, once its provider stopped; answered with the session that runs it now. */
+    data class ReopenConversation(val session: String) : Call("history.reopen") {
+        override fun params() = buildJsonObject { put("session", session) }
+    }
+
+    /**
+     * Starts an agent that goes on with [conversation], a
+     * [SavedConversation.id], with [prompt] as its next message.
+     * [idempotencyKey] is as for [StartSession].
+     */
+    data class ResumeConversation(val conversation: String, val prompt: String, val idempotencyKey: String) : Call("history.resume") {
+        override fun params() = buildJsonObject {
+            put("conversation", conversation)
+            put("prompt", prompt)
+            put("idempotency_key", idempotencyKey)
+        }
+
+        override fun toString() = "ResumeConversation($idempotencyKey)"
     }
 
     /** What a new agent in [project], or in its worktree [worktree], can start on, and the project's worktrees. */

@@ -63,7 +63,7 @@ pub struct OlderClient {
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 322,
+    proven_at: 323,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
@@ -155,7 +155,8 @@ impl OlderClient {
                             | crate::agent_execution::Operation::ContinueInterrupted { .. }
                             | crate::agent_execution::Operation::CloseInterrupted { .. }
                             | crate::agent_execution::Operation::SuspendForUpdate { .. }
-                            | crate::agent_execution::Operation::Hook(_),
+                            | crate::agent_execution::Operation::Hook(_)
+                            | crate::agent_execution::Operation::Submitted(_),
                         ..
                     }
             )

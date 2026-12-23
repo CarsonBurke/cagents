@@ -18,6 +18,11 @@ What it does:
   its conversation; a terminal agent's tab shows its screen as it changes,
   read-only. **Earlier output**, at the top of that screen, reads up through
   what it printed before, and **Latest** goes back.
+- **Past conversations.** The clock at the top of Projects lists the
+  conversations Claude Code, Codex and the others keep on the computer, for
+  its open projects, whether or not cagents started them. Search their titles
+  and what was said in them. Tap one to read how it ended, then open it where
+  it already is, or send a message and an agent goes on with it.
 - **Attention.** What waits for your answer, then runs that failed, then
   those that finished. A request whose line says all of it is answered on its
   card, such as Allow once or Deny for a short command. The rest open over
@@ -349,6 +354,7 @@ export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/NAME
 tests/fixtures/sidebar-rail-scene.sh seed      # once: projects and channels
 tests/fixtures/mobile-scene.sh live            # the agents a phone would see
 tests/fixtures/mobile-scene.sh decisions       # optional: a long command, a patch, several requests
+tests/fixtures/mobile-scene.sh history         # optional: conversations nothing has open
 scripts/mobile-emulator start                  # waits for the emulator slot; 2 cores, 2 GiB
 scripts/mobile-emulator install androidApp-debug.apk
 scripts/mobile-pair-fixture start "$CAGENTS_EVIDENCE_TASK/target-before/dev-runtime" \
