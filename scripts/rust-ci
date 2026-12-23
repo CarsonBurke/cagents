@@ -5,10 +5,15 @@
   scripts/rust-ci plan LANE --event workflow_dispatch --lanes LANE,... --sha SHA
         print `true` when LANE has to run, else `false`. A pull request needs
         the lanes its merge result changes something in, judged as
-        scripts/land-pr judges them; one that changes how these lanes run
-        needs them all. A dispatch, which is how a merge train tests a union,
-        needs the lanes it names, and is refused unless it runs on a
-        merge-train/ branch at exactly SHA
+        scripts/land-pr judges them, of those every pull request runs; one that
+        changes how the lanes run needs all of those. A dispatch needs the lanes
+        it names, and is refused unless it runs on a branch at exactly SHA
+  scripts/rust-ci request NUMBER|BRANCH [--lanes LANE,...]
+        start that dispatch, for the `ui` and `host` lanes unless --lanes says
+        otherwise, and print the run's address. It tests the head the pull request or
+        branch has now, not its merge with main, and the head must have this
+        command's version of the workflow. Nothing that lands a pull request
+        looks at the run, so read its verdict
   scripts/rust-ci hide-scripts LANE
         take the files under scripts/ that LANE is not known to use out of this
         checkout, which must be a throwaway one. A pull request that changes
@@ -37,6 +42,9 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  harness, or null when the log does not settle which it was
   failed_targets Cargo's selection of each harness that failed, including one
                  that crashed without naming a test
+  skipped_tests  [{test, says}]: each test that passed without checking what it is
+                 for, by what it printed, as when a tool it needs is missing.
+                 A lane may still pass, but these tests need the build host
   hidden_scripts what `hide-scripts` took away and a failed lane's log names
 
 Only the lanes in LANES run here. The rest still need the build host.
@@ -49,6 +57,7 @@ import re
 import resource
 import subprocess
 import sys
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = str(Path(__file__).resolve().parent)
@@ -58,10 +67,26 @@ sys.dont_write_bytecode = True
 import lane_manifest
 import script_reads
 
-LANES = ("cli", "editor")
-TRAIN_REFS = "refs/heads/merge-train/"
+# Those a pull request runs whenever its change needs them, and those too long
+# for that, which run when asked for: before a merge train or a review.
+PULL_REQUEST_LANES = ("cli", "editor")
+REQUESTED_LANES = ("ui", "host")
+LANES = (*PULL_REQUEST_LANES, *REQUESTED_LANES)
+# What a lane's mise task adds to its selection when it tests every target.
+FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture", "host": "cagents-host/qualification"}
+# Compilers at once, for a lane whose largest crates would not fit in the
+# machine's memory together, one to a core.
+JOBS = {"ui": 3}
+REPOSITORY = "CarsonBurke/cagents"
 # Tests bind sockets below this, so it is short; it is private and on disk.
 TEMPORARY = Path("/var/tmp/ct/t")
+# The daemon the `host` lane's tests start, which the build gate builds for them
+# before it runs any, and names to them in this variable.
+HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
+# The tests run in a unit of the user's own systemd manager, as the build gate
+# runs them. One moves a process between cgroups, which its user may do only
+# below a cgroup it holds.
+USER_SCOPE = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no")
 
 
 class Refused(Exception):
@@ -79,22 +104,22 @@ def landing():
 
 
 def changed_lanes(root):
-    """The covered lanes a pull request's merge result changes, against main.
+    """The lanes of every pull request that this one's merge result changes, against main.
     scripts/land-pr refuses a head one of these never ran on, so its
     `lanes_needed` has to follow the same rule."""
     land = landing()
     changed = git(root, "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD").split("\0")
     if land.RUST_CI_FILES & set(changed):
-        return set(LANES)
-    return land.touched_lanes(root, "HEAD^1", "HEAD") & set(LANES)
+        return set(PULL_REQUEST_LANES)
+    return land.touched_lanes(root, "HEAD^1", "HEAD") & set(PULL_REQUEST_LANES)
 
 
 def dispatched_lanes(names, sha, environment):
     lanes = {name.strip() for name in names.split(",") if name.strip()}
     if not lanes or lanes - set(LANES):
         raise Refused(f"name one or more of the lanes covered here, {', '.join(LANES)}; got {names!r}")
-    if not environment["GITHUB_REF"].startswith(TRAIN_REFS):
-        raise Refused(f"only a branch under {TRAIN_REFS} may be dispatched")
+    if not environment["GITHUB_REF"].startswith("refs/heads/"):
+        raise Refused(f"only a branch may be dispatched, not {environment['GITHUB_REF']}")
     if sha != environment["GITHUB_SHA"]:
         raise Refused(f"asked to test {sha!r}, but this run is at {environment['GITHUB_SHA']}")
     return lanes
@@ -125,36 +150,64 @@ def hide_scripts(root, lane):
     return hidden
 
 
+def request(root, target, names):
+    """Starts the lanes NAMES at the head of a pull request or branch."""
+    def github(*arguments):
+        result = subprocess.run(["gh", *arguments], cwd=root, capture_output=True, text=True)
+        if result.returncode:
+            raise Refused(result.stderr.strip() or f"gh {arguments[0]} exited {result.returncode}")
+        return result.stdout.strip()
+
+    if unknown := set(names.split(",")) - set(LANES):
+        raise Refused(f"these lanes do not run here: {', '.join(sorted(unknown))}; name some of {', '.join(LANES)}")
+    branch = target
+    if target.isdecimal():
+        pull = json.loads(github("api", f"repos/{REPOSITORY}/pulls/{target}"))
+        if (pull["head"]["repo"] or {}).get("full_name") != REPOSITORY:
+            raise Refused(f"#{target} is from a fork, whose branch cannot be dispatched here")
+        branch = pull["head"]["ref"]
+    sha = json.loads(github("api", f"repos/{REPOSITORY}/git/ref/heads/{quote(branch)}"))["object"]["sha"]
+    shown = github("workflow", "run", "rust.yml", "-R", REPOSITORY, "--ref", branch, "-f", f"lanes={names}", "-f", f"sha={sha}")
+    # gh may follow the address with advice.
+    run = next((line for line in shown.splitlines() if line.startswith("https://")), None)
+    return f"{names} at {sha} ({branch}): {run or f'started; see gh run list -R {REPOSITORY} --commit {sha}'}"
+
+
 def lane_command(root, lane, *options):
     if lane not in LANES:
         raise Refused(f"{lane} is not covered here; it needs the build host")
     selection = lane_manifest.load_lanes(root)[lane].raw_args
     gate = [str(root / "scripts/cargo-lane"), *options, "--gate", "cargo", "test"]
-    return [*gate, "--no-fail-fast", *selection, "--all-targets"]
+    features = ["--features", FEATURES[lane]] if lane in FEATURES else []
+    return [*gate, "--no-fail-fast", *selection, "--all-targets", *features]
 
 
-def lane_environment():
+def lane_environment(lane):
     """What the build gate gives a lane's tests: Clippy as the workspace's
-    compiler, every core, and nothing incremental, which a fresh machine
-    could never reuse. The crates are downloaded by now, so a network fault
-    cannot look like a build failure."""
+    compiler, every core that memory allows, and nothing incremental, which a
+    fresh machine could never reuse. Nothing here reads debug information, which
+    takes memory to compile and link. The crates are downloaded by now, so a
+    network fault cannot look like a build failure."""
     sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True).stdout.strip()
     driver = Path(sysroot, "bin/clippy-driver")
     if not os.access(driver, os.X_OK):
         raise Refused(f"{driver} is missing, so nothing would be linted")
     return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "CARGO_INCREMENTAL": "0", "CARGO_NET_OFFLINE": "true",
-            "CARGO_BUILD_JOBS": str(len(os.sched_getaffinity(0))), "TMPDIR": str(TEMPORARY)}
+            "CARGO_BUILD_JOBS": str(min(len(os.sched_getaffinity(0)), JOBS.get(lane, os.cpu_count()))),
+            **({"CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0"} if lane in REQUESTED_LANES else {}),
+            "TMPDIR": str(TEMPORARY)}
 
 
-def run(command, log, environment):
+def run(command, log, environment, answer=None):
     """Runs COMMAND, copying its output to LOG; returns its exit status, which
-    it leaves beside LOG for the verdict."""
+    it leaves beside LOG for the verdict. With ANSWER, that file gets what the
+    command answers, and LOG, after what it holds, the rest."""
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    with open(log, "wb") as copy, subprocess.Popen(
-            command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+    with open(log, "ab" if answer else "wb") as copy, open(answer or os.devnull, "wb") as answered, subprocess.Popen(
+            command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL, stdout=answered if answer else subprocess.PIPE,
+            stderr=subprocess.PIPE if answer else subprocess.STDOUT,
             preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))) as process:
-        for line in process.stdout:
+        for line in process.stderr if answer else process.stdout:
             copy.write(line)
             sys.stdout.buffer.write(line)
             sys.stdout.buffer.flush()
@@ -177,6 +230,13 @@ WARNED = re.compile(r"^cargo-lane: \d+ warnings? from the workspace's crates", r
 # a compiler or linker killed for its memory, and a full disk. A line of source
 # the compiler quotes or suggests, after its number and a sign, may say the same.
 EXHAUSTED = re.compile(r"^(?!\s*\d*\s*[|~+-]).*(?:signal:? 9\b|No space left on device)", re.MULTILINE)
+
+
+# What a test prints when it passes without checking what it is for.
+SKIPPED = re.compile(r"\bskipp(?:ed|ing)\b|\bunqualified\b|\bUNEXECUTED\b|\bfixture (?:unavailable|requires)\b|"
+                     r"\bproof unavailable\b", re.IGNORECASE)
+# Heads what one test printed, in its harness's closing report.
+PRINTED = re.compile(r"^---- (\S+) stdout ----$")
 
 
 def read(path):
@@ -204,6 +264,17 @@ def failures(log):
     paired = len(targets) == len(blocks) and CRASHED not in log
     owners = targets if paired else [None] * len(blocks)
     return [{"target": owner, "test": test} for owner, block in zip(owners, blocks) for test in block], targets
+
+
+def skips(log):
+    """The tests that say they skipped what they are for, each with its first such line."""
+    found, test = {}, None
+    for line in log.splitlines():
+        if heading := PRINTED.match(line):
+            test = heading[1]
+        elif test and not line.startswith("test ") and SKIPPED.search(line):
+            found.setdefault(test, line.strip())
+    return [{"test": test, "says": says} for test, says in found.items()]
 
 
 def ended(out, step):
@@ -239,7 +310,7 @@ def verdict(sha, lane, out):
     result, step = judge(ended(out, "build"), ended(out, "test"), build_log, test_log)
     tests, targets = failures(test_log)
     return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log),
-            "failed_tests": tests, "failed_targets": targets,
+            "failed_tests": tests, "failed_targets": targets, "skipped_tests": skips(test_log),
             "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log)
             if result == "failed" else []}
 
@@ -252,6 +323,8 @@ def summary(found):
               for entry in found["failed_tests"]]
     named = {entry["target"] for entry in found["failed_tests"]}
     lines += [f"- harness `{target}`" for target in found["failed_targets"] if target not in named]
+    lines += [f"- skipped `{entry['test']}`, which still needs the build host: {entry['says']}"
+              for entry in found["skipped_tests"]]
     lines += [f"- the log names `{script}`, which this checkout lacks because the lane was not known to use it; if a "
               "test needs it, see scripts/script_reads.py" for script in found["hidden_scripts"]]
     return "\n".join(lines) + "\n"
@@ -267,8 +340,14 @@ def main(arguments=None):
             command.add_argument("--event", required=True)
             command.add_argument("--lanes", default="")
             command.add_argument("--sha", default="")
+    command = commands.add_parser("request")
+    command.add_argument("target")
+    command.add_argument("--lanes", default=",".join(REQUESTED_LANES))
     options = parser.parse_args(arguments)
     try:
+        if options.command == "request":
+            print(request(ROOT, options.target, options.lanes))
+            return 0
         if options.command == "plan":
             wanted = needed(ROOT, options.lane, options.event, options.lanes, options.sha, os.environ)
             print("true" if wanted else "false")
@@ -283,9 +362,21 @@ def main(arguments=None):
         if options.command == "build":
             # Warnings show here and fail the test step, so the tests still run.
             command = [*lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
-            return run(command, out / "build.log", lane_environment())
+            environment = lane_environment(options.lane)
+            status = run(command, out / "build.log", environment)
+            if status or options.lane != "host":
+                return status
+            helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"), *lane_command(ROOT, "host")[2:]]
+            return run(helper, out / "build.log", environment, answer=out / "host-helper")
         if options.command == "test":
-            return run(lane_command(ROOT, options.lane), out / "test.log", lane_environment())
+            environment = lane_environment(options.lane)
+            if options.lane == "host":
+                environment[HOST_HELPER] = helper = (out / "host-helper").read_text().strip()
+                if not os.access(helper, os.X_OK):
+                    raise Refused(f"no daemon for the tests to start: {helper!r}")
+            # A passing test that skipped what it is for says so only in its own output.
+            command = [*USER_SCOPE, *lane_command(ROOT, options.lane), "--", "--show-output"]
+            return run(command, out / "test.log", environment)
         found = verdict(git(ROOT, "rev-parse", "HEAD").strip(), options.lane, out)
         (out / "verdict.json").write_text(json.dumps(found, indent=2) + "\n")
         print(json.dumps(found))

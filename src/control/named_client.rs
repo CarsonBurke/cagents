@@ -174,6 +174,23 @@ impl ControlClient {
         })
     }
 
+    /// Reads or keeps what the person did with items of the Work board, and
+    /// answers with the record of each item `request` names. `Ok(None)` from
+    /// a daemon that predates it, which is sent nothing.
+    pub fn candidate_items(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        request: crate::candidates::items::ItemRequest,
+    ) -> Result<Option<Vec<crate::candidates::items::ItemRecord>>, ControlError> {
+        use crate::terminal_ipc::named::CandidateItems;
+        if !self.supports(CandidateItems::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let reply = self.request_named(CandidateItems { authority, request })?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
     /// `authority` as the selected device knows it: a hosted session's
     /// capability there, proved as an agent request's is.
     fn device_authority(
@@ -525,6 +542,12 @@ mod tests {
         );
         assert_eq!(
             client.chat_automations(Default::default(), chat).unwrap(),
+            None
+        );
+        // Nor does it keep what the person does with the board's items.
+        let request = crate::candidates::items::ItemRequest::Read { items: Vec::new() };
+        assert_eq!(
+            client.candidate_items(Default::default(), request).unwrap(),
             None
         );
         assert!(

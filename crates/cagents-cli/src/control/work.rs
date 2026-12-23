@@ -1,5 +1,7 @@
 //! `cagents work`: the daemon's board of every worktree and branch in
 //! progress, newest activity first.
+mod comments;
+
 use super::fields::{Detail, Row, seconds, word};
 use super::*;
 use cagents::control::grammar::work::*;
@@ -149,6 +151,7 @@ pub(super) fn execute_with_context(
         WorkCommand::Rm(arguments) if arguments.landed => landed::remove(arguments, context),
         WorkCommand::Rm(arguments) => remove(arguments, context),
         WorkCommand::Snapshots { project, limit } => snapshots(project, limit, context),
+        WorkCommand::Comments { command } => comments::execute(command, context),
         WorkCommand::Setup { command } => setup(command, context),
     }
 }
