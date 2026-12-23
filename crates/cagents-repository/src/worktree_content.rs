@@ -165,6 +165,9 @@ impl std::fmt::Display for Operation {
     }
 }
 
+/// Where snapshots live. Shared by every worktree, unlike `refs/worktree/`.
+pub const SNAPSHOT_REFS: &str = "refs/cagents/snapshots/";
+
 /// A stash-shaped commit holding a worktree's uncommitted content: its tree is
 /// `W`, and its parents are HEAD, the index and, when there are any, the
 /// untracked files. `git stash apply --index <refname>` restores it. A Git

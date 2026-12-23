@@ -3756,6 +3756,11 @@ fn rail_tooltip(
     let tip = crate::interaction::RichTip::new(tooltip.to_owned());
     match deletion.filter(|_| compact) {
         Some(RowDeletion::Deleting) => tip.note("Deleting…").into(),
+        Some(RowDeletion::Failed {
+            reason,
+            review: true,
+            ..
+        }) => tip.note(format!("Not deleted: {reason}")).into(),
         Some(RowDeletion::Failed { reason, .. }) => {
             tip.error(format!("Could not delete: {reason}")).into()
         }
@@ -3773,8 +3778,8 @@ fn deletion_ink(ink: RowInk, deletion: Option<&RowDeletion>) -> RowInk {
     }
 }
 
-/// The answers a row's failed deletion offers: run it again, or keep the row
-/// and stop asking.
+/// The answers a row's failed deletion offers: run it again, which first asks
+/// again about a row that changed, or keep the row and stop asking.
 struct FailedDeletionAnswers {
     retry: Option<SidebarAction>,
     retry_id: Id,
@@ -3790,7 +3795,10 @@ fn with_failed_deletion_answers(
     label: &str,
     answers: FailedDeletionAnswers,
 ) -> Element<'static, SidebarAction> {
-    let Some(RowDeletion::Failed { can_keep, .. }) = deletion.filter(|_| !compact) else {
+    let Some(RowDeletion::Failed {
+        can_keep, review, ..
+    }) = deletion.filter(|_| !compact)
+    else {
         return row;
     };
     let mut row = widget::row::with_capacity(3)
@@ -3798,14 +3806,22 @@ fn with_failed_deletion_answers(
         .push(row)
         .push(icon_action(
             Icon::Refresh,
-            format!("Retry deleting {label}"),
+            if *review {
+                format!("Review deleting {label} again")
+            } else {
+                format!("Retry deleting {label}")
+            },
             answers.retry,
             answers.retry_id,
         ));
     if *can_keep {
         row = row.push(icon_action(
             Icon::Close,
-            format!("Keep {label} and dismiss the failed deletion"),
+            if *review {
+                format!("Keep {label}")
+            } else {
+                format!("Keep {label} and dismiss the failed deletion")
+            },
             answers.dismiss,
             answers.dismiss_id,
         ));
@@ -3823,6 +3839,11 @@ fn with_deletion_name(
     match deletion {
         None => name,
         Some(RowDeletion::Deleting) => Cow::Owned(format!("Deleting {kind} {label}")),
+        Some(RowDeletion::Failed {
+            reason,
+            review: true,
+            ..
+        }) => Cow::Owned(format!("{name}, not deleted: {reason}")),
         Some(RowDeletion::Failed { reason, .. }) => {
             Cow::Owned(format!("{name}, could not be deleted: {reason}"))
         }

@@ -6141,6 +6141,7 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
             Some(&RowDeletion::Failed {
                 reason: "busy".into(),
                 can_keep: false,
+                review: false,
             }),
             AttentionSummary::default(),
             true
@@ -15005,10 +15006,12 @@ fn a_row_being_deleted_is_inert_and_a_failed_one_offers_a_retry() {
     entry.worktrees[1].deletion = Some(RowDeletion::Failed {
         reason: "The worktree has changes".into(),
         can_keep: true,
+        review: false,
     });
     entry.channels[0].deletion = Some(RowDeletion::Failed {
         reason: "Daemon unreachable".into(),
         can_keep: true,
+        review: false,
     });
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
     let actions = frame_enter_presses(&renderer, body(&model, &state, false, false));
@@ -15056,9 +15059,27 @@ fn a_row_being_deleted_is_inert_and_a_failed_one_offers_a_retry() {
             .any(|name| name.ends_with("could not be deleted: The worktree has changes")),
         "{names:?}"
     );
+    // One that changed after it was confirmed didn't fail.
+    entry.worktrees[1].deletion = Some(RowDeletion::Failed {
+        reason: "It changed.".into(),
+        can_keep: true,
+        review: true,
+    });
+    let changed = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
+    let names = accessible_names(&renderer, body(&changed, &state, false, false));
+    for expected in ["Review deleting fix-sidebar again", "Keep fix-sidebar"] {
+        assert!(names.iter().any(|name| name == expected), "{names:?}");
+    }
+    assert!(
+        names
+            .iter()
+            .any(|name| name.ends_with(", not deleted: It changed.")),
+        "{names:?}"
+    );
     entry.channels[0].deletion = Some(RowDeletion::Failed {
         reason: "Daemon unreachable".into(),
         can_keep: false,
+        review: false,
     });
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
     let actions = frame_enter_presses(&renderer, body(&model, &state, false, false));
