@@ -2076,7 +2076,7 @@ fn hooks_turned_off_leave_a_checkout_updatable() {
             "new\n"
         );
         assert_eq!(
-            git_text(&fixture.root, &["config", "core.hooksPath"]),
+            git_text(&fixture.root, &["config", "--local", "core.hooksPath"]),
             hooks
         );
     }
