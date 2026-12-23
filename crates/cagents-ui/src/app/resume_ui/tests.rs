@@ -2737,10 +2737,16 @@ fn direct_history_resume_starts_an_ordinary_successor_when_the_local_daemon_is_s
         let (card, _) = reopening(&app);
         assert!(app.resume_ui.reopening[&card].direct_history);
 
+        let (window, peer) = starts
+            .then(|| successor_daemon(source.clone(), None))
+            .unzip();
         let task = app.prepare_reopening_at(
             card,
             move || Ok((paths.socket.clone(), local.then_some(paths))),
-            |_| panic!("a different boot cannot have a local receipt"),
+            move |_| {
+                let window = window.expect("only a stopped daemon on this computer is started");
+                crate::control::ControlClient::from_stream(window).map_err(|e| e.to_string())
+            },
         );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2759,6 +2765,9 @@ fn direct_history_resume_starts_an_ordinary_successor_when_the_local_daemon_is_s
             panic!("expected the result of the stopped-daemon lookup");
         };
         drop(app.update_resume(action));
+        if let Some(peer) = peer {
+            peer.join().unwrap();
+        }
         if starts {
             assert!(app.chat_start_began(card), "{case}");
             let CardKind::Chat(successor) = &app.card_state(card).unwrap().kind else {
@@ -2774,84 +2783,65 @@ fn direct_history_resume_starts_an_ordinary_successor_when_the_local_daemon_is_s
     }
 }
 
-#[test]
-fn direct_history_reads_the_exact_receipt_from_a_same_boot_successor() {
+/// The daemon serving this boot, asked once for the ended `source`'s queue. It
+/// answers with `queue`, or refuses the old owner's proof as one without it.
+fn successor_daemon(
+    source: chat::Session,
+    queue: Option<chat::ExitedQueue>,
+) -> (std::os::unix::net::UnixStream, std::thread::JoinHandle<()>) {
     use crate::terminal::ipc::{
         ClientEnvelope, ClientRequest, ExitedQueuePage, PROTOCOL_VERSION, ProtocolError,
         ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
     };
-    use std::os::unix::net::UnixStream;
 
-    for legacy in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = crate::daemon::RuntimePaths {
-            directory: directory.path().into(),
-            socket: directory.path().join("daemon.sock"),
-            lock: directory.path().join("cagentsd.lock"),
+    let (window, mut daemon) = std::os::unix::net::UnixStream::pair().unwrap();
+    daemon
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let peer = std::thread::spawn(move || {
+        let proof = crate::model::HostSessionProof {
+            host_session_id: "successor".into(),
+            boot_id: crate::daemon::read_boot_id().unwrap(),
+            host_incarnation: "new-incarnation".into(),
         };
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let mut entry = saved(directory.path());
-        let boot = crate::daemon::read_boot_id().unwrap();
-        entry.session.proof.as_mut().unwrap().boot_id = boot.clone();
-        let source = entry.session.clone();
-        let (writer, _) =
-            SessionRuntime::open(directory.path().join("history.sqlite3"), boot.clone()).unwrap();
-        app.session = Some(writer);
-        drop(app.resume_saved_conversation(entry));
-        let (card, _) = reopening(&app);
-
-        let (window, mut daemon) = UnixStream::pair().unwrap();
-        daemon
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let queue = exited_queue([chat::QueuedMessage::new(
-            "held".into(),
-            "Unsent text".into(),
-        )]);
-        let bytes = postcard::to_stdvec(&*queue).unwrap();
-        let peer = std::thread::spawn(move || {
-            let proof = crate::model::HostSessionProof {
-                host_session_id: "successor".into(),
-                boot_id: boot,
-                host_incarnation: "new-incarnation".into(),
-            };
-            let response = |id, message| ServerEnvelope {
-                version: PROTOCOL_VERSION,
-                request_id: Some(id),
-                proof: proof.clone(),
-                message,
-            };
-            let hello: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
-            assert!(matches!(hello.request, ClientRequest::Connect { .. }));
-            write_frame(
-                &mut daemon,
-                &response(
-                    hello.request_id,
-                    ServerMessage::Response {
-                        response: ServerResponse::Connected {
-                            proof: proof.clone(),
-                            resumed: vec![],
-                        },
+        let response = |id, message| ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(id),
+            proof: proof.clone(),
+            message,
+        };
+        let hello: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+        assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+        write_frame(
+            &mut daemon,
+            &response(
+                hello.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: vec![],
                     },
-                ),
-            )
-            .unwrap();
-            let request: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
-            assert_eq!(request.proof.as_ref(), Some(&proof));
-            assert_eq!(
-                request.request,
-                ClientRequest::ChatReadExitedQueue {
-                    source: source.clone(),
-                    execution: None,
-                }
-            );
-            let reply = if legacy {
-                ServerMessage::Error(ProtocolError::new(
-                    ProtocolErrorCode::ProofMismatch,
-                    "old owner's proof",
-                    false,
-                ))
-            } else {
+                },
+            ),
+        )
+        .unwrap();
+        let request: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+        assert_eq!(request.proof.as_ref(), Some(&proof));
+        assert_eq!(
+            request.request,
+            ClientRequest::ChatReadExitedQueue {
+                source: source.clone(),
+                execution: None,
+            }
+        );
+        let reply = match queue {
+            None => ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::ProofMismatch,
+                "old owner's proof",
+                false,
+            )),
+            Some(queue) => {
+                let bytes = postcard::to_stdvec(&queue).unwrap();
                 ServerMessage::Response {
                     response: ServerResponse::ChatExitedQueue {
                         source: source.id,
@@ -2863,9 +2853,47 @@ fn direct_history_reads_the_exact_receipt_from_a_same_boot_successor() {
                         }),
                     },
                 }
-            };
-            write_frame(&mut daemon, &response(request.request_id, reply)).unwrap();
-        });
+            }
+        };
+        write_frame(&mut daemon, &response(request.request_id, reply)).unwrap();
+    });
+    (window, peer)
+}
+
+/// Messages an update kept with a stopped pane outlive the computer's restart,
+/// so a source from an earlier boot is asked about like any other.
+#[test]
+fn direct_history_reads_the_exact_receipt_from_a_later_daemon_of_any_boot() {
+    let current = crate::daemon::read_boot_id().unwrap();
+    let earlier = crate::model::BootId::new("before-the-restart");
+    for (boot, legacy) in [
+        (&current, false),
+        (&current, true),
+        (&earlier, false),
+        (&earlier, true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = crate::daemon::RuntimePaths {
+            directory: directory.path().into(),
+            socket: directory.path().join("daemon.sock"),
+            lock: directory.path().join("cagentsd.lock"),
+        };
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let mut entry = saved(directory.path());
+        entry.session.proof.as_mut().unwrap().boot_id = boot.clone();
+        let source = entry.session.clone();
+        let (writer, _) =
+            SessionRuntime::open(directory.path().join("history.sqlite3"), current.clone())
+                .unwrap();
+        app.session = Some(writer);
+        drop(app.resume_saved_conversation(entry));
+        let (card, _) = reopening(&app);
+
+        let queue = exited_queue([chat::QueuedMessage::new(
+            "held".into(),
+            "Unsent text".into(),
+        )]);
+        let (window, peer) = successor_daemon(source, (!legacy).then(|| (*queue).clone()));
         let socket = paths.socket.clone();
         let task = app.prepare_reopening_at(
             card,
@@ -3778,6 +3806,88 @@ fn picker_with_stale_listing(directory: &Path) -> (Cagents, Vec<Listed>, SavedCo
         ]
     );
     (app, listing, other)
+}
+
+/// A closed pane whose undelivered messages are kept says so whatever its
+/// agent calls the conversation, and leaves the agent's answer to the pane
+/// that resumed it.
+#[test]
+fn a_queued_draft_keeps_its_name_once_its_agent_lists_the_conversation() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let seed = antigravity_seed(directory);
+    let mut session = seed.clone();
+    session.launch.session_id = Some(OUTSIDE.into());
+    let closed = SavedConversation {
+        card: CardId::new(),
+        title: "Before".into(),
+        session: session.clone(),
+        open: false,
+        updated_at_unix_ms: 10,
+    };
+    Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+        closed.card,
+        crate::model::KeptChatDraft {
+            waiting: vec![chat::QueuedMessage::new(
+                "held".into(),
+                "Unsent text".into(),
+            )],
+            confirmed_waiting: Some(crate::model::ConfirmedQueueSource {
+                source: session,
+                account_scope: None,
+                confirmed_session: Some(OUTSIDE.into()),
+                fingerprint: None,
+                direct_queue_ids: None,
+            }),
+            ..Default::default()
+        },
+    );
+    let listing = || vec![conversation(OUTSIDE, directory, "Named by its agent", 20)];
+    let index = |app: &mut Cagents, entries| {
+        let generation = reopen(app);
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::saved(entries, vec![seed.clone()]),
+        ));
+    };
+
+    index(&mut app, vec![closed.clone()]);
+    assert_eq!(listed_titles(&app), [("Queued draft · Before", false)]);
+    listened(&mut app, Some(listing()), &[OUTSIDE]);
+    assert_eq!(
+        listed_titles(&app),
+        [("Queued draft · Named by its agent", true)],
+        "nothing here has the conversation open"
+    );
+
+    // Resumed in this window, in a pane listed beside the closed one or left
+    // out of the picker it opened.
+    let resumed = SavedConversation {
+        card: CardId::new(),
+        title: "Resumed".into(),
+        open: true,
+        updated_at_unix_ms: 30,
+        ..closed.clone()
+    };
+    for hides in [false, true] {
+        app.resume_ui.listings.clear();
+        app.resume_ui.asked_from = hides.then_some(resumed.card);
+        index(&mut app, vec![resumed.clone(), closed.clone()]);
+        listened(&mut app, Some(listing()), &[OUTSIDE]);
+        let row = |card| app.resume_ui.rows.iter().find(|row| row.card == card);
+        let draft = row(closed.card).expect("the kept messages stay listed");
+        assert!(
+            draft.title.starts_with("Queued draft · "),
+            "{}",
+            draft.title
+        );
+        assert!(!draft.held, "this window has the conversation open");
+        assert_eq!(
+            row(resumed.card).map(|row| (row.title.as_str(), row.held)),
+            (!hides).then_some(("Named by its agent", true))
+        );
+    }
 }
 
 #[test]

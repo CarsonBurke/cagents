@@ -483,6 +483,117 @@ fn a_lost_close_reply_does_not_make_the_exact_receipt_unreadable() {
     );
 }
 
+/// The runtime archive goes with the boot that wrote it. What an update kept
+/// with a stopped pane stays until that pane is gone.
+#[test]
+fn a_stopped_panes_queue_is_returned_after_the_computer_restarts() {
+    use crate::{
+        host::{
+            client::process_request,
+            state::{HostLock, HostState},
+        },
+        model::HostSessionProof,
+        terminal_ipc::{ClientRequest, ProtocolErrorCode, ServerResponse},
+        upgrade::floor,
+    };
+    use std::sync::Arc;
+
+    const ROOT: &str = "CAGENTS_STOPPED_QUEUE_RESTART_ROOT";
+    if std::env::var_os(ROOT).is_none() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        for directory in ["home", "run", "data", "config", "cache"] {
+            fs::create_dir(root.path().join(directory)).unwrap();
+        }
+        let selector = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &selector, "--nocapture", "--test-threads=1"])
+            .env(ROOT, root.path())
+            .env("HOME", root.path().join("home"))
+            .env("XDG_RUNTIME_DIR", root.path().join("run"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let mut source = archived_source();
+    source.launch.session_id = Some("ended-thread".into());
+    let queue = ExitedQueue {
+        messages: vec![crate::chat::QueuedMessage::new(
+            "held".into(),
+            "Typed before the computer restarted".into(),
+        )],
+        account_scope: None,
+        confirmed_session: source.launch.session_id.clone(),
+    };
+    let mut record =
+        floor::Record::new(source.proof.clone().unwrap(), vec![source.clone()], vec![]);
+    record
+        .acknowledge_snapshot(&source, Default::default())
+        .unwrap();
+    assert!(record.retain_exited_queue(&source, queue.clone()));
+    record.save().unwrap();
+
+    let host = Arc::new(HostLock::new(HostState::new(HostSessionProof {
+        host_session_id: "after".into(),
+        boot_id: "after-the-restart".into(),
+        host_incarnation: "after".into(),
+    })));
+    let request = |request| process_request(&host, 1, request).map(|(response, ..)| response);
+    let read = |source: &Session, execution| {
+        request(ClientRequest::ChatReadExitedQueue {
+            source: source.clone(),
+            execution,
+        })
+    };
+    let refused = |source: &Session, execution| {
+        assert_eq!(
+            read(source, execution).unwrap_err().code,
+            ProtocolErrorCode::ProofMismatch
+        );
+    };
+    let returned = || {
+        let ServerResponse::ChatExitedQueue {
+            queued: Some(page), ..
+        } = read(&source, None).unwrap()
+        else {
+            panic!("the stopped pane returns its queue");
+        };
+        postcard::from_bytes::<ExitedQueue>(&page.bytes).unwrap()
+    };
+    assert_eq!(returned(), queue);
+    // Only the exact pane reaches it, and no execution of it runs any more.
+    refused(&source, Some(Uuid::new_v4()));
+    let mut changed = source.clone();
+    changed.launch.recipe.arguments.push("changed".into());
+    refused(&changed, None);
+
+    // Releasing it is idempotent. The pane keeps it for a window that could
+    // not record what it returned.
+    let release = || {
+        let response = request(ClientRequest::ChatCommitExitedQueue {
+            source: source.clone(),
+            queue_ids: vec!["held".into()],
+        });
+        assert!(matches!(response, Ok(ServerResponse::Accepted)));
+    };
+    release();
+    assert_eq!(returned(), queue);
+
+    // Nothing refers to the pane once its conversation resumed elsewhere.
+    floor::prune_unreferenced(|| Ok(Default::default()), None).unwrap();
+    refused(&source, None);
+    release();
+}
+
 fn archived_source() -> Session {
     use crate::{
         agent::Provider,

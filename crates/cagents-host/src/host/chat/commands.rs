@@ -689,13 +689,15 @@ pub(super) fn completed_queue_source(
 ) -> Result<Option<ProtocolError>, ProtocolError> {
     match validate_proof(source.proof.as_ref(), current) {
         Ok(()) => Ok(None),
+        // A predecessor can name only the exact descriptor in a receipt. The
+        // runtime archive drops an earlier boot's receipts, so after a restart
+        // of the computer only an update's stopped pane can still hold one.
         Err(mismatch)
             if source
                 .proof
                 .as_ref()
-                .is_some_and(|proof| proof.is_complete() && proof.boot_id == current.boot_id) =>
+                .is_some_and(HostSessionProof::is_complete) =>
         {
-            // A predecessor can name only the exact descriptor in a receipt.
             Ok(Some(mismatch))
         }
         Err(mismatch) => Err(mismatch),

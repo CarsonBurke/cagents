@@ -1471,7 +1471,9 @@ pub fn same_allocation(source: &Session, saved: &Session) -> bool {
 }
 
 impl Record {
-    pub(crate) fn retain_exited_queue(&mut self, source: &Session, queue: ExitedQueue) -> bool {
+    /// Takes custody of what the closed `source` never delivered, for its
+    /// stopped pane to return. Says whether this record can hold it.
+    pub fn retain_exited_queue(&mut self, source: &Session, queue: ExitedQueue) -> bool {
         let Some(saved) = self
             .snapshots
             .iter()

@@ -227,6 +227,9 @@ struct Row {
     /// Whether a process outside this window holds the conversation now, by
     /// its agent's lock on it.
     held: bool,
+    /// Whether the row returns messages the conversation never took, which
+    /// its name says whatever the conversation is called.
+    queued_draft: bool,
     /// Where it ran, as the reader knows it: its project, then its branch
     /// or worktree.
     place: String,
@@ -267,6 +270,7 @@ impl Row {
             updated_at_unix_ms: entry.updated_at_unix_ms,
             open: entry.open,
             held: false,
+            queued_draft: false,
             place,
             summary: None,
             bytes: None,
@@ -290,6 +294,7 @@ impl Row {
             updated_at_unix_ms: found.updated_at_unix_ms,
             open: false,
             held: false,
+            queued_draft: false,
             place,
             summary: Some(found.summary.clone()),
             bytes: Some(found.bytes),
@@ -323,6 +328,7 @@ impl Row {
             updated_at_unix_ms: listed.updated_at_unix_ms.unwrap_or(0),
             open: false,
             held: false,
+            queued_draft: false,
             place,
             summary: None,
             bytes: None,
@@ -337,6 +343,15 @@ impl Row {
         };
         row.index();
         row
+    }
+
+    /// Goes by `title`, keeping what a queued draft's row says it returns.
+    fn rename(&mut self, title: &str) {
+        self.title = if self.queued_draft {
+            format!("Queued draft · {title}")
+        } else {
+            title.to_owned()
+        };
     }
 
     fn index(&mut self) {
@@ -1350,23 +1365,18 @@ impl Cagents {
             .kept_chat_drafts
             .iter()
             .filter_map(|(id, draft)| {
-                if let Some(proof) = draft.confirmed_waiting.as_ref() {
-                    let key = proof.receipt_key();
-                    if !draft.waiting.is_empty()
-                        && !key.is_some_and(|key| self.returned_chat_queue(*id, key))
-                    {
-                        let entry = SavedConversation {
-                            card: *id,
-                            title: self.card_state(*id).map_or_else(
-                                || "Recovered queued messages".into(),
-                                |card| format!("Queued draft · {}", self.card_display_title(card)),
-                            ),
-                            session: proof.source.clone(),
-                            open: false,
-                            updated_at_unix_ms: draft.closed_at_unix_ms,
-                        };
-                        return Some((entry, key));
-                    }
+                if let Some(proof) = self.queued_draft_source(*id) {
+                    let entry = SavedConversation {
+                        card: *id,
+                        title: self.card_state(*id).map_or_else(
+                            || proof.source.launch.provider.chat_title().into(),
+                            |card| card.title.clone(),
+                        ),
+                        session: proof.source.clone(),
+                        open: false,
+                        updated_at_unix_ms: draft.closed_at_unix_ms,
+                    };
+                    return Some((entry, proof.receipt_key()));
                 }
                 draft.returned_terminal?;
                 self.kept_chat_entry(*id)
@@ -1692,6 +1702,18 @@ impl Cagents {
         self.resume_saved_conversation_with_intent(entry, read_history)
     }
 
+    /// The ended conversation whose undelivered messages are still kept for
+    /// the closed pane `card`, unless they were already returned.
+    fn queued_draft_source(&self, card: CardId) -> Option<&ConfirmedQueueSource> {
+        let draft = self.durable.kept_chat_drafts.get(&card)?;
+        let proof = draft.confirmed_waiting.as_ref()?;
+        (!draft.waiting.is_empty()
+            && !proof
+                .receipt_key()
+                .is_some_and(|key| self.returned_chat_queue(card, key)))
+        .then_some(proof)
+    }
+
     /// The given name (person over agent) of `card` across this window and any
     /// shared view held by the workspace model, so History rows reflect names
     /// set in another window too (#7854).
@@ -1886,6 +1908,7 @@ impl Cagents {
                     let place =
                         self.resume_place(&entry.session.launch.recipe.working_directory, None);
                     let mut row = Row::saved(entry, account, place);
+                    row.queued_draft = self.queued_draft_source(row.card).is_some();
                     // The store keeps the conversation's own title; show the
                     // pane's display name (including cross-window names and
                     // channel/agent titles) instead (#7854).
@@ -1894,10 +1917,9 @@ impl Cagents {
                             .map(|card| self.card_display_title(card))
                             .filter(|title| !title.is_empty())
                     });
-                    if let Some(name) = display
-                        && name != row.title
-                    {
-                        row.title = name.to_owned();
+                    let name = display.map_or_else(|| row.title.clone(), Into::into);
+                    if row.queued_draft || name != row.title {
+                        row.rename(&name);
                         row.index();
                     }
                     row.identity = Some(identity);
@@ -1964,7 +1986,7 @@ impl Cagents {
                             entry.title.clone_from(title);
                         }
                         if !renamed.contains(&row.card) {
-                            row.title.clone_from(title);
+                            row.rename(title);
                         }
                     }
                     row.summary = Some(found.summary.clone());
@@ -2203,11 +2225,12 @@ impl Cagents {
             }
             _ => true,
         });
-        let saved = self
-            .resume_ui
-            .rows
-            .iter()
-            .enumerate()
+        // A queued draft shares its conversation with the pane that resumed
+        // it, and that pane is the one the agent's answer describes.
+        let rows = || self.resume_ui.rows.iter().enumerate();
+        let saved = rows()
+            .filter(|(_, row)| row.queued_draft)
+            .chain(rows().filter(|(_, row)| !row.queued_draft))
             .filter_map(|(index, row)| Some((row.identity.clone()?, index)))
             .collect::<HashMap<_, _>>();
         let mut rows = Vec::new();
@@ -2218,13 +2241,16 @@ impl Cagents {
                 let renamed = self
                     .resume_pane_given_name(self.resume_ui.rows[index].card)
                     .is_some();
+                // The pane the picker was opened from holds it, not another
+                // process.
+                let held = held && self.resume_ui.hidden.as_ref() != Some(&key);
                 let row = &mut self.resume_ui.rows[index];
                 if let Some(title) = listed.title.as_ref() {
                     if let Source::Saved(entry) = &mut row.source {
                         entry.title.clone_from(title);
                     }
                     if !renamed {
-                        row.title.clone_from(title);
+                        row.rename(title);
                     }
                 }
                 row.updated_at_unix_ms = row
@@ -3138,11 +3164,11 @@ impl Cagents {
                             && !crate::daemon::HostLease::is_held(paths)
                                 .map_err(|error| error.to_string())?
                         {
-                            let boot = crate::daemon::read_boot_id()
-                                .map_err(|error| error.to_string())?;
-                            if source.proof.as_ref().is_some_and(|proof| proof.boot_id == boot) {
+                            if source.proof.as_ref().is_some_and(|proof| proof.is_complete()) {
                                 // Ask the successor for the old receipt before
-                                // starting another provider execution.
+                                // starting another provider execution. An
+                                // update's stopped pane keeps its input across
+                                // a restart of the computer as well.
                                 connect_local(&socket)?
                             } else {
                                 return Ok((None, Ok(None)));
@@ -3155,9 +3181,7 @@ impl Cagents {
                 };
                 let source_id = source.id;
                 let completed = if !source.native_continuity.retains_provider()
-                    && source.proof.as_ref().is_some_and(|proof| {
-                        proof.is_complete() && proof.boot_id == client.proof().boot_id
-                    })
+                    && source.proof.as_ref().is_some_and(|proof| proof.is_complete())
                 {
                     // A failed read from the owner is not evidence of an
                     // empty queue. Leave this history row available to Retry.
