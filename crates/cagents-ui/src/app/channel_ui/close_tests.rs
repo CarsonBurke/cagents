@@ -110,102 +110,410 @@ fn scripted_daemon(
         crate::terminal::ipc::ServerResponse,
     )>,
 ) -> (crate::control::ControlClient, std::thread::JoinHandle<()>) {
-    use crate::terminal::ipc::{
-        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
-        ServerResponse, read_frame, write_frame,
-    };
-    use std::os::unix::net::UnixStream;
-    let (stream, mut peer) = UnixStream::pair().unwrap();
-    peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
-    peer.set_write_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
+    let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let captured = source.clone();
-    let server = std::thread::spawn(move || {
-        let connect: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
-        assert!(matches!(connect.request, ClientRequest::Connect { .. }));
-        let mut respond = |request_id, response| {
-            write_frame(
-                &mut peer,
-                &ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: Some(request_id),
-                    proof: proof(),
-                    message: ServerMessage::Response { response },
-                },
-            )
-            .unwrap();
-        };
-        respond(
-            connect.request_id,
-            ServerResponse::Connected {
-                proof: proof(),
-                resumed: Vec::new(),
-            },
-        );
-        let mut terminal_inventory_read = false;
-        for (expected, response) in steps {
-            let request = loop {
-                let request: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
-                assert_eq!(request.proof, Some(proof()));
-                // Ordinary Close asks for terminal inventory too. Permit
-                // that ordering so the old ID-substitution policy reaches
-                // the ownership assertion, not a fixture protocol mismatch.
-                if request.request == (ClientRequest::ListPage { after: None }) {
-                    assert_eq!(expected, ClientRequest::ChatList);
-                    assert!(
-                        !terminal_inventory_read,
-                        "terminal inventory may be read only once"
-                    );
-                    terminal_inventory_read = true;
-                    write_frame(
-                        &mut peer,
-                        &ServerEnvelope {
-                            version: PROTOCOL_VERSION,
-                            request_id: Some(request.request_id),
-                            proof: proof(),
-                            message: ServerMessage::Response {
-                                response: ServerResponse::ListedPage {
-                                    terminals: Vec::new(),
-                                    complete: true,
-                                },
-                            },
-                        },
-                    )
-                    .unwrap();
-                    continue;
-                }
-                break request;
-            };
-            assert_eq!(request.request, expected);
-            write_frame(
-                &mut peer,
-                &ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: Some(request.request_id),
-                    proof: proof(),
-                    message: ServerMessage::Response { response },
-                },
-            )
-            .unwrap();
-        }
-        if let Some(request) = read_frame::<ClientEnvelope>(&mut peer).unwrap() {
-            if let ClientRequest::ChatAttach { session } = &request.request {
-                assert_eq!(
-                    session, &captured,
-                    "Fresh must never attach the replacement occupying the captured native ID"
-                );
-            }
-            panic!(
-                "unexpected cleanup after the captured source: {:?}",
-                request.request
-            );
-        }
-    });
+    let server = std::thread::spawn(move || answer_steps(peer, &captured, steps));
     (
         crate::control::ControlClient::from_stream(stream).unwrap(),
         server,
     )
+}
+
+fn answer_steps(
+    peer: std::os::unix::net::UnixStream,
+    captured: &crate::chat::Session,
+    steps: Vec<(
+        crate::terminal::ipc::ClientRequest,
+        crate::terminal::ipc::ServerResponse,
+    )>,
+) {
+    let steps = steps
+        .into_iter()
+        .map(|(request, response)| {
+            let answer = crate::terminal::ipc::ServerMessage::Response { response };
+            (request, answer)
+        })
+        .collect();
+    answer_with(peer, captured, steps);
+}
+
+/// [`answer_steps`] where the daemon also refuses.
+fn answer_with(
+    mut peer: std::os::unix::net::UnixStream,
+    captured: &crate::chat::Session,
+    steps: Vec<(
+        crate::terminal::ipc::ClientRequest,
+        crate::terminal::ipc::ServerMessage,
+    )>,
+) {
+    use crate::terminal::ipc::{
+        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+        ServerResponse, read_frame, write_frame,
+    };
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    peer.set_write_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let connect: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+    assert!(matches!(connect.request, ClientRequest::Connect { .. }));
+    let mut respond = |request_id, response| {
+        write_frame(
+            &mut peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(request_id),
+                proof: proof(),
+                message: ServerMessage::Response { response },
+            },
+        )
+        .unwrap();
+    };
+    respond(
+        connect.request_id,
+        ServerResponse::Connected {
+            proof: proof(),
+            resumed: Vec::new(),
+        },
+    );
+    let mut terminal_inventory_read = false;
+    for (expected, message) in steps {
+        let request = loop {
+            let request: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+            assert_eq!(request.proof, Some(proof()));
+            // Ordinary Close asks for terminal inventory too. Permit
+            // that ordering so the old ID-substitution policy reaches
+            // the ownership assertion, not a fixture protocol mismatch.
+            if request.request == (ClientRequest::ListPage { after: None }) {
+                assert_eq!(expected, ClientRequest::ChatList);
+                assert!(
+                    !terminal_inventory_read,
+                    "terminal inventory may be read only once"
+                );
+                terminal_inventory_read = true;
+                write_frame(
+                    &mut peer,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(request.request_id),
+                        proof: proof(),
+                        message: ServerMessage::Response {
+                            response: ServerResponse::ListedPage {
+                                terminals: Vec::new(),
+                                complete: true,
+                            },
+                        },
+                    },
+                )
+                .unwrap();
+                continue;
+            }
+            break request;
+        };
+        assert_eq!(request.request, expected);
+        write_frame(
+            &mut peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(request.request_id),
+                proof: proof(),
+                message,
+            },
+        )
+        .unwrap();
+    }
+    if let Some(request) = read_frame::<ClientEnvelope>(&mut peer).unwrap() {
+        if let ClientRequest::ChatAttach { session } = &request.request {
+            assert_eq!(
+                session, captured,
+                "Fresh must never attach the replacement occupying the captured native ID"
+            );
+        }
+        panic!(
+            "unexpected cleanup after the captured source: {:?}",
+            request.request
+        );
+    }
+}
+
+/// A conversation that changes accounts by itself after its channel's or
+/// worktree's conversations were listed is closed in the process it goes to.
+/// Until the move ends, the daemon can't say that it is closed.
+#[test]
+fn a_close_follows_a_conversation_that_changed_accounts() {
+    use crate::terminal::ipc::{ClientRequest, ProtocolError, ServerMessage, ServerResponse};
+    let source = captured_source();
+    let next = crate::chat::Session {
+        id: TerminalId::new(),
+        ..source.clone()
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (client, server) = scripted_daemon(
+        &source,
+        vec![
+            (ClientRequest::ChatList, listed(vec![source.clone()])),
+            // It left this process between the list and here.
+            (
+                ClientRequest::ChatAttach {
+                    session: source.clone(),
+                },
+                ServerResponse::Accepted,
+            ),
+            (
+                ClientRequest::ChatDetach { chat_id: source.id },
+                ServerResponse::Detached,
+            ),
+        ],
+    );
+    let left = source.clone();
+    let fresh = std::thread::spawn(move || {
+        let (peer, _) = listener.accept().unwrap();
+        let answer = |response| ServerMessage::Response { response };
+        let close = ClientRequest::ChatClose { chat_id: left.id };
+        let closed = ServerResponse::ChatClosed {
+            chat_id: left.id,
+            snapshot: Default::default(),
+        };
+        answer_with(
+            peer,
+            &next,
+            vec![
+                (
+                    ClientRequest::ChatList,
+                    answer(listed(vec![left.clone(), next.clone()])),
+                ),
+                (
+                    close.clone(),
+                    ServerMessage::Error(ProtocolError::daemon_busy()),
+                ),
+                (close, answer(closed)),
+            ],
+        );
+    });
+    close_sessions_through(
+        client,
+        &socket,
+        &[CardKind::Chat(source.clone())],
+        OpenAgents::Keep,
+    )
+    .unwrap();
+    server.join().unwrap();
+    fresh.join().unwrap();
+}
+
+/// A conversation about to change accounts is refused before its next process
+/// shows. The close waits for the move, whichever way that ends.
+#[test]
+fn a_close_waits_for_a_conversation_that_is_about_to_change_accounts() {
+    use crate::terminal::ipc::{
+        ClientRequest, ProtocolError, ProtocolErrorCode, ServerMessage, ServerResponse,
+    };
+    let source = captured_source();
+    let attach = ClientRequest::ChatAttach {
+        session: source.clone(),
+    };
+    let close = ClientRequest::ChatClose { chat_id: source.id };
+    let answer = |response| ServerMessage::Response { response };
+    let closed = || {
+        answer(ServerResponse::ChatClosed {
+            chat_id: source.id,
+            snapshot: Default::default(),
+        })
+    };
+    let unavailable = |message: &str| {
+        ServerMessage::Error(ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            message,
+            true,
+        ))
+    };
+    let run = |after| {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut steps = vec![
+            (
+                ClientRequest::ChatList,
+                answer(listed(vec![source.clone()])),
+            ),
+            (
+                close.clone(),
+                ServerMessage::Error(ProtocolError::daemon_busy()),
+            ),
+        ];
+        steps.extend(after);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let first = vec![
+                    (
+                        ClientRequest::ChatList,
+                        answer(listed(vec![source.clone()])),
+                    ),
+                    (
+                        attach.clone(),
+                        unavailable("Native chat ownership is changing"),
+                    ),
+                ];
+                answer_with(peer, &source, first);
+            });
+            scope.spawn(|| answer_with(listener.accept().unwrap().0, &source, steps));
+            close_sessions_through(
+                crate::control::ControlClient::from_stream(stream).unwrap(),
+                &socket,
+                &[CardKind::Chat(source.clone())],
+                OpenAgents::Keep,
+            )
+        })
+        .unwrap();
+    };
+    // The move ended the process the conversation arrived in, unseen.
+    run(vec![
+        (close.clone(), closed()),
+        (read_agents(), answer(model(Vec::new()))),
+    ]);
+    // The close took the move back, so the conversation closes where it was.
+    run(vec![
+        (
+            close.clone(),
+            ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::PermissionDenied,
+                "Client is not attached to this chat",
+                false,
+            )),
+        ),
+        (
+            attach.clone(),
+            answer(ServerResponse::ChatAttached {
+                session: source.clone(),
+                snapshot: Default::default(),
+            }),
+        ),
+        (close.clone(), closed()),
+    ]);
+}
+
+/// The process a conversation arrived in can refuse to close. The
+/// conversation then isn't closed, though its old process is gone and nobody
+/// had seen the new one.
+#[test]
+fn a_conversation_that_would_not_close_where_it_went_is_not_closed() {
+    use crate::terminal::ipc::{ClientRequest, ProtocolError, ProtocolErrorCode, ServerMessage};
+    let source = captured_source();
+    let next = source.account_successor();
+    let answer = |response| ServerMessage::Response { response };
+    let refused = |message: &str, retryable| {
+        ServerMessage::Error(ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            message,
+            retryable,
+        ))
+    };
+    let before = vec![
+        (
+            ClientRequest::ChatList,
+            answer(listed(vec![source.clone()])),
+        ),
+        (
+            ClientRequest::ChatAttach {
+                session: source.clone(),
+            },
+            refused("Native chat ownership is changing", true),
+        ),
+    ];
+    let during = vec![
+        (
+            ClientRequest::ChatList,
+            answer(listed(vec![source.clone()])),
+        ),
+        (
+            ClientRequest::ChatClose { chat_id: source.id },
+            refused("The chat's process did not end", false),
+        ),
+        (read_agents(), answer(model(Vec::new()))),
+    ];
+    let after = vec![(ClientRequest::ChatList, answer(listed(vec![next.clone()])))];
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let source = &source;
+    let closed = std::thread::scope(|scope| {
+        scope.spawn(|| answer_with(peer, source, before));
+        scope.spawn(|| {
+            // The close leaves a connection only once the next one answered.
+            for steps in [during, after] {
+                let peer = listener.accept().unwrap().0;
+                scope.spawn(move || answer_with(peer, source, steps));
+            }
+        });
+        close_sessions_through(
+            crate::control::ControlClient::from_stream(stream).unwrap(),
+            &socket,
+            &[CardKind::Chat(source.clone())],
+            OpenAgents::Keep,
+        )
+    });
+    let error = closed.unwrap_err();
+    assert!(error.contains("did not end"), "{error}");
+}
+
+/// A saved conversation that no process runs under its old ID is closed where
+/// the daemon moved it. Another process of the same conversation is one the
+/// reader opened, or the original of a switch the daemon refused: giving that
+/// switch's candidate up leaves it running.
+#[test]
+fn only_a_conversation_the_daemon_moved_is_closed_under_another_id() {
+    use crate::terminal::ipc::{
+        ClientRequest, ProtocolError, ProtocolErrorCode, ServerMessage, ServerResponse,
+    };
+    let original = captured_source();
+    let candidate = original.account_successor();
+    let close = |answer, open_agents| {
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let steps = vec![
+            (
+                ClientRequest::ChatList,
+                ServerMessage::Response {
+                    response: listed(vec![original.clone()]),
+                },
+            ),
+            (
+                ClientRequest::ChatClose {
+                    chat_id: candidate.id,
+                },
+                answer,
+            ),
+        ];
+        std::thread::scope(|scope| {
+            let daemon = scope.spawn(|| answer_with(peer, &original, steps));
+            let result = close_sessions_through(
+                crate::control::ControlClient::from_stream(stream).unwrap(),
+                std::path::Path::new("/nowhere/daemon.sock"),
+                &[CardKind::Chat(candidate.clone())],
+                open_agents,
+            );
+            daemon.join().unwrap();
+            result
+        })
+    };
+    for open_agents in [OpenAgents::Keep, OpenAgents::Spare] {
+        let refused = |message: &str| {
+            ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::TerminalUnavailable,
+                message,
+                false,
+            ))
+        };
+        let not_hosted = "Exact native chat is not hosted; explicit recovery is required";
+        close(refused(not_hosted), open_agents).unwrap();
+        let moved = ServerResponse::ChatClosed {
+            chat_id: candidate.id,
+            snapshot: Default::default(),
+        };
+        close(ServerMessage::Response { response: moved }, open_agents).unwrap();
+    }
 }
 
 /// #3095: giving up a conversation that failed to start must not retire

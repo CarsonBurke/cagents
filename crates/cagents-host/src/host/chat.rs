@@ -24,6 +24,8 @@ pub(in crate::host) use account_recovery::{
     AutomaticSwitch, DirectResume, can_resume_parked_direct, can_resume_stopped_login,
     recover_account, reopened_unnamed_login, resume_direct,
 };
+#[cfg(test)]
+pub(in crate::host) use account_recovery::{REACHED, Reached};
 mod lost_execution;
 pub(in crate::host) use lost_execution::lost_processes;
 use lost_execution::*;
