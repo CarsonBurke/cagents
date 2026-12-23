@@ -214,7 +214,7 @@ fn rows_name_every_fact_a_card_carries() {
 
 #[test]
 fn a_cards_sessions_are_counted_busiest_first() {
-    use cagents::agent::ActivityState::{Idle, Unknown, Waiting, Working};
+    use cagents::agent::ActivityState::{Background, Idle, Scheduled, Unknown, Waiting, Working};
     let session = |state| Session {
         id: cagents::model::TerminalId::new(),
         provider: Some(cagents::agent::Provider::Claude),
@@ -230,9 +230,11 @@ fn a_cards_sessions_are_counted_busiest_first() {
             session(Idle),
             session(Unknown),
             session(Waiting),
+            session(Background),
             session(Working),
+            session(Scheduled),
         ]),
-        "2 working, 1 waiting, 2 idle, 1 running"
+        "2 working, 1 waiting, 2 background, 2 idle, 1 running"
     );
 }
 

@@ -172,6 +172,46 @@ fn crashed(detail: Option<&str>) -> [(String, Option<String>); 1] {
     [("crashed".to_owned(), detail.map(str::to_owned))]
 }
 
+/// Every listing the daemon serves tells one status of an agent whose build
+/// runs on after its turn, and names the build, until its provider says the
+/// build is gone. It lost nothing meanwhile, so nothing is marked.
+#[test]
+fn a_command_left_running_is_listed_until_its_provider_drops_it() {
+    use crate::{
+        agent::background::{Background, Task, Tasks},
+        host::agent_execution,
+    };
+    let chat = Helped::new();
+    let listed = || {
+        let live = agent_execution::live_sessions(&chat.host);
+        assert_eq!(live.len(), 1);
+        let says = live[0].background.as_ref().map(|left| left.sentence(0));
+        (live[0].state, says, live[0].holds_work())
+    };
+    chat.works();
+    assert_eq!(listed(), (ActivityState::Working, None, true));
+    chat.reports(|script| {
+        script.activity = Some(ActivityState::Idle);
+        script.background = Some(Background {
+            tasks: Tasks::new([Task::new(None, "cargo build", true)], true),
+            ..Default::default()
+        });
+    });
+    assert_eq!(
+        listed(),
+        (
+            ActivityState::Background,
+            Some("Waiting for a background command: cargo build".into()),
+            false
+        )
+    );
+    let tally = agent_execution::tally(&chat.host);
+    assert_eq!((tally.working, tally.waiting), (0, 0));
+    chat.reports(|script| script.background = None);
+    assert_eq!(listed(), (ActivityState::Idle, None, false));
+    assert_eq!(chat.left(), []);
+}
+
 /// A helper from before it recorded what its provider was doing at the end
 /// leaves what the daemon last heard.
 #[test]

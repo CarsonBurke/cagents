@@ -980,6 +980,67 @@ mod tests {
         );
     }
 
+    /// What an agent left running reaches a client that knows of it. An older
+    /// one is told the agent is idle, as it was before, and an older source,
+    /// which never says, is read as saying nothing.
+    #[test]
+    fn an_older_peer_reads_an_agent_with_a_running_command_as_idle() {
+        use crate::{
+            agent::{
+                ActivityState, Provider,
+                background::{Background, Task, Tasks},
+            },
+            chat::Snapshot,
+            work::Session,
+        };
+        let tasks = Tasks::new([Task::new(Some("call".into()), "cargo build", true)], true);
+        let session = Session {
+            id: crate::model::TerminalId::new(),
+            provider: Some(Provider::Claude),
+            title: None,
+            state: ActivityState::Background,
+            background: Some(Background {
+                tasks: tasks.clone(),
+                subagents: 1,
+                wakes_at: Some(5),
+                unfinished: true,
+            }),
+        };
+        // With what follows each, which a misread field would shift.
+        let encode = || postcard::to_stdvec(&(&session, 7_u32)).unwrap();
+        let read = |bytes: &[u8]| postcard::from_bytes::<(Session, u32)>(bytes).unwrap();
+        assert_eq!(read(&encode()), (session.clone(), 7));
+        let older = encoding_for(BACKGROUND_WORK - 1, encode);
+        assert_eq!(
+            decoding_from(BACKGROUND_WORK - 1, || read(&older)),
+            (
+                Session {
+                    state: ActivityState::Idle,
+                    background: None,
+                    ..session.clone()
+                },
+                7
+            )
+        );
+        for state in [ActivityState::Background, ActivityState::Scheduled] {
+            let told = encoding_for(BACKGROUND_WORK - 1, || serde_json::to_value(state).unwrap());
+            assert_eq!(told, "Idle");
+        }
+
+        let snapshot = Snapshot {
+            left_running: tasks,
+            ..Snapshot::default()
+        };
+        let encode = || postcard::to_stdvec(&(&snapshot, 7_u32)).unwrap();
+        let read = |bytes: &[u8]| postcard::from_bytes::<(Snapshot, u32)>(bytes).unwrap();
+        let (current, after) = read(&encode());
+        assert_eq!((current.activity(), after), (ActivityState::Background, 7));
+        assert_eq!(current.left_running, snapshot.left_running);
+        let older = encoding_for(BACKGROUND_WORK - 1, encode);
+        let (old, after) = decoding_from(BACKGROUND_WORK - 1, || read(&older));
+        assert_eq!((old.activity(), after), (ActivityState::Idle, 7));
+    }
+
     /// What a waiting agent waits for reaches a client that knows the kinds,
     /// and an older one is told it waits, as it was before.
     #[test]

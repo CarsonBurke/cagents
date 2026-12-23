@@ -199,6 +199,23 @@ mod tests {
         }
     }
 
+    /// Work an agent waits for, or a turn it starts later, keeps its card
+    /// active though nothing shows the agent at work.
+    #[test]
+    fn an_agent_with_something_still_going_keeps_its_card_active() {
+        use cagents_repository::work::WorkSession as _;
+        for (state, active) in [
+            (ActivityState::Working, true),
+            (ActivityState::Approval, true),
+            (ActivityState::Background, true),
+            (ActivityState::Scheduled, true),
+            (ActivityState::Idle, false),
+            (ActivityState::Unknown, false),
+        ] {
+            assert_eq!(session(state).is_live(), active, "{state:?}");
+        }
+    }
+
     #[test]
     fn work_cards_follow_the_scoped_peer_encoding() {
         use crate::terminal_ipc::{WORKTREE_HEAD_COMPARISON, encoding_for};
