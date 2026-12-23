@@ -4001,12 +4001,12 @@ fn actual_find_navigation_keeps_its_thirty_second_expiry() {
         // Iced tasks yield before polling their futures. Receiving the
         // actual resume proves both batched timers have started.
         let started = tokio::time::Instant::now();
-        assert!(matches!(
-            stream.next().await,
-            Some(iced::runtime::Action::Output(cosmic::Action::App(
-                Message::ChatUi(Action::FindResume(..))
+        while !matches!(
+            stream.next().await.expect("navigation resumes"),
+            iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                Action::FindResume(..)
             )))
-        ));
+        ) {}
         tokio::time::advance(started + Duration::from_secs(29) - tokio::time::Instant::now()).await;
         assert!(stream.next().now_or_never().is_none());
         assert!(
@@ -4260,6 +4260,7 @@ fn drive_deep_find(append_target: bool) {
                 .expect("real request from an evicted unrelated leaf")
         });
         let mut stalled_locations = 0;
+        let mut navigated = false;
         let mut tree = Tree::empty();
         let viewport = iced::Rectangle::with_size(iced::Size::new(600.0, 500.0));
         let limits = layout::Limits::new(iced::Size::ZERO, viewport.size());
@@ -4424,12 +4425,14 @@ fn drive_deep_find(append_target: bool) {
                 push(&mut streams, app.update(message));
             }
             if release.is_some() {
+                let corrections = app
+                    .chat_runtime_mut(target)
+                    .unwrap()
+                    .find_navigation
+                    .correction_count();
+                navigated |= corrections.is_some();
                 assert!(
-                    app.chat_runtime_mut(target)
-                        .unwrap()
-                        .find_navigation
-                        .correction_count()
-                        .is_some_and(|count| count < 16),
+                    !navigated || corrections.is_some_and(|count| count < 16),
                     "delayed current geometry keeps Find pending without spending its correction budget"
                 );
                 if stalled_locations >= 24 {

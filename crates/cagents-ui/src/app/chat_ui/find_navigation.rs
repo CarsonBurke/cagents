@@ -520,12 +520,15 @@ impl Cagents {
         else {
             return Task::none();
         };
-        if !runtime.find_navigation.raw.complete {
+        let window = if runtime.find_navigation.raw.complete {
+            Task::none()
+        } else {
             runtime.scroll_memory.cancel_history_wheel();
             runtime.find_navigation.cancel_navigation();
-        }
+            self.start_raw_find(target).unwrap_or_else(Task::none)
+        };
         Task::batch([
-            self.start_raw_find(target).unwrap_or_else(Task::none),
+            window,
             self.read_find_origin(target),
             self.follow_whole_find(target),
         ])
@@ -2717,9 +2720,17 @@ pub(super) fn finish_indexing_for_test(app: &mut Cagents, mut task: Task<Message
             .unwrap()
         });
         match reply {
-            Action::SelectionPrepared(..) | Action::FindResume(..) => {
+            Action::SelectionPrepared(target, _) => {
+                // The test may have dropped the resume that was on its way.
+                if let Some(pending) = app
+                    .chat_runtime_mut(target)
+                    .and_then(|runtime| runtime.find_navigation.pending.as_mut())
+                {
+                    pending.resume = None;
+                }
                 task = app.handle_chat_ui(reply)
             }
+            Action::FindResume(..) => task = app.handle_chat_ui(reply),
             reply => return reply,
         }
     }

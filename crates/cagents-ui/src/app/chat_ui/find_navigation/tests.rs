@@ -1679,11 +1679,14 @@ fn a_navigation_without_a_slot_waits_for_it() {
                         action @ (Action::SelectionPrepared(..) | Action::FindResume(..)),
                     ))) = effect
                     {
-                        return action;
+                        return Some(action);
                     }
                 }
-                panic!("the catalog is prepared");
+                None
             });
+        let Some(prepared) = prepared else {
+            break;
+        };
         task = app.handle_chat_ui(prepared);
     }
     assert!(navigation(&mut app).1);
