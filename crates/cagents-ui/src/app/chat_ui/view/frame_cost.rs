@@ -468,53 +468,70 @@ fn streamed_reply(index: usize) -> String {
     }
 }
 
+/// A chat beside another, under its pane's header, as wide as a third of a
+/// window: its code and tables scroll sideways.
+fn side_by_side(items: Vec<chat::Item>) -> Pane {
+    let mut pane = Pane::new(items);
+    pane.origin = iced::Vector::new(530.0, 90.0);
+    pane.window = Size::new(530.0 + 440.0, 90.0 + 860.0);
+    pane.metadata.busy = true;
+    pane
+}
+
+fn commentary(id: String, text: String) -> chat::Item {
+    item(
+        id,
+        chat::Role::Assistant,
+        prose(text, false, chat::Phase::Commentary),
+    )
+}
+
 /// The layout that comes with a frame's view is the frame's only one: nothing
 /// in a chat asks for another when the shell then hands it the redraw event.
 /// A window laid out twice a frame costs every pane in it twice (#8946).
 #[test]
 fn a_streaming_chat_lays_each_frame_out_once() {
-    for reading_back in [false, true] {
-        let mut items = Vec::new();
-        items.push(item(
+    let mut relayouts = Vec::new();
+    for reading_back in [0.0, 700.0, 1_900.0] {
+        let mut items = vec![item(
             "prompt".into(),
             chat::Role::User,
             prose("Work through it.".into(), false, chat::Phase::Final),
-        ));
-        items.extend((0..30).map(|index| {
-            item(
-                format!("history-{index}"),
-                chat::Role::Assistant,
-                prose(streamed_reply(index), false, chat::Phase::Commentary),
-            )
-        }));
-        let mut pane = Pane::new(items);
-        pane.metadata.busy = true;
+        )];
+        items.extend(
+            (0..30).map(|index| commentary(format!("history-{index}"), streamed_reply(index))),
+        );
+        let mut pane = side_by_side(items);
         pane.publish();
         pane.settle_geometry();
         pane.frame();
-        if reading_back {
-            pane.wheel(1_500.0);
+        if reading_back > 0.0 {
+            pane.wheel(reading_back);
         }
-        let mut relayouts = Vec::new();
+        let mut present = |pane: &mut Pane, what: &str| {
+            for source in pane.presented_publication() {
+                relayouts.push(format!("{reading_back} px back, {what}: {source}"));
+            }
+        };
         for index in 0..8 {
-            pane.items.push(item(
-                format!("streamed-{index}"),
-                chat::Role::Assistant,
-                prose(String::new(), false, chat::Phase::Commentary),
-            ));
+            pane.items
+                .push(commentary(format!("streamed-{index}"), String::new()));
             let reply: Vec<char> = streamed_reply(index).chars().collect();
             for (chunk, text) in reply.chunks(40).enumerate() {
                 pane.tail().extend(text);
-                for source in pane.presented_publication() {
-                    relayouts.push(format!("reply {index} chunk {chunk}: {source}"));
-                }
+                present(&mut pane, &format!("reply {index} chunk {chunk}"));
             }
-            for output in [
-                None,
-                Some("a line of the output\n".repeat([3, 30, 400][index % 3])),
+            let output = "a line of the output\n".repeat([3, 30, 400][index % 3]);
+            for (step, status, output) in [
+                ("started", chat::ToolStatus::Running, ""),
+                ("printing", chat::ToolStatus::Running, output.as_str()),
+                ("finished", chat::ToolStatus::Succeeded, output.as_str()),
             ] {
-                let running = output.is_none();
-                let command = item(
+                if step != "started" {
+                    pane.items.pop();
+                }
+                let finished = status == chat::ToolStatus::Succeeded;
+                pane.items.push(item(
                     format!("command-{index}"),
                     chat::Role::Assistant,
                     ItemContent::Command {
@@ -522,32 +539,22 @@ fn a_streaming_chat_lays_each_frame_out_once() {
                         command: "rg -n frame src".into(),
                         working_directory: "/project".into(),
                         action: chat::CommandAction::Run,
-                        status: if running {
-                            chat::ToolStatus::Running
-                        } else {
-                            chat::ToolStatus::Succeeded
-                        },
-                        exit_code: (!running).then_some(0),
-                        duration_ms: (!running).then_some(1_250),
-                        output: output.unwrap_or_default(),
+                        status,
+                        exit_code: finished.then_some(0),
+                        duration_ms: finished.then_some(1_250),
+                        output: output.to_owned(),
                     },
-                );
-                if !running {
-                    pane.items.pop();
-                }
-                pane.items.push(command);
-                for source in pane.presented_publication() {
-                    relayouts.push(format!("command {index} running={running}: {source}"));
-                }
+                ));
+                present(&mut pane, &format!("command {index} {step}"));
             }
         }
-        assert!(
-            relayouts.is_empty(),
-            "reading_back={reading_back}: {} frames were laid out again:\n{}",
-            relayouts.len(),
-            relayouts.join("\n")
-        );
     }
+    assert!(
+        relayouts.is_empty(),
+        "{} frames were laid out again:\n{}",
+        relayouts.len(),
+        relayouts.join("\n")
+    );
 }
 
 /// A streamed chunk changes the selection document, so Find's document epoch
@@ -789,12 +796,13 @@ fn cold_runtime_of(provider: Provider, items: &[chat::Item]) -> (Runtime, Arc<Cl
     (runtime, handle)
 }
 
-/// The pane's view of `runtime`.
+/// The pane's view of `runtime`, at `origin` in its window.
 fn shown<'a>(
     runtime: &'a Runtime,
     shortcuts: &'a crate::settings::KeyboardShortcuts,
+    origin: iced::Vector,
 ) -> Element<'a, Message> {
-    runtime.view(
+    let pane = runtime.view(
         None,
         false,
         true,
@@ -806,7 +814,10 @@ fn shown<'a>(
         None,
         Vec::new(),
         true,
-    )
+    );
+    widget::container(pane)
+        .padding(iced::Padding::ZERO.left(origin.x).top(origin.y))
+        .into()
 }
 
 /// Finishes the text layouts the shown rows asked a worker for, and returns
@@ -851,6 +862,9 @@ pub(super) struct Pane {
     cache: Cache,
     theme: cosmic::Theme,
     shortcuts: crate::settings::KeyboardShortcuts,
+    /// Where the pane is in its window, and the window's size.
+    origin: iced::Vector,
+    window: Size,
     /// Input the next frame hands its interface after laying it out.
     pending_events: Vec<cosmic::iced::Event>,
 }
@@ -875,6 +889,8 @@ impl Pane {
             cache: Cache::new(),
             theme: cosmic::Theme::dark(),
             shortcuts: crate::settings::KeyboardShortcuts::default(),
+            origin: iced::Vector::ZERO,
+            window: WINDOW,
             pending_events: Vec::new(),
         }
     }
@@ -912,10 +928,10 @@ impl Pane {
         self.runtime.refresh();
         preparation::drain_fixture(&mut self.runtime);
         for _ in 0..16 {
-            let element = shown(&self.runtime, &self.shortcuts);
+            let element = shown(&self.runtime, &self.shortcuts, self.origin);
             let mut ui = UserInterface::build(
                 element,
-                WINDOW,
+                self.window,
                 std::mem::replace(&mut self.cache, Cache::new()),
                 &mut self.renderer,
             );
@@ -1023,8 +1039,8 @@ impl Pane {
     fn presented_frame(&mut self) -> Vec<String> {
         self.runtime.refresh();
         let mut ui = UserInterface::build(
-            shown(&self.runtime, &self.shortcuts),
-            WINDOW,
+            shown(&self.runtime, &self.shortcuts, self.origin),
+            self.window,
             std::mem::replace(&mut self.cache, Cache::new()),
             &mut self.renderer,
         );
@@ -1110,12 +1126,12 @@ impl Pane {
         self.runtime.refresh();
         let refreshed = clock.elapsed();
         let clock = Instant::now();
-        let element = shown(&self.runtime, &self.shortcuts);
+        let element = shown(&self.runtime, &self.shortcuts, self.origin);
         let viewed = clock.elapsed();
         let clock = Instant::now();
         let mut ui = UserInterface::build(
             element,
-            WINDOW,
+            self.window,
             std::mem::replace(&mut self.cache, Cache::new()),
             &mut self.renderer,
         );
