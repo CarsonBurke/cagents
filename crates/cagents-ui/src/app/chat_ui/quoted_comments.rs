@@ -190,6 +190,14 @@ mod tests {
         super::super::tests::publish(app, target, &handle, change);
     }
 
+    /// Brings the chat on screen, with its messages, which the daemon sends
+    /// only of a conversation that is.
+    fn show(app: &mut Cagents, card: CardId) {
+        chat_runtime_mut(app, card).set_visible(true).unwrap();
+        publish(app, card, |_| {});
+        assert!(!chat_runtime(app, card).presentation_evicted);
+    }
+
     /// Answers the command in flight as the provider does.
     fn answer(app: &mut Cagents, card: CardId, result: Result<(), String>) {
         let runtime = chat_runtime(app, card);
@@ -253,13 +261,12 @@ mod tests {
         assert!(quoted::quotes_comments(&draft), "it is all still there");
     }
 
-    /// A later message counts once its turn begins, also while its pane is
-    /// hidden and shows no messages; one whose turn fails first comes back
-    /// to the composer and gives nothing.
+    /// A later message counts once its turn begins; one whose turn fails
+    /// first comes back to the composer and gives nothing.
     #[test]
     fn a_later_message_delivers_its_quotes_once_its_turn_begins() {
         let project = tempfile::tempdir().unwrap();
-        for (visible, begins) in [(true, true), (false, true), (true, false)] {
+        for begins in [true, false] {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let card = super::super::tests::live_chat_in(
                 &mut app,
@@ -271,10 +278,8 @@ mod tests {
             chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text(&text));
             submit(&mut app, card);
             answer(&mut app, card, Ok(()));
+            show(&mut app, card);
             assert!(delivered(&mut app).is_empty(), "its turn is to begin");
-            chat_runtime(&app, card)
-                .visible
-                .store(visible, std::sync::atomic::Ordering::Relaxed);
             publish(&mut app, card, |snapshot| {
                 snapshot.busy = begins;
                 snapshot.turn_generation += u64::from(begins);
@@ -282,7 +287,7 @@ mod tests {
             });
             let delivered = delivered(&mut app);
             if begins {
-                assert_eq!(delivered, [text.trim_end()], "visible {visible}");
+                assert_eq!(delivered, [text.trim_end()]);
             } else {
                 assert!(delivered.is_empty());
                 let composer = chat_runtime(&app, card).composer.text();
@@ -374,11 +379,10 @@ mod tests {
             Some("asked"),
         );
         let text = quoted::draft(&work());
-        let runtime = chat_runtime_mut(&mut app, card);
-        runtime.set_visible(true).unwrap();
-        runtime.replace_draft(text_editor::Content::with_text(&text));
+        chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text(&text));
         submit(&mut app, card);
         answer(&mut app, card, Ok(()));
+        show(&mut app, card);
         let runtime = chat_runtime_mut(&mut app, card);
         runtime.set_visible(false).unwrap();
         assert!(runtime.warm_stamp().is_some());

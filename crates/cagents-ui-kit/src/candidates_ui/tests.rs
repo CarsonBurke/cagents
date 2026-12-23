@@ -1578,7 +1578,15 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         1_200.0,
         &widths,
     );
-    assert_eq!(selection, ["Select all 4", "Dismiss…", "Clear selection",]);
+    assert_eq!(
+        selection,
+        [
+            "Select all 4",
+            "Ask an agent",
+            "Dismiss…",
+            "Clear selection"
+        ]
+    );
 }
 
 #[test]
