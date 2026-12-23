@@ -149,7 +149,7 @@ pub fn before_image_steers<T>(_: &T) -> bool {
 /// itself: `ActivityState::Background` and `ActivityState::Scheduled`, and
 /// beside them the tasks it left running. A client before it is told such an
 /// agent is idle, without the tasks.
-pub const BACKGROUND_WORK: u16 = 322;
+pub const BACKGROUND_WORK: u16 = 324;
 
 pub fn before_background_work<T>(_: &T) -> bool {
     encoding_before(BACKGROUND_WORK)

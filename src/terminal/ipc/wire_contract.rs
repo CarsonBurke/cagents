@@ -220,7 +220,7 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
     ),
     (
         "cagents::work::Item",
-        &["subject", "summary", "size", "record"],
+        &["subject", "summary", "size"],
         WORK_DESCRIPTIONS,
     ),
     (

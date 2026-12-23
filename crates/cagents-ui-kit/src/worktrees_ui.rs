@@ -22,7 +22,6 @@ use cosmic::{
 use crate::{
     agent::Provider,
     candidates::{Candidate, CandidateId},
-    candidates_ui::{PullRequestPicker, pull_request_filter_picker},
     design::{self, Tone, space},
     model::{CardId, ChannelId, ProjectId, ProjectKind, WorktreeId},
     settings::PullRequestFilter,
@@ -32,7 +31,8 @@ use crate::{
         navigation::{Activation, Current},
     },
     ui_controls::{
-        Close, Icon, badge, icon_button, placeholder, pointer_moves_focus, popover, popover_item,
+        Close, Icon, badge, icon_button, placeholder, pointer_moves_focus, popover, popover_choice,
+        popover_item,
         search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
     },
     work_ui::Layout,
@@ -299,7 +299,7 @@ pub enum Effect {
     Layout(Layout),
     Sidebar(SidebarAction),
     FocusPane(CardId),
-    /// Remember the pull request filter, which the Candidates view shares.
+    /// Remember the pull request filter.
     SavePullRequestFilter(PullRequestFilter),
     OpenCandidate(CandidateId),
 }
@@ -408,8 +408,7 @@ impl State {
         self.filter.fold();
     }
 
-    /// Whether the window offers candidates, which the view switches to and
-    /// says its filter is shared with.
+    /// Whether the window offers candidates, which the view switches to.
     pub fn offer_candidates(&mut self, offered: bool) {
         self.hides_candidates = !offered;
     }
@@ -811,23 +810,11 @@ impl<'a> View<'a> {
             self.shortcuts,
             Action::Filter,
         );
-        let pull_requests = pull_request_filter_picker(
-            PULL_REQUESTS_CONTROL_ID,
-            self.state.pull_requests,
-            self.state.pull_request_menu,
-            self.modal_open,
-            (!self.state.hides_candidates).then_some("Candidates are filtered the same way"),
-            PullRequestPicker {
-                toggle: Action::PullRequestMenu,
-                choose: Action::PullRequests,
-                dismiss: Action::Dismiss,
-            },
-        );
         // In a pane beside a chat, the controls that do not fit wrap
         // beneath the title rather than run past the pane's edge.
         let toolbar = crate::ui_controls::pane_toolbar(design::title("Worktrees"))
             .push_flexible(filter, crate::ui_controls::search_toggle::MIN_WIDTH)
-            .push(pull_requests)
+            .push(self.pull_request_picker())
             .push(
                 crate::work_ui::layout_switch(Layout::Worktrees, !self.state.hides_candidates).map(
                     |action| match action {
@@ -855,6 +842,76 @@ impl<'a> View<'a> {
             .padding(Padding::from([space::S, space::L]))
             .width(Length::Fill)
             .into()
+    }
+
+    /// Which worktrees are listed, by whether they have a pull request, as a
+    /// menu button showing the choice.
+    fn pull_request_picker(&self) -> Element<'a, Action> {
+        let current = self.state.pull_requests;
+        let open = self.state.pull_request_menu;
+        let label = match current {
+            PullRequestFilter::Any => "Any PR",
+            PullRequestFilter::With => "With PR",
+            PullRequestFilter::Without => "Without PR",
+        };
+        let anchor = widget::button::custom(
+            widget::row::with_children(vec![
+                widget::icon(Icon::PullRequest.handle())
+                    .size(design::COMPACT_ICON_SIZE)
+                    .into(),
+                design::body(label)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+                widget::icon(Icon::ChevronDown.handle())
+                    .size(design::COMPACT_ICON_SIZE)
+                    .into(),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center),
+        )
+        .name("Filter by pull request")
+        .id(widget::Id::new(PULL_REQUESTS_CONTROL_ID))
+        .class(crate::ui_controls::control_style(
+            open || current != PullRequestFilter::Any,
+            None,
+        ))
+        .padding([space::XS, space::S])
+        .on_press_maybe(self.gated(Action::PullRequestMenu(!open)));
+        let content = (open && !self.modal_open).then(|| {
+            pointer_moves_focus(
+                widget::column::with_children(
+                    PullRequestFilter::ALL
+                        .into_iter()
+                        .map(|filter| {
+                            popover_choice(
+                                match filter {
+                                    PullRequestFilter::Any => Icon::Grid,
+                                    PullRequestFilter::With => Icon::PullRequest,
+                                    PullRequestFilter::Without => Icon::DraftPullRequest,
+                                }
+                                .handle(),
+                                filter.label(),
+                                "",
+                                current == filter,
+                                Action::PullRequests(filter),
+                            )
+                            .into()
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .width(MENU_WIDTH),
+            )
+        });
+        popover(
+            crate::interaction::tooltip(anchor, current.label()),
+            content,
+            widget::popover::Position::Bottom,
+            Close::new(
+                Action::PullRequestMenu(false),
+                widget::Id::new(PULL_REQUESTS_CONTROL_ID),
+                Action::Dismiss,
+            ),
+        )
     }
 
     fn body(&self) -> Element<'a, Action> {

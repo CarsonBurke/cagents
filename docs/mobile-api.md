@@ -30,11 +30,13 @@ Restrict the phone's key to that command in `~/.ssh/authorized_keys`, so the
 key can do nothing else:
 
 ```text
-command="/home/person/.local/bin/cagents daemon bridge --mobile --start-work",restrict ssh-ed25519 AAAA... phone
+command="/home/person/.local/bin/cagents daemon bridge --mobile --phone SHA256:...",restrict ssh-ed25519 AAAA... phone
 ```
 
 Use the absolute path of the installed `cagents`. `restrict` disables port,
 agent and X11 forwarding and the terminal; the bridge needs none of them.
+`--phone` names the phone by its key's fingerprint, as `ssh-keygen -lf` prints
+it.
 
 The bridge acts with the person's own authority, like the desktop app: anyone
 holding the key can read the person's conversations, answer approvals and send
@@ -42,17 +44,65 @@ messages. It exposes only this API, never the daemon's internal protocol. It
 refuses to run inside an agent's shell, and starts the daemon if it isn't
 running.
 
-What else the key may do is what the person agreed to, written into its
-forced command, which only the computer's own user can change:
-`--start-work` lets it also start work, as [Starting work](#starting-work)
-describes. A key without it can't, whatever its phone sends; its welcome lists
-`start_work` in `withheld` instead (see [Features](#features)). `--start-work`
-is accepted only with `--mobile`.
+### What a phone may do
 
-A cagents from before `--start-work` refuses the flag, so after a downgrade
-a phone paired with it can't connect, and the older desktop doesn't list it
-to remove: remove the phone before downgrading, or remove its line from
-`authorized_keys` by hand.
+That line lets the key run the bridge; it doesn't allow the phone anything.
+The daemon keeps which phones the person allowed, by key fingerprint, and how
+much: to follow and answer agents, or also to start work, as [Starting
+work](#starting-work) describes. It changes that only for the person: when
+they pair a phone, answer for one in the desktop's phone menu, or run one of
+these in their own terminal:
+
+```sh
+cagents mobile phones                          # each phone and what it may do
+cagents mobile allow PHONE [--follow-only]     # by key fingerprint, or name once allowed
+cagents mobile remove PHONE
+```
+
+A phone nobody allowed gets a `not_allowed` error (without an `id`) in answer
+to its `hello`, and the bridge exits. So does one whose line in
+`authorized_keys` names another phone. A phone that may not start work is served without it: its welcome lists
+`start_work` in `withheld` (see [Features](#features)). When the person allows
+a phone more or less, or removes it, the bridges it has open say goodbye and
+exit; the next connection is served what the person allows by then.
+
+The record is `phone-access.json` in the data directory. It names each thing a
+phone may do beyond following and answering, such as `start_work`, and has
+only what the question the person answered told them of: when cagents learns to
+let phones do more, no phone may until the person is asked again. A name this
+cagents doesn't know is kept and allows nothing. The daemon reads the record
+as it starts and goes by its own copy from then on. While it can't read the
+record it serves no phone, and it tries again when a phone connects or the
+person looks. A record that is damaged is set aside as
+`phone-access.damaged.json`, and no phone is allowed until the person allows it
+again. When there is no record, the daemon starts one with the phones in
+`authorized_keys` whose lines don't name them, from before there was a record,
+each allowed what its line says.
+
+Removing a phone, or allowing it less, takes effect at once. When that can't be
+saved, the answer says so: it then holds only until the daemon restarts, so do
+it again.
+
+A line without `--phone`, from an earlier cagents or written by hand, still
+works once the person allows its phone. It says the most the phone may do:
+only following with `--mobile` alone, starting work too with `--mobile
+--start-work`. Because such bridges can't be told apart, one is served only
+while every phone whose line says the same is allowed. `cagents mobile allow`
+adds `--phone` to the line, and so does **Allow…** in the phone menu, shown for
+a phone that isn't allowed all it could be.
+
+A cagents from before `--phone` refuses the flag, so after a downgrade a phone
+paired with it can't connect, and the older desktop doesn't list it to remove:
+remove the phone before downgrading, or remove its line from
+`authorized_keys` by hand. Taking out the line alone leaves the phone in the
+record, still allowed if its key is ever added back. `cagents mobile remove`
+takes it out of both, by its fingerprint if the line is already gone.
+
+So a line in `authorized_keys` isn't enough to be served, and cagents refuses
+to change the record for an agent's session. This isn't a boundary against a program with the
+person's full access to their files and processes: a line says which phone it
+is for without proving it, the record is an ordinary file while no daemon runs,
+and SSH itself offers such a program other ways in.
 
 The bridge exits, closing the connection, whenever its daemon stops or is
 replaced; after an update, the next connection runs the updated bridge. A
@@ -132,14 +182,13 @@ the person. After `paired`, connect again with the phone's own key and run the
 bridge as described above: the computer has added
 
 ```text
-command="…/current/bin/cagents daemon bridge --mobile --start-work",restrict ssh-ed25519 AAAA… Pixel 9
+command="…/current/bin/cagents daemon bridge --mobile --phone SHA256:…",restrict ssh-ed25519 AAAA… Pixel 9
 ```
 
 and removed the one-time key. Pairing a phone the computer already lists
-again, with the same key, gives its line what the person allowed this time,
-keeping its name and the notifications it was set up for: this is how a
-phone paired before `--start-work` existed comes to start work. Closing the connection before the answer
-withdraws the request. The definitions are in
+again, with the same key, allows it what the person agreed to this time,
+keeping its name and the notifications it was set up for. Closing the
+connection before the answer withdraws the request. The definitions are in
 `cagents_mobile_api::pairing`.
 
 ## Framing
@@ -218,8 +267,8 @@ Decide by features, never by comparing `server_version`.
   doesn't allow, so they aren't in `features`: today only `start_work`, for
   a phone paired before the person was asked about starting work. Its ops
   are refused with `not_allowed`. Where the person would look for the
-  control, say that pairing the phone again on the computer allows it. An
-  absent `withheld` withholds nothing.
+  control, say that the computer's phone menu allows it, as does pairing the
+  phone again. An absent `withheld` withholds nothing.
 
 A change that adds a feature adds its name to `Feature` in
 `crates/mobile-api`, to the bridge's list once it serves all of it, to this

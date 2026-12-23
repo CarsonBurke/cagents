@@ -19009,10 +19009,6 @@
               "Container": "cagents::work::Size"
             }
           }
-        ],
-        [
-          "record",
-          "Str"
         ]
       ]
     },

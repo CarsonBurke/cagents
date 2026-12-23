@@ -66,7 +66,6 @@ fn item(branch: &str, project: &str) -> Item {
         subject: None,
         summary: None,
         size: None,
-        record: Default::default(),
     }
 }
 

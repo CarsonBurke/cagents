@@ -553,11 +553,20 @@ pub enum DaemonCommand {
         /// Serve the stable mobile API instead, as JSON lines (docs/mobile-api.md).
         #[arg(long, conflicts_with = "pair")]
         mobile: bool,
-        /// Let the phone start work: new channels, worktrees and agents.
-        /// Pairing writes it into a phone's forced command when the person
-        /// allows that (docs/mobile-api.md).
+        /// The phone this serves, by its key's fingerprint, for which the
+        /// daemon has what the person allowed. Pairing writes it into the
+        /// phone's forced command (docs/mobile-api.md).
         // Clap takes a requirement that conflicts with a given flag as met,
         // so the other modes are refused outright.
+        #[arg(
+            long,
+            value_name = "FINGERPRINT",
+            requires = "mobile",
+            conflicts_with_all = ["start_work", "pair", "multiplex"]
+        )]
+        phone: Option<String>,
+        /// Serve a phone whose line doesn't name it, and let it start work
+        /// if the person allowed that: new channels, worktrees and agents.
         #[arg(long, requires = "mobile", conflicts_with_all = ["pair", "multiplex"])]
         start_work: bool,
         /// Take one phone's pairing request for the pairing in this directory:
@@ -1246,7 +1255,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bridge_starts_work_only_for_a_phone() {
+    fn a_bridge_serves_one_phone_and_starts_work_only_for_a_phone() {
         let parse = |arguments: &[&str]| {
             Cli::try_parse_from(
                 ["cagents", "daemon", "bridge"]
@@ -1268,6 +1277,19 @@ mod tests {
         assert!(parse(&["--start-work"]).is_err());
         assert!(parse(&["--multiplex", "--start-work"]).is_err());
         assert!(parse(&["--pair", "/run/pairing", "--start-work"]).is_err());
+        assert_eq!(
+            parse(&["--mobile", "--phone", "SHA256:a"]).unwrap(),
+            (true, false)
+        );
+        for refused in [
+            &["--phone", "SHA256:a"][..],
+            &["--mobile", "--phone"],
+            &["--mobile", "--phone", "SHA256:a", "--start-work"],
+            &["--multiplex", "--phone", "SHA256:a"],
+            &["--pair", "/run/pairing", "--phone", "SHA256:a"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
     }
 
     /// A deferred command applies its arguments' own metadata once it is

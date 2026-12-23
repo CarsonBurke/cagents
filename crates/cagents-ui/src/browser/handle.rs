@@ -670,10 +670,12 @@ impl BrowserHandle {
     /// thread if it is not already running.
     ///
     /// `agent` names the agent's pane this is, whose page runs in the
-    /// agent's profile, apart from the person's.
+    /// agent's profile, apart from the person's. `window` is the window a
+    /// page opened that the card shows.
     pub fn spawn(
         restore: BrowserRestoreState,
         agent: Option<super::AgentPane>,
+        window: Option<super::PageWindow>,
         visible: bool,
         subsurface: Option<Arc<dyn WaylandSubsurfaceFactory>>,
     ) -> Result<Self, BrowserError> {
@@ -703,6 +705,7 @@ impl BrowserHandle {
             restore,
             visible,
             subsurface_factory: subsurface,
+            window,
             teardown,
         };
         engine::register(registration, agent)?;

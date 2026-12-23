@@ -144,7 +144,6 @@ fn project_items(
         subject: None,
         summary: None,
         size: None,
-        record: Default::default(),
     };
 
     if let Some(local) = project.local {
