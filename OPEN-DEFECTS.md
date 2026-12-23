@@ -18,8 +18,8 @@ fixed or shows it can't happen, and this file goes away with the last one.
 
 Two that another reader confirmed in the code:
 
-5. The account shown now follows a move (`agent.spec.account`, #8918). No test
-   shows it yet.
+5. Fixed: the account shown follows a move (`agent.spec.account`, #8918), as
+   `a_part_names_the_account_its_conversation_moved_to` shows. It has not run.
 6. A run held for a usage limit shows as Working.
    `Registry::agent_run_is_held` (#8921) tells it apart for OutOfUsage.
 

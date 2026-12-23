@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::{
+    account::Account,
     agent::Provider,
     agent_execution::HostedSession,
     candidates::runs::{ItemState, PartState},
@@ -10,6 +11,7 @@ use crate::{
         agent_execution::tests::{eventually, fixture, isolated},
         candidates::run_store::{MAX_RUNS, TAKEN_BACK},
     },
+    model::TerminalId,
     terminal_ipc::ClientRequest,
 };
 
@@ -396,9 +398,9 @@ fn stopping_a_run_interrupts_its_agent_and_takes_back_what_waited() {
     assert_eq!(runs.iter().map(|run| run.id).collect::<Vec<_>>(), [second]);
 }
 
-/// Runs `prompt` and stops it once its agent rests, with a command still
-/// running in the background.
-fn stop_at_rest(host: &SharedHost, handle: &Handle, root: &Path, prompt: &str) -> Run {
+/// Runs `prompt` until its agent rests, with a command still running in the
+/// background.
+fn until_at_rest(host: &SharedHost, handle: &Handle, root: &Path, prompt: &str) -> Uuid {
     let id = save(handle, root, prompt, &[item("fix")]);
     runner::runs_changed(host);
     let session = || {
@@ -429,11 +431,66 @@ fn stop_at_rest(host: &SharedHost, handle: &Handle, root: &Path, prompt: &str) -
         || read(handle, id).parts[0].state == PartState::Working,
         "the part never waited for what its agent left running",
     );
+    id
+}
+
+/// Stops the run of [`until_at_rest`].
+fn stop_at_rest(host: &SharedHost, handle: &Handle, root: &Path, prompt: &str) -> Run {
+    let id = until_at_rest(host, handle, root, prompt);
     let stop = RunRequest::Stop { id };
     handle
         .process_run(host, Authority::default(), stop)
         .unwrap();
     until_over(handle, id)
+}
+
+/// A conversation can go on under another account. The part names the one it
+/// is on now, not the one it started with.
+#[test]
+fn a_part_names_the_account_its_conversation_moved_to() {
+    if isolated("host::candidates::runs::tests::a_part_names_the_account_its_conversation_moved_to")
+        .is_some()
+    {
+        return;
+    }
+    let (host, handle, root) = daemon();
+    let _watching = runner::start(&host).unwrap();
+    let id = until_at_rest(&host, &handle, &root, "LEAVE_RUNNING");
+    let conversation = || read(&handle, id).parts[0].conversation.clone().unwrap();
+    let before = conversation();
+    let moved_to = Account::linked(Provider::Claude, Uuid::new_v4(), root.join("other")).id();
+    assert_ne!(before.account.as_ref(), Some(&moved_to));
+
+    // What the daemon records once another process has the conversation.
+    let successor = {
+        let registry = agent_execution::registry(&host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        let source = registry
+            .agent(before.agent.unwrap())
+            .unwrap()
+            .session
+            .unwrap();
+        let HostedSession::Chat(previous) = &source else {
+            panic!("a part has a chat");
+        };
+        registry.stop_agent_process(&source, items::now_ms()).unwrap();
+        let mut successor = previous.clone();
+        successor.id = TerminalId::new();
+        assert!(
+            registry
+                .adopt_successor(previous, &successor, Some(moved_to.clone()))
+                .unwrap()
+        );
+        successor.id
+    };
+    runner::runs_changed(&host);
+    eventually(
+        || conversation().account.as_ref() == Some(&moved_to),
+        "the part still names the account it started with",
+    );
+    let after = conversation();
+    assert_eq!(after.agent, before.agent);
+    assert_eq!(after.session, Some(successor));
 }
 
 #[test]
