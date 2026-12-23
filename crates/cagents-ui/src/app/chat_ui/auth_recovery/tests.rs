@@ -570,6 +570,13 @@ fn a_chat_that_works_again_keeps_its_account_before_that_is_read() {
         .record(&mut app.chat_runtime_mut(target).unwrap().session.launch.recipe);
     republish(&handle, |snapshot| snapshot.error = None);
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.signed_in_at.is_some(), "the chat noticed");
+    let launch = &runtime.session.launch;
+    assert_eq!(
+        app.chat_account(launch.provider, &launch.recipe).as_ref(),
+        Some(&id)
+    );
     assert!(
         app.account_ui.is_reading_for_test(&id),
         "the account is read again"
