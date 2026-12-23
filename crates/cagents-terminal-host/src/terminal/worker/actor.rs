@@ -3417,6 +3417,13 @@ impl Worker {
         self.reported_session = reported_session;
         self.adopt_agent_process(agent);
         self.agent_provider = self.agent_process.as_ref().map(|process| process.provider);
+        if let Some(hint) = &hint {
+            self.published
+                .last_agent
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .seen(hint, self.agent_process.as_ref());
+        }
         // An exiting root stops being recognizable before its exit is
         // reported. Finding no agent then is the end of the conversation last
         // observed, not the agent leaving it for another, so it stays the one

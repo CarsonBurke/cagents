@@ -499,6 +499,19 @@ impl TerminalHandle {
             .clone()
     }
 
+    /// The resume hint of the agent this worker last saw here, in the last
+    /// conversation it saw it in, whether or not it still runs. `None` until
+    /// the worker sees one.
+    pub fn last_agent_hint(&self) -> Option<String> {
+        self.inner
+            .published
+            .last_agent
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .hint()
+            .map(str::to_owned)
+    }
+
     /// Track the current committed terminal request and retain its exit
     /// proof until the broker publishes the settlement or another request.
     pub fn watch_waiting_agent(&self, process: Option<AgentProcessIdentity>) {
