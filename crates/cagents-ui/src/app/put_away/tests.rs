@@ -75,6 +75,9 @@ fn closing_a_working_chats_tab_leaves_the_chat_and_undo_brings_it_back() {
     assert!(app.notices.has(NoticeKey::PutAway));
     assert_eq!(app.put_away_actions().len(), 2);
     assert_eq!(app.put_away_here().collect::<Vec<_>>(), [working]);
+    // The channel's row goes to the tab that is left, so the notice names the
+    // button.
+    assert!(app.way_back(working).contains("1 more chat"));
     // Built again, as on returning to the channel, the strip keeps it hidden.
     app.rehide_closing_panes();
     assert!(!has_tab(&app, working));
@@ -123,6 +126,7 @@ fn the_last_tab_lands_on_the_next_channel_and_stays_in_reach() {
     drop(app.update(Message::CloseCard(working)));
     assert_eq!(app.durable.active_channel, Some(orders));
     assert!(app.notices.has(NoticeKey::PutAway));
+    assert!(app.way_back(working).contains("row in the sidebar"));
 
     drop(app.update(Message::ChannelUi(channel_ui::Action::Open(tokens))));
     assert_eq!(app.durable.active_channel, Some(tokens));
@@ -161,7 +165,12 @@ fn closing_other_panes_says_once_how_many_carry_on() {
 
     drop(app.update(Message::ChromeUi(chrome_ui::Action::CloseOthers(kept))));
     assert!(is_open(&app, working) && !has_tab(&app, working));
-    assert!(!is_open(&app, done));
+    assert!(!app.put_away.holds(done));
+    assert_eq!(
+        app.workspace.pending_close().map(|close| close.unmounting),
+        Some(done),
+        "the finished one is closing"
+    );
     assert!(app.notices.has(NoticeKey::PutAway));
     assert!(app.put_away_actions().is_empty(), "it names no one chat");
 }

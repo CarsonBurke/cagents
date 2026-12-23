@@ -2322,11 +2322,12 @@ the window.
 
 Closing a tab never stops a chat. One that is working, waiting for you,
 scheduled, or has something you haven't seen only loses its tab: it stays in
-the sidebar and carries on, and nothing of it is deleted. To get the tab back,
-click its row in the sidebar, press **Ctrl+Shift+Z**, which works from
-wherever you are, or go to it from a notification or search. While its channel
-has other tabs, the button after them, such as **2 more chats**, lists the
-chats without one. A chat that is done and that you have seen closes with its
+the sidebar and carries on, and nothing of it is deleted. While its channel has
+other tabs, the button after them, such as **2 more chats**, lists the chats
+without one and opens them again. When it has none, click its row in the
+sidebar. From wherever you are, **Ctrl+Shift+Z** brings the tab back, as does
+going to the chat from a notification or search. A chat that is done and that
+you have seen closes with its
 tab; **Ctrl+Shift+Z** or **Resume conversation** opens it again.
 
 **End chat**, in a tab's menu, the command palette and that list, stops a chat

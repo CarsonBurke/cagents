@@ -83,7 +83,7 @@ impl Keeps {
             Self::Working => format!("Still working: {name}"),
             Self::LeftRunning => format!("A command it started is still running: {name}"),
             Self::Scheduled => format!("Still scheduled: {name}"),
-            Self::Unseen | Self::Unknown => format!("Still open in the sidebar: {name}"),
+            Self::Unseen | Self::Unknown => format!("Still open: {name}"),
         }
     }
 
@@ -237,13 +237,40 @@ impl Cagents {
         self.put_away.told = Some((card, keeps));
         self.tell_put_away(
             format!(
-                "{}. Only its tab closed. Its row in the sidebar opens it again.",
-                keeps.sentence(&name)
+                "{}. Only its tab closed. {}",
+                keeps.sentence(&name),
+                self.way_back(card)
             ),
             keeps.goes_on(),
         );
         let landed = self.leave_emptied_strip();
         Some(Task::batch([hidden, landed, self.save_window_view_soon()]))
+    }
+
+    /// Where `card`, which just lost its tab, is opened again. Its channel's
+    /// row does it only while the channel shows no tab: with others there it
+    /// goes to those, and the button after them has the chat.
+    fn way_back(&self, card: CardId) -> String {
+        if let Some(button) = self.put_away_button_here() {
+            return format!("Open it again from \u{201c}{button}\u{201d} beside the tabs.");
+        }
+        let channel = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card));
+        if channel.is_some_and(|channel| self.channel_shows_a_tab(channel)) {
+            "Its channel in the sidebar still has it.".to_owned()
+        } else {
+            "Its row in the sidebar opens it again.".to_owned()
+        }
+    }
+
+    /// What the button after the tabs reads, while there are tabs before it.
+    fn put_away_button_here(&self) -> Option<String> {
+        let away = self.put_away_here().count();
+        (away > 0 && self.workspace.shown().next().is_some())
+            .then(|| Self::put_away_label(away, true))
     }
 
     /// Closes the tabs of a group of panes, and says how many carry on.
@@ -259,13 +286,17 @@ impl Cagents {
         if !away.is_empty() {
             self.put_away.told = None;
             let still = away.len();
+            let still = match still {
+                _ if still == closed => "All of them are".to_owned(),
+                1 => "1 is".to_owned(),
+                _ => format!("{still} are"),
+            };
+            let place = self.put_away_button_here().map_or_else(
+                || "in the sidebar".to_owned(),
+                |button| format!("under \u{201c}{button}\u{201d} beside the tabs"),
+            );
             self.tell_put_away(
-                if still == closed {
-                    format!("Closed {closed} tabs. All of them are still open in the sidebar.")
-                } else {
-                    let are = if still == 1 { "is" } else { "are" };
-                    format!("Closed {closed} tabs. {still} {are} still open in the sidebar.")
-                },
+                format!("Closed {closed} tabs. {still} still open {place}."),
                 false,
             );
             tasks.push(self.save_window_view_soon());
