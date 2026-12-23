@@ -1362,6 +1362,42 @@ fn worktree_changes_icons_default_on_and_persist_when_disabled() {
 }
 
 #[test]
+fn long_sidebar_titles_take_two_lines_until_one_is_chosen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let defaults = AppSettings::default();
+    let document = toml::to_string(&defaults).unwrap();
+    // A file from before the setting.
+    let legacy = document
+        .lines()
+        .filter(|line| !line.starts_with("sidebar_titles"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_ne!(legacy, document.trim_end());
+    fs::write(&path, legacy).unwrap();
+    assert_eq!(load(&path).unwrap().sidebar_titles, SidebarTitles::TwoLines);
+
+    let one_line = AppSettings {
+        sidebar_titles: SidebarTitles::OneLine,
+        ..defaults
+    };
+    fs::write(&path, toml::to_string(&one_line).unwrap()).unwrap();
+    assert_eq!(load(&path).unwrap(), one_line);
+    // A version that doesn't know a setting reads the file all the same, as
+    // the versions before this one read theirs.
+    let newer = format!(
+        "a_setting_of_a_later_version = \"kept\"\n{}",
+        toml::to_string(&one_line).unwrap()
+    );
+    fs::write(&path, newer).unwrap();
+    assert_eq!(load(&path).unwrap(), one_line);
+
+    for titles in SidebarTitles::ALL {
+        assert_eq!(SidebarTitles::from_key(titles.key()), Some(titles));
+    }
+}
+
+#[test]
 fn existing_settings_keep_preferences_when_appearance_keys_are_absent() {
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);

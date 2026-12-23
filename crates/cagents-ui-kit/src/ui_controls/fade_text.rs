@@ -17,6 +17,10 @@ use cosmic::{Element, Renderer, Theme};
 use crate::design;
 
 mod highlighted;
+mod two_lines;
+pub use two_lines::MeasuredWidth;
+#[cfg(test)]
+pub(crate) use two_lines::SHAPED;
 
 /// How far into the text the fade reaches.
 ///
@@ -344,6 +348,17 @@ impl<'a> FadeText<'a> {
     pub fn lines(mut self, lines: usize) -> Self {
         self.lines = lines.max(1);
         self
+    }
+
+    /// The text across its row: on one line, as it is without this, or over
+    /// two lines each `line` high where its row has the height for both, with
+    /// an ellipsis where even those do not hold it. The row decides which, by
+    /// the height it gives, so what else is in it never adds a line.
+    ///
+    /// The two lines are shaped when they are drawn. [`FadeText::limit`],
+    /// [`FadeText::whole`] and [`FadeText::least`] apply only to the one.
+    pub fn two_lines_of<Message: 'a>(self, line: f32) -> Element<'a, Message> {
+        two_lines::element(self, line)
     }
 
     /// Sets the stretches of the text at `ranges`, byte ranges in order, in
