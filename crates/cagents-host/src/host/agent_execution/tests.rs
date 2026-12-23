@@ -243,6 +243,11 @@ while IFS= read -r frame; do
             while [ ! -e "$HOME/../initialize-release" ]; do sleep 0.01; done
           fi
           ;;
+        # Records each permission mode it is given.
+        *'"subtype":"set_permission_mode"'*)
+          mode=${frame#*'"mode":"'}
+          printf '%s\n' "${mode%%'"'*}" >> "$HOME/../permission-modes"
+          ;;
         # Report the context usage a test supplies.
         *'"subtype":"get_context_usage"'*)
           if [ -e "$HOME/../context-usage" ]; then

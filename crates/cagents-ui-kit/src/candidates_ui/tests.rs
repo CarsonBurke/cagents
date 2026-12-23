@@ -670,7 +670,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
         "{conflicting}"
     );
     set(&mut item, |pull_request| {
-        pull_request.mergeable = None;
+        pull_request.mergeable = Some(true);
         pull_request.review = Some(work::Review::ChangesRequested);
     });
     let reviewed = name(&item);
@@ -799,6 +799,97 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
     item.sessions = vec![agent(3, ActivityState::Working)];
     let carried_on = state(&item, &[(session(1), cut_off(None))]);
     assert!(!row_name(&carried_on).contains("Cut off"));
+}
+
+/// An agent that filed several pieces of work stopped on one of them.
+#[test]
+fn a_stop_marks_only_the_work_its_agent_was_last_on() {
+    let by_one = |id: u128, created_ms| Candidate {
+        project: "/atlas/.git".into(),
+        worktree: format!("/trees/atlas-{id}").into(),
+        branch: id.to_string(),
+        author: candidate(1, "", 0).author,
+        ..candidate(id, &format!("Work {id}"), created_ms)
+    };
+    let filed = vec![by_one(1, NOW - 2), by_one(2, NOW - 1), by_one(3, NOW)];
+    let marked = |items: Vec<Item>, filed: &[Candidate]| {
+        let mut state = viewing(board(&["atlas"], items), filed.to_vec());
+        state.set_halts(HashMap::from([(session(1), cut_off(None))]));
+        let mut marked: Vec<_> = state
+            .rows
+            .iter()
+            .filter(|row| state.halt(row).is_some())
+            .map(|row| row.title.clone())
+            .collect();
+        marked.sort();
+        marked
+    };
+    let items = || ["1", "2", "3"].map(|name| branch("atlas", name, "wip", 1));
+    // Once it exits, the last it filed is all there is to go by.
+    assert_eq!(marked(items().to_vec(), &filed), ["Work 3"]);
+    let there = || work::Session {
+        id: session(1),
+        provider: Some(Provider::Claude),
+        title: None,
+        state: ActivityState::Idle,
+        background: None,
+    };
+    // It went back to the first, or on to work nobody filed.
+    let mut back = items();
+    back[0].sessions = vec![there()];
+    assert_eq!(marked(back.to_vec(), &filed), ["Work 1"]);
+    let mut on = items().to_vec();
+    let mut unfiled = branch("atlas", "4", "Work 4", 1);
+    unfiled.sessions = vec![there()];
+    on.push(unfiled);
+    assert_eq!(marked(on.clone(), &filed), ["Work 4"]);
+    // The main checkout is where it filed from, not other work.
+    on[3].worktree.as_mut().unwrap().primary = true;
+    assert!(marked(on, &filed).contains(&"Work 3".to_owned()));
+}
+
+/// Its agent having stopped doesn't hide what blocks the work.
+#[test]
+fn a_row_says_both_that_its_agent_stopped_and_what_blocks_the_work() {
+    let mut item = branch("atlas", "feat/labels", "wip", 2);
+    item.pull_request = Some(work::PullRequest {
+        read: Some(work::Read {
+            at_unix_ms: NOW,
+            reader: 1,
+        }),
+        ..pull_request(48, "Labels")
+    });
+    item.sessions = vec![work::Session {
+        id: session(2),
+        provider: Some(Provider::Claude),
+        title: None,
+        state: ActivityState::Idle,
+        background: None,
+    }];
+    let name = |change: fn(&mut work::PullRequest), halt: Halt| {
+        let mut item = item.clone();
+        change(item.pull_request.as_mut().unwrap());
+        let mut state = viewing(board(&["atlas"], vec![item]), Vec::new());
+        state.set_halts(HashMap::from([(session(2), halt)]));
+        row_name(&state)
+    };
+    let conflicting = name(
+        |pull_request| pull_request.mergeable = Some(false),
+        cut_off(None),
+    );
+    assert!(
+        conflicting.contains(", Cut off, Has merge conflicts, "),
+        "{conflicting}"
+    );
+    assert_eq!(conflicting.matches("merge conflicts").count(), 1);
+    let reviewed = name(
+        |pull_request| pull_request.review = Some(work::Review::ChangesRequested),
+        Halt::OutOfUsage("Out of usage".into()),
+    );
+    assert!(
+        reviewed.contains(", Out of usage, Changes requested, "),
+        "{reviewed}"
+    );
 }
 
 /// The person can be done with what an agent left without opening its chat.

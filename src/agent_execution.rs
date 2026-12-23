@@ -458,6 +458,19 @@ pub struct Submit {
     pub idempotency_key: String,
 }
 
+impl Submit {
+    /// What names the agent this starts: its first task, or for a
+    /// conversation it goes on with, that conversation's title.
+    pub fn subject(&self) -> &str {
+        match &self.destination {
+            Destination::Saved(_, saved) => saved.title.as_deref(),
+            Destination::New(_) | Destination::Existing(_) => None,
+        }
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(&self.prompt)
+    }
+}
+
 /// Prefixes the idempotency key of the run an agent takes a message as, so
 /// each message becomes at most one run. Only the daemon's courier makes such
 /// keys: [`Submit::validate_client`] refuses them from clients, so no client
@@ -826,6 +839,56 @@ impl State {
 
     pub fn wait_ready(self) -> bool {
         self.is_terminal() || self == Self::Waiting
+    }
+}
+
+/// How a provider ended that failed before its prompt's final result. The
+/// run's diagnostic opens with it, in words [`ProviderExit::said_in`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderExit {
+    Status(i32),
+    Signal(i32),
+}
+
+const EXITED_WITH_STATUS: &str = "The provider exited with status ";
+const TERMINATED_BY_SIGNAL: &str = "The provider was terminated by signal ";
+
+impl ProviderExit {
+    /// `None` when the provider exited cleanly.
+    pub fn of(status: std::process::ExitStatus) -> Option<Self> {
+        use std::os::unix::process::ExitStatusExt;
+        match status.code() {
+            Some(0) => None,
+            Some(code) => Some(Self::Status(code)),
+            None => status.signal().map(Self::Signal),
+        }
+    }
+
+    pub fn diagnostic(self) -> String {
+        let (ended, number) = match self {
+            Self::Status(code) => (EXITED_WITH_STATUS, code),
+            Self::Signal(signal) => (TERMINATED_BY_SIGNAL, signal),
+        };
+        format!("{ended}{number} before reporting this prompt's final result")
+    }
+
+    pub fn said_in(diagnostic: &str) -> Option<Self> {
+        let number = |ended: &str| -> Option<i32> {
+            let (number, _) = diagnostic.strip_prefix(ended)?.split_once(' ')?;
+            number.parse().ok()
+        };
+        number(EXITED_WITH_STATUS)
+            .map(Self::Status)
+            .or_else(|| number(TERMINATED_BY_SIGNAL).map(Self::Signal))
+    }
+}
+
+impl std::fmt::Display for ProviderExit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(code) => write!(formatter, "exit {code}"),
+            Self::Signal(signal) => write!(formatter, "signal {signal}"),
+        }
     }
 }
 
@@ -1392,6 +1455,23 @@ mod tests {
         assert!(!State::Accepted.wait_ready());
         assert!(!State::Running.wait_ready());
         assert!(State::Interrupted.is_terminal());
+    }
+
+    #[test]
+    fn a_diagnostic_says_how_its_provider_ended() {
+        use std::os::unix::process::ExitStatusExt;
+        let exit = |raw| ProviderExit::of(std::process::ExitStatus::from_raw(raw));
+        assert_eq!(exit(0), None);
+        for (raw, expected, words) in [
+            (3 << 8, ProviderExit::Status(3), "exit 3"),
+            (9, ProviderExit::Signal(9), "signal 9"),
+        ] {
+            assert_eq!(exit(raw), Some(expected));
+            assert_eq!(expected.to_string(), words);
+            let diagnostic = format!("{}. And more", expected.diagnostic());
+            assert_eq!(ProviderExit::said_in(&diagnostic), Some(expected));
+        }
+        assert_eq!(ProviderExit::said_in("You've hit your limit"), None);
     }
 
     #[test]

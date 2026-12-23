@@ -7,7 +7,7 @@ use cagents::control::transcript_output::{ARRIVED, PLACED_IN, PlacedIn};
 use cagents::{
     agent_execution::{
         Accepted, Agent, Authority, Control, Destination, HostedSession, Operation, Placement,
-        Reply, Run, Spec, State, Submit, Summary, Surface, Target,
+        ProviderExit, Reply, Run, Spec, State, Submit, Summary, Surface, Target,
         directory::{Member, Scope, UsageLimit},
     },
     model::{AgentId, RunId},
@@ -2307,6 +2307,15 @@ impl ObservedStatus {
             "agent {agent_name} ({provider}) run {run_name} {:?}",
             run.state
         );
+        if run.state == State::Failed
+            && let Some(exit) = run
+                .result
+                .diagnostic
+                .as_deref()
+                .and_then(ProviderExit::said_in)
+        {
+            lines.push_str(&format!(" ({exit})"));
+        }
         if timed_out {
             lines.push_str(" (wait timed out)");
         }

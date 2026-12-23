@@ -17,11 +17,13 @@
 //! ends the wait: each changes the row only as they last read it.
 
 use super::{
-    Asked, Attempt, Continuations, Kept, Lineage, Outcome, RECENT, RECHECK, RETRY, SETTLING,
-    SharedHost, State, Stop, Turn, account_selection::AccountSelection, after, give_up, lineage_of,
-    mailbox, now, owed_modes, resume, runtime, sooner, with_registry,
+    Asked, Attempt, Continuations, Kept, Lineage, MODE_NOT_SAVED, Outcome, RECENT, RECHECK, RETRY,
+    Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn,
+    account_selection::AccountSelection, after, conversation_of, give_up, lineage_of, mailbox, now,
+    owed_modes, resume, runtime, sooner, with_registry,
 };
 use crate::{
+    account::AccountId,
     agent::Provider,
     agent_execution::{HostedSession, directory::UsageLimit},
     chat::{self, Launch, Session, Snapshot},
@@ -49,6 +51,9 @@ const REOPEN: Duration = Duration::from_secs(5 * 60);
 const OVERDUE: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a missing directory is waited for, as while a drive is mounted.
 const MOUNTED: Duration = Duration::from_secs(10 * 60);
+/// How long a permission mode the person chooses waits for another choice of
+/// theirs to reach the conversation.
+const ANOTHER_CHOICE: Duration = Duration::from_secs(1);
 /// How far apart conversations that waited start.
 const SPACING: Duration = Duration::from_secs(5);
 /// How long an account that refused a conversation just as it was asked to go
@@ -501,6 +506,7 @@ impl Continuations {
             None if wait.phase == WaitPhase::Waiting => wait.phase = WaitPhase::Asking,
             None => {}
         }
+        wait.on = account_in(wait, &session);
         wait.session = session;
         with_registry(host, |registry| registry.change_limit_wait(wait))?;
         let mut state = self.state();
@@ -601,10 +607,12 @@ impl Continuations {
                             if wait.run.is_none()
                                 && (wait.waits_for.is_some() || wait.phase == WaitPhase::Ended) =>
                         {
+                            let arrived = arrived_in(&wait, outcome.successor.as_ref());
                             self.change(courier, host, lineage, |wait| {
                                 wait.phase = WaitPhase::Ended;
-                                if let Some(successor) = &outcome.successor {
-                                    wait.session = successor.clone();
+                                if let Some((session, on)) = arrived {
+                                    wait.session = session;
+                                    wait.on = on;
                                 }
                             })
                         }
@@ -633,12 +641,15 @@ impl Continuations {
         successor: Option<&Session>,
     ) -> Result<(), String> {
         let wait = with_registry(host, |registry| registry.limit_wait(lineage))?;
-        if wait.is_none_or(|wait| wait.phase != WaitPhase::Ended || wait.run.is_some()) {
+        let Some(wait) = wait.filter(|wait| wait.phase == WaitPhase::Ended && wait.run.is_none())
+        else {
             return self.over(courier, host, lineage, stopped);
-        }
+        };
+        let arrived = arrived_in(&wait, successor);
         self.change(courier, host, lineage, |wait| {
-            if let Some(successor) = successor {
-                wait.session = successor.clone();
+            if let Some((session, on)) = arrived {
+                wait.session = session;
+                wait.on = on;
             }
         })
     }
@@ -682,7 +693,7 @@ impl Continuations {
 
 impl Attempt<'_> {
     /// The conversation's process with the settings it had, and those: the one
-    /// it has, or one opened for it.
+    /// it has, or one opened for it. `kept` is what is saved of them.
     pub(super) fn open_as_it_was(
         &mut self,
         open: Option<(Session, runtime::Handle)>,
@@ -707,9 +718,21 @@ impl Attempt<'_> {
                 _ => {}
             }
         }
-        // From before it can be reached, nothing begins a turn in the mode it
-        // was launched with.
-        let conversation = source.launch.session_id.clone().unwrap_or_default();
+        // Neither the person nor mail begins a turn in the mode it was launched
+        // with, from before it can be reached, and what the person chose since
+        // the wait was read is not undone.
+        let conversation = conversation_of(&source);
+        self.hold_mode(&conversation)?;
+        if runs {
+            if let Some(moving) = &mut self.continuations.state().moving {
+                moving.successor = Some(from);
+            }
+            self.hold_mail(from);
+        }
+        // A message that no longer waits for it was noted before.
+        if self.ended() || self.wrote() {
+            return Err(Outcome::after(After::Over).into());
+        }
         let owing = match self.owe(&conversation, kept) {
             Ok(owing) => owing,
             Err(error) => {
@@ -743,11 +766,13 @@ impl Attempt<'_> {
         }
         self.hold_mail(session.id);
         self.chat = session.id;
-        let restored = self
-            .restore(&session, &handle, kept)
-            .and_then(|()| handle.snapshot(None).ok_or("its provider ended".into()));
+        let restored = self.restore(&handle, kept).and_then(|given| {
+            let shown = handle.snapshot(None).ok_or("its provider ended")?;
+            Ok(given.then_some(shown))
+        });
         let shown = match restored {
-            Ok(shown) => shown,
+            Ok(Some(shown)) => shown,
+            Ok(None) => return Err(Outcome::after(After::Look).into()),
             Err(error) => {
                 tracing::warn!(chat = %session.id, %error, "a limited conversation doesn't have the settings it had yet");
                 return Err(Outcome::refused().into());
@@ -761,6 +786,7 @@ impl Attempt<'_> {
         if went_on(&self.wait, &session.launch, Some(&shown)) == Some(true) {
             return Err(Outcome::after(After::Over).into());
         }
+        self.wait.on = account_in(&self.wait, &session);
         self.wait.session = session.clone();
         match self.save() {
             Ok(true) => Ok((session, handle, Kept::of(&shown))),
@@ -887,11 +913,37 @@ fn adopt_shown(host: &SharedHost, wait: &mut LimitWait) -> Result<(), String> {
     let Some(shown) = shown.filter(|shown| shown.id != wait.session.id) else {
         return Ok(());
     };
-    wait.on = AccountSelection::installation()?
-        .bound(&shown.launch)
-        .map(|account| account.id());
+    wait.on = account_in(wait, &shown);
     wait.session = shown;
     with_registry(host, |registry| registry.change_limit_wait(wait)).map(drop)
+}
+
+/// The account the conversation of `wait` has in `session`, a process of it.
+/// `None` where cagents can't tell, and then only what it waits for says when
+/// it goes on.
+pub(super) fn account_in(wait: &LimitWait, session: &Session) -> Option<AccountId> {
+    let accounts = match AccountSelection::installation() {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            tracing::warn!(chat = %session.id, %error, "cannot read which account a limited conversation has");
+            return None;
+        }
+    };
+    let on = |session: &Session| accounts.bound(&session.launch).map(|account| account.id());
+    let here = on(session);
+    if here.is_none() && on(&wait.session).is_none() {
+        // Neither launch names one, so it has the account it had.
+        return wait.on.clone();
+    }
+    here
+}
+
+/// Where a move took the conversation of `wait`, and the account it has there.
+fn arrived_in(
+    wait: &LimitWait,
+    successor: Option<&Session>,
+) -> Option<(Session, Option<AccountId>)> {
+    successor.map(|session| (session.clone(), account_in(wait, session)))
 }
 
 /// Whether someone went on with the conversation since the limit stopped it.
@@ -984,43 +1036,99 @@ pub(super) fn closed(host: &SharedHost, chat: TerminalId) {
     }
 }
 
-/// The permission mode the person is about to give a conversation.
+/// The permission mode the person gives a conversation. Nobody else changes it
+/// until this is dropped, once the conversation's process was told.
 pub(in crate::host) struct ChoosingMode {
     chat: TerminalId,
     mode: String,
+    held: owed_modes::Held,
+    /// What it takes the place of, where the conversation was owed one.
+    owed: Option<String>,
     /// What it takes the place of, where the conversation waits.
-    before: Option<(Option<String>, bool)>,
+    kept: Option<(Option<String>, bool)>,
 }
 
 /// The person chooses `mode` for `chat`. Saved before its process is told, so
-/// that nothing restores the one it had after that.
+/// that nothing gives it the one it had after that. Refused where it can't be
+/// saved, and while the conversation is given the one it had.
 pub(in crate::host) fn choosing_mode(
     host: &SharedHost,
     chat: TerminalId,
     mode: &str,
-) -> ChoosingMode {
-    let mut before = None;
-    change_waiting(host, chat, |wait| {
-        let kept = wait.kept.permission_mode.replace(mode.to_owned());
-        before = Some((kept, std::mem::replace(&mut wait.mode_chosen, true)));
-    });
-    ChoosingMode {
+) -> Result<ChoosingMode, String> {
+    let conversation = super::conversation(host, chat)
+        .map_or_else(|| chat.to_string(), |(conversation, _)| conversation);
+    let modes = host.services().owed_modes();
+    let held = modes
+        .hold(&conversation, ANOTHER_CHOICE)
+        .filter(|_| !super::arriving(host, chat))
+        .ok_or(SETTINGS_ON_THE_WAY)?;
+    let mut choosing = ChoosingMode {
         chat,
         mode: mode.to_owned(),
-        before,
+        owed: modes.get(&conversation),
+        held,
+        kept: None,
+    };
+    let saved = match host.services().execution_registry() {
+        Some(registry) => choosing.save(&mut registry.lock().unwrap_or_else(|p| p.into_inner())),
+        None => choosing.save_reopening(host),
+    };
+    if let Err(error) = saved {
+        tracing::warn!(%chat, %error, "cannot save the permission mode the person chose");
+        choosing.refused(host);
+        return Err(MODE_NOT_SAVED.into());
     }
+    Ok(choosing)
 }
 
 impl ChoosingMode {
+    fn save(&mut self, registry: &mut Registry) -> Result<(), String> {
+        if self.owed.is_some() {
+            self.held.owe(Some(&self.mode));
+            self.held.save(registry)?;
+        }
+        if let Some(mut wait) = registry.limit_wait_of(self.chat)? {
+            let mode = wait.kept.permission_mode.replace(self.mode.clone());
+            let chosen = std::mem::replace(&mut wait.mode_chosen, true);
+            if !registry.change_limit_wait(&mut wait)? {
+                return Err("the wait changed meanwhile".into());
+            }
+            self.kept = Some((mode, chosen));
+        }
+        Ok(())
+    }
+
+    /// A daemon that is still starting can't change what is saved, so a
+    /// conversation that waits takes no other mode until it can.
+    fn save_reopening(&self, host: &SharedHost) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if host.chat_presentation().has_deferred_native()
+            && Registry::read_reopening_workspace(|registry| registry.limit_wait_of(self.chat))?
+                .is_some()
+        {
+            return Err("the daemon is still starting".into());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = host;
+        if self.owed.is_some() {
+            self.held.owe(Some(&self.mode));
+        }
+        Ok(())
+    }
+
     /// Its process did not take the mode.
     pub(in crate::host) fn refused(self, host: &SharedHost) {
-        if let Some((mode, chosen)) = self.before {
+        if self.owed.is_some() {
+            self.held.owe(self.owed.as_deref());
+            if let Err(error) = owed_modes::save(host) {
+                tracing::warn!(chat = %self.chat, %error, "cannot save the permission mode a conversation is still owed yet");
+            }
+        }
+        if let Some((mode, chosen)) = self.kept {
             change_waiting(host, self.chat, |wait| {
-                // Unless they chose another since.
-                if wait.kept.permission_mode.as_ref() == Some(&self.mode) {
-                    wait.kept.permission_mode = mode;
-                    wait.mode_chosen = chosen;
-                }
+                wait.kept.permission_mode = mode;
+                wait.mode_chosen = chosen;
             });
         }
     }

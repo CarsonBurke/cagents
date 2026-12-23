@@ -4271,7 +4271,8 @@ fn console(
             }
             let choosing = mode
                 .as_ref()
-                .map(|mode| continuation::choosing_mode(host, terminal.id, mode));
+                .map(|mode| continuation::choosing_mode(host, terminal.id, mode))
+                .transpose()?;
             if let Err(error) = handle.try_command(command) {
                 if let (chat::runtime::Rejection::Refused(_), Some(choosing)) = (&error, choosing) {
                     choosing.refused(host);

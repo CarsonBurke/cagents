@@ -8650,6 +8650,92 @@ fn every_reported_position_lands_inside_its_own_protocol_line() {
     }
 }
 
+/// #1488: the `\r` of `\n\r` belongs to the next protocol line, so everything
+/// on that line was one character off, in both directions.
+#[test]
+fn a_caret_after_a_newline_and_carriage_return_counts_the_carriage_return() {
+    let content: text_editor::Content<cosmic::Renderer> = text_editor::Content::with_text("a\n\rb");
+    let before_b = text_editor::Position { line: 1, column: 0 };
+    assert_eq!(
+        super::caret_position(&content, before_b),
+        Some(LspPosition::new(1, 1))
+    );
+    assert_eq!(
+        caret_for_position(&content, LspPosition::new(1, 1)),
+        Some(before_b)
+    );
+
+    let atoms = ["", "a", "\n", "\r", "\r\n", "\n\r", "é"];
+    let mut texts = vec![String::new()];
+    for _ in 0..3 {
+        texts = texts
+            .iter()
+            .flat_map(|text| atoms.iter().map(move |atom| format!("{text}{atom}")))
+            .collect();
+    }
+    texts.sort();
+    texts.dedup();
+    for source in &texts {
+        let content: text_editor::Content<cosmic::Renderer> =
+            text_editor::Content::with_text(source);
+        let text = content.text();
+        let lines = content.line_count();
+        let mut start = 0;
+        for line in 0..lines {
+            let (editor_line, terminator) = content
+                .with_line(line, |text, ending| {
+                    (text.to_owned(), terminator_str(ending, line + 1 == lines))
+                })
+                .unwrap();
+            for column in (0..=editor_line.len()).filter(|at| editor_line.is_char_boundary(*at)) {
+                let caret = text_editor::Position { line, column };
+                let expected = position_for_offset(&text, start + column);
+                assert_eq!(
+                    super::caret_position(&content, caret),
+                    Some(expected),
+                    "{text:?} at {caret:?}"
+                );
+                // Two carets can share a position where the protocol leaves a
+                // `\r` out, so the way back is checked by position.
+                let back = caret_for_position(&content, expected).unwrap();
+                assert_eq!(
+                    super::caret_position(&content, back),
+                    Some(expected),
+                    "{text:?}: {expected:?} led back to {back:?}"
+                );
+            }
+            start += editor_line.len() + terminator.len();
+        }
+    }
+}
+
+/// The protocol has no position between a `\r` and the `\n` after it, so an
+/// edit with an edge there sends the whole document.
+#[test]
+fn an_edit_beside_a_carriage_return_sends_the_whole_document() {
+    let edit = |text: &str, start: (usize, usize), end: (usize, usize), inserted: &str| {
+        let mut content: text_editor::Content<cosmic::Renderer> =
+            text_editor::Content::with_text(text);
+        let at = |(line, column)| text_editor::Position { line, column };
+        let change = content
+            .replace_range_recorded(at(start), at(end), inserted)
+            .expect("the edit changes the text");
+        protocol_edit(&content, &change)
+    };
+    // Between the `\r` and the `\n`, before the edit or after it.
+    assert_eq!(edit("x\n\r\n", (1, 0), (1, 0), "b"), None);
+    assert_eq!(edit("x\n\rb\n", (1, 0), (1, 1), ""), None);
+    assert_eq!(edit("x\n\r\ny", (0, 1), (1, 0), ""), None);
+    // Further along the line, the range counts the `\r`.
+    assert_eq!(
+        edit("x\n\rab\n", (1, 1), (1, 2), "c"),
+        Some(LspTextEdit {
+            range: LspRange::new(LspPosition::new(1, 2), LspPosition::new(1, 3)),
+            new_text: "c".into(),
+        })
+    );
+}
+
 #[test]
 fn a_completion_applies_every_edit_and_reports_one_version() {
     let card = CardId::new();

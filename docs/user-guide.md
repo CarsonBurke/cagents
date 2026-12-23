@@ -1034,7 +1034,7 @@ Agents** open it.
 
 An agent's helpers fold into its row, which counts them. One that needs you is
 listed by itself instead, naming the agent it helps. Marks are the
-[sidebar's](#sidebar-marks), and a row's tooltip has what a narrow pane leaves
+[sidebar's](#see-which-agents-are-working-or-waiting), and a row's tooltip has what a narrow pane leaves
 out.
 
 `↑` and `↓` move through the list, `→` and `←` show and hide an agent's

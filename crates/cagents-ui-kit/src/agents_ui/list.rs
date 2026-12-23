@@ -604,6 +604,11 @@ fn standing(
             .unwrap_or_else(|| waits.look().label.to_owned());
         return (Group::NeedsYou, Some(waits), Some(asks));
     }
+    // Helpers still at work keep a refused chat reading as busy; the daemon
+    // drops the limit once a turn of its own is taken.
+    if let Some(why) = limited(member, provider, now_ms) {
+        return (Group::NotFinished, Some(AttentionState::Limited), Some(why));
+    }
     if member.session.state == ActivityState::Working && !member.exited {
         return (Group::Working, Some(AttentionState::Working), None);
     }
@@ -615,8 +620,8 @@ fn standing(
             going_on(member, now_ms),
         );
     }
-    if let Some((mark, why)) = stopped(member, provider, now_ms) {
-        return (Group::NotFinished, Some(mark), Some(why));
+    if let Some(why) = failed(member, provider) {
+        return (Group::NotFinished, Some(AttentionState::Failed), Some(why));
     }
     if let Some(fact) = left_off.filter(|fact| fact.unfinished) {
         return (
@@ -688,22 +693,19 @@ fn said_to_reset(provider: Provider, reset: &str) -> String {
     )
 }
 
+/// What to say of an agent whose account has no usage left.
+fn limited(member: &Member, provider: Provider, now_ms: u64) -> Option<String> {
+    out_of_usage(member.limit.as_ref()?, provider, now_ms)
+}
+
 /// Why an agent stopped before finishing, in words that stay true while the
 /// row does: it can be on screen long after the limit it names has reset.
-fn stopped(member: &Member, provider: Provider, now_ms: u64) -> Option<(AttentionState, String)> {
-    if let Some(why) = member
-        .limit
-        .as_ref()
-        .and_then(|limit| out_of_usage(limit, provider, now_ms))
-    {
-        return Some((AttentionState::Limited, why));
-    }
+fn failed(member: &Member, provider: Provider) -> Option<String> {
     let failure = member.failure.as_ref()?;
     // The failure stays until the next turn, naming a reset that has passed.
-    let why = match failure.split_once(" · resets ") {
+    Some(match failure.split_once(" · resets ") {
         Some((_, reset)) if member.exited => said_to_reset(provider, reset),
         Some((limit, _)) => format!("{limit}, since lifted"),
         None => failure.clone(),
-    };
-    Some((AttentionState::Failed, why))
+    })
 }
