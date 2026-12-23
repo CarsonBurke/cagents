@@ -656,8 +656,9 @@ pub(super) enum StopProgress {
 pub(super) enum StopBy {
     /// The person, in the conversation: the turn's outcome says so.
     Reader,
-    /// Someone from outside it, as `cagents agent interrupt` does.
-    Owner,
+    /// Someone from outside it, as `cagents agent interrupt` does, who may
+    /// have asked for the background `subagents` to end with the turn.
+    Owner { subagents: bool },
     /// The daemon, for its own ends, such as an update or a follow-up that
     /// takes the turn's place.
     Daemon,

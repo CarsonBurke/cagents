@@ -263,6 +263,7 @@ impl Claude {
                 ready,
                 async_input,
                 side_questions,
+                spares_background,
                 send_now_advertised,
                 saved_root,
                 saved_source,

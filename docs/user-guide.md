@@ -2101,7 +2101,9 @@ and path so the producer can supply a concrete supported image.
 - While an agent is working, messages you send wait in the queue above the
   composer. `Up` in an empty composer (or `Alt+Up` with a draft) takes the
   newest one back to edit. Escape in the composer interrupts active
-  work when no picker is open. `Ctrl+End` returns to the latest messages;
+  work when no picker is open. With Claude Code 2.1.323 or later, background
+  subagents keep running and can each be stopped on their own; an older one
+  ends them with the turn, so Escape asks for a second press first. `Ctrl+End` returns to the latest messages;
   **New activity** indicates messages received while reading earlier history.
 - Relative file links resolve from the conversation's working directory.
   Links such as `src/main.rs:42:5` open the editor at that line and column.

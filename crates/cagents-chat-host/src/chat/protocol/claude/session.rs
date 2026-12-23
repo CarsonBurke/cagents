@@ -286,8 +286,9 @@ impl Claude {
             skill_reach: SkillReach::Leading,
             stop_subagent: true,
             // Headless Claude Code's interrupt aborts the controller its
-            // background agents run under, so it stops them with the turn.
-            interrupt_stops_background: true,
+            // background agents run under, so it stops them with the turn,
+            // unless the request asks a release that can to spare them.
+            interrupt_stops_background: !self.spares_background,
             send_queued_now: self.async_input && self.send_now_advertised,
             // Between turns Claude Code starts what it has queued by itself,
             // so only what a Stop took out of there waits for the reader.
@@ -1124,7 +1125,11 @@ impl Claude {
                 ..Step::default()
             });
         }
-        let mut step = self.control(json!({"subtype":"interrupt", "_cagents_turn": generation}))?;
+        let mut request = json!({"subtype":"interrupt", "_cagents_turn": generation});
+        if self.spares_background && by != (StopBy::Owner { subagents: true }) {
+            request["spare_background_tasks"] = json!(true);
+        }
+        let mut step = self.control(request)?;
         let stop = string(&step.writes[0], "request_id").to_owned();
         if by.holds_queue() {
             let withdrawn = self.hold_queue()?;

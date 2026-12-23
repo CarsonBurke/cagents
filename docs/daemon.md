@@ -341,7 +341,7 @@ interrupt withdraws the prompts they queued, as it always does. An
 interruption the update did not record still needs acknowledgment. Updating
 from a daemon before protocol 257 instead interrupts the run as its owner
 would; where the provider's interrupt also stops its background agents, as
-Claude's does, that withdraws the prompts the owner queued behind it, unsent,
+Claude Code's does before 2.1.323, that withdraws the prompts the owner queued behind it, unsent,
 and the review says so for each such run. Messages from other agents are still
 delivered after the update. Choosing to wait instead lets each turn finish
 first. From confirmation, new turns are held rather

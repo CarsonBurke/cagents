@@ -26,6 +26,7 @@ impl Claude {
         if let Some(version) = data["claude_code_version"].as_str() {
             self.async_input = supports_async_input(version);
             self.side_questions = supports_side_questions(version);
+            self.spares_background = spares_background(version);
         }
         if let Some(models) = data["models"].as_array() {
             self.models = models.iter().filter_map(Model::from_claude).collect();
