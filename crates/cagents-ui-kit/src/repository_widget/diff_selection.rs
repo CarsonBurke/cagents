@@ -353,3 +353,6 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for FoldWash<'_> 
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
