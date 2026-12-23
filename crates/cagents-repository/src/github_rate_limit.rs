@@ -52,7 +52,6 @@ impl RateLimit {
         }
     }
 
-    #[cfg(any(feature = "host", feature = "ui", test))]
     pub fn primary(resource: impl Into<String>, retry_at: u64) -> Self {
         Self {
             retry_at,

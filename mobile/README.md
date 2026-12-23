@@ -23,6 +23,13 @@ What it does:
   card, such as Allow once or Deny for a short command. The rest open over
   the list with Review or Answer. Tapping a card opens its channel on its
   tab, and Back returns to Attention.
+- **Work.** The pull requests in progress, last touched first, and one
+  press away the branches without one: what each does, how much it
+  changes, and its checks and review. Work nobody has touched for a
+  while is folded away. Tapping one reads as a page: what the pull
+  request or its commits say, its checks, its commits, and the files it
+  changes, committed or not, each opening as a patch. **Changes** in a
+  conversation opens the page of the branch its agent works on.
 - **Conversations.** Follow a chat as it streams. Commands, edits and tool
   calls stay one line each until you tap them. On supported computers, open
   saved output, full file patches and stored images when you need them.
