@@ -416,10 +416,12 @@ impl Continuations {
             return Ok(Ok(true));
         }
         // A reading newer than the stop can show room before the reset.
-        let early = original && !limited && now >= self.state().not_before(wait.lineage);
-        if early && waits.until_ms.is_none_or(|until| after(now, GRACE) < until)
-            || room_elsewhere(host, wait)?
-        {
+        let here = now >= self.state().not_before(wait.lineage);
+        let lifted = original
+            && !limited
+            && here
+            && waits.until_ms.is_none_or(|until| after(now, GRACE) < until);
+        if lifted || sooner_than_known(host, wait, here)? {
             return Ok(Ok(false));
         }
         let look = after(now, RECHECK);
@@ -807,26 +809,38 @@ fn went_on(wait: &LimitWait, launch: &Launch, snapshot: Option<&Snapshot>) -> Op
     Some(last != *point)
 }
 
-/// Whether another account than the one `wait` ran out on is known to have
-/// room now.
-fn room_elsewhere(host: &SharedHost, wait: &LimitWait) -> Result<bool, String> {
-    if wait.waits_for.as_ref().is_none_or(|waits| waits.own) {
-        return Ok(false);
-    }
+/// Whether what is known of the accounts now lets `wait` go on before what it
+/// waits for, on its own one only where that is `here` to be asked, or says
+/// when that is where it wasn't known.
+fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<bool, String> {
+    let Some(waits) = &wait.waits_for else {
+        return Ok(true);
+    };
     let provider = wait.session.launch.provider;
     let accounts = AccountSelection::installation()?.for_conversation();
+    let model = super::super::settings::normalize_recorded_model(provider, wait.kept.model.clone());
+    let (model, effort) = (model.as_deref(), wait.kept.reasoning.as_deref());
+    if let Some(own) = wait
+        .on
+        .as_ref()
+        .and_then(|on| accounts.account(provider, on))
+        && (here && accounts.has_room(&own, wait.stopped_ms, model, effort)
+            || waits.until_ms.is_none()
+                && accounts
+                    .back(&own, model, effort)
+                    .is_some_and(|back| back > accounts.now()))
+    {
+        return Ok(true);
+    }
+    if waits.own {
+        return Ok(false);
+    }
     let mut left = with_registry(host, |registry| {
         registry.accounts_left(wait.lineage, accounts.now())
     })?;
     left.extend(wait.on.clone());
-    let model = super::super::settings::normalize_recorded_model(provider, wait.kept.model.clone());
     Ok(accounts
-        .select_elsewhere(
-            provider,
-            &left,
-            model.as_deref(),
-            wait.kept.reasoning.as_deref(),
-        )
+        .select_elsewhere(provider, &left, model, effort)
         .is_some())
 }
 
@@ -1008,5 +1022,15 @@ impl Continuations {
     fn moving_lineage(&self, host: &SharedHost, lineage: Lineage) -> Result<bool, String> {
         let source = self.state().moving.as_ref().map(|moving| moving.source);
         source.map_or(Ok(false), |source| Ok(lineage_of(host, source)? == lineage))
+    }
+}
+
+#[cfg(test)]
+impl Continuations {
+    /// Has the next pass look at every wait, as the one a minute later does.
+    pub(super) fn look_now(&self) {
+        for followed in self.state().waits.values_mut() {
+            followed.look = None;
+        }
     }
 }

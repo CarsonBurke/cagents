@@ -289,6 +289,8 @@ while IFS= read -r frame; do
       if [ -e "$HOME/../capture-user-frames" ]; then
         printf '%s\n' "$frame" >> "$HOME/../user-frames"
       fi
+      # Refuses whatever it is asked, as an account that is out does.
+      [ ! -e "$HOME/../out-of-usage" ] || frame="$frame USAGE_LIMIT"
       # Read the prompt, then exit cleanly without a result.
       [ ! -e "$HOME/../exit-before-result" ] || exit 0
       case "$frame" in
@@ -2160,6 +2162,15 @@ fn release_fixture(host: &SharedHost, run: &Run) {
 }
 
 pub(in crate::host) fn fixture() -> (SharedHost, Submit, std::path::PathBuf) {
+    fixture_booted(crate::daemon::read_boot_id().unwrap())
+}
+
+/// The daemon that starts once the computer has restarted.
+pub(in crate::host) fn fixture_after_a_reboot() -> (SharedHost, Submit, std::path::PathBuf) {
+    fixture_booted("a-later-boot".into())
+}
+
+fn fixture_booted(boot_id: crate::model::BootId) -> (SharedHost, Submit, std::path::PathBuf) {
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
     let path = root.join("registry.sqlite3");
     let mut registry = Registry::at(&path).unwrap();
@@ -2172,7 +2183,7 @@ pub(in crate::host) fn fixture() -> (SharedHost, Submit, std::path::PathBuf) {
         .unwrap();
     let mut state = HostState::new(HostSessionProof {
         host_session_id: HostSessionId::new("execution-fixture"),
-        boot_id: crate::daemon::read_boot_id().unwrap(),
+        boot_id,
         host_incarnation: HostIncarnation::new("incarnation"),
     });
     state.install_model(registry);

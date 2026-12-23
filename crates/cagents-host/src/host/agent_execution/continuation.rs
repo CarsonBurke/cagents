@@ -1117,7 +1117,7 @@ impl<'a> Attempt<'a> {
                     .flatten();
                 let here = current
                     .as_ref()
-                    .filter(|_| self.begin.reread)
+                    .filter(|_| self.begin.reread || own_back.is_none())
                     .and_then(|current| accounts.prepare_refresh_of(self.host, current));
                 let refreshes: Vec<_> = elsewhere.into_iter().chain(here).collect();
                 if !refreshes.is_empty() {
