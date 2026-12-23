@@ -28,6 +28,7 @@ pub mod checkout;
 #[cfg(feature = "host")]
 mod command_context;
 mod conditional;
+mod merging;
 mod numbered;
 pub mod polling;
 mod repo_cache;
@@ -41,6 +42,7 @@ mod work;
 pub use authored::AuthoredPullRequests;
 pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
 pub use conditional::{ProbeOutcome, ProbeState, Revalidation, checks_settling, issues_probe_path};
+pub use merging::{ChecksOutcome, MergeMethod, MergeStatus, Mergeability};
 pub use numbered::{Issue, Numbered, PULL_REQUEST_NUMBER_BATCH};
 pub use review_batches::VIEWED_BATCH_SIZE;
 pub use review_refresh::ReviewRefresh;
@@ -1176,6 +1178,7 @@ pub trait GitHubReviewApi: Send + Sync {
             context: self.review_context(key, cancellation)?,
             files: self.pull_request_file_page(key, None, cancellation)?,
             metadata: None,
+            merge: None,
         })
     }
 
@@ -1292,6 +1295,21 @@ pub trait GitHubReviewApi: Send + Sync {
         viewed: bool,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<()>, GitHubError>;
+
+    /// Merges a pull request at `head`, or not at all: a branch that has
+    /// moved on, or a pull request GitHub doesn't find ready, is refused.
+    fn merge_pull_request(
+        &self,
+        _repository: &GitHubRepoKey,
+        _pull_request_id: &str,
+        _head: &str,
+        _method: MergeMethod,
+        _cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        Err(GitHubError::Inspection(
+            "Merging is unavailable with this review service".into(),
+        ))
+    }
 
     fn set_files_viewed(
         &self,
@@ -1502,6 +1520,15 @@ pub enum GitHubAvailability {
 impl GitHubAvailability {
     pub fn refresh_succeeded(&self) -> bool {
         !matches!(self, Self::Failed { .. } | Self::RateLimited { .. })
+    }
+
+    /// Whether nothing can be read from GitHub until gh is installed,
+    /// upgraded or signed in.
+    pub fn needs_setup(&self) -> bool {
+        matches!(
+            self,
+            Self::MissingCli | Self::UnsupportedCli | Self::Unauthenticated
+        )
     }
 
     pub fn guidance(&self) -> String {
@@ -3381,6 +3408,17 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
             cancellation,
         )?;
         Ok(outcome.map(drop))
+    }
+
+    fn merge_pull_request(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_request_id: &str,
+        head: &str,
+        method: MergeMethod,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        self.merge_at(repository, pull_request_id, head, method, cancellation)
     }
 
     fn set_file_viewed(

@@ -1510,7 +1510,6 @@ dependencies = [
  "unicode-casefold",
  "unicode-linebreak",
  "unicode-segmentation",
- "unicode-width",
  "url",
  "uuid",
 ]

@@ -32,9 +32,9 @@ use crate::{
     },
     question::Question,
     repository::{
-        CancellationToken, ChangeKind, DiffBasis, DiffEntry, Oid, PullRequestRange, RepoPath,
-        RepositoryError, RepositoryService, ValidatedBranchName, build_file_tree,
-        line_change_counts,
+        CancellationToken, ChangeKind, DiffBasis, DiffEntry, Oid, PullRequestFetch,
+        PullRequestRange, RepoPath, RepositoryError, RepositoryService, ValidatedBranchName,
+        build_file_tree, line_change_counts,
     },
     sidebar::{CheckStatus, FileListMode, WorktreePullRequestState, sidebar_button_style},
     ui_controls::{CheckState, Holds, Icon, field, icon_button},
@@ -85,9 +85,11 @@ impl Default for QuestionIds {
 pub use cagents::review_cache as cache;
 pub mod checkout;
 pub mod checkout_ui;
+mod description;
 pub mod discussion;
 pub mod discussion_ui;
 pub mod file_pages;
+pub mod merging;
 pub mod request_ui;
 
 /// Indent per tree level, matching the sidebar's file tree.
@@ -184,6 +186,8 @@ pub struct Loaded {
     pub entries: Vec<DiffEntry>,
     /// A cheap unchanged refresh can leave the already loaded conversation intact.
     pub discussion_stamp: Option<String>,
+    /// Whether GitHub says it can be merged, where it was asked.
+    pub merge: Option<crate::github::Mergeability>,
 }
 
 /// The state of the load that owns the file list.
@@ -274,6 +278,7 @@ pub enum Action {
         action: Box<Action>,
     },
     Discussion(discussion_ui::Action),
+    Merging(merging::Action),
     SetSource(Option<ReviewSource>),
     Cached {
         generation: u64,
@@ -324,6 +329,18 @@ pub enum Action {
     CatchUp,
     /// Back to the list, forgetting the target.
     Close,
+    /// Shows what a pull request does rather than one of its files. This and
+    /// the two after it may follow an open at once: they apply once the
+    /// review has loaded, and only to the pull request with that number.
+    ShowDescription(u64),
+    /// Shows a pull request's changes: the open file while it isn't viewed,
+    /// or else the first that isn't.
+    ReviewChanges(u64),
+    /// Shows the file a pull request's review was left on.
+    ResumeReview(u64),
+    Description(crate::github_markdown::Action),
+    /// Opens every section of a description, or folds them.
+    SetDescriptionsOpen(bool),
     SelectFile(RepoPath),
     ToggleDirectory(RepoPath),
     NextFile,
@@ -373,12 +390,13 @@ impl Action {
                 | Self::CacheSaved { .. }
                 | Self::ViewedApplied { .. }
                 | Self::ViewedBatchSummary { .. }
+                | Self::Merging(merging::Action::Answered { .. })
                 | Self::Discussion(
                     discussion_ui::Action::Loaded { .. }
                         | discussion_ui::Action::Finished { .. }
                         | discussion_ui::Action::Reanchored { .. }
                 )
-        )
+        ) || matches!(self, Self::Description(action) if action.is_completion())
     }
 }
 
@@ -403,6 +421,9 @@ pub enum Effect {
     /// A discussion of the whole file opened above the first diff row, so
     /// the diff scrolls back to it.
     RevealFileDiscussion,
+    /// Descriptions are to be shown with every section open, or folded, from
+    /// now on.
+    DescriptionsOpen(bool),
 }
 
 /// One row of the rendered tree: a directory or a file.
@@ -770,6 +791,7 @@ pub struct State {
     unavailable_link: Option<Url>,
     discussion: discussion_ui::DiscussionState,
     existing_checkout: checkout_ui::Confirmation,
+    merging: merging::Merging,
     /// The device a device window's review runs on. Checking a pull request
     /// out works this computer's worktrees, so the pane says where to do it
     /// instead of offering it.
@@ -784,6 +806,11 @@ pub struct State {
     cache_loading: bool,
     cached_viewer: Option<String>,
     restore_selection: Option<RepoPath>,
+    /// What the review goes on to by itself, until it has or the person goes
+    /// elsewhere.
+    landing: Option<description::Landing>,
+    /// The description, in shells that show one while no file is open.
+    description: Option<description::Description>,
     git: ReviewGit,
     /// Set by shells that list through this state rather than their own.
     source: Option<ReviewSource>,
@@ -795,6 +822,8 @@ pub struct State {
     list_request: BrowserRequest,
     search: Option<RepositorySearch>,
     search_request: BrowserRequest,
+    /// The pull request being looked up by its number, until it opens.
+    opening: Option<u64>,
     /// The pull request opening by number couldn't be read, and why.
     open_error: Option<(u64, String)>,
     browser_query: String,
@@ -900,6 +929,9 @@ impl State {
     pub fn set_syntax_theme(&mut self, theme: crate::settings::SyntaxTheme) {
         self.syntax_theme = theme;
         self.discussion.restyle(theme);
+        if let Some(description) = &mut self.description {
+            description.restyle(theme);
+        }
     }
 
     fn adopt_cache(&mut self, snapshot: cache::Snapshot) {
@@ -914,6 +946,13 @@ impl State {
         }
         self.restore_drafts(snapshot.drafts.clone(), snapshot.drafts_version.clone());
         self.restore_selection = snapshot.selected.clone();
+        // The row the review was opened from may have come without it.
+        if let Some(target) = &mut self.target
+            && target.pull_request.body.is_none()
+            && let Some(body) = &snapshot.pull_request.body
+        {
+            Arc::make_mut(&mut target.pull_request).body = Some(body.clone());
+        }
         // A browser row may already know a newer head. Keep only the path
         // preference in that case; cached marks belong to the old head.
         if target.pull_request.head_ref_oid != snapshot.range.head.as_str() {
@@ -942,9 +981,7 @@ impl State {
             .collect();
         self.rebuild_rows();
         self.load = LoadState::Ready;
-        if let Some(path) = self.restore_selection.take() {
-            self.select_file(path);
-        }
+        self.land();
     }
 
     fn persist_cache(&mut self) -> ActionTask {
@@ -1045,6 +1082,7 @@ impl State {
             discussion: discussion_ui::DiscussionState::default(),
             existing_checkout: checkout_ui::Confirmation::default(),
             checkout_device: None,
+            merging: merging::Merging::default(),
             parked_discussions: Vec::new(),
             api,
             cache: None,
@@ -1055,6 +1093,8 @@ impl State {
             cache_loading: false,
             cached_viewer: None,
             restore_selection: None,
+            landing: None,
+            description: None,
             git,
             source: None,
             list: ListState::Idle,
@@ -1063,6 +1103,7 @@ impl State {
             list_request: BrowserRequest::default(),
             search: None,
             search_request: BrowserRequest::default(),
+            opening: None,
             open_error: None,
             browser_query: String::new(),
             browser_keys: BTreeMap::new(),
@@ -1112,9 +1153,17 @@ impl State {
     }
 
     /// Points the state's own list at a repository. A change of source drops
-    /// the list and any review of the old one.
+    /// the list and any review of the old one. GitHub's spelling of the
+    /// repository a remote named in another case is no change.
     pub fn set_source(&mut self, source: Option<ReviewSource>) -> ActionTask {
         if self.source == source {
+            return ActionTask::none();
+        }
+        if let (Some(held), Some(named)) = (&mut self.source, &source)
+            && held.worktree == named.worktree
+            && held.repository.same_repository(&named.repository)
+        {
+            held.repository = named.repository.clone();
             return ActionTask::none();
         }
         if self.block_discussion_navigation() {
@@ -1226,7 +1275,8 @@ impl State {
             let base = if self.review_catch_up_owed {
                 self.review_catch_up_due
             } else {
-                self.last_refresh.map(|last| last + REVIEW_REFRESH_INTERVAL)
+                self.last_refresh
+                    .map(|last| last + self.merging.reread_after())
             }?;
             return Some(host_ready.map_or(base, |ready| base.max(ready)));
         }
@@ -1335,8 +1385,26 @@ impl State {
         self.selected.as_ref()
     }
 
+    /// The pull request the pane is on, from the moment it is asked for: one
+    /// opened by its number is still being looked up while there is no
+    /// target.
+    fn subject(&self) -> Option<(&GitHubRepoKey, u64)> {
+        match (&self.target, self.opening) {
+            (Some(target), _) => Some((&target.repository, target.pull_request.number)),
+            (None, Some(number)) => Some((&self.source.as_ref()?.repository, number)),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether the pane is on a pull request rather than its list.
     pub fn is_open(&self) -> bool {
-        self.target.is_some()
+        self.subject().is_some()
+    }
+
+    /// Whether the pane is on pull request `number` of `repository`.
+    pub fn shows(&self, repository: &GitHubRepoKey, number: u64) -> bool {
+        self.subject()
+            .is_some_and(|(shown, open)| open == number && shown.same_repository(repository))
     }
 
     /// Resolves a listed number to a target when this state owns the list.
@@ -1390,6 +1458,9 @@ pub struct AppliedRepositoryEffects {
     pub open_checkout: Option<PathBuf>,
     /// Updated selected PR number for shells that persist selection (last wins).
     pub selection_changed: Option<Option<u64>>,
+    /// Whether descriptions are to be shown with their sections open, for
+    /// shells that show and remember it (last wins).
+    pub descriptions_open: Option<bool>,
 }
 
 impl State {
@@ -1413,6 +1484,7 @@ impl State {
             checkout: None,
             open_checkout: None,
             selection_changed: None,
+            descriptions_open: None,
         };
         for effect in self.take_effects() {
             match effect {
@@ -1444,6 +1516,7 @@ impl State {
                 Effect::Checkout(target) => applied.checkout = Some(target),
                 Effect::OpenCheckout(path) => applied.open_checkout = Some(path),
                 Effect::SelectionChanged(number) => applied.selection_changed = Some(number),
+                Effect::DescriptionsOpen(open) => applied.descriptions_open = Some(open),
             }
         }
         applied
@@ -1513,6 +1586,7 @@ impl State {
         ActionTask::batch([
             task,
             reveal,
+            self.describe(),
             self.load_file_page(false),
             self.persist_cache(),
         ])
@@ -1578,6 +1652,7 @@ impl State {
                 self.update(*action)
             }
             Action::Discussion(action) => self.update_discussion(action),
+            Action::Merging(action) => self.update_merging(action),
             Action::SetSource(source) => self.set_source(source),
             Action::BrowserFocused => self.refresh_if_due(Instant::now()),
             Action::LoadList => self.load_list(),
@@ -1708,8 +1783,14 @@ impl State {
                     return ActionTask::none();
                 }
                 match result {
-                    Ok(target) => self.open(target),
+                    Ok(target) => {
+                        let landing = self.landing;
+                        let task = self.open(target);
+                        self.landing = landing;
+                        task
+                    }
                     Err(message) => {
+                        self.opening = None;
                         self.open_error = Some((number, message));
                         ActionTask::none()
                     }
@@ -1785,6 +1866,27 @@ impl State {
                 self.refresh_if_due(now)
             }
             Action::Close => self.close(),
+            Action::ShowDescription(number) => {
+                self.show_description(number);
+                ActionTask::none()
+            }
+            Action::ReviewChanges(number) => {
+                self.go_on_to(number, description::Landing::Changes);
+                ActionTask::none()
+            }
+            Action::ResumeReview(number) => {
+                self.go_on_to(number, description::Landing::LastFile);
+                ActionTask::none()
+            }
+            Action::Description(action) => {
+                self.update_description(action);
+                ActionTask::none()
+            }
+            Action::SetDescriptionsOpen(open) => {
+                self.set_descriptions_open(open);
+                self.effects.push(Effect::DescriptionsOpen(open));
+                ActionTask::none()
+            }
             Action::SelectFile(path) => {
                 self.select_file(path);
                 ActionTask::none()
@@ -1995,10 +2097,17 @@ impl State {
         let Some(source) = self.source.clone() else {
             return ActionTask::none();
         };
+        if self.opening == Some(number) {
+            return ActionTask::none();
+        }
+        if self.reviews(&source.repository, &source.worktree, number) {
+            return self.reopen(None);
+        }
         if self.block_discussion_navigation() {
             return ActionTask::none();
         }
         let closed = self.close();
+        self.opening = Some(number);
         self.open_error = None;
         let generation = self.generation;
         let cancellation = self.cancellation.clone();
@@ -2352,18 +2461,28 @@ impl State {
         .discard()
     }
 
+    /// Why pull request `number` didn't open when asked for: the review that
+    /// is open has work it can't leave yet.
+    pub fn refused(&self, number: u64) -> Option<&str> {
+        let open = self.target.as_ref()?.pull_request.number;
+        (open != number && self.opening != Some(number))
+            .then_some(self.notice.as_deref())
+            .flatten()
+    }
+
     fn open(&mut self, target: ReviewTarget) -> ActionTask {
-        if self.target.as_ref() == Some(&target) {
-            return ActionTask::none();
+        let number = target.pull_request.number;
+        if self.reviews(&target.repository, &target.worktree, number) {
+            // The row may know of a commit the review has yet to read.
+            return self.reopen(Some(&target.pull_request.head_ref_oid));
         }
         if self.block_discussion_navigation() {
             return ActionTask::none();
         }
-        let number = target.pull_request.number;
         self.reset_target();
         self.open_error = None;
         if let Some(index) = self.parked_discussions.iter().position(|(saved, _)| {
-            saved.repository == target.repository
+            saved.repository.same_repository(&target.repository)
                 && saved.worktree == target.worktree
                 && saved.pull_request.number == number
         }) {
@@ -2395,6 +2514,34 @@ impl State {
         self.start_load()
     }
 
+    /// Whether pull request `number` is open here already, from that
+    /// repository's `worktree`.
+    fn reviews(&self, repository: &GitHubRepoKey, worktree: &Path, number: u64) -> bool {
+        self.target.as_ref().is_some_and(|open| {
+            open.repository.same_repository(repository)
+                && open.worktree == worktree
+                && open.pull_request.number == number
+        })
+    }
+
+    /// Opens the review that is open already, which keeps its place. It reads
+    /// GitHub again only if it couldn't before, or knows another `head`.
+    fn reopen(&mut self, head: Option<&str>) -> ActionTask {
+        let behind = head.is_some_and(|head| {
+            self.target
+                .as_ref()
+                .is_some_and(|open| open.pull_request.head_ref_oid != head)
+        });
+        let stale = self.read_error.is_some() && !self.read_is_limited();
+        let failed = matches!(self.load, LoadState::Failed(_));
+        if ((behind || stale) && !self.refreshing) || failed {
+            // Asking again for what failed is the user's own retry.
+            self.refresh_mode(stale || failed)
+        } else {
+            ActionTask::none()
+        }
+    }
+
     fn close(&mut self) -> ActionTask {
         if self.block_discussion_navigation() {
             return ActionTask::none();
@@ -2409,11 +2556,19 @@ impl State {
 
     fn reset_target(&mut self) {
         self.existing_checkout.reset();
+        self.merging.forget_review();
         self.cache_loading = false;
         self.cache_dirty = false;
         self.cache_save_error = false;
         self.cached_viewer = None;
         self.restore_selection = None;
+        if let Some(description) = &mut self.description {
+            description.clear();
+        }
+        self.landing = self
+            .description
+            .is_none()
+            .then_some(description::Landing::LastFile);
         let discussion = std::mem::take(&mut self.discussion);
         if discussion.has_local_work()
             && let Some(target) = self.target.clone()
@@ -2435,6 +2590,7 @@ impl State {
         self.review_catch_up_owed = false;
         self.review_catch_up_due = None;
         self.target = None;
+        self.opening = None;
         self.load = LoadState::Idle;
         self.refreshing = false;
         self.context = None;
@@ -2530,7 +2686,8 @@ impl State {
 
     /// Whether the open review is due its automatic read at `now`: idle,
     /// allowed by the host's shared GitHub pacing, and last read at least
-    /// [`REVIEW_REFRESH_INTERVAL`] ago (or owed after wake, reconnect, or a
+    /// [`REVIEW_REFRESH_INTERVAL`] ago, or a few seconds while GitHub works
+    /// out whether it can be merged (or owed after wake, reconnect, or a
     /// rate-limited read). The cadence and a return to the review both ask,
     /// so neither reads it more often than the other would.
     fn review_refresh_due(&self, now: Instant) -> bool {
@@ -2545,7 +2702,7 @@ impl State {
             && ((self.review_catch_up_owed
                 && matches!(self.load, LoadState::Ready | LoadState::Failed(_)))
                 || self.last_refresh.is_some_and(|last| {
-                    now.saturating_duration_since(last) >= REVIEW_REFRESH_INTERVAL
+                    now.saturating_duration_since(last) >= self.merging.reread_after()
                 }))
     }
 
@@ -2650,6 +2807,7 @@ impl State {
     /// Installs a load without undoing mutations which were pending or settled
     /// after this refresh started. A subsequent read can reconcile those marks.
     fn adopt(&mut self, loaded: &Loaded) {
+        self.merging.observe(loaded);
         if let Some(target) = &mut self.target {
             self.cache_dirty |= *target.pull_request != loaded.pull_request;
             target.pull_request = Arc::new(loaded.pull_request.clone());
@@ -2771,11 +2929,7 @@ impl State {
         self.range = Some(loaded.range.clone());
         self.invalidate_stale_existing_checkout();
         self.load = LoadState::Ready;
-        if self.selected.is_none()
-            && let Some(path) = self.restore_selection.take()
-        {
-            self.select_file(path);
-        }
+        self.land();
         if self.files_truncated {
             self.notice = Some(
                 "GitHub listed only part of this pull request; viewed marks past that point are not shown."
@@ -2810,32 +2964,41 @@ impl State {
         }
     }
 
-    /// Wrap once through the displayed ordering, including collapsed folders.
     fn next_unviewed(&mut self) {
-        let files: Vec<usize> = self.rows.iter().filter_map(|row| row.file).collect();
         let start = self
             .selected
             .as_ref()
             .and_then(|path| {
-                files
+                self.rows
                     .iter()
-                    .position(|index| self.files[*index].entry.path == *path)
+                    .filter_map(|row| row.file)
+                    .position(|index| self.files[index].entry.path == *path)
             })
             .map_or(0, |index| index + 1);
+        self.select_unviewed(start);
+    }
+
+    /// Selects the first file not viewed yet, from the one at `start` in the
+    /// displayed ordering, collapsed folders included, and around once. Where
+    /// it depends on marks not read yet it asks for those instead. False when
+    /// every file is viewed.
+    fn select_unviewed(&mut self, start: usize) -> bool {
+        let files: Vec<usize> = self.rows.iter().filter_map(|row| row.file).collect();
         let next = (0..files.len())
             .map(|offset| files[(start + offset) % files.len()])
             .find(|index| !self.files[*index].viewed);
-        if let Some(index) = next {
-            if self.files[index].sync == ViewedSync::Unknown {
-                self.pages.wanted = Some(self.files[index].entry.path.clone());
-                self.pages.seek_unviewed = true;
-            } else {
-                self.select_file(self.files[index].entry.path.clone());
-            }
-        } else {
+        let Some(index) = next else {
             self.pages.seek_unviewed = false;
             self.pages.wanted = None;
+            return false;
+        };
+        if self.files[index].sync == ViewedSync::Unknown {
+            self.pages.wanted = Some(self.files[index].entry.path.clone());
+            self.pages.seek_unviewed = true;
+        } else {
+            self.select_file(self.files[index].entry.path.clone());
         }
+        true
     }
 
     /// Files under a directory, in tree order.
@@ -2863,6 +3026,7 @@ impl State {
             .retain(|directory| !path.as_path().starts_with(directory.as_path()));
         self.pages.seek_unviewed = false;
         self.pages.wanted = None;
+        self.landing = None;
         self.selected = Some(path);
         self.reveal_selected_file();
         self.cache_dirty = true;
@@ -2896,8 +3060,12 @@ impl State {
     }
 
     /// Moves the selection through the tree's file rows. With nothing
-    /// selected, forward selects the first file and backward the last.
+    /// selected, forward selects the first file and backward the last, unless
+    /// that is the description, which comes before the first.
     fn step_file(&mut self, direction: isize) {
+        if direction < 0 && self.shows_description() {
+            return;
+        }
         let files: Vec<usize> = self.rows.iter().filter_map(|row| row.file).collect();
         if files.is_empty() {
             return;
@@ -2920,6 +3088,9 @@ impl State {
                 .find(visible)
         };
         let Some(&index) = next else {
+            if direction < 0 && self.description.is_some() {
+                self.leave_file();
+            }
             return;
         };
         if self.selected.as_ref() == Some(&self.files[index].entry.path) {
@@ -3072,15 +3243,30 @@ impl State {
     /// that act on it as a whole. It keeps the height of the toolbar beside
     /// it, so the title, which needs more room than a toolbar row has, reads
     /// in [`Self::summary`] beneath it instead of being elided to a few
-    /// letters between the controls.
+    /// letters between the controls. While the pull request is being looked
+    /// up, only its number shows here, and it can be closed or opened on
+    /// GitHub.
     pub fn header<'a>(&'a self, modal_open: bool, preparing_checkout: bool) -> Element<'a, Action> {
-        let Some(target) = &self.target else {
+        self.header_with(None, modal_open, preparing_checkout)
+    }
+
+    /// [`Self::header`] with `first` ahead of its controls.
+    pub fn header_with<'a>(
+        &'a self,
+        first: Option<Element<'a, Action>>,
+        modal_open: bool,
+        preparing_checkout: bool,
+    ) -> Element<'a, Action> {
+        let Some((repository, number)) = self.subject() else {
             return widget::Space::new().into();
         };
-        let pull_request = &target.pull_request;
-        let state = WorktreePullRequestState::from_github(pull_request);
-        let shown = state.unwrap_or(WorktreePullRequestState::Open);
-        let (icon, state_label) = (shown.icon(), shown.label());
+        let pull_request = self.target.as_ref().map(|target| &*target.pull_request);
+        let state = pull_request.and_then(WorktreePullRequestState::from_github);
+        let icon = state.unwrap_or(WorktreePullRequestState::Open).icon();
+        let kind = state.map_or_else(
+            || "Pull request".to_owned(),
+            |state| format!("{} pull request", state.label()),
+        );
         let tone = design::Tone::Themed(
             state.map_or(design::muted_icon_color, WorktreePullRequestState::tone),
         );
@@ -3094,18 +3280,18 @@ impl State {
                         }
                     })))
                     .into(),
-                design::heading(format!("#{}", pull_request.number))
+                design::heading(format!("#{number}"))
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
             ])
             .spacing(space::S)
             .align_y(Alignment::Center),
             format!(
-                "{state_label} pull request #{} in {}/{}",
-                pull_request.number, target.repository.owner, target.repository.name
+                "{kind} #{number} in {}/{}",
+                repository.owner, repository.name
             ),
         );
-        let busy = self.refreshing || self.load == LoadState::Loading;
+        let busy = self.opening.is_some() || self.refreshing || self.load == LoadState::Loading;
         // The review reads itself again on its own, so there is no control
         // for it, only this spinner while a read runs. It has a permanent
         // slot: mounting it only while busy would move the named controls
@@ -3130,15 +3316,24 @@ impl State {
                 .then(|| self.fenced(Action::Checkout)),
             ),
         };
-        let mut controls: Vec<Element<'_, Action>> = vec![
+        let mut controls: Vec<Element<'_, Action>> = first.into_iter().collect();
+        controls.extend([
             checkout.id(self.question_ids.checkout.clone()).into(),
             icon_button(Icon::PopOut, "Open on GitHub")
-                .on_press_maybe((!modal_open).then(|| Action::OpenUrl(pull_request.url.clone())))
+                .on_press_maybe(
+                    pull_request
+                        .map_or_else(
+                            || Url::parse(&repository.pull_request_url(number)).ok(),
+                            |found| Some(found.url.clone()),
+                        )
+                        .filter(|_| !modal_open)
+                        .map(Action::OpenUrl),
+                )
                 .into(),
             icon_button(Icon::Close, "Close review")
                 .on_press_maybe((!modal_open).then_some(Action::Close))
                 .into(),
-        ];
+        ]);
         if self.cache_save_error && self.drafts_need_save() {
             controls.insert(
                 0,
@@ -3166,7 +3361,10 @@ impl State {
     /// proposes merging which branch into which, and the review entry point.
     pub fn summary<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
         let Some(target) = &self.target else {
-            return widget::Space::new().into();
+            return widget::container(design::caption("Loading pull request"))
+                .padding(space::M)
+                .width(Length::Fill)
+                .into();
         };
         let pull_request = &target.pull_request;
         let title = crate::interaction::tooltip(
@@ -3200,20 +3398,28 @@ impl State {
                     .into(),
             );
         }
+        // Said beneath the button in the one element, so that the controls
+        // after it keep their place when it comes and goes.
         rows.push(
-            widget::row::with_children(vec![
-                crate::ui_controls::FadeText::caption(self.progress_label())
-                    .width(Length::Fill)
-                    .into(),
-                self.review_control(modal_open),
-            ])
-            .spacing(space::M)
-            .align_y(Alignment::Center)
-            .padding(Padding {
-                top: space::S,
-                ..Padding::ZERO
-            })
-            .into(),
+            widget::column::with_capacity(2)
+                .push(
+                    widget::row::with_capacity(3)
+                        .push(
+                            crate::ui_controls::FadeText::caption(self.progress_label())
+                                .width(Length::Fill),
+                        )
+                        .push_maybe(self.merge_control(modal_open))
+                        .push(self.review_control(modal_open))
+                        .spacing(space::M)
+                        .align_y(Alignment::Center),
+                )
+                .push_maybe(self.merge_reason())
+                .spacing(space::XS)
+                .padding(Padding {
+                    top: space::S,
+                    ..Padding::ZERO
+                })
+                .into(),
         );
         if let Some(confirmation) = self.existing_checkout_view(modal_open) {
             rows.push(confirmation);
@@ -3237,6 +3443,7 @@ impl State {
     fn progress_label(&self) -> String {
         match self.progress() {
             (_, 0) if self.load == LoadState::Loading => "Loading files".to_owned(),
+            (_, 0) if self.load != LoadState::Ready => String::new(),
             (_, 0) => "No files".to_owned(),
             (viewed, total) => format!("{viewed} of {total} viewed"),
         }
@@ -3248,13 +3455,74 @@ impl State {
     /// beneath it are named, and a notice that appeared as a new child would
     /// shift them by an index under a click already in flight.
     pub fn notice(&self, modal_open: bool) -> Element<'_, Action> {
+        let mut notices = self.merge_notices(modal_open);
+        notices.extend(self.discussion_notice(modal_open));
         let notice = self.pane_notice(modal_open);
-        match self.discussion_notice(modal_open) {
-            Some(discussion) => widget::column::with_children(vec![discussion, notice])
-                .width(Length::Fill)
-                .into(),
-            None => notice,
+        if notices.is_empty() {
+            return notice;
         }
+        notices.push(notice);
+        widget::column::with_children(notices)
+            .width(Length::Fill)
+            .into()
+    }
+
+    /// What the pane's main area says of a pull request that is still being
+    /// looked up, or that couldn't be. The side panel says why a lookup
+    /// failed, so this does only while the panel is hidden. `None` when there
+    /// is nothing to say.
+    pub fn opening_page(
+        &self,
+        panel_hidden: bool,
+        modal_open: bool,
+    ) -> Option<Element<'_, Action>> {
+        let page = |title: String| crate::ui_controls::placeholder(title).icon(Icon::PullRequest);
+        if let Some(number) = self.opening {
+            return Some(page(format!("Loading #{number}")).into());
+        }
+        let (number, reason) = self.open_error.as_ref().filter(|_| panel_hidden)?;
+        let ready = |action: Action| (!modal_open).then_some(action);
+        let ways_out = widget::row::with_capacity(2)
+            .spacing(space::S)
+            .push(
+                crate::ui_controls::button::secondary("Try again")
+                    .on_press_maybe(ready(self.open_again(*number))),
+            )
+            .push_maybe(self.page_of(*number).map(|url| {
+                crate::ui_controls::button::quiet("Open on GitHub")
+                    .on_press_maybe(ready(Action::OpenUrl(url)))
+            }));
+        Some(
+            page(format!("Couldn’t open #{number}"))
+                .detail(reason.clone())
+                .action(ways_out)
+                .into(),
+        )
+    }
+
+    /// Whether a rate limit holds every read of the open pull request until
+    /// it lifts, when the review is read again on its own.
+    fn read_is_limited(&self) -> bool {
+        self.target.as_ref().is_some_and(|target| {
+            self.api
+                .polling_rate_limit(&target.repository.authority())
+                .is_some()
+        })
+    }
+
+    /// Looks pull request `number` up again, as long as the pane still lists
+    /// what it does now.
+    fn open_again(&self, number: u64) -> Action {
+        Action::BrowserFenced {
+            generation: self.browser_generation,
+            action: Box::new(Action::OpenNumber(number)),
+        }
+    }
+
+    /// The page on GitHub of the listed repository's pull request `number`.
+    fn page_of(&self, number: u64) -> Option<Url> {
+        let source = self.source.as_ref()?;
+        Url::parse(&source.repository.pull_request_url(number)).ok()
     }
 
     fn pane_notice(&self, modal_open: bool) -> Element<'_, Action> {
@@ -3279,15 +3547,9 @@ impl State {
         };
         let rows: Vec<Element<'_, Action>> = failure
             .map(|message| {
-                // A rate limit holds every read until it lifts, which the
-                // reason says; the review is read again then on its own.
-                let limited = self.target.as_ref().is_some_and(|target| {
-                    self.api
-                        .polling_rate_limit(&target.repository.authority())
-                        .is_some()
-                });
                 let caption = Cow::Owned(message);
-                if limited {
+                // The reason says when a rate limit lifts.
+                if self.read_is_limited() {
                     Self::notice_row(caption, widget::Space::new())
                 } else {
                     Self::notice_row(
@@ -3383,11 +3645,13 @@ impl State {
                 )
                 .into(),
         ]);
-        let viewed = self.files.iter().filter(|file| file.viewed).count();
+        // Nothing is counted before the files are known.
+        let progress = match self.progress() {
+            (_, 0) if self.load != LoadState::Ready => String::new(),
+            (viewed, total) => format!("{viewed}/{total} viewed"),
+        };
         let toolbar = widget::row::with_children(vec![
-            design::caption(format!("{viewed}/{} viewed", self.files.len()))
-                .width(Length::Fill)
-                .into(),
+            design::caption(progress).width(Length::Fill).into(),
             controls,
         ])
         .align_y(Alignment::Center)
@@ -3419,14 +3683,14 @@ impl State {
                     .into(),
             );
         }
-        widget::column::with_children(vec![
-            toolbar.into(),
-            widget::container(widget::column::with_children(status)).into(),
-            list,
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        widget::column::with_capacity(4)
+            .push_maybe(self.description_row(modal_open))
+            .push(toolbar)
+            .push(widget::container(widget::column::with_children(status)))
+            .push(list)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn clamp_file_viewport(&mut self) {
@@ -3467,6 +3731,7 @@ impl State {
         let mut rows: Vec<crate::sticky_tree::Row<'_, Action>> = Vec::new();
         let displayed = self.displayed_file_rows(&tallies);
         let window = file_pages::window_rows(&self.rows, &displayed, self.pages.offset, height);
+        let draft = self.draft_path();
         let mut previous = 0;
         for position in window {
             let index = displayed[position];
@@ -3484,7 +3749,13 @@ impl State {
             }
             previous = position + 1;
             let element = match row.file {
-                Some(file) => self.file_row(row, &self.files[file], modal_open, toggle_viewed),
+                Some(file) => self.file_row(
+                    row,
+                    &self.files[file],
+                    draft.is_some() && draft == row.path.as_path().to_str(),
+                    modal_open,
+                    toggle_viewed,
+                ),
                 None => {
                     let (viewed, total, unknown) = tallies[index];
                     self.directory_row(row, viewed, total, unknown, modal_open)
@@ -3551,12 +3822,23 @@ impl State {
         &'a self,
         row: &'a Row,
         file: &'a ReviewFile,
+        draft: bool,
         modal_open: bool,
         toggle_viewed: Option<&str>,
     ) -> Element<'a, Action> {
         let selected = self.selected.as_ref() == Some(&row.path);
         let counts = line_change_counts(file.entry.added_lines, file.entry.removed_lines);
-        let mut trailing: Vec<Element<'a, Action>> = Vec::with_capacity(3);
+        let mut trailing: Vec<Element<'a, Action>> = Vec::with_capacity(5);
+        if draft {
+            trailing.push(
+                widget::tooltip(
+                    design::caption("Draft"),
+                    design::caption("Your comment here isn't sent yet"),
+                    widget::tooltip::Position::Top,
+                )
+                .into(),
+            );
+        }
         if let Some(letter) = change_letter(&file.entry.kind) {
             trailing.push(
                 design::caption(letter)
@@ -4112,20 +4394,24 @@ impl State {
             column = column.push(Self::browser_error(
                 read_errors.into_iter().map(|(error, _)| error),
                 retry,
+                None,
             ));
         }
         if let Some((number, error)) = &self.open_error {
             let retry = if modal_open {
                 crate::live_read::Retry::Blocked
             } else {
-                crate::live_read::Retry::Ready(Action::BrowserFenced {
-                    generation: self.browser_generation,
-                    action: Box::new(Action::OpenNumber(*number)),
-                })
+                crate::live_read::Retry::Ready(self.open_again(*number))
             };
+            let page = self.page_of(*number).map(|url| {
+                crate::ui_controls::button::quiet("Open on GitHub")
+                    .on_press_maybe((!modal_open).then_some(Action::OpenUrl(url)))
+                    .into()
+            });
             column = column.push(Self::browser_error(
                 [Cow::Owned(format!("Couldn’t open #{number}. {error}"))],
                 Some(retry),
+                page,
             ));
         }
         let (more, loading) = if query.is_empty() {
@@ -4148,10 +4434,11 @@ impl State {
 
 impl State {
     /// Why a browser read failed, with Try again / Trying again… when `retry`
-    /// offers one.
+    /// offers one, then `instead`, another way to what it would have read.
     fn browser_error<'a>(
         reasons: impl IntoIterator<Item = Cow<'a, str>>,
         retry: Option<crate::live_read::Retry<Action>>,
+        instead: Option<Element<'a, Action>>,
     ) -> Element<'a, Action> {
         let reasons = reasons.into_iter().map(|reason| {
             design::caption(reason)
@@ -4160,9 +4447,15 @@ impl State {
         });
         widget::container(
             widget::column::with_children(reasons.collect::<Vec<Element<'a, Action>>>())
-                .push_maybe(retry.map(|retry| {
-                    crate::ui_controls::button::quiet(retry.label()).on_press_maybe(retry.action())
-                }))
+                .push(
+                    widget::row::with_capacity(2)
+                        .push_maybe(retry.map(|retry| {
+                            crate::ui_controls::button::quiet(retry.label())
+                                .on_press_maybe(retry.action())
+                        }))
+                        .push_maybe(instead)
+                        .spacing(space::XS),
+                )
                 .spacing(space::XS),
         )
         .padding(Padding::from([space::XS, space::M]))
@@ -4656,6 +4949,7 @@ fn load_review(
                 truncated: false,
             },
             next_file_cursor: page.next_cursor,
+            merge: initial.merge,
             ..previous.clone()
         });
     }
@@ -4670,7 +4964,7 @@ fn load_review(
             )
         })?;
     let mut attempts = 0;
-    let (pull_request, context, page, range, discussion_stamp) = loop {
+    let (pull_request, context, page, range, discussion_stamp, merge) = loop {
         let snapshot = match initial.take() {
             Some(snapshot) => snapshot,
             None => api
@@ -4679,6 +4973,7 @@ fn load_review(
         };
         let context = snapshot.context;
         let files = snapshot.files;
+        let merge = snapshot.merge;
         let discussion_stamp = snapshot.metadata.map(|metadata| metadata.updated_at);
         let pull_request = api
             .pull_request(&key, cancellation)
@@ -4702,25 +4997,20 @@ fn load_review(
             }
             return Err("The signed-in account or pull request changed while loading viewed marks. It’s read again shortly.".into());
         }
-        let head = Oid::parse(context.head_oid.as_str()).map_err(|error| error.to_string())?;
-        match git.fetch_pull_request_range(
-            &target.worktree,
-            &remote,
-            target.pull_request.number,
-            &base_branch,
-            &head,
-            cancellation,
-        ) {
-            Ok(range) if range.base_tip.as_str() == context.base_oid => {
-                break (pull_request, context, files, range, discussion_stamp);
+        let commit = |oid: &str| Oid::parse(oid).map_err(|error| error.to_string());
+        let fetch = PullRequestFetch {
+            remote: remote.clone(),
+            number: target.pull_request.number,
+            base_branch,
+            base: Some(commit(&context.base_oid)?),
+            head: commit(&context.head_oid)?,
+        };
+        match git.fetch_pull_request_range(&target.worktree, &fetch, cancellation) {
+            Ok(range) => {
+                break (pull_request, context, files, range, discussion_stamp, merge);
             }
-            Ok(_) | Err(RepositoryError::PullRequestHeadMoved { .. }) if attempts == 0 => {
+            Err(RepositoryError::PullRequestHeadMoved { .. }) if attempts == 0 => {
                 attempts += 1;
-            }
-            Ok(_) => {
-                return Err(
-                    "The pull request base moved while loading. It’s read again shortly.".into(),
-                );
             }
             Err(error) => return Err(error.to_string()),
         }
@@ -4744,6 +5034,7 @@ fn load_review(
         range,
         entries,
         discussion_stamp,
+        merge,
     })
 }
 
@@ -4768,6 +5059,11 @@ pub struct ScriptedApi {
     pub merge_base: std::sync::Mutex<Option<String>>,
     pub search_pages: std::sync::Mutex<std::collections::VecDeque<PullRequestPage>>,
     pub searches: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    /// What a refresh says of a pull request beyond its context and files.
+    pub refreshed: std::sync::Mutex<Option<(PullRequest, crate::github::Mergeability)>>,
+    /// The commit and method of each merge asked for.
+    pub merges: std::sync::Mutex<Vec<(String, crate::github::MergeMethod)>>,
+    pub merge_outcome: std::sync::Mutex<ReviewMutationOutcome<()>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -4788,12 +5084,42 @@ impl ScriptedApi {
             merge_base: Default::default(),
             search_pages: Default::default(),
             searches: Default::default(),
+            refreshed: Default::default(),
+            merges: Default::default(),
+            merge_outcome: std::sync::Mutex::new(ReviewMutationOutcome::Applied(())),
         }
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl GitHubReviewApi for ScriptedApi {
+    fn review_refresh(
+        &self,
+        key: &PullRequestKey,
+        cancellation: &CancellationToken,
+    ) -> Result<crate::github::ReviewRefresh, crate::github::GitHubError> {
+        let refreshed = self.refreshed.lock().unwrap().clone();
+        let (metadata, merge) = refreshed.unzip();
+        Ok(crate::github::ReviewRefresh {
+            context: self.review_context(key, cancellation)?,
+            files: self.pull_request_file_page(key, None, cancellation)?,
+            metadata,
+            merge,
+        })
+    }
+
+    fn merge_pull_request(
+        &self,
+        _repository: &GitHubRepoKey,
+        _pull_request_id: &str,
+        head: &str,
+        method: crate::github::MergeMethod,
+        _cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, crate::github::GitHubError> {
+        self.merges.lock().unwrap().push((head.to_owned(), method));
+        Ok(self.merge_outcome.lock().unwrap().clone())
+    }
+
     fn search_pull_requests(
         &self,
         _repository: &GitHubRepoKey,
@@ -5091,6 +5417,7 @@ pub mod test_support {
         let head = Oid::parse("a".repeat(40)).unwrap();
         Loaded {
             discussion_stamp: None,
+            merge: None,
             pull_request: pull_request(1),
             context: ReviewContext {
                 pull_request_id: "PR_1".into(),

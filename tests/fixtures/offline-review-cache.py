@@ -159,6 +159,52 @@ fn a_page_cached_in_one_locale_is_not_served_in_another() {
 }
 """
 CACHING = "# Caching\n\nResponses are cached per locale and path, so a page never comes back in another language.\n"
+# Read by its sections, with one of each thing such a text holds.
+DESCRIPTION = """Fixes #52.
+
+A page cached in one language was served to readers of another, because the cache kept each response under its path alone. It now keeps one for each language.
+
+## What changes
+
+`Cache::get` and `Cache::insert` take the locale first, and the key starts with it:
+
+```rust
+fn key(locale: &str, path: &str) -> String {
+    format!("{locale}:{path}")
+}
+```
+
+Responses kept under the old key are never read again and leave the cache as it fills.
+
+## Why one cache
+
+A cache for each language would split the memory evenly, and nine requests in ten are for English. With one, every language gets the room it uses.
+
+## Testing
+
+`cargo test` passes. I also asked a local server for the same page in both languages:
+
+| Request | Before | After |
+| --- | --- | --- |
+| `/pricing` in English, first | Pricing | Pricing |
+| `/pricing` in German, second | Pricing | **Preise** |
+
+## Memory
+
+An hour of recorded traffic fills 412 entries instead of 371, which is 1.9 MB more.
+
+## Rollout
+
+Every page is rendered once more after the deploy, so it goes out in two steps:
+
+1. Staging, until the hit rate is back above 90%.
+2. Production, outside peak hours.
+
+## Not covered
+
+- `Accept-Language` has to match exactly, so `de-AT` still gets English.
+- The CDN keys by path too. That is #58.
+"""
 # The draft's line, on the head side of src/cache.rs.
 ANCHORED = '    format!("{locale}:{path}")'
 DRAFT = "An empty locale makes this key \":/path\". Should it fall back to the default locale first?"
@@ -231,7 +277,7 @@ def pull_request(oids):
     serializes, camelCase; see fixture-gh.sh."""
     return {
         "id": f"PR_fixture{NUMBER}", "number": NUMBER, "title": "Key the response cache by locale",
-        "body": "", "state": "OPEN", "isDraft": False, "headRefName": BRANCH, "headRefOid": oids["head"],
+        "body": DESCRIPTION, "state": "OPEN", "isDraft": False, "headRefName": BRANCH, "headRefOid": oids["head"],
         "headRepository": {"name": "fixture-app"},
         "headRepositoryOwner": {"login": "octo-org", "name": None, "is_bot": False},
         "baseRefName": "main", "baseRefOid": oids["base"],

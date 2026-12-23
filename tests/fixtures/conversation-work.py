@@ -15,7 +15,7 @@ replays a conversation that
 - pushed feat/retry-budget, the branch of the open #38, all checks passing;
 - pushed feat/cache-metrics, whose #44 then merged after main was merged
   into it on GitHub, so its head there is not the worktree's commit;
-- merged #35 (`gh pr merge`);
+- merged #35 (`gh pr merge`), which the project never fetched;
 - edited docs/locale-notes, a worktree with no pull request;
 - reworked octocat's open #47 on pr-47-rework, a local branch made from its
   head, whose commit there is not pushed to it;
@@ -23,6 +23,13 @@ replays a conversation that
 
 The conversation's inspector lists these as its Work. Every Claude turn in
 the fixture replays the same frames until fixture-frames.jsonl is removed.
+
+The open pull requests and the two it merged can be reviewed in a pane: the
+forge lists their files, and Git fetches their commits from fixture-app.git, a
+repository beside the project that stands in for the one on github.com. #35 and
+#44 are on main there, which the project has not fetched. #41 was pushed to
+after both, so main is where GitHub recorded it for #41, and past where it did
+for the others.
 
 With --device NAME it prepares the fixture device NAME instead: the project
 is devices/NAME/home/project, made if missing, and the frames go in that
@@ -36,8 +43,9 @@ onwards (`gh pr merge`), so its Work list is long and mostly merged, as a
 long-running conversation's becomes.
 
 With --author-pushed, octocat has since pushed to #47 from elsewhere: its
-head is a commit this repository has not fetched. Run it again with the flag
-while the app shows the conversation to see #47 move under the rework.
+head is a commit this repository has not fetched, nor can, so #47 can't be
+reviewed then. Run it again with the flag while the app shows the conversation
+to see #47 move under the rework.
 Nothing here reaches the network or a real provider home.
 """
 
@@ -55,6 +63,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 REMOTE = "https://github.com/octo-org/fixture-app"
@@ -86,6 +95,17 @@ PAGES_CURSOR = PAGES + (
     "\npub fn after(items: &[u32], cursor: u32) -> &[u32] {\n"
     "    let start = items.partition_point(|item| *item <= cursor);\n"
     "    &items[start..(start + 20).min(items.len())]\n}\n")
+FLAGS = "/// The response cache.\npub const CACHE: bool = true;\n"
+FLAGS_LEGACY = FLAGS + "/// The cache it replaced, kept for one release.\npub const LEGACY_CACHE: bool = false;\n"
+FLAG_NOTES = "# Flags\n\n`CACHE` turns the response cache on.\n"
+FLAG_NOTES_LEGACY = FLAG_NOTES.replace(
+    "turns the response cache on.", "turns the response cache on, `LEGACY_CACHE` the one it replaced.")
+LEGACY_CACHE = (
+    "use std::collections::HashMap;\n\n"
+    "pub fn get(entries: &HashMap<String, String>, path: &str) -> Option<String> {\n"
+    "    entries.get(path).cloned()\n}\n\n"
+    "pub fn put(entries: &mut HashMap<String, String>, path: &str, body: &str) {\n"
+    "    entries.insert(path.to_owned(), body.to_owned());\n}\n")
 LOCALES = "# Locales\n\nResponses are cached per path.\n"
 LOCALES_NOTED = LOCALES.replace(
     "Responses are cached per path.",
@@ -104,8 +124,12 @@ def git(directory, *arguments, date="2026-11-17T15:00:00Z"):
 
 
 def commit(directory, files, message, date):
+    """Commits `files` as their new contents, or None for one deleted."""
     for name, content in files.items():
         path = directory / name
+        if content is None:
+            path.unlink()
+            continue
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
     git(directory, "add", "--", *files)
@@ -139,7 +163,8 @@ def prepare_worktrees(project):
             with exclude.open("a") as file:
                 file.write(".worktrees/\n")
         base = commit(project, {"src/cache.rs": CACHE, "src/retry.rs": RETRY, "src/metrics.rs": METRICS,
-                                "docs/locales.md": LOCALES},
+                                "src/flags.rs": FLAGS_LEGACY, "src/legacy_cache.rs": LEGACY_CACHE,
+                                "docs/flags.md": FLAG_NOTES_LEGACY, "docs/locales.md": LOCALES},
                       "Add the cache, retry and locale modules", "2026-11-17T14:00:00Z")
         git(project, "update-ref", "refs/remotes/origin/main", base)
         for name, branch in (("cache-key", "fix/cache-key"), ("retry-budget", "feat/retry-budget"),
@@ -176,6 +201,67 @@ def prepare_worktrees(project):
     }
 
 
+def merge_on_github(clone, oids):
+    """#35 merges, then #44 takes main in and merges too, by squash as GitHub
+    does it. Returns `oids` with the commits this makes in `clone`."""
+    def squash(head, base, message, date):
+        return git(clone, "commit-tree", f"{head}^{{tree}}", "-p", base, "-m", message, date=date)
+
+    git(clone, "checkout", "--quiet", "--detach", oids["base"])
+    legacy = commit(clone, {"src/flags.rs": FLAGS, "src/legacy_cache.rs": None, "docs/flags.md": FLAG_NOTES},
+                    "Drop the legacy cache flag", "2026-11-17T14:50:00Z")
+    without_legacy = squash(legacy, oids["base"], "Drop the legacy cache flag (#35)", "2026-11-17T14:55:00Z")
+    git(clone, "checkout", "--quiet", "--detach", oids["metrics"])
+    git(clone, "merge", "--quiet", "--no-ff", "-m", "Merge branch 'main' into feat/cache-metrics", without_legacy,
+        date="2026-11-17T15:14:00Z")
+    metrics = git(clone, "rev-parse", "HEAD")
+    main = squash(metrics, without_legacy, "Count cache misses per locale (#44)", "2026-11-17T15:16:00Z")
+    return {**oids, "legacy": legacy, "main_after_35": without_legacy, "metrics_merged": metrics,
+            "main_after_44": main}
+
+
+def serve(project, oids):
+    """Gives the project's Git a repository to fetch from and push to. Returns
+    it, and `oids` with the commits only GitHub has.
+
+    The project's remote is still github.com, by which the app knows the
+    repository; only Git's own transfers go to the one on this disk."""
+    served = require_fixture_home("fixture Git remote", project.parent / "fixture-app.git")
+    if not served.exists():
+        git(project, "init", "--quiet", "--bare", "--initial-branch=main", str(served))
+    # Made in a clone of its own, so the project has none of it until it fetches.
+    with tempfile.TemporaryDirectory(prefix="fixture-app-", dir=project.parent) as directory:
+        clone = Path(directory) / "clone"
+        git(project, "clone", "--quiet", "--shared", str(project), str(clone))
+        oids = merge_on_github(clone, oids)
+        # The branches it still has, and what it keeps for every pull request.
+        refs = {"refs/heads/main": oids["main_after_44"], "refs/pull/44/head": oids["metrics_merged"],
+                "refs/pull/35/head": oids["legacy"]}
+        for number, branch, oid in ((41, "fix/cache-key", oids["cache"]), (38, "feat/retry-budget", oids["retry"]),
+                                    (47, "octo/numbered-pages", oids["pages"])):
+            refs[f"refs/heads/{branch}"] = refs[f"refs/pull/{number}/head"] = oid
+        git(clone, "push", "--quiet", "--force", served.as_uri(), *(f"{oid}:{ref}" for ref, oid in refs.items()))
+    git(project, "config", "--replace-all", f"url.{served.as_uri()}.insteadOf", REMOTE)
+    return served, oids
+
+
+def reviewed(repository, base, head):
+    """A pull request's commits and changed files, as its review reads them.
+    `base` is where its base branch was when it was last pushed to, or merged."""
+    kinds = {"A": "ADDED", "M": "MODIFIED", "D": "DELETED"}
+    def diff(form):
+        return git(repository, "diff", "--no-renames", form, f"{base}...{head}").splitlines()
+    changed = {path: kinds[status] for status, path in (row.split("\t", 1) for row in diff("--name-status"))}
+    files = []
+    for row in diff("--numstat"):
+        added, removed, path = row.split("\t", 2)
+        files.append({"path": path, "changeType": changed[path], "additions": int(added),
+                      "deletions": int(removed), "viewerViewedState": "UNVIEWED"})
+    return {"baseRefOid": base, "headRefOid": head, "fixtureReviewFiles": files, "changedFiles": len(files),
+            "additions": sum(file["additions"] for file in files),
+            "deletions": sum(file["deletions"] for file in files)}
+
+
 JOBS = {"build": 1, "lint": 2, "test": 3}
 
 
@@ -185,7 +271,7 @@ def check_run(name, status, conclusion, started, completed=None):
             "detailsUrl": f"{REMOTE}/actions/runs/7001/job/{JOBS[name]}"}
 
 
-def pull_requests(oids, author_pushed=False):
+def pull_requests(served, oids, author_pushed=False):
     """Seeds in the shape `gh pr list --json` prints; see fixture-gh.sh."""
     def pull(number, title, state, branch, author, updated, **extra):
         return {
@@ -198,13 +284,19 @@ def pull_requests(oids, author_pushed=False):
             "mergeStateStatus": "CLEAN", "reviewDecision": None, "statusCheckRollup": [], **extra}
     return [
         pull(41, "Key the response cache by locale", "OPEN", "fix/cache-key", "fixture",
-             "2026-11-17T15:20:00Z", head=oids["cache"], additions=3, deletions=2, changedFiles=1,
+             "2026-11-17T15:20:00Z", **reviewed(served, oids["main_after_44"], oids["cache"]), body=(
+                 "Don't share response cache entries across locales.\n\n"
+                 "A page rendered in one language was served to the next visitor in any other. "
+                 "The key is now the locale and the path, so every entry already cached is missed once."),
              reviewDecision="REVIEW_REQUIRED", mergeStateStatus="UNSTABLE", statusCheckRollup=[
                  check_run("build", "COMPLETED", "SUCCESS", "2026-11-17T15:20:10Z", "2026-11-17T15:22:40Z"),
                  check_run("lint", "COMPLETED", "FAILURE", "2026-11-17T15:20:10Z", "2026-11-17T15:21:05Z"),
                  check_run("test", "IN_PROGRESS", "", "2026-11-17T15:20:10Z")]),
         pull(38, "Bound the retry budget", "OPEN", "feat/retry-budget", "fixture",
-             "2026-11-17T15:10:00Z", head=oids["retry"], additions=6, deletions=1, changedFiles=1,
+             "2026-11-17T15:10:00Z", **reviewed(served, oids["main_after_35"], oids["retry"]), body=(
+                 "A failing upstream was retried five times with no limit on the time it took.\n\n"
+                 "- Three attempts instead of five.\n"
+                 "- All of them together get 20 seconds."),
              reviewDecision="APPROVED", statusCheckRollup=[
                  check_run("build", "COMPLETED", "SUCCESS", "2026-11-17T15:08:20Z", "2026-11-17T15:10:30Z"),
                  check_run("lint", "COMPLETED", "SUCCESS", "2026-11-17T15:08:20Z", "2026-11-17T15:09:10Z"),
@@ -212,11 +304,16 @@ def pull_requests(oids, author_pushed=False):
         # Merged after main was merged into it on GitHub: its head there is
         # a merge commit the worktree never fetched.
         pull(44, "Count cache misses per locale", "MERGED", "feat/cache-metrics", "fixture",
-             "2026-11-17T15:40:00Z", head="44" * 20, additions=3, deletions=2, changedFiles=1,
-             mergedAt="2026-11-17T15:40:00Z", closedAt="2026-11-17T15:40:00Z",
+             "2026-11-17T15:16:00Z", **reviewed(served, oids["main_after_35"], oids["metrics_merged"]), body=(
+                 "Misses were counted by path alone, so a page missing in one language looked like it "
+                 "missed in all of them.\n\nThey are now counted by path and locale."),
+             mergedAt="2026-11-17T15:16:00Z", closedAt="2026-11-17T15:16:00Z",
              reviewDecision="APPROVED", mergeable="UNKNOWN", mergeStateStatus="UNKNOWN"),
         pull(35, "Drop the legacy cache flag", "MERGED", "chore/legacy-cache-flag", "fixture",
-             "2026-11-17T14:55:00Z", head="35" * 20, additions=2, deletions=14, changedFiles=3,
+             "2026-11-17T14:55:00Z", **reviewed(served, oids["base"], oids["legacy"]), body=(
+                 "The flag has been off for a release and nothing turned it back on.\n\n"
+                 "This removes it, the cache it kept and its line in the notes."),
+             mergedAt="2026-11-17T14:55:00Z", closedAt="2026-11-17T14:55:00Z",
              reviewDecision="APPROVED", mergeable="UNKNOWN", mergeStateStatus="UNKNOWN"),
         pull(29, "Read the locale from Accept-Language", "CLOSED", "fix/locale-header", "hubot",
              "2026-11-12T09:30:00Z", head="29" * 20, additions=9, deletions=3, changedFiles=2),
@@ -228,7 +325,8 @@ def pull_requests(oids, author_pushed=False):
              "2026-11-17T16:30:00Z", head="47" * 20, additions=9, deletions=0, changedFiles=2,
              reviewDecision="REVIEW_REQUIRED") if author_pushed else
         pull(47, "Page the archive by number", "OPEN", "octo/numbered-pages", "octocat",
-             "2026-11-16T10:05:00Z", head=oids["pages"], additions=4, deletions=0, changedFiles=1,
+             "2026-11-16T10:05:00Z", **reviewed(served, oids["base"], oids["pages"]),
+             body="The archive is one page of every item. This shows 20 at a time, by page number.",
              reviewDecision="REVIEW_REQUIRED", statusCheckRollup=[
                  check_run("build", "COMPLETED", "SUCCESS", "2026-11-16T10:01:00Z", "2026-11-16T10:03:30Z"),
                  check_run("lint", "COMPLETED", "SUCCESS", "2026-11-16T10:01:00Z", "2026-11-16T10:02:10Z"),
@@ -370,7 +468,8 @@ def main():
     # The switch goes on before the remote appears: a failed read while the
     # remote is there makes the app wait before asking again.
     (config / "fixture-forge").touch()
-    seeds = pull_requests(oids, author_pushed) + merged_pull_requests(oids, merged)
+    served, oids = serve(project, oids)
+    seeds = pull_requests(served, oids, author_pushed) + merged_pull_requests(oids, merged)
     write(config / "fixture-forge-prs.json", json.dumps(seeds, indent=1) + "\n")
     if "origin" not in git(project, "remote").split():
         git(project, "remote", "add", "origin", REMOTE)

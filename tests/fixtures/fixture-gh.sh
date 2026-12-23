@@ -17,6 +17,9 @@
 #       was asked to review it. A fixtureReviewFiles array enables that PR's
 #       review context, file, discussion and checkout reads, and marking its
 #       files viewed or not, which rewrites their viewerViewedState here.
+#       It is ready to merge as its mergeStateStatus says (CLEAN unless given),
+#       by an account with fixtureViewerPermission (WRITE unless given), and
+#       merging it rewrites its state here.
 #       fixtureReviewThreads supplies the review threads, when present.
 #   home/.config/fixture-forge-issues.json  An array of issues, each with
 #       number, url (https://github.com/OWNER/NAME/issues/N), title, state
@@ -101,7 +104,7 @@ checks_jq='
             else . end))};'
 browser_jq="$checks_jq"'
     def browser_row:
-        del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+        del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission)
         | .headRepository.owner = .headRepositoryOwner
         | .commits = {nodes: [{commit: {statusCheckRollup:
             (if (.statusCheckRollup // [] | length) == 0 then null
@@ -526,7 +529,7 @@ review_read() {
         review_not_found
     fi
     ! "$include" || headers '200 OK' graphql
-    printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" '
+    printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" "$checks_jq"'
         def checkout_head:
             {headRefName, headRefOid, maintainerCanModify: false,
              headRepository: (if .headRepository and .headRepositoryOwner then
@@ -539,8 +542,13 @@ review_read() {
         def files: .fixtureReviewFiles
             | connection(.[$offset:$offset + 100];
                 if length > $offset + 100 then ($offset + 100 | tostring) else null end);
-        (if $section == "context" then
-            del(.fixtureReviewFiles, .fixtureReviewThreads) + {viewerDidAuthor: (.author.login == $login),
+        (.fixtureViewerPermission // "WRITE") as $permission
+        | (if $section == "context" then
+            del(.fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission) + {viewerDidAuthor: (.author.login == $login),
+                mergeStateStatus: (if .state == "OPEN" then .mergeStateStatus // "CLEAN" else "UNKNOWN" end),
+                commits: {nodes: [{commit: {statusCheckRollup:
+                    (if (.statusCheckRollup // [] | length) == 0 then null
+                     else {state: (.statusCheckRollup | aggregate)} end)}}]},
                 reviews: connection([]; null), files: files}
          elif $section == "files" then
             {files: files}
@@ -554,8 +562,38 @@ review_read() {
         | if $section == "checkout" then
             {data: {repository: {viewerPermission: "WRITE", pullRequest: $pr}}}
           else
-            {data: {viewer: {login: $login}, repository: {pullRequest: $pr}}}
+            {data: {viewer: {login: $login}, repository: ({pullRequest: $pr}
+                + (if $section == "context"
+                   then {viewerPermission: $permission, viewerDefaultMergeMethod: "SQUASH"} else {} end))}}
           end'
+}
+
+# mergePullRequest on a seed, found by its node id: merged when it is open, at
+# the expected head and ready, and otherwise refused in GitHub's words.
+merge_pull_request() {
+    check_seed
+    exec 9>>"$config/fixture-forge-create.lock"
+    flock 9
+    refusal=$(jq -r --arg id "$node" --arg head "$merge_head" '
+        [.[] | select(.id == $id)] | first
+        | if . == null then "Could not resolve to a node with the global id of \($id)"
+          elif .state != "OPEN" then "Pull request is already merged or closed"
+          elif .headRefOid != $head then "Head branch was modified. Review and try the merge again."
+          elif (.mergeStateStatus // "CLEAN") | IN("CLEAN", "HAS_HOOKS", "UNSTABLE") then empty
+          else "Pull Request is not mergeable" end' "$pull_requests")
+    ! "$include" || headers '200 OK' graphql
+    if [ -n "$refusal" ]; then
+        jq -nc --arg message "$refusal" '{data: {mergePullRequest: null},
+            errors: [{type: "UNPROCESSABLE", path: ["mergePullRequest"], message: $message}]}'
+        printf 'gh: %s\n' "$refusal" >&2
+        exit 1
+    fi
+    next=$(mktemp "$pull_requests.XXXXXX")
+    jq --arg id "$node" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+        map(if .id == $id then . + {state: "MERGED", mergedAt: $now, closedAt: $now, updatedAt: $now}
+            else . end)' "$pull_requests" > "$next"
+    mv -- "$next" "$pull_requests"
+    jq -nc --arg id "$node" '{data: {mergePullRequest: {pullRequest: {id: $id, state: "MERGED"}}}}'
 }
 
 # markFileAsViewed and unmarkFileAsViewed on a seed's fixtureReviewFiles,
@@ -612,7 +650,7 @@ review_not_found() {
 
 api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
-    node= review_path= branches= numbers=
+    node= review_path= merge_head= branches= numbers=
     search_open= search_all= search_text= open_cursor= open_limit=50 all_limit=100 if_none_match=
     while [ "$#" -gt 0 ]; do
         case $1 in
@@ -645,6 +683,7 @@ api() {
                     pullRequest=*) node=${1#pullRequest=} ;;
                     pr=*) node=${1#pr=} ;;
                     path=*) review_path=${1#path=} ;;
+                    head=*) merge_head=${1#head=} ;;
                     # A branch lookup's names, one per line: git allows no
                     # control character in one.
                     b[0-9]*=*) branches="$branches${1%%=*}	${1#*=}
@@ -737,7 +776,7 @@ api() {
                     | {data: {rateLimit: {cost: 1}, repository: ($asked | map({key: .[0], value: {nodes:
                         (.[1] as $branch | $seeds | map(select(.headRefName == $branch))
                         | sort_by(.updatedAt) | reverse
-                        | map(del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+                        | map(del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission)
                             | .headRepository.owner = .headRepositoryOwner
                             | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
                                 (if (.statusCheckRollup // [] | length) == 0 then null
@@ -764,7 +803,7 @@ api() {
                                  stateReason: (.stateReason // (if .state == "CLOSED" then "COMPLETED" else null end)),
                                  url, updatedAt, author: (.author // {login: "octocat"})} end)
                           else
-                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission)
                             | .__typename = "PullRequest"
                             | .headRepository.owner = .headRepositoryOwner
                             | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
@@ -792,7 +831,7 @@ api() {
                     | ($asked | map(.[1] as $number | [.[0], ($seeds
                         | map(select((.number | tostring) == $number)) | first
                         | if . == null then null else
-                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission)
                             | .headRepository.owner = .headRepositoryOwner
                             | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
                                 (if (.statusCheckRollup // [] | length) == 0 then null
@@ -913,6 +952,7 @@ api() {
                 | 'mutation($pullRequest:ID!,$path:String!){unmarkFileAsViewed('* \
                 | 'mutation($pr:ID!){f0:markFileAsViewed('* \
                 | 'mutation($pr:ID!){f0:unmarkFileAsViewed('*) set_viewed ;;
+            'mutation('*'){mergePullRequest('*) merge_pull_request ;;
             *'pullRequest(number:'*) review_not_found ;;
             *) unsupported api graphql ;;
         esac
