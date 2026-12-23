@@ -248,8 +248,10 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            // An older daemon keeps receipts of stewarded candidates.
+            66 => super::retired_automation_steward::migrate(&tx)?,
             // An older daemon knows no candidate-steward automations or receipts.
-            65 => super::automation_steward::downgrade(&tx)?,
+            65 => super::retired_automation_steward::remove(&tx)?,
             // An older daemon does not record which agent lineage created a
             // channel.
             64 => tx

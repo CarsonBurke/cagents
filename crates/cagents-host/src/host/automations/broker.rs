@@ -319,9 +319,6 @@ impl Handle {
                 crate::automations::When::PullRequestMerged { .. } => {
                     "This automation runs when a worktree's pull request merges, not by hand"
                 }
-                crate::automations::When::CandidateSteward { .. } => {
-                    "This automation runs when candidates are queued for stewarding, not by hand"
-                }
                 crate::automations::When::Schedule(_) => unreachable!(),
             }
             .into());

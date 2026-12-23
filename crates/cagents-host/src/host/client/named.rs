@@ -6,7 +6,7 @@ use crate::terminal_ipc::named::{
     AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane,
     AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
     AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
-    CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
+    CandidateRevision, ChatAccountRoute,
     ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatLatest,
     ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, ChatUnfinished, ChatUnfinishedReply, MobileSession, MobileSessions,
@@ -197,7 +197,6 @@ fn dispatch(
         Some(UsageReport::CAPABILITY) => usage::report(host, client_id, frame, proof),
         Some(CandidateRevision::CAPABILITY) => candidates::revision(host, client_id, frame, proof),
         Some(CandidateList::CAPABILITY) => candidates::list(host, client_id, frame, proof),
-        Some(CandidateSteward::CAPABILITY) => candidates::steward(host, client_id, frame, proof),
         Some(CandidateItems::CAPABILITY) => candidates::items(host, client_id, frame, proof),
         Some(TerminalHookActivity::CAPABILITY) => {
             agents::hook_activity(host, client_id, frame, proof)

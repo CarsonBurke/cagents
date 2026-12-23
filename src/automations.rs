@@ -476,12 +476,6 @@ pub enum When {
     PullRequestMerged {
         scope: PromptScope,
     },
-    /// Candidates queued by the person for stewarding (Soft or Merge). Each
-    /// run executes in the candidate's verified checkout in FIFO queue order
-    /// with a fresh session.
-    CandidateSteward {
-        scope: PromptScope,
-    },
 }
 
 impl When {
@@ -489,8 +483,7 @@ impl When {
         match self {
             Self::Schedule(schedule) => Some(schedule),
             Self::PermissionPrompt { .. }
-            | Self::PullRequestMerged { .. }
-            | Self::CandidateSteward { .. } => None,
+            | Self::PullRequestMerged { .. } => None,
         }
     }
 
@@ -498,8 +491,7 @@ impl When {
         match self {
             Self::Schedule(schedule) => Some(schedule),
             Self::PermissionPrompt { .. }
-            | Self::PullRequestMerged { .. }
-            | Self::CandidateSteward { .. } => None,
+            | Self::PullRequestMerged { .. } => None,
         }
     }
 
@@ -508,19 +500,13 @@ impl When {
         match self {
             Self::Schedule(_) => None,
             Self::PermissionPrompt { scope }
-            | Self::PullRequestMerged { scope }
-            | Self::CandidateSteward { scope } => Some(*scope),
+            | Self::PullRequestMerged { scope } => Some(*scope),
         }
     }
 
     /// Whether it answers agents' permission prompts.
     pub fn answers_prompts(&self) -> bool {
         matches!(self, Self::PermissionPrompt { .. })
-    }
-
-    /// Whether it stewards queued candidates.
-    pub fn stewards_candidates(&self) -> bool {
-        matches!(self, Self::CandidateSteward { .. })
     }
 
     /// Whether an event starts it, rather than a schedule. One an event
@@ -546,12 +532,6 @@ impl When {
             Self::PullRequestMerged {
                 scope: PromptScope::Project,
             } => Some("When a pull request of a worktree in this project merges"),
-            Self::CandidateSteward {
-                scope: PromptScope::Everywhere,
-            } => Some("When candidates are queued for stewarding"),
-            Self::CandidateSteward {
-                scope: PromptScope::Project,
-            } => Some("When candidates in this project are queued for stewarding"),
         }
     }
 }
@@ -715,20 +695,6 @@ impl Definition {
                 prompts::check_answerer(&self.agent)?;
             }
             When::PullRequestMerged { .. } => {}
-            When::CandidateSteward { .. } => {
-                if self.session_mode != SessionMode::Fresh {
-                    return Err(
-                        "A candidate steward automation must start a fresh session for each candidate checkout"
-                            .into(),
-                    );
-                }
-                if self.precheck.is_some() {
-                    return Err(
-                        "A candidate steward automation runs without a precheck; Git verification runs directly"
-                            .into(),
-                    );
-                }
-            }
         }
         if let Some(precheck) = &self.precheck {
             if precheck.command.trim().is_empty()
@@ -881,9 +847,11 @@ pub enum Trigger {
         repository: String,
         number: u64,
     },
-    /// Candidate `candidate` was queued for stewarding (`Soft` or `Merge`)
-    /// under durable attempt ID `attempt`.
-    CandidateSteward {
+    /// A candidate was queued for stewarding, which is retired: nothing starts
+    /// a run this way and the registry restates any that did. It holds the last
+    /// position, so a later trigger gets a tag of its own.
+    #[serde(rename = "candidate_steward")]
+    RetiredCandidateSteward {
         attempt: Uuid,
         candidate: crate::candidates::CandidateId,
         mode: crate::candidates::StewardMode,
@@ -914,7 +882,7 @@ impl Serialize for Trigger {
             {
                 Trigger::serialize(&Self::Manual { request: *request }, serializer)
             }
-            Self::CandidateSteward { attempt, .. }
+            Self::RetiredCandidateSteward { attempt, .. }
                 if crate::terminal_ipc::encoding_before(
                     crate::terminal_ipc::AUTOMATION_STEWARD,
                 ) =>
@@ -945,7 +913,7 @@ impl Trigger {
             Self::Manual { .. } => "Run manually",
             Self::PermissionPrompts { .. } => "Permission prompt",
             Self::PullRequestMerged { .. } => "Pull request merged",
-            Self::CandidateSteward { .. } => "Candidate steward",
+            Self::RetiredCandidateSteward { .. } => "Candidate steward",
         }
     }
 }
