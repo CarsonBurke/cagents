@@ -51,10 +51,12 @@ is refused. The file holds at most 64 devices and 64 KiB, and a save that would
 exceed either is refused. Windows saving at the same time each keep their device.
 
 A profile can also have a `carrier`, whose `kind` says what the connection runs
-over. Without one, or with `{"kind": "ssh"}`, it is SSH to `host`. SSH is the only
-kind this version connects with: a profile a newer version saved for another kind
-stays in the file and the list, and connecting to it asks you to update cagents
-rather than trying SSH.
+over. Without one, or with `{"kind": "ssh"}`, it is SSH to `host`. With
+`{"kind": "ssh-over-iroh", "endpoint": "ID"}`, which `cagents device pair` saves, it
+is SSH through a [link to a paired computer](computer-links.md), and the profile
+has no `host`. A profile a newer version saved for another kind stays in the file
+and the list, and connecting to it asks you to update cagents rather than trying
+SSH.
 
 ```console
 cagents ui

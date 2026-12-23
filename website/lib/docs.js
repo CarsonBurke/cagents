@@ -241,7 +241,8 @@ export const DOC_GROUPS = [
 // use it. A new guide must join a page above or this list (docs.test.js).
 export const UNPUBLISHED_DOCS = [
   "browser-accessibility.md", "browser-wayland.md", "browser.md", "chat-composer-fixture.md",
-  "codex-cost-estimates.md", "development.md", "editable-accessibility.md", "experiments.md",
+  "codex-cost-estimates.md", "computer-links.md", "development.md", "editable-accessibility.md",
+  "experiments.md",
   "fixture-workspace.md", "fixtures.md", "mobile-api.md", "native-chat-capacity.md",
   "native-chat-parity.md", "performance.md", "persistence.md", "releasing.md",
   "terminal-accessibility.md", "worktree-setup.md",

@@ -55,6 +55,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `check:macos:cli`, `check:macos:host`, `check:macos:ui` | Type-check and lint one lane for Apple Silicon macOS on the build host, without a Mac; see [macOS](#macos) |
 | `check:browser-import`, `test:browser-import` | Type-check and lint, or test, the browser's profile import with its desktop keyring, without the browser |
 | `check:dictate`, `test:dictate` | Type-check and lint, or test, the [dictation helper](#feature-boundaries) |
+| `check:link`, `test:link` | Type-check and lint, or test, the [tunnel to other computers](#feature-boundaries) |
 | `check:cef`, `test:cef` | Type-check and lint, or test, the [CEF browser host](browser.md) |
 | `check` | `check:isolation`, then `check:cli`, `check:host` and `check:ui`, each admitted to the build host on its own |
 | `check:isolation` | Check, without compiling, that each lane resolves only its own dependency graph ([feature boundaries](#feature-boundaries)) |
@@ -97,7 +98,7 @@ combines the `host` and `ui` features, and none is cached by mise: Cargo decides
 what is stale, and a native run is never a build artifact.
 
 The lane tasks (`check:cli`, `check:host`, `check:ui`,
-`check:editor`, `check:dictate`, `check:cef`, the three `test:*` lanes, `test:dictate` and `test:cef`) run the gate through
+`check:editor`, `check:dictate`, `check:link`, `check:cef`, the three `test:*` lanes, `test:dictate`, `test:link` and `test:cef`) run the gate through
 `scripts/cargo-lane`, which holds the workspace's crates to the rule [main's
 build check](#watching-main-after-merges) applies: a warning from one fails the
 task. It reads Cargo's JSON messages, which the gate relays from the build host,
@@ -286,6 +287,9 @@ mise run check:editor
 # Dictation helper: speech recognition and microphone capture, no UI graph.
 mise run check:dictate
 
+# Tunnel to other computers: iroh and QUIC. No other lane links them.
+mise run check:link
+
 # CEF browser host: Chromium and Vulkan, no UI graph. No other lane links CEF.
 mise run check:cef
 ```
@@ -315,6 +319,14 @@ with the features it ships with: `cagents-mobile-api` in the CLI lane and
 lane and also has its own `check:browser-import` and `test:browser-import`.
 The vendored-crate contracts, which test the UI's iced and cosmic-text, are in
 the UI lane.
+
+The tunnel to other computers, `crates/cagents-link`, is a separate executable for
+[computer links](computer-links.md). Its `engine` feature brings in iroh; without it
+the package is only what is saved about a link, the messages the executable speaks
+and the words for its failures, which every lane shares. Its tests run the
+executable over loopback, with a relay inside the test process, and one of them
+needs OpenSSH's `sshd`. They contact no public relay or discovery service, and
+neither may anything else here.
 
 The dictation helper, `crates/cagents-dictate`, is a separate executable the UI
 starts when someone dictates and stops when they have finished. Its `engine`
@@ -2622,8 +2634,8 @@ for integration targets, broader suites and explicit ignored-test workflows.
 
 #### Rust lanes in CI
 
-`.github/workflows/rust.yml` builds, lints and tests the `cli`, `editor`, `ui`
-and `host` lanes on GitHub's hosted runners, taking no build slot on fw16. The
+`.github/workflows/rust.yml` builds, lints and tests the `cli`, `editor`, `ui`,
+`host` and `link` lanes on GitHub's hosted runners, taking no build slot on fw16. The
 `dictate` and `cef` lanes, native evidence and every measurement still need
 fw16. Each lane is one job, `Rust LANE`, that runs what `mise run test:LANE`
 runs, so it also fails on a warning from the workspace's crates.
