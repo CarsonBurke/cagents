@@ -52,6 +52,8 @@ class MarkdownTest {
             "Run **`rm` [notes](/)**",
             "| a |\n| --- |\n| b | * |\n",
             "```sh /\nls\n```",
+            "Delete\n\n*\n\nand the rest",
+            "Delete\n\n***\n",
             "```rm *\nls\n```",
             "> ```rm *\n> ls\n> ```",
             "```sh{*}\nls\n```",

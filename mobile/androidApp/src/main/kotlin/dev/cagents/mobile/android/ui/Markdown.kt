@@ -90,6 +90,8 @@ internal fun markdownBlocks(text: String, finished: Boolean = false): List<Markd
  * blocks keeps them: `inlineRuns(text, stars = true)`.
  */
 internal fun wholeMarkdown(text: String): List<MarkdownBlock>? {
+    // Stars alone on a line are a bullet or a rule to Markdown, and may be a glob.
+    if (text.lineSequence().any { line -> line.isNotBlank() && line.all { it == '*' || it.isWhitespace() } }) return null
     val blocks = markdownBlocks(text, finished = true)
     if (!blocks.all { it.drawsAll() }) return null
     val drawn = buildString { blocks.forEach { said(it) } }
