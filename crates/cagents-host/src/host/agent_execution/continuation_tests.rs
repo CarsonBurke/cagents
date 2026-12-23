@@ -295,6 +295,16 @@ impl Limited {
         .unwrap();
     }
 
+    /// Ends the hold where the window's own request would wait for admission.
+    fn release_while_nothing_is_admitted(&self) -> mailbox::Handle {
+        self.host
+            .held_followups()
+            .set_held(self.chat.id, WINDOW, false);
+        let courier = self.continuations();
+        courier.wake();
+        courier
+    }
+
     /// Shows the window the process the conversation moved to, as its pane
     /// does once that names it.
     fn show(&self, successor: TerminalId) {
@@ -684,9 +694,7 @@ fn a_message_during_the_move_goes_to_the_original_while_it_is_there() {
     let gate = Arc::clone(&chat.host.lock().unwrap().control_gate);
     // The move can't be admitted, so it waits before it closes anything.
     let exclusive = gate.exclusive();
-    chat.hold(false);
-    let courier = chat.continuations();
-    courier.wake();
+    let courier = chat.release_while_nothing_is_admitted();
     eventually("the move beginning", || courier.continuations().moving());
     let handle = chat.handle(id);
     let work = super::super::admit_chat_input(&chat.host, id, &handle)
@@ -897,9 +905,7 @@ fn settings_changed_while_an_account_is_chosen_come_along() {
     chat.run_out();
     let gate = Arc::clone(&chat.host.lock().unwrap().control_gate);
     let exclusive = gate.exclusive();
-    chat.hold(false);
-    let courier = chat.continuations();
-    courier.wake();
+    let courier = chat.release_while_nothing_is_admitted();
     eventually("the move beginning", || courier.continuations().moving());
     let handle = chat.handle(chat.chat.id);
     handle
