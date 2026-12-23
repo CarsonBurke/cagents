@@ -66,8 +66,9 @@ fn remote_waits_for_idle(remote: &Remote) -> bool {
 /// What `update` did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The device's daemon already speaks this computer's protocol, or it is
-    /// stopped and its CLI would start one that does (`running` is false).
+    /// The device's daemon already speaks this computer's protocol and is no
+    /// older a release, or it is stopped and its CLI would start such a one
+    /// (`running` is false).
     AlreadyCompatible { running: bool },
     /// The device now runs this computer's build. `sent` is the archive's
     /// size when it had to be uploaded.
@@ -94,7 +95,7 @@ pub enum Step<'a> {
 
 /// The device's daemon, as seen through its bridge without starting it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Daemon<Build = ()> {
+enum Daemon<Build> {
     Compatible(Build),
     Speaks(u16),
     Stopped,
@@ -108,6 +109,10 @@ enum Daemon<Build = ()> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Check {
     Compatible,
+    /// It can be used as it is, but runs this older release.
+    Older {
+        version: String,
+    },
     /// It has an older cagents; its daemon, if it answered, speaks `protocol`.
     Update {
         protocol: Option<u16>,
@@ -139,8 +144,25 @@ pub fn check(device: &Device) -> io::Result<(Check, Option<String>)> {
     {
         return Ok((Check::UpdateWhenStopped { protocol }, None));
     }
-    let plan = plan(device, &local, &remote, &daemon)?;
-    verify_mac_release(device, &local.version, &plan.action)?;
+    let planned = plan(device, &local, &remote, &daemon).and_then(|plan| {
+        verify_mac_release(device, &local.version, &plan.action)?;
+        Ok(plan)
+    });
+    if let Some(version) = usable_older(&local.version, &remote, &daemon) {
+        return Ok(match planned {
+            Ok(plan) if plan.action != Action::Nothing => (
+                Check::Older {
+                    version: version.to_owned(),
+                },
+                plan.note,
+            ),
+            Ok(plan) => (Check::Compatible, plan.note),
+            // It works as it is, so what keeps it from being updated from
+            // here is only worth a note.
+            Err(error) => (Check::Compatible, Some(error.to_string())),
+        });
+    }
+    let plan = planned?;
     let check = match plan.action {
         Action::Nothing => Check::Compatible,
         Action::Install { upgrade: false, .. } => Check::Install,
@@ -670,11 +692,20 @@ impl Build for Local {
 /// Decides what bringing the device to `local` takes, refusing anything
 /// that would downgrade it or install a build it cannot run, before a single
 /// byte is sent.
-fn plan(device: &Device, local: &dyn Build, remote: &Remote, daemon: &Daemon) -> io::Result<Plan> {
+fn plan(
+    device: &Device,
+    local: &dyn Build,
+    remote: &Remote,
+    daemon: &Daemon<Option<String>>,
+) -> io::Result<Plan> {
     let name = &device.name;
     let version = local.version();
     let refuse = |message: String| Err(io::Error::new(io::ErrorKind::Unsupported, message));
     match daemon {
+        // Usable as it is, and still brought up to date.
+        _ if remote.resolved.is_some()
+            && !remote.off_path
+            && usable_older(version, remote, daemon).is_some() => {}
         Daemon::Compatible(_) => {
             return Ok(Plan {
                 action: Action::Nothing,
@@ -848,7 +879,7 @@ fn unreachable_note(device: &Device, installed: &str) -> String {
 /// The device's protocol when its daemon or its installed CLI, whichever is
 /// newer, is newer than this computer's: a stopped daemon or a deferred
 /// install must not hide a newer build.
-fn newer(remote: &Remote, daemon: &Daemon) -> Option<u16> {
+fn newer<Build>(remote: &Remote, daemon: &Daemon<Build>) -> Option<u16> {
     [
         match daemon {
             Daemon::Speaks(actual) => Some(*actual),
@@ -862,8 +893,45 @@ fn newer(remote: &Remote, daemon: &Daemon) -> Option<u16> {
     .filter(|actual| *actual > PROTOCOL_VERSION)
 }
 
-fn daemon_state(socket: io::Result<Option<PathBuf>>) -> io::Result<Daemon> {
-    inspect_daemon(socket, |_| Ok(()))
+/// The release a device already usable from this computer runs, when it is
+/// older than `ours`. A stopped daemon's is the one its CLI would start.
+/// Builds of one release can't be told apart by age, and one that has a newer
+/// release installed is waiting for that instead.
+fn usable_older<'a>(
+    ours: &str,
+    remote: &'a Remote,
+    daemon: &'a Daemon<Option<String>>,
+) -> Option<&'a str> {
+    let installed = remote
+        .installation
+        .as_ref()
+        .and_then(|found| found.current.as_deref());
+    if installed.is_some_and(|installed| is_older_release(ours, installed)) {
+        return None;
+    }
+    match daemon {
+        Daemon::Compatible(version) => version.as_deref(),
+        Daemon::Stopped if remote.protocol == Some(PROTOCOL_VERSION) => installed,
+        _ => None,
+    }
+    .filter(|version| is_older_release(version, ours))
+}
+
+/// Whether build `version` is of an older release than build `than`. Neither
+/// is when one can't be read, or they are builds of one release.
+pub fn is_older_release(version: &str, than: &str) -> bool {
+    match (
+        semver::Version::parse(version),
+        semver::Version::parse(than),
+    ) {
+        (Ok(version), Ok(than)) => version.cmp_precedence(&than).is_lt(),
+        _ => false,
+    }
+}
+
+/// A daemon that answers but can't name its build is still a compatible one.
+fn daemon_state(socket: io::Result<Option<PathBuf>>) -> io::Result<Daemon<Option<String>>> {
+    inspect_daemon(socket, |mut client| Ok(client.daemon_version().ok()))
 }
 
 fn daemon_build(socket: io::Result<Option<PathBuf>>) -> io::Result<Daemon<String>> {

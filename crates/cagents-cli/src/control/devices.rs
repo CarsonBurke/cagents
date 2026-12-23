@@ -159,6 +159,13 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
             None,
             format!("{name} can already be used from this computer (protocol {ours})."),
         ),
+        Check::Older { version } => (
+            "older",
+            None,
+            format!(
+                "{name} can already be used from this computer, but runs an older release ({version}); `cagents device update {name}` installs this computer's version there."
+            ),
+        ),
         Check::Update { protocol } => (
             "update",
             protocol,

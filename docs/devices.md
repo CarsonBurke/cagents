@@ -246,7 +246,9 @@ interrupted and resumed after the update. Add `--wait-for-idle` to let them
 finish first. `--check` reports what would happen
 without changing the device.
 
-A compatible device stays as it is. If the device runs a newer protocol,
+A device this computer can already use is updated too when it runs an older
+release; a different build of the same release stays as it is. Its window
+offers that update above the workspace, and works without it. If the device runs a newer protocol,
 update the desktop before reconnecting. Use an installed desktop build and
 the release installer on the device. A profile using the default `cagents`
 command looks on the device's SSH PATH first, then tries
