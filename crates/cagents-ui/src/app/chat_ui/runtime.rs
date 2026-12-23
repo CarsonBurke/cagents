@@ -3303,7 +3303,7 @@ impl Runtime {
         }
         let key = self.cache_key(item);
         let unfolded = match &self.selected_subagent {
-            Some(child) => self.child_unfolded.get(child),
+            Some(child) => self.child_unfolded.get(child).map(|set| &**set),
             None => Some(&*self.unfolded),
         };
         unfolded.is_some_and(|set| {
@@ -3443,8 +3443,78 @@ impl Runtime {
 
     /// Which of the quotes in the reader's own message `item` shows its lines.
     pub(super) fn open_quote(&self, item: &chat::Item) -> Option<usize> {
-        let quotes = &self.prepared_prompt(item)?.quotes;
-        (0..quotes.len()).find(|index| self.row_part_unfolded(item, &prompt::quote_part(*index)))
+        let quotes = self.prepared_prompt(item)?.quotes.len();
+        // One a search opened covers the reader's own until the search ends.
+        (0..quotes)
+            .find(|index| self.find_opened_part(item, &prompt::quote_part(*index)))
+            .or_else(|| {
+                (0..quotes).find(|index| self.row_part_unfolded(item, &prompt::quote_part(*index)))
+            })
+    }
+
+    /// Whether Find, not the reader, unfolded `part` of `item`'s row.
+    fn find_opened_part(&self, item: &chat::Item, part: &str) -> bool {
+        if requires_row_identity(&self.colliding_row_ids, &item.id) {
+            return self
+                .find_unfolded_rows
+                .iter()
+                .any(|(row, open)| open == part && self.owns_row(row, item));
+        }
+        let disclosure = match &self.selected_subagent {
+            Some(child) => self.child_find_disclosure.get(child),
+            None => Some(&self.find_disclosure),
+        };
+        disclosure.is_some_and(|found| found.opened_part(&self.fold_key(item, part)))
+    }
+
+    /// Shows the lines of the `index`th quote in the reader's own message
+    /// `item`, or folds them again. A message shows one of its quotes at a
+    /// time, so any other gives way, whether the reader or a search opened it.
+    pub(super) fn toggle_quote(&mut self, item: &chat::Item, index: usize) {
+        let Some(prompt) = self.prepared_prompt(item) else {
+            return;
+        };
+        let parts: Vec<_> = (0..prompt.quotes.len()).map(prompt::quote_part).collect();
+        let opens = (self.open_quote(item) != Some(index))
+            .then(|| parts.get(index))
+            .flatten();
+        self.find_navigation.cancel();
+        if self.selected_subagent.is_none() {
+            self.ensure_disclosure_synced();
+        }
+        if requires_row_identity(&self.colliding_row_ids, &item.id) {
+            let row = self.row_target(item);
+            let quote = |(owner, part): &(RowTarget, String)| owner == &row && parts.contains(part);
+            for unfolded in [&mut self.row_unfolded, &mut self.find_unfolded_rows] {
+                if unfolded.iter().any(quote) {
+                    unfolded.edit().retain(|choice| !quote(choice));
+                }
+            }
+            if let Some(part) = opens {
+                self.row_unfolded.edit().insert((row, part.clone()));
+            }
+        } else {
+            let keys: Vec<_> = parts.iter().map(|part| self.fold_key(item, part)).collect();
+            let opens = opens.map(|part| self.fold_key(item, part));
+            let (unfolded, found) = match &self.selected_subagent {
+                Some(child) => (
+                    self.child_unfolded.entry(child.clone()).or_default(),
+                    self.child_find_disclosure.get_mut(child),
+                ),
+                None => (&mut self.unfolded, Some(&mut self.find_disclosure)),
+            };
+            if let Some(found) = found {
+                for key in &keys {
+                    found.manual_part(key);
+                }
+            }
+            let unfolded = unfolded.edit();
+            for key in &keys {
+                unfolded.remove(key);
+            }
+            unfolded.extend(opens);
+        }
+        self.note_disclosure_item(item);
     }
 
     pub(in crate::app) fn row_unfolded_parts<'a>(
@@ -3876,7 +3946,7 @@ impl Runtime {
             .and_then(|id| self.child_expanded.get(id))
             .unwrap_or(&self.expanded);
         let unfolded = match context.as_ref() {
-            Some(id) => self.child_unfolded.get(id),
+            Some(id) => self.child_unfolded.get(id).map(|set| &**set),
             None => Some(&*self.unfolded),
         };
         let is_parent = context.is_none();

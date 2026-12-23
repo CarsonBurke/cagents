@@ -10542,7 +10542,7 @@ fn child_find_ownership_follows_window_pruning_and_preserves_manual_choices() {
         + runtime
             .child_unfolded
             .get("same-child")
-            .map_or(0, HashSet::len);
+            .map_or(0, |unfolded| unfolded.len());
     assert!(
         choices <= 4098,
         "the existing choice budget prunes retired windows"
@@ -11649,6 +11649,7 @@ fn selected_presentation_bounds_child_disclosure_history_without_crossing_transc
         .child_unfolded
         .get_mut("long-running-child")
         .unwrap()
+        .edit()
         .extend((0..2048).map(|index| format!("retired-item-{index}#body")));
     snapshot.generation += 1;
     handle.publish_snapshot_for_test(snapshot);

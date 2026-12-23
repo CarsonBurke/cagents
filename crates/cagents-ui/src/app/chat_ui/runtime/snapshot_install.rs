@@ -422,7 +422,7 @@ impl Runtime {
             .child_expanded
             .values()
             .map(|choices| choices.len())
-            .chain(self.child_unfolded.values().map(HashSet::len))
+            .chain(self.child_unfolded.values().map(|choices| choices.len()))
             .sum();
         if child_disclosures > 4096 {
             for child in &snapshot.subagents {
@@ -435,10 +435,13 @@ impl Runtime {
                 if let Some(unfolded) = self.child_unfolded.get_mut(&child.id) {
                     // The final separator belongs to the part name; opaque
                     // item IDs may themselves contain '#'.
-                    unfolded.retain(|key| {
+                    let live = |key: &String| {
                         key.rsplit_once('#')
                             .is_some_and(|(id, _)| live.contains(id))
-                    });
+                    };
+                    if !unfolded.iter().all(live) {
+                        unfolded.edit().retain(live);
+                    }
                 }
             }
             self.child_expanded.retain(|_, choices| !choices.is_empty());
@@ -448,7 +451,7 @@ impl Runtime {
             for (child, disclosure) in &mut self.child_find_disclosure {
                 disclosure.retain(
                     self.child_expanded.get(child).map_or(&empty, |set| &**set),
-                    self.child_unfolded.get(child).unwrap_or(&empty),
+                    self.child_unfolded.get(child).map_or(&empty, |set| &**set),
                     &no_turns,
                 );
             }

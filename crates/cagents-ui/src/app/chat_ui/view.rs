@@ -378,33 +378,36 @@ fn quote_chip_face<'a>(
 const QUOTE_LINES_SHOWN: f32 = 10.0;
 
 /// The lines of an opened quote, as its comparison colours them. `id` names
-/// their scroll position.
+/// their scroll position. Those of a sent message are the transcript's block
+/// `sent`, where Find looks in them too; a draft's stand on their own.
 fn quoted_lines(
     id: iced::advanced::widget::Id,
+    target: Target,
     quote: &quotes::Quote,
+    sent: Option<(u64, Option<&str>)>,
 ) -> Element<'static, Message> {
-    let line_height = design::TEXT_BODY * 1.4;
     let theme = cosmic::theme::active();
-    let spans: Vec<iced::widget::text::Span<'static, ()>> = quote
-        .code()
-        .split_inclusive('\n')
-        .map(|line| {
-            let span = iced::widget::text::Span::new(line.to_owned());
-            let tone = match line.as_bytes().first().filter(|_| quote.signs()) {
-                Some(b'+') => design::added_text(&theme).color,
-                Some(b'-') => design::removed_text(&theme).color,
-                _ => None,
-            };
-            span.color_maybe(tone)
-        })
-        .collect();
-    let code = iced::widget::rich_text(spans)
-        .font(iced::Font::MONOSPACE)
-        .size(design::TEXT_BODY)
-        .line_height(iced::Pixels(line_height))
-        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-        .width(Length::Fill);
-    let mut lines: Vec<Element<'static, Message>> = vec![code.into()];
+    let highlight = quote.highlight(
+        design::added_text(&theme).color,
+        design::removed_text(&theme).color,
+    );
+    let size = iced::Pixels(design::TEXT_BODY);
+    let font = syntax_fences::CodeBlock::FONT;
+    let code = match sent {
+        Some((identity, find)) => prose::code_text(
+            quote.code().clone(),
+            Some(highlight),
+            size,
+            font,
+            target,
+            find,
+            Some(selectable_prose::Logical::new(identity, 0)),
+            None,
+            None,
+        ),
+        None => selectable_prose::text(highlight.all(quote.code()), size, font, target, None),
+    };
+    let mut lines = vec![code];
     if let Some(note) = quote.note() {
         lines.push(
             design::caption(note.to_owned())
@@ -412,34 +415,44 @@ fn quoted_lines(
                 .into(),
         );
     }
-    widget::container(
-        widget::scrollable(
-            widget::column::with_children(lines)
-                .spacing(step::GAP_S)
-                .padding(design::with_vertical_rail(iced::Padding::from([
-                    step::GAP_S,
-                    step::GAP_M,
-                ]))),
-        )
-        .id(id),
-    )
-    .max_height(QUOTE_LINES_SHOWN * line_height + 2.0 * step::GAP_S)
-    .width(Length::Fill)
-    .class(design::surface(
-        Some(design::sunken),
-        [design::RADIUS_S; 4],
-        true,
-    ))
-    .into()
+    let lines = widget::column::with_children(lines)
+        .spacing(step::GAP_S)
+        .padding(design::with_vertical_rail(iced::Padding::from([
+            step::GAP_S,
+            step::GAP_M,
+        ])));
+    // Like a tool's output, lines Find marks something in are all in view.
+    let found = sent.is_some_and(|(identity, find)| {
+        find.is_some() && find_navigation::tool_uncapped(target, identity, quote.code())
+    });
+    let lines = if found {
+        widget::container(lines)
+    } else {
+        let line = iced::widget::text::LineHeight::default()
+            .to_absolute(size)
+            .0;
+        widget::container(scroll::viewport(widget::scrollable(lines).id(id)))
+            .max_height(QUOTE_LINES_SHOWN * line + 2.0 * step::GAP_S)
+    };
+    lines
+        .width(Length::Fill)
+        .class(design::surface(
+            Some(design::sunken),
+            [design::RADIUS_S; 4],
+            true,
+        ))
+        .into()
 }
 
 /// The quotes of a message that was written, each a chip that shows its
 /// lines beneath, or folds them again. `message` tells this message's lines
-/// from another's.
+/// from another's; to selection and Find they are blocks of `item`.
 fn sent_quotes(
-    card: CardId,
+    target: Target,
     message: &str,
+    item: &str,
     quotes: &[quotes::Quote],
+    find: Option<&str>,
     open: Option<usize>,
     toggle: impl Fn(usize) -> Action,
 ) -> Element<'static, Message> {
@@ -467,8 +480,9 @@ fn sent_quotes(
         .into();
     let lines = open.and_then(|index| Some((index, quotes.get(index)?)));
     let lines = lines.map(|(index, quote)| {
-        let id = card_control_id(card, &format!("chat-sent-lines-{message}-{index}"));
-        quoted_lines(id, quote)
+        let id = card_control_id(target.card, &format!("chat-sent-lines-{message}-{index}"));
+        let identity = selection::logical_identity(item, &prompt::quote_path(index));
+        quoted_lines(id, target, quote, Some((identity, find)))
     });
     widget::container(
         widget::column::with_children(std::iter::once(chips).chain(lines).collect::<Vec<_>>())
@@ -4006,6 +4020,11 @@ pub(super) struct SelectionKey {
     tool_groups_expanded: bool,
     failures: (u64, revised::Stamp, revised::Stamp),
     queued: Option<(u64, u64)>,
+    /// The parts unfolded within items, such as a message's quotes.
+    unfolded: Option<revised::Stamp>,
+    /// The same disclosures, of rows whose items share an ID.
+    rows: [revised::Stamp; 4],
+    open_local_quote: Option<(u64, usize)>,
 }
 
 pub(super) struct ScrollAliases {
