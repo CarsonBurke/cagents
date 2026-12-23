@@ -346,7 +346,7 @@ fn day_starts(days: usize, now: i64) -> Option<Vec<i64>> {
             start.tm_mday = start.tm_mday.checked_add(day)?;
             // SAFETY: it reads and normalizes only the `tm` it is given.
             let seconds = unsafe { libc::mktime(&mut start) };
-            (seconds != -1).then(|| i64::from(seconds) * 1_000)
+            (seconds != -1).then(|| seconds * 1_000)
         })
         .collect::<Option<Vec<_>>>()?;
     starts.dedup();

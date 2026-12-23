@@ -174,7 +174,13 @@ fn group_name(group: &Group, by: Breakdown) -> String {
 }
 
 fn row(name: String, figures: &Figures) -> [String; 8] {
-    let count = |count: u64| (count > 0).then(|| count.to_string()).unwrap_or_default();
+    let count = |count: u64| {
+        if count > 0 {
+            count.to_string()
+        } else {
+            String::new()
+        }
+    };
     let cost = |microusd: Option<u64>| microusd.map(dollars).unwrap_or_default();
     [
         name,
@@ -192,8 +198,8 @@ fn row(name: String, figures: &Figures) -> [String; 8] {
 fn short(count: u64) -> String {
     let (value, unit) = match count {
         ..1_000 => return count.to_string(),
-        ..1_000_000 => (count as f64 / 1e3, "K"),
-        ..1_000_000_000 => (count as f64 / 1e6, "M"),
+        1_000..1_000_000 => (count as f64 / 1e3, "K"),
+        1_000_000..1_000_000_000 => (count as f64 / 1e6, "M"),
         _ => (count as f64 / 1e9, "B"),
     };
     match value {
