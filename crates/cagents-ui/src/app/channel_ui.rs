@@ -1451,7 +1451,11 @@ impl Cagents {
                     TerminalStartIntent::Background,
                     DurableChange::Navigation,
                 );
-                Task::batch([back, scope])
+                // The row is all that is left of a chat whose tab was closed.
+                let away = self
+                    .put_away_behind_row(id)
+                    .map_or_else(Task::none, |card| self.focus_attention_card(card));
+                Task::batch([back, scope, away])
             }
             Action::Delete(id) => self.begin_channel_deletion(id, false),
             Action::RequestDelete(id) => self.begin_channel_deletion(id, true),

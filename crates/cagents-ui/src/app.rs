@@ -152,6 +152,7 @@ mod project_ui;
 #[cfg(any(test, feature = "development"))]
 mod projection_oracle;
 mod pull_request_ui;
+mod put_away;
 #[cfg(test)]
 mod question_tests;
 #[cfg(test)]
@@ -553,6 +554,7 @@ pub struct Cagents {
     update_resume: update_resume::State,
     /// Where a pane another client moved out of this window's channel went.
     pane_follow: Option<pane_follow::Reported>,
+    put_away: put_away::State,
     branch_ui: branch_ui::State,
     history_ui: history_ui::State,
     refresh_ui: refresh_ui::State,
@@ -702,9 +704,11 @@ impl Cagents {
         if self.closes_out_of_sight(id) {
             return Task::none();
         }
+        // Going to a chat whose tab was closed puts the tab back.
+        let back = self.bring_back(id);
         let opened = self.open_in_slot(id).unwrap_or_else(Task::none);
         let focus = self.focus_strip_card(id);
-        Task::batch([opened, focus])
+        Task::batch([back, opened, focus])
     }
 
     fn focus_strip_card(&mut self, id: CardId) -> Task<Message> {
@@ -987,6 +991,7 @@ impl Cagents {
             self.worktree_offsets.clone_from(&view.worktree_offsets);
             self.channel_offsets.clone_from(&view.channel_offsets);
             self.slots_ui.slots.clone_from(&view.slots);
+            self.put_away.restore(view.put_away.clone());
             self.project_ui
                 .acknowledged_merged_worktree_notices
                 .clone_from(&view.acknowledged_merged_worktree_notices);
@@ -1631,6 +1636,7 @@ impl Application for Cagents {
             update_ui: update_ui::State::new(),
             update_resume,
             pane_follow: None,
+            put_away: put_away::State::default(),
             branch_ui: branch_ui::State::default(),
             history_ui: history_ui::State::default(),
             refresh_ui: refresh_ui::State::default(),

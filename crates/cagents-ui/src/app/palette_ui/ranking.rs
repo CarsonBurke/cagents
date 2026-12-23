@@ -214,6 +214,7 @@ fn command_names(command: Command) -> &'static [&'static str] {
         Command::OpenSettings => &["settings", "preferences", "options", "configuration"],
         Command::OpenWorktrees => &["worktrees"],
         Command::OpenCandidates => &["candidates"],
+        Command::EndChat => &["stop agent", "kill", "quit chat", "terminate"],
         Command::ReopenPane => &["reopen", "undo close", "restore pane"],
         Command::NewTerminal => &["terminal", "shell", "console", "command line"],
         Command::NewEditor => &["editor", "open editor"],

@@ -149,6 +149,7 @@ review_next_change = ["Alt+J"]
 review_previous_change = ["Alt+K"]
 toggle_tab_focus = ["Ctrl+Shift+M"]
 next_decision = ["Alt+Shift+A"]
+end_chat = []
 
 [notifications]
 enabled = true
