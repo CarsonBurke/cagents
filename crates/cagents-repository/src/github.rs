@@ -29,6 +29,7 @@ pub mod checkout;
 mod command_context;
 mod conditional;
 mod numbered;
+mod objections;
 pub mod polling;
 mod repo_cache;
 pub use crate::github_status as pr_status;
@@ -42,6 +43,7 @@ pub use authored::AuthoredPullRequests;
 pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
 pub use conditional::{ProbeOutcome, ProbeState, Revalidation, checks_settling, issues_probe_path};
 pub use numbered::{Issue, Numbered, PULL_REQUEST_CHECKS_BATCH, PULL_REQUEST_NUMBER_BATCH};
+pub use objections::{Objection, asked_for_changes};
 pub use review_batches::VIEWED_BATCH_SIZE;
 pub use review_refresh::ReviewRefresh;
 pub use sidebar::{
@@ -1176,6 +1178,7 @@ pub trait GitHubReviewApi: Send + Sync {
             context: self.review_context(key, cancellation)?,
             files: self.pull_request_file_page(key, None, cancellation)?,
             metadata: None,
+            objections: None,
         })
     }
 
