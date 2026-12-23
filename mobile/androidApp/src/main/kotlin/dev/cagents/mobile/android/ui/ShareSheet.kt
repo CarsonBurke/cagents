@@ -106,20 +106,22 @@ internal fun ShareSheet(app: AppViewModel, shared: Shared, onNewChat: (NewWorkTa
     var chosen by rememberSaveable { mutableStateOf<String?>(null) }
     var choosing by rememberSaveable { mutableStateOf(false) }
     val vm = computers.firstOrNull { it.id == chosen } ?: current ?: return
+    val sheet = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { value ->
+            // A tap or swipe away from the computers goes to the chats, not out of the sheet.
+            val back = value == SheetValue.Hidden && choosing
+            if (back) choosing = false
+            !back
+        },
+    )
     ModalBottomSheet(
         onDismissRequest = { app.dropShared(shared) },
-        sheetState = rememberModalBottomSheetState(
-            skipPartiallyExpanded = true,
-            confirmValueChange = { value ->
-                // A tap or swipe away from the computers goes to the chats, not out of the sheet.
-                val back = value == SheetValue.Hidden && choosing
-                if (back) choosing = false
-                !back
-            },
-        ),
+        sheetState = sheet,
         contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
     ) {
         val content = Modifier
+            .keepSheetInView(sheet)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
             .clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth)
             .padding(bottom = 8.dp)
