@@ -3351,9 +3351,10 @@ pub(super) fn close_idle_interrupted(
         && let Some(HostedSession::Chat(session)) = &agent.session
         // One held for its console, or that this daemon couldn't take over
         // from the last, works on in its helper though its run was given up.
+        // Without the helper the close itself says what still runs.
         && super::chat::lost_owners(host, session)?
             .iter()
-            .any(|owner| owner.holder.is_current() || owner.root.is_current())
+            .any(|owner| owner.holder.is_current())
     {
         return Err("cagents lost its connection to this agent, which may still be working, so it was not closed. Open it to reconnect".into());
     }
