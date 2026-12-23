@@ -54,9 +54,6 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     /** How much of the message's files the computer has, from 0 to 1, while they go ahead of the message. */
     val filesSent: Float? get() = vm.outgoing.filesSent(session)
 
-    /** Whether the screen shows, beside the draft, what became of sending it. */
-    var tellsOfDraft = false
-
     private val draft: Draft get() = Draft(text, images, files = files)
 
     /** Whether [message] is what the person has here to send, unchanged since. */
@@ -315,7 +312,7 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
         // Written before it goes, to send again from should the app end meanwhile.
         keep()
         val progress = { filesSent: Float? -> vm.outgoing.progress(session, filesSent) }
-        vm.outgoing.stoppedBy(session, vm.send(computer, session, draft, mode, again, progress, told = { tellsOfDraft && this.draft == draft }, ended))
+        vm.outgoing.stoppedBy(session, vm.send(computer, session, draft, mode, again, progress, held = { this.draft == draft }, ended))
     }
 
     /** Stops sending while the files are still on their way, before the message goes; the draft stays. */

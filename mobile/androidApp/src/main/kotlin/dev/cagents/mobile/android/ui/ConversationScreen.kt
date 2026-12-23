@@ -200,7 +200,7 @@ fun ConversationScreen(
                     // Measured from the screen's top: in a channel, its bar and tabs are above this one.
                     val above = { topBar + (inChannel?.above?.invoke() ?: 0.dp) }
                     BottomPanel(
-                        vm, session, conversation, view.directory, view.leadingRequest, live, caps, watch, snackbar, above,
+                        vm, session, conversation, view.directory, view.leadingRequest, live, visible, caps, watch, snackbar, above,
                         limited = { LimitNoticeBar(vm, watch.limitWaits, view, title, live, onUsage) },
                     ) {
                         follow = true
@@ -489,6 +489,8 @@ private fun BottomPanel(
     /** The request the Projects and Attention lists name for it. */
     leadingRequest: String?,
     connected: Boolean,
+    /** Whether the person sees it, rather than a tab beside it. */
+    visible: Boolean,
     caps: Capabilities,
     watch: ConversationWatch,
     snackbar: SnackbarHostState,
@@ -653,9 +655,9 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
 /** Says of the draft below that it wasn't sent, or may have been, until it is sent again or the person knows. */
 @Composable
 private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: ConversationWatch, connected: Boolean, visible: Boolean) {
-    DisposableEffect(watch, visible) {
-        watch.tellsOfDraft = visible
-        onDispose { watch.tellsOfDraft = false }
+    DisposableEffect(vm, session, visible) {
+        if (visible) vm.unconfirmed.noteIn = session
+        onDispose { if (vm.unconfirmed.noteIn == session) vm.unconfirmed.noteIn = null }
     }
     val left by vm.unconfirmed.left.collectAsStateWithLifecycle()
     val unconfirmed = left.firstOrNull { it.message.session == session } ?: return
