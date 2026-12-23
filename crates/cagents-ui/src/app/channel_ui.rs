@@ -872,6 +872,9 @@ pub struct State {
     pub(in crate::app) strip_adoption_pending: bool,
     /// The channels asked of the daemon for panes in no channel, by checkout.
     pub(super) strip_channels: HashMap<(ProjectId, Option<PathBuf>), StripChannel>,
+    /// Panes a strip's view still listed once its registry had answered. The
+    /// daemon had moved what it could, so they are not asked about again.
+    pub(super) strip_panes_settled: HashSet<(uuid::Uuid, CardId)>,
     pub(in crate::app) pending_worktree_owners: Option<worktree_ui::PassiveOwnerRead>,
     pub(super) superseded_worktree_owners: Option<u64>,
     pub(super) queued_worktree_owners: Option<worktree_ui::PassiveOwnerSelection>,
@@ -3399,6 +3402,9 @@ impl Cagents {
     /// windows that each made a channel for the same panes gave it. And when
     /// cagents removes a channel for being empty, a pane this window has open
     /// in it had not reached the registry yet, so nobody meant to close it.
+    /// Nor did anybody mean to close a terminal still running that the channel
+    /// never listed, such as one started from a shell, which each window shows
+    /// in a pane of its own.
     pub(super) fn panes_outliving_channel(
         &self,
         id: ChannelId,
@@ -3432,8 +3438,11 @@ impl Cagents {
             .collect();
         // This window's own retirement already looked for open work, and
         // reopening a pane meanwhile brings its channel back.
-        let unmeant = removal == Removal::Unused && !self.channel_retiring(id);
-        let successor = unmeant
+        let own_retirement = self.channel_retiring(id);
+        let unmeant = removal == Removal::Unused && !own_retirement;
+        let releases_running =
+            matches!(removal, Removal::Unused | Removal::Missing) && !own_retirement;
+        let successor = releases_running
             .then(|| match channel.checkout.as_deref() {
                 Some(checkout) => {
                     self.channel_for_checkout_besides(id, channel.project_id, checkout)
@@ -3455,15 +3464,21 @@ impl Cagents {
                 match homes.get(&card) {
                     Some(Scope::Channel(other)) => Some((card, here(*other))),
                     Some(Scope::Worktree { .. }) => Some((card, None)),
-                    None => (unmeant
-                        && !self.chat_is_unused_default(card)
-                        && !self.shared_views.defaults.contains_key(&card)
-                        && !self.durable.local_only_cards.contains(&card)
-                        && (successor.is_some()
+                    None => {
+                        let unpublished = unmeant
+                            && !self.chat_is_unused_default(card)
+                            && !self.shared_views.defaults.contains_key(&card)
+                            && !self.durable.local_only_cards.contains(&card);
+                        let runs_unlisted = releases_running
+                            && matches!(&state.kind, CardKind::Terminal(session)
+                                if session.continuity.live_proof().is_some())
+                            && !self.view_listed_pane(&Scope::Channel(id), card);
+                        let has_home = successor.is_some()
                             || self
                                 .unchanneled_card_worktree_indexed(state, &roots)
-                                .is_some()))
-                    .then_some((card, successor)),
+                                .is_some();
+                        ((unpublished || runs_unlisted) && has_home).then_some((card, successor))
+                    }
                 }
             })
             .collect()

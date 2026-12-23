@@ -25,6 +25,7 @@ mod pane_move;
 #[cfg(test)]
 mod pending_tests;
 mod rename;
+mod strips;
 pub(super) mod terminal_metadata;
 #[cfg(test)]
 mod tests;
@@ -312,6 +313,10 @@ pub(super) fn reopen_observed_project(
 /// checkout `edit` creates one for. Applies `edit` only when there is none, so
 /// however many windows ask at once, they all get the same one: the writer
 /// is held from the look to the commit.
+///
+/// A window that saved such panes also seeds them into their worktree's strip,
+/// often before it can ask. So the strip's panes move here before the answer,
+/// and a window that seeds them again later changes nothing: each has a home.
 pub(super) fn checkout_channel(
     host: &SharedHost,
     origin: ClientId,
@@ -334,24 +339,33 @@ pub(super) fn checkout_channel(
     };
     let writer = writer(host)?;
     let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(channel) = registry
+    let existing = registry
         .checkout_channel(repository, checkout.as_deref())
-        .map_err(unavailable)?
-    {
-        return Ok(CheckoutChannelReply {
+        .map_err(unavailable)?;
+    let reply = match existing {
+        Some(channel) => CheckoutChannelReply {
             channel,
             created: false,
-        });
+        },
+        None => {
+            let serving = host.proof().clone();
+            let applied =
+                apply_delta_guarded(&mut registry, &edit, Some(&serving), creator, |_, _| {
+                    Ok(((), None))
+                })?;
+            announce_applied_edit(host, origin, &edit, &applied);
+            CheckoutChannelReply {
+                channel: *id,
+                created: applied.changed,
+            }
+        }
+    };
+    // Each move takes its pane's agent gate, which comes before the writer.
+    drop(registry);
+    if creator.is_none() {
+        strips::move_into(host, origin, repository, checkout.as_deref(), reply.channel);
     }
-    let serving = host.proof().clone();
-    let applied = apply_delta_guarded(&mut registry, &edit, Some(&serving), creator, |_, _| {
-        Ok(((), None))
-    })?;
-    announce_applied_edit(host, origin, &edit, &applied);
-    Ok(CheckoutChannelReply {
-        channel: *id,
-        created: applied.changed,
-    })
+    Ok(reply)
 }
 
 /// Commit and publish an edit, then run `then` before the writer is released,

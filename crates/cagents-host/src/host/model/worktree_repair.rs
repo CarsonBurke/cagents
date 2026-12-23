@@ -213,6 +213,20 @@ impl Registry {
     ) -> Result<Option<ChannelId>, String> {
         existing_checkout_channel(&self.db, repository_key(repository)?, checkout)
     }
+
+    /// The worktrees of an open project whose strips hold panes or open agents.
+    pub(in crate::host) fn strip_paths(&self, repository: &Path) -> Result<Vec<PathBuf>, String> {
+        Ok(strips(&self.db)?
+            .into_iter()
+            .filter(|(owner, _)| owner == repository)
+            .map(|(_, path)| path)
+            .collect())
+    }
+}
+
+/// The checkout of the channel a strip's panes move to, as [`Home`] says.
+pub(in crate::host) fn strip_checkout(repository: &Path, path: &Path) -> Option<PathBuf> {
+    home(repository, path).map(|(checkout, _)| checkout)
 }
 
 /// See [`checkout_channel`], which chooses this one when there is one.

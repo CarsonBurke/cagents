@@ -6071,6 +6071,137 @@ fn windows_asking_for_a_checkouts_channel_get_the_same_one() {
     }
 }
 
+/// Each window seeds the panes it saved into their worktree's strip before it
+/// asks. The answer comes once they are in the channel, in their order, and a
+/// window that seeds them again afterwards moves none of them back.
+#[test]
+fn a_checkouts_channel_takes_the_panes_windows_seeded_into_its_strip() {
+    use crate::{
+        control::ControlClient,
+        model::{
+            BrowserId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, ChannelId,
+            ProjectKind,
+        },
+        terminal_ipc::named::CheckoutChannel,
+        workspace_model::{
+            CheckoutFixture, ModelEdit,
+            views::{Pane, Scope},
+        },
+    };
+
+    let (_, host) = panic_test_host("named-checkout-strip");
+    let directory = crate::fixture_tempdir().unwrap();
+    host.lock().unwrap().install_model(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    );
+    let checkout = CheckoutFixture::new();
+    let strip = |path: &std::path::Path| Scope::Worktree {
+        repository: checkout.repository.clone(),
+        path: path.to_path_buf(),
+    };
+    let pane = |path: &std::path::Path| Pane {
+        id: CardId::new(),
+        title: "browser".into(),
+        user_title: None,
+        agent_title: None,
+        pending_terminal_start: false,
+        width_fraction: 0.5,
+        scope: Some(path.to_path_buf()),
+        kind: CardKind::Browser(BrowserSession {
+            id: BrowserId::new(),
+            current_url: "https://example.com".parse().unwrap(),
+            history: vec![],
+            history_index: 0,
+            scroll_x: 0.,
+            scroll_y: 0.,
+            fidelity: BrowserRestoreFidelity::UrlOnly,
+        }),
+    };
+    let mut daemons = Vec::new();
+    let mut connect = |id| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        daemons.push(thread::spawn(move || serve_fixture_user(peer, id, host)));
+        ControlClient::from_stream(stream).unwrap()
+    };
+    let mut first = connect(1);
+    let mut second = connect(2);
+    first
+        .apply_workspace_edit(ModelEdit::OpenProject {
+            repository: checkout.repository.clone(),
+            name: "Project".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+    let seed = |client: &mut ControlClient, path: &std::path::Path, panes: Vec<Pane>| {
+        client
+            .apply_workspace_edit(ModelEdit::SeedView {
+                scope: strip(path),
+                panes,
+                closed: vec![],
+            })
+            .unwrap();
+    };
+    let ask = |client: &mut ControlClient| {
+        client
+            .checkout_channel(CheckoutChannel {
+                id: ChannelId::new(),
+                repository: checkout.repository.clone(),
+                checkout: Some(checkout.linked.clone()),
+                title: "feature".into(),
+            })
+            .unwrap()
+            .expect("this daemon answers it")
+    };
+    let listed = |client: &mut ControlClient, scope: &Scope| -> Vec<CardId> {
+        client
+            .read_workspace_model()
+            .unwrap()
+            .views
+            .iter()
+            .filter(|view| &view.scope == scope)
+            .flat_map(|view| view.panes.iter().map(|pane| pane.id))
+            .collect()
+    };
+
+    let linked = checkout.linked.as_path();
+    let both = [pane(linked), pane(linked)];
+    let main_checkouts = pane(&checkout.main);
+    seed(&mut first, linked, both.to_vec());
+    seed(&mut first, &checkout.main, vec![main_checkouts.clone()]);
+    let answer = ask(&mut first);
+    assert!(answer.created);
+    let channel = Scope::Channel(answer.channel);
+    let moved = [both[0].id, both[1].id];
+    assert_eq!(listed(&mut first, &channel), moved);
+    assert!(listed(&mut first, &strip(linked)).is_empty());
+    assert_eq!(
+        listed(&mut first, &strip(&checkout.main)),
+        [main_checkouts.id],
+        "another checkout's panes stay where they are"
+    );
+
+    // The second window saved the same panes, and one more of its own.
+    let own = pane(linked);
+    seed(
+        &mut second,
+        linked,
+        vec![both[0].clone(), own.clone(), both[1].clone()],
+    );
+    assert_eq!(listed(&mut second, &channel), moved);
+    let again = ask(&mut second);
+    assert_eq!((again.channel, again.created), (answer.channel, false));
+    assert_eq!(
+        listed(&mut second, &channel),
+        [both[0].id, both[1].id, own.id]
+    );
+    assert!(listed(&mut second, &strip(linked)).is_empty());
+    drop((first, second));
+    for daemon in daemons {
+        daemon.join().unwrap();
+    }
+}
+
 #[test]
 fn checked_terminal_attach_refuses_before_subscribing_to_another_worker() {
     use crate::terminal_ipc::{
