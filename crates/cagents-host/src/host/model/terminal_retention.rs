@@ -829,6 +829,7 @@ mod tests {
                 "agent_run_update_suspensions",
                 "agent_run_update_resumptions",
                 "agent_run_update_forgone",
+                "agent_run_limits",
                 "scope_retired_panes",
                 "detached_view_operations",
                 "project_close_sequences",
