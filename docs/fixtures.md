@@ -410,8 +410,8 @@ beside them. A few things only settle after a step of their own:
   `tests/fixtures/website-scene.sh board` instead of `live`. Without the chats,
   no card's age is counted in minutes, so it reads the same in both frames.
   Capture within about 20 minutes: acme-api's feat-webhook-retries then turns
-  three hours old and leaves Active. Open the board from the title bar's Work
-  button, wait for the pull requests to load, focus the board and press
+  three hours old and leaves Active. Open Work from the title bar's
+  button, choose **Board** at its top, wait for the pull requests to load, focus the board and press
   <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window, so all five lanes
   show.
 
@@ -463,7 +463,7 @@ tool_projects=$(evidence env python3 "$tool/tests/fixtures/work-board-projects.p
     python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin)["projects"]))')
 for project in $tool_projects; do evidence cli project open "$project" >/dev/null; done
 . "$tool/tests/fixtures/lib/palette.sh"
-palette 'Open Work board'
+work_board
 evidence drive wait 'In review' --timeout 30 >/dev/null
 sleep 10    # the first poll of every project
 evidence env python3 "$tool/tests/fixtures/work-board-projects.py" rate-limit >/dev/null

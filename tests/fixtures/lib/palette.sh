@@ -2,7 +2,9 @@
 # `evidence` defined as the scene's function that runs scripts/native-evidence.
 #
 #   palette TEXT   opens the palette, types TEXT and runs what it lists first:
-#                  '# TITLE' opens a channel, 'Open Work board' the board
+#                  '# TITLE' opens a channel
+#   work_board     opens Work and shows its board: Work opens on the view last
+#                  chosen, at first on what comes next. Older revisions too.
 
 palette() {
     local tries
@@ -24,4 +26,10 @@ palette() {
     done
     echo "${0##*/}: the command palette did not open after $tries presses" >&2
     return 1
+}
+
+work_board() {
+    palette 'Open Work board' &&
+        evidence drive wait 'Board' --timeout 10 >/dev/null &&
+        evidence drive click 'Board' >/dev/null
 }

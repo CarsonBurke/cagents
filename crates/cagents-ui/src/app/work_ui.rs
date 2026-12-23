@@ -330,9 +330,7 @@ struct BoardWatch {
 /// hangs up the socket, and wakes the backoff wait under one mutex so the
 /// thread exits without lingering or missing a hangup, and the daemon forgets
 /// the watcher.
-fn watch_board(
-    watch: &BoardWatch,
-) -> impl cosmic::iced::futures::Stream<Item = Action> + use<> {
+fn watch_board(watch: &BoardWatch) -> impl cosmic::iced::futures::Stream<Item = Action> + use<> {
     let BoardWatch {
         generation,
         reads_holders,
@@ -673,6 +671,7 @@ mod tests {
         app.workspace.resize_viewport(1200.0);
         app.workspace.native_scroll(0.0, 1200.0);
         for (layout, followed) in [
+            (Layout::NextStep, 2),
             (Layout::Worktrees, 0),
             (Layout::Board, 2),
             (Layout::Candidates, 2),
@@ -756,6 +755,63 @@ mod tests {
         drop(app.update_candidates_ui(crate::candidates_ui::Action::SelectAll));
         assert_eq!(app.candidates_ui.selected(), [card("feat/labels")]);
         assert_eq!(subscription_ids(&app), watched, "over the one watch");
+    }
+
+    /// Work opens on what comes next, and afterwards on the view the person
+    /// last chose in it. The commands that open one view choose nothing.
+    #[test]
+    fn work_opens_on_what_comes_next_and_then_on_the_view_last_chosen() {
+        use crate::{sidebar::Action as SidebarAction, work_ui::Layout};
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let open = |app: &mut Cagents| {
+            drop(app.update(Message::Sidebar(SidebarAction::OpenWork)));
+            app.work_ui.layout()
+        };
+        assert_eq!(open(&mut app), Layout::NextStep);
+        drop(app.open_worktrees());
+        assert_eq!(app.work_ui.layout(), Layout::Worktrees);
+        assert_eq!(open(&mut app), Layout::NextStep);
+        drop(app.update_work_ui(Action::Layout(Layout::List)));
+        assert_eq!(app.settings.work_view, Layout::List);
+        drop(app.open_worktrees());
+        assert_eq!(open(&mut app), Layout::List);
+    }
+
+    /// Only the view that says who is on the work has the daemon asked it.
+    #[test]
+    fn the_watch_starts_again_where_it_has_to_say_who_holds_the_work() {
+        use crate::work_ui::Layout;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.refresh_ui.focused = true;
+        drop(app.open_utility_card(CardKind::Work));
+        app.workspace.resize_viewport(1200.0);
+        app.workspace.native_scroll(0.0, 1200.0);
+        let mut on = |layout| {
+            drop(app.update_work_ui(Action::Layout(layout)));
+            subscription_ids(&app)
+        };
+        let next = on(Layout::NextStep);
+        let board = on(Layout::Board);
+        assert_ne!(next, board);
+        assert_eq!(on(Layout::List), board);
+        assert_eq!(on(Layout::NextStep), next);
+    }
+
+    /// The view asks the same question the pull request's page does, about
+    /// the commit its row showed.
+    #[test]
+    fn merging_from_a_row_opens_the_merge_question() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.work_effect(Effect::Merge {
+            url: "https://github.com/octo-org/atlas/pull/208".into(),
+            head: "a".repeat(40),
+        }));
+        assert!(app.merge_pull_request.is_open());
+        drop(app.work_effect(Effect::Merge {
+            url: "not a pull request".into(),
+            head: String::new(),
+        }));
+        assert!(app.merge_pull_request.is_open(), "it stays as it was");
     }
 
     fn subscription_ids(app: &Cagents) -> Vec<u64> {

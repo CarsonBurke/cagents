@@ -265,7 +265,7 @@ mod tests {
         let card = app.card_state(pane).unwrap();
         assert_eq!(app.card_display_title(card), "Worktrees");
 
-        // The sidebar's Work board shows the same pane on its board.
+        // The sidebar's Work shows the same pane on the view it was left on.
         drop(app.update(Message::Sidebar(SidebarAction::OpenWork)));
         assert_eq!(work_cards(&app), [pane], "still one pane");
         assert!(!app.work_ui.shows_worktrees());

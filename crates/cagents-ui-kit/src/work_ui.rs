@@ -1189,11 +1189,9 @@ impl State {
         self.board
             .iter()
             .flat_map(|board| {
-                self.order
-                    .iter()
-                    .filter_map(|&index| {
-                        Some((index, board.items.get(index)?, self.search.get(index)?))
-                    })
+                self.order.iter().filter_map(|&index| {
+                    Some((index, board.items.get(index)?, self.search.get(index)?))
+                })
             })
             .filter(move |(_, item, _)| {
                 self.scope

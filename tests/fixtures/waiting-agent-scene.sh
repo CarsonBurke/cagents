@@ -121,7 +121,7 @@ find_composer() {
 # The Work board, from the command palette, shot as NAME; closing it again
 # returns to the conversation.
 board() {
-    palette 'Open Work board' || return 1
+    work_board || return 1
     # The board's first scan reads every checkout; its first column is
     # Active. Close only a board that came up: anything else focused would
     # be the conversation.

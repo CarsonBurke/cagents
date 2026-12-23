@@ -12,6 +12,7 @@
 #   scripts/native-evidence start after --width 1500
 #   tests/fixtures/work-board-scene.sh live    # each session
 #   tests/fixtures/work-board-scene.sh open    # opens the Work board
+#   tests/fixtures/work-board-scene.sh next    # opens what comes next
 #
 # `live` makes the projects and seeds the forge (once per fixture), opens the
 # projects, then starts synthetic Claude agents
@@ -22,7 +23,8 @@
 # every session. Git dates are relative to the time it first runs, so ages
 # read the same in every session of a task that seeds again.
 #
-# `open` opens the board from the command palette and waits for it.
+# `open` opens the board from the command palette and waits for it; `next` opens
+# Work on what comes next, where every place has rows.
 set -euo pipefail
 
 here=$(cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -53,14 +55,23 @@ cmd_live() {
 }
 
 cmd_open() {
-    palette 'Open Work board'
+    work_board
     # The board's first scan reads every checkout and asks the forge.
     evidence drive wait 'Stale' --timeout 60 >/dev/null
+    sleep 8
+}
+
+cmd_next() {
+    palette 'Open Work'
+    evidence drive wait 'Next step' --timeout 10 >/dev/null
+    evidence drive click 'Next step' >/dev/null
+    evidence drive wait 'Ready to merge' --timeout 60 >/dev/null
     sleep 8
 }
 
 case ${1:-} in
     live) cmd_live ;;
     open) cmd_open ;;
-    *) sed -n '2,24p' "$0" >&2; exit 2 ;;
+    next) cmd_next ;;
+    *) sed -n '2,26p' "$0" >&2; exit 2 ;;
 esac

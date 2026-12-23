@@ -22,6 +22,9 @@ and some projects get the cards the board's design is judged by:
 - billing-service: a draft pull request with uncommitted changes, and a
   detached checkout, invoice-bisect, still at the base it was made from;
 - journal: offline-mode, where `live` starts one working agent.
+- and pull requests in every place of the Next step view: ready with and
+  without a review or checks, changes asked for, conflicts, checks running.
+  Merging atlas's #208, edge-proxy's #31 and billing-service's #81 can be asked.
 
 It prints the projects' paths, one a line, for the scene to open. Running it
 again in the same fixture changes nothing in Git and rewrites the forge seeds.
@@ -173,6 +176,7 @@ def special_cards(projects):
     atlas = projects / "atlas"
     billing = projects / "billing-service"
     journal = projects / "journal"
+    edge = projects / "edge-proxy"
     seeds = []
     worktrees = atlas / ".worktrees"
     if not (worktrees / "feat-search-ranking").exists():
@@ -193,6 +197,11 @@ def special_cards(projects):
         git(billing, "worktree", "add", "--quiet", "--detach",
             str(billing / ".worktrees" / "invoice-bisect"), "main")
         checkout(journal, "feat/offline-mode", NOW - 6 * HOUR)
+        checkout(edge, "feat/request-ids", NOW - 1 * DAY)
+        checkout(edge, "fix/retry-jitter", NOW - 2 * DAY)
+        checkout(billing, "fix/invoice-rounding", NOW - 1 * DAY)
+        checkout(journal, "feat/tag-search", NOW - 1 * DAY)
+        checkout(journal, "fix/draft-loss", NOW - 3 * HOUR)
     head = lambda project, slug: git(project / ".worktrees" / slug, "rev-parse", "HEAD")
     seeds += [
         pull("atlas", 212, "Rank search results by recency and click-through",
@@ -201,7 +210,7 @@ def special_cards(projects):
                                 check("test", "IN_PROGRESS", "", NOW - 30 * 60)]),
         pull("atlas", 208, "Retry the login request once when it times out",
              "fix/login-timeout", head(atlas, "fix-login-timeout"), NOW - 1 * DAY,
-             reviewDecision="APPROVED",
+             reviewDecision="APPROVED", fixtureReviewFiles=[],
              statusCheckRollup=[check("build", "COMPLETED", "SUCCESS", NOW - 1 * DAY),
                                 check("test", "COMPLETED", "SUCCESS", NOW - 1 * DAY)]),
         pull("atlas", 201, "Bump dependencies for the spring release", "chore/bump-deps",
@@ -212,6 +221,24 @@ def special_cards(projects):
         pull("journal", 54, "Keep editing while offline and sync on reconnect", "feat/offline-mode",
              head(journal, "feat-offline-mode"), NOW - 5 * HOUR,
              statusCheckRollup=[check("build", "COMPLETED", "FAILURE", NOW - 5 * HOUR)]),
+        # What comes next for these: ready without checks, ready without a
+        # review, changes asked for, conflicts, and a check still running.
+        pull("edge-proxy", 31, "Send a request ID with every upstream call", "feat/request-ids",
+             head(edge, "feat-request-ids"), NOW - 1 * DAY, fixtureReviewFiles=[]),
+        pull("edge-proxy", 29, "Spread retries out so they don't arrive at once",
+             "fix/retry-jitter", head(edge, "fix-retry-jitter"), NOW - 2 * DAY,
+             reviewDecision="CHANGES_REQUESTED",
+             statusCheckRollup=[check("test", "COMPLETED", "SUCCESS", NOW - 2 * DAY)]),
+        pull("billing-service", 81, "Round invoice lines once, at the total", "fix/invoice-rounding",
+             head(billing, "fix-invoice-rounding"), NOW - 1 * DAY, fixtureReviewFiles=[],
+             statusCheckRollup=[check("test", "COMPLETED", "SUCCESS", NOW - 1 * DAY)]),
+        pull("journal", 58, "Find entries by tag", "feat/tag-search",
+             head(journal, "feat-tag-search"), NOW - 1 * DAY,
+             mergeable="CONFLICTING", mergeStateStatus="DIRTY",
+             statusCheckRollup=[check("build", "COMPLETED", "SUCCESS", NOW - 1 * DAY)]),
+        pull("journal", 61, "Keep a draft when the app closes", "fix/draft-loss",
+             head(journal, "fix-draft-loss"), NOW - 10 * 60,
+             statusCheckRollup=[check("build", "IN_PROGRESS", "", NOW - 9 * 60)]),
     ]
     return seeds
 

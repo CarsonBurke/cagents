@@ -7,7 +7,7 @@
 - [Worktrees](#worktrees)
 - [Linear tickets from the CLI](#linear-tickets-from-the-cli)
 - [A conversation's work](#a-conversations-work)
-- [Work board](#work-board)
+- [Work](#work)
 - [Preparing a worktree (`.cagents/worktree.toml`)](#preparing-a-worktree-cagentsworktreetoml)
 - [Removing a worktree](#removing-a-worktree)
 - [Windows](#windows)
@@ -782,14 +782,38 @@ PRs the conversation only mentioned are left out unless **Settings →
 Inspector → Mentioned pull requests** is on. They then fold under
 **Mentioned** at the foot of the list; choose one to open it.
 
-## Work board
+## Work
 
-The Work board answers "what was I working on?" across every open project. The
-daemon keeps one card per worktree or branch in progress. The **Work board**
-button in the sidebar opens it as a pane, and `cagents work` reads it from the
-command line.
+Work answers "what now?" and "what was I working on?" across every open
+project. The daemon keeps one card per worktree or branch in progress. The
+**Work** button in the sidebar opens it as a pane, first on **Next step** and
+from then on on the view you last chose at its top. `cagents work` reads it from
+the command line.
 
-The pane shows one column per state below, or every card in one list newest
+### Next step
+
+Next step lists the pull requests and agents there is something to do or wait
+for, in three groups:
+
+- **Needs you**: an agent waits for your answer, a reviewer asks for changes, a
+  check failed, it conflicts with the branch it goes into, or it has commits
+  that aren't pushed.
+- **Ready to merge**: GitHub says nothing stands against it. A pull request
+  nobody reviewed is here too, marked "Not reviewed", unless the repository
+  requires a review, and one of a repository without checks says "no checks".
+  One whose checks still run, may still start or weren't read lately is not.
+- **Under way**: it goes on without you, such as an agent at work or a check
+  that runs.
+
+Each row says why it stands there and which agent is on it. Clicking it opens
+that agent's chat, or the pull request when no agent is. **Merge** asks before
+it merges, like the button on the pull request's page. `↑` and `↓` move through
+the rows, `Enter` opens one and `Tab` goes on to its button. Drafts, and
+branches without a pull request that no agent is on, are on the board.
+
+### The board
+
+The board shows one column per state below, or every card in one list newest
 first. A card is called what its work does: its pull request's title, else the
 subject of its branch's first commit, else what the agent there calls it. Its
 branch is on the line beneath, and is the title only while nothing describes
@@ -1037,7 +1061,7 @@ Without a usable key the board says so under its cards and asks again hourly.
 
 ### Worktrees
 
-The Work pane's third view lists every checkout of every open project. The
+The Work pane's fourth view lists every checkout of every open project. The
 **Worktrees** button at the top right of the tab bar, `Ctrl+Shift+E` and the
 command palette's **Open worktrees** open the pane on it. Each project lists its
 main checkout first, marked with a house, then any worktree being created, then
@@ -1060,7 +1084,7 @@ out first.
 
 ### Candidates
 
-The Work pane's fourth view is one list of the work there is to go through:
+The Work pane's fifth view is one list of the work there is to go through:
 your open pull requests, drafts too, and every branch with commits of its own
 or uncommitted changes, in every open project. It opens on the pull requests.
 The two buttons at the right above the list, each with a count, show branches

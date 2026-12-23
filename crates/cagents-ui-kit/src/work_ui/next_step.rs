@@ -335,11 +335,8 @@ impl State {
         let busy = first.filter(|agent| agent.state.is_unfinished());
         let holder = holder.filter(|holder| on_it(holder));
         // A holder in the card's own checkout is named as the board names it.
-        let there = holder.and_then(|holder| {
-            agents
-                .iter()
-                .find(|session| session.id == holder.session)
-        });
+        let there =
+            holder.and_then(|holder| agents.iter().find(|session| session.id == holder.session));
         let names = self.untitled_session_names(item);
         let label = |name: &str, provider: Option<Provider>| {
             // An agent often names the work: once is enough.
@@ -536,8 +533,7 @@ struct Room {
 impl Room {
     fn of(width: f32) -> Self {
         Self {
-            title: (width >= ONE_LINE_FROM)
-                .then_some((width * 0.3).clamp(TITLE_MIN, TITLE_MAX)),
+            title: (width >= ONE_LINE_FROM).then_some((width * 0.3).clamp(TITLE_MIN, TITLE_MAX)),
             project: width >= PROJECT_FROM,
             who: if width >= PROJECT_FROM {
                 WHO_CHARS
@@ -600,7 +596,10 @@ impl<'a> Rows<'a> {
             design::caption(format!("#{}", pull_request.number))
                 .wrapping(iced::widget::text::Wrapping::None)
         });
-        let act = row.act.as_ref().map(|act| self.act(row, item, act, &region));
+        let act = row
+            .act
+            .as_ref()
+            .map(|act| self.act(row, item, act, &region));
         let mark = widget::container(mark(row, item, holds))
             .center_x(Length::Fixed(list::ICON))
             .into();
@@ -658,9 +657,8 @@ impl<'a> Rows<'a> {
                 .align_y(Alignment::Center)
                 .into()
         };
-        let pressed = |press: &Press| {
-            super::Action::Next(Action::Press(row.card.clone(), press.clone()))
-        };
+        let pressed =
+            |press: &Press| super::Action::Next(Action::Press(row.card.clone(), press.clone()));
         let button = widget::button::custom(
             widget::container(content)
                 .width(Length::Fill)
@@ -728,9 +726,10 @@ impl<'a> Rows<'a> {
                 }
                 None => format!("{label}: {}", title(item)),
             })
-            .on_press_maybe(self.enabled.then(|| {
-                super::Action::Next(Action::Press(row.card.clone(), press.clone()))
-            }));
+            .on_press_maybe(
+                self.enabled
+                    .then(|| super::Action::Next(Action::Press(row.card.clone(), press.clone()))),
+            );
         match press {
             Press::Merge { .. } => act.primary_while_lit(region),
             _ => act,
@@ -789,8 +788,7 @@ impl<'a> Rows<'a> {
 /// What leads a row: an agent's state where that is why it stands there, else
 /// the pull request's.
 fn mark<'a>(row: &Row, item: &Item, holds: Holds) -> Element<'a, super::Action> {
-    let attention =
-        |state| crate::sidebar::attention_mark(state, design::ROW_ICON_SIZE);
+    let attention = |state| crate::sidebar::attention_mark(state, design::ROW_ICON_SIZE);
     let muted: Toned = design::muted_color;
     match (&row.step, Leading::of(item)) {
         (NextStep::NeedsYou(Need::Answer), Leading::Waiting(_))
