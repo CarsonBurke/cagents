@@ -81,6 +81,8 @@ pub enum Capability {
     ChatContinueOn,
     ChatClaudeSettings,
     WorktreeCreation,
+    WatchFiles,
+    SearchFiles,
 }
 
 impl Capability {
@@ -153,6 +155,8 @@ impl Capability {
         Self::ChatContinueOn,
         Self::ChatClaudeSettings,
         Self::WorktreeCreation,
+        Self::WatchFiles,
+        Self::SearchFiles,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -227,6 +231,8 @@ impl Capability {
             // names one of `agent_recovery::documented_claude_setting`.
             Self::ChatClaudeSettings => "chat.claude_settings.v1",
             Self::WorktreeCreation => "device.worktree.creation.v1",
+            Self::WatchFiles => "device.files.watch.v1",
+            Self::SearchFiles => "device.files.search.v1",
         }
     }
 

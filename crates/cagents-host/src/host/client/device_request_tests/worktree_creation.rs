@@ -12,7 +12,7 @@ use crate::{
 };
 use std::os::unix::net::UnixStream;
 
-fn git(directory: &Path, arguments: &[&str]) -> String {
+pub(super) fn git(directory: &Path, arguments: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args([
             "-c",
@@ -32,14 +32,14 @@ fn git(directory: &Path, arguments: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-struct Window {
-    host: SharedHost,
-    root: PathBuf,
-    client: ControlClient,
+pub(super) struct Window {
+    pub(super) host: SharedHost,
+    pub(super) root: PathBuf,
+    pub(super) client: ControlClient,
     server: std::thread::JoinHandle<()>,
 }
 
-fn connect(host: &SharedHost, id: u64) -> (ControlClient, std::thread::JoinHandle<()>) {
+pub(super) fn connect(host: &SharedHost, id: u64) -> (ControlClient, std::thread::JoinHandle<()>) {
     let (client, peer) = UnixStream::pair().unwrap();
     let host = Arc::clone(host);
     let server = std::thread::spawn(move || super::super::serve_fixture_user(peer, id, host));
@@ -47,7 +47,7 @@ fn connect(host: &SharedHost, id: u64) -> (ControlClient, std::thread::JoinHandl
 }
 
 /// Runs in a namespace of its own; the parent process only starts it.
-fn isolated(test: impl FnOnce(&mut Window)) {
+pub(super) fn isolated(test: impl FnOnce(&mut Window)) {
     let name = std::thread::current().name().unwrap().to_owned();
     let Some(_git) = crate::repository::isolated_git_test(&name) else {
         return;

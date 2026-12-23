@@ -15,10 +15,10 @@ use crate::terminal_ipc::named::{
     MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine,
     PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal,
     RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
-    RoutingUsage, SessionListing, SessionListingV2, StartAgent, StartAgentReply, StartAttached,
-    StartAttachedReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
-    UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders, WorkHoldersReply,
-    WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
+    RoutingUsage, SearchFiles, SessionListing, SessionListingV2, StartAgent, StartAgentReply,
+    StartAttached, StartAttachedReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
+    UpdateInterruptionImpact, UsageReport, UsageReportReply, WatchFiles, WorkHolders,
+    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
     WorkspaceSequenceReply, WorktreeCreation,
 };
 
@@ -270,6 +270,16 @@ fn dispatch(
             let WorktreeCreation(request) = payload::<WorktreeCreation>(frame)?;
             let answer = worktree_creation::answer(host, client_id, stream, &request)?;
             reply::<WorktreeCreation>(frame, proof, answer, Vec::new())
+        }
+        Some(WatchFiles::CAPABILITY) => {
+            let WatchFiles(request) = payload::<WatchFiles>(frame)?;
+            let answer = device_files::watch(host, client_id, stream, &request)?;
+            reply::<WatchFiles>(frame, proof, answer, Vec::new())
+        }
+        Some(SearchFiles::CAPABILITY) => {
+            let SearchFiles(request) = payload::<SearchFiles>(frame)?;
+            let answer = device_files::search(host, client_id, stream, &request)?;
+            reply::<SearchFiles>(frame, proof, answer, Vec::new())
         }
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)

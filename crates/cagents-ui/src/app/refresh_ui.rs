@@ -80,7 +80,8 @@ impl SourceReload {
     }
 
     /// Owes a read at `at` with no change seen, unless one is owed already:
-    /// how a checkout with no watcher, on a device, is kept current.
+    /// how a device's checkout is kept current until the device reports its
+    /// changes.
     pub(super) fn poll(&mut self, at: Instant) {
         self.due.get_or_insert(at);
     }
@@ -142,6 +143,7 @@ pub(super) struct State {
     pub(super) source_cancel: Option<CancellationToken>,
     pub(super) source_reload: SourceReload,
     pub(super) device_source_poll: source_control_ui::DeviceSourcePoll,
+    pub(super) device_source_watch: device_source_watch::DeviceSourceWatch,
     pub(super) projects: HashMap<ProjectId, CancellationToken>,
     /// The next retry for consumers which have no completion-driven wake.
     /// This is state, rather than a fresh `now + interval` in
@@ -483,6 +485,11 @@ pub enum Action {
     Occluded(window::Id, bool),
     /// This Changes read's deadline arrived.
     SourceReload(Instant),
+    /// The device was told what the panels in view show, by the watch with
+    /// this id.
+    DeviceSourceWatched(uuid::Uuid),
+    /// It said that some of that changed.
+    DeviceSourceChanged(uuid::Uuid),
     /// A device project that lost the connection is due to be read again.
     ProbeLost,
     /// A pull request link's state stopped holding. Every update relabels
@@ -602,6 +609,7 @@ impl Cagents {
             .map_or_else(Subscription::none, |due| {
                 Subscription::run_with(SourceReloadDeadline(due), source_reload_stream)
             });
+        let watched = self.refresh_ui.device_source_watch.subscription();
         // A lost device is looked for even while the window is in the
         // background, where its rows may still be in view.
         let probe = self
@@ -619,14 +627,14 @@ impl Cagents {
                 Subscription::run_with(LabelsLapse(at), labels_lapse_stream)
             });
         if !self.refresh_ui.watching() || self.modal_is_open() || self.window_exit.update_prepared {
-            return Subscription::batch([source, probe, lapse]);
+            return Subscription::batch([source, watched, probe, lapse]);
         }
         let refresh = self
             .refresh_deadline(Instant::now())
             .map_or_else(Subscription::none, |deadline| {
                 Subscription::run_with(RefreshDeadline(deadline), refresh_deadline_stream)
             });
-        Subscription::batch([source, probe, lapse, refresh])
+        Subscription::batch([source, watched, probe, lapse, refresh])
     }
 
     /// What a watched change in `project` owes the Changes panel: `None`
@@ -945,6 +953,11 @@ impl Cagents {
             }
             Action::Occluded(..) => Task::none(),
             Action::SourceReload(deadline) => self.source_reload_fired(deadline),
+            Action::DeviceSourceWatched(id) => self.device_sources_watched(id),
+            Action::DeviceSourceChanged(id) => {
+                self.device_sources_changed(id);
+                Task::none()
+            }
             Action::ProbeLost => self
                 .probe_lost_projects(Instant::now())
                 .unwrap_or_else(Task::none),
@@ -1807,16 +1820,14 @@ mod tests {
         assert_eq!(poll.delay(false), Duration::from_secs(15));
     }
 
-    #[test]
-    fn device_changes_activity_replaces_an_idle_deadline_without_double_reading() {
-        use super::super::context_sections::{Action as ContextAction, WorkspaceView};
-
+    /// Whether this process is `test` in a window of a device, which only a
+    /// process of its own can be. The first call runs that process.
+    fn in_a_device_window(test: &str) -> bool {
         const CHILD: &str = "CAGENTS_TEST_DEVICE_POLL";
-        const TEST: &str = "app::refresh_ui::tests::device_changes_activity_replaces_an_idle_deadline_without_double_reading";
         if std::env::var_os(CHILD).is_none() {
             let root = tempfile::tempdir().unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
+                .args(["--exact", test, "--nocapture"])
                 .env(CHILD, "1")
                 .env("XDG_CONFIG_HOME", root.path().join("config"))
                 .env("XDG_DATA_HOME", root.path().join("data"))
@@ -1829,9 +1840,8 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-            return;
+            return false;
         }
-
         crate::device::save(crate::device::Device {
             name: "poll-test".into(),
             host: "fixture-device".into(),
@@ -1839,6 +1849,15 @@ mod tests {
         })
         .unwrap();
         crate::device::select(Some("poll-test")).unwrap();
+        true
+    }
+
+    /// A window that shows the Changes of a device's checkout, which a read
+    /// with `digest` found empty.
+    fn showing_device_changes(
+        digest: crate::repository::SnapshotDigest,
+    ) -> (Cagents, CardId, ActiveWorktreeKey) {
+        use super::super::context_sections::{Action as ContextAction, WorkspaceView};
 
         let mut app = super::super::tests::context_inspector_test_app(true);
         let card = app.workspace.focused().unwrap();
@@ -1863,10 +1882,98 @@ mod tests {
             operation: None,
             upstream_replaced: 0,
         });
-        let digest = crate::repository::SnapshotDigest::fixture(1);
         app.sidebar_model.source_control = Some(
             SourceControlModel::ready(key.clone(), &snapshot).built_from(snapshot, Some(digest)),
         );
+        (app, card, key)
+    }
+
+    /// A device that reports changes is read when it does and otherwise
+    /// left alone, until the panel goes away and takes its watch along.
+    #[test]
+    fn a_device_that_reports_changes_is_not_polled() {
+        use crate::file_watch::{FileWatch, Observed, Reply, Target, device::DeviceWatches};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_device_that_reports_changes_is_not_polled",
+        ) {
+            return;
+        }
+        let digest = crate::repository::SnapshotDigest::fixture(1);
+        let (mut app, card, key) = showing_device_changes(digest);
+        let version = Arc::new(AtomicU64::new(1));
+        let now = Arc::clone(&version);
+        let watches = DeviceWatches::asking(move |request, cancel| {
+            loop {
+                let observed = Observed::At(now.load(Ordering::SeqCst).to_string());
+                if cancel.is_cancelled()
+                    || request
+                        .targets
+                        .iter()
+                        .any(|watched| watched.seen.as_ref() != Some(&observed))
+                {
+                    let observed = vec![observed; request.targets.len()];
+                    return Ok(Reply { observed });
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let watch = FileWatch::through(&watches);
+        let finish = |app: &mut Cagents| {
+            let request = app.refresh_ui.source_generation;
+            drop(app.source_control_loaded(
+                key.clone(),
+                request,
+                Ok(SourceControlRead::Unchanged {
+                    digest: Some(digest),
+                }),
+            ));
+        };
+        finish(&mut app);
+        app.refresh_ui.device_source_watch =
+            device_source_watch::DeviceSourceWatch::through(watch.clone());
+        let wanted = app.device_source_targets();
+        assert!(wanted.contains(&Target::Checkout(key.canonical_path.clone())));
+        let arming = app.refresh_ui.device_source_watch.follow(wanted).unwrap();
+        drop(app.update_refresh(Action::DeviceSourceWatched(arming.run())));
+        // The panel's rows are from before the device watched, so they are
+        // read once more, and then stand.
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now() + Duration::from_secs(30));
+        drop(app.update_refresh(Action::SourceReload(due)));
+        finish(&mut app);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due > Instant::now() + Duration::from_secs(4 * 60));
+        app.device_source_activity(true);
+        assert_eq!(app.refresh_ui.source_reload.due(), Some(due));
+
+        version.store(2, Ordering::SeqCst);
+        watch.receiver().recv_blocking().unwrap();
+        drop(app.update_refresh(Action::DeviceSourceChanged(watch.id())));
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now() + SOURCE_RELOAD_DELAY);
+        drop(app.update_refresh(Action::SourceReload(due)));
+        assert!(app.refresh_ui.source_cancel.is_some());
+        finish(&mut app);
+
+        drop(app.set_pane_inspector_open(card, false));
+        app.settle_pane_inspectors();
+        drop(app.load_deferred_files());
+        drop(app.update_refresh(Action::DeviceSourceChanged(watch.id())));
+        assert_eq!(app.refresh_ui.source_reload.due(), None);
+        assert!(!app.refresh_ui.device_source_watch.reports());
+    }
+
+    #[test]
+    fn device_changes_activity_replaces_an_idle_deadline_without_double_reading() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::device_changes_activity_replaces_an_idle_deadline_without_double_reading",
+        ) {
+            return;
+        }
+        let digest = crate::repository::SnapshotDigest::fixture(1);
+        let (mut app, card, key) = showing_device_changes(digest);
         let finish_with = |app: &mut Cagents, digest| {
             let request = app.refresh_ui.source_generation;
             drop(app.source_control_loaded(
