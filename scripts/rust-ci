@@ -46,8 +46,7 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  while building: run it again, and blame no change
   step           the step that decided it: null, `setup`, `build`, `tests`,
                  or `lint` when only warnings failed the lane
-  note           for `none`, why the lane was not judged and how to run it again,
-                 else null
+  note           for `none`, why the lane was not judged and what to do, else null
   diagnostics    [{level, message, path, line}] from the compiler
   failed_tests   [{target, test}]; `target` is Cargo's selection of the
                  harness, or null when the log does not settle which it was
@@ -129,6 +128,8 @@ PROGRAMS = 4
 # How many failed tests of a program run again alone, since more are no accident of
 # timing, and the seconds one test gets for that, and all of a lane's.
 REPEATS, REPEAT, REPEATING = 20, 120, 600
+# The seconds a scope has beyond that to end what ignores being asked to.
+GRACE = 10
 # How each did, a line of JSON for each.
 REPEATED = "repeats.jsonl"
 RUNNER = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
@@ -555,7 +556,7 @@ def side_by_side(command, log, environment):
             with open(output, "wb") as copy:
                 status = subprocess.run([*scope, sys.executable, "-I", "-S", "-c", STARTING, started, *words], cwd=where,
                                         env=its_own, stdin=subprocess.DEVNULL, stdout=copy, stderr=subprocess.STDOUT,
-                                        timeout=limit and limit + 10).returncode
+                                        timeout=limit and limit + GRACE).returncode
             if limit and time.monotonic() - began >= limit:
                 raise subprocess.TimeoutExpired(words, limit)
             if not started.exists():
@@ -677,34 +678,43 @@ def missed_scripts(hidden, log):
             if re.search(rf"{re.escape(script)}(?![\w-])|No module named '{re.escape(Path(script).stem)}'", log)]
 
 
-UNJUDGED = {"setup": "its setup failed before anything was compiled, as when a download fails",
-            "build": "the build was stopped, or the machine ran out of memory or disk",
-            "tests": "the tests did not run to their end"}
-
-
-def unjudged(step):
-    """What to tell someone whose lane has no result because of STEP."""
+def unjudged(found):
+    """Why the lane FOUND tells of has no result, and what its owner can do."""
     run, repository = os.environ.get("GITHUB_RUN_ID"), os.environ.get("GITHUB_REPOSITORY")
-    again = f": `gh run rerun {run} -R {repository} --failed`" if run and repository else ""
-    return (f"Not judged: {UNJUDGED[step]}. No test or lint found fault with the change. Once the whole run has ended, "
-            f"run the lane again{again}. If it ends like this again, read the step that failed.")
+    again = "run the lane again" + (f": `gh run rerun {run} -R {repository} --failed`" if run and repository else "")
+    faults = found["diagnostics"] or found["failed_tests"] or found["failed_targets"]
+    listed = "What is listed here was found before that" if faults else "No fault was recorded before that"
+    if os.environ.get("JOB_STATUS") == "cancelled":
+        return ("Not judged: the job was cancelled, by a newer push, a person or its time limit. "
+                f"{listed}. If no newer commit was pushed, {again}")
+    if found["step"] == "setup":
+        return ("Not judged: a step before the build failed, so nothing was compiled. Read that step. If a download or "
+                f"the machine failed, wait for the whole run to end, then {again}. If it was Cargo.lock or the workflow, "
+                "fix the change")
+    ended = {"build": "the build was stopped, or the machine ran out of memory or disk",
+             "tests": "the tests did not run to their end"}[found["step"]]
+    return f"Not judged: {ended}. {listed}. Once the whole run has ended, {again}"
 
 
 def verdict(sha, lane, out):
     build_log, test_log = read(out / "build.log"), read(out / "test.log")
     result, step = judge(ended(out, "build"), ended(out, "test"), build_log, test_log)
     tests, targets = failures(test_log)
-    return {"sha": sha, "lane": lane, "result": result, "step": step,
-            "note": unjudged(step) if result == "none" else None, "diagnostics": diagnostics(build_log),
-            "failed_tests": tests, "failed_targets": targets, "skipped_tests": skips(test_log),
-            "repeats": repeats(out),
-            "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log)
-            if result == "failed" else []}
+    found = {"sha": sha, "lane": lane, "result": result, "step": step, "note": None, "diagnostics": diagnostics(build_log),
+             "failed_tests": tests, "failed_targets": targets, "skipped_tests": skips(test_log),
+             "repeats": repeats(out),
+             "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log)
+             if result == "failed" else []}
+    if result == "none":
+        found["note"] = unjudged(found)
+    return found
 
 
 def summary(found):
     lines = [f"### {found['lane']}: {found['result']}" + (f" ({found['step']})" if found["step"] else ""), "",
-             found["note"] or f"Tested {found['sha']}", ""]
+             f"Tested {found['sha']}", ""]
+    if found["note"]:
+        lines += [found["note"], ""]
     lines += [f"- {entry['level']}: {entry['path']}:{entry['line']}: {entry['message']}" for entry in found["diagnostics"]]
     lines += [f"- test `{entry['test']}`" + (f" in `{entry['target']}`" if entry["target"] else "")
               for entry in found["failed_tests"]]

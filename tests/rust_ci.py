@@ -528,7 +528,7 @@ for name in ("waits", "fails", "crashes"):
     def test_a_repeat_that_hangs_ends_and_keeps_the_failure(self):
         cargo = "import os, shlex, subprocess, sys; sys.exit(subprocess.run([*shlex.split(os.environ[%r]), %r]).returncode)"
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as home, mock.patch.object(ci, "USER_SCOPE", ()), \
-                mock.patch.object(ci, "REPEATING", 0.5), contextlib.redirect_stdout(mock.Mock(buffer=io.BytesIO())):
+                mock.patch.object(ci, "REPEATING", 0.5), mock.patch.object(ci, "GRACE", 0.5), contextlib.redirect_stdout(mock.Mock(buffer=io.BytesIO())):
             # It fails the first time, and hangs the second.
             program = Path(home, "hangs")
             program.write_text("#!/bin/sh\n[ -e \"$0.ran\" ] && exec sleep 60\n: > \"$0.ran\"\nexit 101\n")
@@ -702,22 +702,30 @@ class Verdicts(unittest.TestCase):
             with self.subTest(steps=steps):
                 self.assertEqual(self.judged(*steps), ("none", step))
 
-    def test_a_lane_that_was_not_judged_says_why_and_how_to_run_it_again(self):
-        with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "7", "GITHUB_REPOSITORY": "o/r"}):
-            for steps, why in (((None, None), "setup failed"), ((101, None, "signal: 9, SIGKILL"), "build was stopped"),
-                               ((0, None), "tests did not run to their end")):
+    def test_a_lane_that_was_not_judged_says_why_and_what_to_do(self):
+        killed = BROKEN + "  process didn't exit successfully: `clippy-driver` (signal: 9, SIGKILL: kill)\n"
+        clear, listed = "No fault was recorded before that", "What is listed here was found before that"
+        for status, steps, says in (
+                ("failure", (None, None), ("a step before the build failed", "Read that step", "Cargo.lock")),
+                ("cancelled", (None, None), ("the job was cancelled", clear, "If no newer commit was pushed")),
+                ("cancelled", (0, None, "", FAILED), ("the job was cancelled", listed)),
+                ("failure", (101, None, "signal: 9, SIGKILL"), ("the build was stopped", clear)),
+                ("failure", (101, None, killed), ("the build was stopped", listed)),
+                ("failure", (0, 2), ("the tests did not run to their end", clear))):
+            with self.subTest(status=status, steps=steps), mock.patch.dict(
+                    os.environ, {"GITHUB_RUN_ID": "7", "GITHUB_REPOSITORY": "o/r", "JOB_STATUS": status}):
                 found = self.verdict(*steps)
-                self.assertIn(why, found["note"])
-                self.assertIn("`gh run rerun 7 -R o/r --failed`", found["note"])
-                self.assertIn(found["note"], ci.summary(found))
-            for steps in ((0, 0), (101, None, BROKEN), (0, 101)):
-                self.assertIsNone(self.verdict(*steps)["note"])
+                for words in (*says, "`gh run rerun 7 -R o/r --failed`"):
+                    self.assertIn(words, found["note"])
+                self.assertIn(f"Tested {SHA}\n\n{found['note']}\n", ci.summary(found))
+        for steps in ((0, 0), (101, None, BROKEN), (0, 101)):
+            self.assertIsNone(self.verdict(*steps)["note"])
 
     def test_every_download_of_the_workflow_is_tried_again(self):
         curls = re.findall(r"^ *curl (.*?[^\\])$", WORKFLOW, re.MULTILINE | re.DOTALL)
         self.assertEqual(len(curls), 3)
         for curl in curls:
-            self.assertRegex(curl, r"--retry \d+ --retry-all-errors --connect-timeout \d+ --speed-time \d+ --speed-limit \d+")
+            self.assertRegex(curl, r"--retry \d+ --retry-all-errors --retry-max-time \d+ --connect-timeout \d+ --speed-time \d+ --speed-limit \d+")
         for command in ("apt-get -qq install", "rustup toolchain install"):
             self.assertNotRegex(WORKFLOW, rf"(?m)^(?! *until ).*{command}")
 

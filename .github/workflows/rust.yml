@@ -172,7 +172,7 @@ jobs:
       - name: Make fish the login shell
         if: steps.plan.outputs.needed == 'true'
         run: |
-          curl --proto '=https' -fsSL --retry 6 --retry-all-errors --connect-timeout 20 --speed-time 30 --speed-limit 1000 \
+          curl --proto '=https' -fsSL --retry 6 --retry-all-errors --retry-max-time 300 --connect-timeout 20 --speed-time 30 --speed-limit 1000 \
             https://github.com/fish-shell/fish-shell/releases/download/4.6.0/fish-4.6.0-linux-x86_64.tar.xz -o "$RUNNER_TEMP/fish.tar.xz"
           echo "497c9c4e3fb3c006fe9d2c9a5a5447c1c90490b6b4ce6bfaf75e53b495c82f36  $RUNNER_TEMP/fish.tar.xz" | sha256sum --check --strict
           sudo tar -xJf "$RUNNER_TEMP/fish.tar.xz" --no-same-owner -C /usr/bin fish
@@ -181,7 +181,7 @@ jobs:
       - name: Install the pinned Zig
         if: steps.plan.outputs.needed == 'true' && matrix.lane == 'host'
         run: |
-          curl --proto '=https' -fsSL --retry 6 --retry-all-errors --connect-timeout 20 --speed-time 30 --speed-limit 1000 \
+          curl --proto '=https' -fsSL --retry 6 --retry-all-errors --retry-max-time 300 --connect-timeout 20 --speed-time 30 --speed-limit 1000 \
             https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
           echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
           tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
@@ -235,7 +235,7 @@ jobs:
           cd "$archives"
           while read -r _ name; do
             version=${name#libghostty-vt-} version=${version%.tar.gz} version=${version%-deps}
-            curl --proto '=https' -fsSL --retry 6 --retry-all-errors --connect-timeout 20 --speed-time 30 --speed-limit 1000 \
+            curl --proto '=https' -fsSL --retry 6 --retry-all-errors --retry-max-time 300 --connect-timeout 20 --speed-time 30 --speed-limit 1000 \
               "https://release.files.ghostty.org/libghostty-vt/$version/$name" -o "$name"
           done < SHA256SUMS
           sha256sum --check --strict SHA256SUMS
@@ -257,6 +257,8 @@ jobs:
 
       - name: Record the verdict
         if: always() && steps.plan.outputs.needed == 'true'
+        env:
+          JOB_STATUS: ${{ job.status }}
         run: python3 -I -B scripts/rust-ci verdict ${{ matrix.lane }}
 
       # Losing the logs is not a reason to fail a lane that passed.
