@@ -21,7 +21,7 @@ pub(super) use model_picker::{
 };
 pub(super) use request_plan::pinned_plan;
 use request_plan::*;
-pub(super) use request_view::{RequestCard, RequestSurface};
+pub(super) use request_view::{RequestCard, RequestSurface, highlighted_answer};
 pub(super) use schedule::{ScheduleStop, stop_prompt};
 pub(in crate::app) use schedule::{
     changes_at as schedule_changes_at, row_headline as schedule_row_headline,
@@ -3028,7 +3028,7 @@ fn noted_refusal(request: &chat::Request) -> Option<&chat::Choice> {
 }
 
 /// Whether the reader has written the note only a refusal sends.
-fn denial_noted(request: &chat::Request, answers: &Answers) -> bool {
+pub(super) fn denial_noted(request: &chat::Request, answers: &Answers) -> bool {
     answers
         .get(&(request.id.clone(), chat::DENIAL_NOTE.to_owned()))
         .is_some_and(|values| values.iter().any(|value| !value.trim().is_empty()))
@@ -3482,7 +3482,7 @@ struct Offer<'a> {
 /// What a provider is called where its models are listed.
 pub(super) fn family_label(provider: Provider) -> &'static str {
     match provider {
-        Provider::Codex => "ChatGPT",
+        Provider::Codex => "Codex",
         Provider::Claude => "Claude",
         Provider::Omp => "Other models",
         Provider::Antigravity => "Antigravity",
@@ -4370,6 +4370,18 @@ pub(super) fn answer_control_id(
 ) -> widget::Id {
     let card = card.map_or(0, |card| card.serial);
     card_control_id(target.card, &format!("chat-answer-{card}-{}", choice.id))
+}
+
+/// The answer `choice` on the conversation's own card `card`. The permissions
+/// popover draws the same answers at the same time, and names them
+/// [`answer_control_id`].
+pub(super) fn card_answer_id(target: Target, card: u64, choice: &str) -> widget::Id {
+    card_control_id(target.card, &format!("chat-card-answer-{card}-{choice}"))
+}
+
+/// What opens the note a refusal can carry, on the conversation's card `card`.
+pub(super) fn note_opener_id(target: Target, card: u64) -> widget::Id {
+    card_control_id(target.card, &format!("chat-card-note-{card}"))
 }
 
 #[cfg(test)]

@@ -39963,6 +39963,65 @@ fn held_prompts_the_conversation_lacks_are_sent_once() {
     );
 }
 
+/// Storage has the held prompts to send on their own until it has them down as
+/// on their way, so they go only after that: a window that stopped in between
+/// would send them again. Where it can't be saved, they come back instead.
+#[test]
+fn held_prompts_go_only_once_they_are_saved_as_on_their_way() {
+    use iced::futures::StreamExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let boot = crate::model::BootId::new("held-prompts");
+    let (writer, _) = crate::session::SessionRuntime::open(&database, boot).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.session = Some(writer);
+    let card = live_chat(&mut app, Some("reopened"));
+    let target = chat_runtime(&app, card).target;
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    app.chat_ui
+        .held_for_update
+        .insert(card, held_after(&app, card, "u-1", &["first", "second"]));
+    app.persist();
+    assert_eq!(app.durable.chat_update_held[&card].len(), 2);
+    app.session.as_mut().unwrap().shutdown();
+
+    let sending = app.dispatch_queued(target);
+    assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+    let finished = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut actions = iced::runtime::task::into_stream(sending).unwrap();
+            while let Some(action) = actions.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::ChatUi(Action::CommandFinished(..)),
+                )) = action
+                {
+                    return message;
+                }
+            }
+            panic!("the send is answered")
+        });
+    assert!(
+        matches!(
+            &finished,
+            Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
+                if error == HELD_NOT_SAVED
+        ),
+        "nothing goes before it is saved: {finished:?}"
+    );
+    drop(app.update(finished));
+
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.in_flight().is_none());
+    assert!(runtime.followups.is_empty());
+    assert_eq!(runtime.composer.text().trim(), "first\nsecond");
+    assert!(!app.durable.chat_update_held.contains_key(&card));
+    assert_eq!(app.durable.chat_drafts[&card].trim(), "first\nsecond");
+}
+
 /// Held prompts the provider already holds in its own queue were sent.
 #[test]
 fn held_prompts_the_provider_queued_are_not_sent_again() {

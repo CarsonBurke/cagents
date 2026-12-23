@@ -13083,6 +13083,101 @@ fn a_conversation_that_waits_on_the_person_says_so_once() {
     assert_eq!(closing(&runtime), said(AttentionState::Approval));
 }
 
+/// With several steps running, the one the agent asks about says it waits,
+/// with its group, wherever it stands among them. The others run on, and
+/// where the step can't be told none is named.
+#[test]
+fn the_step_an_approval_is_about_waits_among_those_that_run() {
+    use crate::sidebar::AttentionState;
+    let command = |id: &str| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: format!("make {id}"),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Running,
+            exit_code: None,
+            duration_ms: None,
+            output: String::new(),
+        },
+        started_at: Some(1_000),
+        at: Some(1_000),
+    };
+    let asks = |agent: &str, literal: &str| chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "asked".into(),
+        title: "Allow it?".into(),
+        description: String::new(),
+        fields: vec![],
+        actions: vec![choice("allow"), choice("deny")],
+        subject: Some(Box::new(chat::Subject {
+            heading: format!("{agent} wants to run a command"),
+            literal: literal.into(),
+            ..chat::Subject::default()
+        })),
+    };
+    let (mut runtime, handle) = frame_cost::live_runtime(&[
+        message("prompt", chat::Role::User, "Build it.", false, 0),
+        command("build"),
+        command("test"),
+    ]);
+    let waits = Some(disclosure::Status::Waiting(AttentionState::Approval));
+    let marks = |runtime: &Runtime| {
+        ["build", "test"].map(|id| {
+            let item = runtime
+                .snapshot
+                .items
+                .iter()
+                .find(|item| item.id == id)
+                .unwrap();
+            runtime.step_mark(item)
+        })
+    };
+    publish_working(&mut runtime, &handle, |_| {});
+    assert_eq!(marks(&runtime), [None, None]);
+    let before = row_fingerprints(&runtime, 0);
+
+    publish_working(&mut runtime, &handle, |snapshot| {
+        snapshot.requests = vec![asks("Claude", "make build")];
+    });
+    assert_eq!(marks(&runtime), [waits, None]);
+    assert_eq!(runtime.strip_status(&runtime.turns[0]), waits);
+    let (glyph, label) = runtime
+        .timeline_activity(false, None)
+        .expect("the agent waits");
+    assert_eq!(runtime.closing_line(glyph, label, false, None), None);
+    assert_ne!(
+        row_fingerprints(&runtime, 0),
+        before,
+        "the group is drawn again"
+    );
+
+    // A command that isn't shown, and one a subagent asks to run.
+    for request in [
+        asks("Claude", "rm -r build"),
+        asks("A Claude subagent", "make build"),
+    ] {
+        publish_working(&mut runtime, &handle, |snapshot| {
+            snapshot.requests = vec![request.clone()];
+            snapshot.subagents = vec![native_child_fixture()];
+        });
+        assert_eq!(marks(&runtime), [None, None]);
+        assert_ne!(runtime.strip_status(&runtime.turns[0]), waits);
+        let (glyph, label) = runtime
+            .timeline_activity(false, None)
+            .expect("the agent waits");
+        let (_, said) = runtime
+            .closing_line(glyph, label, false, None)
+            .expect("the closing line says it");
+        assert!(
+            said.starts_with(AttentionState::Approval.look().label),
+            "{said}"
+        );
+    }
+}
+
 /// What is decided takes a share of the pane, so a tall pane shows more of it
 /// and a short one keeps the answers in reach, and the conversation says it
 /// waits on a plan rather than a permission.
@@ -13585,7 +13680,7 @@ fn draft_footer_suppresses_catalog_default_but_keeps_high_override() {
         "the default reads as the model it resolves to, as Claude's does"
     );
     for (fit, unknown) in [
-        (FooterFit::Wide, "ChatGPT · Default model"),
+        (FooterFit::Wide, "Codex · Default model"),
         (FooterFit::Narrow, "Default model"),
     ] {
         assert_eq!(
@@ -13788,7 +13883,7 @@ fn every_providers_default_names_the_model_it_resolves_to() {
         let at = texts.iter().position(|text| text == heading).unwrap();
         texts[at + 1..].iter().take(2).cloned().collect::<Vec<_>>()
     };
-    assert_eq!(after("ChatGPT"), ["GPT-5.5", "Default"], "{texts:?}");
+    assert_eq!(after("Codex"), ["GPT-5.5", "Default"], "{texts:?}");
     assert_eq!(after("Claude"), ["Opus 5.5", "Default"], "{texts:?}");
     assert_eq!(
         after("Antigravity"),
@@ -16612,10 +16707,10 @@ fn a_model_search_spans_providers_and_marks_those_with_matches() {
 
     let mut rail = model_rail(target, &offers, Provider::Claude, Some(&matches));
     let rail = PickerLayout::of(&mut rail);
-    assert_eq!(rail.description("ChatGPT"), Some("Has matching models"));
+    assert_eq!(rail.description("Codex"), Some("Has matching models"));
     assert_eq!(rail.description("Claude"), Some("No matching models"));
 
-    // Enter in the field takes the first match, under ChatGPT.
+    // Enter in the field takes the first match, under Codex.
     let rows = model_rows(&offers, "gpt", true);
     assert_eq!(rows[0].0, Provider::Codex);
     assert!(matches!(
@@ -16763,7 +16858,7 @@ fn a_started_conversations_rail_holds_only_its_provider() {
         .model_search(picker_offers(&codex, &claude).into(), None)
         .expect("open model picker");
     let laid = PickerLayout::of(&mut menu);
-    assert!(!laid.names.iter().any(|(name, _)| name == "ChatGPT"));
+    assert!(!laid.names.iter().any(|(name, _)| name == "Codex"));
     let tile = card_control_id(card, "chat-model-rail-Claude");
     assert!(
         !laid.mounts(&tile),

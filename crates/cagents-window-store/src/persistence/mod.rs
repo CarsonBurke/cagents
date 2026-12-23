@@ -27,7 +27,7 @@ use load::{
     load_workspace_manifest_connection, metadata, next_generation, now_unix_ms, ordered_map_json,
     ordered_set_json, parse_id, reject_tombstone_resurrection, retarget_dropped_cards,
     save_device_layouts, select_existence, select_generation, set_metadata, to_json, u64_to_i64,
-    usize_to_i64, validate_browser_descriptor,
+    unsent_text_key, usize_to_i64, validate_browser_descriptor,
 };
 #[cfg(any(feature = "host", test))]
 use load::{load_terminal_record_at_schema, terminal_provenance_columns};

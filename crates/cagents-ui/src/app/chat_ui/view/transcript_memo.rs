@@ -212,6 +212,7 @@ struct TranscriptKey {
         bool,
         bool,
         Option<crate::sidebar::AttentionState>,
+        Vec<String>,
         usize,
     ),
 }
@@ -1214,6 +1215,7 @@ impl Runtime {
             self.work_shown(None),
             self.closing_spins(),
             self.wait_on_newest_row(),
+            self.steps_asked_about(),
             self.snapshot.items.len(),
         );
 

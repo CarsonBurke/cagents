@@ -1110,6 +1110,11 @@ impl RepositoryRuntime {
     }
 
     pub(super) fn diff_model(&self) -> Option<&DiffModel> {
+        self.shared_diff_model().map(Arc::as_ref)
+    }
+
+    /// The comparison on screen, for a worker to read as well.
+    pub(super) fn shared_diff_model(&self) -> Option<&Arc<DiffModel>> {
         match self.displayed_diff_state() {
             Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)) => Some(model),
             _ => None,

@@ -90,11 +90,13 @@ struct SnapshotFacts {
     children: Children,
     first_failed: Option<usize>,
     background: Option<Arc<str>>,
+    asked_steps: super::asked_steps::AskedSteps,
 }
 
 impl SnapshotFacts {
-    fn read(snapshot: &Snapshot) -> Self {
+    fn read(snapshot: &Snapshot, provider: Provider) -> Self {
         let mut facts = Self {
+            asked_steps: super::asked_steps::AskedSteps::read(snapshot, provider),
             wait: (snapshot.waiting || !snapshot.requests.is_empty()).then(|| snapshot.activity()),
             // Without a task there is only a schedule or a subagent's own
             // wait, which are said elsewhere.
@@ -137,11 +139,11 @@ pub(super) struct Memo {
 }
 
 impl Memo {
-    fn snapshot_facts(&mut self, snapshot: &Arc<Snapshot>) -> &SnapshotFacts {
+    fn snapshot_facts(&mut self, snapshot: &Arc<Snapshot>, provider: Provider) -> &SnapshotFacts {
         // A weak reference pins the identity without owning the transcript.
         // Arc::make_mut dissociates it even if the runtime is the sole owner.
         if self.source.as_ptr() != Arc::as_ptr(snapshot) {
-            self.facts = SnapshotFacts::read(snapshot);
+            self.facts = SnapshotFacts::read(snapshot, provider);
             self.source = Arc::downgrade(snapshot);
         }
         &self.facts
@@ -182,7 +184,7 @@ impl Runtime {
     pub(super) fn status_children(&self) -> Children {
         self.status
             .borrow_mut()
-            .snapshot_facts(&self.snapshot)
+            .snapshot_facts(&self.snapshot, self.session.launch.provider)
             .children
     }
 
@@ -190,10 +192,19 @@ impl Runtime {
     pub(super) fn status_background(&self) -> Option<String> {
         self.status
             .borrow_mut()
-            .snapshot_facts(&self.snapshot)
+            .snapshot_facts(&self.snapshot, self.session.launch.provider)
             .background
             .as_deref()
             .map(str::to_owned)
+    }
+
+    /// The running steps that the pending approvals are about.
+    pub(super) fn asked_steps(&self) -> super::asked_steps::AskedSteps {
+        self.status
+            .borrow_mut()
+            .snapshot_facts(&self.snapshot, self.session.launch.provider)
+            .asked_steps
+            .clone()
     }
 
     pub(super) fn status_is_working(&self) -> bool {
@@ -259,7 +270,8 @@ impl Runtime {
             children,
             first_failed,
             ref background,
-        } = memo.snapshot_facts(snapshot);
+            asked_steps: _,
+        } = memo.snapshot_facts(snapshot, self.session.launch.provider);
         let working = snapshot.busy || children.working + children.waiting > 0;
         let choosing_attachments = self.choosing_attachments();
         let silently_parked = self.silently_parked();

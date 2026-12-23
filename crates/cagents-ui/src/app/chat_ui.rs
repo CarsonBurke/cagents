@@ -142,6 +142,7 @@ use cagents_ui_transcript::chat_ui::{
     table_layout, tool_title, unloaded, virtualized,
 };
 use draft_images::TrayPlace;
+mod asked_steps;
 mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
@@ -216,6 +217,7 @@ pub(super) use pull_request_links::Board as PullRequestBoard;
 mod plan_text;
 mod reattach;
 mod request_card;
+mod request_keys;
 pub(super) use closed_draft::closed_draft_source_matches;
 pub(super) mod blocked_recovery;
 mod pane_resume;
@@ -1358,6 +1360,9 @@ impl State {
         state
             .draft_deliveries
             .clone_from(&workspace.chat_draft_deliveries);
+        state
+            .sending_on_close
+            .clone_from(&workspace.chat_drafts_sending);
         if !workspace.pending_chat_pane_removals.is_empty() {
             state
                 .hidden_returns
@@ -3383,15 +3388,52 @@ fn commands_due(target: Target) -> Task<Message> {
     })
 }
 
+/// The save that has held follow-ups down as on their way, before they go.
+struct GoingSave(
+    Result<
+        std::sync::mpsc::Receiver<Result<(), crate::session::PaneSaveRefusal>>,
+        crate::session::PaneSaveRefusal,
+    >,
+);
+
+impl GoingSave {
+    /// How long a save may take. A Stop waits behind the message meanwhile.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// Waits until the save has landed, or says that nothing was sent.
+    fn landed(self) -> Result<(), &'static str> {
+        let landed = self
+            .0
+            .map_err(|refusal| refusal.to_string())
+            .and_then(|receipt| {
+                receipt
+                    .recv_timeout(Self::PATIENCE)
+                    .map_err(|error| error.to_string())?
+                    .map_err(|refusal| refusal.to_string())
+            });
+        landed.map_err(|error| {
+            tracing::warn!(%error, "cannot save held messages before sending them");
+            HELD_NOT_SAVED
+        })
+    }
+}
+
+/// Said where held follow-ups could not be saved as on their way.
+const HELD_NOT_SAVED: &str =
+    "What was waiting couldn't be saved first, so it wasn't sent. It's back in the composer.";
+
 /// Sends `dispatch` to the conversation `handle` reaches, off the UI
 /// thread, and answers with its outcome. Without one, it is answered as not
 /// sent. A message goes under its key, so that the daemon can be asked what
 /// became of it. Commands reach the conversation in the order this is called:
-/// Stop goes ahead of a message's answer, never of the message.
+/// Stop goes ahead of a message's answer, never of the message. One with a
+/// save to wait for goes only once that has landed, and is otherwise answered
+/// as not sent.
 fn run_chat_command(
     target: Target,
     dispatch: commands::Dispatch,
     handle: Option<Arc<ClientHandle>>,
+    saved: Option<GoingSave>,
 ) -> Task<Message> {
     let commands::Dispatch {
         id,
@@ -3410,17 +3452,22 @@ fn run_chat_command(
         );
         let result = match handle {
             Some((place, handle)) => {
-                tokio::task::spawn_blocking(move || handle.send_from(place, command, delivery))
-                    .await
-                    .unwrap_or_else(|error| {
-                        // It may have gone before the thread sending it broke.
-                        Err(if delivery.is_some() {
-                            tracing::error!(%error, "sending a message broke off");
-                            chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()
-                        } else {
-                            error.to_string().into()
-                        })
+                tokio::task::spawn_blocking(move || {
+                    if let Some(saved) = saved {
+                        saved.landed()?;
+                    }
+                    handle.send_from(place, command, delivery)
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    // It may have gone before the thread sending it broke.
+                    Err(if delivery.is_some() {
+                        tracing::error!(%error, "sending a message broke off");
+                        chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()
+                    } else {
+                        error.to_string().into()
                     })
+                })
             }
             None => Err("The conversation disconnected before this was sent.".into()),
         };
@@ -4458,6 +4505,12 @@ pub(super) struct Runtime {
     denial_notes: HashSet<String>,
     /// The card of each pending request.
     request_cards: request_card::Cards,
+    /// The card whose answers have the keyboard, and which of them, as it
+    /// last said.
+    keyboard_card: Option<(u64, request_keys::CardFocus)>,
+    /// Until when the composer ignores Enter and Escape: see
+    /// [`request_keys::SECOND_PRESS`].
+    composer_rests: std::cell::Cell<Option<Instant>>,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,

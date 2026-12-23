@@ -618,15 +618,26 @@ fn refusal_beside_held(hold: Hold<'_>) -> ProtocolError {
             "A terminal could not be fully restored. Close its pane, or run `cagents terminal close {id}`, then try again: {reason}"
         ),
         Hold::Agent(HeldAgent {
-            agent: Some(agent),
+            agent,
+            title,
             reason,
             ..
-        }) => format!(
-            "An agent's console could not reconnect, and the agent may still be working. Use Retry on its pane to reconnect it, or run `cagents agent close {agent}` in a terminal outside Cagents to end it, then try again: {reason}"
-        ),
-        Hold::Agent(HeldAgent { reason, .. }) => format!(
-            "An agent's console could not reconnect, and the agent may still be working. Use Retry on its pane to reconnect it, or close it, then try again: {reason}"
-        ),
+        }) => {
+            let named = title.as_ref().map_or_else(
+                || "An agent".to_owned(),
+                |title| format!("The agent \u{201c}{title}\u{201d}"),
+            );
+            // Closing the pane is refused, so without the agent's ID only
+            // Retry is left to name.
+            let end = agent.map_or_else(String::new, |agent| {
+                format!(
+                    ", or run `cagents agent close {agent}` in a terminal outside Cagents to end it"
+                )
+            });
+            format!(
+                "{named} may still be working, but its console could not reconnect. Use Retry on its pane to reconnect it{end}, then try again: {reason}"
+            )
+        }
     };
     ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, false)
 }

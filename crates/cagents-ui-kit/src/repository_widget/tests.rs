@@ -9851,7 +9851,7 @@ fn diff_runtime(card: CardId) -> (RepositoryRuntime, AsyncIdentity) {
 /// A ready text diff carrying the labels the staged basis produces.
 pub(super) fn staged_text_diff(model: DiffModel) -> RenderedDiff {
     RenderedDiff::Text {
-        model,
+        model: Arc::new(model),
         old_label: "HEAD".into(),
         new_label: "Index".into(),
     }

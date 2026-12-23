@@ -40,6 +40,10 @@ impl EditorChords {
 /// The fixed shortcut that saves the file an editor shows.
 pub const SAVE_FILE: &str = "Save file";
 
+/// The fixed shortcut that moves the keyboard from a chat's message box to
+/// the request it waits on.
+pub const ANSWER_REQUEST: &str = "Answer a request from the message box";
+
 /// The first chord of the fixed shortcut named `label` on this platform,
 /// such as `Ctrl+S` for [`SAVE_FILE`].
 pub fn fixed_chord(label: &str) -> Option<&'static str> {
@@ -76,19 +80,22 @@ mod tests {
     }
 
     #[test]
-    fn saving_is_a_fixed_shortcut_on_every_platform() {
+    fn the_fixed_shortcuts_named_here_exist_on_every_platform() {
         for platform in [
             crate::settings::ShortcutPlatform::Linux,
             crate::settings::ShortcutPlatform::MacOs,
         ] {
-            assert!(
-                platform
-                    .fixed_shortcuts()
-                    .iter()
-                    .any(|shortcut| shortcut.label == SAVE_FILE),
-                "{platform:?} has no {SAVE_FILE} shortcut"
-            );
+            for label in [SAVE_FILE, ANSWER_REQUEST] {
+                assert!(
+                    platform
+                        .fixed_shortcuts()
+                        .iter()
+                        .any(|shortcut| shortcut.label == label),
+                    "{platform:?} has no {label} shortcut"
+                );
+            }
         }
         assert!(fixed_chord(SAVE_FILE).is_some());
+        assert_eq!(fixed_chord(ANSWER_REQUEST), Some("Shift+Tab"));
     }
 }

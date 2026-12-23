@@ -204,6 +204,29 @@ def say(text, *, error=False):
     print('{"_end":true}')
 
 
+def unanswered(history):
+    """What the agent was told since it last replied. A turn cut off by a usage limit leaves
+    its message open, and the one it goes on with elsewhere says only to carry on."""
+    told = []
+    for line in Path(history).read_text().splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:  # Cut short as its writer was killed.
+            continue
+        if record.get("isApiErrorMessage"):  # The provider's own words, not a reply.
+            continue
+        message = record.get("message") or {}
+        content = message.get("content") or []
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        text = "\n".join(block["text"] for block in content if block.get("type") == "text")
+        if text and message.get("role") == "assistant":
+            told = []
+        elif text:
+            told.append(text)
+    return "\n".join(told)
+
+
 def work(history, turn, step):
     config = require_fixture_home("CLAUDE_CONFIG_DIR")
     root = next(parent for parent in config.parents if (parent / "ledger.jsonl").exists())
@@ -277,7 +300,8 @@ def work(history, turn, step):
 
     # Told what is wrong with it, an agent mends it once.
     mended = f"Mend {thing}"
-    asked_to_mend = re.search(r"conflict|check|asked for changes", prompt)
+    asked_to_mend = re.search(r"conflicts? with|\bchecks? .*failed|asked for changes",
+                              f"{unanswered(history)}\n{prompt}")
     subjects = git(checkout, "log", "--format=%s", "origin/main..HEAD").splitlines()
     pull_request = next((row for row in seeds(root) if row["headRefName"] == thing), None)
     if pull_request and asked_to_mend and mended not in subjects:
