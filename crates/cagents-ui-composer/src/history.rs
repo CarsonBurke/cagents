@@ -528,6 +528,7 @@ mod tests {
                 path: path.into(),
                 description: String::new(),
                 reference,
+                steered: false,
             };
             let user = chat::Role::User;
             let mut items = vec![

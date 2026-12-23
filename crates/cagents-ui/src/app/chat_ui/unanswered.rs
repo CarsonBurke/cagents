@@ -71,7 +71,8 @@ impl Runtime {
     }
 
     /// Whether the message that the user item at `index` is part of joined a
-    /// turn already at work. Only its words say so, not its images.
+    /// turn already at work. Its words say so where an image, as one from an
+    /// older daemon, does not.
     fn steered(&self, index: usize) -> bool {
         let provider = self.session.launch.provider;
         let key = |item: &chat::Item| {

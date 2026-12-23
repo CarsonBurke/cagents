@@ -244,7 +244,6 @@ impl Cagents {
         let failed: Vec<_> = self
             .workspace
             .mounted_visibility()
-            .into_iter()
             .filter(|(_, visibility)| *visibility == VisibilityClass::Visible)
             .filter_map(|(card, _)| match self.cards.get(&card) {
                 Some(CardRuntime::Chat(runtime))
