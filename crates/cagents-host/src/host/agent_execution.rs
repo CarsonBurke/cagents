@@ -4277,7 +4277,7 @@ fn console(
                 if let (chat::runtime::Rejection::Refused(_), Some(choosing)) = (&error, choosing) {
                     choosing.refused(host);
                 }
-                return Err(error.into());
+                return Err(String::from(error).into());
             }
             if let Some(mode) = mode {
                 continuation::mode_chosen(host, terminal.id, &handle, mode);
