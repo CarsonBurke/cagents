@@ -800,15 +800,6 @@ pub(super) fn start_publishing(
             .as_ref()
             .map(|(_, opened)| opened.directory.as_ref()),
     )?;
-    if session.launch.provider == Provider::Claude {
-        super::super::claude_trust::record(
-            host,
-            &spec.working_directory,
-            &spec.environment,
-            &spec.unset_environment,
-            false,
-        );
-    }
     let mut initial = adapter.initialize_for_start().map_err(setup_error)?;
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     if terminate_source && source.is_none() {
@@ -895,9 +886,8 @@ pub(super) fn start_publishing(
                 ));
             }
         }
-        if state.chat_spawning.iter().any(|(id, pending)| {
-            *id != session.id && same_conversation(&pending.launch, &session.launch)
-        }) || retained_actor::local_startup_conflicts(&state, &session, retrying)
+        if capacity::starting_elsewhere(&state, &session)
+            || retained_actor::local_startup_conflicts(&state, &session, retrying)
         {
             return Err(retryable_unavailable(
                 "This exact conversation is already starting",

@@ -45,6 +45,8 @@ mod antigravity_usage;
 pub mod conversations;
 mod inputs;
 pub mod login_path;
+mod models;
+pub use models::read_models;
 mod muse;
 mod reset_consume;
 #[cfg(test)]
@@ -298,14 +300,15 @@ async fn run_reading(
         })
         .await
     };
-    let (program, key, mut lock, fingerprint) = match setup {
+    let (program, key, mut lock, fingerprint, ran) = match setup {
         Ok(Prepared::Done(outcome)) => return outcome,
         Ok(Prepared::Probe {
             program,
             key,
             lock,
             fingerprint,
-        }) => (program, key, lock, fingerprint),
+            ran,
+        }) => (program, key, lock, fingerprint, ran),
         Err(_) => return Outcome::Failed("The probe could not be prepared".into()),
     };
     let timeout = probe_timeout(account.provider, reuse);
@@ -337,6 +340,7 @@ async fn run_reading(
         .as_mut()
         .ok()
         .and_then(|probed| probed.antigravity.take());
+    let unread_resets = result.as_ref().ok().and_then(|probed| probed.unread_resets);
     let mut outcome = completed_probe(result);
     if let (
         Outcome::Answered {
@@ -370,23 +374,29 @@ async fn run_reading(
     {
         return Outcome::Failed("The background probe did not obtain usage".into());
     }
-    // Failed inventory is unknown, not zero. Retain disabled prior rows.
+    // A reset that could not be read is unknown, not gone. Keep its earlier
+    // row, disabled until a check reads it.
     if let Outcome::Answered {
         identity, snapshot, ..
     } = &mut outcome
-        && snapshot.detail.as_deref() == Some("Reset availability could not be refreshed")
+        && let Some(unread) = unread_resets
         && let Some(previous) = cache.as_ref().and_then(|cache| {
             key.as_ref()
                 .and_then(|key| cache.load(now_ms()).remove(key))
         })
         && super::resets::may_act_for(identity.as_ref(), previous.identity.as_ref())
     {
-        snapshot.resets = previous.snapshot.resets;
-        for reset in &mut snapshot.resets {
+        for mut reset in previous.snapshot.resets {
+            if !unread.contains(reset.kind)
+                || snapshot.resets.iter().any(|read| read.id == reset.id)
+            {
+                continue;
+            }
             reset.usable = false;
             reset.unused_limit_hold = None;
             reset.restriction = None;
             reset.claude_usage = None;
+            snapshot.resets.push(reset);
         }
     }
     // Scheduled checks keep previous quota through transient failures. An
@@ -426,6 +436,7 @@ async fn run_reading(
                     &key,
                     entry.snapshot.observed_at,
                     entry.snapshot.plan_display_name.clone(),
+                    ran.as_deref(),
                     catalog.clone(),
                 )
             });
@@ -443,7 +454,15 @@ async fn run_reading(
                                 .unwrap_or_default(),
                         })
                     });
-                cache.store_probe(&key, entry, fingerprint, &account, catalog, quota);
+                cache.store_probe(
+                    &key,
+                    entry,
+                    fingerprint,
+                    ran.as_deref(),
+                    &account,
+                    catalog,
+                    quota,
+                );
                 if reuse == Reuse::Routing
                     && let Some(lock) = &lock
                     && let Err(error) = lock.routing_answered(now_ms())
@@ -471,7 +490,31 @@ enum Prepared {
         /// What the answer depends on, taken before the probe starts, so a
         /// change during it makes the next one ask again.
         fingerprint: Option<String>,
+        /// The CLI it runs, taken before it starts for the same reason.
+        ran: Option<String>,
     },
+}
+
+/// Identifies the file `program` runs, through any links to it, so that
+/// replacing or repointing it reads as another program.
+pub(super) fn program_fingerprint(program: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    let program = std::fs::canonicalize(program).ok()?;
+    let metadata = std::fs::metadata(&program).ok()?;
+    let mut digest = Sha256::new();
+    digest.update(program.as_os_str().as_bytes());
+    for value in [
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime() as u64,
+        metadata.mtime_nsec() as u64,
+    ] {
+        digest.update(value.to_le_bytes());
+    }
+    Some(crate::digest::hex(&digest.finalize()[..16]))
 }
 
 fn prepare(
@@ -500,6 +543,7 @@ fn prepare(
     let Some(program) = find_executable(account.provider.executable(), search_path) else {
         return unavailable(format!("{} is not installed", cli_name(account.provider)));
     };
+    let ran = program_fingerprint(&program);
     let key = account.cache_key();
     // An ACP agent writes that home the first time it runs, so one
     // installed without it has never been signed in, which is what the
@@ -528,11 +572,12 @@ fn prepare(
             key,
             lock: None,
             fingerprint: None,
+            ran,
         };
     };
     #[cfg(feature = "host")]
     if reuse == Reuse::Background {
-        return background::prepare(account, cache, program, key, now);
+        return background::prepare(account, cache, program, key, ran, now);
     }
     let lock = match cache.try_account_probe_lock(account, key.as_deref()) {
         Ok(Some(lock)) => Some(lock),
@@ -609,6 +654,7 @@ fn prepare(
         key,
         lock,
         fingerprint,
+        ran,
     }
 }
 
@@ -629,6 +675,9 @@ struct Probed {
     /// A model response has its own observation, independent of quota.
     catalog: Option<CatalogObservation>,
     antigravity: Option<AntigravityProbe>,
+    /// The kinds of reset this check could not read, for which an earlier
+    /// check's rows are kept. The snapshot says why.
+    unread_resets: Option<reset_transport::UnreadKinds>,
 }
 
 struct AntigravityProbe {
@@ -651,7 +700,26 @@ impl Probed {
             plan_metadata: Default::default(),
             catalog,
             antigravity: None,
+            unread_resets: None,
         }
+    }
+
+    /// Record and log why resets could not be read. `reason` comes from
+    /// fixed words and statuses, never from a request or an answer.
+    fn resets_unread(
+        &mut self,
+        account: &Account,
+        kinds: reset_transport::UnreadKinds,
+        reason: String,
+    ) {
+        tracing::warn!(account = %account.id(), %reason, "Claude resets could not be read");
+        // The CLI's own usage answer can list resets too, but not in the
+        // context they are offered in, so it can't stand in for the read.
+        if kinds == reset_transport::UnreadKinds::ALL {
+            self.snapshot.resets.clear();
+        }
+        self.snapshot.set_resets_unread(reason);
+        self.unread_resets = Some(kinds);
     }
 
     fn into_outcome(self) -> Outcome {
@@ -679,9 +747,11 @@ struct Observed<T> {
     observed_at: u64,
 }
 
+/// What the installed CLI, run by a probe, listed at `observed_at`.
 fn observed_catalog(models: Vec<Model>, observed_at: u64) -> Option<CatalogObservation> {
-    (!models.is_empty()).then(|| {
-        Catalog {
+    (!models.is_empty()).then(|| CatalogObservation {
+        probed: true,
+        ..Catalog {
             models,
             observed_at,
             default_model: None,
@@ -1818,12 +1888,12 @@ async fn probe_claude_with_path(
                     }
                 };
                 let (plan, inventory) = tokio::join!(plan, client.inventory());
-                if let (Ok(resets), Some(previous)) = (&inventory, previous)
+                if let (Ok(inventory), Some(previous)) = (&inventory, previous)
                     && super::resets::may_act_for(
                         probed.identity.as_ref(),
                         previous.identity.as_ref(),
                     )
-                    && reset_inventory_decreased(&previous.snapshot.resets, resets)
+                    && reset_inventory_decreased(&previous.snapshot.resets, inventory)
                 {
                     // The first usage answer predates the inventory read and
                     // may be from before the reset. Do not publish the lower
@@ -1852,18 +1922,22 @@ async fn probe_claude_with_path(
                     probed.snapshot.rate_limit_tier = metadata.rate_limit_tier;
                 }
                 match inventory {
-                    Ok(resets) => probed.snapshot.resets = resets,
-                    Err(_) => {
-                        probed.snapshot.detail =
-                            Some("Reset availability could not be refreshed".into())
+                    Ok(inventory) => {
+                        probed.snapshot.resets = inventory.resets;
+                        if let Some(unread) = inventory.unread {
+                            probed.resets_unread(account, unread.kinds, unread.reason);
+                        }
+                    }
+                    Err(reason) => {
+                        probed.resets_unread(account, reset_transport::UnreadKinds::ALL, reason)
                     }
                 }
             }
-            Err(_) => {
+            Err(reason) => {
                 if reset_transport::login_was_removed(account).await {
                     invalidate_claude_plan(cache).await?;
                 }
-                probed.snapshot.detail = Some("Reset availability could not be refreshed".into())
+                probed.resets_unread(account, reset_transport::UnreadKinds::ALL, reason);
             }
         }
     }
@@ -1871,11 +1945,21 @@ async fn probe_claude_with_path(
 }
 
 // Compare by provider selection. Changes in availability or eligibility
-// alone (for example, moving off the limit) do not imply a reset was spent.
-fn reset_inventory_decreased(before: &[super::UsageReset], after: &[super::UsageReset]) -> bool {
+// alone (for example, moving off the limit) do not imply a reset was spent,
+// and neither does a reset this check could not read.
+fn reset_inventory_decreased(
+    before: &[super::UsageReset],
+    after: &reset_transport::Inventory,
+) -> bool {
     before.iter().any(|prior| {
+        let unread = after
+            .unread
+            .as_ref()
+            .is_some_and(|unread| unread.kinds.contains(prior.kind));
         prior.available_count > 0
+            && !unread
             && after
+                .resets
                 .iter()
                 .find(|reset| reset.id == prior.id && reset.kind == prior.kind)
                 .map_or(0, |reset| reset.available_count)
@@ -1933,13 +2017,12 @@ pub async fn refresh_claude_catalog(
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        let mut session =
-            Session::spawn(claude_usage_command(account, program, search_path)).await?;
-        let catalog = claude_initialize(&mut session).await;
-        let (_, catalog) = after_close(catalog, session.close()).await?;
-        let catalog = catalog.ok_or("Claude Code did not list available models")?;
+        let ran = program_fingerprint(program);
+        let catalog = models::claude(account, program, search_path)
+            .await?
+            .ok_or("Claude Code did not list available models")?;
         cache
-            .store_managed_claude_catalog(catalog, version)
+            .store_managed_claude_catalog(key.as_deref(), ran.as_deref(), catalog, version)
             .map_err(|error| error.to_string())
     })
     .await;
@@ -2138,6 +2221,7 @@ fn finish_claude_probe(
         plan_metadata,
         catalog,
         antigravity: None,
+        unread_resets: None,
     })
 }
 
@@ -2403,6 +2487,7 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, St
         plan_metadata: Default::default(),
         catalog,
         antigravity: None,
+        unread_resets: None,
     })
 }
 
@@ -2422,10 +2507,7 @@ struct CodexSession {
     config: Option<Observed<RpcResult>>,
 }
 
-async fn codex_exchange(
-    session: &mut Session,
-    refresh_login: bool,
-) -> Result<CodexSession, String> {
+async fn codex_initialize(session: &mut Session) -> Result<(), String> {
     session
         .send(&json!({"id": 1, "method": "initialize", "params": {
             "clientInfo": {"name": "cagents", "title": "cagents", "version": env!("CARGO_PKG_VERSION")},
@@ -2434,7 +2516,25 @@ async fn codex_exchange(
     codex_response(session, 1)
         .await?
         .map_err(|_| "Codex refused to start".to_owned())?;
-    session.send(&json!({"method": "initialized"})).await?;
+    session.send(&json!({"method": "initialized"})).await
+}
+
+/// Asks for the models and for the configuration that picks among them,
+/// which [`CodexAnswers`] keeps.
+async fn codex_request_models(session: &mut Session) -> Result<(), String> {
+    session
+        .send(&json!({"id": 4, "method": "model/list", "params": {"limit": 100}}))
+        .await?;
+    session
+        .send(&json!({"id": 5, "method": "config/read", "params": {}}))
+        .await
+}
+
+async fn codex_exchange(
+    session: &mut Session,
+    refresh_login: bool,
+) -> Result<CodexSession, String> {
+    codex_initialize(session).await?;
     let params = if refresh_login {
         json!({"refreshToken": true})
     } else {
@@ -2466,12 +2566,7 @@ async fn codex_exchange(
     session
         .send(&json!({"id": 3, "method": "account/rateLimits/read"}))
         .await?;
-    session
-        .send(&json!({"id": 4, "method": "model/list", "params": {"limit": 100}}))
-        .await?;
-    session
-        .send(&json!({"id": 5, "method": "config/read", "params": {}}))
-        .await?;
+    codex_request_models(session).await?;
     while answers.account.is_none() || answers.limits.is_none() {
         answers.take(session.next().await?, now_ms);
     }

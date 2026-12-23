@@ -2,6 +2,7 @@
 """Offline contracts for scripts/merge-train: disposable Git history, a fake mise."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -57,7 +58,7 @@ test result: FAILED. 10 passed; 2 failed
 """
 
 
-class MergeTrain(unittest.TestCase):
+class Fixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="merge-train-", dir="/var/tmp")
         self.addCleanup(temporary.cleanup)
@@ -105,11 +106,13 @@ class MergeTrain(unittest.TestCase):
         self.git("commit", "-q", "-m", path)
         return self.git("rev-parse", "HEAD")
 
-    def pull(self, number, path, text):
+    def pull(self, number, path, text, also=None):
         """A pull request from main as the fixture made it, known here only through origin."""
         self.git("switch", "-q", "--detach", self.main)
+        if also:
+            (self.repo / also).write_text("also\n")
         head = self.commit(path, text)
-        self.git("push", "-q", "origin", f"{head}:refs/pull/{number}/head")
+        self.git("push", "-q", "--force", "origin", f"{head}:refs/pull/{number}/head")
         return head
 
     def run_train(self, *args):
@@ -123,6 +126,8 @@ class MergeTrain(unittest.TestCase):
         path = self.root / "ran"
         return dict(line.split() for line in path.read_text().splitlines()) if path.exists() else {}
 
+
+class MergeTrain(Fixture):
     def test_every_lane_the_changes_reach_runs_once_on_their_union(self):
         self.assertEqual(self.run_train("1", "2"), 0, self.output)
         ran = self.ran()
@@ -285,6 +290,43 @@ class MergeTrain(unittest.TestCase):
             status = running.wait(timeout=60)
         self.assertEqual(status, 128 + signal.SIGTERM)
         self.assertEqual(sorted((self.root / "stopped").read_text().split()), ["child", "ui"])
+
+    def test_the_build_gate_tells_a_running_trains_builds_from_others(self):
+        offload = script_loader.load_repo_script(ROOT, "scripts/cargo-offload", name="cargo_offload", register=False)
+        with tempfile.TemporaryDirectory() as root:
+            root = os.path.realpath(root)
+            common, own = Path(root, ".git"), os.path.join(root, ".worktrees/merge-train")
+            common.mkdir()
+            os.makedirs(own)
+            build = offload.Offload("stand-in", None, {})
+            self.assertFalse(build.in_train(own))
+            build.common_directory = str(common)
+            self.assertFalse(build.in_train(own))
+            with train.only_train(common / "merge-train"):
+                self.assertTrue(build.in_train(own))
+                self.assertFalse(build.in_train(root))
+            self.assertFalse(build.in_train(own))
+
+    def test_a_train_cut_off_midway_stops_no_later_one(self):
+        self.assertEqual(self.run_train("1"), 0, self.output)
+        directory, worktree = self.repo / ".git/merge-train", self.repo / ".worktrees/merge-train"
+        lock = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "index.lock", where=worktree))
+        for damage in (lambda: (lock.touch(), (worktree / "src/a.rs").write_text("half\n")),
+                       lambda: (worktree / ".git").unlink()):
+            damage()
+            (directory / "changing-worktree").touch()
+            (directory / "running.json").touch()  # Empty, as a power cut can leave a file.
+            with patch.object(train, "STOPPING", 0.1):
+                self.assertEqual(self.run_train("2"), 0, self.output)
+
+    def test_a_lane_a_killed_train_left_running_is_stopped(self):
+        left = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(left.wait)
+        self.addCleanup(left.kill)
+        directory = train.train_directory(self.repo)
+        train.save(directory / "running.json", [(left.pid, train.started_at(left.pid))])
+        with patch.object(train, "STOPPING", 5), train.only_train(directory), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(left.wait(timeout=10), -signal.SIGTERM)
 
 
 if __name__ == "__main__":

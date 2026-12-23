@@ -3,7 +3,7 @@ use super::*;
 use crate::account::cache::CatalogObservation;
 use crate::account::{Account, AccountId};
 use crate::agent::{Activity, Provider};
-use crate::app::account_ui::ChatAccounts;
+use crate::app::account_ui::{ChatAccounts, HeldBy};
 use crate::app::device_keys::CloseEndpoint;
 use crate::chat::client::{Cancelled, ClientHandle, SwitchCancel, Wake};
 use crate::chat::draft_permission::{PermissionPreview, recipe_permission_mode};
@@ -50,7 +50,7 @@ pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for the shared workspace
 /// Why a Codex CLI running on its own in a terminal can't switch to chat, and
 /// what the person can do instead. The daemon gives the same reason when
 /// such a switch reaches it.
-pub(super) const CODEX_TERMINAL_KEEPS_CONVERSATION: &str = "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex, close this tab, and open the conversation from Resume conversation.";
+pub(super) const CODEX_TERMINAL_KEEPS_CONVERSATION: &str = "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex and open the conversation from Resume conversation.";
 /// What a conversation's controls say while the shared workspace holds
 /// what they start or change back.
 const WORKSPACE_HOLDS_START: &str =
@@ -220,6 +220,7 @@ mod text_copy;
 mod thumbnails;
 mod tool_text;
 mod turn;
+mod unanswered;
 mod update_held;
 mod update_recovery;
 mod view;
@@ -328,6 +329,10 @@ pub struct RowTarget {
     id: String,
     item: Weak<chat::Item>,
     child: Option<String>,
+    /// Whether no other row, nor another part of the transcript, has this ID,
+    /// so that it can name the row's control. What the row is doesn't turn on
+    /// it.
+    unique: bool,
     #[cfg(test)]
     test_by_id: bool,
 }
@@ -369,6 +374,7 @@ impl From<String> for RowTarget {
             id,
             item: Weak::new(),
             child: None,
+            unique: true,
             test_by_id: true,
         }
     }
@@ -843,234 +849,6 @@ const ALREADY_STARTED: &str = "This conversation has already started, so it can'
 const FIRST_SEND_WORKSPACE_UNAVAILABLE: &str =
     "The workspace was unavailable. Your draft is still here. Send it again after reconnecting.";
 
-/// Explains why a newly sent draft started on a different account than the
-/// draft showed under Automatic account routing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct AccountRouteNotice {
-    pub(super) account_id: AccountId,
-    pub(super) account_label: String,
-    pub(super) previous_label: Option<String>,
-    pub(super) previous_blocked: bool,
-    pub(super) reason: crate::commands::RoutingReason,
-    pub(super) expanded: bool,
-}
-
-impl AccountRouteNotice {
-    fn bp_percent(bp: u16) -> u32 {
-        (u32::from(bp) + 50) / 100
-    }
-
-    fn reset_day_phrase(calendar: &crate::ui_controls::Calendar, reset_ms: u64) -> String {
-        let Some(at) = crate::ui_controls::timestamp_ms(reset_ms) else {
-            return "soon".into();
-        };
-        if at <= calendar.at() {
-            return "soon".into();
-        }
-        let moment = calendar.moment(at);
-        let day = moment
-            .split_once(" at ")
-            .map_or(moment.as_str(), |(d, _)| d);
-        match day {
-            "Today" => "today".into(),
-            "Tomorrow" => "tomorrow".into(),
-            other => format!("on {other}"),
-        }
-    }
-
-    fn reset_moment_phrase(
-        calendar: &crate::ui_controls::Calendar,
-        reset_ms: u64,
-    ) -> Option<String> {
-        let at = crate::ui_controls::timestamp_ms(reset_ms)?;
-        if at <= calendar.at() {
-            return Some("soon".into());
-        }
-        let moment = calendar.moment(at);
-        if let Some(rest) = moment.strip_prefix("Today") {
-            Some(format!("today{rest}"))
-        } else if let Some(rest) = moment.strip_prefix("Tomorrow") {
-            Some(format!("tomorrow{rest}"))
-        } else {
-            Some(format!("on {moment}"))
-        }
-    }
-
-    pub(super) fn summary(&self) -> String {
-        let calendar = crate::ui_controls::Calendar::now();
-        self.summary_with(&calendar)
-    }
-
-    pub(super) fn summary_with(&self, calendar: &crate::ui_controls::Calendar) -> String {
-        use crate::commands::RoutingReason;
-        if self.previous_blocked && !matches!(self.reason, RoutingReason::Capacity { .. }) {
-            return match self.previous_label.as_deref() {
-                Some(prev) => format!(
-                    "Started on {} — {prev} wasn't available",
-                    self.account_label
-                ),
-                None => format!(
-                    "Started on {} — the draft's account wasn't available",
-                    self.account_label
-                ),
-            };
-        }
-        match &self.reason {
-            RoutingReason::Capacity {
-                safe: true,
-                reset_ms: Some(reset_ms),
-                ..
-            } => format!(
-                "Started on {} — more of its allowance resets {}",
-                self.account_label,
-                Self::reset_day_phrase(calendar, *reset_ms)
-            ),
-            RoutingReason::Capacity {
-                safe: true,
-                reset_ms: None,
-                ..
-            } => format!(
-                "Started on {} — more allowance available before reset",
-                self.account_label
-            ),
-            RoutingReason::Capacity { safe: false, .. } => format!(
-                "Started on {} — least likely to stall ongoing work",
-                self.account_label
-            ),
-            RoutingReason::PaceSurplus {
-                reset_ms: Some(reset_ms),
-                ..
-            } => format!(
-                "Started on {} — more usage to spare before it resets {}",
-                self.account_label,
-                Self::reset_day_phrase(calendar, *reset_ms)
-            ),
-            RoutingReason::PaceSurplus { reset_ms: None, .. } => {
-                format!("Started on {} — more usage to spare", self.account_label)
-            }
-            RoutingReason::MissingUsage { .. } => format!(
-                "Started on {} — usage figures weren't available to compare",
-                self.account_label
-            ),
-            RoutingReason::SelectedAccount => format!(
-                "Started on {} — chosen automatically for this chat",
-                self.account_label
-            ),
-            RoutingReason::UserOverride => format!(
-                "Started on {} — chosen for this conversation",
-                self.account_label
-            ),
-        }
-    }
-
-    pub(super) fn details(&self) -> String {
-        let calendar = crate::ui_controls::Calendar::now();
-        self.details_with(&calendar)
-    }
-
-    pub(super) fn details_with(&self, calendar: &crate::ui_controls::Calendar) -> String {
-        use crate::account::routing::{ScoredWindow, UsageGap};
-        use crate::commands::RoutingReason;
-
-        let blocked_failover =
-            self.previous_blocked && !matches!(self.reason, RoutingReason::Capacity { .. });
-        let context = match self.previous_label.as_deref() {
-            Some(prev) if blocked_failover => format!(
-                "Draft showed {prev}, which wasn't available for a new chat. Automatic routing started this conversation on {}.",
-                self.account_label
-            ),
-            Some(prev) => format!(
-                "Draft showed {prev}. Automatic routing started this conversation on {}.",
-                self.account_label
-            ),
-            None if blocked_failover => format!(
-                "The draft's account wasn't available for a new chat, so automatic routing started this conversation on {}.",
-                self.account_label
-            ),
-            None => format!(
-                "Automatic routing started this conversation on {}.",
-                self.account_label
-            ),
-        };
-        let evidence = match &self.reason {
-            RoutingReason::Capacity {
-                remaining_basis_points,
-                committed_basis_points,
-                risk_basis_points,
-                risk_window,
-                safe,
-                reset_ms,
-            } => {
-                let mut text = format!(
-                    "{}% of its allowance left",
-                    Self::bp_percent(*remaining_basis_points)
-                );
-                if *committed_basis_points >= 50 {
-                    text.push_str(&format!(
-                        ", about {}% expected for work in progress",
-                        Self::bp_percent(*committed_basis_points)
-                    ));
-                }
-                if let Some(when) =
-                    reset_ms.and_then(|ms| Self::reset_moment_phrase(calendar, ms))
-                {
-                    text.push_str(&format!(", resets {when}"));
-                }
-                text.push('.');
-                if *safe {
-                    text.push_str(
-                        " Using this account saves allowance that would otherwise expire unused.",
-                    );
-                } else {
-                    let window_label = match risk_window {
-                        ScoredWindow::Other => "its allowance",
-                        window => window.allowance(),
-                    };
-                    text.push_str(&format!(
-                        " Every account is tight right now (~{}% chance of running out before {window_label} resets); this one stalls the least work.",
-                        Self::bp_percent(*risk_basis_points),
-                    ));
-                }
-                Some(text)
-            }
-            RoutingReason::PaceSurplus {
-                remaining_basis_points,
-                window_remaining_basis_points,
-                reset_ms,
-                ..
-            } => {
-                let when = reset_ms
-                    .and_then(|ms| Self::reset_moment_phrase(calendar, ms))
-                    .map_or_else(String::new, |w| format!(", resets {w}"));
-                Some(format!(
-                    "{}% left with {}% of its window to go{when}.",
-                    Self::bp_percent(*remaining_basis_points),
-                    Self::bp_percent(*window_remaining_basis_points)
-                ))
-            }
-            RoutingReason::MissingUsage { gap } => Some(
-                match gap {
-                    UsageGap::Missing => {
-                        "No usage reading was reported yet to compare accounts."
-                    }
-                    UsageGap::Stale => {
-                        "Recent usage readings were stale, so accounts couldn't be compared by capacity."
-                    }
-                    UsageGap::Incomplete => {
-                        "Usage figures were incomplete, so accounts couldn't be compared by capacity."
-                    }
-                }
-                .into(),
-            ),
-            RoutingReason::SelectedAccount | RoutingReason::UserOverride => None,
-        };
-        match evidence {
-            Some(evidence) => format!("{context} {evidence}"),
-            None => context,
-        }
-    }
-}
-
 /// The save intent is private until this exact writer accepts it. Neither
 /// shared views nor a provider may borrow a candidate from a pending save.
 #[derive(Clone)]
@@ -1091,7 +869,6 @@ struct DraftStartCheckpoint {
     /// The permission mode to verify before giving the draft to the provider.
     expected_permission: Option<String>,
     automatic_account: bool,
-    route_notice: Option<AccountRouteNotice>,
 }
 
 #[derive(Clone)]
@@ -2457,6 +2234,8 @@ struct Grouping<'c> {
     working: bool,
     subagents: &'c [chat::Subagent],
     addresses: &'c std::collections::BTreeMap<String, String>,
+    /// The folds the transcript had when the turn under way began.
+    settled_folds: &'c HashSet<String>,
     /// Whether the lead's plan card is pinned over this transcript.
     plan_pinned: bool,
     directory: &'c std::path::Path,
@@ -2481,15 +2260,15 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     fn working(&self) -> bool {
         self.working
     }
+    fn settled(&self, key: &str) -> bool {
+        self.settled_folds.contains(key)
+    }
     fn listed(&self, address: &str) -> Option<&'c str> {
         self.addresses.get(address).map(String::as_str)
     }
-    fn helper(&self, agent: &str) -> Option<chat::SubagentPhase> {
+    fn helper(&self, agent: &str) -> Option<&'c chat::Subagent> {
         let listed = self.listed(agent).unwrap_or(agent);
-        self.subagents
-            .iter()
-            .find(|helper| helper.id == listed)
-            .map(chat::Subagent::phase)
+        self.subagents.iter().find(|helper| helper.id == listed)
     }
     fn publishes_plan(&self, item: &chat::Item) -> bool {
         // Claude Code's to-do list is the conversation's plan, whether
@@ -2555,13 +2334,15 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
 
 /// Whether two listings of a conversation's subagents are alike in what
 /// grouping reads of them: which agents there are, what they are described
-/// as, by which a report finds the launch it folds into, and whether each is
-/// still at it or failed, which keeps the exchange holding its row from
+/// as, by which a report finds the launch it folds into, and whether each may
+/// still be at it or failed, which keeps the exchange holding its row from
 /// folding or marks that exchange's fold.
 fn same_agents(previous: &[chat::Subagent], next: &[chat::Subagent]) -> bool {
     let standing = |agent: &chat::Subagent| {
-        let phase = agent.phase();
-        (phase.is_live(), phase == chat::SubagentPhase::Failed)
+        (
+            turn::at_work(agent),
+            agent.phase() == chat::SubagentPhase::Failed,
+        )
     };
     previous.len() == next.len()
         && previous.iter().zip(next).all(|(old, new)| {
@@ -3480,7 +3261,8 @@ fn commands_due(target: Target) -> Task<Message> {
 /// Sends `dispatch` to the conversation `handle` reaches, off the UI
 /// thread, and answers with its outcome. Without one, it is answered as not
 /// sent. A message goes under its key, so that sending it again delivers it
-/// at most once.
+/// at most once. Commands reach the conversation in the order this is called:
+/// Stop goes ahead of a message's answer, never of the message.
 fn run_chat_command(
     target: Target,
     dispatch: commands::Dispatch,
@@ -3490,7 +3272,9 @@ fn run_chat_command(
         id,
         command,
         delivery,
+        ..
     } = dispatch;
+    let handle = handle.map(|handle| (handle.place(), handle));
     cosmic::task::future(async move {
         let prompt = matches!(
             &command,
@@ -3500,13 +3284,12 @@ fn run_chat_command(
             }
         );
         let result = match handle {
-            Some(handle) => tokio::task::spawn_blocking(move || match delivery {
-                Some(key) => handle.send_once_with_receipt(command, key),
-                None => handle.send(command).map_err(chat::StartFailure::from),
-            })
-            .await
-            .map_err(|error| chat::StartFailure::from(error.to_string()))
-            .and_then(|result| result),
+            Some((place, handle)) => {
+                tokio::task::spawn_blocking(move || handle.send_from(place, command, delivery))
+                    .await
+                    .map_err(|error| chat::StartFailure::from(error.to_string()))
+                    .and_then(|result| result)
+            }
             None => Err("The conversation disconnected before this was sent.".into()),
         };
         let action = if prompt
@@ -3515,6 +3298,11 @@ fn run_chat_command(
                     && failure.message == chat::failure::PARKED_BEFORE_INPUT
             }) {
             Action::ProviderParkedBeforeSend(target, id)
+        } else if delivery.is_some()
+            && let Err(failure) = &result
+            && failure.recovery == chat::Recovery::NotAdmitted
+        {
+            Action::MessageRefused(target, id, failure.message.clone())
         } else {
             Action::CommandFinished(target, id, result.map_err(|failure| failure.message))
         };
@@ -4173,6 +3961,10 @@ pub(super) struct Runtime {
     draft_permission: DraftPermissionPreview,
     /// A chosen or restored model/effort makes even an empty draft worth keeping.
     draft_model_chosen: bool,
+    /// The remembered model and effort this unchosen draft would start on, if
+    /// its account listed the model. Kept so that a list that arrives later,
+    /// or the account it came from, brings the choice back.
+    unlisted_preference: Option<(Provider, String, Option<String>)>,
     preparation: preparation::State,
     find: Option<String>,
     /// The groups Find matched, in transcript order. Every turn asks whether
@@ -4209,6 +4001,10 @@ pub(super) struct Runtime {
     usage_limit: Option<crate::agent_execution::directory::UsageLimit>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
+    sign_in_check: Option<auth_recovery::Check>,
+    /// The turn whose refused sign-in was found to work again, after which
+    /// nothing says why its message has no answer.
+    signed_in_turn: Option<u64>,
     /// How the provider addresses this conversation's subagents, as the
     /// daemon last said: what a message card resolves its recipient through.
     agent_addresses: crate::chat::client::AgentAddresses,
@@ -4261,9 +4057,6 @@ pub(super) struct Runtime {
     /// this conversation stopped, now returned to the composer unsent. Shown
     /// beside the draft until it is sent or the notice is dismissed.
     restored_waiting: Option<RestoredWaiting>,
-    /// Dismissible note shown when a newly sent draft started on a different
-    /// account than the draft displayed under Automatic routing.
-    account_route_notice: Option<AccountRouteNotice>,
     queue_draft_position: QueueDraftPosition,
     /// The provider queue a parked runtime last saved, by entry, as a parked
     /// runtime does not refresh the snapshot a live one compares against.
@@ -4414,6 +4207,12 @@ pub(super) struct Runtime {
     /// Explicit reader choices override the configured default and survive
     /// history-page eviction within a bounded disclosure budget.
     opened: Revised<HashMap<String, bool>>,
+    /// The exchanges that were folded when the turn under way began, which
+    /// its work leaves folded. A turn found already running, as when the
+    /// daemon restarts, did not begin then.
+    settled_folds: HashSet<String>,
+    /// The turn `settled_folds` was recorded for, by its generation.
+    settled_generation: u64,
     /// The live previews the reader opened a row in, by group key, each as
     /// the id of the item naming the first row it shows.
     ///
@@ -4469,6 +4268,8 @@ pub(super) struct Runtime {
     /// Coordination card parts shown in full, as `{item id}#{part}`.
     unfolded: Revised<HashSet<String>>,
     answers: view::Answers,
+    /// The pending requests whose refusal the reader is writing a note for.
+    denial_notes: HashSet<String>,
     /// Each pending plan, by its request.
     plans: HashMap<String, PendingPlan>,
     commands: commands::Commands,
@@ -5150,7 +4951,7 @@ fn model_list_to_top(target: Target) -> Task<Message> {
 pub(in crate::app) mod tests;
 
 #[cfg(test)]
-mod test_support;
+pub(in crate::app) mod test_support;
 
 #[cfg(test)]
 #[path = "chat_ui/first_start_checkpoint_tests.rs"]

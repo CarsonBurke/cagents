@@ -1491,7 +1491,8 @@ impl Cagents {
         if promoted {
             self.persist();
         }
-        scope
+        // Its drafts may have waited since before a provider changed its models.
+        Task::batch([scope, self.load_shown_draft_models()])
     }
 
     /// Resolve filesystem aliases only when changing/restoring scope, never in
@@ -2111,7 +2112,7 @@ impl Cagents {
             self.sidebar_state.reattribute_card_attention(id, owner);
         }
         self.refresh_attention_projection();
-        self.refresh_row_schedules(crate::chat::now_ms().unwrap_or_default());
+        self.refresh_chat_rows(crate::chat::now_ms().unwrap_or_default());
         background_owners
     }
 

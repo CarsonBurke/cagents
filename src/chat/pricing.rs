@@ -1,6 +1,6 @@
 //! API-equivalent text token estimates, never provider billing or plan credits.
 //!
-//! Rates verified 2026-10-12; checked primary sources and estimator limitations
+//! Rates verified 2026-12-22; checked primary sources and estimator limitations
 //! are recorded in docs/codex-cost-estimates.md. Unknown models and tiers
 //! deliberately have no inferred fallback price.
 use serde::{Deserialize, Serialize};

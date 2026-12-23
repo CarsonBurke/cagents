@@ -282,6 +282,40 @@ fn a_finished_sign_in_settles_the_next_disagreement_and_a_closed_one_does_not() 
     }
 }
 
+/// A conversation asks its provider again once for each sign-in, so a
+/// reading that only finds the account as it was is not another.
+#[test]
+fn only_a_reading_after_a_sign_in_counts_as_one() {
+    let mut app = context_inspector_test_app(false);
+    let id = app.account_ui.add_managed_fixture(Provider::Claude, 516);
+    let read = |app: &mut Cagents, status| {
+        let reading = app.account_ui.reading_for_test(&id, status);
+        drop(app.update(Message::AccountUi(reading)));
+        let confirmed = app.account_login_confirmed(&id);
+        (confirmed.readings, confirmed.sign_ins)
+    };
+    assert_eq!(read(&mut app, UsageStatus::Ok), (1, 1));
+    assert_eq!(read(&mut app, UsageStatus::Ok), (2, 1));
+    assert_eq!(read(&mut app, UsageStatus::NeedsLogin), (2, 1));
+    assert_eq!(read(&mut app, UsageStatus::Ok), (3, 2));
+
+    // Signed in again here while the account still read as signed in.
+    let home = app
+        .account_ui
+        .account(&id)
+        .unwrap()
+        .account
+        .resolved_home()
+        .unwrap();
+    let _ = app.open_login(&id, Provider::Claude, false, Ok("/tools/claude".into()));
+    let card = app.sign_in_card(Provider::Claude, &home).unwrap();
+    app.cards
+        .insert(card, CardRuntime::Failed("fixture failure".into()));
+    app.refresh_login_watch(&id, now_ms());
+    assert_eq!(read(&mut app, UsageStatus::Ok), (4, 3));
+    assert_eq!(read(&mut app, UsageStatus::Ok), (5, 3));
+}
+
 #[test]
 fn failed_relogin_has_one_final_verification_grace() {
     let mut app = context_inspector_test_app(false);
@@ -3028,10 +3062,14 @@ async fn collected_quota_interleaving(provider: Provider, case: CollectedProbeCa
         },
         "fixture-known-model",
     );
-    assert!(
-        app.account_ui
-            .take_catalog(provider, known_catalog.clone(), now)
-    );
+    assert!(app.account_ui.take_catalog(
+        provider,
+        CatalogObservation {
+            probed: true,
+            ..known_catalog.clone().into()
+        },
+        now,
+    ));
     let other_provider = if provider == Provider::Claude {
         Provider::Codex
     } else {
@@ -4093,6 +4131,7 @@ fn model_catalog_clock_rollback_recovers_through_each_admitted_source() {
                     registry: Ok(app.account_ui.registry.clone()),
                     restored: Vec::new(),
                     catalogs: BTreeMap::from([(provider, catalog(now, "current").into())]),
+                    account_catalogs: BTreeMap::new(),
                     installed: BTreeMap::new(),
                     provisional: false,
                 })))),
@@ -4194,6 +4233,7 @@ fn listed_models_are_kept_newest_first_and_shared() {
         registry: Ok(app.account_ui.registry.clone()),
         restored: Vec::new(),
         catalogs: BTreeMap::from([(Provider::Codex, catalog(now - 10_000, "cached").into())]),
+        account_catalogs: BTreeMap::new(),
         installed: BTreeMap::new(),
         provisional: false,
     }))));
@@ -4465,6 +4505,7 @@ fn an_account_found_on_the_shells_path_gets_its_cached_figures_late() {
             plan_display_name: None,
             rate_limit_tier: None,
             detail: None,
+            resets_unread: None,
         },
     };
     let judged = |present| {
@@ -4486,6 +4527,7 @@ fn an_account_found_on_the_shells_path_gets_its_cached_figures_late() {
         registry: Ok(Registry::default()),
         restored: judged(false),
         catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
         installed: BTreeMap::new(),
         provisional: true,
     }))));
@@ -4540,6 +4582,7 @@ fn a_cli_is_missing_only_once_the_shells_path_answers() {
         registry: Ok(Registry::default()),
         restored: Vec::new(),
         catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
         installed: absent.clone(),
         provisional: true,
     }))));
@@ -4572,6 +4615,7 @@ fn an_account_the_shells_path_rules_out_loses_its_popover() {
         registry: Ok(Registry::default()),
         restored: judged(true),
         catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
         installed: BTreeMap::new(),
         provisional: true,
     }))));
@@ -4598,6 +4642,7 @@ fn a_changed_login_reported_live_is_checked_at_once() {
             registry: Ok(Registry::default()),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
         })))),
@@ -4887,6 +4932,42 @@ fn project_choice_routes_new_shells_and_chats_without_changing_other_projects() 
     );
 }
 
+/// New work leaves the reader's default while it is out, but never the
+/// account chosen for its project. Work saved for later keeps the account
+/// chosen for it either way.
+#[test]
+fn only_the_readers_default_is_left_while_it_is_out() {
+    let mut app = app_in_repo();
+    app.account_ui.now_ms = now_ms();
+    let provider = Provider::Codex;
+    let [default, own, spare] = [120, 121, 122].map(|key| {
+        let id = app.account_ui.add_managed_fixture(provider, key);
+        app.account_ui.account(&id).unwrap().account.clone()
+    });
+    app.choose_accounts_for_test(|registry| {
+        registry.set_default(&default);
+        registry.set_project_default(Path::new("/repo"), &own);
+    });
+    for (account, used) in [(&default, 1.0), (&own, 1.0), (&spare, 0.1)] {
+        app.account_ui
+            .set_session_usage_fixture(&account.id(), Some(used));
+    }
+    let now = |app: &Cagents, directory: &str| {
+        app.default_account_for_directory(provider, Path::new(directory))
+    };
+    let later = |app: &Cagents, repository: &str| {
+        app.lasting_account_for_repository(provider, Path::new(repository))
+    };
+    assert_eq!(now(&app, "/other"), spare);
+    assert_eq!(later(&app, "/other"), default);
+    assert_eq!(now(&app, "/repo/subdir"), own);
+    assert_eq!(later(&app, "/repo"), own);
+
+    // With no default, what is saved is what cagents would choose now.
+    app.choose_accounts_for_test(|registry| registry.set_automatic(provider));
+    assert_eq!(later(&app, "/other"), now(&app, "/other"));
+}
+
 #[test]
 fn accounts_project_uses_the_selected_channel_when_its_workspace_path_is_stale() {
     let mut app = app_in_repo();
@@ -4928,6 +5009,7 @@ fn first_account_load_migrates_a_saved_project_choice_before_new_work_starts() {
         registry: Ok(registry),
         restored: Vec::new(),
         catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
         installed: BTreeMap::new(),
         provisional: false,
     }))));
@@ -7080,7 +7162,6 @@ fn queued_check_now_starts_when_the_running_account_is_forgotten() {
         assert!(state.probe.pending_for_test().is_none());
 
         app.settings.show_status_bar = visible;
-        assert_eq!(app.accounts_surface_visible(), visible);
         registry.unregister(key).unwrap();
         if forgotten_here {
             drop(app.update(Message::AccountUi(Action::Removed {
@@ -7145,13 +7226,16 @@ fn forgetting_a_running_account_does_not_start_a_hidden_automatic_check() {
         Some(Trigger::Focus)
     );
 
+    // With a second account, usage decides where new work starts, so it is
+    // kept current whether or not it shows. A sole account decides nothing.
     app.settings.show_status_bar = false;
-    assert!(!app.accounts_surface_visible());
+    assert!(app.accounts_surface_visible());
     registry.unregister(key).unwrap();
     drop(app.update(Message::AccountUi(Action::Removed {
         id: running.clone(),
         result: Ok(Box::new((registry, None))),
     })));
+    assert!(!app.accounts_surface_visible());
 
     assert!(app.account_ui.account(&running).is_none());
     assert!(app.account_ui.pending_probe_for_test(&waiting).is_none());
@@ -7243,6 +7327,7 @@ fn device_discovery_updates_cached_presence_before_releasing_manual_usage() {
         entries: BTreeMap::new(),
         cache_keys: BTreeMap::new(),
         catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
         installed: BTreeMap::from([(provider, installed), (Provider::Claude, true)]),
         antigravity_bypass_accounts: Default::default(),
         supports_antigravity_resume_policy: true,
@@ -7301,6 +7386,7 @@ fn stale_startup_and_replaced_home_discovery_cannot_reverse_current_presence() {
         registry: Ok(stale_registry),
         restored: Vec::new(),
         catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
         installed: BTreeMap::from([(Provider::Codex, false)]),
         provisional: false,
     }))));
@@ -7369,6 +7455,7 @@ fn stale_startup_and_replaced_home_discovery_cannot_reverse_current_presence() {
         registry: Ok(old_registry),
         restored: Vec::new(),
         catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
         installed: BTreeMap::from([(Provider::Codex, false)]),
         provisional: false,
     }))));
@@ -9123,7 +9210,6 @@ fn a_blocked_queued_limit_does_not_starve_another_account_when_usage_views_are_c
             .registry
             .set_default(&Account::system(provider));
     }
-    assert!(!app.accounts_surface_visible());
     let now = now_ms();
     let state = app.account_ui.account_mut(&blocked).unwrap();
     state.schedule_for_test().start(Trigger::Limit, now);

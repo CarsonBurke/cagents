@@ -336,6 +336,9 @@ impl Claude {
         if !history {
             self.observe_schedule(frame);
         }
+        if child.is_none() {
+            self.login.said(None);
+        }
         let event_start = step.events.len();
         let mut global_task_removals = Vec::new();
         let mut retired_agents = Vec::new();
@@ -1361,6 +1364,7 @@ impl Claude {
                                         .unwrap_or(description)
                                 }),
                                 reference,
+                                steered: false,
                             },
                             content => content,
                         },
@@ -1386,6 +1390,7 @@ impl Claude {
                                 reference: None,
                                 path: String::new(),
                                 description: format!("Claude document: {title}"),
+                                steered: false,
                             },
                             started_at: None,
                             at: None,
@@ -1421,11 +1426,12 @@ impl Claude {
                 step.events.push(Event::Usage(self.usage.clone()));
             }
             if let Some(error) = frame["error"].as_str() {
+                let message = self.login.report(error, &content_text(&message["content"]));
+                if child.is_none() {
+                    self.login.said(Some(&message));
+                }
                 step.events.push(Event::Error {
-                    message: chat::failure::claude_error_report(
-                        error,
-                        &content_text(&message["content"]),
-                    ),
+                    message,
                     fatal: false,
                 });
             }

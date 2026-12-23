@@ -115,8 +115,8 @@ struct HostTask {
     release: Option<(PaneId, u64)>,
     /// Lets an agent profile's context go, at the release's generation.
     forget: Option<(agent::Profile, u64)>,
-    /// Checks that a pane's GPU frames arrived.
-    frames: Option<PaneId>,
+    /// Checks that a pane's GPU frames arrived, unless a later check waits.
+    frames: Option<(PaneId, u64)>,
     /// Ends the check of GPU frames, if it is still waiting.
     check: bool,
     /// Retries opening a fresh Vulkan blitter after `VK_ERROR_DEVICE_LOST`.
@@ -138,8 +138,8 @@ wrap_task! {
                 host::release_held(pane, Some(generation));
             } else if let Some((profile, generation)) = &self.task.forget {
                 host::forget_profile(profile, *generation);
-            } else if let Some(pane) = self.task.frames {
-                host::check_frames(pane);
+            } else if let Some((pane, check)) = self.task.frames {
+                host::check_frames(pane, check);
             } else if self.task.check {
                 host::check_overdue();
             } else if self.task.reopen_blitter {
@@ -213,13 +213,13 @@ pub fn forget_task(profile: agent::Profile, generation: u64) -> Task {
 }
 
 /// Checks that pane `pane`'s GPU frames arrived: see [`host::check_frames`].
-pub fn frames_task(pane: PaneId) -> Task {
+pub fn frames_task(pane: PaneId, check: u64) -> Task {
     TaskBuilder::new(HostTask {
         request: None,
         quit: false,
         release: None,
         forget: None,
-        frames: Some(pane),
+        frames: Some((pane, check)),
         check: false,
         reopen_blitter: false,
         close: None,
@@ -458,15 +458,15 @@ wrap_life_span_handler! {
             &self,
             _browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
-            _popup_id: ::std::os::raw::c_int,
+            popup_id: ::std::os::raw::c_int,
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
             user_gesture: ::std::os::raw::c_int,
-            _popup_features: Option<&PopupFeatures>,
-            _window_info: Option<&mut WindowInfo>,
-            _client: Option<&mut Option<Client>>,
-            _settings: Option<&mut BrowserSettings>,
+            popup_features: Option<&PopupFeatures>,
+            window_info: Option<&mut WindowInfo>,
+            client: Option<&mut Option<Client>>,
+            settings: Option<&mut BrowserSettings>,
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
@@ -474,14 +474,23 @@ wrap_life_span_handler! {
                 return 1;
             }
             let url = text(target_url).filter(|url| !url.is_empty());
+            // The person's page has its window, in a pane the UI then shows.
+            if !self.pane.1 {
+                let (Some(window), Some(client), Some(settings)) = (window_info, client, settings)
+                else {
+                    return 1;
+                };
+                let is_window = popup_features.is_some_and(|features| features.is_popup != 0);
+                *client = host::popup_opening(self.pane.0, popup_id, url, is_window, window, settings);
+                return i32::from(client.is_none());
+            }
             // An agent's page opens no window it couldn't navigate to. A
             // popup opens a whole page, of the opener's origin if a blob,
             // and a file only from a file.
             let opener = frame.map(|frame| CefString::from(&frame.url()).to_string());
-            let refused = self.pane.1
-                && !url
-                    .as_deref()
-                    .is_none_or(|url| agent::popup_allowed(url, opener.as_deref()));
+            let refused = !url
+                .as_deref()
+                .is_none_or(|url| agent::popup_allowed(url, opener.as_deref()));
             if refused {
                 eprintln!("cagents-browser: refused a popup from an agent's page");
                 if user_gesture != 0 {
@@ -489,10 +498,18 @@ wrap_life_span_handler! {
                     host::send(Event::Refused { pane: self.pane.0, scheme, popup: true }, Vec::new());
                 }
             } else {
-                host::send(Event::Popup { pane: self.pane.0, url }, Vec::new());
+                host::send(Event::Popup { pane: self.pane.0, url, opened: None }, Vec::new());
             }
-            // The UI decides where a new window opens.
+            // The daemon decides where an agent's new window opens.
             1
+        }
+
+        fn on_before_popup_aborted(
+            &self,
+            _browser: Option<&mut Browser>,
+            popup_id: ::std::os::raw::c_int,
+        ) {
+            host::popup_aborted(self.pane.0, popup_id);
         }
 
         fn on_after_created(&self, browser: Option<&mut Browser>) {
@@ -589,6 +606,7 @@ wrap_display_handler! {
             if frame.is_some_and(|frame| frame.is_main() == 1)
                 && let Some(url) = text(url)
             {
+                host::address_changed(self.pane.0, &url);
                 host::send(Event::Address { pane: self.pane.0, url }, Vec::new());
                 // A page's `history.pushState`, which changes no loading
                 // state, has a new entry to report. Cross-document loads
@@ -769,6 +787,7 @@ wrap_request_handler! {
             error_code: ::std::os::raw::c_int,
             error_string: Option<&CefString>,
         ) {
+            host::dialog_gone(self.pane.0);
             let detail = text(error_string).unwrap_or_default();
             let reason = format!("the page's process ended ({:?}, code {error_code}) {detail}", status.as_ref());
             host::send(Event::Terminated { pane: self.pane.0, reason: reason.trim_end().to_owned() }, Vec::new());
@@ -847,6 +866,26 @@ wrap_frame_handler! {
     }
 }
 
+wrap_find_handler! {
+    struct FindBuilder {
+        pane: Pane,
+    }
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _identifier: ::std::os::raw::c_int,
+            count: ::std::os::raw::c_int,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: ::std::os::raw::c_int,
+            final_update: ::std::os::raw::c_int,
+        ) {
+            host::found(self.pane.0, active_match_ordinal, count, final_update == 1);
+        }
+    }
+}
+
 wrap_dialog_handler! {
     struct DialogBuilder {
         pane: Pane,
@@ -890,32 +929,46 @@ wrap_jsdialog_handler! {
         pane: Pane,
     }
 
-    // A page's dialogs in a pane an agent drives never reach the person's
-    // desktop. While the agent is connected they wait, as in any browser
-    // an agent drives over DevTools, for its `Page.handleJavaScriptDialog`;
-    // otherwise CEF dismisses them, as it does in every windowless browser.
+    // The UI shows the person their page's dialogs. Those in a pane an agent
+    // drives never reach the person's desktop. While the agent is connected
+    // they wait, as in any browser an agent drives over DevTools, for its
+    // `Page.handleJavaScriptDialog`; otherwise CEF dismisses them, as it does
+    // in every windowless browser.
     impl JsdialogHandler {
         fn on_jsdialog(
             &self,
             _browser: Option<&mut Browser>,
-            _origin_url: Option<&CefString>,
-            _dialog_type: JsdialogType,
-            _message_text: Option<&CefString>,
-            _default_prompt_text: Option<&CefString>,
+            origin_url: Option<&CefString>,
+            dialog_type: JsdialogType,
+            message_text: Option<&CefString>,
+            default_prompt_text: Option<&CefString>,
             callback: Option<&mut JsdialogCallback>,
             _suppress_message: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             if host::is_retiring(self.pane.0) {
                 return 0;
             }
-            callback.is_some_and(|callback| host::hold_dialog(self.pane.0, callback, false)).into()
+            let kind = match dialog_type {
+                JsdialogType::ALERT => wire::DialogKind::Alert,
+                JsdialogType::PROMPT => wire::DialogKind::Prompt {
+                    text: text(default_prompt_text).unwrap_or_default(),
+                },
+                _ => wire::DialogKind::Confirm,
+            };
+            let origin = text(origin_url).and_then(|url| agent::page_origin(&url));
+            let message = text(message_text).unwrap_or_default();
+            callback
+                .is_some_and(|callback| {
+                    host::hold_dialog(self.pane.0, callback, kind, origin, message)
+                })
+                .into()
         }
 
         fn on_before_unload_dialog(
             &self,
             _browser: Option<&mut Browser>,
             _message_text: Option<&CefString>,
-            _is_reload: ::std::os::raw::c_int,
+            is_reload: ::std::os::raw::c_int,
             callback: Option<&mut JsdialogCallback>,
         ) -> ::std::os::raw::c_int {
             if host::is_retiring(self.pane.0) {
@@ -924,7 +977,12 @@ wrap_jsdialog_handler! {
                 }
                 return 1;
             }
-            callback.is_some_and(|callback| host::hold_dialog(self.pane.0, callback, true)).into()
+            let kind = wire::DialogKind::Leave { reload: is_reload != 0 };
+            callback
+                .is_some_and(|callback| {
+                    host::hold_dialog(self.pane.0, callback, kind, None, String::new())
+                })
+                .into()
         }
 
         fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
@@ -1150,6 +1208,7 @@ wrap_client! {
         permission: PermissionHandler,
         context_menu: ContextMenuHandler,
         download: DownloadHandler,
+        find: FindHandler,
     }
 
     impl Client {
@@ -1164,6 +1223,7 @@ wrap_client! {
         fn permission_handler(&self) -> Option<PermissionHandler> { Some(self.permission.clone()) }
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> { Some(self.context_menu.clone()) }
         fn download_handler(&self) -> Option<DownloadHandler> { Some(self.download.clone()) }
+        fn find_handler(&self) -> Option<FindHandler> { Some(self.find.clone()) }
 
         fn on_process_message_received(
             &self,
@@ -1238,6 +1298,7 @@ pub fn client(pane: PaneId, agent: bool) -> Client {
         PermissionBuilder::new(pane),
         ContextMenuBuilder::new(pane),
         DownloadBuilder::new(pane),
+        FindBuilder::new(pane),
     )
 }
 

@@ -271,6 +271,23 @@ pub struct RemovalPlan {
     pub merged_pull_request: Option<u64>,
 }
 
+/// Asks for the removal plan of the card named by `item`, and whether its
+/// worktree may go together with others the person doesn't review one by one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanClearing {
+    pub scope: Scope,
+    pub item: String,
+}
+
+/// The answer to [`PlanClearing`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearingPlan {
+    pub plan: RemovalPlan,
+    /// Why the worktree stays: removing it would lose something, or it is in
+    /// use or was until recently.
+    pub stays: Option<String>,
+}
+
 impl RemovalPlan {
     /// What removal keeps and loses, in a sentence.
     pub fn summary(&self) -> String {
@@ -490,12 +507,6 @@ pub struct Item<S> {
         skip_serializing_if = "crate::peer_encoding::before_work_descriptions"
     )]
     pub size: Option<Size>,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::peer_encoding::before_work_descriptions",
-        with = "record_encoding"
-    )]
-    pub record: Record,
 }
 
 /// How much a change adds, removes and touches.
@@ -506,54 +517,10 @@ pub struct Size {
     pub files: u64,
 }
 
-/// What someone wrote or did about a card's work in cagents, which Git and
-/// GitHub know nothing of. Empty for work nobody has touched here.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Record {
-    /// Its candidate, when someone filed the work for review.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub filed: Option<Filed>,
-}
-
-/// The candidate that names a card's work.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Filed {
-    pub id: uuid::Uuid,
-    pub title: String,
-}
-
-/// A [`Record`] crosses the wire as JSON inside the board's binary encoding,
-/// so a field added to it needs no new protocol: a reader that doesn't know
-/// one leaves it out, and one that can't read the record at all still has the
-/// rest of the board.
-mod record_encoding {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::Error as _};
-
-    use super::Record;
-
-    pub fn serialize<S: Serializer>(record: &Record, serializer: S) -> Result<S::Ok, S::Error> {
-        if serializer.is_human_readable() {
-            return record.serialize(serializer);
-        }
-        serde_json::to_string(record)
-            .map_err(S::Error::custom)?
-            .serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Record, D::Error> {
-        if deserializer.is_human_readable() {
-            return Record::deserialize(deserializer);
-        }
-        let json = String::deserialize(deserializer)?;
-        Ok(serde_json::from_str(&json).unwrap_or_default())
-    }
-}
-
 impl<S> Item<S> {
     /// What the work is, in the best words anyone gave it: its pull request's
-    /// title, else its filed one, else its first commit's subject, else what
-    /// an agent there calls it. `None` when nobody has said.
+    /// title, else its first commit's subject, else what an agent there calls
+    /// it. `None` when nobody has said.
     pub fn words(&self) -> Option<&str>
     where
         S: WorkSession,
@@ -561,7 +528,6 @@ impl<S> Item<S> {
         self.pull_request
             .as_ref()
             .map(|pull_request| pull_request.title.as_str())
-            .or_else(|| self.record.filed.as_ref().map(|filed| filed.title.as_str()))
             .or(self.subject.as_deref())
             .or_else(|| self.sessions.iter().find_map(WorkSession::title))
     }
@@ -1049,13 +1015,7 @@ impl ConversationPullRequest {
     pub fn url(&self) -> String {
         match &self.pull_request {
             Some(pull_request) => pull_request.url.clone(),
-            None => format!(
-                "https://{}/{}/{}/pull/{}",
-                self.repository.authority(),
-                self.repository.owner,
-                self.repository.name,
-                self.number
-            ),
+            None => self.repository.pull_request_url(self.number),
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Source-control panel binding, snapshot loading, and repository-panel routing for [`Cagents`].
 
 use super::*;
+use crate::repository::SavedDiscard;
 use cosmic::app::Task;
 
 /// How long a commit or push runs before the panel says so in words. Most
@@ -64,7 +65,10 @@ impl Cagents {
         }
         let primary_task =
             if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
-                promoted.resume_mutation(self.running_mutation(&key.canonical_path));
+                show_mutation_in(
+                    self.source_control_mutations.get(&key.canonical_path),
+                    &mut promoted,
+                );
                 self.sidebar_model.source_control = Some(promoted);
                 if needs_reload {
                     self.source_control_snapshot_task(key)
@@ -77,7 +81,10 @@ impl Cagents {
                 } else {
                     SourceControlModel::loading(key.clone())
                 };
-                source.resume_mutation(self.running_mutation(&key.canonical_path));
+                show_mutation_in(
+                    self.source_control_mutations.get(&key.canonical_path),
+                    &mut source,
+                );
                 self.sidebar_model.source_control = Some(source);
                 self.source_control_snapshot_task(key)
             };
@@ -249,12 +256,9 @@ impl Cagents {
         let target = worktree.join(path);
         let editing = |card: CardId| {
             matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
-            if runtime.blocks_navigation()
-                && runtime
-                    .selected_path()
-                    .is_some_and(|selected| {
-                        same_file(&runtime.descriptor.worktree.join(selected), &target)
-                    }))
+                if runtime.blocks_navigation()
+                    && runtime.selected_path().is_some_and(|selected|
+                        same_file(&runtime.descriptor.worktree.join(selected), &target)))
         };
         let mut panes = self.active_repository_panes().map(|(card, _)| card);
         self.workspace
@@ -729,6 +733,52 @@ impl Cagents {
         })
     }
 
+    /// The commit the draft for `key` amends. An agent may have made another
+    /// since, which the message wasn't written for.
+    pub(super) fn commit_to_amend(
+        &self,
+        key: &ActiveWorktreeKey,
+    ) -> Option<crate::repository::Oid> {
+        let head = self.sidebar_state.amended_commit(key).or_else(|| {
+            self.source_control_model(key)
+                .and_then(|source| source.head_oid.as_deref())
+        })?;
+        crate::repository::Oid::parse_object(head).ok()
+    }
+
+    /// Reads the last commit's message for a draft that is to amend it and
+    /// has none of its own.
+    pub(super) fn load_amended_message(&mut self, key: &ActiveWorktreeKey) -> Task<Message> {
+        let source = match self.sidebar_model.source_control.as_ref() {
+            Some(source) if source.key == *key => source,
+            _ => match self.inspector_sources.entries.get(key) {
+                Some(entry) => &entry.model,
+                None => return Task::none(),
+            },
+        };
+        let Some(head) = self.sidebar_state.wants_amended_message(source) else {
+            return Task::none();
+        };
+        let Ok(oid) = crate::repository::Oid::parse_object(&head) else {
+            return Task::none();
+        };
+        let key = key.clone();
+        let worktree = key.canonical_path.clone();
+        cosmic::task::future(async move {
+            let read = tokio::task::spawn_blocking(move || read_commit_message(worktree, oid))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            let message = read
+                .map(|message| message.trim_end().to_owned())
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "could not read the message of the commit to amend");
+                })
+                .ok();
+            Message::Sidebar(SidebarAction::AmendedMessageRead { key, head, message })
+        })
+    }
+
     /// Starts one mutation against the bound worktree.
     ///
     /// Refused outright when the panel has moved on or a command is already
@@ -764,12 +814,13 @@ impl Cagents {
                 commit_revision,
                 cancellation: CancellationToken::default(),
                 wait: sidebar::MutationWait::Brief,
+                queue: IndexQueue::default(),
             },
         );
         if let Some(source) = self.source_control_model_mut(key) {
             source.set_error(None);
-            source.set_mutation(Some(kind));
         }
+        self.show_mutation(&key.canonical_path);
         // Their comparisons are stale until the completion refreshes them.
         for runtime in self.cards.values_mut() {
             if let CardRuntime::Repository(runtime) = runtime
@@ -833,23 +884,10 @@ impl Cagents {
         })
     }
 
-    /// The mutation running in `worktree`, as its panels show it.
-    pub(super) fn running_mutation(
-        &self,
-        worktree: &Path,
-    ) -> Option<(MutationKind, sidebar::MutationWait)> {
-        self.source_control_mutations
-            .get(worktree)
-            .map(|mutation| (mutation.kind, mutation.wait))
-    }
-
-    /// Shows how the mutation in `key`'s worktree keeps the user waiting, in
-    /// every panel on that worktree.
-    fn set_mutation_wait(&mut self, key: &ActiveWorktreeKey, wait: sidebar::MutationWait) {
-        let Some(mutation) = self.source_control_mutations.get_mut(&key.canonical_path) else {
-            return;
-        };
-        mutation.wait = wait;
+    /// Shows the mutation running in `worktree`, or that none is, in every
+    /// panel on it.
+    pub(super) fn show_mutation(&mut self, worktree: &Path) {
+        let running = self.source_control_mutations.get(worktree);
         for source in self
             .sidebar_model
             .source_control
@@ -860,10 +898,17 @@ impl Cagents {
                     .values_mut()
                     .map(|entry| &mut entry.model),
             )
-            .filter(|source| source.key.canonical_path == key.canonical_path)
+            .filter(|source| source.key.canonical_path == worktree)
         {
-            source.set_mutation_wait(wait);
+            show_mutation_in(running, source);
         }
+    }
+
+    fn set_mutation_wait(&mut self, key: &ActiveWorktreeKey, wait: sidebar::MutationWait) {
+        if let Some(mutation) = self.source_control_mutations.get_mut(&key.canonical_path) {
+            mutation.wait = wait;
+        }
+        self.show_mutation(&key.canonical_path);
     }
 
     /// Spells out a mutation that has run for [`MUTATION_BRIEF`], and offers
@@ -922,6 +967,85 @@ impl Cagents {
             });
     }
 
+    /// Runs a confirmed discard, and reports what it kept for undo.
+    pub(super) fn discard_task(
+        &self,
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        request: crate::repository::DiscardRequest,
+    ) -> Task<Message> {
+        let cancellation = self.mutation_cancellation(&key, operation);
+        cosmic::task::future(async move {
+            let (outcome, undo) = discard_undoably(request, |request| {
+                ask_repository(request, cancellation.clone())
+            })
+            .await;
+            Message::SourceControlDiscarded {
+                key,
+                operation,
+                report: mutation_report(MutationOperation::Discard, outcome),
+                undo: undo.map_err(Box::new),
+            }
+        })
+    }
+
+    /// Looks for what the lost discards of `key` saved, now that a read of the
+    /// worktree has come through to say it can be asked.
+    pub(super) fn find_lost_discards(&mut self, key: &ActiveWorktreeKey) -> Task<Message> {
+        let Some(lost) = self.lost_discards.remove(key) else {
+            return Task::none();
+        };
+        let key = key.clone();
+        cosmic::task::future(async move {
+            let result = ask_repository(
+                saved_discards(&key.canonical_path),
+                CancellationToken::default(),
+            )
+            .await
+            .and_then(RepositoryReply::into_saved_discards);
+            Message::LostDiscardsRead { key, lost, result }
+        })
+    }
+
+    pub(super) fn undo_discard_task(
+        &self,
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        recovery: String,
+    ) -> Task<Message> {
+        let cancellation = self.mutation_cancellation(&key, operation);
+        cosmic::task::future(async move {
+            let request = RepositoryRequest::RestoreDiscarded {
+                worktree: key.canonical_path.clone(),
+                recovery: recovery.clone(),
+            };
+            let outcome = ask_repository(request, cancellation)
+                .await
+                .and_then(RepositoryReply::into_discarded)
+                .map(Box::new);
+            Message::SourceControlDiscardUndone {
+                key,
+                operation,
+                recovery,
+                outcome,
+            }
+        })
+    }
+
+    /// What stops the mutation `operation` runs, as [`Self::cancel_mutation`]
+    /// and a closing window do.
+    fn mutation_cancellation(
+        &self,
+        key: &ActiveWorktreeKey,
+        operation: uuid::Uuid,
+    ) -> CancellationToken {
+        self.source_control_mutations
+            .get(&key.canonical_path)
+            .filter(|mutation| mutation.id == operation)
+            .map(|mutation| mutation.cancellation.clone())
+            .unwrap_or_default()
+    }
+
     /// The task one finished mutation turns into: run `request` where the
     /// worktree is, report what Git did, then re-read the worktree, because
     /// the index is the only authority on what the mutation left behind.
@@ -940,9 +1064,7 @@ impl Cagents {
             .source_control_mutations
             .get(&key.canonical_path)
             .filter(|mutation| mutation.id == operation);
-        let cancellation = mutation
-            .map(|mutation| mutation.cancellation.clone())
-            .unwrap_or_default();
+        let cancellation = self.mutation_cancellation(&key, operation);
         let slow = if mutation.is_some_and(|mutation| mutation.kind.runs_long()) {
             let key = key.clone();
             cosmic::task::future(async move {
@@ -980,3 +1102,141 @@ impl Cagents {
         Task::batch([run, slow])
     }
 }
+
+async fn ask_repository(
+    request: RepositoryRequest,
+    cancellation: CancellationToken,
+) -> Result<RepositoryReply, String> {
+    tokio::task::spawn_blocking(move || {
+        cagents_source_control::answer_repository(request, &cancellation)
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("Git worker failed: {error}")))
+}
+
+fn saved_discards(worktree: &Path) -> RepositoryRequest {
+    RepositoryRequest::SavedDiscards {
+        worktree: worktree.to_path_buf(),
+    }
+}
+
+/// Discards what `request` names by asking `ask`, and says what can be put
+/// back. The answer may be lost after the files are gone, so what is saved is
+/// read first: only what was not there before is this discard's.
+async fn discard_undoably<Answer>(
+    request: crate::repository::DiscardRequest,
+    ask: impl Fn(RepositoryRequest) -> Answer,
+) -> (
+    Result<crate::repository::MutationOutcome, String>,
+    Result<Option<SavedDiscard>, LostDiscard>,
+)
+where
+    Answer: Future<Output = Result<RepositoryReply, String>>,
+{
+    let before = match ask(saved_discards(&request.worktree))
+        .await
+        .and_then(RepositoryReply::into_saved_discards)
+    {
+        Ok(saved) => Some(saved),
+        // The dialog promised an undo it cannot give.
+        Err(error) if crate::repository::predates_request(&error) => {
+            return (Err(UPDATE_TO_DISCARD.to_owned()), Ok(None));
+        }
+        // Then nothing saved later can be told from what already was.
+        Err(_) => None,
+    };
+    let selected = request
+        .tracked
+        .iter()
+        .flat_map(|entry| entry.old_path.iter().chain([&entry.path]))
+        .chain(&request.untracked)
+        .cloned()
+        .collect();
+    match ask(RepositoryRequest::DiscardUndoably(request))
+        .await
+        .and_then(RepositoryReply::into_discarded)
+    {
+        Ok(discarded) => {
+            let undo = discarded.saved();
+            (Ok(discarded.outcome), Ok(undo))
+        }
+        Err(error) => {
+            let lost = before.map(|before| LostDiscard {
+                before: before.into_iter().map(|saved| saved.recovery).collect(),
+                selected,
+                problem: None,
+            });
+            (Err(error), lost.map_or(Ok(None), Err))
+        }
+    }
+}
+
+/// A discard whose answer never came: it may have run, and what it saved can
+/// be found once the worktree answers again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostDiscard {
+    /// The discards already saved when it was asked for.
+    before: HashSet<String>,
+    selected: HashSet<RepoPath>,
+    /// What the panel said when the answer was lost, which finding the
+    /// discard contradicts.
+    pub(super) problem: Option<sidebar::MutationProblem>,
+}
+
+impl LostDiscard {
+    /// Which of `saved`, latest first, it is: the first made since it was
+    /// asked for, as the same files can have been discarded again after it.
+    /// One from before it can appear in the list when a newer one leaves it,
+    /// but only after those known then.
+    pub(super) fn find(&self, saved: &[SavedDiscard]) -> Option<SavedDiscard> {
+        let known = |saved: &SavedDiscard| self.before.contains(&saved.recovery);
+        let newer = saved.iter().rposition(known).unwrap_or(saved.len());
+        saved[..newer]
+            .iter()
+            .rfind(|saved| {
+                !known(saved) && saved.paths.iter().all(|path| self.selected.contains(path))
+            })
+            .cloned()
+    }
+}
+
+const UPDATE_TO_DISCARD: &str =
+    "Update cagents on the device to discard changes from here. Nothing was changed.";
+
+/// The message of the commit at `oid`, as far as a device that predates being
+/// asked for it can tell: its history joins the lines of a wrapped subject.
+fn read_commit_message(worktree: PathBuf, oid: crate::repository::Oid) -> Result<String, String> {
+    let ask =
+        |request| cagents_source_control::answer_repository(request, &CancellationToken::default());
+    match ask(RepositoryRequest::CommitMessage {
+        worktree: worktree.clone(),
+        oid: oid.clone(),
+    }) {
+        Err(error) if crate::repository::predates_request(&error) => {}
+        reply => return reply?.into_commit_message(),
+    }
+    let commits = ask(RepositoryRequest::History(HistoryRequest {
+        worktree,
+        revision: HistoryRevision::Object { oid },
+        page: 0,
+        path: None,
+    }))?
+    .into_history()?;
+    let commit = commits.into_iter().next().ok_or("the commit is gone")?;
+    Ok(format!("{}\n\n{}", commit.subject, commit.body))
+}
+
+/// Shows `running` in one panel's `source`.
+pub(super) fn show_mutation_in(
+    running: Option<&SourceControlMutation>,
+    source: &mut SourceControlModel,
+) {
+    source.set_mutation(running.map(|running| running.kind));
+    if let Some(running) = running {
+        source.set_mutation_wait(running.wait);
+        source.set_index_clicks(Some(Arc::clone(&running.queue.clicks)));
+    }
+}
+
+#[cfg(test)]
+mod tests;

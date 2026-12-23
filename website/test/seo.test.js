@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
+import { guideFiles } from "../lib/docs.js";
 import { SITE } from "../lib/downloads.js";
 import { escapeHtml, plainText } from "../lib/html.js";
 import { PLATFORMS, RELEASE_API } from "../lib/release.js";
@@ -64,14 +65,17 @@ test("the built home page has a canonical preview and structured data matching i
     { tag_name: "v99.0.0", published_at: "2099-01-04T10:00:00Z", draft: false, prerelease: false },
     { tag_name: "v99.0.1", published_at: "2099-01-05T10:00:00Z", draft: true, prerelease: false },
   ];
+  const guides = guideFiles.map((file) => `https://raw.githubusercontent.com/CarsonBurke/cagents/${release.tag_name}/docs/${file}`);
   const request = t.mock.method(globalThis, "fetch", async (url) => {
     if (url === RELEASES_API) return new Response(JSON.stringify(published));
+    // The docs pages say what is newer than the release's own guides.
+    if (guides.includes(url)) return new Response("# Guide\n");
     assert.equal(url, RELEASE_API);
     return new Response(JSON.stringify(release));
   });
 
   await build({ root, logLevel: "silent", build: { outDir, emptyOutDir: true } });
-  assert.deepEqual(request.mock.calls.map(({ arguments: [url] }) => url).sort(), [RELEASES_API, RELEASE_API].sort());
+  assert.deepEqual(request.mock.calls.map(({ arguments: [url] }) => url).sort(), [RELEASES_API, RELEASE_API, ...guides].sort());
 
   const html = await readFile(join(outDir, "index.html"), "utf8");
   assert.equal([...html.matchAll(/<title>[^<]+<\/title>/g)].length, 1);

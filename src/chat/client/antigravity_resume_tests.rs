@@ -47,6 +47,7 @@ fn accounts_reply(capability: Option<bool>) -> ServerMessage {
         entries: Default::default(),
         cache_keys: Default::default(),
         catalogs: Default::default(),
+        account_catalogs: Default::default(),
         installed: BTreeMap::from([(Provider::Antigravity, true)]),
         antigravity_bypass_accounts: Default::default(),
         supports_antigravity_resume_policy: capability.unwrap_or(false),

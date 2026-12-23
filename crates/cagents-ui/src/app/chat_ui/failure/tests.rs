@@ -208,6 +208,7 @@ fn image(id: &str) -> chat::Item {
             path: String::new(),
             description: "Synthetic image".into(),
             reference: None,
+            steered: false,
         },
     }
 }
@@ -503,6 +504,7 @@ fn diagnostic_disclosure_keeps_copy_action_and_focus_when_expanded() {
         child_scope: None,
         live_limit_children: Default::default(),
         active_recovery: false,
+        attempts: 1,
     };
     let renderer = crate::app::tests::headless_renderer();
     let mut tree = Tree::new(
@@ -592,11 +594,89 @@ fn multipart_prompt_failure_shows_one_notice() {
         );
         let key = incident.key.clone();
         assert_eq!(runtime.failure_details(&key).as_deref(), Some(raw));
-        assert!(notice_visible(&mut runtime, &key));
+        // A sign-in the chat can mend is drawn with its recovery instead.
+        let mends = provider == Provider::Claude;
+        assert_eq!(incident.active_recovery, mends);
+        assert_eq!(notice_visible(&mut runtime, &key), !mends);
 
         let revision = runtime.failure_ui.revision;
         runtime.refresh();
         assert_eq!(runtime.failure_ui.revision, revision);
+    }
+}
+
+/// Sending again while the sign-in is still refused is one failure that
+/// still holds, not a copy for each attempt (#1915), however the provider
+/// words it. What each attempt reported stays under its details.
+#[test]
+fn attempts_that_fail_the_same_way_read_as_one_notice() {
+    let provider = Provider::Claude;
+    let expired = "Failed to authenticate: OAuth session expired and could not be refreshed";
+    let signed_out = "Not logged in · Please run /login";
+    let attempt = |index: usize, words: &str| {
+        [
+            text(&format!("ask-{index}:0"), chat::Role::User, "."),
+            provider_error(provider, &format!("refused-{index}"), words),
+        ]
+    };
+    let (mut runtime, handle) = live_runtime(provider, attempt(1, expired).to_vec());
+    publish_error(&mut runtime, &handle, expired);
+    for (index, words) in [(2, expired), (3, signed_out)] {
+        publish_runtime(&mut runtime, &handle, |next| {
+            next.turn_generation += 1;
+            next.error = None;
+            next.items.extend(attempt(index, words).map(Arc::new));
+        });
+        publish_error(&mut runtime, &handle, words);
+    }
+    let [incident] = &runtime.failure_ui.incidents[..] else {
+        panic!("one notice");
+    };
+    assert_eq!(incident.attempts, 3);
+    // The latest attempt says how the login stands.
+    assert_eq!(incident.headline(), "Claude isn't signed in · 3 attempts");
+    let details = runtime.failure_details(&incident.key).unwrap();
+    assert!(details.contains(expired) && details.contains(signed_out));
+
+    // The history alone, as after a restart, reads the same, and the notice
+    // is drawn with the latest attempt.
+    let items = [(1, expired), (2, expired), (3, signed_out)]
+        .into_iter()
+        .flat_map(|(index, words)| attempt(index, words))
+        .collect();
+    let (runtime, _) = live_runtime(provider, items);
+    let [incident] = &runtime.failure_ui.incidents[..] else {
+        panic!("one notice");
+    };
+    assert_eq!(incident.headline(), "Claude isn't signed in · 3 attempts");
+    let latest = runtime.turns.last().unwrap();
+    assert_eq!(runtime.placed_turn_notices(latest).len(), 1);
+}
+
+#[test]
+fn work_or_another_failure_between_attempts_keeps_them_apart() {
+    let provider = Provider::Claude;
+    let expired = "Failed to authenticate: OAuth session expired and could not be refreshed";
+    let failed = |id: &str, words: &str| provider_error(provider, id, words);
+    let ask = |id: &str| text(id, chat::Role::User, "Try");
+    for between in [
+        vec![ask("b:0"), text("answer", chat::Role::Assistant, "Done.")],
+        vec![ask("b:0"), failed("other", "API Error: 529 Overloaded")],
+        vec![],
+    ] {
+        let apart = !between.is_empty();
+        let mut items = vec![ask("a:0"), failed("first", expired)];
+        items.extend(between);
+        items.extend([ask("c:0"), failed("last", expired)]);
+        let (runtime, _) = live_runtime(provider, items);
+        let expired: Vec<_> = runtime
+            .failure_ui
+            .incidents
+            .iter()
+            .filter(|incident| incident.summary == "Claude sign-in expired")
+            .map(|incident| incident.attempts)
+            .collect();
+        assert_eq!(expired, if apart { vec![1, 1] } else { vec![2] });
     }
 }
 
@@ -1122,10 +1202,14 @@ fn distinct_messages_and_children_keep_identical_errors_separate() {
         ],
     );
     publish_error(&mut runtime, &handle, raw);
-    assert_eq!(runtime.failure_ui.incidents.len(), 2);
+    let [parent] = &runtime.failure_ui.incidents[..] else {
+        panic!("two attempts at one failure");
+    };
+    assert_eq!(parent.attempts, 2);
 
     // Child failures reporting the same body after the multipart prompt
-    // stay scoped to each child rather than merging into the parent.
+    // stay scoped to each child rather than merging into the parent. Starting
+    // them was work, so the second message's failure is its own again.
     publish_runtime(&mut runtime, &handle, |next| {
         for id in ["child-a", "child-b"] {
             let mut call = text(id, chat::Role::Assistant, "");
@@ -1510,7 +1594,10 @@ fn opaque_item_id_does_not_alias_a_message_with_the_same_spelling() {
             provider_error(provider, "error-message:0", raw),
         ],
     );
-    assert_eq!(runtime.failure_ui.incidents.len(), 2);
+    let [incident] = &runtime.failure_ui.incidents[..] else {
+        panic!("two attempts at one failure");
+    };
+    assert_eq!(incident.attempts, 2, "each message is an attempt");
 }
 
 #[test]
@@ -1545,7 +1632,7 @@ fn error_is_attributed_to_the_incoming_message_within_a_shared_turn() {
             Some(runtime.turns[0].key.as_str())
         );
 
-        // A later message reporting the same diagnostic is a new incident.
+        // A later message reporting the same diagnostic is another attempt.
         publish_runtime(&mut runtime, &handle, |next| {
             next.error = None;
             next.items.push(Arc::new(text(
@@ -1557,7 +1644,13 @@ fn error_is_attributed_to_the_incoming_message_within_a_shared_turn() {
         });
         publish_error(&mut runtime, &handle, raw);
         assert_eq!(runtime.failures.len(), 2);
-        assert_eq!(runtime.failure_ui.incidents.len(), 2);
+        let [incident] = &runtime.failure_ui.incidents[..] else {
+            panic!("one failure that still holds: {provider:?}");
+        };
+        assert_eq!(incident.attempts, 2);
+        for source in [Source::Note(0), Source::Note(1), Source::Snapshot] {
+            assert!(incident.sources.contains(&source));
+        }
     }
 }
 

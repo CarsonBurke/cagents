@@ -30,6 +30,13 @@ impl Cagents {
         !review_files_collapsed(pane, self.pull_request_card_width(id))
     }
 
+    /// Whether the pull request card shows its review's summary, in which
+    /// the review asks its questions and from which its popover hangs: in
+    /// the side panel, or else above the description.
+    pub(super) fn review_summary_shown(&self, id: CardId, pane: &PullRequestPane) -> bool {
+        pane.review.shows_description() || self.pull_request_side_shown(id, pane)
+    }
+
     pub(super) fn pull_request_card_layout<'a>(
         &'a self,
         id: CardId,
@@ -114,7 +121,9 @@ impl Cagents {
             }));
         }
         review_controls.push(file_panel_toggle().into());
-        if let Some(toolbar) = repository_widget::selected_file_toolbar_mapped_with(
+        if review.shows_description() {
+            main.push(self.description_toolbar(id, review, collapsed, file_panel_toggle().into()));
+        } else if let Some(toolbar) = repository_widget::selected_file_toolbar_mapped_with(
             id,
             &pane.runtime,
             Some(crate::ui_controls::toolbar_actions(review_controls)),
@@ -139,7 +148,20 @@ impl Cagents {
             );
         }
         main.push(design::horizontal_rule());
-        if review.selected().is_some() {
+        let in_review = move |action| Message::PullRequestReview { card: id, action };
+        if let Some(opening) = review.opening_page(collapsed, modal_open) {
+            main.push(opening.map(in_review));
+        } else if review.shows_description() {
+            // Without the side panel, what it says about the review comes
+            // before the description.
+            let (above, page_width) = if collapsed {
+                main.push(review.notice(modal_open).map(in_review));
+                (Some(review.summary(modal_open)), width)
+            } else {
+                (None, width - panel_width)
+            };
+            main.push(review.description_page(above, page_width).map(in_review));
+        } else if review.selected().is_some() {
             main.push(
                 repository_widget::view_with_review(
                     id,
@@ -209,6 +231,39 @@ impl Cagents {
         widget::row::with_children(children)
             .width(Length::Fill)
             .height(Length::Fill)
+            .into()
+    }
+
+    /// The toolbar over a review's description, ending with `toggle`, the
+    /// side panel's own. While the panel is `collapsed` the description is
+    /// the review's whole page and has its header.
+    fn description_toolbar<'a>(
+        &'a self,
+        id: CardId,
+        review: &'a pull_request_review::State,
+        collapsed: bool,
+        toggle: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let modal_open = self.modal_is_open();
+        let sections = review.description_control(modal_open);
+        let start: Element<'a, pull_request_review::Action> = if collapsed {
+            let preparing = self.preparing_pr_checkouts.contains_key(&id);
+            review.header_with(sections, modal_open, preparing)
+        } else {
+            widget::row::with_capacity(2)
+                .push(design::heading("Description").width(Length::Fill))
+                .push_maybe(sections)
+                .align_y(Alignment::Center)
+                .padding(Padding::ZERO.left(design::TOOLBAR_INSET))
+                .into()
+        };
+        let start = start.map(move |action| Message::PullRequestReview { card: id, action });
+        widget::row::with_capacity(2)
+            .push(widget::container(start).width(Length::Fill))
+            .push(toggle)
+            .align_y(Alignment::Center)
+            .padding(Padding::ZERO.right(design::TOOLBAR_INSET))
+            .height(design::HEADER_CONTENT_HEIGHT)
             .into()
     }
 
@@ -336,7 +391,11 @@ impl Cagents {
                 browser.lifecycle == BrowserLifecycle::Restoring || browser.load_state.is_some()
             });
             let address = browser_runtime
-                .map(|browser| browser.address.editable_str(browser.address_focused))
+                .map(|browser| {
+                    browser
+                        .address
+                        .editable_str(browser.typing == Some(ChromeControl::Address))
+                })
                 .or_else(|| chrome.map(|chrome| chrome.caption.as_str()))
                 .unwrap_or(SanitizedLocation::INVALID);
             let active = browser_runtime.is_some();
@@ -352,14 +411,6 @@ impl Cagents {
                 .width(Length::Fill);
             if active {
                 address_input = address_input
-                    .on_focus(Message::BrowserAddressFocus {
-                        card: id,
-                        focused: true,
-                    })
-                    .on_unfocus(Message::BrowserAddressFocus {
-                        card: id,
-                        focused: false,
-                    })
                     .on_input(move |value| Message::BrowserAddressChanged { card: id, value })
                     .on_submit(move |_| Message::BrowserNavigate(id));
             }
@@ -424,6 +475,11 @@ impl Cagents {
                         address_input.into(),
                     ]
                     .into_iter()
+                    .chain(
+                        browser_runtime
+                            .filter(|browser| browser.document.is_none())
+                            .and_then(|browser| browser_view::zoom_reset(id, browser.zoom)),
+                    )
                     .chain(agent_indicator)
                     .chain([{
                         let system =
@@ -472,13 +528,24 @@ impl Cagents {
                 Some(CardRuntime::Loading) | None => true,
                 _ => false,
             };
+            let mut toolbar = vec![toolbar.into(), crate::design::horizontal_rule()];
+            if let Some(find) = browser_runtime.and_then(|browser| browser.find.as_ref()) {
+                toolbar.push(browser_view::find_bar(id, find));
+                toolbar.push(crate::design::horizontal_rule());
+            }
             // Its tips open over the page, which draws over what the window
             // draws.
-            let toolbar = self.chrome_tips(chrome_tip::TipSource::Toolbar(id), toolbar.into());
-            let mut rows: Vec<Element<'a, Message>> =
-                vec![toolbar, crate::design::horizontal_rule()];
+            let mut rows: Vec<Element<'a, Message>> = vec![self.chrome_tips(
+                chrome_tip::TipSource::Toolbar(id),
+                browser_view::reports_typing(
+                    id,
+                    browser_runtime.map(|browser| &**browser),
+                    widget::column::with_children(toolbar).into(),
+                ),
+            )];
             rows.extend(self.browser_agent_notices(id, session.id));
             rows.extend(self.browser_clipboard_question(id));
+            rows.extend(self.browser_dialog(id));
             if browser_runtime.is_some_and(|browser| browser.address_error) {
                 rows.push(
                     crate::design::caption("Invalid URL — edit the address and try again.").into(),
@@ -567,9 +634,13 @@ impl Cagents {
                 // page's meanwhile.
                 .inert(self.pane_content_inputs_blocked(id) || self.browser_input_waits_for_workspace(id))
                 .on_shortcut(move |event| browser_shortcut(id, &event))
-                // Typing in the address bar is not typing in the page, but
-                // the pane's shortcuts, such as reload, still answer there.
-                .model_focused(card_focused && !browser.address_focused)
+                // Keys on a control of the toolbar or find bar aren't the
+                // page's, but the pane's shortcuts, such as reload, still
+                // answer there. A page that waits on a dialog takes none
+                // either.
+                .model_focused(
+                    card_focused && browser.typing.is_none() && browser.dialog.is_none(),
+                )
                 .shortcuts_focused(card_focused)
                 .on_focus(Message::PaneWidgetFocused(id))
                 .on_direct_input(self.browser_take_over_on_input(id))
@@ -638,8 +709,8 @@ impl Cagents {
             Some(CardRuntime::Work) if self.work_ui.shows_candidates() => self
                 .candidates_ui
                 .view(
+                    &self.work_ui,
                     self.modal_is_open(),
-                    &self.settings.keyboard_shortcuts,
                     &self.daemon_health_ui.health,
                 )
                 .map(Message::CandidatesUi),

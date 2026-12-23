@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,6 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import script_loader
 
 land = script_loader.load_repo_script(ROOT, "scripts/land-pr", name="land_pr")
-rust_ci = script_loader.load_repo_script(ROOT, "scripts/rust-ci", name="rust_ci")
 
 # Answers `gh api` from the fixture's bare origin and records every call.
 FAKE_GH = r'''#!/usr/bin/python3
@@ -71,74 +71,19 @@ elif args[1].endswith("/commits?per_page=100&page=1"):
     print(json.dumps([{"commit": {"message": message.rstrip("\n")},
                        "parents": [{"sha": sha} for sha in parents.split()]}
                       for parents, message in commits]))
-elif args[1] == "--include" and "/actions/runs/" in args[2]:  # The jobs of one run.
-    jobs = root / "jobs.json"  # The lanes each run built and tested, where that is not both.
-    ran = json.loads(jobs.read_text()) if jobs.exists() else {}
-    ran = ran.get(args[2].split("/actions/runs/")[1].split("/")[0], ["cli", "editor"])
-    print("HTTP/2.0 200 OK\r\n\r")
-    print(json.dumps({"jobs": [{"name": "Rust " + lane, "conclusion": "success", "steps": [
-        {"name": "Decide whether the lane has to run", "conclusion": "success"},
-        *({"name": step, "conclusion": "success" if lane in ran else "skipped"} for step in ("Build and lint", "Test"))]}
-        for lane in ("cli", "editor")]}))
-elif args[1] == "--include":
-    queued = root / "runs.json"  # One answer per read, then the last one.
-    rust = {"id": 1, "workflow_id": 1, "name": "Rust", "path": ".github/workflows/rust.yml", "run_number": 1,
-            "head_branch": branch, "status": "completed", "conclusion": "success"}
-    answers = json.loads(queued.read_text()) if queued.exists() else [[rust]]
-    answer = answers.pop(0) if len(answers) > 1 else answers[0]
-    queued.write_text(json.dumps(answers))
-    if f"/actions/runs?head_sha={head}&event=pull_request&" not in args[2]:
-        sys.exit("unexpected read " + args[2])
-    if isinstance(answer, str):
-        print("HTTP/2.0 200 OK\r\n\r\n" + answer)
-        sys.exit()
-    if isinstance(answer, dict):  # The headers of a refusal.
-        print("HTTP/2.0 403 Forbidden\r")
-        print("".join(f"{name}: {value}\r\n" for name, value in answer.items()) + "\r")
-        print(json.dumps({"message": "refused"}))
-        print("gh: refused (HTTP 403)", file=sys.stderr)
-        sys.exit(1)
-    print("HTTP/2.0 200 OK\r\n\r")
-    print(json.dumps({"workflow_runs": answer}))
 elif "/commits?" in args[1]:
     print("[]")
 else:
+    states = root / "states.json"  # What GitHub says of merging, one answer per read, before pr.json's own.
+    queued = json.loads(states.read_text()) if states.exists() else []
+    if queued:
+        pr["mergeable_state"] = queued.pop(0)
+        states.write_text(json.dumps(queued))
+    elif pr["mergeable_state"] == "dirty" and subprocess.run(
+            ["git", "-C", str(root / "origin.git"), "merge-base", "--is-ancestor", "refs/heads/main", head]).returncode == 0:
+        pr["mergeable_state"] = "clean"  # Main was merged in.
     pr["head"]["sha"] = head
     print(json.dumps(pr))
-'''
-
-# Stands in for scripts/gh-pr-status: the next queued answer, or the last one.
-FAKE_STATUS = r'''#!/usr/bin/python3
-import json, os, subprocess, sys, time
-from pathlib import Path
-root = Path(os.environ["FIXTURE_ROOT"])
-queue = json.loads((root / "status.json").read_text())
-answer = queue.pop(0) if len(queue) > 1 else queue[0]
-(root / "status.json").write_text(json.dumps(queue))
-with (root / "status-calls").open("a") as out:
-    out.write(json.dumps(sys.argv[1:]) + "\n")
-if answer.get("dirty"):  # GitHub's REST view agrees from now on.
-    pr = json.loads((root / "pr.json").read_text())
-    (root / "pr.json").write_text(json.dumps({**pr, "mergeable_state": "dirty"}))
-if answer.get("fail"):
-    print(answer["fail"], file=sys.stderr)
-    sys.exit(4)
-branch = json.loads((root / "pr.json").read_text())["head"]["ref"]
-head = subprocess.check_output(["git", "-C", str(root / "origin.git"), "rev-parse",
-                                "refs/heads/" + branch], text=True).strip()
-pr = {"state": answer.get("state", "OPEN"), "isDraft": answer.get("draft", False), "headRefOid": answer.get("head", head),
-      "mergeable": answer.get("mergeable", "MERGEABLE")}
-# As gh-pr-status reports them: passing checks counted, the rest listed.
-checks = answer.get("checks", [])
-print(json.dumps({"ok": True, "data": {
-    "snapshot": {"pull_request": pr, "checks_state": answer.get("ci", "SUCCESS"), "checks": checks,
-                 "checks_passed": answer.get("passed", 1),
-                 "checks_complete": answer.get("complete", True),
-                 "transport": answer.get("transport", "graphql")},
-    "fetched_at": int(os.environ.get("FAKE_STATUS_NOW") or time.time()) + answer.get("age", 0), "retry_at": answer.get("retry_at"),
-    "error": answer.get("error"), "stale": answer.get("stale", bool(answer.get("error"))),
-    "limitations": answer.get("data_limitations", [])},
-    "limitations": answer.get("limitations", [])}))
 '''
 
 # Stands in for scripts/gh-test-sentinel: sentinel.json's report, or a failure.
@@ -154,14 +99,6 @@ if answer.get("fail"):
     sys.exit(4)
 print(json.dumps(answer))
 '''
-
-# `concat!(env!("CARGO_MANIFEST_DIR"), "/../..")` or `env!("CARGO_MANIFEST_DIR")`,
-# then an optional literal `.join("...")`.
-MANIFEST_PATH = re.compile(r'(?:concat!\(\s*env!\("CARGO_MANIFEST_DIR"\)\s*,\s*"([^"]*)"\s*\)'
-                           r'|env!\("CARGO_MANIFEST_DIR"\))\s*\)?\s*(?:\.join\(\s*"([^"]+)"\s*\))?')
-
-# Read only by an #[ignore]d measurement, which no sentinel lane runs.
-UNTESTED_READS = {("cagents-ui", "docs")}
 
 
 class LandTests(unittest.TestCase):
@@ -194,9 +131,6 @@ class LandTests(unittest.TestCase):
         self.git(self.root, "clone", "-q", str(self.origin), str(self.repo))
         (self.repo / ".gitignore").write_text("/.worktrees/\n")
         (self.repo / "scripts").mkdir()
-        status = self.repo / "scripts/gh-pr-status"
-        status.write_text(FAKE_STATUS)
-        status.chmod(0o755)
         (self.repo / "shared.txt").write_text("one\n")
         self.commit("baseline")
         self.git(self.repo, "push", "-q", "origin", "main")
@@ -206,7 +140,6 @@ class LandTests(unittest.TestCase):
                     "Co-Authored-By: Claude Opus <noreply@anthropic.com>")
         self.git(self.repo, "push", "-q", "-u", "origin", "feature")
         self.pr()
-        self.status({})
 
     def git(self, where, *args):
         return subprocess.run(["git", "-C", str(where), *args], check=True, capture_output=True,
@@ -224,9 +157,6 @@ class LandTests(unittest.TestCase):
               "base": {"ref": "main", "repo": {"full_name": "o/r"}}}
         pr.update(changes)
         (self.root / "pr.json").write_text(json.dumps(pr))
-
-    def status(self, *answers):
-        (self.root / "status.json").write_text(json.dumps(list(answers)))
 
     def issues(self, **issues):
         """GitHub's issues: issues(i12="its title")."""
@@ -290,7 +220,7 @@ class LandTests(unittest.TestCase):
     def remote_head(self):
         return self.git(self.origin, "rev-parse", "refs/heads/feature")
 
-    def test_green_head_lands_pinned_with_clean_message_and_no_push(self):
+    def test_a_head_lands_pinned_with_clean_message_and_no_push(self):
         head = self.remote_head()
         self.advance_main("unrelated.txt", "x\n")  # Behind main, but no conflict: not re-synced.
         self.assertEqual(self.run_land(), 0, self.output)
@@ -301,79 +231,6 @@ class LandTests(unittest.TestCase):
         self.assertEqual(merged["commit_message"], "* feat: add a feature\n\nWhy it matters.")
         self.assertEqual(self.remote_head(), head)
         self.assertIn("landed #7", self.output)
-
-    def runs(self, *answers):
-        """What each read of the head's workflow runs returns, the last repeated."""
-        (self.root / "runs.json").write_text(json.dumps(list(answers)))
-
-    @staticmethod
-    def workflow_run(name, status="completed", conclusion="success", number=1, branch="feature"):
-        return {"id": number, "workflow_id": sum(map(ord, name)), "name": name, "run_number": number, "status": status,
-                "conclusion": conclusion, "head_branch": branch,
-                "path": f".github/workflows/{name.lower().replace(' ', '-')}.yml"}
-
-    def test_a_workflow_with_no_check_yet_is_waited_for(self):
-        # Its run stays pending while the push it supersedes is still ending,
-        # and until it starts a job GitHub lists no check for it.
-        scripts = self.workflow_run("Script contracts")
-        self.runs([scripts, self.workflow_run("Rust", "pending", None)], {},
-                  [scripts, self.workflow_run("Rust", "in_progress", None)],
-                  [scripts, self.workflow_run("Rust", "completed", None)], [scripts, self.workflow_run("Rust")])
-        self.assertEqual(self.run_land(), 0, self.output)
-        self.assertEqual(len(self.sleeps), 4)
-        self.assertIn("waiting for Rust", self.output)
-        self.assertIsNotNone(self.merged())
-
-    def test_a_workflow_that_ended_without_passing_or_a_check_is_refused(self):
-        for conclusion in ("failure", "cancelled", "startup_failure", "timed_out"):
-            with self.subTest(conclusion=conclusion):
-                self.runs([self.workflow_run("Script contracts"), self.workflow_run("Rust", conclusion=conclusion)])
-                self.assertEqual(self.run_land(), land.CI_FAILED, self.output)
-                self.assertIn("Rust", self.output)
-                self.assertIsNone(self.merged())
-
-    def test_a_later_run_of_a_workflow_on_the_head_supersedes_an_earlier_one(self):
-        self.runs([self.workflow_run("Rust", number=2), self.workflow_run("Rust", conclusion="cancelled")])
-        self.assertEqual(self.run_land(), 0, self.output)
-
-    def test_another_branch_at_the_head_hides_no_run(self):
-        self.runs([self.workflow_run("Rust", conclusion="failure"), self.workflow_run("Rust", number=2, branch="other")])
-        self.assertEqual(self.run_land(), land.CI_FAILED, self.output)
-
-    def test_a_refused_read_of_the_runs_is_repeated_no_sooner_than_github_allows(self):
-        now = int(time.time())
-        for headers, wait in (({}, land.REFRESH), ({"Retry-After": 900}, 900),
-                              ({"X-RateLimit-Remaining": 0, "X-RateLimit-Reset": now + 1500}, 1500)):
-            with self.subTest(headers=headers):
-                self.sleeps.clear()
-                self.runs(headers, [])
-                self.assertEqual(self.run_land(), 0, self.output)
-                self.assertIn("could not be read", self.output)
-                self.assertEqual(len(self.sleeps), 1)
-                self.assertAlmostEqual(self.sleeps[0], wait, delta=60)
-
-    def test_an_answer_without_the_runs_is_asked_for_again(self):
-        self.runs("not JSON", '{"workflow_runs": null}', "{}", [])
-        self.assertEqual(self.run_land(), 0, self.output)
-        self.assertEqual(len(self.sleeps), 3)
-
-    def test_a_read_github_holds_past_the_deadline_is_left_for_another_run(self):
-        for hold in (7200, 3660):
-            self.runs({"Retry-After": hold}, [])
-            self.assertEqual(self.run_land(), land.TIMED_OUT, self.output)
-            self.assertEqual(self.sleeps, [])
-
-    def test_the_deadline_gets_a_last_look(self):
-        with patch.object(land.time, "time", lambda now=time.time: now() + sum(self.sleeps)):
-            self.runs([self.workflow_run("Rust", "in_progress", None)], [])
-            self.assertEqual(self.run_land("--timeout", "1"), 0, self.output)
-            self.assertEqual(len(self.sleeps), 1)
-            self.assertLess(self.sleeps[0], 65)
-
-    def test_a_dry_run_says_which_workflow_is_still_to_finish(self):
-        self.runs([self.workflow_run("Rust", "queued", None)])
-        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
-        self.assertIn("waiting for Rust", self.output)
 
     def evidence_task(self, name, sides, host="buildhost", built=None):
         """sides: each side's checkout HEAD; built: the commit a side was
@@ -415,31 +272,30 @@ class LandTests(unittest.TestCase):
         self.assertIn("left native-evidence task busy on buildhost: task busy has a session running",
                       self.output)
 
-    def test_expected_head_refuses_a_push_since_review_before_checking_ci(self):
+    def test_expected_head_refuses_a_push_since_review(self):
         reviewed = self.remote_head()
         current = self.commit("follow-up after review")
         self.git(self.repo, "push", "-q", "origin", "feature")
         self.assertEqual(self.run_land("--expect-head", reviewed), land.HEAD_MOVED, self.output)
         self.assertIn(reviewed[:12], self.output)
         self.assertIn(current[:12], self.output)
-        self.assertFalse((self.root / "status-calls").exists())
         self.assertIsNone(self.merged())
 
     def test_expected_head_stays_fixed_when_github_reports_a_conflict(self):
         head = self.remote_head()
         self.advance_main("unrelated.txt", "x\n")
-        self.status({"mergeable": "CONFLICTING", "dirty": True}, {})
-        self.assertEqual(self.run_land("--expect-head", head), 0, self.output)
+        self.pr(mergeable_state="dirty")
+        self.assertEqual(self.run_land("--expect-head", head), land.CONFLICT, self.output)
         self.assertEqual(self.remote_head(), head)
-        self.assertEqual(self.merge_attempts(), [head])
+        self.assertEqual(self.merge_attempts(), [])
 
     def test_expected_head_stays_fixed_when_main_moves_during_the_merge(self):
         head = self.remote_head()
         self.advance_main("unrelated.txt", "x\n")
         (self.root / "merge-errors.json").write_text(json.dumps([{"error": self.BASE_MOVED, "dirty": True}]))
-        self.assertEqual(self.run_land("--expect-head", head), 0, self.output)
+        self.assertEqual(self.run_land("--expect-head", head), land.CONFLICT, self.output)
         self.assertEqual(self.remote_head(), head)
-        self.assertEqual(self.merge_attempts(), [head, head])
+        self.assertEqual(self.merge_attempts(), [head])
 
     def squash_onto_moved_main(self):
         """Squash with `reset --soft` onto a main that moved since the branch began.
@@ -718,21 +574,50 @@ class LandTests(unittest.TestCase):
         self.git(self.repo, "push", "-q", "origin", "feature")
         self.assertEqual(self.run_land(), 0, self.output)
 
-    def test_a_protocol_bump_on_main_after_ci_refuses_the_landing(self):
+    def test_a_protocol_bump_on_main_during_the_landing_refuses_it(self):
         self.protocol_feature()
         head = self.remote_head()
-        original = land.wait_for_ci
+        original = land.pr_commits
 
-        def main_moves_after_ci(*args):
-            verdict = original(*args)
+        def main_moves(*args):
             self.advance_main(protocol=(6, [6], [5, 6]))
-            return verdict
+            return original(*args)
 
-        with patch.object(land, "wait_for_ci", main_moves_after_ci):
+        with patch.object(land, "pr_commits", main_moves):
             self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("fails the older-client check", self.output)
         self.assertIn("proven at protocol 5, not 6", self.output)
         self.assertEqual(self.remote_head(), head)
+        self.assertIsNone(self.merged())
+
+    def test_a_changed_protocol_contract_is_checked_against_main(self):
+        # The repository's own contract, unchanged on main and edited by the PR.
+        contract = land.protocol_contract
+        paths = (*contract.SELECTION, contract.CAPABILITY_WIRE_SOURCE, contract.FIXTURES,
+                 contract.CAPABILITY_FIXTURES, "tests/fixtures/wire-formats",
+                 str(land.older_clients.OLDER_CLIENTS))
+        self.git(self.repo, "switch", "-q", "main")
+        for path in paths:
+            source, copy = ROOT / path, self.repo / path
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(source, copy, dirs_exist_ok=True) if source.is_dir() else shutil.copy(source, copy)
+        self.commit("feat: the protocol")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        self.git(self.repo, "merge", "-q", "--no-edit", "main")
+        ipc = self.repo / "src/terminal/ipc.rs"
+        text = ipc.read_text()
+        ipc.write_text(text + "\n// A comment is not part of the contract.\n")
+        self.commit("docs: explain the protocol")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        ipc.write_text(re.sub(r"(pub enum ClientRequest \{)", r"\1\n    Unnumbered,", text, count=1))
+        self.assertNotEqual(ipc.read_text(), text)
+        self.commit("feat: another request")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("fails the protocol contract", self.output)
+        self.assertIn("without a new protocol number", self.output)
         self.assertIsNone(self.merged())
 
     def test_a_current_protocol_lands(self):
@@ -752,40 +637,6 @@ class LandTests(unittest.TestCase):
         self.assertIn("proven at protocol 5, not 6", self.output)
         self.assertEqual(self.remote_head(), head)
         self.assertEqual(self.git(self.origin, "rev-parse", "refs/heads/main"), main)
-        self.assertIsNone(self.merged())
-
-    def test_waits_through_pending_and_unknown_checks(self):
-        # One clock for the fake's reads and land-pr's waits, so each wait is
-        # measured from the read it follows, however slowly the fake answers.
-        now = 1_800_000_000
-        self.enterContext(patch.dict(os.environ, {"FAKE_STATUS_NOW": str(now)}))
-        self.enterContext(patch.object(land.time, "time", lambda: now))
-        self.status({"ci": "PENDING"}, {"ci": None, "limitations": ["CI unknown"]},
-                    {"ci": "SUCCESS", "checks": [{"__typename": "CheckRun", "name": "a",
-                                                  "status": "IN_PROGRESS", "conclusion": None}]},
-                    {"ci": "SUCCESS"})
-        self.assertEqual(self.run_land(), 0, self.output)
-        self.assertEqual(len(self.sleeps), 3)
-        self.assertEqual(self.sleeps, [land.REFRESH + 1] * 3)
-
-    def test_ci_failure_names_the_check_and_does_not_merge(self):
-        self.status({"ci": "FAILURE", "checks": [{"__typename": "CheckRun", "name": "contracts",
-                                                  "status": "COMPLETED", "conclusion": "FAILURE"}]})
-        self.assertEqual(self.run_land(), land.CI_FAILED)
-        self.assertIn("contracts", self.output)
-        self.assertIsNone(self.merged())
-
-    def test_timeout_when_ci_never_finishes(self):
-        self.status({"ci": "PENDING"})
-        clock = iter(range(0, 100000, 1000))
-        with patch.object(land.time, "time", lambda: next(clock)):
-            self.assertEqual(self.run_land("--timeout", "1"), land.TIMED_OUT)
-        self.assertIsNone(self.merged())
-
-    def test_head_moving_while_waiting_stops(self):
-        self.status({"head": "a" * 40, "age": -1000}, {"head": "b" * 40, "age": 5})
-        self.assertEqual(self.run_land(), land.HEAD_MOVED)
-        self.assertEqual(len(self.sleeps), 1)  # The read from before this run was not trusted.
         self.assertIsNone(self.merged())
 
     def test_merge_refused_when_head_changed_under_it(self):
@@ -842,12 +693,41 @@ class LandTests(unittest.TestCase):
                          "someone else's push")
         self.assertIsNone(self.merged())
 
-    def test_conflict_reported_while_waiting_merges_main_again(self):
-        self.advance_main("unrelated.txt", "x\n")
-        self.status({"mergeable": "CONFLICTING", "dirty": True}, {})
+    def states(self, *answers):
+        (self.root / "states.json").write_text(json.dumps(answers))
+
+    def test_it_waits_for_github_to_work_out_whether_a_head_merges(self):
+        head = self.remote_head()
+        self.states("unknown", "unknown")
         self.assertEqual(self.run_land(), 0, self.output)
-        self.assertEqual(self.sleeps[:1], [land.REFRESH], self.output)
+        self.assertEqual((self.sleeps, self.merge_attempts()), ([land.SETTLE] * 2, [head]))
+
+    def test_a_conflict_github_still_reports_after_the_push_is_an_old_answer(self):
+        self.advance_main("unrelated.txt", "x\n")
+        self.states("dirty", "dirty", "unknown")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual(self.sleeps, [land.SETTLE] * 2)
         self.assertEqual(self.git(self.origin, "rev-list", "--count", "--merges", "refs/heads/feature"), "1")
+
+    def test_a_github_that_never_says_is_asked_to_merge_anyway(self):
+        self.states(*["unknown"] * land.SETTLE_READS)
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual(len(self.sleeps), land.SETTLE_READS - 1)
+
+    def test_a_push_by_someone_else_after_this_runs_own_is_not_landed(self):
+        self.advance_main("unrelated.txt", "x\n")
+        original = land.push
+
+        def followed(root, branch, commit):
+            original(root, branch, commit)
+            other = self.root / "racer"
+            self.git(self.root, "clone", "-q", "-b", "feature", str(self.origin), str(other))
+            self.commit("someone else's push", other)
+            self.git(other, "push", "-q", "origin", "feature")
+
+        with patch.object(land, "push", followed):
+            self.assertEqual(self.run_land("--update"), land.HEAD_MOVED, self.output)
+        self.assertEqual(self.merge_attempts(), [])
 
     def test_refusals(self):
         cases = [({"draft": True}, "draft"), ({"state": "closed"}, "closed"),
@@ -946,151 +826,18 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.run_land(), land.REFUSED)
         self.assertIn("deleted", self.output)
 
-    def test_closed_or_drafted_while_waiting_is_refused(self):
-        self.status({"ci": "PENDING"}, {"state": "MERGED"})
-        self.assertEqual(self.run_land(), land.REFUSED)
-        self.assertIn("is merged", self.output)
-
-    def test_a_draft_from_a_read_older_than_the_ready_pr_waits_and_lands(self):
-        self.status({"draft": True, "age": -1000}, {})
-        self.assertEqual(self.run_land(), 0, self.output)
-        self.assertEqual(self.merged()["sha"], self.remote_head())
-        self.assertIn("waiting for GitHub to report it ready", self.output)
-        self.assertEqual(len(self.sleeps), 1)
-
-    def test_a_closed_state_from_an_older_read_waits_and_lands(self):
-        self.status({"state": "CLOSED", "age": -1000}, {})
-        self.assertEqual(self.run_land(), 0, self.output)
-        self.assertEqual(self.merged()["sha"], self.remote_head())
-        self.assertIn("waiting for GitHub to report it open", self.output)
-        self.assertEqual(len(self.sleeps), 1)
-
-    def test_a_current_draft_read_is_still_refused(self):
-        self.status({"draft": True}, {})
-        self.assertEqual(self.run_land(), land.REFUSED)
-        self.assertIn("converted to draft", self.output)
-        self.assertIsNone(self.merged())
-
-    def test_status_failures_and_fallback_wait_on_the_shared_cadence(self):
-        self.retry_at = int(time.time()) + 50000
-        self.status({"fail": "gh-pr-status: GitHub is unavailable"},
-                    {"ci": None, "checks": [], "limitations": ["Single REST bootstrap read"]},
-                    {"ci": "PENDING", "retry_at": self.retry_at}, {})
-        clock = [time.time()]
-        with patch.object(land.time, "time", lambda: clock[0]), \
-                patch.object(land, "sleep", lambda seconds: (self.sleeps.append(seconds),
-                                                             clock.__setitem__(0, clock[0] + seconds))):
-            self.assertEqual(self.run_land("--timeout", "1000"), 0, self.output)
-        self.assertIn("GitHub is unavailable", self.output)
-        self.assertIn("checks unknown", self.output)
-        self.assertGreaterEqual(self.sleeps[0], land.REFRESH)  # No fetched_at: still the shared cadence.
-        self.assertGreaterEqual(clock[0], self.retry_at)  # retry_at was honoured.
-
-    def test_a_failed_refresh_never_decides_from_the_snapshot_it_kept(self):
-        head = "c" * 40
-        kept = {"data": {"snapshot": {"pull_request": {"state": "OPEN", "isDraft": False, "headRefOid": head,
-                                                       "mergeable": "MERGEABLE"},
-                                      "checks_state": "SUCCESS", "checks": []},
-                         "fetched_at": 1_000, "stale": True, "retry_at": 1_000_000_000,
-                         "error": "GitHub GraphQL rate limit exceeded"}}
-        verdict, detail = land.assess(kept, head, since=2_000)
-        self.assertEqual(verdict, "wait")
-        self.assertIn("GitHub GraphQL rate limit exceeded", detail)
-        for snapshot in ({"checks_state": "FAILURE"}, {"pull_request": {**kept["data"]["snapshot"]["pull_request"],
-                                                                         "state": "CLOSED"}}):
-            changed = {"data": {**kept["data"], "snapshot": {**kept["data"]["snapshot"], **snapshot}}}
-            self.assertEqual(land.assess(changed, head, since=0)[0], "wait")
-        # A successful read that is past its refresh interval is no fresher.
-        aged = {"data": {**kept["data"], "error": None}}
-        self.assertEqual(land.assess(aged, head, since=0)[0], "wait")
-
-    def test_checks_rerun_on_the_same_head_after_a_failed_refresh_are_read_before_landing(self):
-        # The kept snapshot was green; the checks were rerun on the same head
-        # and failed while status reads were paused.
-        now = 1_800_000_000
-        retry_at = now + 900
-        self.enterContext(patch.dict(os.environ, {"FAKE_STATUS_NOW": str(now)}))
-        self.enterContext(patch.object(land.time, "time", lambda: now))
-        self.status({"age": -3_600, "error": "GitHub GraphQL rate limit exceeded", "retry_at": retry_at},
-                    {"ci": "FAILURE", "checks": [{"__typename": "CheckRun", "name": "contracts",
-                                                  "status": "COMPLETED", "conclusion": "FAILURE"}]})
-        self.assertEqual(self.run_land(), land.CI_FAILED, self.output)
-        self.assertIsNone(self.merged())
-        self.assertIn("status refresh failed (GitHub GraphQL rate limit exceeded)", self.output)
-        self.assertEqual(self.sleeps, [retry_at - now + 1])  # The advertised retry time was honoured.
-
-    def test_dry_run_does_not_report_a_kept_snapshot_as_its_verdict(self):
-        self.status({"age": -3_600, "error": "GitHub GraphQL rate limit exceeded",
-                     "ci": "FAILURE", "checks": [{"__typename": "CheckRun", "name": "contracts",
-                                                  "status": "COMPLETED", "conclusion": "FAILURE"}]})
-        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
-        self.assertIn("status refresh failed", self.output)
-
-    def test_timeout_reports_why_it_was_still_waiting(self):
-        self.status({"fail": "gh-pr-status: GitHub is unavailable"})
-        clock = iter(range(0, 100000, 1000))
-        with patch.object(land.time, "time", lambda: next(clock)):
-            self.assertEqual(self.run_land("--timeout", "1"), land.TIMED_OUT)
-        self.assertIn("GitHub is unavailable", self.output.splitlines()[-1])
-
-    def test_a_status_read_lagging_behind_its_own_push_waits(self):
-        old = self.remote_head()
-        self.advance_main("unrelated.txt", "x\n")
-        self.status({"head": old, "age": 5}, {})
-        self.assertEqual(self.run_land("--update"), 0, self.output)
-        self.assertEqual(self.merged()["sha"], self.remote_head())
-        self.assertNotEqual(self.remote_head(), old)
-
-    def test_a_conflict_from_an_older_read_does_not_resync(self):
-        head = self.remote_head()
-        self.advance_main("unrelated.txt", "x\n")
-        self.status({"mergeable": "CONFLICTING", "age": -1000}, {})
-        self.assertEqual(self.run_land(), 0, self.output)
-        self.assertEqual(self.merged()["sha"], head)
-        self.assertEqual(len(self.sleeps), 1)  # Its green checks were not trusted either.
-
-    def test_dry_run_reports_the_status_the_landing_would_have(self):
-        self.status({"ci": "FAILURE", "checks": [{"__typename": "CheckRun", "name": "contracts",
-                                                  "status": "COMPLETED", "conclusion": "FAILURE"}]})
-        self.assertEqual(self.run_land("--dry-run"), land.CI_FAILED)
-        self.assertIsNone(self.merged())
-
     def test_dry_run_of_an_update_github_needs_reports_the_push(self):
         self.advance_main("unrelated.txt", "x\n")
         self.pr(mergeable_state="dirty")
-        self.status({"mergeable": "CONFLICTING"})
+        head = self.remote_head()
         self.assertEqual(self.run_land("--dry-run"), 0, self.output)
-        self.assertIn("would push it, then wait for CI", self.output)
-
-    def test_dry_run_does_not_trust_a_read_of_an_earlier_head(self):
-        self.status({"head": "a" * 40, "age": -100})
-        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("feature with main merged in", self.output)
+        self.assertEqual((self.remote_head(), self.merged()), (head, None))
 
     def test_github_refusing_the_merge_is_a_refusal(self):
         (self.root / "merge-error").write_text("gh: Pull Request is not mergeable (HTTP 405)")
         self.assertEqual(self.run_land(), land.REFUSED)
         self.assertIn("HTTP 405", self.output)
-
-    def test_a_report_that_still_lists_passing_checks_lands(self):
-        # An older gh-pr-status's REST fallback lists every check, passed or not.
-        self.status({"passed": None, "checks": [
-            {"__typename": "CheckRun", "name": "contracts", "status": "COMPLETED", "conclusion": "SUCCESS"},
-            {"__typename": "StatusContext", "context": "deploy", "state": "SUCCESS"}]})
-        self.assertEqual(self.run_land(), 0, self.output)
-
-    def test_aggregate_success_lands_past_the_hundred_listed_checks(self):
-        self.status({"complete": False})
-        self.assertEqual(self.run_land(), 0, self.output)
-
-    def test_ci_read_through_rest_while_graphql_is_limited_lands_on_green(self):
-        # The CLI's REST read knows CI but not the review decision, which
-        # land-pr does not use; only its aggregate decides.
-        rest = {"transport": "rest", "data_limitations": [
-            "Read through REST while GitHub GraphQL is rate limited; the review decision is unknown."]}
-        self.status({**rest, "ci": "PENDING", "complete": False}, {**rest, "ci": "SUCCESS"})
-        self.assertEqual(self.run_land(), 0, self.output)
-        self.assertEqual(len(self.sleeps), 1)
-        self.assertIn("landed #7", self.output)
 
     BASE_MOVED = "gh: Base branch was modified. Review and try the merge again. (HTTP 405)"
 
@@ -1208,13 +955,14 @@ class LandTests(unittest.TestCase):
                                          '[target.\'cfg(unix)\'.dependencies]\nids = { workspace = true }\n'
                                          '[target.\'cfg(windows)\'.dependencies]\nwin = { package = "cagents-os", '
                                          'path = "../os" }\n',
-            # Its build script runs scripts/cef-dist; the cef lane builds no root package.
+            # The cef lane builds no root package.
             "crates/browser/Cargo.toml": '[package]\nname = "cagents-browser"\n[dependencies]\n'
                                          'cef-dll-sys = { path = "../../vendor/cef-dll-sys" }\n',
             "vendor/cef-dll-sys/Cargo.toml": '[package]\nname = "cef-dll-sys"\n',
+            "vendor/cef-dll-sys/build.rs": 'let script = root.join("scripts/cef-dist");\n',
+            "src/probe.rs": 'include_str!("../scripts/fixture_home.py");\n',
             # Patched in under a registry crate, as vendor/libsqlite3-sys is under rusqlite.
             "vendor/libsqlite3-sys/Cargo.toml": '[package]\nname = "libsqlite3-sys"\n',
-            land.RUST_WORKFLOW: "        lane: [cli, editor]\n",
             "Cargo.lock": "version = 4\n" + "".join(
                 f'[[package]]\nname = "{name}"\nversion = "1.0.0"\n{source}dependencies = {json.dumps(needs)}\n'
                 for name, source, needs in [
@@ -1237,103 +985,7 @@ class LandTests(unittest.TestCase):
         self.commit(message)
         self.git(self.repo, "push", "-q", "origin", "feature")
 
-    def test_a_head_whose_lanes_ci_never_ran_is_refused_with_the_way_to_start_them(self):
-        self.sentinel(red=())
-        self.cargo_feature("crates/os/src/lib.rs", "src/lib.rs")
-        old = self.workflow_run("Script contracts")
-        self.runs([old])
-        for arguments in ([], ["--dry-run"]):
-            self.assertEqual(self.run_land(*arguments), land.REFUSED, self.output)
-            self.assertIn("CI has not run the cli", self.output)
-            self.assertIn("gh pr close 7 -R o/r && gh pr reopen 7 -R o/r", self.output)
-        self.assertIsNone(self.merged())
-        # The run that starts is waited for like any other.
-        self.runs([old, self.workflow_run("Rust", "queued", None, number=5)], [old, self.workflow_run("Rust", number=5)])
-        self.assertEqual(self.run_land(), 0, self.output)
-        self.assertIsNotNone(self.merged())
-
-    def test_a_job_that_did_not_run_its_lane_does_not_count(self):
-        # As when the head was planned against another base, or an older main.
-        self.sentinel(red=())
-        self.cargo_feature("src/lib.rs")
-        (self.root / "jobs.json").write_text(json.dumps({"1": ["editor"], "2": ["cli"], "3": ["cli"]}))
-        # Another workflow's jobs, and another pull request's, are not this one's.
-        self.runs([self.workflow_run("Rust"), self.workflow_run("Script contracts", number=2),
-                   self.workflow_run("Rust", number=3, branch="other")])
-        self.assertEqual(self.run_land(), land.REFUSED, self.output)
-        self.assertIn("CI has not run the cli lane this", self.output)
-
-    def test_the_lanes_needed_are_those_of_the_merge_with_main_now(self):
-        self.sentinel(red=())
-        self.cargo_feature("crates/dictate/src/main.rs")
-        (self.root / "jobs.json").write_text(json.dumps({"1": []}))
-        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
-        self.runs([self.workflow_run("Rust", "in_progress", None)], [self.workflow_run("Rust")])
-        with patch.object(land, "sleep", lambda _: self.main_needs_dictate()):
-            self.assertEqual(self.run_land(), land.REFUSED, self.output)
-        self.assertIn("CI has not run the cli", self.output)
-
-    def main_needs_dictate(self):
-        """Main's root package comes to depend on what the pull request changes."""
-        self.git(self.repo, "switch", "-q", "main")
-        (self.repo / "Cargo.toml").write_text((self.repo / "Cargo.toml").read_text().replace(
-            "[dependencies]\n", '[dependencies]\ndictate = { package = "cagents-dictate", path = "crates/dictate" }\n', 1))
-        self.commit("feat: dictate")
-        # Pushed without this checkout hearing of it, as another's landing is.
-        self.git(self.repo, "push", "-q", str(self.origin), "main")
-        self.git(self.repo, "update-ref", "refs/remotes/origin/main", "main^")
-        self.git(self.repo, "switch", "-q", "feature")
-
-    def test_a_workflow_whose_lanes_cannot_be_read_lands_nothing(self):
-        self.sentinel(red=())
-        self.cargo_feature("src/lib.rs")
-        (self.repo / land.RUST_WORKFLOW).write_text("        lane: cli\n")
-        self.commit("ci: change the lanes")
-        self.git(self.repo, "push", "-q", "origin", "feature")
-        self.assertEqual(self.run_land(), 1, self.output)
-        self.assertIn("cannot tell", self.output)
-
-    def test_the_lanes_covered_are_those_of_the_merged_workflow(self):
-        self.sentinel(red=())
-        self.cargo_feature("src/lib.rs")
-        self.runs([])
-        self.rust_workflow("editor")  # The pull request itself stops covering the other.
-        self.assertEqual(self.run_land(), land.REFUSED, self.output)
-        self.assertIn("CI has not run the editor lane this", self.output)
-        self.git(self.repo, "rm", "-q", land.RUST_WORKFLOW)
-        self.commit("ci: run no Rust")
-        self.git(self.repo, "push", "-q", "origin", "feature")
-        self.assertEqual(self.run_land(), 0, self.output)
-
-    def test_a_change_to_the_workflow_needs_every_lane_it_covers(self):
-        self.sentinel(red=())
-        self.cargo_feature("crates/dictate/src/main.rs")
-        self.rust_workflow("cli, editor", "# changed\n")
-        self.runs([])
-        self.assertEqual(self.run_land(), land.REFUSED, self.output)
-        self.assertIn("CI has not run the cli and editor lanes this", self.output)
-
-    def test_the_real_workflow_is_one_the_landing_can_read(self):
-        workflow = (ROOT / land.RUST_WORKFLOW).read_text()
-        self.assertEqual(land.RUST_LANES.findall(workflow), [", ".join(rust_ci.LANES)])
-        self.assertIn("    name: Rust ${{ matrix.lane }}\n", workflow)
-        for step in land.RUST_STEPS:
-            self.assertIn(f"      - name: {step}\n        if: steps.plan.outputs.needed == 'true'\n", workflow)
-
-    def rust_workflow(self, lanes, more=""):
-        """Have the pull request push a workflow that covers LANES."""
-        (self.repo / land.RUST_WORKFLOW).write_text(f"jobs:\n  lane:\n    strategy:\n        lane: [{lanes}]\n{more}")
-        self.commit("ci: change the lanes")
-        self.git(self.repo, "push", "-q", "origin", "feature")
-
-    def test_a_head_that_needs_no_covered_lane_lands_without_one(self):
-        self.sentinel(red=())
-        self.cargo_feature("crates/dictate/src/main.rs")
-        self.runs([self.workflow_run("Script contracts")])
-        self.assertEqual(self.run_land(), 0, self.output)
-        self.assertFalse([call for call in (self.root / "gh-calls").read_text().splitlines() if "/jobs?" in call])
-
-    def test_a_pr_into_a_lane_main_already_fails_is_refused_before_ci(self):
+    def test_a_pr_into_a_lane_main_already_fails_is_refused(self):
         self.sentinel(red=("host", "dictate"))
         # Reached through cagents-host's dependency on cagents-os, renamed.
         self.cargo_feature("crates/os/src/lib.rs")
@@ -1343,7 +995,6 @@ class LandTests(unittest.TestCase):
         self.assertIn("--allow-red-main", self.output)
         self.assertIsNone(self.merged())
         self.assertEqual(self.sentinel_reads(), [["-R", "o/r"]])
-        self.assertFalse((self.root / "status-calls").exists())
 
     def test_a_dry_run_reports_the_red_lane_refusal(self):
         self.sentinel(red=("host", "cli"))
@@ -1428,6 +1079,7 @@ class LandTests(unittest.TestCase):
     def test_files_rust_reads_outside_the_crates_touch_the_root_packages_lanes(self):
         # Test fixtures, scripts the tests run, packaging read by include_str!.
         self.cargo_feature("scripts/fixture_home.py")
+        self.assertEqual(self.touched(), self.root_lanes())
         for path in ["packaging/linux/app.desktop", "install.sh", "tests/fixtures/fake-agent.py", "README.md"]:
             with self.subTest(path=path):
                 self.git(self.repo, "reset", "-q", "--hard", "origin/main")
@@ -1444,7 +1096,14 @@ class LandTests(unittest.TestCase):
         self.git(self.repo, "reset", "-q", "--hard", "origin/main")
         (self.repo / "scripts/cef-dist").write_text("changed\n")
         self.commit("chore: change how CEF is prepared")
-        self.assertEqual(self.touched(), self.root_lanes() | {"cef"})
+        self.assertEqual(self.touched(), {"cef"})
+
+    def test_a_script_touches_the_lanes_only_of_the_rust_that_uses_it(self):
+        self.cargo_feature("scripts/release", "scripts/cargo-gate")
+        self.assertEqual(self.touched(), set())
+        (self.repo / "scripts/cargo-lane").write_text("changed\n")
+        self.commit("chore: change how every lane runs")
+        self.assertEqual(self.touched(), set(land.TEST_LANES))
 
     def test_workspace_defaults_inherit_as_cargo_does(self):
         self.cargo_feature()
@@ -1517,7 +1176,7 @@ class LandTests(unittest.TestCase):
 
     def test_landing_a_fix_leaves_the_sentinels_issue_for_its_pass_to_close(self):
         for title in ("Main test sentinel: test failure", "Main Rust build sentinel: compilation failure",
-                      "Main Rust build sentinel: watcher error"):
+                      "Main Rust build sentinel: watcher error", "Main Rust build sentinel: no release bundles"):
             with self.subTest(title=title):
                 self.issues(i12="A crash", i3839=title)
                 self.commit("fix: the lane\n\nIt closes: o/r#3839 and fixed #12.")
@@ -1544,14 +1203,87 @@ class LandTests(unittest.TestCase):
         self.assertIn("\nRepairs #3839", self.merged()["commit_message"])
         self.assertNotIn("Fixes", self.merged()["commit_message"])
 
-    def test_a_description_edited_while_ci_runs_is_reworded_before_the_merge(self):
+    def test_a_description_edited_meanwhile_is_reworded_before_the_merge(self):
         self.issues(i3839=land.sentinel.TEST_TITLE)
         self.pr(body="Fixes #3839")
-        self.status({"ci": "PENDING"}, {"ci": "SUCCESS"})
+        self.states("unknown")
         with patch.object(land, "sleep", lambda _: self.pr(body="Shots added.\n\nFixes #3839")
                           if not self.gh_calls("PATCH") else None):
             self.assertEqual(self.run_land(), 0, self.output)
         self.assertEqual(json.loads((self.root / "pr.json").read_text())["body"], "Shots added.\n\nRepairs #3839")
+
+    def several(self, state="open", **fields):
+        """GitHub's issue #12, which asks for two things after listing causes."""
+        self.issues(i12={"number": 12, "title": "Stray folders", "state": state, "body":
+                         "Git hides them:\r\n\r\n1. `shots/` is ignored\r\n2. empty folders are unlisted\r\n\r\n"
+                         "### Goal\r\n- Prune merged worktrees.\r\n- Stop tools creating `shots/`\r\n"
+                         "  at the root.\r\n", **fields})
+
+    def test_closing_an_issue_that_lists_things_needs_a_line_for_each(self):
+        self.several()
+        self.pr(body="Prunes worktrees.\n\nFixes #12")
+        for arguments in ((), ("--dry-run",)):
+            self.assertEqual(self.run_land(*arguments), land.REFUSED, self.output)
+            self.assertIn("## What #12 asked for", self.output)
+            self.assertIn("\n- Prune merged worktrees:\n- Stop tools creating `shots/`:\n", self.output)
+        self.assertIsNone(self.merged())
+        self.pr(body="Fixes #12\n\n## What #12 asked for\n\n- Prune merged worktrees: done, `tests/prune.py`\n"
+                     "- Stop tools creating `shots/`\n  at the root: **not done**, #13\n\n## Other\n- A plain list\n")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("#7 closes #12: Stray folders", self.output)
+
+    def test_a_line_without_an_outcome_or_anything_after_it_is_named(self):
+        def problem(*lines, heading="### #12"):
+            body = "\n".join((heading, *lines))
+            return land.landing_checks.missing_account(body, 12, "Two things", "- one\n- two")
+        for line in ("- One: done, `tests/x.py`", "* One — done: see the screenshot", "1. One - not done; #13 has it",
+                     "- One: **Done** (tests/x.py)", "- One: not done, because nobody needs it",
+                     "- One: done, ![after](https://x/y.webp)", "- One: not done, **#13**", "- One — **Done.** tests/x",
+                     "- **One:** **Done:** tests/x", "- [x] One: done, <https://x>", "- One: _done_ — tests/x", "- One: done, --dry-run refuses"):
+            with self.subTest(line=line):
+                self.assertIsNone(problem(line))
+        for line in ("- One", "- One: done", "- One: not done.", "- One: will be done later", "- Show done steps"):
+            with self.subTest(line=line):
+                self.assertIn(f"    {line}\n", problem("- Two: done, tests/y.py", line))
+                self.assertNotIn("Two:", problem("- Two: done, tests/y.py", line))
+        self.assertIn("has a list", problem("- One: done, x", heading="## Issue #123"))
+        self.assertIn("has a list", problem("- One: done, x", heading="```\n## #12"))
+        self.assertIn("has a list", problem("- One", "## Else", "- One: done, x"))
+        self.assertIn("No line under its heading", problem("- One (done, x)", "- Two: done"))
+        boxes = land.landing_checks.missing_account("", 12, "Two", "- a cause\n- b\n\n- [ ] One.\n- [x] Two")
+        self.assertTrue(boxes.endswith("asked for\n\n- a cause:\n- b:\n- One:\n- Two:\n"), boxes)
+        self.assertIsNone(land.landing_checks.missing_account(boxes.replace(":\n", ": done, x\n"), 12, "Two", "- a\n- b"))
+        # The lines it gives have to be completed.
+        self.assertIn("No line under its heading", problem("- one:", "- two:"))
+        self.assertNotIn("No line under", problem("- One: done, x", heading="## Tests"))
+
+    def test_an_account_may_be_grouped_and_stand_beside_other_sections_on_the_issue(self):
+        account = "## What #12 asked for\n### Tools\n- One: done, x\n### Docs\n- Two: {}\n## Else\n- a"
+        def problem(outcome):
+            body = f"## Paging (#12)\n- reads a page\n- keeps it\n{account.format(outcome)}"
+            return land.landing_checks.missing_account(body, 12, "Two things", "- one\n- " + "x" * 200)
+        self.assertIsNone(problem("not done, y"))
+        self.assertIn("    - Two: maybe\n", problem("maybe"))
+        self.assertNotIn("reads a page", problem("maybe"))
+        self.assertIn("    - Two: " + "x" * 102 + "...\n", problem("x" * 200))
+
+    def test_an_issue_that_asks_for_one_thing_needs_nothing_extra(self):
+        for body in (None, "It crashes. It should not.", "- Only one item", "```\n- a\n- b\n```",
+                     "- one\n  - its detail\n  - another\n\nThen\n\n- one more"):
+            with self.subTest(body=body):
+                self.several(body=body)
+                self.pr(body="Fixes #12")
+                self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_an_issue_the_pr_leaves_open_or_finds_closed_needs_no_account(self):
+        self.several()
+        self.pr(body="Part of #12")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.several(state="closed")
+        self.pr(body="Fixes #12")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.several(title="Main test sentinel: test failure")
+        self.assertEqual(self.run_land(), 0, self.output)
 
     def test_an_issue_that_is_not_the_sentinels_closes_as_written(self):
         self.issues(i12="Main test sentinel: test failure (follow-up)",
@@ -1589,44 +1321,6 @@ class LandTests(unittest.TestCase):
         self.assertEqual(closed("Code fences (```) stay open.\n\nFixes #12", "o/r"), [12])
         self.assertEqual(closed("```sh\nFixes #12\n```\nFixes #13\n~~~\nFixes #14", "o/r"), [13])
         self.assertEqual(closed("Fixes #12, closes GH-13 and #14; fixes #12", "o/r"), [12, 13])
-
-    def test_every_read_outside_a_crate_reaches_the_lanes_that_build_its_reader(self):
-        # The repository's own include!s, literal manifest-directory paths and
-        # build-script scripts, against EXTRA_READS.
-        packages, lock = land.workspace(ROOT, "HEAD")
-        reach = {lane: land.lane_reach(packages, lock, selection)
-                 for lane, selection in land.SENTINEL_LANES.items()}
-        directories = {package["directory"]: name for name, package in packages.items()}
-        sources = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z", "crates/*.rs", "vendor/*/build.rs"],
-                                 capture_output=True, text=True, check=True).stdout.split("\0")
-        reads = []
-        for source in filter(None, sources):
-            owner = max((directory for directory in directories if source.startswith(directory + "/")),
-                        key=len, default=None)
-            if owner is None:
-                continue
-            text = (ROOT / source).read_text(errors="replace")
-            # Compiled in, or run by a build script: wherever the package builds.
-            built = [os.path.normpath(os.path.join(os.path.dirname(source), path)) for path in
-                     re.findall(r'include(?:_str|_bytes)?!\(\s*"([^"]+)"', text)]
-            if source.endswith("build.rs"):
-                built += re.findall(r'join\("(scripts/[^"]+)"\)', text)
-            # Read from the manifest directory as its tests run: where they run.
-            # A join of a variable names no file; the root package covers those.
-            tested = [os.path.normpath(os.path.join(owner, relative.lstrip("/"), joined))
-                      for relative, joined in MANIFEST_PATH.findall(text) if joined or relative.strip("/./")]
-            reads += [(directories[owner], path, kind) for kind, paths in (("built", built), ("tested", tested))
-                      for path in paths if not path.startswith(owner + "/")]
-        self.assertTrue(any(path.startswith("build/") for _, path, _ in reads))
-        self.assertIn(("cagents-cli", "install.sh", "tested"), reads)
-        for reader, path, kind in reads:
-            if (reader, path) in UNTESTED_READS:
-                continue
-            for lane, reached in reach.items():
-                selected = reader in land.SENTINEL_LANES[lane]
-                if selected if kind == "tested" else reader in reached:
-                    with self.subTest(reader=reader, path=path, lane=lane):
-                        self.assertTrue(land.affected(packages, path) & reached)
 
     def test_a_vendored_crate_under_a_registry_crate_touches_its_lanes(self):
         self.cargo_feature("vendor/libsqlite3-sys/src/lib.rs")

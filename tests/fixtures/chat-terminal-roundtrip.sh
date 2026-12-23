@@ -17,7 +17,7 @@ read_pane() {
 }
 
 evidence drive wait 'Round trip' --timeout 30 >/dev/null
-evidence drive click 'Round trip' >/dev/null
+evidence drive click 'Open channel Round trip' >/dev/null
 evidence drive wait 'The conversation' --timeout 30 >/dev/null
 before=$(read_pane)
 [[ $before == chat\|?* ]]

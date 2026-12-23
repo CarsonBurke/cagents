@@ -45,8 +45,12 @@ impl Cagents {
                     }
                 };
                 if source.is_none() && !session.owns_codex_listener() {
+                    if session.launch.session_id.is_some() && self.ended_terminal(card).is_some() {
+                        return self.continue_ended_terminal(card, session);
+                    }
                     // Nothing is running, so there is nothing to take
-                    // over and no handoff to authorize: the same
+                    // over and no handoff to authorize, and no exact
+                    // conversation is known to have ended here: the same
                     // configuration opens a new conversation natively.
                     // Refusing here rejected the one case that needs no
                     // live process, which left a stopped agent terminal
@@ -57,12 +61,9 @@ impl Cagents {
                     // terminal converted in place: a conversion is only
                     // ever the exact handoff of one conversation, and
                     // saved state refuses any other. Nor does it take
-                    // the terminal's place, because the terminal still
-                    // relaunches the conversation it ran, which would
-                    // otherwise be lost in one click. That thread is
-                    // deliberately not joined, because joining an
-                    // existing thread means joining whichever process
-                    // holds it and no process holds this one.
+                    // the terminal's place, because the terminal may still
+                    // relaunch a conversation it ran, which would otherwise
+                    // be lost in one click.
                     let Some(recipe) =
                         crate::model::agent_recovery::fresh_recipe(&session.launch.recipe)
                     else {
@@ -650,7 +651,7 @@ impl Cagents {
             slash_invocation(&runtime.composer.text(), &runtime.snapshot),
             Some(SlashInvocation::Permissions)
         ) {
-            runtime.replace_draft(text_editor::Content::new());
+            runtime.finish_history_walk_after_send(&[]);
             runtime.error = None;
             let task = self.handle_chat_ui(Action::PermissionPicker(target, true));
             // Typed in the composer, so Escape returns there.
@@ -669,9 +670,11 @@ impl Cagents {
                 return Task::none();
             };
             // The command is spent once the picker answers it; a draft
-            // it leaves untouched gives its place to what is resumed.
+            // it leaves untouched gives its place to what is resumed. One
+            // set aside to recall the command comes back, and keeps its
+            // place.
             if let Some(runtime) = self.chat_runtime_mut(target) {
-                runtime.replace_draft(text_editor::Content::new());
+                runtime.finish_history_walk_after_send(&[]);
                 runtime.error = None;
             }
             self.resume_ui.replace = self.chat_draft_is_empty(target.card).then_some(target.card);
@@ -700,14 +703,12 @@ impl Cagents {
             let _ = runtime.present();
             let busy = runtime.turn_under_way();
             let continued = self.update_resume_continued(target.card);
-            return Task::batch([
-                continued,
-                if busy {
-                    Task::none()
-                } else {
-                    self.dispatch_queued(target)
-                },
-            ]);
+            let dispatched = if busy {
+                Task::none()
+            } else {
+                self.dispatch_queued(target)
+            };
+            return Task::batch([continued, dispatched, self.follow_sent_message(target)]);
         }
         let unavailable = match mode {
             PromptMode::Steer if !runtime.snapshot.capabilities.steer => {
@@ -738,16 +739,39 @@ impl Cagents {
             }
         };
         let continued = self.update_resume_continued(target.card);
-        let sent = self
-            .enqueue_chat_command(target, command, Carrying::Draft, None, LatestReader::Follow)
-            .unwrap_or_else(|| {
-                self.decline_send(
-                    target,
-                    SendRefusal::CommandNotAdmitted,
-                    "The conversation could not take this message. Send the draft again.",
-                )
-            });
+        let sent = match self.enqueue_chat_command(
+            target,
+            command,
+            Carrying::Draft,
+            None,
+            LatestReader::Follow,
+        ) {
+            Some(sent) => Task::batch([sent, self.follow_sent_message(target)]),
+            None => self.decline_send(
+                target,
+                SendRefusal::CommandNotAdmitted,
+                "The conversation could not take this message. Send the draft again.",
+            ),
+        };
         Task::batch([continued, sent])
+    }
+
+    /// Takes the reader to the end of the conversation, where the message
+    /// they just sent and its answer appear. What arrives without their
+    /// asking leaves them where they are reading.
+    pub(super) fn follow_sent_message(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        if runtime.selected_subagent.is_some() {
+            // The message is in the main transcript: it waits there for the
+            // reader's return, and the subagent's keeps their place.
+            runtime
+                .scroll_memory
+                .request_edge(None, scroll::Edge::Latest);
+            return Task::none();
+        }
+        self.handle_chat_action(Action::Latest(target))
     }
 
     pub(super) fn handle_chat_handoff_finished(

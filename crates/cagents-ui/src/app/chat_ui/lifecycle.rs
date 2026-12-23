@@ -271,8 +271,8 @@ impl Cagents {
         let id = runtime.session.id;
         let directory = runtime.session.launch.recipe.working_directory.clone();
         let account = self.default_account_for_directory(provider, &directory);
-        let automatic = self.automatic_accounts_for_directory(provider, &directory);
-        let mut session = match fresh_chat_session(provider, id, directory, &account, automatic) {
+        let movable = self.project_leaves_account(provider, &directory);
+        let mut session = match fresh_chat_session(provider, id, directory, &account, movable) {
             Ok(session) => session,
             Err(error) => {
                 tracing::debug!(%card, %error, "kept a draft on a missing provider");
@@ -280,7 +280,8 @@ impl Cagents {
             }
         };
         self.start_in_remembered_permission_mode(&mut session);
-        let snapshot = self.chat_draft_snapshot(provider);
+        let snapshot = self.chat_draft_snapshot(provider, &session.launch.recipe);
+        let unlisted = self.unlisted_preference(provider, &snapshot);
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
@@ -291,6 +292,7 @@ impl Cagents {
             "moved an untouched draft off a provider that isn't installed"
         );
         runtime.snapshot = Arc::new(snapshot);
+        runtime.unlisted_preference = unlisted;
         runtime.set_session(session.clone());
         runtime.model_picker = None;
         runtime.close_account_picker();
@@ -1052,13 +1054,13 @@ impl Cagents {
         working_directory: PathBuf,
     ) -> Result<chat::Session, String> {
         let account = self.default_account_for_directory(provider, &working_directory);
-        let automatic = self.automatic_accounts_for_directory(provider, &working_directory);
+        let movable = self.project_leaves_account(provider, &working_directory);
         let mut session = fresh_chat_session(
             provider,
             TerminalId::new(),
             working_directory,
             &account,
-            automatic,
+            movable,
         )?;
         self.start_in_remembered_permission_mode(&mut session);
         Ok(session)
@@ -1145,6 +1147,21 @@ impl Cagents {
         if ephemeral {
             self.chat_ui.default_chats.insert(card_id);
         }
+        // A started conversation placed at a terminal is the one it ran, and
+        // takes its place as switching the running terminal would: with its
+        // inspector as the reader left it and the name an agent gave it.
+        let continued = beside.map(|(source, _)| source).filter(|source| {
+            !session.is_unstarted()
+                && self
+                    .card_state(*source)
+                    .is_some_and(|source| matches!(source.kind, CardKind::Terminal(_)))
+        });
+        if let Some(terminal) = continued {
+            self.pane_inspectors.inherit(terminal, card_id);
+            if let Some(name) = self.chrome_ui.agent_names.get(&terminal).cloned() {
+                self.chrome_ui.agent_names.insert(card_id, name);
+            }
+        }
         let save_title = user_title.is_some();
         let card = CardState {
             id: card_id,
@@ -1157,7 +1174,7 @@ impl Cagents {
                 beside
                     .and_then(|(source, _)| self.card_state(source))
                     .map_or(self.settings.default_column_fraction, |source| {
-                        if matches!(source.kind, CardKind::Chat(_)) {
+                        if matches!(source.kind, CardKind::Chat(_)) || continued.is_some() {
                             source.width_fraction
                         } else {
                             self.settings.default_column_fraction
@@ -1356,7 +1373,9 @@ impl Cagents {
         self.chat_ui.capacity_offers.remove(&card);
         self.chat_ui.blocked_starts.remove(&card);
         self.chat_ui.blocked_details.remove(&card);
-        let mut snapshot = self.chat_draft_snapshot(session.launch.provider);
+        let mut snapshot =
+            self.chat_draft_snapshot(session.launch.provider, &session.launch.recipe);
+        let unlisted = self.unlisted_preference(provider, &snapshot);
         // A reservation can arrive before the peer's started descriptor.
         // Hold the previous choice through that gap without applying it to
         // an unstarted descriptor with a different identity.
@@ -1391,6 +1410,7 @@ impl Cagents {
         );
         runtime.draft_model_chosen = model_chosen;
         runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
+        runtime.unlisted_preference = unlisted;
         self.restore_saved_draft(card, &mut runtime);
         // Nothing runs, so there is nothing for the lifecycle to hydrate or
         // hibernate: the card is whole as it stands.
@@ -2802,9 +2822,10 @@ impl Cagents {
                     Ok(session) => session,
                     Err(reason) => return Some(Cow::Owned(reason)),
                 };
-                // A stopped Codex terminal reattaches the listener it owns or
-                // opens a new conversation beside it; neither needs a view of
-                // a served thread.
+                // A stopped Codex terminal reattaches the listener it owns,
+                // continues its conversation in a new chat or, where it names
+                // none, opens an empty one beside it; none of these needs a
+                // view of a served thread.
                 if session.launch.provider == Provider::Codex
                     && terminal.continuity.live_proof().is_some()
                     && !codex_cli_view(terminal, &session)

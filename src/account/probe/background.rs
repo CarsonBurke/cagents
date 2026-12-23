@@ -25,6 +25,7 @@ pub(super) fn prepare(
     cache: &Cache,
     program: PathBuf,
     key: Option<String>,
+    ran: Option<String>,
     now: u64,
 ) -> Prepared {
     let Some(key) = key else {
@@ -46,6 +47,7 @@ pub(super) fn prepare(
             key: Some(key),
             lock: Some(lock),
             fingerprint: None,
+            ran,
         },
         _ => Prepared::Done(Outcome::Busy),
     }
@@ -57,9 +59,7 @@ pub(super) fn publishable(
     snapshot: &UsageSnapshot,
     quota: Option<&AntigravityProbe>,
 ) -> bool {
-    if snapshot.status == UsageStatus::Unavailable
-        || snapshot.detail.as_deref() == Some("Reset availability could not be refreshed")
-    {
+    if snapshot.status == UsageStatus::Unavailable || snapshot.unread_resets().is_some() {
         return false;
     }
     if snapshot.status == UsageStatus::NeedsLogin {

@@ -2181,6 +2181,35 @@ fn editor_client() -> Result<crate::control::ControlClient, String> {
     )
 }
 
+/// Why a worktree review or deletion gave no answer.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeDeletionError {
+    /// The daemon's own refusal, worded for the person deleting.
+    Refused(String),
+    /// The daemon could not be reached, so nothing was asked.
+    Unreachable(String),
+    /// The answer was lost, so a deletion may have gone ahead.
+    Unanswered(String),
+}
+
+/// Reviews or deletes a worktree of the computer this window shows. `None`
+/// from a daemon that predates [`crate::worktree_deletion`].
+#[cfg(feature = "ui")]
+pub fn request_worktree_deletion(
+    request: crate::worktree_deletion::Request,
+) -> Result<Option<crate::worktree_deletion::Reply>, WorktreeDeletionError> {
+    editor_client()
+        .map_err(WorktreeDeletionError::Unreachable)?
+        .worktree_deletion(request)
+        .map_err(|error| match error {
+            crate::control::ControlError::Remote { message, .. } => {
+                WorktreeDeletionError::Refused(message)
+            }
+            error => WorktreeDeletionError::Unanswered(error.to_string()),
+        })
+}
+
 /// Asks the selected device whether its worktree `name` under `root` can be
 /// removed without changing anything. Daemons that support bound confirmation
 /// return the inspected checkout and Git registration identity; older daemons
@@ -2844,6 +2873,11 @@ pub struct AccountSnapshot {
         crate::agent::Provider,
         crate::account::cache::CatalogObservation,
     >,
+    /// The list each account's own CLI gave, by cache key. An older device
+    /// sends none, and its provider's list stands in.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub account_catalogs:
+        std::collections::BTreeMap<String, crate::account::cache::CatalogObservation>,
     pub installed: std::collections::BTreeMap<crate::agent::Provider, bool>,
     /// Device accounts whose settings grant bypass for new Antigravity chats.
     /// An older device leaves this empty, so its unnamed drafts ask.
@@ -2943,6 +2977,10 @@ pub fn accounts(release_admission: impl FnOnce()) -> Result<Reply, String> {
         catalogs: cache
             .as_ref()
             .map(|cache| cache.catalog_observations(now))
+            .unwrap_or_default(),
+        account_catalogs: cache
+            .as_ref()
+            .map(|cache| cache.account_catalogs(now))
             .unwrap_or_default(),
         installed,
         antigravity_bypass_accounts: Default::default(),
@@ -3089,7 +3127,24 @@ fn probe_account(
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let outcome = runtime.block_on(crate::account::probe::run(account, cache, force));
+    let outcome = runtime.block_on(async {
+        use crate::account::probe::{self, Outcome};
+        let mut outcome = probe::run(account.clone(), cache.clone(), force).await;
+        if force {
+            return outcome;
+        }
+        // A device window reads the account's models this way too, and they
+        // go out of date separately from the figures.
+        if let Ok(listed) = probe::read_models(account.clone(), cache.clone()).await {
+            if matches!(outcome, Outcome::Busy) {
+                outcome = probe::run(account, cache, force).await;
+            }
+            if let Outcome::Answered { catalog, .. } = &mut outcome {
+                *catalog = Some(listed);
+            }
+        }
+        outcome
+    });
     serde_json::to_value(outcome)
         .map(Reply::AccountProbe)
         .map_err(|error| error.to_string())

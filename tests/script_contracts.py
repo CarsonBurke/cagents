@@ -5,6 +5,7 @@ here executes another repository suite, Cargo or the network.
 """
 
 import contextlib
+import io
 import json
 import os
 import re
@@ -200,65 +201,82 @@ class RepositoryManifest(unittest.TestCase):
         self.assertEqual([suite.name for job in contracts.JOBS for suite in job.suites
                           if suite.name not in durations], [])
 
-    def test_the_workflow_tests_the_revision_it_was_defined_in(self):
-        # A pull request's workflow comes from its merge result. Checking out
-        # the head instead ran newer suite lists against older sources.
-        workflow = (ROOT / ".github/workflows/script-contracts.yml").read_text()
-        self.assertFalse(re.search(r"^\s*ref:", workflow, re.MULTILINE),
-                         "every job must check out the event's own revision")
-        for invocation in ("scripts/script-contracts verify", "scripts/script-contracts plan",
-                           "scripts/script-contracts run"):
-            self.assertTrue(invocation in workflow, f"the workflow must call {invocation}")
+    def workflow(self, path):
+        """The workflow's text, and its steps by name or by what each uses."""
+        text = (ROOT / path).read_text()
+        steps = re.split(r"^      - ", text[text.index("    steps:\n"):], flags=re.MULTILINE)[1:]
+        return text, {re.match(r"(?:name|uses): (.*?)(?: # .*)?$", step, re.MULTILINE)[1]: step for step in steps}
 
-    def steps(self):
-        """The workflow's steps, each as its lines, by name or by what it uses."""
-        workflow = (ROOT / ".github/workflows/script-contracts.yml").read_text()
-        steps = re.split(r"^      - ", workflow[workflow.index("    steps:\n"):], flags=re.MULTILINE)[1:]
-        return {re.match(r"(?:name|uses): (.*)", step)[1]: step for step in steps}, workflow
+    def test_the_workflows_test_the_revision_they_were_defined_in(self):
+        for name in contracts.WORKFLOWS:
+            text, _ = self.workflow(name)
+            with self.subTest(workflow=name):
+                self.assertFalse(re.search(r"^\s*ref:", text, re.MULTILINE),
+                                 "every job must check out the event's own revision")
+                self.assertIn("on:\n  push:\n    branches:\n      - main\n\n", text, "only main runs them, and every suite")
 
-    def test_the_workflow_runs_every_planned_job(self):
-        steps, workflow = self.steps()
-        # Each job plans alike and takes its own part, so the matrix must list as many as a plan may have.
-        self.assertIn(f"        job: {list(range(1, contracts.MAX_JOBS + 1))}\n", workflow)
-        self.assertIn('scripts/script-contracts plan --event "$GITHUB_EVENT_NAME" --job "${{ matrix.job }}"',
-                      steps["Plan this job"])
-        run = steps["Run this job's suites"]
-        self.assertIn('scripts/script-contracts run --units "$UNITS"', run)
-        self.assertIn("UNITS: ${{ steps.plan.outputs.units }}", run)
+    def test_the_workflows_run_every_planned_job(self):
+        first, more = map(self.workflow, contracts.WORKFLOWS)
+        # Each job plans alike and takes its own part, so together they must have as many as a plan may.
+        self.assertIn("    name: Script contracts 1\n", first[0])
+        self.assertIn("    name: Script contracts ${{ matrix.job }}\n", more[0])
+        self.assertIn(f"        job: {list(range(2, contracts.MAX_JOBS + 1))}\n", more[0])
+        for (_, steps), number in ((first, "1"), (more, '"${{ matrix.job }}"')):
+            self.assertIn(f'scripts/script-contracts plan --job {number}',
+                          steps["Plan this job"])
+            run = steps["Run this job's suites"]
+            self.assertIn('scripts/script-contracts run --units "$UNITS"', run)
+            self.assertIn("UNITS: ${{ steps.plan.outputs.units }}", run)
+
+    def conditions(self, steps):
+        found = {name: re.search(r"^        if: (.*)$", step, re.MULTILINE) for name, step in steps.items()}
+        return {name: condition[1] for name, condition in found.items() if condition}
 
     def test_a_job_skips_its_suites_only_when_the_plan_gave_it_none(self):
-        steps, _ = self.steps()
-        conditions = {name: re.search(r"^        if: (.*)$", step, re.MULTILINE) for name, step in steps.items()}
-        conditions = {name: found and found[1] for name, found in conditions.items()}
-        self.assertEqual(conditions.pop("Run this job's suites"),
-                         "${{ !cancelled() && steps.setup.outcome == 'success' && steps.plan.outputs.units != '[]' }}")
-        self.assertEqual(conditions.pop("./.github/actions/script-contracts-setup"),
-                         "matrix.job == 1 || steps.plan.outputs.units != '[]'")
-        always = [name for name, condition in conditions.items() if condition is None]
-        self.assertEqual([name.split(" # ")[0] for name in always],
-                         ["Check out the tested revision", "Plan this job", "Verify the source remains unchanged"])
-        # What remains are the source checks and the planner's own suite, which the
-        # selection could skip. The first job, which every plan has, makes them.
-        self.assertEqual({condition for name, condition in conditions.items() if name not in always}, {"matrix.job == 1"})
-        self.assertIn("python3 -I -B tests/script_contracts.py", steps["Test the suite planner"])
+        planned = "steps.plan.outputs.units != '[]'"
+        (_, first), (_, more) = map(self.workflow, contracts.WORKFLOWS)
+        # Suites run even after a source check failed; every source check runs on every event.
+        self.assertEqual(self.conditions(first),
+                         {"Run this job's suites": f"${{{{ !cancelled() && steps.setup.outcome == 'success' && {planned} }}}}"})
+        self.assertEqual(self.conditions(more),
+                         {"./.github/actions/script-contracts-setup": planned, "Run this job's suites": planned})
         for fixture in contracts.SOURCE_FIXTURES:
-            self.assertTrue(any(f"{fixture} -v" in step for step in steps.values()), fixture)
+            self.assertTrue(any(f"{fixture} -v" in step for step in first.values()), fixture)
 
-    def test_a_rust_only_change_runs_the_suites_that_read_rust(self):
-        def selected(*changed):
-            jobs, _ = contracts.select(contracts.JOBS, list(changed))
-            return {suite.name for job in jobs for suite in job.suites}
+    def selected(self, *changed):
+        jobs, _ = contracts.select(contracts.JOBS, list(changed))
+        return {suite.name for job in jobs for suite in job.suites}
 
-        fixture = selected("crates/cagents-fixture-workspace/src/lib.rs")
-        self.assertTrue({"provider credential guard", "fixture workspace generator"} <= fixture)
-        self.assertNotIn("cli-only library tests", fixture)
-        self.assertIn("cli-only library tests", selected("src/modules.rs"))
-        crates = selected("crates/cagents-ui/src/app.rs")
-        self.assertIn("provider credential guard", crates)
-        self.assertNotIn("cli-only library tests", crates)
-        self.assertNotIn("native evidence", crates)
-        self.assertEqual(selected("docs/installation.md"), {"macOS installer publication"})
-        self.assertEqual(selected("docs/development.md", "README.md"), set())
+    def test_a_change_runs_the_suites_that_read_it(self):
+        fixture = self.selected("crates/cagents-fixture-workspace/src/lib.rs")
+        text = {"provider credential guard", "lane reads", "scripts Rust uses"}
+        self.assertEqual(fixture, {*text, "fixture workspace generator", "cli-only library tests"})
+        self.assertIn("cli-only library tests", self.selected("src/modules.rs"))
+        self.assertEqual(self.selected("crates/cagents-ui/src/app.rs"), text)
+        self.assertEqual(self.selected("docs/installation.md"), {"macOS installer publication"})
+        self.assertEqual(self.selected("docs/development.md", "README.md", "website/index.html"), set())
+        self.assertEqual(self.selected("tests/doctor.py"), {"doctor", "script loader", "provider credential guard"})
+        self.assertIn("native evidence", self.selected("scripts/cargo-gate"))
+        self.assertNotIn("native evidence", self.selected("scripts/publish-release"))
+
+    def test_a_change_to_what_runs_the_suites_runs_them_all(self):
+        everything = {suite.name for job in contracts.JOBS for suite in job.suites}
+        for path in (contracts.RUNNER[0], ".github/workflows/script-contracts.yml",
+                     ".github/actions/script-contracts-setup/action.yml", "scripts/new-tool"):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected(path), everything)
+        # No suite runs these, and only ones that scan scripts are selected.
+        for path in contracts.UNTESTED:
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file())
+                self.assertFalse(any(contracts.declares(suite, path) for job in contracts.JOBS for suite in job.suites))
+                self.assertLessEqual(self.selected(path), {"script loader", "provider credential guard", "scripts Rust uses",
+                                                           "pull request landing", "lane reads"})
+        # What the first job runs on every run, or only packs the plan, selects nothing itself.
+        for path in ("tests/protocol_contract.py", "scripts/script-contracts-durations.json"):
+            with self.subTest(path=path):
+                self.assertLessEqual(self.selected(path), {"script loader", "provider credential guard",
+                                                             "scripts Rust uses", "lane reads", "pull request landing"})
 
 
 class Verification(Tree):
@@ -666,6 +684,82 @@ class Running(Tree):
         self.assertEqual(self.calls(), [])
 
 
+class Reads(Tree):
+    """A suite that passes still fails when it read a checked-out file that it does not declare."""
+
+    def setUp(self):
+        super().setUp()
+        self.write("scripts/helper.py", "VALUE = 1\n")
+        self.write("scripts/tool", "#!/bin/sh\n. scripts/sourced\n")
+        self.write("scripts/sourced", "")
+        self.write("data/one.txt", "")
+        self.write("data/untracked.txt", "")
+        self.write("data/linked.txt", "")
+        self.write("notes.txt", "")
+        self.write("tests/reads.py", """\
+import os, pathlib, subprocess, sys, tempfile, unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import helper
+
+
+class Reads(unittest.TestCase):
+    def test_reads(self):
+        (ROOT / "data/one.txt").read_text()
+        (ROOT / "data/untracked.txt").read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            os.symlink(ROOT / "data/linked.txt", pathlib.Path(directory, "link"))
+            # Of another file's name, and opened by that when the tree is removed.
+            pathlib.Path(directory, "notes.txt").mkdir()
+
+    def test_runs(self):
+        subprocess.run(["sh", "scripts/tool"], cwd=os.fsencode(ROOT), check=True)
+        # Other files, of the same names.
+        subprocess.run(["sh", "-c", ":", "scripts/sourced"], cwd=ROOT, check=True)
+        subprocess.run(["git", "--git-dir", "/nonexistent", "add", "scripts/sourced"], capture_output=True)
+
+
+unittest.main()
+""")
+        git = ["git", "-C", str(self.root)]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "add", "scripts", "tests", "notes.txt", "data/one.txt", "data/linked.txt"], check=True)
+
+    def run_suite(self, suite, **options):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            status = contracts.run(self.root, jobs=(Job("job", (suite,)),), verbose=False, **options)
+        return status, output.getvalue()
+
+    def test_an_undeclared_import_read_or_run_script_fails_the_suite(self):
+        status, output = self.run_suite(Suite("reads", "tests/reads.py"), job_name="job")
+        self.assertEqual(status, contracts.UNDECLARED, output)
+        self.assertIn("OK\n", output)
+        # The script it runs reads another, which only that process sees.
+        self.assertIn("reads reads data/linked.txt, data/one.txt, scripts/helper.py, scripts/tool, which its entry", output)
+        self.assertNotIn("sourced", output)
+        self.assertNotIn("untracked", output)
+
+    def test_what_it_declares_scans_or_is_checked_elsewhere_passes(self):
+        for declared in ({"sources": ("scripts/helper.py", "scripts/tool", "data/one.txt", "data/linked.txt")},
+                         {"sources": ("scripts/tool",), "reads": ("scripts/*.py",), "scans": ("data/**",)},
+                         {"reads": ("scripts/*",), "unaffected_by": ("data/*",)}):
+            with self.subTest(declared=declared):
+                status, output = self.run_suite(Suite("reads", "tests/reads.py", **declared), job_name="job")
+                self.assertEqual(status, 0, output)
+
+    def test_a_shard_answers_for_its_own_reads(self):
+        suite = Suite("reads", "tests/reads.py", sources=("scripts/helper.py", "scripts/tool"))
+        durations = {"reads": shards(2)}
+        reading, running = (self.run_suite(suite, units=[["reads", unit]], durations=durations) for unit in ("1/2", "2/2"))
+        self.assertEqual((reading[0], running[0]), (contracts.UNDECLARED, 0), (reading, running))
+
+    def test_a_failing_suite_keeps_its_own_status(self):
+        self.write("tests/reads.py", "raise SystemExit(7)\n")
+        self.assertEqual(self.run_suite(Suite("reads", "tests/reads.py"), job_name="job")[0], 7)
+
+
 class Sharding(Tree):
     def ran(self):
         return (self.root / "ran.txt").read_text().splitlines()
@@ -729,19 +823,6 @@ class Sharding(Tree):
 
 
 class Selection(unittest.TestCase):
-    def test_only_rust_sources_and_markdown_narrow_the_run(self):
-        for path in ("src/lib.rs", "src/terminal/ipc.rs", "crates/cagents-ui/src/app.rs", "crates/x/build.rs",
-                     "tests/cli.rs", "tests/support/mod.rs", "examples/demo.rs", "vendor/iced-widget/build.rs", "vendor/a/src/b.rs",
-                     "README.md", "docs/development.md", "vendor/iced-wgpu/README.cagents.md"):
-            with self.subTest(path=path):
-                self.assertTrue(contracts.narrows(path))
-        for path in ("tests/fixtures/protocol.rs", "tests/fixtures/a/b.rs", "build.rs", "build/stated_version.rs",
-                     "src/lib.rs.orig", "src/data.json", "crates/x/Cargo.toml", "vendor/a/Cargo.toml",
-                     "Cargo.lock", "scripts/check-format", "tests/script_contracts.py", "tests/fixtures/notes.md",
-                     "docs/website.png", "srcx/lib.rs", "a/src/lib.rs", "README.md.orig"):
-            with self.subTest(path=path):
-                self.assertFalse(contracts.narrows(path))
-
     def test_globs_span_directories_only_with_a_double_star(self):
         pattern = contracts.glob_pattern
         self.assertTrue(pattern("src/*.rs").fullmatch("src/lib.rs"))
@@ -756,44 +837,61 @@ class Selection(unittest.TestCase):
 
     def jobs(self):
         return (
-            Job("evidence", (Suite("evidence", "tests/evidence.py", sources=("scripts/evidence",)),)),
+            Job("evidence", (Suite("evidence", "tests/evidence.py", sources=("scripts/evidence", "scripts/shared")),)),
             Job("tooling", (
-                Suite("scan", "tests/scan.py", sources=("scripts/scan",), reads=("src/**.rs", "crates/**.rs")),
+                Suite("scan", "tests/scan.py", sources=("scripts/scan",), reads=("src/**.rs", "crates/**.rs"),
+                      scans=("scripts/**",)),
                 Suite("record", "tests/record.py", sources=("src/persistence.rs",)),
                 Suite("vendor", "tests/vendor.py", sources=("vendor/hooks/build.rs",)),
-                Suite("other", "tests/other.py", sources=("scripts/other",)),
+                Suite("other", "tests/other.py", sources=("scripts/other", "scripts/shared")),
                 Suite("guide", "tests/guide.py", sources=("docs/guide.md",)),
             )),
         )
 
     def selected(self, changed):
-        jobs, reason = contracts.select(self.jobs(), changed)
+        jobs, reason = contracts.select(self.jobs(), changed, unselected=("tests/unscheduled.py",))
         return {job.name: [suite.name for suite in job.suites] for job in jobs}, reason
 
-    def test_every_suite_runs_unless_only_rust_sources_or_markdown_changed(self):
+    def test_every_suite_runs_when_nothing_says_what_a_change_affects(self):
         everything = {"evidence": ["evidence"], "tooling": ["scan", "record", "vendor", "other", "guide"]}
-        for changed, why in ((None, "no pull request change"), ([], "no path changed"),
-                             (["src/lib.rs", "scripts/other"], "scripts/other is neither"),
-                             (["src/lib.rs", "tests/fixtures/x.rs"], "tests/fixtures/x.rs is neither"),
-                             (["Cargo.lock"], "Cargo.lock is neither")):
+        for changed, why in ((None, "no change to select by"), ([], "no path changed"),
+                             (["src/lib.rs", "Cargo.lock"], "no suite declares Cargo.lock"),
+                             (["src/lib.rs", "tests/helper.py"], "no suite declares tests/helper.py"),
+                             # A scan of every script does not say which suite needs this one.
+                             (["scripts/other", "scripts/new"], "no suite declares scripts/new"),
+                             (["scripts/script-contracts"], "scripts/script-contracts runs the suites")):
             with self.subTest(changed=changed):
                 selected, reason = self.selected(changed)
                 self.assertEqual(selected, everything)
                 self.assertIn(why, reason)
 
-    def test_a_rust_only_change_runs_the_suites_that_test_or_read_a_changed_path(self):
+    def test_a_change_runs_the_suites_that_test_read_or_scan_a_changed_path(self):
         for changed, expected in (
             (["src/lib.rs"], {"tooling": ["scan"]}),
             (["src/persistence.rs"], {"tooling": ["scan", "record"]}),
             (["crates/ui/src/app.rs", "tests/cli.rs"], {"tooling": ["scan"]}),
             (["vendor/hooks/build.rs"], {"tooling": ["vendor"]}),
             (["docs/guide.md"], {"tooling": ["guide"]}),
-            (["tests/cli.rs", "vendor/other/src/lib.rs", "README.md"], {}),
+            (["scripts/other"], {"tooling": ["scan", "other"]}),
+            (["scripts/shared"], {"evidence": ["evidence"], "tooling": ["scan", "other"]}),
+            (["tests/evidence.py"], {"evidence": ["evidence"]}),
+            (["tests/unscheduled.py"], {}),
+            (["tests/cli.rs", "tests/fixtures/x.json", "vendor/other/Cargo.toml", "website/a.js", "README.md"], {}),
         ):
             with self.subTest(changed=changed):
                 selected, reason = self.selected(changed)
                 self.assertEqual(selected, expected)
-                self.assertIn("only Rust sources or Markdown changed", reason)
+                self.assertRegex(reason, rf"^{sum(map(len, expected.values()))} of 6 suites test or read ")
+
+    def test_an_edit_to_entries_alone_runs_those_and_what_reads_the_script(self):
+        jobs, reason = contracts.select(self.jobs(), ["scripts/script-contracts", "scripts/other"],
+                                        entries=frozenset({"guide"}))
+        self.assertEqual({job.name: [suite.name for suite in job.suites] for job in jobs},
+                         {"tooling": ["scan", "other", "guide"]})
+        self.assertIn("3 of 6 suites test or read one or have a new entry", reason)
+        for path in ("scripts/new", contracts.WORKFLOWS[0]):
+            jobs, _ = contracts.select(self.jobs(), ["scripts/script-contracts", path], entries=frozenset())
+            self.assertEqual(jobs, self.jobs())
 
     def test_a_selected_long_suite_keeps_every_shard_and_an_empty_selection_plans_no_unit(self):
         jobs = (Job("evidence", (Suite("evidence", "tests/evidence.py", reads=("src/**.rs",)),)),)
@@ -968,48 +1066,98 @@ class Changes(GitTree):
         self.change(repository, "main", {"scripts/tool": "changed on main"})
         return repository
 
-    def pull_request(self):
-        """The topic's merge result, as GitHub tests a pull request."""
-        repository = self.diverged()
-        self.git(repository, "merge", "-q", "--no-ff", "-m", "merge", "topic")
-        return repository
+    def test_only_edited_entries_count_when_nothing_else_in_the_script_changes(self):
+        repository = self.repository("entries")
+        text = '''"""A runner."""
+SHARED = ("scripts/a",)
+WORKERS = 5
+JOBS = (Job("group", (
+    Suite("one", "tests/one.py", sources=SHARED),
+    Suite("two", "tests/two.py", sources=("scripts/b",)),
+    Suite("three", "tests/three.py"),
+)),)
+SOURCE_FIXTURES = UNSCHEDULED = ()
+def run(): return WORKERS
+'''
+        base = self.change(repository, "root", {contracts.RUNNER[0]: text})
+        for edits, expected in (
+            ({'"tests/two.py"': '"tests/second.py"'}, {"two"}),
+            ({'("scripts/a",)': '("scripts/a", "scripts/c")'}, {"one"}),  # Named by an entry.
+            ({'    Suite("three", "tests/three.py"),\n': '    Suite("four", "tests/four.py"),  # New.\n'}, {"four"}),
+            ({'    Suite("three", "tests/three.py"),\n': ""}, set()),
+            ({'"tests/three.py"': '"tests/three.py", reads=("src/**",)', "def run()": "# Said.\ndef run()"}, {"three"}),
+            ({"WORKERS = 5": "WORKERS = 6"}, None),
+            ({'"tests/two.py"': '"tests/second.py"', "return WORKERS": "return 1"}, None),
+            ({'"tests/two.py"': '"tests/second.py"', '"scripts/b"': "WORKERS"}, None),
+            ({'"tests/two.py"': 'MISSING'}, None),
+            ({"JOBS = (": "JOBS = (("}, None),
+        ):
+            with self.subTest(edits=edits):
+                changed = text
+                for old, new in edits.items():
+                    self.assertIn(old, changed)
+                    changed = changed.replace(old, new, 1)
+                self.git(repository, "checkout", "-q", "-B", "topic", base)
+                self.change(repository, "edit", {contracts.RUNNER[0]: changed})
+                self.assertEqual(contracts.redeclared(repository, base), expected)
+        # A statement that binds a second name, which the code may use, is no declaration.
+        for binding in ("CODEX = WORKERS = 5", "CODEX = (WORKERS := 5)"):
+            with self.subTest(binding=binding):
+                aliased = text.replace("WORKERS = 5", binding).replace('("scripts/b",)', "(str(CODEX),)")
+                self.git(repository, "checkout", "-q", "-B", "topic", base)
+                before = self.change(repository, "alias", {contracts.RUNNER[0]: aliased})
+                self.change(repository, "edit", {contracts.RUNNER[0]: aliased.replace("5", "6")})
+                self.assertIsNone(contracts.redeclared(repository, before))
+        # A name that an entry shares with the code is code.
+        shared = text.replace('"scripts/b"', "WORKERS")
+        self.git(repository, "checkout", "-q", "-B", "topic", base)
+        before = self.change(repository, "share", {contracts.RUNNER[0]: shared})
+        self.change(repository, "edit", {contracts.RUNNER[0]: shared.replace("WORKERS = 5", "WORKERS = 6")})
+        self.assertIsNone(contracts.redeclared(repository, before))
+        self.assertIsNone(contracts.redeclared(repository, "no-such-revision"))
+        self.assertIsNone(contracts.redeclared(repository, None))
 
-    def test_a_pull_request_is_its_merge_result_against_the_base_parent(self):
-        repository = self.pull_request()
-        # The script main changed is not the pull request's; a rename is both paths.
-        self.assertEqual(contracts.changes(repository, "pull_request"), ["src/lib.rs", "src/new.rs", "src/old.rs"])
-        for event in ("push", "workflow_dispatch", None):
-            with self.subTest(event=event):
-                self.assertIsNone(contracts.changes(repository, event))
-
-    def test_a_pull_request_whose_change_git_cannot_say_is_refused(self):
-        # One of its jobs running everything while the rest narrowed would leave units that no job runs.
-        repository = self.repository("linear")
-        self.change(repository, "root", {"src/lib.rs": ""})
-        self.change(repository, "only", {"src/lib.rs": "changed"})
-        with self.assertRaisesRegex(contracts.ContractError, "two-parent merge result"):
-            contracts.changes(repository, "pull_request")
-        with unittest.mock.patch.object(contracts, "changed_paths", return_value=None), \
-                self.assertRaisesRegex(contracts.ContractError, "Git cannot say"):
-            contracts.changes(self.pull_request(), "pull_request")
+    def test_the_plan_command_runs_the_edited_entries_of_a_branch(self):
+        script, text = contracts.RUNNER[0], SCRIPT.read_text()
+        entry, imported = 'Suite("doctor", "tests/', "import argparse\n"
+        self.assertEqual((text.count(entry), text.count(imported)), (1, 1))
+        edited = text.replace(entry, entry + "moved/")
+        suites = {suite.name: suite for job in contracts.JOBS for suite in job.suites}
+        readers = {name for name, suite in suites.items() if contracts.affects(suite, script)}
+        self.assertNotIn("doctor", readers)
+        for change, topic, expected in (("entry", edited, readers | {"doctor"}),
+                                        ("code", edited + "EXTRA = 1\n", set(suites))):
+            repository = self.repository(change)
+            self.change(repository, "root", {script: text})
+            self.git(repository, "checkout", "-q", "-b", "topic")
+            self.change(repository, "topic", {script: topic})
+            # What main changed in the script meanwhile is not the branch's.
+            self.git(repository, "checkout", "-q", "main")
+            self.change(repository, "main", {script: text.replace(imported, imported + "MOVED = 1\n")})
+            self.git(repository, "checkout", "-q", "topic")
+            with self.subTest(change=change):
+                result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "--root", str(repository), "plan",
+                                         "--base", "main"], capture_output=True, text=True, check=True)
+                self.assertEqual({unit[0] for job in json.loads(result.stdout) for unit in job["units"]}, expected)
 
     def test_a_preview_compares_head_with_its_merge_base(self):
         repository = self.diverged()
         self.git(repository, "checkout", "-q", "topic")
-        self.assertEqual(contracts.changes(repository, base="main"), ["src/lib.rs", "src/new.rs", "src/old.rs"])
-        self.assertIsNone(contracts.changes(repository, base="no-such-revision"))
+        # The script main changed is not the topic's; a rename is both paths.
+        self.assertEqual(contracts.changed_paths(repository, "main", merge_base=True), ["src/lib.rs", "src/new.rs", "src/old.rs"])
+        self.assertIsNone(contracts.changed_paths(repository, "no-such-revision", merge_base=True))
 
     def test_the_plan_command_reports_its_selection(self):
         repository = self.diverged()
         self.git(repository, "checkout", "-q", "topic")
-        # The real manifest over a repository it does not describe: a Rust-only change selects
-        # the suites that read src/**.rs; every one plans for a change it cannot narrow.
+        # The real manifest over a repository it does not describe: a change to Rust selects
+        # the suites that read src/**.rs; without a change to select by, every one is planned.
         result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "--root", str(repository), "plan",
                                  "--base", "main"], capture_output=True, text=True, check=True)
         names = {unit[0] for entry in json.loads(result.stdout) for unit in entry["units"]}
         self.assertIn("provider credential guard", names)
         self.assertNotIn("doctor", names)
-        self.assertRegex(result.stderr, r"^Selected \d+ suites: only Rust sources or Markdown changed \(3 paths\)")
+        self.assertRegex(result.stderr, r"^Selected (\d+) suites: \1 of \d+ suites test or read one \(3 changed paths\)")
         whole = contracts.plan()
         command = [sys.executable, "-I", "-B", str(SCRIPT), "--root", str(repository), "plan"]
         result = subprocess.run(command, capture_output=True, text=True, check=True)
@@ -1025,19 +1173,6 @@ class Changes(GitTree):
 
 
 class ProtocolBase(GitTree):
-
-    def test_a_pull_request_compares_its_merge_result_with_the_base_parent(self):
-        repository = self.repository("merge")
-        self.commit(repository, "root")
-        self.git(repository, "checkout", "-q", "-b", "topic")
-        self.commit(repository, "topic")
-        self.git(repository, "checkout", "-q", "main")
-        base = self.commit(repository, "main")
-        self.git(repository, "merge", "-q", "--no-ff", "-m", "merge", "topic")
-        self.assertEqual(contracts.protocol_base(repository, "pull_request"), base)
-        self.git(repository, "checkout", "-q", "topic")
-        with self.assertRaisesRegex(contracts.ContractError, "two-parent merge result"):
-            contracts.protocol_base(repository, "pull_request")
 
     def test_a_push_requires_a_full_nonzero_object_name(self):
         repository = self.repository("push")

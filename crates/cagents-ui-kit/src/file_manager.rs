@@ -29,11 +29,15 @@ pub async fn reveal(path: &Path) -> Result<RevealOutcome, String> {
     reveal_with(path, show_item, open_folder).await
 }
 
-/// Reveals a validated transcript file in the system file manager after
+/// Hands a validated transcript file to the system file manager after
 /// rechecking its descriptor receipt immediately before activation.
+///
+/// Returns once the desktop has taken it, which it does at once or not at
+/// all. What becomes of it can take as long as a person does to choose an
+/// application, so that is the [`Handoff`]'s to tell.
 pub async fn reveal_transcript(
     transcript: cagents::transcript_location::ValidatedTranscript,
-) -> Result<(), cagents::transcript_location::Unavailable> {
+) -> Result<Handoff, cagents::transcript_location::Unavailable> {
     use std::time::Duration;
 
     use cagents::transcript_location::Unavailable;
@@ -47,25 +51,112 @@ pub async fn reveal_transcript(
     .map_err(|_| Unavailable::DesktopUnavailable)?
 }
 
+/// A folder the desktop has taken to show.
+pub struct Handoff(Settling);
+
+type Settling = std::pin::Pin<
+    Box<dyn Future<Output = Result<(), cagents::transcript_location::Unavailable>> + Send>,
+>;
+
+impl Handoff {
+    /// Waits for the desktop to say what became of the folder. That has no
+    /// time limit, since an open application chooser is not a failure, but it
+    /// ends when the desktop service that took the folder goes away. Dropping
+    /// it withdraws a chooser that is still open.
+    pub async fn settled(self) -> Result<(), cagents::transcript_location::Unavailable> {
+        self.0.await
+    }
+}
+
+#[cfg(target_os = "linux")]
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+
 /// The portal receives the validated descriptor itself, so the folder it
 /// opens is the one this check approved, whatever the path names by then.
 #[cfg(target_os = "linux")]
 async fn show_validated_file_in_file_manager(
     file: &std::fs::File,
-) -> Result<(), cagents::transcript_location::Unavailable> {
-    use cagents::transcript_location::Unavailable;
-
-    let request = ashpd::desktop::open_uri::OpenDirectoryRequest::default()
-        .send(file)
+) -> Result<Handoff, cagents::transcript_location::Unavailable> {
+    hand_to_portal(file)
         .await
-        .map_err(|_| Unavailable::DesktopUnavailable)?;
-    match request.response() {
-        // Without a file manager to show the folder, the portal asks which
-        // application should open it. Closing that is the person's answer,
-        // not an unavailable desktop.
-        Err(error) if dismissed(&error) => Ok(()),
-        result => result.map_err(|_| Unavailable::DesktopUnavailable),
-    }
+        .map_err(|_| cagents::transcript_location::Unavailable::DesktopUnavailable)
+}
+
+/// Asks the portal to show the folder of `file`. It replies to the call once
+/// it has taken the request, and signals its outcome later. `ashpd` waits for
+/// both together, which can't tell a chooser left open from a portal that
+/// never answered.
+#[cfg(target_os = "linux")]
+async fn hand_to_portal(file: &std::fs::File) -> zbus::Result<Handoff> {
+    use std::collections::HashMap;
+
+    use cagents::transcript_location::Unavailable;
+    use cosmic::iced::futures::StreamExt;
+    use zbus::zvariant::{Fd, OwnedObjectPath, OwnedValue, Value};
+
+    const DESKTOP: &str = "/org/freedesktop/portal/desktop";
+    let connection = zbus::Connection::session().await?;
+    let sender = connection
+        .unique_name()
+        .ok_or_else(|| zbus::Error::Failure("the session bus gave no name".into()))?
+        .trim_start_matches(':')
+        .replace('.', "_");
+    let token = format!("cagents_{}", uuid::Uuid::new_v4().simple());
+    // The outcome can follow the reply at once, so listen for it first, at the
+    // path the portal derives from this connection and token.
+    let mut outcomes = zbus::Proxy::new(
+        &connection,
+        PORTAL,
+        format!("{DESKTOP}/request/{sender}/{token}"),
+        "org.freedesktop.portal.Request",
+    )
+    .await?
+    .receive_signal("Response")
+    .await?;
+    let mut owners = zbus::fdo::DBusProxy::new(&connection)
+        .await?
+        .receive_name_owner_changed_with_args(&[(0, PORTAL)])
+        .await?;
+    let options = HashMap::from([("handle_token", Value::from(token))]);
+    zbus::Proxy::new(
+        &connection,
+        PORTAL,
+        DESKTOP,
+        "org.freedesktop.portal.OpenURI",
+    )
+    .await?
+    .call::<_, _, OwnedObjectPath>("OpenDirectory", &("", Fd::from(file), options))
+    .await?;
+    // Requests go with the process that took them, even when another takes
+    // its name. The call itself may have started the portal, which had no
+    // owner before that.
+    let portal_left = async move {
+        while let Some(change) = owners.next().await {
+            if change.args().is_ok_and(|args| args.old_owner().is_some()) {
+                return;
+            }
+        }
+    };
+    Ok(Handoff(Box::pin(async move {
+        let outcome = tokio::select! {
+            biased;
+            outcome = outcomes.next() => outcome,
+            () = portal_left => None,
+        };
+        let code = outcome.and_then(|outcome| {
+            let body = outcome.body();
+            body.deserialize::<(u32, HashMap<String, OwnedValue>)>()
+                .ok()
+                .map(|(code, _)| code)
+        });
+        match code {
+            // Without a file manager to show the folder, the portal asks which
+            // application should open it. Closing that, a 1, is the person's
+            // answer, not a failure.
+            Some(0 | 1) => Ok(()),
+            _ => Err(Unavailable::DesktopUnavailable),
+        }
+    })))
 }
 
 /// Whether the portal answered that the person closed its application chooser.
@@ -93,7 +184,7 @@ fn dismissed(error: &ashpd::Error) -> bool {
 #[cfg(target_os = "macos")]
 async fn show_validated_file_in_file_manager(
     file: &std::fs::File,
-) -> Result<(), cagents::transcript_location::Unavailable> {
+) -> Result<Handoff, cagents::transcript_location::Unavailable> {
     use cagents::transcript_location::Unavailable;
 
     let path = cagents::descriptor::path_of(file).map_err(|_| Unavailable::DesktopUnavailable)?;
@@ -109,7 +200,8 @@ async fn show_validated_file_in_file_manager(
         .await
         .map_err(|_| Unavailable::DesktopUnavailable)?;
     if status.success() {
-        Ok(())
+        // Finder has already shown it.
+        Ok(Handoff(Box::pin(std::future::ready(Ok(())))))
     } else {
         Err(Unavailable::DesktopUnavailable)
     }
@@ -118,7 +210,7 @@ async fn show_validated_file_in_file_manager(
 #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
 async fn show_validated_file_in_file_manager(
     _file: &std::fs::File,
-) -> Result<(), cagents::transcript_location::Unavailable> {
+) -> Result<Handoff, cagents::transcript_location::Unavailable> {
     Err(cagents::transcript_location::Unavailable::DesktopUnavailable)
 }
 
@@ -680,6 +772,141 @@ async fn run_opener(mut opener: tokio::process::Command) -> Result<(), OpenFailu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stands in for the desktop portal. It takes a folder and leaves its
+    /// chooser open, saying which request that is.
+    #[cfg(target_os = "linux")]
+    struct Portal {
+        taken: tokio::sync::mpsc::UnboundedSender<(u64, zbus::zvariant::OwnedObjectPath)>,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[zbus::interface(name = "org.freedesktop.portal.OpenURI", crate = "ashpd::zbus")]
+    impl Portal {
+        async fn open_directory(
+            &self,
+            _parent: &str,
+            file: zbus::zvariant::OwnedFd,
+            options: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+        ) -> zbus::zvariant::OwnedObjectPath {
+            use std::os::unix::fs::MetadataExt;
+
+            let file = std::fs::File::from(std::os::fd::OwnedFd::from(file));
+            let sender = header.sender().unwrap().trim_start_matches(':');
+            let token = <&str>::try_from(&options["handle_token"]).unwrap();
+            let request = zbus::zvariant::OwnedObjectPath::try_from(format!(
+                "/org/freedesktop/portal/desktop/request/{}/{token}",
+                sender.replace('.', "_"),
+            ))
+            .unwrap();
+            self.taken
+                .send((file.metadata().unwrap().ino(), request.clone()))
+                .unwrap();
+            request
+        }
+    }
+
+    /// Runs `body` on a session bus of its own, with a portal on it and what
+    /// that takes.
+    #[cfg(target_os = "linux")]
+    fn with_portal<Body: Future<Output = ()>>(
+        case: &str,
+        body: impl FnOnce(
+            zbus::Connection,
+            tokio::sync::mpsc::UnboundedReceiver<(u64, zbus::zvariant::OwnedObjectPath)>,
+        ) -> Body,
+    ) {
+        let case = format!("{}::{case}", module_path!());
+        if cagents::test_fixture::private_session_bus_case(&case, &[]) {
+            return;
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (taken, requests) = tokio::sync::mpsc::unbounded_channel();
+                let portal = zbus::connection::Builder::session()
+                    .unwrap()
+                    .name(PORTAL)
+                    .unwrap()
+                    .serve_at("/org/freedesktop/portal/desktop", Portal { taken })
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap();
+                body(portal, requests).await;
+            });
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn is_settled(settled: &mut (impl Future + Unpin)) -> bool {
+        tokio::time::timeout(std::time::Duration::from_millis(50), settled)
+            .await
+            .is_ok()
+    }
+
+    /// The folder is handed over while its chooser is still open, however long
+    /// that stays so, and only a chooser that failed is a failure.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_is_handed_over_before_its_chooser_is_answered() {
+        use cagents::transcript_location::Unavailable;
+        use std::os::unix::fs::MetadataExt;
+
+        with_portal(
+            "a_folder_is_handed_over_before_its_chooser_is_answered",
+            async |portal, mut requests| {
+                for (code, outcome) in [
+                    (0_u32, Ok(())),
+                    (1, Ok(())),
+                    (2, Err(Unavailable::DesktopUnavailable)),
+                ] {
+                    let file = tempfile::tempfile().unwrap();
+                    let handoff = show_validated_file_in_file_manager(&file).await.unwrap();
+                    let (taken, request) = requests.recv().await.unwrap();
+                    assert_eq!(taken, file.metadata().unwrap().ino());
+                    let mut settled = Box::pin(handoff.settled());
+                    assert!(!is_settled(&mut settled).await, "nobody has answered");
+                    let results = std::collections::HashMap::<&str, zbus::zvariant::Value>::new();
+                    portal
+                        .emit_signal(
+                            None::<&str>,
+                            &request,
+                            "org.freedesktop.portal.Request",
+                            "Response",
+                            &(code, results),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(settled.await, outcome, "the portal answered {code}");
+                }
+            },
+        );
+    }
+
+    /// A portal that goes away after taking the folder never answers, and
+    /// neither does the one that takes its place.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_portal_that_leaves_ends_the_wait() {
+        with_portal(
+            "a_portal_that_leaves_ends_the_wait",
+            async |portal, mut requests| {
+                let file = tempfile::tempfile().unwrap();
+                let handoff = show_validated_file_in_file_manager(&file).await.unwrap();
+                requests.recv().await.unwrap();
+                let mut settled = Box::pin(handoff.settled());
+                assert!(!is_settled(&mut settled).await, "nobody has answered");
+                portal.close().await.unwrap();
+                let unavailable = cagents::transcript_location::Unavailable::DesktopUnavailable;
+                assert_eq!(settled.await, Err(unavailable));
+                // With no portal left, the folder isn't taken at all.
+                assert!(show_validated_file_in_file_manager(&file).await.is_err());
+            },
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

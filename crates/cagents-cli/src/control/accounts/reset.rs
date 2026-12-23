@@ -44,14 +44,19 @@ pub(super) fn execute(
             ),
         ));
     }
-    let resets = &info
+    let usage = info
         .usage
         .as_ref()
-        .ok_or_else(|| AppError::new("account_reset", "Reset availability is unknown"))?
-        .resets;
+        .ok_or_else(|| AppError::new("account_reset", "Reset availability is unknown"))?;
     let now = i64::try_from(report.sampled_at / 1000).unwrap_or(i64::MAX);
-    let selection =
-        prepare_selection(resets, scope.as_deref(), reset_id.as_deref(), recovery, now)?;
+    let selection = prepare_selection(
+        &usage.resets,
+        scope.as_deref(),
+        reset_id.as_deref(),
+        recovery,
+        now,
+    )
+    .map_err(|error| unread_refusal(usage.resets_unread(), error))?;
     let hosted_agent = authority.token().is_some()
         && (cagents::device::is_remote()
             || !client.supports(cagents::terminal_ipc::capabilities::Capability::PersonStanding));
@@ -113,6 +118,23 @@ pub(super) fn execute(
             message: output.human,
             details: Some(output.data),
         })
+    }
+}
+
+/// Why no reset could be selected: where the check could not read them all,
+/// that comes before anything the reading seems to say of the one asked for.
+fn unread_refusal(unread: Option<&str>, error: AppError) -> AppError {
+    match unread {
+        Some(reason) => AppError::new(
+            "account_reset",
+            format!(
+                "This account's resets couldn't all be checked, so none was used. Try again \
+                 shortly. {}",
+                super::super::format::plain(reason)
+            )
+            .trim_end(),
+        ),
+        None => error,
     }
 }
 
@@ -275,6 +297,11 @@ fn names_scope(name: &str, scope: &ResetScope) -> bool {
 }
 
 fn scope_match(scope: &str, reset: &UsageReset) -> Option<ScopeMatch> {
+    // The name inventory prints, which counts the limits it leaves out, such
+    // as `Weekly + Fable + 2 more`. Two resets sharing it stay ambiguous.
+    if !reset.scopes.is_empty() && scope.trim().eq_ignore_ascii_case(&reset.short_label()) {
+        return Some(ScopeMatch::Exact);
+    }
     let names = scope
         .split('+')
         .map(str::trim)
@@ -482,9 +509,13 @@ fn output(request: &ConsumeRequest, shown: &str, outcome: &ConsumeOutcome) -> Co
         }
         let now_secs = i64::try_from(snapshot.observed_at / 1000).unwrap_or(i64::MAX);
         lines.extend(
-            cagents::account::resets::cli_inventory_lines(&snapshot.resets, now_secs)
-                .into_iter()
-                .map(|line| format!("  {line}")),
+            cagents::account::resets::inventory_lines(
+                &snapshot.resets,
+                snapshot.unread_resets().is_some(),
+                now_secs,
+            )
+            .into_iter()
+            .map(|line| format!("  {line}")),
         );
     } else {
         lines
@@ -1092,6 +1123,49 @@ mod tests {
     }
 
     #[test]
+    fn the_short_name_inventory_prints_selects_that_reset() {
+        let model = |name: &str| ResetScope::Model(name.into());
+        let narrow = grant("narrow", vec![ResetScope::AccountWeekly, model("Fable")], 1);
+        let mut scopes = narrow.scopes.clone();
+        scopes.extend([model("Cowork"), model("OAuth apps")]);
+        let wide = grant("wide", scopes.clone(), 1);
+        let select = |resets: &[UsageReset], scope: &str| {
+            prepare_selection(resets, Some(scope), None, false, 100)
+                .map(|selection| (selection.id, selection.scope))
+        };
+        let held = [narrow, wide];
+        assert_eq!(
+            select(&held, "weekly + fable + 2 more").unwrap(),
+            ("wide".into(), "Weekly + Cowork + Fable + OAuth apps".into()),
+            "the confirmation still names every limit"
+        );
+        assert_eq!(select(&held, "Weekly + Fable").unwrap().0, "narrow");
+        // Another reset of the same short name needs its full one.
+        scopes[2] = model("Design");
+        let [narrow, wide] = held;
+        let held = [narrow, wide, grant("other", scopes, 1)];
+        assert!(select(&held, "Weekly + Fable + 2 more").is_err());
+        assert!(select(&held, "Weekly + Fable + 3 more").is_err());
+    }
+
+    #[test]
+    fn a_selection_from_unread_resets_says_they_could_not_be_checked() {
+        let refusal = |unread| {
+            let error = prepare_selection(&[], Some("weekly"), None, false, 100)
+                .map_err(|error| unread_refusal(unread, error))
+                .err()
+                .unwrap();
+            error.message
+        };
+        assert_eq!(
+            refusal(Some("Claude did not answer in time")),
+            "This account's resets couldn't all be checked, so none was used. Try again \
+             shortly. Claude did not answer in time"
+        );
+        assert!(!refusal(None).contains("checked"));
+    }
+
+    #[test]
     fn info_and_reset_result_share_grouped_scope_first_inventory() {
         use cagents::account::{
             UsageSnapshot, UsageStatus,
@@ -1157,7 +1231,7 @@ mod tests {
             "{}",
             result.human
         );
-        let inventory = cagents::account::resets::cli_inventory_lines(&snapshot.resets, 100);
+        let inventory = cagents::account::resets::inventory_lines(&snapshot.resets, false, 100);
         assert_eq!(
             inventory.len(),
             3,
@@ -1176,9 +1250,18 @@ mod tests {
         assert!(
             inventory
                 .iter()
-                .any(|line| line.contains("1 Session + Weekly reset · not usable now"))
+                .any(|line| line == "1 Session + Weekly reset · not offered by the provider now")
         );
-        for line in inventory {
+        assert!(
+            info.contains(
+                "  1 Session + Weekly reset · can't be used now, the app's Accounts page says why"
+            ),
+            "account info carries no reason, so it says who does: {info}"
+        );
+        for line in inventory
+            .into_iter()
+            .filter(|line| !line.contains("not offered"))
+        {
             assert!(info.lines().any(|rendered| rendered == format!("  {line}")));
             assert!(
                 result
@@ -1189,6 +1272,26 @@ mod tests {
             assert!(!line.contains("available"));
             assert!(!line.contains("left"));
         }
+        let mut unread = snapshot.clone();
+        for reset in &mut unread.resets {
+            reset.usable = false;
+        }
+        unread.detail =
+            Some("Reset availability could not be refreshed: Claude did not answer in time".into());
+        let mut unread_report = report.clone();
+        unread_report.accounts[0].set_usage(unread, snapshot.observed_at);
+        let info = super::super::human(&unread_report, false, None, None, None);
+        assert!(
+            info.contains("  1 Session reset · couldn't be checked"),
+            "{info}"
+        );
+        assert!(
+            info.contains(
+                "  Resets couldn't be checked: Claude did not answer in time. Check again with \
+                 `cagents account info --account "
+            ),
+            "{info}"
+        );
         assert_eq!(
             result.data["result"]["snapshot"]["resets"]
                 .as_array()

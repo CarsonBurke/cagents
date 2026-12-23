@@ -718,90 +718,6 @@ fn the_full_attachment_refusal_wraps_clear_of_dismiss_in_a_narrow_row() {
     );
 }
 
-#[test]
-fn account_route_notice_view_exposes_details_toggle_and_wraps_cleanly_narrow() {
-    use crate::account::routing::ScoredWindow;
-    use crate::commands::RoutingReason;
-    use iced::advanced::{Layout, mouse};
-
-    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
-    assert!(runtime.account_route_notice_view().is_none());
-
-    runtime.account_route_notice = Some(super::AccountRouteNotice {
-        account_id: "codex/00000000-0000-4000-8000-000000000002"
-            .parse()
-            .unwrap(),
-        account_label: "firstname.lastname+team@long-corporate-domain.example.com".into(),
-        previous_label: Some("first@invalid".into()),
-        previous_blocked: false,
-        reason: RoutingReason::Capacity {
-            remaining_basis_points: 6000,
-            committed_basis_points: 0,
-            risk_basis_points: 100,
-            risk_window: ScoredWindow::Weekly,
-            safe: true,
-            reset_ms: None,
-        },
-        expanded: false,
-    });
-    let renderer = crate::app::tests::headless_renderer();
-
-    // Collapsed view at narrow width (360 px) with a long unbroken email keeps
-    // summary text clear of Details and Dismiss and exposes both controls.
-    let mut collapsed = runtime.account_route_notice_view().unwrap();
-    let (tree, node) = laid_out(&mut collapsed, &renderer, iced::Size::new(360.0, 800.0));
-    let surface = Layout::new(&node);
-    let collapsed_height = surface.bounds().height;
-    let accessible = collapsed
-        .as_widget()
-        .a11y_nodes(surface, &tree, mouse::Cursor::Unavailable);
-    let details_btn = button_bounds(&accessible, "Show routing details")
-        .expect("collapsed notice exposes Show routing details button");
-    let dismiss_btn = button_bounds(&accessible, "Dismiss routing notice")
-        .expect("collapsed notice exposes Dismiss routing notice button");
-    assert!(
-        details_btn.x1 <= dismiss_btn.x0 + 0.1,
-        "Details button stays clear of Dismiss at 360 px: details={details_btn:?}, dismiss={dismiss_btn:?}"
-    );
-    assert!(
-        dismiss_btn.x1 <= f64::from(surface.bounds().width) + 0.1,
-        "Dismiss stays inside 360 px surface: {dismiss_btn:?}"
-    );
-    let paragraph = text_paragraph(&tree).expect("summary paragraph");
-    assert!(
-        paragraph.min_bounds().width <= details_btn.x0 as f32,
-        "long unbroken email wraps clear of Details at 360 px: text_w={}, details_x0={}",
-        paragraph.min_bounds().width,
-        details_btn.x0
-    );
-    drop(collapsed);
-
-    // Expanded view grows vertically, shows details copy, flips toggle name,
-    // and keeps Hide details + Dismiss inside 360 px.
-    runtime.account_route_notice.as_mut().unwrap().expanded = true;
-    let mut expanded = runtime.account_route_notice_view().unwrap();
-    let (tree, node) = laid_out(&mut expanded, &renderer, iced::Size::new(360.0, 800.0));
-    let surface = Layout::new(&node);
-    assert!(
-        surface.bounds().height > collapsed_height + 10.0,
-        "expanded notice renders its detail paragraph below the header"
-    );
-    let accessible = expanded
-        .as_widget()
-        .a11y_nodes(surface, &tree, mouse::Cursor::Unavailable);
-    let hide_btn = button_bounds(&accessible, "Hide routing details")
-        .expect("expanded notice switches toggle label to Hide routing details");
-    let dismiss_btn = button_bounds(&accessible, "Dismiss routing notice")
-        .expect("expanded notice keeps Dismiss routing notice button");
-    assert!(hide_btn.x1 <= dismiss_btn.x0 + 0.1);
-    assert!(dismiss_btn.x1 <= f64::from(surface.bounds().width) + 0.1);
-    drop(expanded);
-
-    // A draft that has not yet connected must not render "Started on ..." yet.
-    runtime.connection = super::Connection::Draft;
-    assert!(runtime.account_route_notice_view().is_none());
-}
-
 /// A copy's refusal stays on its control's one line in a narrow pane, so it
 /// never draws over the text it was copying: it fades at its slot's end and
 /// the tooltip has all of it.
@@ -1098,6 +1014,7 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
             &answer_context,
             &request,
             &answers,
+            false,
             None,
             true,
             RequestSurface::Transcript,
@@ -1241,6 +1158,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         &answer_context,
         &request,
         &answers,
+        false,
         None,
         true,
         RequestSurface::Transcript,
@@ -1269,7 +1187,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         .collect();
     assert_eq!(names, [question, "plain"]);
 
-    // This view denies without a note, so it offers no box for one.
+    // A refusal can carry a note, whose box waits to be asked for.
     let approval = chat::Request {
         kind: chat::RequestKind::Approval,
         id: "run".into(),
@@ -1278,19 +1196,36 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         fields: vec![field(chat::DENIAL_NOTE, vec![], false)],
         actions: vec![choice("allow"), choice(chat::DENY)],
     };
-    let mut element = request_view(
-        target,
-        &answer_context,
-        &approval,
-        &answers,
-        None,
-        true,
-        RequestSurface::Transcript,
-        None,
-    );
-    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
-    let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
-    assert!(inputs.0.is_empty(), "{:?}", inputs.0);
+    for noting in [false, true] {
+        let mut element = request_view(
+            target,
+            &answer_context,
+            &approval,
+            &answers,
+            noting,
+            None,
+            true,
+            RequestSurface::Transcript,
+            None,
+        );
+        let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
+        let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
+        assert_eq!(inputs.0.len(), usize::from(noting), "{:?}", inputs.0);
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let buttons: Vec<_> = a11y_nodes(&nodes)
+            .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::Button)
+            .filter_map(|node| node.node().label())
+            .collect();
+        let expected = if noting {
+            ["Remove note", "deny", "allow"]
+        } else {
+            ["deny", "Deny with a note", "allow"]
+        };
+        assert_eq!(buttons, expected);
+    }
 }
 
 #[test]
@@ -1322,6 +1257,7 @@ fn pending_request_title_is_live_in_the_conversation_only() {
             &answer_context,
             &request,
             &answers,
+            false,
             None,
             false,
             surface,
@@ -7330,7 +7266,39 @@ fn fixture_accounts() -> ChatAccounts<'static> {
         gauge: None,
         choosable: true,
         choices: Default::default(),
+        held: None,
+        rerouted: None,
     }
+}
+
+/// A draft says why it won't start on the reader's default only while Send
+/// may choose its account: one that names a skill or a command starts on the
+/// account it shows, and a started chat has its account already.
+#[test]
+fn a_draft_says_why_it_leaves_the_default_while_send_may_choose() {
+    let (mut runtime, _handle) = furnished_runtime();
+    let accounts = ChatAccounts {
+        rerouted: Some("This account is out."),
+        ..fixture_accounts()
+    };
+    assert_eq!(runtime.rerouted(&accounts), None);
+
+    runtime.connection = Connection::Draft;
+    Arc::make_mut(&mut runtime.snapshot).skills = vec![chat::Skill {
+        name: "review".into(),
+        description: String::new(),
+        invocation: "/review".into(),
+    }];
+    for (draft, said) in [
+        ("", accounts.rerouted),
+        ("Fix the layout", accounts.rerouted),
+        ("/review the layout", None),
+        ("/resume layout", None),
+    ] {
+        runtime.replace_draft(text_editor::Content::with_text(draft));
+        assert_eq!(runtime.rerouted(&accounts), said, "{draft:?}");
+    }
+    assert_eq!(runtime.rerouted(&fixture_accounts()), None);
 }
 
 #[test]
@@ -7905,6 +7873,8 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 gauge: Some(&gauge),
                 choosable,
                 choices: Default::default(),
+                held: None,
+                rerouted: None,
             };
             let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
             let names = laid.footer_names.join(" | ");
@@ -11512,6 +11482,7 @@ fn image_handle_changes_invalidate_retained_turns_even_without_a_loading_frame()
             path: "/image.png".into(),
             description: "Image".into(),
             reference: None,
+            steered: false,
         },
         started_at: None,
         at: None,
@@ -12594,6 +12565,80 @@ fn a_grant_that_is_remembered_is_the_broadest_answer() {
             .collect::<Vec<_>>(),
         ["decision-3", "decision-0", "decision-1", "decision-2"]
     );
+}
+
+/// What an answer remembers is named on its button, whatever words the name
+/// holds, and written out beneath the answers, where a keyboard reaches it.
+#[test]
+fn what_an_approval_would_remember_is_named_and_written_out() {
+    let answer = |id: &str, label: &str, terms: &str| chat::Choice {
+        id: id.into(),
+        label: label.into(),
+        description: terms.into(),
+    };
+    let request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "codex".into(),
+        title: "Command approval".into(),
+        description: "npm run cancel-jobs".into(),
+        fields: vec![],
+        actions: vec![
+            answer("decision-0", "Allow once", ""),
+            answer(
+                "decision-1",
+                "Allow and remember npm run cancel-jobs",
+                "Remembers commands starting with: npm run cancel-jobs",
+            ),
+            answer(
+                "decision-2",
+                "Allow and remember deny.example.com",
+                "Remembers to allow network access to deny.example.com",
+            ),
+            answer(
+                "decision-3",
+                "Deny and remember every.example.com",
+                "Remembers to refuse network access to every.example.com",
+            ),
+            // One this version doesn't know is as broad as it may be.
+            answer("decision-4", "Accept for folder", "path: /srv"),
+        ],
+    };
+    assert_eq!(
+        ordered_answers(&request)
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "decision-3",
+            "decision-0",
+            "decision-1",
+            "decision-2",
+            "decision-4"
+        ]
+    );
+    let answers = Answers::new();
+    let answer_context = AnswerContext::fixture(TerminalId::new());
+    for surface in [RequestSurface::Transcript, RequestSurface::Permissions] {
+        let mut element = request_view(
+            Target {
+                card: CardId::new(),
+                generation: 1,
+            },
+            &answer_context,
+            &request,
+            &answers,
+            false,
+            None,
+            true,
+            surface,
+            None,
+        );
+        let said = super::super::test_support::texts(&mut element, iced::Size::new(520.0, 1000.0));
+        for choice in &request.actions[1..] {
+            let terms = format!("{}: {}", choice.label, choice.description);
+            assert!(said.contains(&terms), "{terms}: {said:?}");
+        }
+    }
 }
 
 /// A plan is approved by its primary answer, in the provider's order, with
@@ -15313,7 +15358,7 @@ fn a_send_now_under_way_says_how_it_stands() {
 
 /// What the queue draws at `width`: its height, and the names of what it
 /// shows and offers.
-fn queue_shown(runtime: &Runtime, width: f32) -> (f32, Vec<String>) {
+pub(in crate::app::chat_ui) fn queue_shown(runtime: &Runtime, width: f32) -> (f32, Vec<String>) {
     let renderer = crate::app::tests::headless_renderer();
     let mut element = runtime.queue_view(false, width).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 400.0));

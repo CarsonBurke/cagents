@@ -64,8 +64,7 @@ fn an_unlabeled_image_keeps_its_place_in_the_caption_list() {
             ItemContent::Image {
                 reference: None,
                 description,
-                path,
-            } if description.is_empty() && path.starts_with("data:image/")
+                path, .. } if description.is_empty() && path.starts_with("data:image/")
         ));
     });
 }
@@ -219,7 +218,7 @@ fn stored_images_past_the_list_go_by_path_and_keep_their_numbers() {
             restored[0]
         );
         assert!(restored.iter().any(|item| matches!(&item.content,
-            ItemContent::Image { path: shown, reference: Some(restored), description }
+            ItemContent::Image { path: shown, reference: Some(restored), description, .. }
                 if restored == reference
                     && description == &reference.label()
                     && std::path::Path::new(shown) == path)));
@@ -237,7 +236,7 @@ fn stored_images_past_the_list_go_by_path_and_keep_their_numbers() {
         let history = json!({"role":"user","id":"omp-forged","content":content});
         let restored = adapter.message_items(&history, "user");
         assert!(restored.iter().any(|item| matches!(&item.content,
-            ItemContent::Image { path: shown, reference: None, description }
+            ItemContent::Image { path: shown, reference: None, description, .. }
                 if shown.is_empty() && description.starts_with("Image 999999 is unavailable"))));
     });
 }
@@ -4039,6 +4038,60 @@ fn carried_prompt_failure_notifies_with_its_reason_after_a_successful_loop() {
     assert_eq!(content.preview, "Cost cap reached.");
     assert!(adapter.failed_prompt.is_none());
     assert!(adapter.loop_end.is_none());
+}
+
+/// A prompt that failed while its parent turn still ran, and the steps so far.
+fn failed_prompt_in_a_running_turn() -> (Omp, Step, Vec<Step>, String) {
+    let (mut adapter, _, prompt) = managed_test_prompt();
+    let request = text(&prompt.writes[0], "id").to_owned();
+    let steps = [
+        json!({"type":"response","id":request,"command":"prompt","success":true}),
+        json!({"type":"agent_start"}),
+        json!({"type":"agent_end","isTerminal":false,"yielded":true}),
+        json!({"type":"prompt_result","id":request,"status":"error",
+            "error":{"message":"Cost cap reached."}}),
+    ]
+    .map(|frame| adapter.receive(frame).unwrap());
+    assert!(adapter.failed_prompt.is_some());
+    (adapter, prompt, steps.into(), request)
+}
+
+#[test]
+fn stopping_the_turn_still_announces_its_failed_prompt() {
+    use crate::notifications::Kind;
+    let (mut adapter, prompt, mut steps, _) = failed_prompt_in_a_running_turn();
+    steps.push(stop_legacy_pause(&mut adapter));
+    assert!(!adapter.activity.is_busy());
+    assert!(adapter.failed_prompt.is_none());
+
+    let replay = replay_managed_steps(prompt, steps);
+    let [(evidence, content)] = replay.notices.as_slice() else {
+        panic!("expected one failure notice, got {:?}", replay.notices);
+    };
+    assert_eq!(evidence.kind, Kind::Failed);
+    assert_eq!(content.preview, "Cost cap reached.");
+    assert!(!replay.snapshot.parent_turn_active);
+}
+
+#[test]
+fn changing_conversations_still_announces_the_failed_prompt() {
+    use crate::notifications::Kind;
+    let (mut adapter, prompt, mut steps, request) = failed_prompt_in_a_running_turn();
+    let state = adapter.request("get_state");
+    steps.push(adapter.receive(state_reply(&state, "new")).unwrap());
+    assert!(adapter.failed_prompt.is_none());
+
+    let replay = replay_managed_steps(prompt, steps);
+    let [(evidence, content)] = replay.notices.as_slice() else {
+        panic!("expected one failure notice, got {:?}", replay.notices);
+    };
+    assert_eq!(evidence.kind, Kind::Failed);
+    assert_eq!(evidence.key, format!("omp-request:{request}"));
+    assert_eq!(content.preview, "Cost cap reached.");
+    // The failure stays with the conversation it happened in.
+    assert_eq!(replay.snapshot.session_id.as_deref(), Some("new"));
+    assert_eq!(replay.snapshot.error, None);
+    assert!(!replay.snapshot.parent_turn_active);
 }
 
 #[test]

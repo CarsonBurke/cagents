@@ -38,9 +38,11 @@ sealed interface ServerLine {
     data class WelcomeLine(val welcome: Welcome) : ServerLine
 
     /**
-     * An answer: [page] for a detail read, and for starting work what
-     * `work.options` offers ([start]), the worktree, channel and agent
-     * made, and the agent's [session] once the computer has one.
+     * An answer: [page] for a detail or a changed file, for starting work
+     * what `work.options` offers ([start]), the worktree, channel and agent
+     * made, and the agent's [session] once the computer has one, the
+     * [history] of a terminal, and for work in progress its [pullRequest] or
+     * its [changes].
      */
     data class Ok(
         val id: Long,
@@ -50,6 +52,9 @@ sealed interface ServerLine {
         val channel: String? = null,
         val agent: String? = null,
         val session: String? = null,
+        val history: TerminalHistory? = null,
+        val pullRequest: PullRequestPage? = null,
+        val changes: WorkChanges? = null,
     ) : ServerLine
 
     /** [id] is null for an error that answers no request. */
@@ -64,6 +69,7 @@ sealed interface Event {
     /** [projects] is null from a computer whose cagents predates them. */
     data class Sessions(val sessions: List<Session>, val projects: List<Project>? = null) : Event
     data class Notifications(val notices: List<Notice>) : Event
+    data class WorkUpdated(val work: Work) : Event
     data class TerminalScreenUpdated(val screen: TerminalScreen) : Event
     data class TerminalWatchEnded(val ending: TerminalEnded) : Event
     data class Conversation(val update: ConversationUpdate) : Event
@@ -93,6 +99,9 @@ fun decodeServerLine(line: String): ServerLine {
             channel = obj.string("channel"),
             agent = obj.string("agent"),
             session = obj.string("session"),
+            history = obj["history"]?.let { WireJson.decodeFromJsonElement<TerminalHistory>(it) },
+            pullRequest = obj["pull_request"]?.let { WireJson.decodeFromJsonElement<PullRequestPage>(it) },
+            changes = obj["changes"]?.let { WireJson.decodeFromJsonElement<WorkChanges>(it) },
         )
         "error" -> ServerLine.Error(
             id = obj.long("id"),
@@ -106,6 +115,7 @@ fun decodeServerLine(line: String): ServerLine {
 private fun decodeEvent(name: String?, data: JsonElement): Event = when (name) {
     "sessions" -> WireJson.decodeFromJsonElement<SessionList>(data).let { Event.Sessions(it.sessions, it.projects) }
     "notifications" -> Event.Notifications(WireJson.decodeFromJsonElement<NoticeList>(data).notices)
+    "work" -> Event.WorkUpdated(WireJson.decodeFromJsonElement(data))
     "conversation" -> Event.Conversation(WireJson.decodeFromJsonElement(data))
     "terminal_screen" -> Event.TerminalScreenUpdated(WireJson.decodeFromJsonElement(data))
     "terminal_ended" -> Event.TerminalWatchEnded(WireJson.decodeFromJsonElement(data))
@@ -198,6 +208,43 @@ sealed class Call(val op: String) {
     data object WatchNotifications : Call("notifications.watch")
     data object UnwatchNotifications : Call("notifications.unwatch")
 
+    data object WatchWork : Call("work.watch")
+    data object UnwatchWork : Call("work.unwatch")
+
+    /** Reads the pull request of the [WorkItem] [item] from GitHub. */
+    data class ReadPullRequest(val item: String) : Call("work.pull_request") {
+        override fun params() = buildJsonObject { put("item", item) }
+    }
+
+    /** Reads what the [WorkItem] [item] changes: the commits of [range], a [PullRequestPage.range], else what its branch has on the computer. */
+    data class ReadWorkChanges(val item: String, val range: String? = null) : Call("work.changes") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            range?.let { put("range", it) }
+        }
+    }
+
+    /**
+     * Reads one changed file's patch a page at a time: what the commits of
+     * [range], a [WorkChanges.range], change in it, or without one what is
+     * uncommitted. [path] and [from] are as the item's changes list the file.
+     */
+    data class ReadWorkFile(
+        val item: String,
+        val path: String,
+        val from: String? = null,
+        val range: String? = null,
+        val cursor: String? = null,
+    ) : Call("work.file") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            put("path", path)
+            from?.let { put("from", it) }
+            range?.let { put("range", it) }
+            cursor?.let { put("cursor", it) }
+        }
+    }
+
     data class AcknowledgeNotification(val id: String) : Call("notification.acknowledge") {
         override fun params() = buildJsonObject { put("id", id) }
     }
@@ -250,6 +297,15 @@ sealed class Call(val op: String) {
     data class UnwatchConversation(override val session: String) : OnSession("conversation.unwatch")
     data class WatchTerminal(override val session: String) : OnSession("terminal.watch")
     data class UnwatchTerminal(override val session: String) : OnSession("terminal.unwatch")
+
+    /** Reads the newest rows of the terminal the phone watches, its screen's included, or those [above] a page read before, as [TerminalHistory.above] names it. */
+    data class ReadTerminalHistory(override val session: String, val above: String? = null) : OnSession("terminal.history") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            above?.let { put("above", it) }
+        }
+    }
+
     data class RefreshReadCheckpoint(override val session: String) : OnSession("conversation.read_checkpoint")
     data class ReadConversation(override val session: String, val checkpoint: String) : OnSession("conversation.read") {
         override fun params(): JsonObject = buildJsonObject {
@@ -448,6 +504,8 @@ sealed class Call(val op: String) {
         val model: String? = null,
         /** The reasoning effort shown with [model]; absent is the provider's own default. */
         val reasoning: String? = null,
+        /** The account shown, by its ID; absent lets the computer pick it. */
+        val account: String? = null,
     ) : Call("session.start") {
         override fun params() = buildJsonObject {
             put("channel", channel)
@@ -456,6 +514,7 @@ sealed class Call(val op: String) {
             permissionMode?.let { put("permission_mode", it) }
             model?.let { put("model", it) }
             reasoning?.let { put("reasoning", it) }
+            account?.let { put("account", it) }
             put("prompt", prompt)
             put("idempotency_key", idempotencyKey)
         }

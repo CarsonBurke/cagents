@@ -999,6 +999,7 @@ pub(crate) struct HostLock {
     codex_listeners: super::chat::SharedCodexListenerRoots,
     upgrade_evidence: SharedUpgradeEvidence,
     peers: super::device_trust::SharedPeers,
+    phone_access: super::phone_access::SharedPhoneAccess,
     client_standing: SharedClientStanding,
     exited_queue_transfers: super::chat::queue_transfer::SharedTransfers,
     chat_inventory_transfers: super::chat::inventory::SharedTransfers,
@@ -1039,6 +1040,7 @@ impl HostLock {
         let codex_listeners = state.codex_listeners.clone();
         let upgrade_evidence = state.upgrade_evidence.clone();
         let peers = state.peers.clone();
+        let phone_access = state.phone_access.clone();
         let client_standing = state.client_standing.clone();
         let exited_queue_transfers = state.exited_queue_transfers.clone();
         let chat_inventory_transfers = state.chat_inventory_transfers.clone();
@@ -1077,6 +1079,7 @@ impl HostLock {
             codex_listeners,
             upgrade_evidence,
             peers,
+            phone_access,
             client_standing,
             exited_queue_transfers,
             chat_inventory_transfers,
@@ -1269,6 +1272,10 @@ impl HostLock {
 
     pub(in crate::host) fn peers(&self) -> &super::device_trust::SharedPeers {
         &self.peers
+    }
+
+    pub(in crate::host) fn phone_access(&self) -> &super::phone_access::SharedPhoneAccess {
+        &self.phone_access
     }
 
     pub(in crate::host) fn client_standing(&self) -> &SharedClientStanding {
@@ -1830,6 +1837,7 @@ pub(crate) struct HostState {
     pub(super) client_standing: SharedClientStanding,
     /// What linked computers' sessions hold on their connections.
     pub(super) peers: super::device_trust::SharedPeers,
+    phone_access: super::phone_access::SharedPhoneAccess,
     /// Lock-independent background service handles shared with [`HostLock`].
     pub(super) services: services::ServiceHandles,
     /// Recent parsed Codex transcripts shared by the daemon's request workers.
@@ -1899,6 +1907,10 @@ pub(crate) struct HostState {
     /// The exact source a handoff stopped and the execution that may resume it.
     pub(super) direct_chat_resumes: BTreeMap<TerminalId, super::chat::DirectResume>,
     pub(super) chat_spawning: BTreeMap<TerminalId, crate::chat::Session>,
+    /// The session taking over each conversation that is changing accounts.
+    /// The original stays in `chat_spawning` until the successor has taken
+    /// its place, though the move leaves the control gate in between.
+    pub(super) account_moves: BTreeMap<TerminalId, TerminalId>,
     /// Terminal handoffs may resolve a different transcript than the request named.
     pub(super) transcript_handoffs: usize,
     /// Resident releases fence an allocation without advertising a new owner.
@@ -2028,6 +2040,7 @@ impl HostState {
         if let (Some(work), Some(record)) = (self.services.work(), self.chats.get(&id)) {
             work.chat_added(id, record.session().launch.provider);
         }
+        super::unfinished::hosted(self, id);
         if let Some(titles) = self.services.channel_titles() {
             titles.offer(super::workspace::titles::Target::Chat(id));
         }
@@ -2075,6 +2088,7 @@ impl HostState {
             return false;
         }
         self.chat_spawning.remove(&source.id);
+        self.account_moves.remove(&source.id);
         if let Some(retirement) = self.retiring_providers.remove(&source.id) {
             retirement.finish();
             if let Some(courier) = self.services.mailbox() {
@@ -2157,6 +2171,7 @@ impl HostState {
             workspace_deferred_interaction: BTreeMap::new(),
             client_standing: SharedClientStanding::new(Arc::clone(&leaf_watch)),
             peers: Default::default(),
+            phone_access: Default::default(),
             services: services::ServiceHandles::default(),
             rollouts: Arc::default(),
             device_stats: Default::default(),
@@ -2193,6 +2208,7 @@ impl HostState {
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
             chat_spawning: BTreeMap::new(),
+            account_moves: BTreeMap::new(),
             transcript_handoffs: 0,
             chat_releases: BTreeSet::new(),
             chat_close_reservations: BTreeMap::new(),
@@ -2297,6 +2313,7 @@ impl HostState {
         self.forget_reopening_model(client_id);
         self.client_standing.disconnect(client_id);
         self.peers.disconnect(client_id);
+        self.phone_access.disconnect(client_id);
     }
 
     /// Installs the durable shared sidebar model.
@@ -2486,6 +2503,13 @@ impl HostState {
         self.exited_queue_archive
             .get()
             .forget_resident(record.execution_instance());
+        if self
+            .services
+            .unfinished()
+            .is_some_and(|unfinished| unfinished.removed(id))
+        {
+            self.watchers_state.notifications_changed();
+        }
         self.mobile_chat_ended(id);
         // Its lineage may have no live conversation left for its messages.
         if let Some(courier) = self.services.mailbox() {
@@ -2851,6 +2875,7 @@ impl HostState {
         self.forget_reopening_model(client_id);
         self.client_standing.disconnect(client_id);
         self.peers.disconnect(client_id);
+        self.phone_access.disconnect(client_id);
         handles
     }
 
@@ -4010,6 +4035,7 @@ impl HostState {
                 }
             };
         }
+        let mut confirmed = false;
         let (require_empty, expected_generation) = match operation {
             ShutdownOperation::Stop {
                 require_empty,
@@ -4041,6 +4067,7 @@ impl HostState {
                         current_count: count,
                     };
                 }
+                confirmed = true;
                 (false, Some(capability.inventory_generation))
             }
             ShutdownOperation::Preflight => return ShutdownOutcome::InvalidCapability,
@@ -4060,6 +4087,9 @@ impl HostState {
         }
         if retry {
             self.retry_failed_ordinary_exit_cleanup();
+        }
+        if confirmed && let Some(unfinished) = self.services.unfinished() {
+            unfinished.exit_confirmed();
         }
         self.begin_shutdown();
         ShutdownOutcome::Accepted {
@@ -4084,6 +4114,9 @@ impl HostState {
 
     fn begin_shutdown(&mut self) {
         self.lifecycle.set_shutting_down(true);
+        if let Some(unfinished) = self.services.unfinished() {
+            unfinished.exiting();
+        }
         self.claude_settings.clear();
         self.shutdown_signal.send_replace(());
         self.mail_posted.notify();

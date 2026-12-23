@@ -1263,6 +1263,23 @@ impl ControlClient {
         self.accepted(ClientRequest::RegisterMobileBridge(endpoints))
     }
 
+    /// Reads or changes which phones the person allowed, or asks what this
+    /// connection's phone may do. `None` when the daemon is from before it
+    /// kept that.
+    pub fn phone_access(
+        &mut self,
+        request: crate::mobile::access::Request,
+    ) -> Result<Option<crate::mobile::access::Reply>, ControlError> {
+        self.request_named(request)
+    }
+
+    /// Waits for as long as the daemon keeps this connection open.
+    pub fn wait_until_closed(mut self) {
+        if self.stream.set_read_timeout(None).is_ok() {
+            while self.read_envelope().is_ok() {}
+        }
+    }
+
     pub fn watch_mobile_bridges(&mut self) -> Result<(), ControlError> {
         self.watch_mobile(crate::terminal::ipc::MobileWatch::BridgePresence)
     }

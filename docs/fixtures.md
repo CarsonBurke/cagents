@@ -31,7 +31,9 @@ person.
 | A saved Claude conversation the reader steered, to resume | [`tests/fixtures/claude-steered-history.py`](../tests/fixtures/claude-steered-history.py)` PROJECT`, run in a session's fixture with `scripts/native-evidence env python3 ...`; the steer is saved as Claude Code saves one, as an attachment rather than a message |
 | A long saved chat for paging backward and forward | [`tests/fixtures/claude-long-history.py`](../tests/fixtures/claude-long-history.py)` PROJECT`, run through `scripts/native-evidence env python3 ...`; 260 numbered exchanges exceed the retained history window |
 | Many agents at once: eight Claude chats streaming for ten minutes, three side by side | [`tests/fixtures/streaming-chats-scene.sh`](performance.md#many-streaming-chats); its header lists its commands |
+| Answered Claude exchanges folding under their Worked for line, with a background helper that is still working, Find inside a fold, or a long conversation going on below a reader who has scrolled back: the helper finishing, and messages arriving after a turn they steered, with what moved on screen printed | [`tests/fixtures/worked-fold-scene.sh`](../tests/fixtures/worked-fold-scene.sh)` [reading]`; in a remote `pair`, a steps file containing `CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/worked-fold-scene.sh" reading`. Its header lists its shots |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
+| New Codex chats choosing between two accounts, or leaving a default whose allowance is spent (`SPENT_DEFAULT=1`) | [`tests/fixtures/account-route-scene.sh`](../tests/fixtures/account-route-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | Real Codex app-server ownership, saved-history loading or socket behaviour | [An isolated real executable](#a-real-codex-in-the-fixture), selected by `native-evidence start SIDE --codex-executable /absolute/path/to/codex` |
 | The status bar's phone popover: paired phones, a connected phone, Tailscale up or down, no SSH server | [The phone host marker](#phone-connection-states), `home/.cagents-fixture-mobile-host`, and the fixture HOME's own `.ssh/authorized_keys` |
 | A daemon still restoring after an update, or holding its restore for recovery | [The startup recovery marker](#an-update-restore-in-progress-or-held), `home/.cagents-fixture-startup-recovery` |
@@ -171,25 +173,41 @@ Claude Code records them:
 | #41 Key the response cache by locale, **Created**, worktree `fix/cache-key` | edited it, committed, pushed and ran `gh pr create`, then left a test uncommitted | open; checks build passed, lint failed, test running |
 | #38 Bound the retry budget, **Pushed**, worktree `feat/retry-budget` | edited it, committed and pushed its branch | open, approved, every check passed |
 | #44 Count cache misses per locale, **Pushed**, worktree `feat/cache-metrics` | edited it, committed and pushed its branch | merged after `main` was merged into it on GitHub, so its head there is not the worktree's commit; the worktree is shown on its row |
-| #35 Drop the legacy cache flag, **Updated** | `gh pr merge 35` | merged |
+| #35 Drop the legacy cache flag, **Updated** | `gh pr merge 35` | merged; the project never fetched it |
 | `docs/locale-notes`, a worktree with no pull request | edited `docs/locales.md`, uncommitted | |
 | #47 Page the archive by number, **Edited**, worktree `pr-47-rework` | read it with `gh pr view 47`, added a worktree on a new local branch `pr-47-rework` from its head, edited and committed there without pushing | open, octocat's; its head is the worktree's parent, so the row marks commits not pushed to it |
 | #12 and #29, **Mentioned** | named by URL and by `#29` in prose | merged; closed |
+
+All but the mentioned ones can be reviewed: pressing one's row opens it in a
+pull request pane, with its files from the forge and its commits fetched by
+Git. The project's remote is still github.com, but its Git transfers go to
+`fixture-app.git`, a repository beside the project, through a `url.*.insteadOf`
+in the project's own configuration. `main` there has #35 and #44, which the
+project hasn't fetched. As on GitHub, each pull request records the commit
+`main` was at when it was last pushed to or merged: `main` is still there for
+#41, and has moved on for the others.
 
 Every Claude turn in the fixture replays the same frames until
 `home/.claude/fixture-frames.jsonl` is removed. Running the script again
 rewrites the seeds and frames and keeps the worktrees. Run it again with
 `--author-pushed` to have octocat push to #47 from elsewhere: its head becomes
 a commit the project has not fetched, so the #47 row also marks commits not
-pulled here, and keeps its worktree. Commit IDs differ
-between sessions, since the fixture project's first commit does, so the
-pushed range in the retry-budget output differs between Before and After.
+pulled here, and keeps its worktree. That commit is nowhere, so #47 can't be
+reviewed then. Commit IDs differ between sessions, since the fixture project's
+first commit does, so the pushed range in the retry-budget output differs
+between Before and After.
 Add `--merged N` (up to 60) for a long list: the turn also merges N more pull
 requests, #100 onwards, which the forge lists as merged, so the Work section
 folds them.
 `host::work::transcript::tests` checks that the daemon reads from these frames
 the pull requests, branches and edited directories the table names, with
 their relations.
+
+Add `--survey` for a chat that names many of other people's pull requests at
+once: the turn answers with a table of 20, some among the fifty newest, which
+the window lists itself, and some older, which link by number alone until
+the inspector's list names them. Every one should become a link, with the
+inspector open or closed.
 
 An Antigravity or Muse chat can replay the same turn. Start the session with
 `--acp`, run the script, then send the chat a prompt that contains the word
@@ -206,7 +224,7 @@ To see the list arrive late, set a [forge delay](#an-offline-github) of
 3 seconds right after preparing the fixture, before the project is opened, so
 the app knows none of its pull requests yet; the turn's replay asks GitHub
 nothing. The inspector then shows only Source control for several seconds
-before the Work list replaces it, and since every `gh` call waits, the settled
+before Work appears above it, and since every `gh` call waits, the settled
 list takes a minute or two. The steps below capture that loading frame
 (`work-loading`), the settled list (`work-populated`) and the list with
 Mentioned expanded (`work-mentioned`), then remove the delay. The inspector may
@@ -410,6 +428,10 @@ scripts/native-evidence --remote fw16 --task /var/tmp/cev/codex-roundtrip pair \
     --before BEFORE_REVISION --after . --steps tests/fixtures/codex-terminal-roundtrip.sh --codex tool-rows
 ```
 
+For a terminal whose agent has already exited, the
+[ended-terminal steps](../tests/fixtures/ended-terminal-to-chat.sh) check that
+switching it to chat continues its conversation in the same place.
+
 ## Many projects on the Work board
 
 A long-lived installation has many projects open, most of them on GitHub
@@ -435,9 +457,8 @@ before the limit keep their pull requests and say they may be out of date.
 tool_projects=$(evidence env python3 "$tool/tests/fixtures/work-board-projects.py" |
     python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin)["projects"]))')
 for project in $tool_projects; do evidence cli project open "$project" >/dev/null; done
-evidence drive key ctrl+shift+p >/dev/null
-evidence drive type 'Open Work board' >/dev/null
-evidence drive key Return >/dev/null
+. "$tool/tests/fixtures/lib/palette.sh"
+palette 'Open Work board'
 evidence drive wait 'In review' --timeout 30 >/dev/null
 sleep 10    # the first poll of every project
 evidence env python3 "$tool/tests/fixtures/work-board-projects.py" rate-limit >/dev/null
@@ -780,12 +801,13 @@ scripts/native-evidence cli project open '{fixture}/home/project'
 ```
 
 Open **Pull requests in project** from the Worktrees pane and select
-**Key the response cache by locale**. The review should load its two changed
-files from a fresh fetch and show the review controls. **Check out pull
-request** offers the existing `.worktrees/cache-key` checkout. Use the regular
-cached fixture below for a read-only review with a draft. The forge enables
-fresh review reads per pull request through its `fixtureReviewFiles` array.
-To supply canonical casing for another repository, put its `OWNER/NAME` in
+**Key the response cache by locale**. The review opens on its description, whose
+sections hold a list, a table and code, and should load its two changed files
+from a fresh fetch and show the review controls. **Check out pull request**
+offers the existing `.worktrees/cache-key` checkout. Use the regular cached
+fixture below for a read-only review with a draft. The forge enables fresh
+review reads per pull request through its `fixtureReviewFiles` array. To supply
+canonical casing for another repository, put its `OWNER/NAME` in
 `home/.config/fixture-forge-canonical-repository` inside the fixture.
 
 To review it in a window on a [fixture device](#a-device) instead, add
@@ -839,7 +861,7 @@ requests, CLI commands and subsequent retries keep their normal replies.
 ## An offline cached review
 
 A pull request review the app has read before reopens from its local cache
-while GitHub can't be reached: its files, viewed marks, selected file and any
+while GitHub can't be reached: its description, files, viewed marks and any
 unposted draft, read only until GitHub confirms the review again.
 [`tests/fixtures/offline-review-cache.py`](../tests/fixtures/offline-review-cache.py)
 prepares that state. Run it once the app has started, since the cache lives in
@@ -868,7 +890,7 @@ in `fixture-forge-prs.json` are kept.
 To open the review as a person does, open the Worktrees pane
 (`Ctrl+Shift+E`), press the project heading's pull requests button (its tooltip
 reads *Pull requests in project*) and click #57, "Key the response cache by
-locale", in the list it opens. The draft's
+locale", in the list it opens, then `src/cache.rs`, marked **Draft**. The draft's
 composer sits under line 23; its buttons are below the fold at the default
 height, so scroll the diff to reach them. Don't click a diff gutter in a
 revision without the fix for #3417: that starts a comment the cached review has
@@ -884,6 +906,7 @@ evidence drive click 'Pull requests in project' >/dev/null
 evidence drive wait 'Key the response cache' --timeout 60 >/dev/null
 evidence drive click 'Key the response cache' >/dev/null
 evidence drive wait 'read only' --timeout 30 >/dev/null
+evidence drive click 'Review src/cache.rs' >/dev/null
 evidence drive wait 'empty locale' --timeout 30 >/dev/null
 evidence shot offline-review
 ```
@@ -1047,7 +1070,7 @@ the separate option below.
 | `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn. `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases. `pending-approval` leaves the child Quinn waiting on its command approval, so its transcript's bar says it waits for your permission. `delete-with-pending-approval` deletes a child after it asks for command approval. `delete-with-late-approval` sends a second approval after deletion. `request-limit` leaves 130 approvals pending, two more than cagents holds. |
 | `terminal-escape` | `terminal-escape-codex.py` | streams terminal escapes; see the script for the file that completes the stream |
 | `usage-resets` | `codex-usage-resets.py` | reports invented usage and reset credits; consumes update only its private fixture state |
-| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, anything else to run the tests. A run answering permission prompts, such as the Permission reviewer's, gets its verdicts instead: approve the tests, deny the deletion, leave the deploy for the person. A prompt whose words include "take your time" keeps that run deciding for 25 seconds first |
+| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, anything else to run the tests. A run answering permission prompts, such as the Permission reviewer's, gets its verdicts instead: approve the tests, deny the deletion, leave the deploy for the person. A prompt whose words include "take your time" keeps that run deciding for 25 seconds first. One that includes "stop responding" hangs it, and "stop responding once" hangs only the first run, so cagents ends it after six minutes and the next one decides. "crash once" ends the first run's app server mid-turn |
 
 `start` copies the peers and their shared helpers into
 `TASK/fixture/libexec/codex`, since the peers load their transport from beside them, creates `home/.codex`, and
@@ -1230,21 +1253,23 @@ reply by up to 30 seconds, so the send can wait, be cancelled, or time out.
 If `fixture-rate-limits-audit` exists, the peer appends one line at the start
 of each stdio usage read.
 
-To make that switch meet a busy daemon, create `.cagents-fixture-hold-preflight`
-in the fixture `HOME` and run `cli daemon preflight`; its client gives up
-after a few seconds. A debug daemon whose `HOME` is inside a native-evidence
-task keeps that preflight in ordinary admission while the file exists, for at
-most two minutes, as a slow request would, so a switch sent meanwhile waits at
-the control gate for its deadline and is refused there. A marker reading
-`exclusive` holds the daemon as a long operation such as an update does, so
-even the switch's connection waits. Remove the file to
-free the daemon. Release builds and any other home ignore it.
+To make that switch meet a busy daemon, create `.cagents-fixture-hold-switch`
+in the fixture `HOME`. In a debug daemon whose `HOME` is inside a
+native-evidence task, a switch that arrives while the file exists finds the
+control gate held, as by a long operation such as an update, for at most two
+minutes: it waits there for its deadline and is refused. To have the daemon
+busy before the switch reaches it, so that even its connection waits, write
+`exclusive` to `.cagents-fixture-hold-preflight` instead and run `cli daemon
+preflight`; its client gives up after a few seconds, and the daemon keeps the
+gate held. Without that word the preflight is held as a slow ordinary request,
+which only requests that need the daemon to themselves wait for. Remove the
+file to free the daemon. Release builds and any other home ignore both.
 [`tests/fixtures/account-switch-busy-scene.sh`](../tests/fixtures/account-switch-busy-scene.sh)
 prepares both accounts and plays the refused switch, sending again once the
 daemon is free; see the script for its seed and the exit variant. With
 `CANCEL=1` the scene cancels the waiting send instead, checks that the message
 is still in the composer with nothing reported, frees the daemon and sends it
-again. With the `exclusive` marker that cancel lands before the switch reached
+again. With `VARIANT=exclusive` that cancel lands before the switch reached
 the daemon; otherwise the daemon withdraws the switch it was holding.
 
 A switch the daemon refuses for a reason of its own needs no hold. Its
@@ -1357,6 +1382,11 @@ without changing grants, so the Fable reset has nothing to refill and is shown
 as "nothing to refill yet" while the account reset stays available.
 Use `mode claude availability` to add paused, future, limit-required,
 unexplained and unknown-scope resets to the same inventory.
+`mode claude unread` answers both reset reads with HTTP 429 while usage still
+reads, so an account keeps its earlier resets as "couldn't be checked";
+`partly-unread` refuses only the reset list and still answers the read at a
+limit. Any other mode ends that. `mode claude many-limits` uses up the week on
+an account whose one reset clears every weekly limit.
 Codex then fails a turn only while ordinary usage is blocked; after a fake
 reset it emits an ordinary completed assistant reply, so the native flow can
 verify that work continues. Mode changes share the service's state lock.
@@ -2185,7 +2215,8 @@ agy keeps (`brain/ID/.system_generated/logs/transcript.jsonl`), which
 delegates, each message also opens subagent conversations' databases
 (`FAKE_AGY_SUBAGENTS` of them, 3 unless set) that stay open without a
 presence lock. It refuses a `--conversation`, `--resume` or `-r` value that
-is not a UUID. Every other launch,
+is not a UUID. `/release` lets go of the lock while `agy` keeps running, as an
+agent on its way out briefly does. Every other launch,
 `agy acp` among them, goes on to `bin/agy-acp`. There is also a
 `bin/muse` that runs `muse-upstream` behind root options as a reader's own
 wrapper might. Each keeps its sessions in the fixture's `acp/agy` or
@@ -2331,7 +2362,11 @@ The phone popover reads this computer's network, SSH server and running
 mobile bridges. In a native-evidence task, a JSON file at
 `home/.cagents-fixture-mobile-host` stands in for all of them; paired phones
 still come from the fixture HOME's `.ssh/authorized_keys`, which pairing also
-writes:
+writes, and what each may do from the fixture's daemon. A line added while
+that daemon runs shows as not allowed until **Allow…** or
+`scripts/native-evidence cli mobile allow SHA256:...` allows it, by its key's
+fingerprint as `cli mobile phones` lists it; one already there when it first
+starts is allowed what it says:
 
 ```sh
 scripts/native-evidence env sh -c 'cat >"$CAGENTS_EVIDENCE_FIXTURE/home/.cagents-fixture-mobile-host" <<EOF

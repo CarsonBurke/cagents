@@ -559,22 +559,6 @@ pub(super) fn start_terminal_view_owned_reserved(
             execution_environment.is_none(),
         )?;
     }
-    let launch = execution_recipe.as_ref().unwrap_or(&session.launch);
-    if adoption.is_none()
-        && crate::agent::Provider::from_program(&launch.program)
-            == Some(crate::agent::Provider::Claude)
-    {
-        super::super::claude_trust::record(
-            shared,
-            &launch.working_directory,
-            execution_environment
-                .as_ref()
-                .map(|value| &value.0)
-                .unwrap_or(&launch.environment),
-            &crate::account::launch_credential_overrides(launch),
-            execution_environment.is_none(),
-        );
-    }
     let terminal_id = session.id;
     #[cfg(target_os = "macos")]
     let parked = adoption.is_some()

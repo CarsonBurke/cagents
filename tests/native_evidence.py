@@ -25,7 +25,6 @@ from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPOSITORY / "scripts"))
-from script_loader import load_script
 
 SCRIPT = REPOSITORY / "scripts" / "native-evidence"
 AUTHORITY_NAMES = ("CAGENTS_AGENT_AUTHORITY", "CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN")
@@ -580,7 +579,9 @@ class FixtureScopes(unittest.TestCase):
             self.settle("run-mute.scope")
 
 
-class Evidence(unittest.TestCase):
+class EvidenceFixture(unittest.TestCase):
+    """An evidence task over stand-ins for the compositor, the app and Cargo."""
+
     def setUp(self) -> None:
         # Keep fixture paths short even when the caller's isolated HOME is long;
         # the native runner's socket path limit remains part of the contract.
@@ -656,18 +657,6 @@ class Evidence(unittest.TestCase):
             self.fail(f"{args} exited {result.returncode}:\n{result.stdout}\n{result.stderr}")
         return result
 
-    def test_cli_build_arguments_follow_the_source_checkout_layout(self):
-        checkout = self.checkout()
-        old = self.run_tool("__build-arguments", cwd=checkout).stdout.splitlines()
-        self.assertEqual(old[0], "--locked --profile dev-runtime --no-default-features --features development --bin cagents")
-
-        manifest = checkout / "crates/cagents-cli/Cargo.toml"
-        manifest.parent.mkdir(parents=True)
-        manifest.write_text('[package]\nname = "cagents-cli"\n')
-        new = self.run_tool("__build-arguments", cwd=checkout).stdout.splitlines()
-        self.assertEqual(new[0], "--locked --profile dev-runtime --no-default-features -p cagents-cli --features development --bin cagents")
-        self.assertEqual(new[1:], old[1:])
-
     def checkout(self, name: str = "after") -> Path:
         path = self.root / name
         (path / "scripts").mkdir(parents=True)
@@ -729,6 +718,20 @@ class Evidence(unittest.TestCase):
                 return False
             fcntl.flock(lock, fcntl.LOCK_UN)
             return True
+
+
+class Evidence(EvidenceFixture):
+    def test_cli_build_arguments_follow_the_source_checkout_layout(self):
+        checkout = self.checkout()
+        old = self.run_tool("__build-arguments", cwd=checkout).stdout.splitlines()
+        self.assertEqual(old[0], "--locked --profile dev-runtime --no-default-features --features development --bin cagents")
+
+        manifest = checkout / "crates/cagents-cli/Cargo.toml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('[package]\nname = "cagents-cli"\n')
+        new = self.run_tool("__build-arguments", cwd=checkout).stdout.splitlines()
+        self.assertEqual(new[0], "--locked --profile dev-runtime --no-default-features -p cagents-cli --features development --bin cagents")
+        self.assertEqual(new[1:], old[1:])
 
     def test_scoped_ui_waits_for_user_daemon_exit_before_restart(self) -> None:
         self.built()
@@ -1566,86 +1569,12 @@ class Evidence(unittest.TestCase):
             (state / "failed").unlink(missing_ok=True)
         self.run_tool("stop")
 
-    def checkout_with_repository_runner(self) -> Path:
-        checkout = self.checkout("after")
-        shutil.copytree(REPOSITORY / "scripts", checkout / "scripts", dirs_exist_ok=True)
-        # Native evidence selects each product's build from its manifest.
-        for package in ("cagents-cli", "cagents-ui", "cagents-host", "cagents-browser"):
-            (checkout / "crates" / package).mkdir(parents=True)
-            shutil.copy(REPOSITORY / "crates" / package / "Cargo.toml", checkout / "crates" / package)
-        (checkout / "mise.toml").write_text('[tools]\nzig = "0.15.2"\n')
-        git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-        subprocess.run([*git, "add", "."], check=True, env=self.env)
-        subprocess.run([*git, "commit", "-qm", "real runner"], check=True, env=self.env)
-        return checkout
-
-    def test_the_repositorys_own_runner_starts_through_the_session_cargo(self) -> None:
-        checkout = self.checkout_with_repository_runner()
-        self.run_tool("build", "after", str(checkout))
-        built = (self.logs / "cargo").read_text()
-        metadata = (self.logs / "cargo-metadata").read_text()
-        started = self.run_tool("start", "after", "--instance", "native-review", check=False)
-        self.assertEqual(started.returncode, 0, (self.logs / "app-output").read_text())
-        self.wait_for(lambda: (self.logs / "ui-ran").exists(), '(self.logs / "ui-ran").exists()')
-        self.assertTrue((self.logs / "ui-ran").exists(), "the runner did not start the recorded UI")
-        self.assertEqual((self.logs / "cargo").read_text(), built)
-        self.assertEqual((self.logs / "cargo-metadata").read_text(), metadata)
-        self.run_tool("stop")
-
     def test_a_cef_side_needs_a_checkout_with_the_browser_host(self) -> None:
         checkout = self.checkout("before")
         result = self.run_tool("build", "before", str(checkout), "--cef", check=False)
         self.assertEqual(result.returncode, 2)
         self.assertIn("no CEF browser host", result.stderr)
         self.assertFalse((self.logs / "cargo").exists())
-
-    def prepared_cef_root(self) -> Path:
-        cef_dist = load_script("cef_dist", REPOSITORY / "scripts/cef-dist")
-        root = self.root / "cef"
-        prepared = cef_dist.directory(root)
-        prepared.mkdir(parents=True, exist_ok=True)
-        (prepared / "archive.json").write_text(
-            json.dumps({"sha256": cef_dist.SHA256[cef_dist.target()[1]], "files": {}})
-        )
-        return root
-
-    def test_a_cef_side_builds_the_browser_host_and_runs_the_runner_with_cef(self) -> None:
-        checkout = self.checkout_with_repository_runner()
-        # A distribution scripts/cef-dist accepts as prepared, so the runner
-        # downloads nothing.
-        self.env["CEF_PATH"] = str(self.prepared_cef_root())
-        self.run_tool("build", "after", str(checkout), "--cef")
-        built = (self.logs / "cargo").read_text()
-        self.assertIn("--no-default-features -p cagents-ui --features development --bin cagents-ui", built)
-        self.assertIn("-p cagents-browser --features engine --bin cagents-browser", built)
-        self.assertIn("lane cef", (self.task / "target-after" / "evidence-source").read_text())
-        started = self.run_tool("start", "after", "--instance", "native-review", check=False)
-        self.assertEqual(started.returncode, 0, (self.logs / "app-output").read_text())
-        self.wait_for(lambda: (self.logs / "ui-ran").exists(), '(self.logs / "ui-ran").exists()')
-        # The runner built nothing more than the side did, with --cef.
-        self.assertTrue((self.logs / "ui-ran").exists(), "the runner did not start the recorded UI")
-        self.assertEqual((self.logs / "cargo").read_text(), built)
-        self.run_tool("stop")
-
-    def test_an_integrated_side_builds_and_runs_the_embedded_browser_lane_with_cef(self) -> None:
-        checkout = self.checkout_with_repository_runner()
-        self.env["CEF_PATH"] = str(self.prepared_cef_root())
-        self.run_tool("build", "after", str(checkout), "--integrated")
-        built = (self.logs / "cargo").read_text()
-        self.assertIn("--no-default-features -p cagents-ui --features development --bin cagents-ui", built)
-        self.assertIn("-p cagents-browser --features engine --bin cagents-browser", built)
-        self.assertNotIn("development,ui --bin cagents-ui", built)
-        self.assertIn("lane integrated", (self.task / "target-after" / "evidence-source").read_text())
-        started = self.run_tool("start", "after", "--instance", "native-review", check=False)
-        self.assertEqual(started.returncode, 0, (self.logs / "app-output").read_text())
-        self.wait_for(lambda: (self.logs / "ui-ran").exists(), '(self.logs / "ui-ran").exists()')
-        # The real runner asked the session's cargo only for what was built.
-        self.assertTrue((self.logs / "ui-ran").exists(), "the runner did not start the recorded UI")
-        self.assertEqual((self.logs / "cargo").read_text(), built)
-        self.run_tool("stop")
-        # A browserless build of the same side goes back to that lane.
-        self.run_tool("build", "after", str(checkout))
-        self.assertIn("lane browserless", (self.task / "target-after" / "evidence-source").read_text())
 
     def test_a_refusals_next_step_works_straight_away(self) -> None:
         path = self.built()

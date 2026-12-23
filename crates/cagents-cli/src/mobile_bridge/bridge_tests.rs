@@ -64,6 +64,9 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "start_work",
             "multiple_images",
             "step_titles",
+            "terminal_history",
+            "start_choices",
+            "work",
             "answer_unwatched",
         ])
     );

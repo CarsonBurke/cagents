@@ -284,6 +284,7 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
             &state.nav,
             Some(state.project_attention(project.id)),
             None,
+            None,
         ),
     );
     assert!(
@@ -1252,6 +1253,7 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
             &state.nav,
             Some(state.project_attention(project.id)),
             None,
+            None,
         ),
     );
     assert!(
@@ -1289,6 +1291,7 @@ fn compact_project_initials_paint_bright_inside_the_colored_chip() {
                 false,
                 &NavigationListState::default(),
                 Some(AttentionSummary::default()),
+                None,
                 None,
             );
             let mut tree = Tree::new(&element);
@@ -3726,6 +3729,254 @@ fn a_channels_member_count_is_a_badge_on_its_mark() {
     }
 }
 
+/// What a row says of a stopped chat that `words` say was left unfinished.
+fn left_words(words: &str, detail: Option<&str>) -> Option<Unfinished> {
+    let fact = crate::chat::unfinished::Fact {
+        kind: String::new(),
+        words: words.into(),
+        unfinished: true,
+        at_ms: None,
+        detail: detail.map(str::to_owned),
+        pull_request: None,
+    };
+    Unfinished::of([&fact])
+}
+
+/// `channel` with a stopped chat that `words` say was left unfinished.
+fn left_unfinished(channel: SidebarChannel, words: &str, detail: Option<&str>) -> SidebarChannel {
+    channel.with_unfinished(left_words(words, detail))
+}
+
+/// The words stand whole at the row's end at every width the sidebar takes,
+/// and the title has the rest of the room, which a long one fades in. A row
+/// that left nothing keeps all of it for its title.
+#[test]
+fn what_a_channel_left_unfinished_shortens_its_title() {
+    for title in [
+        "Release prep".to_owned(),
+        "Investigate the stall ".repeat(4),
+    ] {
+        let quiet = channel_with(&title, &[], 1);
+        let left = left_unfinished(quiet.clone(), "cut off", None);
+        let mut whole = None;
+        for width in [
+            EXPANDED_WIDTH_MIN,
+            DEFAULT_EXPANDED_WIDTH,
+            EXPANDED_WIDTH_MAX,
+        ] {
+            let row = channel_row_layout(&left, width, false);
+            let words = row
+                .texts
+                .iter()
+                .find(|(text, _)| text == "cut off")
+                .unwrap_or_else(|| panic!("{title:?} shows its words at {width}px"))
+                .1;
+            assert_eq!(*whole.get_or_insert(words.width), words.width, "{width}px");
+            assert!(row.title.x + row.title.width <= words.x, "{width}px");
+            assert!(words.x + words.width <= width, "{width}px");
+            assert!(
+                row.title.width >= 80.0,
+                "{title:?} is still readable at {width}px: {:?}",
+                row.title
+            );
+            let unmarked = channel_row_layout(&quiet, width, false).title;
+            assert_eq!(row.title.x, unmarked.x, "{width}px");
+            assert!(row.title.width < unmarked.width, "{width}px");
+        }
+    }
+}
+
+/// An agent at work in the channel, or waiting on the person or a usage
+/// limit, is what its row shows; news of a run that ended for reasons
+/// unknown is not, since the words say how it ended.
+#[test]
+fn a_channel_shows_what_it_left_unfinished_only_at_rest() {
+    let row = |attention: AttentionSummary| {
+        let channel = channel_with("Release prep", &[], 1).with_attention(attention);
+        let left = left_unfinished(channel.clone(), "cut off", None);
+        let without = channel_row_layout(&channel, 300.0, false);
+        let with = channel_row_layout(&left, 300.0, false);
+        let words = with.texts.iter().any(|(text, _)| text == "cut off");
+        (words, without, with)
+    };
+    let one = AttentionSummary::default;
+    for attention in [
+        AttentionSummary {
+            working: 1,
+            ..one()
+        },
+        AttentionSummary {
+            waiting: 1,
+            ..one()
+        },
+        AttentionSummary {
+            limited: 1,
+            ..one()
+        },
+    ] {
+        let (words, without, with) = row(attention);
+        assert!(!words, "{attention:?}");
+        assert_eq!(without.leaves, with.leaves, "{attention:?}");
+    }
+    let (words, without, with) = row(AttentionSummary { unread: 2, ..one() });
+    assert!(words, "unread news stands beside the words");
+    let count = |row: &ChannelRowLayout| row.texts.iter().find(|(text, _)| text == "2").cloned();
+    assert_eq!(count(&without), count(&with));
+    let unknown = AttentionSummary {
+        unconfirmed: 1,
+        ..one()
+    };
+    let (_, _, at_rest) = row(one());
+    let (words, _, with) = row(unknown);
+    assert!(words);
+    assert_eq!(at_rest.leaves, with.leaves, "the words replace its mark");
+}
+
+/// The row's tooltip and name say all of it, whether or not the row has
+/// room or another state shows in its place.
+#[test]
+fn a_channels_tooltip_and_name_say_what_it_left_unfinished() {
+    let channel = left_unfinished(
+        crowded("Channel switch perf"),
+        "cut off",
+        Some("1 command was still running: Run host tests"),
+    );
+    let said = "Cut off. 1 command was still running: Run host tests";
+    assert!(channel.tooltip.contains(said), "{:?}", channel.tooltip);
+    assert!(
+        channel.accessible_name_for_test().contains(said),
+        "{}",
+        channel.accessible_name_for_test()
+    );
+}
+
+/// Only a row that speaks for unfinished work offers to settle it.
+#[test]
+fn mark_as_done_is_offered_where_something_was_left_unfinished() {
+    use super::project_list::MARK_DONE_LABEL;
+    let row = |unfinished: bool| {
+        let channel = channel_with("Release prep", &[], 1);
+        let channel = if unfinished {
+            left_unfinished(channel, "crashed", None)
+        } else {
+            channel
+        };
+        let element = channel_view(
+            &project(),
+            &channel,
+            Listing::Live,
+            channel.attention,
+            false,
+            false,
+            Some(1),
+            "",
+            false,
+        );
+        (channel.id, chosen_in_menu(element, MARK_DONE_LABEL))
+    };
+    assert_eq!(row(false).1, None);
+    let (channel, sent) = row(true);
+    assert_eq!(
+        sent.expect("the menu offers it").last(),
+        Some(&SidebarAction::MarkDone(SelectionRow::Channel(channel)))
+    );
+
+    let (project, worktree) = (project_id(17), worktree(1, "feature", false).id);
+    let checkout = |unfinished| {
+        context_controls(
+            widget::Space::new().width(900).height(900),
+            project,
+            Some(worktree),
+            false,
+            true,
+            true,
+            false,
+            ProjectMenus::default(),
+            Some(1),
+            unfinished,
+        )
+    };
+    assert_eq!(chosen_in_menu(checkout(false), MARK_DONE_LABEL), None);
+    assert_eq!(
+        chosen_in_menu(checkout(true), MARK_DONE_LABEL).as_deref(),
+        Some(
+            &[SidebarAction::MarkDone(SelectionRow::Worktree(
+                project, worktree
+            ))][..]
+        )
+    );
+}
+
+/// A Folder's root has no row, so its header says what a chat there left
+/// unfinished and settles it. A folded header says what every row it hides
+/// would, and leaves settling that to those rows.
+#[test]
+fn a_header_says_what_chats_without_a_row_of_their_own_left_unfinished() {
+    use super::project_list::MARK_DONE_LABEL;
+    use cosmic::iced::{Point, advanced::mouse};
+    let mut sidebar = Sidebar::roomy();
+    let mut folder = project().with_kind(ProjectKind::Folder);
+    folder.worktrees.clear();
+    let key = folder.folder_key().unwrap();
+    let folder_name = format!("Open project {}", folder.name);
+    *sidebar.model.projects = vec![folder];
+    let marked = |sidebar: &mut Sidebar, name: &str| {
+        let (rows, _) = sidebar.attention_frame();
+        let said = format!("{name}, Cut off");
+        rows.iter()
+            .filter(|(row, _)| row.starts_with(&said))
+            .count()
+    };
+    let tell = |sidebar: &mut Sidebar, row| {
+        let left = left_words("cut off", None).unwrap();
+        sidebar.state.set_row_unfinished([(row, left)].into());
+    };
+    assert_eq!(marked(&mut sidebar, &folder_name), 0);
+    tell(
+        &mut sidebar,
+        ChatRow::Worktree(key.project_id, key.worktree_id),
+    );
+    assert_eq!(marked(&mut sidebar, &folder_name), 1);
+    let (rows, _) = sidebar.attention_frame();
+    let [left, top, right, bottom] = rows
+        .iter()
+        .find(|(row, _)| row.starts_with(&folder_name))
+        .expect("the header shows")
+        .1;
+    let header = Point::new((left + right) as f32 / 2.0, (top + bottom) as f32 / 2.0);
+    sidebar.click(mouse::Button::Right, header);
+    sidebar.feed(
+        &[cosmic::iced::Event::Window(
+            cosmic::iced::window::Event::RedrawRequested(std::time::Instant::now()),
+        )],
+        header,
+    );
+    let entry = sidebar.menu_entry(MARK_DONE_LABEL).0.center();
+    sidebar.move_to(entry);
+    assert_eq!(
+        sidebar.click(mouse::Button::Left, entry),
+        [SidebarAction::MarkDone(SelectionRow::Worktree(
+            key.project_id,
+            key.worktree_id
+        ))]
+    );
+
+    let mut sidebar = Sidebar::roomy();
+    let repository = project();
+    let id = repository.id;
+    let repository_name = format!("Open project {}", repository.name);
+    *sidebar.model.projects = vec![repository];
+    tell(&mut sidebar, ChatRow::Project(id));
+    assert_eq!(marked(&mut sidebar, &repository_name), 0, "its rows say it");
+    sidebar.state.apply(&SidebarAction::ToggleProject(id));
+    let (rows, _) = sidebar.attention_frame();
+    assert!(
+        rows.iter()
+            .any(|(row, _)| row.starts_with(&repository_name) && row.ends_with(", Cut off")),
+        "{rows:?}"
+    );
+}
+
 /// One member is its mark alone: a badge saying "1" would say nothing the
 /// mark does not.
 #[test]
@@ -5423,6 +5674,7 @@ fn a_worktree_name_counts_each_agent_by_what_it_is_doing() {
             activity: attention.activity(),
             has_panes: true,
             scheduled: None,
+            unfinished: None,
         };
         let name = worktree_accessible_name(&row, &state).into_owned();
         assert_eq!(
@@ -6172,6 +6424,306 @@ fn the_panel_offers_cancel_and_the_whole_of_gits_output() {
 }
 
 #[test]
+fn rows_take_clicks_behind_a_running_stage_and_show_the_ones_already_made() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = ["a.rs", "b.rs"]
+        .into_iter()
+        .map(|path| {
+            changed(
+                repo_path(path),
+                ChangeArea::Unstaged,
+                ChangeKind::Modified,
+                None,
+            )
+        })
+        .collect();
+    let mut source = SourceControlModel::ready(main_key(), &snapshot);
+    let enabled = |source: &SourceControlModel, row: usize| {
+        let group = source.group(ChangeArea::Unstaged).unwrap();
+        row_commands(source, ChangeArea::Unstaged, &group.rows()[row], false)
+            .into_iter()
+            .map(|command| command.action.is_some())
+            .collect::<Vec<_>>()
+    };
+    source.set_mutation(Some(MutationKind::Stage));
+    assert_eq!(
+        enabled(&source, 1),
+        [false, false],
+        "an owner that queues nothing would lose the click"
+    );
+
+    let mut clicks = IndexClicks::default();
+    clicks.extend(false, [repo_path("a.rs")]);
+    source.set_index_clicks(Some(Arc::new(clicks)));
+    assert_eq!(enabled(&source, 0), Vec::<bool>::new());
+    assert_eq!(
+        enabled(&source, 1),
+        [true, false],
+        "a discard still waits for the index"
+    );
+    source.set_mutation(Some(MutationKind::Commit));
+    assert_eq!(enabled(&source, 1), [false, false]);
+
+    // Settled, the click stays marked until a read shows what it did, which
+    // the next one on another row must not end.
+    source.set_mutation(None);
+    source.settle_index_clicks();
+    source.set_reloading(true);
+    assert_eq!(enabled(&source, 0), Vec::<bool>::new());
+    source.set_mutation(Some(MutationKind::Stage));
+    source.set_index_clicks(Some(Arc::default()));
+    assert_eq!(enabled(&source, 0), Vec::<bool>::new());
+    source.set_mutation(None);
+    let mut read = SourceControlModel::ready(main_key(), &snapshot);
+    source.carry_mutation_into(&mut read);
+    assert_eq!(enabled(&read, 0), [true, true]);
+    source.set_reloading(false);
+    source.set_reloading(true);
+    assert_eq!(enabled(&source, 0), [true, true]);
+}
+
+#[test]
+fn amending_offers_the_last_message_and_never_replaces_a_typed_one() {
+    let key = main_key();
+    let model = panel_model();
+    let source = |head: &str| {
+        let mut source = SourceControlModel::ready(key.clone(), &snapshot());
+        source.head_oid = Some(head.into());
+        source
+    };
+    let amend = |amend| SidebarAction::AmendChanged {
+        key: main_key(),
+        amend,
+    };
+    let read = |head: &str, message: &str| SidebarAction::AmendedMessageRead {
+        key: main_key(),
+        head: head.into(),
+        message: Some(message.into()),
+    };
+    let first = source("1111111111111111111111111111111111111111");
+    let second = source("2222222222222222222222222222222222222222");
+    let first_head = first.head_oid.as_deref().unwrap();
+    let second_head = second.head_oid.as_deref().unwrap();
+
+    let mut state = panel_state(&model);
+    assert_eq!(state.wants_amended_message(&first), None);
+    state.apply(&amend(true));
+    assert_eq!(
+        state.wants_amended_message(&first).as_deref(),
+        Some(first_head)
+    );
+    assert_eq!(state.wants_amended_message(&first), None, "asked once");
+    state.apply(&read(first_head, "Subject\n\nBody\n\nmore"));
+    assert_eq!(state.commit_message(), "Subject\n\nBody\n\nmore");
+    assert_eq!(state.commit_draft_for(&key).subject, "Subject");
+
+    // A new last commit brings its own message; the old one would be
+    // written over it.
+    assert_eq!(
+        state.wants_amended_message(&second).as_deref(),
+        Some(second_head)
+    );
+    assert_eq!(state.commit_message(), "");
+    state.apply(&read(first_head, "Subject"));
+    assert_eq!(state.commit_message(), "", "a late answer is dropped");
+    state.apply(&read(second_head, "Second"));
+    assert_eq!(state.commit_message(), "Second");
+    state.apply(&amend(false));
+    assert_eq!(state.commit_message(), "", "unticking takes it back");
+
+    // An edited message is the user's.
+    state.apply(&amend(true));
+    state.wants_amended_message(&second).unwrap();
+    state.apply(&read(second_head, "Second"));
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key: key.clone(),
+        message: "Second, better".into(),
+    });
+    assert_eq!(state.wants_amended_message(&first), None);
+    state.apply(&amend(false));
+    assert_eq!(state.commit_message(), "Second, better");
+
+    // So is one typed before Amend was ticked, or while the read ran.
+    state.apply(&amend(true));
+    assert_eq!(state.wants_amended_message(&first), None);
+    assert_eq!(state.commit_message(), "Second, better");
+    let mut state = panel_state(&model);
+    state.apply(&amend(true));
+    state.wants_amended_message(&first).unwrap();
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key,
+        message: "mine".into(),
+    });
+    state.apply(&read(first_head, "Subject"));
+    assert_eq!(state.commit_message(), "mine");
+}
+
+#[test]
+fn a_message_read_to_amend_never_reaches_another_commit() {
+    let key = main_key();
+    let model = panel_model();
+    let mut source = SourceControlModel::ready(key.clone(), &snapshot());
+    source.head_oid = Some("1111111111111111111111111111111111111111".into());
+    let read = |message: Option<&str>| SidebarAction::AmendedMessageRead {
+        key: main_key(),
+        head: "1111111111111111111111111111111111111111".into(),
+        message: message.map(Into::into),
+    };
+    let mut state = panel_state(&model);
+    state.apply(&SidebarAction::AmendChanged {
+        key: key.clone(),
+        amend: true,
+    });
+    assert!(state.wants_amended_message(&source).is_some());
+    state.apply(&read(None));
+    assert!(
+        state.wants_amended_message(&source).is_some(),
+        "one that couldn't be read is asked for again"
+    );
+    state.apply(&read(Some("Last commit")));
+
+    // Words of the user's own stay with the commit they were written for.
+    let mut other = source.clone();
+    other.head_oid = Some("3333333333333333333333333333333333333333".into());
+    let mut written = state.clone();
+    written.apply(&SidebarAction::CommitMessageChanged {
+        key: key.clone(),
+        message: "Last commit, better".into(),
+    });
+    assert_eq!(written.wants_amended_message(&other), None);
+    assert_eq!(written.amended_commit(&key), source.head_oid.as_deref());
+    assert!(written.amends_another_commit(&other));
+    assert!(!written.amends_another_commit(&source));
+    for amend in [false, true] {
+        written.apply(&SidebarAction::AmendChanged {
+            key: key.clone(),
+            amend,
+        });
+    }
+    assert_eq!(written.wants_amended_message(&other), None);
+    assert_eq!(written.commit_message(), "Last commit, better");
+    assert!(!written.amends_another_commit(&other), "ticked again");
+    written.apply(&SidebarAction::CommitMessageChanged {
+        key: key.clone(),
+        message: String::new(),
+    });
+    assert_eq!(written.wants_amended_message(&other), None, "left empty");
+
+    // The commit itself moves HEAD before it settles the draft.
+    let mut committing = source.clone();
+    committing.set_mutation(Some(MutationKind::Commit));
+    committing.head_oid = Some("2222222222222222222222222222222222222222".into());
+    assert_eq!(state.wants_amended_message(&committing), None);
+    assert_eq!(state.commit_message(), "Last commit");
+
+    let mut merging = source.clone();
+    merging.operation = Some(merge_in_progress(Some("Merge branch 'feature'")));
+    state.adopt_operation_message(&merging);
+    assert_eq!(state.commit_message(), "Merge branch 'feature'");
+}
+
+#[test]
+fn a_group_command_leaves_out_the_rows_already_clicked() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = ["a.rs", "b.rs"]
+        .map(|path| {
+            changed(
+                repo_path(path),
+                ChangeArea::Unstaged,
+                ChangeKind::Deleted,
+                None,
+            )
+        })
+        .to_vec();
+    let mut source = SourceControlModel::ready(main_key(), &snapshot);
+    let stage_all = |source: &SourceControlModel| {
+        let action = SidebarAction::ChangeGroup {
+            key: main_key(),
+            area: ChangeArea::Unstaged,
+            command: ChangeGroupCommand::Stage,
+        };
+        match resolve_group_command(source, &action) {
+            Some(SidebarAction::Stage { selection, .. }) => selection
+                .into_iter()
+                .map(|selection| selection.path)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let clicked = |paths: &[&str]| {
+        let mut clicks = IndexClicks::default();
+        clicks.extend(false, paths.iter().map(|path| repo_path(path)));
+        Some(Arc::new(clicks))
+    };
+    source.set_mutation(Some(MutationKind::Push));
+    source.set_index_clicks(clicked(&["a.rs"]));
+    assert_eq!(stage_all(&source), [repo_path("b.rs")]);
+    assert_eq!(
+        source.pending_index_change(ChangeArea::Unstaged, &repo_path("a.rs")),
+        Some("Waiting…"),
+        "nothing is staged until the push ends"
+    );
+    source.set_index_clicks(clicked(&["a.rs", "b.rs"]));
+    assert_eq!(stage_all(&source), []);
+}
+
+#[test]
+fn reports_of_different_operations_each_say_which_they_are() {
+    use crate::repository::{MutationFailure, MutationOutcome, PushOutcome};
+    let rejected = || MutationFailure::Rejected {
+        reason: "gone.rs: no such path".into(),
+    };
+    let stage = mutation_report(
+        MutationOperation::Stage,
+        Ok(MutationOutcome::NotApplied {
+            failure: rejected(),
+        }),
+    )
+    .unwrap();
+    assert!(stage.refused);
+    let unknown = push_report(Ok(PushOutcome::OutcomeUnknown {
+        failure: rejected(),
+    }))
+    .unwrap();
+    let both = unknown.and(stage.clone()).problem();
+    assert_eq!(both.headline, "Couldn't stage changes.");
+    assert!(
+        both.cause
+            .contains("may or may not have reached the remote"),
+        "{both:?}"
+    );
+    let twice = stage.clone().and(stage.clone());
+    assert_eq!(twice.problem(), stage.problem());
+}
+
+#[test]
+fn amending_a_pushed_commit_says_so() {
+    let renderer = headless_renderer();
+    let warning = |ahead, amend| {
+        let mut snapshot = snapshot();
+        snapshot.status.tracking = TrackingState::Compared {
+            upstream: "refs/remotes/origin/main".into(),
+            ahead,
+            behind: 0,
+        };
+        let mut model = panel_model();
+        model.source_control = Some(SourceControlModel::ready(main_key(), &snapshot));
+        let mut state = panel_state(&model);
+        state.changes_tab = ChangesTab::Changes;
+        state.apply(&SidebarAction::AmendChanged {
+            key: main_key(),
+            amend,
+        });
+        accessible_names(&renderer, git_panel(&model, &state, 380.0, false))
+            .iter()
+            .any(|name| name.contains("already pushed"))
+    };
+    assert!(warning(0, true));
+    assert!(!warning(0, false));
+    assert!(!warning(1, true));
+}
+
+#[test]
 fn project_reorder_preserves_new_projects_and_handles_forward_moves() {
     let projects = (1..=4)
         .map(|id| {
@@ -6457,6 +7009,29 @@ fn a_device_file_menu_offers_neither_this_computers_editors_nor_its_file_manager
     );
 }
 
+/// The main checkout can't be deleted, alone; a selection says why instead.
+#[test]
+fn the_main_checkout_offers_no_deletion() {
+    let deletes = |primary, selected| {
+        project_menu_commands(
+            project_id(1),
+            Some(WorktreeId::from_uuid(Uuid::from_u128(2))),
+            true,
+            true,
+            ProjectMenus {
+                primary,
+                ..ProjectMenus::default()
+            },
+            Some(selected),
+        )
+        .iter()
+        .any(|(_, _, command)| *command == ProjectCommand::Delete)
+    };
+    assert!(deletes(false, 1));
+    assert!(!deletes(true, 1));
+    assert!(deletes(true, 2));
+}
+
 #[test]
 fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
     let editors = [SidebarEditor {
@@ -6474,6 +7049,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
             ProjectMenus {
                 editors: &editors,
                 device,
+                primary: false,
             },
             Some(1),
         )
@@ -6523,26 +7099,19 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
     }
 }
 
-#[test]
-fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
+/// What choosing `label` in the menu a right click opens on `element` sends,
+/// or `None` where the click opens no menu or one without it.
+fn chosen_in_menu(
+    mut element: Element<'_, SidebarAction>,
+    label: &str,
+) -> Option<Vec<SidebarAction>> {
     use cosmic::iced::{
-        Event, Point, Rectangle, Vector,
+        Event, Rectangle, Vector,
         advanced::{Shell, clipboard, widget::Operation},
         mouse,
     };
     let renderer = headless_renderer();
     let viewport = Rectangle::with_size(Size::new(900.0, 900.0));
-    let mut element = context_controls(
-        widget::Space::new().width(900).height(900),
-        project_id(17),
-        None,
-        false,
-        true,
-        true,
-        false,
-        ProjectMenus::default(),
-        Some(1),
-    );
     let mut tree = Tree::new(&element);
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -6550,7 +7119,7 @@ fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
         &layout::Limits::new(Size::ZERO, viewport.size()),
     );
     let mut messages = Vec::new();
-    let anchor = mouse::Cursor::Available(Point::new(850.0, 850.0));
+    let anchor = mouse::Cursor::Available(Layout::new(&node).bounds().center());
     element.as_widget_mut().update(
         &mut tree,
         &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
@@ -6561,16 +7130,13 @@ fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
         &mut Shell::new(&mut messages),
         &viewport,
     );
-    let mut popup = element
-        .as_widget_mut()
-        .overlay(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &viewport,
-            Vector::ZERO,
-        )
-        .unwrap();
+    let mut popup = element.as_widget_mut().overlay(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &viewport,
+        Vector::ZERO,
+    )?;
     let popup_node = popup.as_overlay_mut().layout(&renderer, viewport.size());
     popup.as_overlay_mut().update(
         &Event::Window(cosmic::iced::window::Event::RedrawRequested(
@@ -6597,13 +7163,8 @@ fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
     popup
         .as_overlay_mut()
         .operate(Layout::new(&popup_node), &renderer, &mut texts);
-    let copy = texts
-        .0
-        .iter()
-        .find(|(text, _)| text == "Copy path")
-        .expect("project root offers Copy path")
-        .1;
-    assert!(viewport.contains(copy.center()));
+    let entry = texts.0.iter().find(|(text, _)| text == label)?.1;
+    assert!(viewport.contains(entry.center()));
     for event in [
         mouse::Event::ButtonPressed(mouse::Button::Left),
         mouse::Event::ButtonReleased(mouse::Button::Left),
@@ -6611,14 +7172,31 @@ fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
         popup.as_overlay_mut().update(
             &Event::Mouse(event),
             Layout::new(&popup_node),
-            mouse::Cursor::Available(copy.center()),
+            mouse::Cursor::Available(entry.center()),
             &renderer,
             &mut clipboard::Null,
             &mut Shell::new(&mut messages),
         );
     }
+    Some(messages)
+}
+
+#[test]
+fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
+    let element = context_controls(
+        widget::Space::new().width(900).height(900),
+        project_id(17),
+        None,
+        false,
+        true,
+        true,
+        false,
+        ProjectMenus::default(),
+        Some(1),
+        false,
+    );
     assert_eq!(
-        messages,
+        chosen_in_menu(element, "Copy path").expect("project root offers Copy path"),
         [SidebarAction::ProjectCommand {
             project_id: project_id(17),
             worktree_id: None,
@@ -6660,6 +7238,7 @@ fn context_menu_preserves_child_cursors_and_primary_clicks() {
         false,
         ProjectMenus::default(),
         Some(1),
+        false,
     );
     let mut tree = Tree::new(&element);
     let viewport = Rectangle::with_size(Size::new(240.0, 32.0));
@@ -8862,6 +9441,7 @@ fn context_rows_survive_opening_and_closing_a_modal() {
             true,
             ProjectMenus::default(),
             Some(1),
+            false,
         )
     };
     let renderer = headless_renderer();
@@ -14108,7 +14688,7 @@ fn opening_entities_updates_only_the_selected_navigation_identity() {
 #[test]
 fn folder_git_status_prioritizes_mixed_descendants_in_either_order() {
     use ChangeArea::{Conflict, Staged, Unstaged, Untracked};
-    use FolderGitStatus::{Conflicted, Modified};
+    use TreeGitStatus::{Conflicted, Modified};
 
     let entries = [
         ("mixed/new/file", Untracked, ChangeKind::Untracked),
@@ -14142,7 +14722,7 @@ fn folder_git_status_prioritizes_mixed_descendants_in_either_order() {
             .files
             .iter()
             .filter(|row| row.directory)
-            .map(|row| (row.path.as_path(), row.folder_git_status))
+            .map(|row| (row.path.as_path(), row.git_status))
             .collect();
         assert_eq!(
             statuses,
@@ -14150,18 +14730,29 @@ fn folder_git_status_prioritizes_mixed_descendants_in_either_order() {
                 (Path::new("mixed"), Some(Conflicted)),
                 (Path::new("mixed/nested"), Some(Conflicted)),
                 (Path::new("mixed/nested/conflict"), Some(Conflicted)),
-                (Path::new("mixed/new"), Some(FolderGitStatus::Untracked)),
+                (Path::new("mixed/new"), Some(TreeGitStatus::Untracked)),
                 (Path::new("mixed/staged"), Some(Modified)),
                 (Path::new("mixed/unstaged"), Some(Modified)),
                 (Path::new("mixed-clean"), None),
             ],
         );
-        assert!(
-            model
-                .files
-                .iter()
-                .filter(|row| !row.directory)
-                .all(|row| row.folder_git_status.is_none())
+        let files: Vec<_> = model
+            .files
+            .iter()
+            .filter(|row| !row.directory)
+            .map(|row| row.git_status)
+            .collect();
+        assert_eq!(
+            files,
+            [
+                Some(Conflicted),
+                Some(TreeGitStatus::Untracked),
+                Some(TreeGitStatus::Added),
+                Some(TreeGitStatus::Untracked),
+                Some(Modified),
+                Some(TreeGitStatus::Untracked),
+                None,
+            ],
         );
         snapshot.status.entries.reverse();
     }
@@ -14213,9 +14804,9 @@ fn folder_git_status_counts_removed_paths_and_preserves_path_bytes() {
         .files
         .iter()
         .filter(|row| row.directory)
-        .map(|row| (row.path.as_bytes(), row.folder_git_status))
+        .map(|row| (row.path.as_bytes(), row.git_status))
         .collect();
-    let modified = Some(FolderGitStatus::Modified);
+    let modified = Some(TreeGitStatus::Modified);
     assert_eq!(
         statuses,
         [
@@ -14225,6 +14816,129 @@ fn folder_git_status_counts_removed_paths_and_preserves_path_bytes() {
             (b"old\xff", modified),
             (b"rename-source", modified),
         ],
+    );
+}
+
+#[test]
+fn a_file_changed_in_several_ways_shows_the_most_telling_one() {
+    use ChangeArea::{Conflict, Staged, Unstaged, Untracked};
+    let cases: [(&str, &[(ChangeArea, ChangeKind)], TreeGitStatus); 6] = [
+        (
+            "conflict",
+            &[
+                (Staged, ChangeKind::Added),
+                (Conflict, ChangeKind::Unmerged),
+            ],
+            TreeGitStatus::Conflicted,
+        ),
+        (
+            "copied",
+            &[(Staged, ChangeKind::Copied)],
+            TreeGitStatus::Copied,
+        ),
+        (
+            "deleted",
+            &[
+                (Staged, ChangeKind::Modified),
+                (Unstaged, ChangeKind::Deleted),
+            ],
+            TreeGitStatus::Deleted,
+        ),
+        // `git rm --cached` keeps the file.
+        (
+            "forgotten",
+            &[
+                (Staged, ChangeKind::Deleted),
+                (Untracked, ChangeKind::Untracked),
+            ],
+            TreeGitStatus::Untracked,
+        ),
+        (
+            "renamed",
+            &[
+                (Staged, ChangeKind::Renamed),
+                (Unstaged, ChangeKind::Modified),
+            ],
+            TreeGitStatus::Renamed,
+        ),
+        (
+            "typed",
+            &[(Unstaged, ChangeKind::TypeChanged)],
+            TreeGitStatus::TypeChanged,
+        ),
+    ];
+    let mut snapshot = snapshot();
+    snapshot.files.paths = cases.map(|(path, ..)| repo_path(path)).to_vec();
+    snapshot.status.entries = cases
+        .iter()
+        .flat_map(|(path, changes, _)| {
+            changes
+                .iter()
+                .map(|(area, kind)| changed(repo_path(path), *area, *kind, None))
+        })
+        .collect();
+    for _ in 0..2 {
+        let model = SourceControlModel::ready(main_key(), &snapshot);
+        let statuses: Vec<_> = model.files.iter().map(|row| row.git_status).collect();
+        assert_eq!(statuses, cases.map(|(.., status)| Some(status)));
+        snapshot.status.entries.reverse();
+    }
+
+    // Forgotten and then ignored, the file is still there.
+    let ignored = repo_path("deleted");
+    snapshot.files.paths.retain(|path| *path != ignored);
+    snapshot.files.ignored = vec![ignored.clone()];
+    let model = SourceControlModel::ready(main_key(), &snapshot);
+    let row = model.files.iter().find(|row| row.path == ignored).unwrap();
+    assert_eq!((row.ignored, row.git_status), (true, None));
+}
+
+#[test]
+fn the_files_tree_marks_untracked_files_a_collapsed_section_left_out() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = vec![
+        changed(
+            repo_path("src/new.rs"),
+            ChangeArea::Staged,
+            ChangeKind::Added,
+            None,
+        ),
+        changed(
+            repo_path("src/new.rs"),
+            ChangeArea::Unstaged,
+            ChangeKind::Modified,
+            None,
+        ),
+    ];
+    snapshot.status.untracked_omitted = true;
+    snapshot.files.paths = ["docs/draft.md", "src/lib.rs", "src/new.rs"]
+        .map(repo_path)
+        .to_vec();
+    snapshot.files.untracked = vec![0];
+    let model = SourceControlModel::ready(main_key(), &snapshot);
+    let rows: Vec<_> = model
+        .files
+        .iter()
+        .map(|row| (&*row.chrome.accessible_name, row.git_status))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "Open folder docs, contains untracked files",
+                Some(TreeGitStatus::Untracked)
+            ),
+            (
+                "Open file docs/draft.md, untracked",
+                Some(TreeGitStatus::Untracked)
+            ),
+            (
+                "Open folder src, contains changes",
+                Some(TreeGitStatus::Modified)
+            ),
+            ("Open file src/lib.rs", None),
+            ("Open file src/new.rs, added", Some(TreeGitStatus::Added)),
+        ]
     );
 }
 
@@ -15217,6 +15931,74 @@ fn a_discard_is_raised_unconfirmed_and_only_the_dialog_can_confirm_it() {
 
     state.apply(&SidebarAction::CancelDiscard);
     assert!(state.pending_discard().is_none());
+}
+
+#[test]
+fn a_discard_offers_undo_until_its_files_are_back() {
+    use crate::repository::MutationOutcome;
+    let key = main_key();
+    let mut source = source_control();
+    let mut state = SidebarState::default();
+    let undo = |recovery: &str, names: &[&str]| SavedDiscard {
+        recovery: recovery.into(),
+        paths: names
+            .iter()
+            .map(|name| RepoPath::parse(name).unwrap())
+            .collect(),
+    };
+    let offered = |state: &SidebarState, source: &SourceControlModel| {
+        frame_enter_presses(
+            &headless_renderer(),
+            worktree_panel::source_control_notices(state, source, false, PanelScope::default())
+                .into(),
+        )
+    };
+    let said = |state: &SidebarState, source: &SourceControlModel| {
+        laid_out_texts(
+            worktree_panel::source_control_notices(state, source, false, PanelScope::default())
+                .into(),
+            Size::new(300.0, 200.0),
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect::<Vec<_>>()
+    };
+    let undo_action = SidebarAction::UndoDiscard { key: key.clone() };
+    assert!(!offered(&state, &source).contains(&undo_action));
+
+    state.offer_discard_undo(&key, undo("first", &["src/a.rs"]));
+    state.offer_discard_undo(&key, undo("second", &["b.rs", "c.rs"]));
+    assert!(offered(&state, &source).contains(&undo_action));
+    assert!(said(&state, &source).contains(&"Discarded 2 files.".to_owned()));
+
+    // A command already running against the worktree holds it.
+    source.set_mutation(Some(MutationKind::Stage));
+    assert!(!offered(&state, &source).contains(&undo_action));
+    source.set_mutation(None);
+
+    // What an undo refused stays on offer, then the discard before it.
+    state.settle_discard_undo(
+        &key,
+        "second",
+        &Discarded {
+            outcome: MutationOutcome::PartiallyApplied {
+                paths: vec![RepoPath::parse("b.rs").unwrap()],
+                failures: Vec::new(),
+            },
+            recovery: Some("second".into()),
+        },
+    );
+    assert!(said(&state, &source).contains(&"Discarded c.rs.".to_owned()));
+    // One whose copies are gone cannot block the one before it.
+    state.settle_discard_undo(
+        &key,
+        "second",
+        &Discarded::nothing_saved(MutationOutcome::Applied { paths: Vec::new() }),
+    );
+    assert!(said(&state, &source).contains(&"Discarded a.rs.".to_owned()));
+
+    state.apply(&SidebarAction::DismissDiscardUndo { key: key.clone() });
+    assert!(state.discard_undo(&key).is_none());
 }
 
 #[test]
@@ -16691,6 +17473,40 @@ fn panel_texts(model: &SidebarModel, state: &SidebarState) -> Vec<String> {
     .collect()
 }
 
+/// Someone who wrote a message to amend one commit must see that another came
+/// after it, and can't put the message on that one by pressing the button.
+#[test]
+fn an_amend_stops_when_the_last_commit_changes() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries.clear();
+    let (mut model, mut state) = operation_panel(&snapshot);
+    let warned = |model: &SidebarModel, state: &SidebarState| {
+        panel_texts(model, state)
+            .iter()
+            .any(|text| text.starts_with("The last commit has changed"))
+    };
+    let amends = |model: &SidebarModel, state: &SidebarState| {
+        frame_enter_presses(&headless_renderer(), git_panel(model, state, 380.0, false))
+            .iter()
+            .any(|action| matches!(action, SidebarAction::Commit { amend: true, .. }))
+    };
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key: main_key(),
+        message: "Better words".into(),
+    });
+    state.apply(&SidebarAction::AmendChanged {
+        key: main_key(),
+        amend: true,
+    });
+    for (head, changed) in [("1".repeat(40), false), ("2".repeat(40), true)] {
+        model.source_control.as_mut().unwrap().head_oid = Some(head.into());
+        let source = model.source_control.as_ref().unwrap();
+        assert_eq!(state.wants_amended_message(source), None);
+        assert_eq!(warned(&model, &state), changed);
+        assert_eq!(amends(&model, &state), !changed);
+    }
+}
+
 /// A cherry-pick or revert whose changes are already present has nothing to
 /// commit, and Git refuses to commit it empty, so the panel offers Skip and
 /// keeps Commit disabled; only a merge concludes with nothing staged.
@@ -17951,7 +18767,7 @@ fn a_row_says_how_to_open_it_in_a_new_slot_and_its_menu_does_so() {
         SidebarAction::OpenInNewSlot(SelectionRow::Channel(channel))
     );
     assert_eq!(
-        CardContextCommand(card).message(),
+        CardContextCommand::OpenInNewSlot(card).message(),
         SidebarAction::OpenInNewSlot(SelectionRow::Card(card))
     );
 }

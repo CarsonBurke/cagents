@@ -645,6 +645,10 @@ pub(super) fn prepare_upgrade_with_carry_policy(
         continuing,
         prepared_input,
     });
+    // The capability is the person's word on the review it came from.
+    if let Some(unfinished) = state.services.unfinished() {
+        unfinished.exit_confirmed();
+    }
     state.begin_shutdown();
     state.shutdown_capabilities.clear();
     Ok(counts)

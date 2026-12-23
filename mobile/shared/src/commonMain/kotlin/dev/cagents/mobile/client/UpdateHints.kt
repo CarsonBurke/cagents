@@ -15,6 +15,9 @@ fun imageHint(computer: String): String = "Images need a newer cagents on ${name
 /** For attaching a photo. */
 fun photoHint(computer: String): String = "Update cagents on ${named(computer)} to send photos."
 
+/** Where the changes and pull requests in progress would be listed. */
+fun workHint(computer: String): String = "Update cagents on ${named(computer)} to read changes and pull requests here."
+
 /** For an action the computer refused with `unknown_op`. */
 fun unknownOpHint(computer: String): String = "Update cagents on ${named(computer)} to do this."
 

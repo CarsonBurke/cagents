@@ -28,6 +28,7 @@ mod scan;
 mod sizes;
 mod store;
 mod tickets;
+mod ties;
 mod transcript;
 
 use std::{
@@ -136,6 +137,16 @@ impl Signal {
     fn stop(&self) {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
         self.changed.notify_all();
+    }
+
+    /// Waits until `at`, whatever is notified meanwhile, or until stopped.
+    fn pause_until(&self, at: Instant) {
+        while let Some(observed) = self.observe()
+            && let Some(left) = at.checked_duration_since(Instant::now())
+            && !left.is_zero()
+        {
+            self.wait(observed, left);
+        }
     }
 
     fn observe(&self) -> Option<u64> {
@@ -1001,6 +1012,13 @@ impl Service {
                 .spawn(move || conversations.conversation_loop())
                 .map_err(|error| error.to_string())?,
         );
+        let lookups = handle.clone();
+        service.threads.push(
+            std::thread::Builder::new()
+                .name("work-lookups".into())
+                .spawn(move || lookups.lookup_loop())
+                .map_err(|error| error.to_string())?,
+        );
         let publisher = handle.clone();
         service.threads.push(
             std::thread::Builder::new()
@@ -1048,6 +1066,7 @@ impl Drop for Service {
         self.handle.0.forge.stop();
         self.handle.0.publisher.stop();
         self.handle.0.conversations.signal.stop();
+        self.handle.0.conversations.lookups.stop();
         self.handle.0.jobs.stop();
         self.handle.0.unmeasured.stop();
         for thread in self.threads.drain(..) {
@@ -2229,6 +2248,7 @@ impl Handle {
                 };
             let recovered = listing_recovered(&previous_forge, &tracked.forge);
             drop(shared);
+            self.tie_items(&target.repository);
             self.changed();
             if recovered {
                 self.listing_recovered();
