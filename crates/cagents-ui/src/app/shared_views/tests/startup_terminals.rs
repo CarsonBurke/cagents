@@ -2521,10 +2521,7 @@ fn a_held_terminal_under_a_retained_restore_does_not_promise_to_reconnect() {
     );
     assert!(window.app.startup_terminal_gave_up(card));
     assert!(window.app.startup_pane_held(card));
-    assert_eq!(
-        window.app.startup_gave_up_title(card),
-        "Reconnect unavailable"
-    );
+    assert_eq!(window.app.startup_gave_up_title(card), "Couldn't reconnect");
     let caption = window.app.startup_gave_up_caption(card);
     assert!(
         caption.contains("cannot reconnect until the terminal service restarts"),
@@ -2553,7 +2550,7 @@ fn a_failure_once_the_registry_has_answered_outlives_later_model_updates() {
     assert!(window.app.startup_terminal_gave_up(card));
     assert_eq!(
         window.app.startup_terminal_tab_status(card),
-        Some(Some(("Reconnect unavailable", false)))
+        Some(Some(("Couldn't reconnect. Open it to see why.", false)))
     );
 }
 
