@@ -203,7 +203,7 @@ internal class WorkItemModel(private val vm: MainViewModel) : ViewModel() {
             if (done != null) {
                 open = null
                 if (step == WorkStep.Commit) commitDraft = CommitDraft() else if (step == WorkStep.OpenPullRequest) pullRequestDraft = null
-                vm.tell(done.text)
+                vm.tell(done.text, done.url)
                 // The list may say the same of it as before.
                 changesAs = null
                 this@WorkItemModel.item?.let(::follow)
@@ -351,13 +351,18 @@ fun WorkItemScreen(
 
 /** Opens [address] in the browser, saying so when the phone has none. */
 private fun UriHandler.open(address: String, vm: MainViewModel) {
-    if (!isWebAddress(address)) return
-    try {
-        openUri(address)
-    } catch (_: IllegalArgumentException) {
-        vm.tell("No app on this phone opens web pages.")
-    }
+    if (isWebAddress(address) && !opened(address)) vm.tell(NO_BROWSER)
 }
+
+/** Opens a web [address] in the browser; false when the phone has none. */
+internal fun UriHandler.opened(address: String): Boolean = try {
+    openUri(address)
+    true
+} catch (_: IllegalArgumentException) {
+    false
+}
+
+internal const val NO_BROWSER = "No app on this phone opens web pages."
 
 @Composable
 private fun Page(

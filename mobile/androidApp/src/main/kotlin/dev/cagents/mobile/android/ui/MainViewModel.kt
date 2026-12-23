@@ -159,7 +159,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     internal val unconfirmed = UnconfirmedMessages(
         graph.sends,
         graph.drafts,
-    ) { _messages.trySend(it) }
+    ) { _messages.trySend(ShortMessage(it)) }
 
     /** The id [session] goes by now; null when it hasn't changed. */
     internal fun wentTo(session: String): String? = generateSequence(moved.value[session]) { moved.value[it] }.lastOrNull()
@@ -314,11 +314,11 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
                 .awaitAll()
                 .mapNotNull { it?.ifEmpty { null } }
             if (failures.isEmpty()) {
-                if (unsure > 0) _messages.send("The answer was lost. What wasn’t cleared shows here once the computer is back.")
+                if (unsure > 0) _messages.send(ShortMessage("The answer was lost. What wasn’t cleared shows here once the computer is back."))
                 return@launch
             }
             val why = failures.first()
-            _messages.send(if (notices.size == 1) why else "Couldn't clear ${failures.size} of ${notices.size}. $why")
+            _messages.send(ShortMessage(if (notices.size == 1) why else "Couldn't clear ${failures.size} of ${notices.size}. $why"))
         }
     }
 
@@ -373,12 +373,12 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         settings.hosts.mapNotNull { host -> graph.hostKeys.pinned(settings.hostKeyId(host))?.let { host to it } }.toMap()
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
-    /** Shows [message] briefly, as for a control the computer can't serve yet. */
-    fun tell(message: String) {
-        _messages.trySend(message)
+    /** Shows [message] briefly, as for a control the computer can't serve yet, with a way to open the web page at [link]. */
+    fun tell(message: String, link: String? = null) {
+        _messages.trySend(ShortMessage(message, link))
     }
 
-    private val _messages = Channel<String>(Channel.BUFFERED)
+    private val _messages = Channel<ShortMessage>(Channel.BUFFERED)
     /** Short messages for a snackbar, such as why an action failed. */
     val messages = _messages.receiveAsFlow()
 
@@ -663,7 +663,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _messages.send(answerFailure(e, computer()))
+                _messages.send(ShortMessage(answerFailure(e, computer())))
             } finally {
                 _answering.update { it - key }
             }
@@ -891,7 +891,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             onSuccess()
         } else {
             onFailure()
-            _messages.send(failure)
+            _messages.send(ShortMessage(failure))
         }
     }
 
