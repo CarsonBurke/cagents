@@ -2262,6 +2262,39 @@ mod tests {
         );
     }
 
+    /// Nothing reconnects a chat behind its CLI terminal, which is what its
+    /// card shows. It is brought back when the reader returns to it.
+    #[test]
+    fn a_chat_lost_behind_its_terminal_reconnects_once_the_reader_returns() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        super::super::tests::write(&mut app, card, "Keep this unsent note.");
+        let target = chat_runtime(&app, card).target;
+        let Some(CardRuntime::Chat(runtime)) = app.cards.remove(&card) else {
+            panic!("a live chat");
+        };
+        runtime
+            .handle()
+            .expect("a connected conversation")
+            .disconnect_for_test();
+        app.chat_ui.parked.insert(card, runtime);
+        drop(app.update(Message::ChatUi(Action::Wake(
+            target,
+            Wake::Disconnected("fixture: the stream dropped".into()),
+        ))));
+        assert!(app.chat_ui.parked[&card].disconnected);
+        assert!(!app.chat_ui.reattach.tracks(card));
+
+        drop(app.update(Message::ChatUi(Action::Switch(card))));
+        assert!(app.chat_ui.reattach.waits(card));
+        assert!(chat_runtime(&app, card).rejoin.follows());
+        make_attempt(&mut app, card);
+        reconnect(&mut app, card);
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.disconnected);
+        assert_eq!(runtime.composer.text().trim(), "Keep this unsent note.");
+    }
+
     #[test]
     fn a_managed_chat_its_daemon_left_reopens_only_when_the_reader_asks() {
         let mut app = test_app();
