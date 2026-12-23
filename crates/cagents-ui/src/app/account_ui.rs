@@ -155,6 +155,10 @@ pub(super) struct State {
     store: Option<Store>,
     homes: Option<Homes>,
     remote_system_homes: BTreeMap<Provider, PathBuf>,
+    /// What the device a device window works on says its new agents start
+    /// with (#7755). `None` before its daemon answers, or from one too old
+    /// to say.
+    device_new_agents: Option<crate::new_agents::Defaults>,
     remote_cache_keys: BTreeMap<AccountId, String>,
     /// The clock as of the last event that read it. Views format against
     /// this rather than reading the clock themselves, so a frame is a pure
@@ -401,6 +405,7 @@ impl State {
             store,
             homes,
             remote_system_homes: BTreeMap::new(),
+            device_new_agents: None,
             remote_cache_keys: BTreeMap::new(),
             now_ms: now_ms(),
             popover: None,
@@ -846,6 +851,49 @@ impl State {
     /// Whether `provider` is in use, rather than turned off in the settings.
     pub(super) fn uses(&self, provider: Provider) -> bool {
         !self.turned_off.contains(&provider)
+    }
+
+    pub(super) fn device_new_agents(&self) -> Option<&crate::new_agents::Defaults> {
+        self.device_new_agents.as_ref()
+    }
+
+    pub(super) fn set_device_new_agents(&mut self, reported: Option<crate::new_agents::Defaults>) {
+        self.device_new_agents = reported;
+    }
+
+    /// Whether `provider` can start a new conversation where this window's
+    /// run, by its accounts' last readings.
+    pub(super) fn standing(&self, provider: Provider) -> crate::new_agents::Standing {
+        use crate::new_agents::{Standing, Unavailable, signed_out};
+        let status = |account: &AccountState| {
+            account
+                .usage()
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.status)
+        };
+        let signed_out = signed_out(
+            self.of(provider)
+                .map(|account| (provider, status(account))),
+        )
+        .contains(&provider);
+        if let Some(why) = Unavailable::of(
+            self.uses(provider),
+            self.cli_missing(provider).then_some(false),
+            signed_out,
+        ) {
+            return Standing::Unavailable(why);
+        }
+        let proven = self.of(provider).any(|account| match status(account) {
+            Some(UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited) => true,
+            Some(UsageStatus::Unavailable) => account.usage().identity.is_some(),
+            Some(UsageStatus::NeedsLogin) | None => false,
+        });
+        if proven {
+            Standing::Proven
+        } else {
+            Standing::Unproven
+        }
     }
 
     /// The providers turned off in the settings, in the order the app lists

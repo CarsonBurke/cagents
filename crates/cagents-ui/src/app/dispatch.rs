@@ -1303,6 +1303,7 @@ impl Cagents {
                         into.set_candidates_enabled(settings.candidates_enabled);
                         into.chat_permission_modes = settings.chat_permission_modes.clone();
                         into.chat_model_preferences = settings.chat_model_preferences.clone();
+                        into.new_agents = settings.new_agents.clone();
                         into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
                         into.notify_merged_worktrees = settings.notify_merged_worktrees;
                     };
@@ -1310,7 +1311,7 @@ impl Cagents {
                         adopt(Arc::make_mut(&mut saved.settings));
                     }
                     drop(lane);
-                    self.observe_chat_model_preferences(&settings);
+                    let new_chats = self.new_chat_defaults();
                     let previous = self.settings.clone();
                     adopt(&mut self.settings);
                     adopt(Arc::make_mut(&mut self.settings_persistence.base));
@@ -1324,10 +1325,13 @@ impl Cagents {
                             .preferences(self.settings.notifications);
                     }
                     let candidates = self.sync_candidates_enabled();
-                    if self.account_ui.set_turned_off(&self.settings) {
-                        return Task::batch([candidates, self.accounts_surface_changed()]);
-                    }
-                    return candidates;
+                    let accounts = if self.account_ui.set_turned_off(&self.settings) {
+                        self.accounts_surface_changed()
+                    } else {
+                        Task::none()
+                    };
+                    let drafts = self.new_chat_defaults_changed(&new_chats);
+                    return Task::batch([candidates, accounts, drafts]);
                 }
                 Task::none()
             }

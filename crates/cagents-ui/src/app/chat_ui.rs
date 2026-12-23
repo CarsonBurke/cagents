@@ -188,6 +188,7 @@ use revised::Revised;
 mod held_first_send;
 mod history_resume;
 mod literal_content;
+mod new_defaults;
 mod logical_prose;
 mod opening_name;
 mod page_previews;

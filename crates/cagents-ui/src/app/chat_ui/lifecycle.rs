@@ -157,14 +157,17 @@ impl Cagents {
         self.available_chat_provider().unwrap_or(Provider::Codex)
     }
 
-    /// The provider a new conversation starts on: the focused or latest open
-    /// conversation's, else Codex, else the first other provider with native
-    /// chat. Each must be turned on, and not known to lack its CLI where this
-    /// window's conversations run, as Accounts reports: a device window
-    /// skips a provider its device doesn't have. `None` when none qualifies.
+    /// The provider a new conversation starts on, as
+    /// [`crate::new_agents::Defaults::harness`] resolves this window's
+    /// defaults: starting with what was used last, the focused or latest
+    /// open conversation's, else the one last used; otherwise the one chosen
+    /// in Settings. One turned off, missing or signed out where this
+    /// window's conversations run, as Accounts reports, gives way to the
+    /// first that can start one. `None` when none can.
     pub(in crate::app) fn available_chat_provider(&self) -> Option<Provider> {
         let available = |provider| self.chat_provider_available(provider);
-        self.workspace
+        let current = self
+            .workspace
             .focused()
             .and_then(|card| self.card_state(card))
             .into_iter()
@@ -180,8 +183,8 @@ impl Cagents {
                     Some(session.launch.provider)
                 }
                 _ => None,
-            })
-            .or_else(|| self.default_chat_provider())
+            });
+        self.new_chat_harness(current).provider
     }
 
     /// Whether `provider` is turned on and not known to lack its CLI where
@@ -191,12 +194,10 @@ impl Cagents {
     }
 
     /// The provider a new conversation starts on when no open conversation
-    /// names one: Codex, else the first other available provider with native
-    /// chat. It depends only on Accounts, so every window of a device agrees.
+    /// names one. It depends only on the defaults and Accounts, so every
+    /// window of a computer agrees.
     pub(super) fn default_chat_provider(&self) -> Option<Provider> {
-        std::iter::once(Provider::Codex)
-            .chain(crate::account::Account::REPORTED)
-            .find(|provider| provider.has_native_chat() && self.chat_provider_available(*provider))
+        self.new_chat_harness(None).provider
     }
 
     /// Moves untouched private drafts off providers Accounts now finds missing.
@@ -289,7 +290,7 @@ impl Cagents {
             %card,
             from = runtime.session.launch.provider.label(),
             to = provider.label(),
-            "moved an untouched draft off a provider that isn't installed"
+            "restarted an untouched draft as a new one"
         );
         runtime.snapshot = Arc::new(snapshot);
         runtime.unlisted_preference = unlisted;

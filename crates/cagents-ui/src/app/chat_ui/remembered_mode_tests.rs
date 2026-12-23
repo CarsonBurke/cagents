@@ -1186,3 +1186,147 @@ async fn a_forbidden_mode_s_stricter_stand_in_starts_whatever_the_project_sets()
             .is_some_and(|note| note.contains("permission policy changed"))
     );
 }
+
+/// Sets what new chats start with, as Settings does.
+fn set_defaults(app: &mut Cagents, set: impl FnOnce(&mut AppSettings)) {
+    let before = app.new_chat_defaults();
+    app.settings.new_agents.start_with = crate::settings::StartWith::Fixed;
+    set(&mut app.settings);
+    drop(app.new_chat_defaults_changed(&before));
+}
+
+fn chosen_model(app: &Cagents, card: CardId) -> (Provider, Option<&str>, Option<&str>) {
+    let runtime = chat_runtime(app, card);
+    (
+        runtime.session.launch.provider,
+        runtime.snapshot.selected_model.as_deref(),
+        runtime.snapshot.reasoning.as_deref(),
+    )
+}
+
+/// With defaults set, a chat's own changes stay in that chat, and the next
+/// one starts on the defaults, whatever the chat it was opened from runs.
+#[test]
+fn a_change_in_a_chat_leaves_set_defaults_alone() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    set_defaults(&mut app, |settings| {
+        settings.set_new_agent_harness(Some(Provider::Claude));
+        settings.set_chat_model_preference(
+            Provider::Claude,
+            Some("default-model".into()),
+            Some("high".into()),
+        );
+        settings.set_chat_permission_mode(Provider::Claude, "acceptEdits");
+        settings.set_chat_permission_mode(Provider::Codex, "readOnly");
+    });
+    let defaults = app.new_chat_defaults();
+
+    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    settle_draft_permission(&mut app, card);
+    assert_eq!(
+        chosen_model(&app, card),
+        (Provider::Claude, Some("default-model"), Some("high"))
+    );
+    assert_eq!(draft_mode(&app, card), both("acceptEdits"));
+    choose_mode(&mut app, card, "bypassPermissions");
+    let target = chat_runtime(&app, card).target;
+    drop(app.update(Message::ChatUi(Action::DraftModel(
+        target,
+        Provider::Codex,
+        Some("other-model".into()),
+    ))));
+    settle_draft_permission(&mut app, card);
+    assert_eq!(draft_mode(&app, card), both("readOnly"));
+    choose_mode(&mut app, card, "yolo");
+    live_codex(&mut app, "open-elsewhere", "yolo");
+    assert_eq!(app.new_chat_defaults(), defaults);
+
+    assert_eq!(app.preferred_chat_provider(), Provider::Claude);
+    let next = draft_chat_for_provider(&mut app, Provider::Claude);
+    settle_draft_permission(&mut app, next);
+    assert_eq!(
+        chosen_model(&app, next),
+        (Provider::Claude, Some("default-model"), Some("high"))
+    );
+    assert_eq!(draft_mode(&app, next), both("acceptEdits"));
+}
+
+/// Starting with what was used last, the agent a draft was moved to is the
+/// one a chat with no other open starts on.
+#[test]
+fn the_agent_used_last_starts_the_next_chat_once_none_is_open() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    assert_eq!(app.preferred_chat_provider(), Provider::Codex);
+    let card = draft_chat_for_provider(&mut app, Provider::Codex);
+    let target = chat_runtime(&app, card).target;
+    drop(app.update(Message::ChatUi(Action::DraftModel(
+        target,
+        Provider::Claude,
+        None,
+    ))));
+    assert_eq!(app.settings.new_agent_harness(), Some(Provider::Claude));
+    let empty = {
+        let mut empty = crate::app::tests::context_inspector_test_app(false);
+        empty.settings = app.settings.clone();
+        empty
+    };
+    assert_eq!(empty.preferred_chat_provider(), Provider::Claude);
+}
+
+/// A new chat nobody has touched starts with defaults as they are set. One
+/// whose text, model or permissions are the person's keeps them.
+#[test]
+fn only_an_untouched_new_chat_takes_defaults_set_later() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let untouched = draft_chat_for_provider(&mut app, Provider::Codex);
+    let picked = draft_chat_for_provider(&mut app, Provider::Codex);
+    choose_mode(&mut app, picked, "readOnly");
+    let written = draft_chat_for_provider(&mut app, Provider::Codex);
+    let target = chat_runtime(&app, written).target;
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Fix the build"));
+
+    set_defaults(&mut app, |settings| {
+        settings.set_new_agent_harness(Some(Provider::Claude));
+        settings.set_chat_permission_mode(Provider::Claude, "manual");
+    });
+    settle_draft_permission(&mut app, untouched);
+    assert_eq!(
+        chat_runtime(&app, untouched).session.launch.provider,
+        Provider::Claude
+    );
+    assert_eq!(draft_mode(&app, untouched), both("manual"));
+    assert_eq!(draft_mode(&app, picked), both("readOnly"));
+    assert_eq!(
+        chat_runtime(&app, written).session.launch.provider,
+        Provider::Codex
+    );
+}
+
+/// A window of another device starts chats with the defaults set on it, and
+/// leaves this computer's own choices alone while it does.
+#[test]
+fn a_device_s_set_defaults_start_its_windows_chats() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings
+        .set_chat_permission_mode(Provider::Claude, "acceptEdits");
+    let here = app.settings.clone();
+    let mut there = AppSettings::default();
+    there.new_agents.start_with = crate::settings::StartWith::Fixed;
+    there.set_new_agent_harness(Some(Provider::Claude));
+    there.set_chat_permission_mode(Provider::Claude, "manual");
+    drop(app.take_device_new_agents(Some(crate::new_agents::Defaults::of(&there))));
+
+    assert_eq!(app.preferred_chat_provider(), Provider::Claude);
+    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    settle_draft_permission(&mut app, card);
+    assert_eq!(draft_mode(&app, card), both("manual"));
+    choose_mode(&mut app, card, "bypassPermissions");
+    assert_eq!(app.settings, here);
+
+    drop(app.take_device_new_agents(None));
+    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    settle_draft_permission(&mut app, card);
+    assert_eq!(draft_mode(&app, card), both("acceptEdits"));
+}

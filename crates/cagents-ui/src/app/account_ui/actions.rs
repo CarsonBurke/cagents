@@ -1535,6 +1535,7 @@ impl Cagents {
                 };
                 self.account_ui.homes = snapshot.homes;
                 self.account_ui.remote_system_homes = snapshot.system_homes;
+                let new_agents = snapshot.new_agents;
                 self.account_ui.remote_cache_keys = snapshot.cache_keys.clone();
                 self.account_ui.set_registry(snapshot.registry.clone());
                 self.account_ui.sync_accounts();
@@ -1568,7 +1569,7 @@ impl Cagents {
                         )
                     }),
                 );
-                self.update_account_ui(Action::Loaded(Box::new(Loaded {
+                let loaded = self.update_account_ui(Action::Loaded(Box::new(Loaded {
                     generation,
                     account_catalogs,
                     registry: Ok(snapshot.registry),
@@ -1576,7 +1577,11 @@ impl Cagents {
                     installed: snapshot.installed,
                     catalogs: snapshot.catalogs,
                     provisional: false,
-                })))
+                })));
+                // With the accounts in place, so a new chat that moves to
+                // the device's defaults picks its account as a new one would.
+                let defaults = self.take_device_new_agents(new_agents);
+                Task::batch([loaded, defaults])
             }
             Action::RemoteLogin(id, owner, result) => {
                 if !self.finish_login_preparation(&id, owner) {

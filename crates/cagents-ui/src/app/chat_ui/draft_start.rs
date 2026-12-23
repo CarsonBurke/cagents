@@ -1579,6 +1579,7 @@ impl Cagents {
         // The checkpoint saves the candidate here. Only the host's reservation
         // publishes it to the shared pane, together with its draft lineage.
         self.commit_chat_session(target.card, pending.candidate.clone());
+        let used = self.remember_chat_harness(pending.candidate.launch.provider);
         let pane_start = crate::terminal_ipc::PaneChatStart {
             registry: pending.registry,
             card: target.card,
@@ -1591,14 +1592,17 @@ impl Cagents {
             match self.first_send_admission(target.card, scope) {
                 super::super::shared_views::FirstSendAdmission::Admitted => {}
                 super::super::shared_views::FirstSendAdmission::Waiting => {
-                    return self.hold_first_send(target, pane_start, scope.clone());
+                    return Task::batch([
+                        used,
+                        self.hold_first_send(target, pane_start, scope.clone()),
+                    ]);
                 }
                 super::super::shared_views::FirstSendAdmission::Refused => {
-                    return self.refuse_first_send(target, scope);
+                    return Task::batch([used, self.refuse_first_send(target, scope)]);
                 }
             }
         }
-        self.start_chat_with_admission(
+        let start = self.start_chat_with_admission(
             target.card,
             pending.candidate,
             chat::Intent::Start,
@@ -1608,7 +1612,8 @@ impl Cagents {
             Some(pane_start),
             None,
             false,
-        )
+        );
+        Task::batch([used, start])
     }
 
     pub(in crate::app) fn chat_update_resume_advanced(

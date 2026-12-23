@@ -3,8 +3,8 @@
 //!
 //! The choices belong to the computer an agent runs on. Its windows, phone
 //! bridge, command line and daemon read them from its settings, and a window
-//! of another device reads that device's through its Accounts snapshot
-//! ([`crate::device_service::AccountSnapshot::new_agents`]). Each then
+//! of another device reads the defaults set there through its Accounts
+//! snapshot ([`crate::device_service::AccountSnapshot::new_agents`]). Each then
 //! resolves them against what that computer has, so a harness that is off,
 //! missing or signed out never stops a new agent from starting.
 
@@ -430,6 +430,19 @@ impl Defaults {
         }
     }
 
+    /// What a window starts new chats with, from the `settings` of the
+    /// computer it is on and, for a window of another device, the `device`'s
+    /// own choices where its daemon reports them. Defaults set on the device
+    /// hold for every chat it runs. What was used last there is not this
+    /// person's last use here, so without set defaults the window goes by its
+    /// own computer's choices.
+    pub fn for_window(settings: &AppSettings, device: Option<&Self>) -> Self {
+        device
+            .filter(|device| device.are_set())
+            .cloned()
+            .unwrap_or_else(|| Self::of(settings))
+    }
+
     /// Whether these are defaults the person set, in Settings or with "Make
     /// default", rather than what they happened to use last.
     ///
@@ -454,6 +467,19 @@ impl Defaults {
     /// against what the provider offers now.
     pub fn choice(&self, provider: Provider) -> Option<&Choice> {
         self.choices.get(provider.executable())
+    }
+
+    /// The permission mode chosen for `provider`'s new agents, before
+    /// checking that they can start in it. Plan mode is a stance for one
+    /// task, never a start, and a provider without modes to choose from has
+    /// none to be held to.
+    pub fn chosen_permission_mode(&self, provider: Provider) -> Option<&str> {
+        self.choice(provider)?
+            .permission_mode
+            .as_deref()
+            .filter(|mode| {
+                *mode != permission_mode::PLAN && !permission_mode::draft_modes(provider).is_empty()
+            })
     }
 
     /// The harness a new agent starts on.
@@ -538,20 +564,13 @@ impl Defaults {
     /// chosen while it is among `offered`, the draft modes the agent may
     /// start in there, and otherwise the nearest stricter one of them
     /// ([`crate::agent_execution::permission::nearest_stricter`]), never the
-    /// provider's own default, which can allow more than was chosen. Plan
-    /// mode is a stance for one task, never a start.
+    /// provider's own default, which can allow more than was chosen.
     pub fn permission_mode<'a>(
         &'a self,
         provider: Provider,
         offered: &'a [String],
     ) -> Permission<'a> {
-        let Some(chosen) = self
-            .choice(provider)
-            .and_then(|choice| choice.permission_mode.as_deref())
-            .filter(|mode| *mode != permission_mode::PLAN)
-            // A provider without modes to choose from has none to be held to.
-            .filter(|_| !permission_mode::draft_modes(provider).is_empty())
-        else {
+        let Some(chosen) = self.chosen_permission_mode(provider) else {
             return Permission {
                 mode: None,
                 dropped: None,
@@ -619,6 +638,27 @@ mod tests {
         // With nothing chosen yet, Codex.
         let fresh = defaults(StartWith::LastUsed, None);
         assert_eq!(harness(&fresh, None, &[]).provider, Some(Provider::Codex));
+    }
+
+    #[test]
+    fn a_window_of_a_device_follows_only_defaults_set_there() {
+        let mut settings = AppSettings::default();
+        settings.set_chat_permission_mode(Provider::Claude, "manual");
+        let here = Defaults::of(&settings);
+        let there = |start_with| {
+            let mut settings = AppSettings::default();
+            settings.new_agents.start_with = start_with;
+            settings.set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+            Defaults::of(&settings)
+        };
+        assert_eq!(Defaults::for_window(&settings, None), here);
+        // The mode someone last used there isn't one this person chose.
+        assert_eq!(
+            Defaults::for_window(&settings, Some(&there(StartWith::LastUsed))),
+            here
+        );
+        let set = there(StartWith::Fixed);
+        assert_eq!(Defaults::for_window(&settings, Some(&set)), set);
     }
 
     #[test]
