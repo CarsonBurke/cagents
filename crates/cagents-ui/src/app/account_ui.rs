@@ -1618,10 +1618,39 @@ struct AccountState {
     /// Whether that sign-in ended without a reading since that found the
     /// account signed in.
     sign_in_unread: bool,
-    /// When a sign-in worked whose reading of the account is on its way.
-    reading_sign_in: Option<Millis>,
+    /// The reading of the account a sign-in that worked is waiting for.
+    reading_sign_in: Option<SignInReading>,
     confirmed: LoginConfirmed,
     reset: resets::State,
+}
+
+/// The reading that says what a sign-in that worked signed in as.
+#[derive(Debug, Clone, Copy)]
+struct SignInReading {
+    /// When the sign-in worked.
+    since: Millis,
+    /// Whether the account was asked again after not answering.
+    retried: bool,
+    /// Whether the account didn't answer, so nothing is on its way.
+    unanswered: bool,
+}
+
+impl SignInReading {
+    /// A reading that takes longer has no answer to wait for.
+    const WAIT_MS: Millis = 30_000;
+
+    fn new(since: Millis) -> Self {
+        Self {
+            since,
+            retried: false,
+            unanswered: false,
+        }
+    }
+
+    /// Whether an answer is still expected.
+    fn awaited(self, now: Millis) -> bool {
+        !self.unanswered && now.saturating_sub(self.since) < Self::WAIT_MS
+    }
 }
 
 /// How often this window has read an account as signed in, for conversations
@@ -1682,6 +1711,26 @@ impl AccountState {
 
     fn usage(&self) -> &Usage {
         self.probe.usage()
+    }
+
+    /// Takes up a reading that said nothing of the sign-in that just worked:
+    /// the account is asked once more, soon, as what kept it from answering
+    /// has often passed by then. After that, its next reading is due as any
+    /// other's is.
+    fn sign_in_not_read(&mut self) -> Option<Task<Message>> {
+        /// Long enough for another window's reading to be done with the CLI.
+        const AGAIN: Duration = Duration::from_secs(3);
+        let reading = self.reading_sign_in.as_mut()?;
+        if reading.retried {
+            reading.unanswered = true;
+            return None;
+        }
+        reading.retried = true;
+        let (id, owner) = (self.id.clone(), self.owner);
+        Some(cosmic::task::future(async move {
+            tokio::time::sleep(AGAIN).await;
+            Message::AccountUi(Action::ReadSignInAgain { id, owner })
+        }))
     }
 
     /// Lets go of the sign-in this window started, whose end the next reading
@@ -2013,6 +2062,12 @@ pub enum Action {
     RemoteLogin(AccountId, u64, Result<LaunchRecipe, String>),
     /// A sign-in's terminal ended with its login finished.
     SignInWorked(CardId),
+    /// Reads the account again after a sign-in to it worked and it didn't
+    /// answer.
+    ReadSignInAgain {
+        id: AccountId,
+        owner: u64,
+    },
     /// Closes a finished sign-in's terminal for where it was started from.
     LeaveSignIn(CardId),
     /// The conversation a sign-in led back to shows what sends its message
@@ -3404,6 +3459,8 @@ pub(super) struct SignIns {
     /// conversation, until the sign-in's terminal opens.
     asked_in: Option<(AccountId, CardId)>,
     returned: Option<sign_in_return::Returned>,
+    /// The open sign-ins that didn't finish and no longer need to.
+    settled: HashMap<CardId, sign_in_return::Settled>,
 }
 
 /// An open terminal whose sign-in process has not ended.
