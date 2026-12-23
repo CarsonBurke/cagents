@@ -299,7 +299,7 @@ class RepositoryManifest(unittest.TestCase):
         for path in ("tests/protocol_contract.py", "scripts/script-contracts-durations.json"):
             with self.subTest(path=path):
                 self.assertLessEqual(self.selected(path), {"script loader", "provider credential guard",
-                                                             "scripts Rust uses", "pull request landing"})
+                                                             "scripts Rust uses", "lane reads", "pull request landing"})
 
 
 class Verification(Tree):
