@@ -14,7 +14,8 @@ fn run(root: &Path, query: &str, options: Options, limits: Limits) -> (Summary, 
     let result = search_with_limits(
         root,
         query,
-        options,
+        &options,
+        &Buffers::new(),
         &CancellationToken::new(),
         |found| {
             matches.push(found);
@@ -188,7 +189,8 @@ fn skips_entire_binary_and_oversize_files() {
         summary,
         Summary {
             skipped: 3,
-            truncated: false
+            truncated: false,
+            too_large: 1,
         }
     );
     assert_eq!(matches.len(), 1);
@@ -221,13 +223,14 @@ fn reuses_find_options_and_native_line_coordinates() {
         search(
             fixture.path(),
             "(",
-            Options {
+            &Options {
                 find: FindOptions {
                     regex: true,
                     ..FindOptions::default()
                 },
                 ..Options::default()
             },
+            &Buffers::new(),
             &CancellationToken::new(),
             |_| panic!("invalid query published a match")
         )
@@ -249,7 +252,8 @@ fn cancelled_worker_releases_the_walk_between_matches() {
         let result = search(
             fixture.path(),
             "needle",
-            Options::default(),
+            &Options::default(),
+            &Buffers::new(),
             &worker_token,
             |_| {
                 delivered += 1;
@@ -326,7 +330,8 @@ fn does_not_publish_from_a_subtree_moved_out_of_the_root() {
     let result = search(
         &root,
         "needle",
-        Options::default(),
+        &Options::default(),
+        &Buffers::new(),
         &CancellationToken::new(),
         |found| {
             matches.push(found);
@@ -343,7 +348,63 @@ fn does_not_publish_from_a_subtree_moved_out_of_the_root() {
         result,
         Outcome::Complete(Summary {
             skipped: 1,
-            truncated: false
+            ..Summary::default()
         })
     );
+}
+
+#[test]
+fn path_patterns_choose_the_files_and_unsaved_text_is_what_is_searched() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    write_fixture(
+        root,
+        &[
+            ("README.md", "needle"),
+            ("src/app.rs", "needle"),
+            ("src/tests/app.rs", "needle"),
+            ("lib/deep/mod.rs", "needle"),
+            ("lib/deep/notes.txt", "needle"),
+        ],
+    );
+    let paths = |only: &str, except: &str| {
+        let options = Options {
+            only: only.into(),
+            except: except.into(),
+            ..Options::default()
+        };
+        let (_, matches) = run(root, "needle", options, Limits::DEFAULT);
+        matches
+            .into_iter()
+            .map(|found| found.path.display().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths("*.md", ""), ["README.md"]);
+    assert_eq!(paths("src/**, *.md", ""), ["README.md", "src/app.rs", "src/tests/app.rs"]);
+    assert_eq!(paths("src", "tests"), ["src/app.rs"]);
+    assert_eq!(paths("./lib/**/*.{rs,txt}", ""), ["lib/deep/mod.rs", "lib/deep/notes.txt"]);
+    assert_eq!(paths("", "*.rs, lib"), ["README.md"]);
+
+    let search_buffers = |query: &str| {
+        let buffers = Buffers::from([(PathBuf::from("src/app.rs"), "one\nedited\n".into())]);
+        let options = Options { only: "src/app.rs".into(), ..Options::default() };
+        let mut lines = Vec::new();
+        search(root, query, &options, &buffers, &CancellationToken::new(), |found| {
+            lines.push(found.line);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        lines
+    };
+    assert_eq!(search_buffers("edited"), [1]);
+    assert!(search_buffers("needle").is_empty(), "the reader has replaced it");
+    let broken = search(
+        root,
+        "needle",
+        &Options { only: "src/[".into(), ..Options::default() },
+        &Buffers::new(),
+        &CancellationToken::new(),
+        |_| panic!("a broken pattern published a match"),
+    );
+    assert!(broken.unwrap_err().contains("src/["));
 }

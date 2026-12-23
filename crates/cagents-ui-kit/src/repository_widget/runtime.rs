@@ -160,6 +160,7 @@ impl RepositoryRuntime {
             restored_navigation: None,
             pending_editor_navigation: None,
             pending_line: None,
+            pending_match: None,
             trail: trail::Trail::default(),
             pending_editor_focus: None,
             next_save_ticket: 0,

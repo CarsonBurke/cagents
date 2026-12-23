@@ -1,6 +1,8 @@
 //! Blocking worktree content search for a caller-owned worker.
 
 use std::{
+    collections::HashMap,
+    ffi::OsString,
     fs::Metadata,
     io::{self, Read},
     mem::size_of,
@@ -23,14 +25,26 @@ const MAX_IGNORE_BYTES: usize = 128 * 1024;
 const MAX_IGNORE_LINES: usize = 4096;
 const SNIPPET_BYTES: usize = 256;
 
-#[derive(Clone, Copy, Debug, Default)]
+/// How much of a file too large to search is read to tell text from data.
+const SNIFF_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Debug, Default)]
 pub struct Options {
     pub find: FindOptions,
+    /// The files to look in, as comma-separated path patterns; every file
+    /// when empty.
+    pub only: String,
+    /// The files and folders to leave out, as `only` names them.
+    pub except: String,
     pub include_ignored: bool,
     pub include_hidden: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// The text of files with unsaved changes, by path in the worktree, searched
+/// in place of what the disk has: it is what the reader sees.
+pub type Buffers = HashMap<PathBuf, String>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Match {
     pub path: PathBuf,
     /// Zero-based editor line and UTF-8 byte range within that line.
@@ -41,15 +55,17 @@ pub struct Match {
     pub snippet_start: usize,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
     /// At least one match was omitted by the count, byte or per-file limit.
     pub truncated: bool,
     /// Files or subtrees skipped due to size, binary data, depth or read failures.
     pub skipped: usize,
+    /// Those of the skipped files that are text, but too large.
+    pub too_large: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Complete(Summary),
     Cancelled,
@@ -68,11 +84,20 @@ pub enum Outcome {
 pub fn search(
     root: &Path,
     query: &str,
-    options: Options,
+    options: &Options,
+    buffers: &Buffers,
     cancellation: &CancellationToken,
     publish: impl FnMut(Match) -> ControlFlow<()>,
 ) -> Result<Outcome, String> {
-    search_with_limits(root, query, options, cancellation, publish, Limits::DEFAULT)
+    search_with_limits(
+        root,
+        query,
+        options,
+        buffers,
+        cancellation,
+        publish,
+        Limits::DEFAULT,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -95,7 +120,8 @@ impl Limits {
 fn search_with_limits(
     root: &Path,
     query: &str,
-    options: Options,
+    options: &Options,
+    buffers: &Buffers,
     cancellation: &CancellationToken,
     publish: impl FnMut(Match) -> ControlFlow<()>,
     limits: Limits,
@@ -114,11 +140,16 @@ fn search_with_limits(
         &escaped
     };
     let pattern = editor_search::pattern(expression, options.find)?;
+    let only = path_patterns(&options.only)?;
+    let except = path_patterns(&options.except)?;
     let directory = Root::open(root)
         .map_err(|error| format!("Could not search {}: {error}", root.display()))?;
     let mut search = Search {
         root: &directory,
         options,
+        only,
+        except,
+        buffers,
         cancellation,
         pattern,
         publish,
@@ -144,7 +175,10 @@ enum Stop {
 
 struct Search<'a, Publish> {
     root: &'a Root,
-    options: Options,
+    options: &'a Options,
+    only: Option<Gitignore>,
+    except: Option<Gitignore>,
+    buffers: &'a Buffers,
     cancellation: &'a CancellationToken,
     pattern: regex::Regex,
     publish: Publish,
@@ -168,17 +202,23 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
             self.rules
                 .push(IgnoreRules::load(directory, self.cancellation)?);
         }
+        // By name, so results arrive in the order they are listed in.
+        let mut names: Vec<OsString> = Vec::new();
         let read = fs_safety::any_entry_within(directory, |name| {
-            if self.stopped() {
-                return true;
-            }
             if !name.as_encoded_bytes().eq_ignore_ascii_case(b".git") {
-                path.push(name);
-                self.visit(directory, path, depth);
-                path.pop();
+                names.push(name.to_owned());
             }
             self.stopped()
         });
+        names.sort_unstable();
+        for name in names {
+            if self.stopped() {
+                break;
+            }
+            path.push(name);
+            self.visit(directory, path, depth);
+            path.pop();
+        }
         if !self.options.include_ignored {
             self.rules.pop();
         }
@@ -198,6 +238,13 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
         {
             return;
         }
+        if self
+            .except
+            .as_ref()
+            .is_some_and(|except| except.matched(&*path, is_dir).is_ignore())
+        {
+            return;
+        }
         if is_dir {
             // Each recursive level retains a directory handle and its stream.
             if depth == MAX_DEPTH
@@ -208,6 +255,14 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
             {
                 self.summary.skipped += 1;
             }
+        } else if self
+            .only
+            .as_ref()
+            .is_some_and(|only| !only.matched_path_or_any_parents(&*path, false).is_ignore())
+        {
+            // Not one of the files asked for.
+        } else if let Some(text) = self.buffers.get(path) {
+            self.scan(path, text);
         } else {
             // Resolve against the search root so a retained directory stream
             // cannot publish files from a subtree moved outside the checkout.
@@ -228,9 +283,31 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
                 self.scan(path, text);
             } else if !self.stopped() {
                 self.summary.skipped += 1;
+                if metadata.len() > self.limits.file_bytes as u64
+                    && self.starts_as_text(path, &metadata, &mut bytes)
+                {
+                    self.summary.too_large += 1;
+                }
             }
             self.bytes = bytes;
         }
+    }
+
+    /// Whether a file too large to search begins as text does, which a
+    /// picture or an archive does not.
+    fn starts_as_text(&self, path: &Path, metadata: &Metadata, bytes: &mut Vec<u8>) -> bool {
+        bytes.clear();
+        let Ok(file) = fs_safety::open_beneath(self.root, path) else {
+            return false;
+        };
+        let same = file.metadata().is_ok_and(|opened| {
+            opened.is_file() && (opened.dev(), opened.ino()) == (metadata.dev(), metadata.ino())
+        });
+        same && file.take(SNIFF_BYTES as u64).read_to_end(bytes).is_ok()
+            && !bytes.contains(&0)
+            // A character may be cut short where the reading stopped.
+            && std::str::from_utf8(bytes)
+                .map_or_else(|error| error.error_len().is_none(), |_| true)
     }
 
     fn allows(&self, path: &Path, directory: bool) -> bool {
@@ -305,6 +382,44 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
             }
         }
     }
+}
+
+/// `patterns` as Git reads the lines of an ignore file: a name matches in any
+/// folder, a path from the worktree's own, and a folder everything in it.
+/// `None` when there are none.
+fn path_patterns(patterns: &str) -> Result<Option<Gitignore>, String> {
+    let mut builder = GitignoreBuilder::new("");
+    let mut any = false;
+    for pattern in split_patterns(patterns) {
+        let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+        builder
+            .add_line(None, pattern)
+            .map_err(|_| format!("“{pattern}” isn’t a path pattern"))?;
+        any = true;
+    }
+    if !any {
+        return Ok(None);
+    }
+    builder
+        .build()
+        .map(Some)
+        .map_err(|error| format!("The path patterns can’t be read: {error}"))
+}
+
+/// The patterns between the commas, except commas inside `{a,b}`.
+fn split_patterns(patterns: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0_usize;
+    patterns
+        .split(move |character| {
+            match character {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            character == ',' && depth == 0
+        })
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
 }
 
 struct IgnoreRules {

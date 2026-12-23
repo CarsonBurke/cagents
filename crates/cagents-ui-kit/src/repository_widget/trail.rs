@@ -53,6 +53,10 @@ pub(super) struct Trail {
     /// The file being opened is one the reader is going back or forward to,
     /// so opening it is not a jump of its own.
     travelling: bool,
+    /// What is on screen is a match shown to a reader moving through a list
+    /// of them, who left the place on the trail to look. The next match
+    /// replaces it, and going to one is the end of that same jump.
+    showing_match: bool,
 }
 
 impl Trail {
@@ -104,20 +108,46 @@ impl RepositoryRuntime {
     /// Records that another file or comparison is about to take the place of
     /// this one, unless the reader is only going back or forward.
     pub(super) fn leave_place(&mut self) {
-        if !self.trail.travelling
-            && let Some(from) = self.place()
-        {
+        if self.trail.travelling {
+            return;
+        }
+        self.trail.showing_match = false;
+        if let Some(from) = self.place() {
             self.trail.jumped(from);
         }
     }
 
     /// Records that a jump left `from`, unless it went nowhere.
     pub(super) fn left(&mut self, from: Option<Place>) {
+        if self.trail.travelling {
+            return;
+        }
+        self.trail.showing_match = false;
         if let Some(from) = from
             && !self.place().is_some_and(|now| now.same_as(&from))
         {
             self.trail.jumped(from);
         }
+    }
+
+    /// Runs `open`, a jump to a match, leaving the trail alone if the last
+    /// one was only shown.
+    pub(super) fn jump_to_match<T>(
+        &mut self,
+        focus: bool,
+        open: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.trail.travelling = self.trail.showing_match;
+        let opened = open(self);
+        self.trail.travelling = false;
+        self.trail.showing_match = !focus;
+        opened
+    }
+
+    /// The reader is in the file now, so a match shown there is a place of
+    /// its own to leave.
+    pub(super) fn settle_on_match(&mut self) {
+        self.trail.showing_match = false;
     }
 
     fn next_place(&self, travel: Travel) -> Option<&Place> {

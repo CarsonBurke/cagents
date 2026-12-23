@@ -3396,7 +3396,10 @@ where
             }
         }
         let translation = text_bounds.position() - Point::ORIGIN + horizontal;
-        let selection = state.focus.as_ref().map(|_| internal.selection());
+        // A caret says where typing goes, so it needs the keyboard; selected
+        // text stays marked without it, as when a search shows a match here.
+        let selection = Some(internal.selection())
+            .filter(|selection| state.focus.is_some() || matches!(selection, Selection::Range(_)));
         if let Some(Selection::Range(ranges)) = &selection {
             let mut selection_color = style.selection;
             selection_color.a *= 0.24;
