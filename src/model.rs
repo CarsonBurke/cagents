@@ -789,9 +789,10 @@ impl KeptChatDraft {
     }
 }
 
-/// A prompt written to a conversation while a confirmed update held its new
-/// turns. The window that shows the conversation next, on whichever daemon
-/// then serves it, sends it as it would have been sent.
+/// A prompt written to a conversation and not yet sent when its window was
+/// saved, because a turn was running, the account was out of usage or an
+/// update held new turns. The window that shows the conversation next, on
+/// whichever daemon then serves it, holds it as [`HeldFor`] says.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateHeldPrompt {
     pub text: String,
@@ -804,9 +805,32 @@ pub struct UpdateHeldPrompt {
     /// conversation's latest messages were out of view, have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<HeldPromptAnchor>,
+    #[serde(default, skip_serializing_if = "HeldFor::is_update")]
+    pub held_for: HeldFor,
 }
 
-/// Where a conversation stood when a prompt was held for an update: the
+/// What a saved prompt waits for, which decides whether it goes by itself
+/// once its conversation is back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldFor {
+    /// An update that held new turns, and stopped the running one itself.
+    /// Prompts saved before the others were recorded say so.
+    #[default]
+    Update,
+    /// The conversation's next turn, unless the reader stopped the last one.
+    Turn,
+    /// The reader, who sends it or takes it back.
+    Reader,
+}
+
+impl HeldFor {
+    fn is_update(&self) -> bool {
+        *self == Self::Update
+    }
+}
+
+/// Where a conversation stood when a prompt was held in its window: the
 /// reader's last message in it then, with the conversation it belongs to.
 /// A copy of the prompt the conversation shows after that message, or its
 /// provider holds, is the prompt already sent.
@@ -829,6 +853,12 @@ impl HeldPromptAnchor {
 
     pub fn matches_session(&self, session: &crate::chat::Session) -> bool {
         self.conversation.matches_session(session)
+    }
+
+    /// Whether `session` continues the same conversation, also on another
+    /// account, which keeps it in a home of its own.
+    pub fn matches_conversation(&self, session: &crate::chat::Session) -> bool {
+        self.conversation.matches_conversation_id(session)
     }
 }
 
@@ -2954,8 +2984,23 @@ mod tests {
             text: "held".into(),
             attachments: Vec::new(),
             anchor: HeldPromptAnchor::new(&session, Some("u-1".into())),
+            held_for: HeldFor::Update,
         };
         let saved = serde_json::to_value(&held).unwrap();
+        assert!(saved.get("held_for").is_none(), "read as it was before");
+        assert_eq!(earlier.held_for, HeldFor::Update);
+        for (held_for, name) in [(HeldFor::Turn, "turn"), (HeldFor::Reader, "reader")] {
+            let waiting = UpdateHeldPrompt {
+                held_for,
+                ..held.clone()
+            };
+            let saved = serde_json::to_value(&waiting).unwrap();
+            assert_eq!(saved["held_for"], name);
+            assert_eq!(
+                serde_json::from_value::<UpdateHeldPrompt>(saved).unwrap(),
+                waiting
+            );
+        }
         assert_eq!(saved["anchor"]["last_user"], "u-1");
         assert_eq!(saved["anchor"]["provider_session"], "thread");
         let loaded: UpdateHeldPrompt = serde_json::from_value(saved).unwrap();

@@ -3715,9 +3715,12 @@ struct Followup {
     /// Where the conversation stood when it was written, or, for one an
     /// earlier window saved, where it stood when that window held it.
     anchor: Option<crate::model::HeldPromptAnchor>,
-    /// For a prompt an earlier window saved for an update, whether this
-    /// window has looked for it in the conversation.
+    /// For a prompt an earlier window saved, whether this window has looked
+    /// for it in the conversation.
     restored: Option<update_held::Restored>,
+    /// Whether an earlier window saved it for an update, which stopped the
+    /// turn before it by itself.
+    held_for_update: bool,
     /// Whether this is an update's message to resume the work it stopped.
     resumes_work: bool,
 }
@@ -3736,6 +3739,7 @@ impl Followup {
             attachments,
             anchor,
             restored: None,
+            held_for_update: false,
             resumes_work: false,
         }
     }

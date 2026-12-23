@@ -1255,6 +1255,7 @@ impl Cagents {
             visible,
             self.settings.syntax_theme(),
         );
+        self.draft_saved_queue(card);
         self.restore_saved_draft(card, &mut runtime);
         runtime.update_wait = self.chat_ui.update_recovery.wait;
         // Deliberately no provider connection, draft skill discovery, retirement,

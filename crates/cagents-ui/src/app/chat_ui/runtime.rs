@@ -1011,7 +1011,7 @@ impl Runtime {
             && !self
                 .followups
                 .iter()
-                .any(|followup| followup.restored.is_some() || followup.resumes_work)
+                .any(|followup| followup.held_for_update || followup.resumes_work)
         {
             self.followups_stopped = true;
         }

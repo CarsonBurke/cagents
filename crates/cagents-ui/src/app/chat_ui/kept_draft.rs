@@ -135,8 +135,8 @@ impl Cagents {
                 format!("{}\n{text}", held.text)
             };
         }
-        // Prompts an update held, saved for this pane before it reopened
-        // and not yet sent, are kept as what was written first.
+        // Prompts saved for this pane before it reopened and not yet sent
+        // are kept as what was written first.
         if let Some(held) = self.chat_ui.held_for_update.get(&card) {
             let written = held.iter().map(|prompt| prompt.text.as_str());
             text = written
@@ -837,6 +837,7 @@ impl Cagents {
             || self.chat_ui.waiting.contains_key(&closed)
             || self.chat_ui.restored_queues.contains_key(&closed)
             || self.chat_ui.sending_on_close.contains_key(&closed)
+            || self.chat_ui.held_for_update.contains_key(&closed)
     }
 
     /// Gives `card` the unsent draft `source` holds without a runtime.
