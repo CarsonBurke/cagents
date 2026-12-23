@@ -19,7 +19,7 @@ What it does:
   read-only. **Earlier output**, at the top of that screen, reads up through
   what it printed before, and **Latest** goes back.
 - **Resume conversation.** The clock at the top of Projects lists the
-  conversations Claude Code, Codex and the others keep on the computer, for
+  conversations Claude Code, Codex and Oh My Pi keep on the computer, for
   its open projects, whether or not cagents started them. Search their titles
   and what was said in them. Tap one to read how it ended, then open it where
   it already is, or send a message and an agent goes on with it.

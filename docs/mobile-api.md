@@ -1129,10 +1129,10 @@ only ASCII letters, digits, `.`, `_`, `-` and `/`.
 
 ### Saved conversations
 
-Claude Code, Codex and the other providers keep a history of every
-conversation on the computer, whether or not cagents started it. On a
-computer with the `history` feature, `history.search` finds those that ran in
-its open projects:
+Claude Code, Codex and Oh My Pi keep a history of every conversation on the
+computer, whether or not cagents started it. On a computer with the `history`
+feature, `history.search` finds those that ran in its open projects. It
+doesn't find Antigravity's or Muse's, which only the agent itself lists:
 
 ```json
 {"id":69,"op":"history.search","query":"invoice rounding","project":"/work/shop/.git","from":30}
