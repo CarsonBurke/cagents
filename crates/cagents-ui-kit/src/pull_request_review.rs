@@ -3555,7 +3555,7 @@ impl State {
         // Nothing is counted before the files are known.
         let progress = match self.progress() {
             (_, 0) if self.load != LoadState::Ready => String::new(),
-            (viewed, total) => format!("{viewed}/{total} viewed"),
+            (viewed, total) => format!("{viewed} of {total} viewed"),
         };
         let toolbar = widget::row::with_children(vec![
             design::caption(progress).width(Length::Fill).into(),

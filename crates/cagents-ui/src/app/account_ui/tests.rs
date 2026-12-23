@@ -560,6 +560,31 @@ fn an_explicit_login_can_finish_while_unrelated_initial_probes_wait() {
     );
 }
 
+/// A provider is asked to sign in only once a check says nobody is.
+#[test]
+fn provider_status_asks_to_sign_in_only_when_known_to_be_signed_out() {
+    let provider = Provider::Codex;
+    let mut state = State::new(None, None, None);
+    state.installed.insert(provider, true);
+    let system = Account::system(provider).id();
+    for (status, expected) in [
+        (None, "Installed"),
+        (Some(UsageStatus::Unavailable), "Installed"),
+        (Some(UsageStatus::Ok), "Installed"),
+        (
+            Some(UsageStatus::NeedsLogin),
+            "Installed · sign in to get started",
+        ),
+    ] {
+        state
+            .account_mut(&system)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = status.map(|status| UsageSnapshot::state(status, "", NOW));
+        assert_eq!(state.provider_status(provider), expected, "{status:?}");
+    }
+}
+
 #[test]
 fn provider_status_does_not_treat_retained_signed_out_identity_as_available() {
     for provider in [Provider::Claude, Provider::Codex] {

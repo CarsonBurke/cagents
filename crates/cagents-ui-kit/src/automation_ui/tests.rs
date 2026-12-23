@@ -1147,6 +1147,7 @@ fn automation_list_reads_views_then_search_then_rows_at_every_width() {
     // With nothing to filter, the pane offers no field and says so.
     let empty = Outline::of(
         &State {
+            has_targets: true,
             list_status: ListStatus::Loaded,
             ..Default::default()
         },
@@ -2020,11 +2021,15 @@ fn an_empty_list_is_not_claimed_while_reading_or_after_a_failed_read() {
             result: std::sync::Arc::new(Err(error.into())),
         });
     };
-    let loaded = State {
+    let mut loaded = State {
+        has_targets: true,
         list_status: ListStatus::Loaded,
         ..Default::default()
     };
     assert!(says(&loaded, "No automations yet"));
+    // The built-in ones arrive with the first project.
+    loaded.has_targets = false;
+    assert!(says(&loaded, "Open a project to use automations"));
     // An alert opening its run before any list has been read.
     let mut state = State {
         pending: Some((1, Pending::ViewRun)),

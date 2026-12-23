@@ -349,7 +349,20 @@ impl State {
             {
                 "Sign in again"
             }
-            Some(true) => "Installed · sign in to get started",
+            // Whether anyone is signed in is known only once a check says so:
+            // an account can run chats without telling who it belongs to.
+            Some(true)
+                if self.of(provider).any(|account| {
+                    account
+                        .usage()
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.status == UsageStatus::NeedsLogin)
+                }) =>
+            {
+                "Installed · sign in to get started"
+            }
+            Some(true) => "Installed",
         }
     }
     /// The state of a real window, sharing figures with every other window

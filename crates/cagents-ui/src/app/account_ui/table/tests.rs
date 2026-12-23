@@ -2150,7 +2150,7 @@ fn usage_history_shows_by_default_until_hidden() {
         let (_, layout) = table_layout(&app.account_ui, 1_400.0);
         rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER)
             .iter()
-            .any(|text| text.contains("No readings in the last"))
+            .any(|text| text.contains("Nothing to chart from the last"))
     };
     assert!(shows(&app, Provider::Claude));
     assert!(shows(&app, Provider::Codex));

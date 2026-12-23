@@ -6963,10 +6963,7 @@ fn opening_and_returning_to_accounts_rediscovers_without_starting_a_probe_first(
         &mut app,
         BTreeMap::from([(Provider::Codex, true), (Provider::Claude, true)]),
     );
-    assert_eq!(
-        app.account_ui.provider_status(Provider::Codex),
-        "Installed · sign in to get started"
-    );
+    assert_eq!(app.account_ui.provider_status(Provider::Codex), "Installed");
     assert!(
         app.account_ui
             .accounts

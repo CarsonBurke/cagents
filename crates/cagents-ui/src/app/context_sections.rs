@@ -1100,7 +1100,7 @@ impl Cagents {
         let elsewhere = self.card_elsewhere_device(card);
         let device = super::device_refusals::environment_computer(elsewhere);
         let open = self.context_sections.is_open(Section::Environment);
-        let tip = Some(format!("Environment on {device}"));
+        let tip = Some("Where this pane works".to_owned());
         Pane {
             section: Section::Environment,
             title: device,

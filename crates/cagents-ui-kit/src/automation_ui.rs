@@ -4173,7 +4173,13 @@ impl State {
                                 .icon(crate::ui_controls::Icon::Alarm.handle()),
                         )
                     } else {
-                        let placeholder = crate::ui_controls::placeholder("No automations yet")
+                        // The built-in ones arrive with the first project, so
+                        // without one the list isn't known to be empty.
+                        let placeholder = crate::ui_controls::placeholder(if self.has_targets {
+                            "No automations yet"
+                        } else {
+                            "Open a project to use automations"
+                        })
                             .icon(crate::ui_controls::Icon::Alarm.handle())
                             .detail(
                                 "Run an agent on a schedule, or when an agent asks for permission, in an open project. Automations keep running while this window is closed.",
