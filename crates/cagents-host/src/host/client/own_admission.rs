@@ -316,6 +316,46 @@ pub(super) fn reply_to_device(
     Ok((ServerResponse::Agent(reply).into(), Vec::new(), false))
 }
 
+/// Closes an agent. One whose conversation is changing accounts by itself is
+/// closed where it arrives, for which the move enters the gate itself. The
+/// owner asked once, so this waits for that outside the gate, then admits the
+/// original request again.
+pub(super) fn close_agent<'gate>(
+    host: &SharedHost,
+    client_id: ClientId,
+    gate: &'gate ControlGate,
+    shared: &mut Option<Shared<'gate>>,
+    request: &ClientRequest,
+    authority: &crate::agent_execution::Authority,
+    operation: &crate::agent_execution::Operation,
+    agent: crate::model::AgentId,
+    stream: Option<&UnixStream>,
+) -> Result<RequestOutcome<Answer>, WireFailure> {
+    use crate::host::agent_execution::{continuation, process_request};
+
+    let close = || process_request(host, authority.clone(), operation.clone());
+    let mut closed = close();
+    let moving = if closed.is_err() {
+        continuation::closes_on_arrival(host, agent)
+    } else {
+        None
+    };
+    if let Some(moving) = moving {
+        drop(shared.take());
+        let arrived = moving.settled().is_ok();
+        *shared = Some(gate.shared());
+        if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+            return Err(WireFailure::Abandoned);
+        }
+        admit_shared_request(host, client_id, request)?;
+        if arrived {
+            closed = close();
+        }
+    }
+    let reply = closed.map_err(agent_acceptance_refusal)?;
+    Ok((ServerResponse::Agent(reply).into(), Vec::new(), false))
+}
+
 pub(super) fn run_command(
     host: &SharedHost,
     client_id: ClientId,
