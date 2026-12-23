@@ -670,7 +670,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
         "{conflicting}"
     );
     set(&mut item, |pull_request| {
-        pull_request.mergeable = None;
+        pull_request.mergeable = Some(true);
         pull_request.review = Some(work::Review::ChangesRequested);
     });
     let reviewed = name(&item);
