@@ -50,6 +50,18 @@ pub fn focus_group<'a, Message: 'a>(
     })
 }
 
+/// `content`, a scrollable whose owner decides where it is scrolled to, such as
+/// the workspace's panes and the camera over them: no reveal moves it, only
+/// what is inside it.
+pub fn holds_place<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(Marked {
+        content: content.into(),
+        role: Role::Placed,
+    })
+}
+
 /// A wrapper that marks its content for [`FindFocus`].
 struct Marked<'a, Message> {
     content: Element<'a, Message>,
@@ -63,6 +75,8 @@ enum Role {
     Reveal,
     /// A control and the text about it, revealed together.
     Group,
+    /// A scrollable its owner places.
+    Placed,
 }
 
 /// Where focus stood when the last key arrived.
@@ -107,6 +121,8 @@ struct View {
     offset: Vector,
     /// Whether the walk has passed a control Tab stops at in it.
     passed: bool,
+    /// Whether its owner places it, so it stays where it is.
+    placed: bool,
     /// The pinned headers around the scrollable itself, set aside while the
     /// walk is inside it.
     around: Vec<RevealInset>,
@@ -134,6 +150,8 @@ struct FindFocus {
     frames: Vec<Frame>,
     /// A region was just visited; the next traversal enters it.
     entering: Option<Frame>,
+    /// The next scrollable is one its owner places.
+    placed: bool,
     /// The headers that pin over what is being visited, within the innermost
     /// scrollable.
     insets: Vec<RevealInset>,
@@ -178,7 +196,7 @@ impl FindFocus {
                 })
                 .sum();
             let mut offset = view.offset;
-            if !pinned {
+            if !pinned && !view.placed {
                 offset.y = reveal_offset(
                     shown.y - view.bounds.y,
                     shown.height,
@@ -197,14 +215,16 @@ impl FindFocus {
                     offset.y = 0.0;
                 }
             }
-            offset.x = reveal_offset(
-                across.x - view.bounds.x,
-                across.width,
-                0.0,
-                view.bounds.width,
-                view.content.width,
-                view.offset.x,
-            );
+            if !view.placed {
+                offset.x = reveal_offset(
+                    across.x - view.bounds.x,
+                    across.width,
+                    0.0,
+                    view.bounds.width,
+                    view.content.width,
+                    view.offset.x,
+                );
+            }
             let by = offset - view.offset;
             if by.x.abs() > 0.5 || by.y.abs() > 0.5 {
                 self.moves.push(Move {
@@ -294,14 +314,19 @@ impl<T: 'static> Operation<T> for FindFocus {
             content: content.size(),
             offset: translation,
             passed: false,
+            placed: std::mem::take(&mut self.placed),
             around: Vec::new(),
         }));
         self.scrollables += 1;
     }
 
     fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
-        if let Some(Role::Group) = state.downcast_ref::<Role>() {
-            self.entering = Some(Frame::Group(bounds));
+        if let Some(role) = state.downcast_ref::<Role>() {
+            match role {
+                Role::Group => self.entering = Some(Frame::Group(bounds)),
+                Role::Placed => self.placed = true,
+                Role::Reveal => {}
+            }
         } else if let Some(inset) = state.downcast_ref::<RevealInset>() {
             match inset {
                 RevealInset::Exit => {
@@ -560,6 +585,12 @@ impl<Message> Widget<Message, Theme, Renderer> for Marked<'_, Message> {
             Role::Reveal => content
                 .as_widget_mut()
                 .operate(child, layout, renderer, operation),
+            Role::Placed => {
+                operation.custom(None, layout.bounds(), &mut Role::Placed);
+                content
+                    .as_widget_mut()
+                    .operate(child, layout, renderer, operation);
+            }
             Role::Group => {
                 operation.custom(None, layout.bounds(), &mut Role::Group);
                 operation.traverse(&mut |operation| {
@@ -581,7 +612,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Marked<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if self.role == Role::Group {
+        if self.role != Role::Reveal {
             self.content.as_widget_mut().update(
                 &mut tree.children[0],
                 event,
@@ -1163,6 +1194,27 @@ mod tests {
             Vector::new(600.0 + 24.0 - 300.0, 0.0)
         );
         assert_eq!(harness.step_to(3)[0], Vector::new(300.0 - 24.0, 0.0));
+    }
+
+    /// The workspace's camera says where its panes are: a control in one that
+    /// is partly off the side scrolls what is in the pane, not the panes.
+    #[test]
+    fn a_strip_its_owner_places_stays_where_it_is() {
+        let list = widget::scrollable(widget::column::with_children(buttons(0, 20))).height(VIEW);
+        let panes = widget::scrollable(widget::row::with_children(vec![
+            space(250.0, VIEW),
+            cosmic::iced::widget::container(list).width(200).into(),
+        ]))
+        .direction(cosmic::iced::widget::scrollable::Direction::Horizontal(
+            cosmic::iced::widget::scrollable::Scrollbar::hidden(),
+        ))
+        .width(300);
+        let mut harness = Harness::of(holds_place(panes));
+        let [strip, list] = harness.step_to(9)[..] else {
+            panic!("a list in a strip");
+        };
+        assert_eq!(strip, Vector::ZERO);
+        assert_eq!(list.y, 300.0 + 24.0 - VIEW);
     }
 
     /// A list that keeps to its end counts its offset from there, and at
