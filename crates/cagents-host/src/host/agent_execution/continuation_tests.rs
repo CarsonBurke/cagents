@@ -440,16 +440,19 @@ impl Limited {
     /// Waits for its own account over a restart of the computer. `later` is
     /// what someone sent the conversation from elsewhere before the reset.
     fn waiting_over_a_reboot(later: &[&str]) -> Self {
-        let mut chat = Self::waiting();
-        let waited = chat.wait().unwrap();
+        Self::waiting().over_a_reboot(later)
+    }
+
+    fn over_a_reboot(mut self, later: &[&str]) -> Self {
+        let waited = self.wait().unwrap();
         assert!(waited.point.is_some());
-        chat.save_pane(waited.session.clone());
-        chat.keep_history(later);
-        chat.reboot();
-        chat.scan();
-        assert!(chat.running().is_empty(), "nothing starts before the reset");
-        assert_eq!(chat.wait().map(|wait| wait.session), Some(waited.session));
-        chat
+        self.save_pane(waited.session.clone());
+        self.keep_history(later);
+        self.reboot();
+        self.scan();
+        assert!(self.running().is_empty(), "nothing starts before the reset");
+        assert_eq!(self.wait().map(|wait| wait.session), Some(waited.session));
+        self
     }
 
     /// Several looks later, the conversation is where it was and has been
@@ -1098,6 +1101,33 @@ fn a_move_cut_short_goes_on_from_what_its_pane_shows() {
     assert_eq!(home, other.to_str().unwrap());
     let mode = chat.handle(*opened).permission_mode();
     assert_eq!(mode.as_deref(), Some("plan"));
+}
+
+/// The account that is judged is the one its latest process has.
+#[test]
+fn a_wait_goes_by_the_account_of_the_process_it_has() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_wait_goes_by_the_account_of_the_process_it_has",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting();
+    let mut wait = chat.wait().unwrap();
+    assert_eq!(wait.on, Some(chat.accounts.default.id()));
+    let mut moved = wait.session.account_successor();
+    let recipe = &mut moved.launch.recipe;
+    chat.accounts.other.bind_launch(recipe).unwrap();
+    assert_eq!(
+        waits::account_in(&wait, &moved),
+        Some(chat.accounts.other.id())
+    );
+    assert_eq!(waits::account_in(&wait, &wait.session), wait.on);
+    // Neither launch names one.
+    let recipe = &mut wait.session.launch.recipe;
+    recipe.environment.remove("CLAUDE_CONFIG_DIR");
+    assert_eq!(waits::account_in(&wait, &wait.session), wait.on);
 }
 
 /// What an earlier daemon still owed a conversation is owed until a process
@@ -2094,15 +2124,152 @@ fn a_refused_mode_leaves_the_one_that_was_kept() {
         (wait.kept.permission_mode, wait.mode_chosen)
     };
     let before = kept();
-    let choosing = choosing_mode(&chat.host, chat.chat.id, "plan");
+    let choose = |mode| choosing_mode(&chat.host, chat.chat.id, mode);
+    let choosing = choose("plan").unwrap();
     assert_eq!(kept(), (Some("plan".into()), true));
+    assert_eq!(
+        choose("acceptEdits").err().as_deref(),
+        Some(SETTINGS_ON_THE_WAY),
+        "one choice is made at a time"
+    );
     choosing.refused(&chat.host);
     assert_eq!(kept(), before);
+}
 
-    let refused = choosing_mode(&chat.host, chat.chat.id, "acceptEdits");
-    choosing_mode(&chat.host, chat.chat.id, "plan");
-    refused.refused(&chat.host);
-    assert_eq!(kept(), (Some("plan".into()), true), "a later choice holds");
+/// One that waits must not go on later in a mode the person took back.
+#[test]
+fn a_mode_that_cannot_be_saved_is_refused() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_mode_that_cannot_be_saved_is_refused",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting();
+    let id = chat.chat.id;
+    let conversation = chat.wait().unwrap().session.launch.session_id.unwrap();
+    owed_modes::owe(&chat.host, &conversation, Some("acceptEdits")).unwrap();
+    let saves = |allowed: bool| {
+        let change = if allowed {
+            "DROP TRIGGER full"
+        } else {
+            "CREATE TRIGGER full BEFORE UPDATE ON chat_limit_waits
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        };
+        let database = rusqlite::Connection::open(chat.root.join("registry.sqlite3")).unwrap();
+        database.execute_batch(change).unwrap();
+    };
+    let kept = chat.wait().unwrap().kept;
+    saves(false);
+    let choose = Command::SetPermissionMode {
+        mode: "plan".into(),
+    };
+    let refused = process_request(
+        &chat.host,
+        WINDOW,
+        ClientRequest::ChatCommand {
+            chat_id: id,
+            command: choose,
+        },
+    )
+    .map(drop)
+    .unwrap_err();
+    saves(true);
+    assert_eq!(refused.message, MODE_NOT_SAVED);
+    assert_eq!(chat.wait().unwrap().kept, kept);
+    let owed = chat.host.services().owed_modes().get(&conversation);
+    assert_eq!(owed.as_deref(), Some("acceptEdits"), "the choice is undone");
+    assert_eq!(chat.modes_given(), [""; 0]);
+}
+
+/// Nor is it undone in a process that was opened since the limit stopped the
+/// conversation, not even until the next look.
+#[test]
+fn a_mode_chosen_after_a_reboot_while_accounts_are_read_holds() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_after_a_reboot_while_accounts_are_read_holds").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_for_any_over_a_reboot();
+    let session = chat.wait().unwrap().session;
+    let opened = resume::reopen(&chat.host, &session, resume::Basis::Prompt)
+        .unwrap()
+        .session
+        .id;
+    assert_eq!(opened, chat.chat.id, "a direct process keeps its ID");
+    chat.show(opened);
+    chat.started_while_accounts_are_read(|| chat.choose_mode(opened, "plan"));
+    chat.assert_goes_on_where_it_is();
+    assert_eq!(chat.modes_given(), ["plan"], "it is given no older one");
+}
+
+/// Nor in one that is only opened after the choice.
+#[test]
+fn a_mode_chosen_before_the_conversation_is_opened_holds() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_before_the_conversation_is_opened_holds").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_for_any_over_a_reboot();
+    chat.started_while_accounts_are_read(|| {
+        drop(choosing_mode(&chat.host, chat.chat.id, "plan").unwrap());
+    });
+    chat.assert_goes_on_where_it_is();
+    assert_eq!(chat.modes_given(), ["plan"]);
+}
+
+/// While the conversation is opened to go on, the person learns that it takes
+/// no other mode yet, and it takes one once it goes on.
+#[test]
+fn a_mode_chosen_while_the_conversation_is_opened_is_refused_until_it_goes_on() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_while_the_conversation_is_opened_is_refused_until_it_goes_on").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    let id = chat.chat.id;
+    chat.change_wait(|wait| wait.kept.permission_mode = Some("acceptEdits".into()));
+    std::fs::write(chat.root.join("hold-initialize"), "").unwrap();
+    chat.account_is_back();
+    chat.continuations().wake();
+    eventually("the conversation being opened", || {
+        chat.host.chat_presentation().handle(id).is_some()
+    });
+    assert_eq!(
+        choosing_mode(&chat.host, id, "plan").err().as_deref(),
+        Some(SETTINGS_ON_THE_WAY)
+    );
+    chat.arrive();
+    chat.assert_goes_on_where_it_is();
+    assert_eq!(chat.modes_given(), ["acceptEdits"]);
+    chat.show(id);
+    chat.choose_mode(id, "plan");
+    assert_eq!(chat.modes_given(), ["acceptEdits", "plan"]);
+}
+
+/// A mode chosen once a conversation is still owed an older one takes its
+/// place, also while an attempt looks for an account.
+#[test]
+fn a_mode_chosen_while_accounts_are_read_is_the_one_owed() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_while_accounts_are_read_is_the_one_owed").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_for_any_over_a_reboot();
+    let session = chat.wait().unwrap().session;
+    let conversation = session.launch.session_id.clone().unwrap();
+    resume::reopen(&chat.host, &session, resume::Basis::Prompt).unwrap();
+    chat.show(chat.chat.id);
+    owed_modes::owe(&chat.host, &conversation, Some("acceptEdits")).unwrap();
+    let owed = || {
+        with_registry(&chat.host, |registry| registry.owed_modes())
+            .unwrap()
+            .remove(&conversation)
+    };
+    chat.started_while_accounts_are_read(|| {
+        drop(choosing_mode(&chat.host, chat.chat.id, "plan").unwrap());
+        assert_eq!(owed().as_deref(), Some("plan"));
+    });
+    chat.assert_goes_on_where_it_is();
+    assert_eq!(chat.modes_given(), ["plan"]);
+    assert_eq!(owed(), None);
 }
 
 /// An account that can't run the conversation leaves it where it was.
@@ -2245,14 +2412,37 @@ impl Limited {
         });
     }
 
+    /// Every permission mode a provider was given, in that order.
+    fn modes_given(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.join("permission-modes"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Waits for either account over a restart of the computer, and keeps a
+    /// mode its next process does not start in.
+    fn waiting_for_any_over_a_reboot() -> Self {
+        let chat = Self::held("1", |accounts, _| {
+            accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+        });
+        chat.run_out();
+        chat.settled();
+        let chat = chat.over_a_reboot(&[]);
+        chat.change_wait(|wait| wait.kept.permission_mode = Some("acceptEdits".into()));
+        chat
+    }
+
     /// The person chooses `mode`, past what admits a window's command.
     fn choose_mode_unadmitted(&self, mode: &str) {
         let handle = self.handle(self.chat.id);
-        choosing_mode(&self.host, self.chat.id, mode);
+        let choosing = choosing_mode(&self.host, self.chat.id, mode).unwrap();
         handle
             .try_command(Command::SetPermissionMode { mode: mode.into() })
             .map_err(String::from)
             .unwrap();
+        drop(choosing);
         eventually("the mode changing", || {
             handle.permission_mode().as_deref() == Some(mode)
         });

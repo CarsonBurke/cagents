@@ -8,12 +8,18 @@
 //!
 //! A caller can hold the registry while it asks what is owed, so a mode found
 //! given is only noted here, and saved with the next [`OwedModes::save`].
+//!
+//! Whoever tells a process its permission mode, or says which one its
+//! conversation is to have, [holds](OwedModes::hold) the conversation's mode
+//! from before they read or change what is saved of it until they have. So a
+//! mode the person chose is never undone by an older one.
 
 use super::SharedHost;
 use crate::host::model::Registry;
 use std::{
-    collections::BTreeMap,
-    sync::{Mutex, MutexGuard},
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    time::Duration,
 };
 
 /// Modes by the ID each conversation has with its provider, which every
@@ -21,17 +27,61 @@ use std::{
 type Modes = BTreeMap<String, String>;
 
 #[derive(Default)]
-pub(in crate::host) struct OwedModes(Mutex<State>);
+pub(in crate::host) struct OwedModes {
+    state: Mutex<State>,
+    released: Condvar,
+}
 
 #[derive(Default)]
 struct State {
     owed: Modes,
     saved: Modes,
+    /// The conversations whose mode someone holds.
+    held: BTreeSet<String>,
+}
+
+/// One conversation's permission mode, held until this is dropped.
+pub(super) struct Held {
+    modes: Arc<OwedModes>,
+    conversation: String,
+}
+
+impl Held {
+    /// Notes that the conversation is owed `mode`, or nothing.
+    pub(super) fn owe(&self, mode: Option<&str>) {
+        self.modes.note(&self.conversation, mode);
+    }
+
+    pub(super) fn save(&self, registry: &mut Registry) -> Result<(), String> {
+        self.modes.save(registry)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.modes.state().held.remove(&self.conversation);
+        self.modes.released.notify_all();
+    }
 }
 
 impl OwedModes {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Holds the mode of `conversation`. `None` where someone else still does
+    /// after `patience`. The caller holds neither the registry nor the host.
+    pub(super) fn hold(self: &Arc<Self>, conversation: &str, patience: Duration) -> Option<Held> {
+        let (mut state, _) = self
+            .released
+            .wait_timeout_while(self.state(), patience, |state| {
+                state.held.contains(conversation)
+            })
+            .unwrap_or_else(|p| p.into_inner());
+        state.held.insert(conversation.to_owned()).then(|| Held {
+            modes: Arc::clone(self),
+            conversation: conversation.to_owned(),
+        })
     }
 
     /// Takes up what an earlier daemon, or an earlier connection, saved in

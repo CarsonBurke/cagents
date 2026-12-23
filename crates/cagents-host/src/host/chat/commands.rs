@@ -216,9 +216,11 @@ pub(super) fn begin_chat_command(
         chat::Command::SetPermissionMode { mode } => Some(mode.clone()),
         _ => None,
     };
-    let choosing = set_mode.as_ref().map(|mode| {
-        super::super::agent_execution::continuation::choosing_mode(host, chat_id, mode)
-    });
+    let choosing = set_mode
+        .as_ref()
+        .map(|mode| super::super::agent_execution::continuation::choosing_mode(host, chat_id, mode))
+        .transpose()
+        .map_err(unavailable)?;
     let interrupts = matches!(command, chat::Command::Interrupt);
     let outcome = if interrupts {
         super::super::unfinished::stopping(host, Some(chat_id), &handle, || {
