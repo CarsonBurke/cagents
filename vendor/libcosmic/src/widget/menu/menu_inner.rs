@@ -821,6 +821,76 @@ impl<'b, Message: Clone + 'static> Menu<'b, Message> {
         });
     }
 
+    /// What the pointer over the menu can do: press the enabled row beneath
+    /// it, or open that row's submenu. A disabled row, a divider or the
+    /// menu's own edge keeps the arrow. A submenu that overlaps its parent
+    /// answers for what it covers.
+    fn mouse_interaction(
+        &self,
+        layout: Layout<'_>,
+        cursor: Cursor,
+        renderer: &crate::Renderer,
+    ) -> mouse::Interaction {
+        if !cursor.is_over(layout.bounds()) {
+            return mouse::Interaction::None;
+        }
+        self.tree.inner.with_data(|state| {
+            let mut interaction = mouse::Interaction::Idle;
+            if !state.open || state.active_root.len() <= self.depth {
+                return interaction;
+            }
+            let root = state.active_root[0];
+            let depth = if self.is_overlay { 0 } else { self.depth };
+            let mut roots = state.active_root[1..=depth]
+                .iter()
+                .fold(&self.menu_roots[root].children, |roots, next| {
+                    &roots[*next].children
+                });
+            let item_trees = &state.tree.children[root].children;
+            let viewport = layout.bounds();
+            let overlay_offset = Point::ORIGIN - viewport.position();
+            let end = if self.is_overlay {
+                state.menu_states.len()
+            } else {
+                depth + 1
+            };
+            // The rows `operate` visits, as drawn in this frame.
+            let menus = state.menu_states.get(depth..end).unwrap_or_default();
+            for (menu, children_layout) in menus.iter().zip(layout.children()) {
+                if cursor.is_over(children_layout.bounds()) {
+                    let slice = menu.slice(viewport.size(), overlay_offset, self.item_height);
+                    interaction = roots
+                        .get(slice.start_index..=slice.end_index)
+                        .unwrap_or_default()
+                        .iter()
+                        .zip(children_layout.children())
+                        .find(|(_, item_layout)| cursor.is_over(item_layout.bounds()))
+                        .map_or(mouse::Interaction::Idle, |(item, item_layout)| {
+                            // A folder's row has no press of its own: the
+                            // menu opens it.
+                            if !item.children.is_empty() {
+                                return mouse::Interaction::Pointer;
+                            }
+                            item.item
+                                .mouse_interaction(
+                                    &item_trees[item.index],
+                                    item_layout,
+                                    cursor,
+                                    &viewport,
+                                    renderer,
+                                )
+                                .max(mouse::Interaction::Idle)
+                        });
+                }
+                let Some(active) = menu.index else {
+                    break;
+                };
+                roots = &roots[active].children;
+            }
+            interaction
+        })
+    }
+
     #[allow(unused_results, clippy::too_many_lines)]
     fn draw(
         &self,
@@ -1058,13 +1128,9 @@ impl<Message: Clone + 'static> overlay::Overlay<Message, crate::Theme, crate::Re
         &self,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
-        _renderer: &crate::Renderer,
+        renderer: &crate::Renderer,
     ) -> mouse::Interaction {
-        if cursor.is_over(layout.bounds()) {
-            mouse::Interaction::Idle
-        } else {
-            mouse::Interaction::None
-        }
+        Menu::mouse_interaction(self, layout, cursor, renderer)
     }
 }
 
@@ -1292,13 +1358,9 @@ impl<Message: std::clone::Clone + 'static> Widget<Message, crate::Theme, crate::
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         _viewport: &Rectangle,
-        _renderer: &crate::Renderer,
+        renderer: &crate::Renderer,
     ) -> mouse::Interaction {
-        if cursor.is_over(layout.bounds()) {
-            mouse::Interaction::Idle
-        } else {
-            mouse::Interaction::None
-        }
+        Menu::mouse_interaction(self, layout, cursor, renderer)
     }
 }
 

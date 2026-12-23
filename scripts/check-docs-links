@@ -1,0 +1,151 @@
+#!/usr/bin/python3
+"""Check that the guides' links lead to headings, as the website's build does.
+
+The website is built from docs/*.md, and one link to a heading that doesn't
+exist, or one section of the user guide that no page shows, stops it deploying.
+website/lib/docs.js decides that with npm packages; this reads only the Markdown
+the guides use, so scripts/land-pr can ask it before each landing. It also reads
+the sections no page shows, whose links are as broken on GitHub. For a heading or
+link the two read differently, the website is right: fix this script.
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+from pathlib import Path
+
+PAGES = "website/lib/docs.js"
+TASKS = "website/lib/docs-tasks.js"
+# The guide whose every section a page must show.
+SPLIT = "user-guide.md"
+# What a change must touch to change the answer.
+PATHS = ("docs", PAGES, TASKS)
+# Variables that would point `git -C ROOT` at another repository.
+GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")
+
+FENCE = re.compile(r"[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)*(`{3,}|~{3,})(.*)$")
+HEADING = re.compile(r"[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)*(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
+CODE = re.compile(r"(?<![`\\])(`+)(?!`)((?:(?!\n[ \t]*\n).)+?)(?<!`)\1(?!`)", re.DOTALL)
+LINK = re.compile(r"(?<!\\)\]\([ \t\n]*<?([^\s()<>]+)>?(?:\s+(?:\"[^\"]*\"|'[^']*'))?[ \t\n]*\)")
+DEFINITION = re.compile(r"(?m)^ {0,3}\[[^\]\n]+\]:[ \t]*<?([^\s<>]+)")
+# A page's guide and the sections it picks from it.
+PICKED = re.compile(r'\bfile: "([^"]+)"(?:(?!\bfile: ").)*?\bsections: \[([^\]]*)\]', re.DOTALL)
+
+
+def without_blocks(text):
+    """TEXT without its fenced code and comments, whose lines are left empty."""
+    lines, fence = [], None
+    for line in text.splitlines():
+        found = FENCE.match(line)
+        if fence:
+            if found and found[1].startswith(fence) and not found[2].strip():
+                fence = None
+            line = ""
+        elif found and not (found[1][0] == "`" and "`" in found[2]):
+            fence, line = found[1], ""
+        lines.append(line)
+    return re.sub(r"<!--.*?-->", lambda comment: "\n" * comment[0].count("\n"), "\n".join(lines), flags=re.DOTALL)
+
+
+def heading_text(source):
+    """A heading's text without its links, images and emphasis. A
+    tag stays, as the website shows it as text."""
+    parts, end = [], 0
+
+    def plain(text):
+        text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+        text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+        text = re.sub(r"(?<![\w\\])(_{1,2})(?=\S)(.+?)(?<=\S)\1(?!\w)", r"\2", text)
+        return re.sub(r"(?<!\\)\*", "", text)
+
+    for code in CODE.finditer(source):
+        parts += [plain(source[end:code.start()]), code[2]]
+        end = code.end()
+    return "".join([*parts, plain(source[end:])])
+
+
+def slug(text):
+    """The id GitHub gives a heading, before it numbers a repeated one."""
+    return "".join("-" if character == " " else character for character in text.lower()
+                   if character in " -" or unicodedata.category(character)[0] in "LM"
+                   or unicodedata.category(character) in ("Nd", "Nl", "Pc"))
+
+
+def headings(text):
+    """Each heading of a guide: its level, or 0 inside a list or quote, text and id."""
+    found, seen = [], {}
+    for line in without_blocks(text).splitlines():
+        if heading := HEADING.match(line):
+            words = heading_text(heading[2])
+            first = name = slug(words)
+            while name in seen:
+                seen[first] += 1
+                name = f"{first}-{seen[first]}"
+            seen[name] = 0
+            found.append((len(heading[1]) if line.startswith("#") else 0, words, name))
+    return found
+
+
+def links(text):
+    text = CODE.sub("", without_blocks(text))
+    return [link[1] for pattern in (LINK, DEFINITION) for link in pattern.finditer(text)]
+
+
+def problems(read):
+    """What would stop the website's build, where READ gives a path's text or
+    None. Without the website's own list of pages there is nothing to say."""
+    pages, tasks = read(PAGES), read(TASKS)
+    if pages is None:
+        return []
+    texts = {name: read(f"docs/{name}") for name in sorted(set(re.findall(r'\bfile: "([^"/]+\.md)"', pages)))}
+    found = [f"{PAGES}: docs/{name} does not exist" for name, text in texts.items() if text is None]
+    guides = {name: headings(text) for name, text in texts.items() if text is not None}
+    ids = {name: {heading for _, _, heading in listed} for name, listed in guides.items()}
+    for name in guides:
+        for link in dict.fromkeys(links(texts[name])):
+            path, _, anchor = link.partition("#")
+            target = path.removeprefix("./") or name
+            if anchor and target in ids and anchor.partition("#")[0] not in ids[target]:
+                found.append(f"docs/{name}: {link} names no heading of docs/{target}")
+    for target, anchor in re.findall(r'"([^"/#\s]+\.md)#([^"#\s]+)"', tasks or ""):
+        if target in ids and anchor not in ids[target]:
+            found.append(f"{TASKS}: {target}#{anchor} names no heading of docs/{target}")
+    shown = set()
+    for name, picked in PICKED.findall(pages):
+        sections = {words for level, words, _ in guides.get(name, []) if level == 2}
+        names = re.findall(r'"([^"]+)"', picked)
+        found += [f'{PAGES}: docs/{name} has no section "{section}"' for section in names
+                  if name in guides and section not in sections]
+        shown |= {section for section in names if name == SPLIT}
+    found += [f'docs/{SPLIT}: no page in {PAGES} shows the section "{words}"'
+              for level, words, _ in guides.get(SPLIT, []) if level == 2 and words not in shown]
+    return found
+
+
+def problems_in_tree(git_root, tree):
+    """The same for a commit or TREE of the repository at GIT_ROOT."""
+    env = {name: value for name, value in os.environ.items() if name not in GIT_LOCATION}
+
+    def git(*arguments):
+        return subprocess.run(["git", "-C", str(git_root), *arguments], check=True, capture_output=True, text=True, env=env).stdout
+
+    present = set(git("ls-tree", "-r", "--name-only", tree, "--", *PATHS).splitlines())
+    return problems(lambda path: git("cat-file", "blob", f"{tree}:{path}") if path in present else None)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
+    root = parser.parse_args().root
+    found = problems(lambda path: (root / path).read_text() if (root / path).is_file() else None)
+    for problem in found:
+        print(f"check-docs-links: {problem}", file=sys.stderr)
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

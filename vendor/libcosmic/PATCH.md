@@ -234,6 +234,19 @@ a URL; `Response::url()` keeps upstream's `Option` signature.
 `crates/ceditor/src/app/portal_dialog_tests.rs` drives both portal dialogs
 against a fake `org.freedesktop.portal.FileChooser` on a private session bus.
 
+# Menu rows show the pointer over what they can do
+
+`Menu::mouse_interaction`, as an overlay and as its own popup surface,
+answered `Idle` anywhere over an open menu, so an enabled row kept the arrow
+where every other clickable row in cagents shows the pointer (cagents #4608).
+It now asks the row beneath the pointer, visiting the rows `operate` does, and
+shows the pointer over a row that can be pressed or a folder that opens a
+submenu. A disabled row, an empty folder, a divider and the menu's own edge
+keep the arrow.
+
+`interaction::context_menu::tests::only_rows_that_do_something_show_the_pointer`
+in `crates/cagents-ui-kit` covers it.
+
 # Applications hear that Tab moved the focus
 
 `keyboard_nav::Action::FocusNext` and `FocusPrevious` moved the focus with

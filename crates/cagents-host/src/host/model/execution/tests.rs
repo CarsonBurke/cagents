@@ -6824,6 +6824,38 @@ fn going_on(request: &Submit, conversation: &str, key: &str) -> Submit {
     }
 }
 
+/// A conversation gone on with keeps its own title in the window and in every
+/// listing, rather than being headed by the message that goes on with it.
+#[test]
+fn an_agent_going_on_with_a_saved_conversation_is_named_by_its_title() {
+    for (title, named) in [
+        (Some("Quarterly revenue report"), "Quarterly revenue report"),
+        (None, "Round the totals"),
+        (Some(" "), "Round the totals"),
+    ] {
+        let (mut registry, _directory, mut request) = fixture();
+        request.prompt = "Round the totals".into();
+        let mut request = going_on(&request, "a-conversation", "the phone");
+        let Destination::Saved(_, saved) = &mut request.destination else {
+            unreachable!()
+        };
+        saved.title = title.map(str::to_owned);
+        let agent = registry
+            .submit_agent(&Origin::User, &request, 1)
+            .unwrap()
+            .agent
+            .id;
+        let session = source();
+        registry.reserve_agent_launch(agent, &session).unwrap();
+        registry.bind_agent(agent, None, session.clone()).unwrap();
+        assert_eq!(registry.agent_labels().unwrap(), [(agent, named.into())]);
+        assert_eq!(
+            registry.saved_names(session.id()).unwrap().name(None),
+            Some(named.into())
+        );
+    }
+}
+
 /// Shows `conversation` in a terminal pane of the channel `agent` works in,
 /// whose provider has stopped.
 fn show_in_a_stopped_terminal(registry: &mut Registry, agent: &Agent, conversation: &str) {
