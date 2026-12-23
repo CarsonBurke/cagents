@@ -116,8 +116,12 @@ impl Cagents {
     /// empty string, and a title of nothing but formatting normalises to one.
     /// Storing it would blank the card header, the card's accessible name and
     /// the window title all at once, so the card keeps the name it already had.
+    ///
+    /// A sign-in keeps the name it was opened with, which says what it is for;
+    /// its program would only name itself and where it runs.
     pub(super) fn apply_reported_title(&mut self, id: CardId, title: String) -> bool {
-        if self.shared_views.reopening.is_some()
+        if self.card_signs_in_to(id).is_some()
+            || self.shared_views.reopening.is_some()
             || self
                 .card_state(id)
                 .is_some_and(|card| self.managed_agent_title(card).is_some())
@@ -1394,10 +1398,19 @@ impl Cagents {
         self.sidebar_state.clear_agent_activity(card);
         self.set_residency(card, Residency::Hibernated);
         if !already_ended && !intentional && (exit_code != 0 || signal.is_some()) {
-            let pane = self.terminal_notice_pane(card);
-            self.status = Some(terminal_notices::exit_notice(
-                card, &pane, exit_code, signal,
-            ));
+            match self.card_signs_in_to(card) {
+                // In view, it says so itself, with the way to start it over.
+                Some(_) if self.workspace.visibility(card) == Some(VisibilityClass::Visible) => {}
+                Some(provider) => {
+                    self.status = Some(terminal_notices::sign_in_notice(card, provider));
+                }
+                None => {
+                    let pane = self.terminal_notice_pane(card);
+                    self.status = Some(terminal_notices::exit_notice(
+                        card, &pane, exit_code, signal,
+                    ));
+                }
+            }
         }
     }
 
