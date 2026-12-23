@@ -858,6 +858,10 @@ review reads per pull request through its `fixtureReviewFiles` array. To supply
 canonical casing for another repository, put its `OWNER/NAME` in
 `home/.config/fixture-forge-canonical-repository` inside the fixture.
 
+To check out a pull request whose branch was deleted, set
+`"fixtureHeadBranchDeleted": true` on its seed and delete the branch from the
+fixture's local repository.
+
 To review it in a window on a [fixture device](#a-device) instead, add
 `--device fixture-device` once the session has made the device's home. The
 project is then `devices/fixture-device/home/project`, made if missing, and
