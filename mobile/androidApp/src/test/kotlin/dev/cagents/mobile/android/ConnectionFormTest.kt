@@ -1,5 +1,6 @@
 package dev.cagents.mobile.android
 
+import androidx.compose.runtime.saveable.SaverScope
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.ui.ConnectionForm
 import kotlin.test.Test
@@ -39,6 +40,25 @@ class ConnectionFormTest {
 
         assertEquals("workstation", form.copy(port = "2200").draft.name)
         assertEquals("", form.copy(host = "10.0.0.9").draft.name)
+    }
+
+    @Test
+    fun aSavedComputersFieldsAreUnchangedUntilEdited() {
+        val saved = paired.copy(key = "workstation", hostKeys = mapOf("ssh-ed25519" to "SHA256:one"), ownPins = true)
+        val form = ConnectionForm.of(saved)
+        assertFalse(form.changed)
+        val edited = form.copy(user = "you")
+        assertTrue(edited.changed)
+        // A key learned meanwhile keeps the edits; another computer doesn't.
+        assertEquals(edited, edited.following(saved.copy(hostKeys = saved.hostKeys + ("ecdsa" to "SHA256:two"))))
+        assertFalse(edited.following(saved.copy(key = "studio")).changed)
+    }
+
+    @Test
+    fun theFieldsSurviveTheActivity() {
+        val edited = ConnectionForm.of(paired.copy(key = "workstation", ownPins = true)).copy(user = "you")
+        val kept = with(ConnectionForm.Saver) { SaverScope { true }.save(edited) }
+        assertEquals(edited, ConnectionForm.Saver.restore(kept!!))
     }
 
     @Test

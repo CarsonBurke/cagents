@@ -468,7 +468,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         val now = graph.settings.settings.value
         // Another account's drafts go. Whether another address is another computer shows when it answers.
-        if (!old.sameComputer(now)) graph.drafts.clear()
+        if (old.isComplete && !old.sameComputer(now)) graph.drafts.clear()
         val changed = old.reach != now.reach
         // Closing the old connection may wait on the network.
         viewModelScope.launch(Dispatchers.Default) { controller.restart(computerChanged = changed) }

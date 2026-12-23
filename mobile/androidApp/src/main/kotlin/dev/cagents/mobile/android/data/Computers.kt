@@ -21,14 +21,18 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
     /**
      * Adds [settings] and shows it. In place of [known], one of these, it
      * keeps its place, and everything kept for it as long as it is still the
-     * same account and command there. Whether another address is the same
-     * computer shows once its host key is known; see [trusting].
+     * same account and command on it. Whether another address is the same
+     * computer shows once it presents its host key; see [trusting]. With no
+     * key ever known, that couldn't show, so it is another.
      */
     fun saving(settings: ConnectionSettings, known: ConnectionSettings? = null): Computers {
         val clean = settings.cleaned()
         val before = known?.let { old -> all.firstOrNull { it.key == old.key } }
-        val same = before != null && before.user == clean.user && before.command == clean.command
-        val hostKeys = before?.hostKeys.orEmpty() + clean.hostKeys
+        val same = before != null && before.user == clean.user && before.command == clean.command && when {
+            before.hostKeys.isEmpty() -> before.reach == clean.reach
+            else -> clean.hostKeys.all { (type, key) -> before.hostKeys[type] == key }
+        }
+        val hostKeys = if (same || clean.hostKeys.isEmpty()) before?.hostKeys.orEmpty() + clean.hostKeys else clean.hostKeys
         val saved = clean.copy(
             key = if (same) before.key else unusedKey(clean.copy(hostKeys = hostKeys)),
             hostKeys = hostKeys,
@@ -39,14 +43,15 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
 
     /**
      * The person trusts the host key [fingerprint] of [type] for the
-     * computer [key]. One that had another of that type is another computer
-     * now, so nothing written for the old one can reach it.
+     * computer [key]. One known by any other key is another computer now, so
+     * nothing written for the old one can reach it. That holds for a key of a
+     * type not seen before too: it says nothing of whose it is, and the
+     * computer is asked for the keys it is known by first.
      */
     fun trusting(key: String, type: String, fingerprint: String): Computers {
         val before = all.firstOrNull { it.key == key } ?: return this
-        val had = before.hostKeys[type]
-        if (had == fingerprint) return this
-        if (had == null) return putting(before.copy(hostKeys = before.hostKeys + (type to fingerprint)), key, show = false)
+        if (before.hostKeys[type] == fingerprint) return this
+        if (before.hostKeys.isEmpty()) return putting(before.copy(hostKeys = mapOf(type to fingerprint)), key, show = false)
         val other = before.copy(hostKeys = mapOf(type to fingerprint), ownPins = true)
         return putting(other.copy(key = unusedKey(other)), key, show = false)
     }
