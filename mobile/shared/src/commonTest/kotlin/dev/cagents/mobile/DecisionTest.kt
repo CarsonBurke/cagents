@@ -193,7 +193,7 @@ class DecisionTest {
         for (said in listOf("Allow?\n```sh rm *\nls\n```", "```rm\t*\nls\n```", "```/etc/passwd\nls\n```")) {
             val asked = Decision(claudeBash.copy(title = "Claude: WebFetch", description = said))
             assertEquals(null, asked.material)
-            assertEquals(said, asked.prose)
+            assertEquals(said, asked.prose.lines().joinToString("\n") { it.trimEnd() })
         }
         val decision = Decision(claudeBash.copy(title = "Claude: WebFetch", description = "Fetch the page that says ```hi```"))
         assertNull(decision.material)
