@@ -462,7 +462,8 @@ impl Cagents {
 
     /// The pane whose panel the comparison `card` shows was opened from with
     /// the keyboard. A file opened there since, or the same one to edit, was
-    /// not, so Escape in it stays there.
+    /// not, so Escape in it stays there; so does Escape in a file whose
+    /// change has gone, which the pane shows to edit.
     pub(super) fn review_opener(&self, card: CardId) -> Option<CardId> {
         let reviewed = self
             .input_focus
@@ -478,8 +479,9 @@ impl Cagents {
 
     /// Gives the keyboard back to the row the focused comparison was opened
     /// from: the row of the file it shows now, which stepping through the
-    /// list may have changed, or of the one that took its place once it has
-    /// left the list, as staging it does. `None` where there is no such row.
+    /// list may have changed, under **Staged** once it compares what was
+    /// staged. Until the pane has read that a file left its list, the row
+    /// that took its place there. `None` where there is no such row.
     pub(super) fn return_to_review_row(&mut self) -> Option<Task<Message>> {
         let card = self.workspace.focused()?;
         let opener = self.review_opener(card)?;
@@ -526,7 +528,16 @@ impl Cagents {
         let Some(file) = position.neighbor(forward).cloned() else {
             return Task::none();
         };
-        let (opener, path) = (self.review_opener(card), file.path.clone());
+        let path = file.path.clone();
+        // A step repeated before the pane has shown the last one goes to the
+        // same file, which is noted already.
+        let opener = self.review_opener(card).or_else(|| {
+            self.input_focus
+                .reviewed
+                .as_ref()
+                .filter(|reviewed| reviewed.card == card && reviewed.path == path)
+                .map(|reviewed| reviewed.opener)
+        });
         let open = self.open_review_file(key, scope, file, card);
         self.set_review_opener(opener, &path);
         open

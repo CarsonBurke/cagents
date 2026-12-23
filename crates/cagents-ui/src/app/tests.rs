@@ -10033,60 +10033,63 @@ mod repository_clone_navigation {
     }
 
     /// The file whose row in `card`'s inspector has the keyboard once `task`
-    /// has run, as Enter there says.
+    /// has run, and its group, as Enter there says. Drawing the pane blocks on
+    /// an executor of its own, so the test's has to have another thread.
     fn focused_file(
         app: &Cagents,
         card: CardId,
         size: iced::Size,
         cache: &mut cosmic::iced::runtime::user_interface::Cache,
         task: Task<Message>,
-    ) -> Option<String> {
+    ) -> Option<(String, ChangeArea)> {
         use cosmic::iced::futures::FutureExt;
         use cosmic::iced::runtime::user_interface::UserInterface;
 
-        let mut renderer = headless_renderer();
-        let mut ui = UserInterface::build(
-            app.card_view(card, true, false),
-            size,
-            std::mem::take(cache),
-            &mut renderer,
-        );
-        let mut actions = iced::runtime::task::into_stream(task).expect("a task");
-        // What is left is timers that outlive the test.
-        while let Some(Some(action)) = actions.next().now_or_never() {
-            let iced::runtime::Action::Widget(mut walk) = action else {
-                continue;
-            };
-            loop {
-                ui.operate(&renderer, walk.as_mut());
-                match walk.finish() {
-                    iced::advanced::widget::operation::Outcome::Chain(next) => walk = next,
-                    _ => break,
+        tokio::task::block_in_place(|| {
+            let mut renderer = headless_renderer();
+            let mut ui = UserInterface::build(
+                app.card_view(card, true, false),
+                size,
+                std::mem::take(cache),
+                &mut renderer,
+            );
+            let mut actions = iced::runtime::task::into_stream(task).expect("a task");
+            // What is left is timers that outlive the test.
+            while let Some(Some(action)) = actions.next().now_or_never() {
+                let iced::runtime::Action::Widget(mut walk) = action else {
+                    continue;
+                };
+                loop {
+                    ui.operate(&renderer, walk.as_mut());
+                    match walk.finish() {
+                        iced::advanced::widget::operation::Outcome::Chain(next) => walk = next,
+                        _ => break,
+                    }
                 }
             }
-        }
-        *cache = ui.into_cache();
-        let enter = KeyPress::named(keyboard::key::Named::Enter).event();
-        let (messages, _) = super::super::pane_inspector::tests::pane_keyboard(
-            app,
-            card,
-            size,
-            cache,
-            Task::none(),
-            &[iced::Event::Keyboard(enter)],
-        );
-        messages.into_iter().find_map(|message| match message {
-            Message::InspectorSidebar(_, SidebarAction::OpenChange { path, .. }) => {
-                Some(path.display().into_owned())
-            }
-            _ => None,
+            *cache = ui.into_cache();
+            let enter = KeyPress::named(keyboard::key::Named::Enter).event();
+            let (messages, _) = super::super::pane_inspector::tests::pane_keyboard(
+                app,
+                card,
+                size,
+                cache,
+                Task::none(),
+                &[iced::Event::Keyboard(enter)],
+            );
+            messages.into_iter().find_map(|message| match message {
+                Message::InspectorSidebar(_, SidebarAction::OpenChange { path, area, .. }) => {
+                    Some((path.display().into_owned(), area))
+                }
+                _ => None,
+            })
         })
     }
 
     /// Escape in a comparison opened from the keyboard goes back to its
     /// file's row in the panel, and once that file is staged to the row of
     /// the one after it.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn escape_in_a_comparison_returns_to_its_files_row() {
         use cosmic::iced::runtime::user_interface::Cache;
 
@@ -10129,34 +10132,54 @@ mod repository_clone_navigation {
             )
         };
         let escape = || KeyPress::named(keyboard::key::Named::Escape).message(false);
+        let row = |path: &str, area| Some((path.to_owned(), area));
+        let unstaged = ChangeArea::Unstaged;
+        let stage = |path: &str| {
+            let staged = std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(&fixture.root)
+                .args(["add", path])
+                .status()
+                .unwrap();
+            assert!(staged.success());
+        };
 
         let task = app.update(open("current.txt"));
         settle(&mut app, task).await;
         assert_eq!(app.workspace.focused(), Some(card));
         assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
         let task = app.update(escape());
-        assert_eq!(focused_file(&app, task).as_deref(), Some("current.txt"));
+        assert_eq!(focused_file(&app, task), row("current.txt", unstaged));
         assert!(app.input_focus.reviewed.is_none(), "it returns once");
 
         let task = app.update(open("current.txt"));
         settle(&mut app, task).await;
-        let staged = std::process::Command::new("/usr/bin/git")
-            .env_clear()
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .current_dir(&fixture.root)
-            .args(["add", "current.txt"])
-            .status()
-            .unwrap();
-        assert!(staged.success());
+        stage("current.txt");
         read(&mut app);
         let task = app.update(escape());
-        assert_eq!(focused_file(&app, task).as_deref(), Some("other.txt"));
+        assert_eq!(focused_file(&app, task), row("other.txt", unstaged));
+
+        // Once the pane has read the staging too, it compares what was
+        // staged, whose row is under Staged.
+        let task = app.update(open("other.txt"));
+        settle(&mut app, task).await;
+        stage("other.txt");
+        read(&mut app);
+        let task = app.update(Message::Repository(RepositoryAction::RefreshFiles { card }));
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &DiffBasis::HeadToIndex);
+        let task = app.update(escape());
+        assert_eq!(
+            focused_file(&app, task),
+            row("other.txt", ChangeArea::Staged)
+        );
     }
 
     /// Escape goes back to the pane a comparison was opened from, but not
     /// into an inspector closed since.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn escape_in_a_comparison_returns_to_the_pane_it_came_from() {
         for closed in [false, true] {
             let fixture = Fixture::new().await;
@@ -10198,7 +10221,7 @@ mod repository_clone_navigation {
                     &mut cosmic::iced::runtime::user_interface::Cache::new(),
                     task,
                 );
-                assert_eq!(row.as_deref(), Some("other.txt"));
+                assert_eq!(row, Some(("other.txt".to_owned(), ChangeArea::Unstaged)));
             }
         }
     }
@@ -10243,6 +10266,12 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
         assert_eq!(app.review_opener(card), Some(card), "stepped to");
+        // Two presses before the pane shows what the first one opened.
+        drop(app.step_review_file(card, false));
+        let task = app.step_review_file(card, false);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(app.review_opener(card), Some(card), "stepped to twice");
 
         for name in ["other.txt", "current.txt"] {
             let task = app.update(open("other.txt"));
