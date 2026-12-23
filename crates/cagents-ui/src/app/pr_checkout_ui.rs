@@ -30,7 +30,7 @@ impl Cagents {
             self.worktree_operations
                 .values()
                 .any(|operation| operation.pr_creation_running(card))
-                .then_some("Wait for the PR worktree creation to settle before closing its review.")
+                .then_some("This pull request's worktree is still being created. Try again once it's done.")
         }?;
         Some(match self.notice_pane_name(card) {
             Some(pane) => format!("{pane}: {reason}"),

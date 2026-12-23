@@ -317,6 +317,17 @@ impl State {
         self.conversations.get(&card)
     }
 
+    /// The pull request whose row in `card`'s inspector shows the edited
+    /// worktree that is on `branch` at a path `at` accepts.
+    pub(super) fn pull_request_on(
+        &self,
+        card: CardId,
+        branch: &str,
+        at: impl Fn(&Path) -> bool,
+    ) -> Option<u64> {
+        self.conversation(card)?.pull_request_on(branch, at)
+    }
+
     /// Drops what was kept for `card`, a pane that is gone.
     pub(super) fn forget_card(&mut self, card: CardId) {
         self.conversations.remove(&card);
@@ -1257,7 +1268,7 @@ impl Cagents {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::work::Relation;
 
@@ -1292,7 +1303,7 @@ mod tests {
     }
 
     /// The panes of [`conversation_app`].
-    pub(super) struct Panes {
+    pub(in crate::app) struct Panes {
         pub conversation: TerminalId,
         pub chat: CardId,
         pub terminal: CardId,
@@ -1355,7 +1366,7 @@ mod tests {
     /// As [`conversation_app`], with Projects listing the panel fixture's
     /// `/repo/main` and `/repo/fix-sidebar`, and the conversation's list
     /// holding `rows` and `worktrees`.
-    fn working_app(
+    pub(in crate::app) fn working_app(
         rows: &[(u64, Relation)],
         worktrees: Vec<crate::work::ConversationWorktree>,
     ) -> (Cagents, Panes) {
@@ -1643,7 +1654,7 @@ mod tests {
         let before = inspector(&app);
         assert_eq!(
             before.1,
-            [Section::Environment, Section::Work, Section::Workspace]
+            [Section::Environment, Section::Workspace, Section::Work]
         );
         assert!(marked(&app).is_empty());
 
@@ -1782,7 +1793,7 @@ mod tests {
         assert!(
             app.status
                 .as_ref()
-                .is_some_and(|notice| notice.message.contains("Wait for the checkout"))
+                .is_some_and(|notice| notice.message.contains("still being checked out"))
         );
     }
 
@@ -2118,7 +2129,7 @@ mod tests {
             [Section::Environment, Section::Workspace],
             "a chat that has done no work has no Work section"
         );
-        // Collapsed while absent, it comes back collapsed, and ahead of the
+        // Collapsed while absent, it comes back collapsed, and beneath the
         // workspace as it always stands.
         app.context_sections.set_open(Section::Work, false);
         drop(app.handle_pull_request_ui(listed(
@@ -2129,7 +2140,7 @@ mod tests {
         )));
         assert_eq!(
             app.context_section_order(chat),
-            [Section::Environment, Section::Work, Section::Workspace]
+            [Section::Environment, Section::Workspace, Section::Work]
         );
         assert!(!app.context_sections.is_open(Section::Work));
         app.context_sections.set_open(Section::Work, true);
@@ -2147,9 +2158,9 @@ mod tests {
             app.context_section_order(chat),
             [
                 Section::Environment,
+                Section::Workspace,
                 Section::Work,
-                Section::Mentioned,
-                Section::Workspace
+                Section::Mentioned
             ]
         );
         // With two sections to order beneath Environment, each has a grip.
@@ -2173,7 +2184,7 @@ mod tests {
         assert_eq!((summary.count, summary.mentioned), (0, 1));
         assert_eq!(
             app.context_section_order(chat),
-            [Section::Environment, Section::Mentioned, Section::Workspace]
+            [Section::Environment, Section::Workspace, Section::Mentioned]
         );
         app.settings.show_mentioned_pull_requests = false;
         assert!(!app.tracks_mentions(chat));
@@ -2462,7 +2473,10 @@ mod tests {
         assert!(builds() > before);
     }
 
-    fn edited(path: &str, pull_request: Option<u64>) -> crate::work::ConversationWorktree {
+    pub(in crate::app) fn edited(
+        path: &str,
+        pull_request: Option<u64>,
+    ) -> crate::work::ConversationWorktree {
         crate::work::ConversationWorktree {
             path: PathBuf::from(path),
             branch: Some(path.rsplit('/').next().unwrap().into()),

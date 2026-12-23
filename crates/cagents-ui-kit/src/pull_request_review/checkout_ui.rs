@@ -335,7 +335,7 @@ impl State {
                     Ok(receipt) => {
                         self.existing_checkout.completed = Some(receipt);
                         self.existing_checkout.error = cancelled.then(|| {
-                            "Checkout reconciliation completed after cancellation was requested. Review the outcome before opening it."
+                            "The checkout finished before it could be cancelled. Look at it before opening it."
                                 .into()
                         });
                     }
@@ -429,7 +429,7 @@ impl State {
         let primary = crate::ui_controls::button::secondary(label)
             .id(self.question_ids.offer_confirm.clone())
             .instead("Open existing worktree", completed)
-            .instead("Reconciling checkout…", busy)
+            .instead("Checking out…", busy)
             .on_press_maybe(if completed {
                 (!modal_open && !busy && current && !self.refreshing).then(|| action(Action::Open))
             } else {
@@ -445,7 +445,7 @@ impl State {
                 primary.into(),
                 crate::ui_controls::button::quiet("Dismiss")
                     .id(self.question_ids.offer_dismiss.clone())
-                    .instead("Cancel reconciliation", busy)
+                    .instead("Cancel checkout", busy)
                     .on_press_maybe((!modal_open).then(|| action(Action::Cancel)))
                     .into(),
             ])

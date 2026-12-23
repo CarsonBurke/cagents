@@ -1551,7 +1551,7 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
         assert!(
             app.notices
                 .recent()
-                .any(|entry| entry.notice.message.contains("checkout reconciliation"))
+                .any(|entry| entry.notice.message.contains("still being checked out"))
         );
     }
     app.workspace.request_close(card).unwrap();
@@ -1566,7 +1566,7 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
     assert!(
         app.window_update_blocker()
             .unwrap()
-            .contains("checkout reconciliation")
+            .contains("still being checked out")
     );
     drop(app.update_update_ui(update_ui::Action::StartApply));
     assert!(
@@ -1574,7 +1574,7 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
             .as_ref()
             .unwrap()
             .message
-            .contains("checkout reconciliation")
+            .contains("still being checked out")
     );
     drop(app.update(Message::WindowCloseRequested(window)));
     assert!(app.window_exit.exit.is_none());
@@ -2339,6 +2339,21 @@ pub(super) fn app_showing_a_page() -> (Cagents, CardId) {
     (app, card)
 }
 
+/// Gives the sidebar a project, which its search needs to be drawn.
+#[cfg(target_os = "linux")]
+pub(super) fn with_a_project(app: &mut Cagents) {
+    app.sidebar_model
+        .projects
+        .push(sidebar::SidebarProject::new(
+            crate::model::ProjectId::new(),
+            crate::repository::RepositoryId(uuid::Uuid::new_v4()),
+            "Project".into(),
+            "/repo".into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+}
+
 /// Draws the window's frame with the keyboard in `control`, as a focus
 /// operation leaves it, and applies what the frame's widgets report.
 #[cfg(target_os = "linux")]
@@ -2363,7 +2378,11 @@ pub(super) fn draw_focused(app: &mut Cagents, control: Option<&widget::Id>) {
     );
     drop(ui);
     for message in published {
-        if let cosmic::Action::App(message @ Message::BrowserTyping { .. }) = message {
+        if let cosmic::Action::App(
+            message @ (Message::BrowserTyping { .. }
+            | Message::BrowserDialog(_, browser_dialog::Action::Focused(_))),
+        ) = message
+        {
             drop(app.update(message));
         }
     }
