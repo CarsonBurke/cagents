@@ -6,6 +6,8 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/release-cache-identity"
 BASE_SHA256=242cd8898b33ea806ef5f13b1076ed7c76f9f989d18384452f7166692438ff1a
 CACHE_ID="cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.17.1 $BASE_SHA256"
 
+# Opens and locks CACHE. With --renew, one that an earlier builder left is
+# emptied for this one; otherwise it is refused, as a foreign cache always is.
 open_release_cache() {
     umask 077
     [[ ! -L $CACHE ]] || fail 'cache root must not be a symlink'
@@ -17,9 +19,42 @@ open_release_cache() {
     for entry in "$CACHE/.lock" "$marker"; do
         [[ ! -L $entry && ( ! -e $entry || -f $entry ) ]] || fail "unsafe cache entry: $entry"
     done
+    [[ ${1:-} != --renew ]] || renew_release_cache "$marker"
     lock_release_cache_identity "$marker" "$CACHE_ID" \
         'another release build is using this cache' \
         'cache marker does not match this builder; use a different cache directory'
+}
+
+# Whether MARKER is that of a release builder other than this one.
+superseded_release_cache() {
+    local identity
+    [[ -f $1 && ! -L $1 ]] && identity=$(cat -- "$1") && [[ $identity != "$CACHE_ID" &&
+        $identity =~ ^cagents-local-release-v1\ ubuntu-[0-9.]+\ amd64\ rust-[0-9.]+\ zig-[0-9.]+\ [0-9a-f]{64}$ ]]
+}
+
+# Nothing an earlier builder cached is fit for a changed one, so remove it
+# here, where one directory serves every builder in turn. Timing reports and
+# unfamiliar entries stay. The marker changes last, so that a renewal that was
+# stopped starts again.
+renew_release_cache() {
+    local marker=$1 lock=${1%/*}/.lock pending=$1.pending entry
+    superseded_release_cache "$marker" || return 0
+    exec 9>>"$lock"
+    flock -n 9 || fail 'another release build is using this cache'
+    # Another build may have renewed it before this one took the lock.
+    superseded_release_cache "$marker" || return 0
+    [[ ! -L $pending && ( ! -e $pending || -f $pending ) ]] || fail "unsafe cache entry: $pending"
+    printf 'This cache is from an earlier builder (%s); starting a fresh one in %s\n' "$(cat -- "$marker")" "$CACHE" >&2
+    reclaim_release_runs
+    for entry in rootfs cargo target ghostty-vt cef source source.git ubuntu-base.tar.gz; do
+        entry=$CACHE/$entry
+        [[ -e $entry && ! -L $entry && $(stat -c %u -- "$entry") == "$CALLER_UID" ]] || continue
+        # Packages and Git leave directories that not even their owner may empty.
+        [[ ! -d $entry ]] || find "$entry" -xdev -type d ! -perm -u=rwx -exec chmod u+rwx -- {} \; || :
+        rm -rf --one-file-system -- "$entry" || fail "could not remove the earlier builder's $entry"
+    done
+    printf '%s\n' "$CACHE_ID" > "$pending"
+    mv -T -- "$pending" "$marker"
 }
 
 reclaim_release_runs() (

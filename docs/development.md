@@ -1323,7 +1323,10 @@ size and digest. It is built in a `.partial` directory and renamed into
 store keeps three bundles (`--keep N`), plus any that a release has pinned in
 the past day. It retains a passing bundle of the current version when
 available and there is room for both it and a newer build. The build cache and
-smoke runtime image live under `~/.cache/cagents-prebuild`. The manual
+smoke runtime image live under `~/.cache/cagents-prebuild`. Each release builder
+has a build cache of its own there, so a changed one starts afresh; the next
+build removes the caches of builders that neither it nor `main` uses, and the
+smoke images of earlier versions, unless something has them locked. The manual
 `scripts/release build` command uses its own caches.
 
 A background prebuild never delays the sentinel's verdicts or anyone else's

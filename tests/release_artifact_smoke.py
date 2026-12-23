@@ -32,6 +32,7 @@ BUILD_CACHE_ID = (
     "cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.17.1 "
     "242cd8898b33ea806ef5f13b1076ed7c76f9f989d18384452f7166692438ff1a\n"
 )
+EARLIER_BUILD_CACHE_ID = BUILD_CACHE_ID.replace("zig-0.17.1", "zig-0.15.2")
 SMOKE_CACHE_ID = (
     "cagents-release-smoke-v6 ubuntu-24.04.3 amd64 "
     "6bc2cde3930ad088b3bb46fa45279e96d25bc3810f209850ecbe4722711874f9\n"
@@ -553,7 +554,7 @@ class SmokeBoundary(unittest.TestCase):
         self.environment.update(CAGENTS_RELEASE_CACHE=str(cache), CARGO_BUILD_JOBS="1")
         return cache
 
-    def initialize_builder_cache(self, cache):
+    def initialize_builder_cache(self, cache, *options, prelude=""):
         return subprocess.run(
             ["bash", "-c", r"""
                 set -euo pipefail
@@ -561,11 +562,12 @@ class SmokeBoundary(unittest.TestCase):
                 CACHE=$1
                 CALLER_UID=$(id -u)
                 source "$2"
-                open_release_cache
+                eval "$3"
+                open_release_cache "${@:4}"
                 if flock -n "$CACHE/.lock" true; then
                     fail 'builder cache lock was released during initialization'
                 fi
-            """, "builder-cache-fixture", str(cache), str(BUILD_CACHE)],
+            """, "builder-cache-fixture", str(cache), str(BUILD_CACHE), prelude, *options],
             env=self.environment, capture_output=True, text=True, timeout=HANG_GUARD,
         )
 
@@ -588,16 +590,89 @@ class SmokeBoundary(unittest.TestCase):
                 self.assertEqual((cache / ".cagents-release-cache").read_text(), BUILD_CACHE_ID)
                 self.assertFalse((cache / ".cagents-release-cache.pending").exists())
 
+    def earlier_builder_cache(self):
+        """A cache another builder left, with what must and must not outlive it."""
+        cache = self.directory / "earlier-builder-cache"
+        (cache / "rootfs/usr").mkdir(parents=True)
+        cache.chmod(0o700)
+        for path in ("rootfs/usr/packaged", "cargo/registry", "target/object", "source/file", "source.git/HEAD",
+                     "ghostty-vt/library", "cef/library", "ubuntu-base.tar.gz", "timings/report", "notes-of-mine"):
+            (cache / path).parent.mkdir(exist_ok=True)
+            (cache / path).write_text("earlier")
+        (cache / "rootfs/usr").chmod(0o555)
+        (cache / "run.ABC123").mkdir(mode=0o700)
+        (cache / ".cagents-release-cache").write_text(EARLIER_BUILD_CACHE_ID)
+        return cache
+
+    def assert_renewed(self, cache):
+        self.assertEqual({path.name for path in cache.iterdir()},
+                         {".lock", ".cagents-release-cache", "timings", "notes-of-mine"})
+        self.assertEqual((cache / ".cagents-release-cache").read_text(), BUILD_CACHE_ID)
+        self.assertEqual((cache / "timings/report").read_text(), "earlier")
+
+    def test_a_changed_builder_starts_a_fresh_cache_in_place_of_an_earlier_ones(self):
+        cache = self.earlier_builder_cache()
+        result = self.initialize_builder_cache(cache, "--renew")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("starting a fresh one", result.stderr)
+        self.assert_renewed(cache)
+        # The builder it is now for keeps what it caches.
+        (cache / "target").mkdir()
+        result = self.initialize_builder_cache(cache, "--renew")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertTrue((cache / "target").is_dir())
+
+    def test_a_release_build_gets_past_an_earlier_builders_cache(self):
+        cache = self.earlier_builder_cache()
+        smoke_cache = self.directory / "wrong-smoke-cache"
+        smoke_cache.mkdir(mode=0o700)
+        (smoke_cache / ".cagents-release-smoke-cache").write_text("unexpected marker")
+        result = self.invoke(
+            BUILD, ["--ref", "HEAD", "--notes", str(self.notes), "--output", str(self.directory / "out")],
+            CARGO_BUILD_JOBS="1", CAGENTS_RELEASE_CACHE=str(cache), CAGENTS_RELEASE_SMOKE_CACHE=str(smoke_cache))
+        # It stops at the next check, of the runtime cache.
+        self.assertIn("cache marker does not match this runtime", result.stderr)
+        self.assertNotIn("cache marker does not match this builder", result.stderr)
+        self.assertEqual((cache / ".cagents-release-cache").read_text(), BUILD_CACHE_ID)
+        self.assertFalse((cache / "target/object").exists())
+
+    def test_an_interrupted_renewal_is_finished_by_the_next_build(self):
+        cache = self.earlier_builder_cache()
+        stopped = self.initialize_builder_cache(
+            cache, "--renew", prelude='mv() { printf partial > "$CACHE/.cagents-release-cache.pending"; exit 7; }')
+        self.assertEqual(stopped.returncode, 7, stopped.stderr)
+        self.assertEqual((cache / ".cagents-release-cache").read_text(), EARLIER_BUILD_CACHE_ID)
+        result = self.initialize_builder_cache(cache, "--renew")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_renewed(cache)
+
+    def test_an_earlier_builders_cache_is_not_renewed_while_in_use_or_unasked(self):
+        cache = self.earlier_builder_cache()
+        before = {path.name for path in cache.iterdir()}
+        with (cache / ".lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.initialize_builder_cache(cache, "--renew")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("another release build is using this cache", result.stderr)
+        # The form that recovers a cache for its own, older builder.
+        result = self.invoke(BUILD_CACHE, [str(cache)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cache marker does not match this builder", result.stderr)
+        self.assertEqual({path.name for path in cache.iterdir()}, before | {".lock"})
+        self.assertEqual((cache / ".cagents-release-cache").read_text(), EARLIER_BUILD_CACHE_ID)
+        self.assertEqual((cache / "target/object").read_text(), "earlier")
+
     def test_builder_cache_leaves_a_foreign_identity_untouched(self):
         cache = self.directory / "foreign-builder-cache"
         cache.mkdir(mode=0o700)
         marker = cache / ".cagents-release-cache"
         marker.write_bytes(b"unrecognized builder identity\n")
-        result = self.initialize_builder_cache(cache)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("cache marker does not match this builder", result.stderr)
-        self.assertEqual(list(cache.iterdir()), [marker])
-        self.assertEqual(marker.read_bytes(), b"unrecognized builder identity\n")
+        for options in ((), ("--renew",)):
+            result = self.initialize_builder_cache(cache, *options)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cache marker does not match this builder", result.stderr)
+            self.assertEqual(list(cache.iterdir()), [marker])
+            self.assertEqual(marker.read_bytes(), b"unrecognized builder identity\n")
 
     def test_historical_builder_cache_recovery_finishes_a_pending_identity(self):
         cache = self.directory / "historical-builder-cache"
