@@ -288,7 +288,8 @@ The Source control and Files views:
   stage or unstage during a push or fetch, or while others are being staged,
   wait their turn instead. **Cancel** stops a commit, push or fetch. Cancelling
   a pull stops its fetch; once the commits have arrived, Git finishes joining
-  them, unless a hook keeps it waiting, and then the pull is undone.
+  them. Only a hook that still runs ten seconds later is stopped, and a rebase
+  or merge it leaves half done is undone.
   `Ctrl+Enter` commits when either field is focused and staged changes are ready.
 
 File lists support **Tree** and **Flat** modes, and filters open from their
