@@ -1359,8 +1359,9 @@ fn a_move_waits_for_a_subagent_that_still_works() {
     });
     chat.assert_stays(1);
     std::fs::write(chat.root.join("subagent-release"), "").unwrap();
-    eventually("the subagent ending", || {
-        handle.background_subagents().is_empty()
+    // A moment after the subagent, and a look in between finds nothing to move.
+    eventually("the turn the subagent held open ending", || {
+        handle.finished_at().is_some()
     });
     // It looks again within seconds.
     chat.assert_moved();
@@ -1651,8 +1652,8 @@ fn a_close_that_does_not_wait_for_the_move_leaves_nothing_running() {
 }
 
 /// A close that asks again and again is told that the conversation is closed
-/// only once nothing of it runs, whatever the move is at: while the next
-/// process starts, while that is given its settings, and while the move ends
+/// only once nothing of it runs, whatever the move is at from when the next
+/// process has started: while that is given its settings, and while the move ends
 /// it.
 #[test]
 fn a_conversation_on_its_way_is_never_closed_while_it_still_runs() {
@@ -1667,18 +1668,11 @@ fn a_conversation_on_its_way_is_never_closed_while_it_still_runs() {
     chat.choose_mode(chat.chat.id, "plan");
     let listed = chat.session(chat.chat.id);
     chat.run_out();
-    let courier = chat.continuations();
-    eventually("the next process being ready", || {
+    // Earlier, the first close can already end the move and the process it
+    // arrived in, and is then refused nothing.
+    eventually("the next process refusing its mode", || {
         chat.scan_unless_moving();
-        let successor = courier
-            .continuations()
-            .state()
-            .moving
-            .as_ref()
-            .and_then(|moving| moving.successor);
-        successor
-            .and_then(|successor| chat.host.chat_presentation().handle(successor))
-            .is_some_and(|handle| handle.is_ready())
+        chat.root.join("setting-refused").exists()
     });
     let mut refused = 0;
     eventually("the conversation closing", || {

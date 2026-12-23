@@ -22,6 +22,7 @@ pub mod fs_safety;
 /// Watches on open files that wake only the subscribers of the changed inode.
 pub mod fs_watch;
 pub mod git_marker;
+pub mod heap;
 pub mod instance_identity;
 #[cfg(feature = "host")]
 pub mod peer_confinement;

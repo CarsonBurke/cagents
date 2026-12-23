@@ -160,7 +160,7 @@ impl Cagents {
                     .or_else(|| {
                         self.chat_working_session(card).map(|(_, certain)| {
                             if certain {
-                                Keeps::Working
+                                self.chat_keeps(card).unwrap_or(Keeps::Working)
                             } else {
                                 Keeps::Unknown
                             }
@@ -176,6 +176,19 @@ impl Cagents {
             }
             _ => None,
         }
+    }
+
+    /// What `card`'s own connection says keeps it going, which can be ahead
+    /// of the sidebar.
+    fn chat_keeps(&self, card: CardId) -> Option<Keeps> {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        // The provider says nothing of a message it hasn't been handed.
+        if runtime.message_on_its_way() {
+            return None;
+        }
+        Keeps::of(runtime.handle()?.snapshot().activity())
     }
 
     /// The chat whose tab was closed last, if that was after the pane at

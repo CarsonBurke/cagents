@@ -70,6 +70,7 @@ fn main() -> std::process::ExitCode {
         cagents::account::detach_inherited_selections();
         cagents::agent::detach_session_environment();
     }
+    cagents::heap::share_arenas();
     if let Some(result) = cagents_host::host::run_upgrade_inspection_helper() {
         return match result {
             Ok(()) => std::process::ExitCode::SUCCESS,

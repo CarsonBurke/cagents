@@ -88,6 +88,27 @@ fn closing_a_working_chats_tab_leaves_the_chat_and_undo_brings_it_back() {
     assert!(!app.notices.has(NoticeKey::PutAway), "the tab is back");
 }
 
+/// A finished chat that left a command running is not said to be working,
+/// even before the sidebar has heard of it.
+#[test]
+fn a_chat_that_left_a_command_running_is_not_said_to_work() {
+    use crate::agent::background::{Task, Tasks};
+    let mut app = context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("done"));
+    in_channels(&mut app, &[card], &[]);
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("the card holds a chat");
+    };
+    let handle = runtime.handle().unwrap().clone();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.ready = true;
+    snapshot.left_running = Tasks::new([Task::new(None, "npm run dev", true)]);
+    handle.publish_snapshot_for_test(snapshot);
+    app.sidebar_state.clear_agent_activity(card);
+
+    assert_eq!(app.keeps_going(card), Some(Keeps::LeftRunning));
+}
+
 /// A chat that is done and seen closes as it always did.
 #[test]
 fn closing_a_finished_chat_ends_it() {

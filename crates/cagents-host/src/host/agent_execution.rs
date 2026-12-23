@@ -3836,10 +3836,13 @@ fn hide_secrets(requests: &mut [chat::Request]) {
 
 /// The background subagents of a conversation whose turn has ended, where its
 /// provider can stop each on its own. One that waits for a decision keeps the
-/// conversation busy with no turn under way.
+/// conversation busy with no turn under way; a turn that is under way needs
+/// an interrupt of its own.
 fn subagents_left_running(handle: &chat::runtime::Handle) -> Vec<String> {
     let stops = handle.background_stops();
-    if stops.separately && (!stops.turn || !handle.requests().is_empty()) {
+    let waits_on_subagent =
+        || !handle.requests().is_empty() && handle.parent_turn_active() != Some(true);
+    if stops.separately && (!stops.turn || waits_on_subagent()) {
         stops.subagents
     } else {
         Vec::new()
@@ -3855,6 +3858,56 @@ fn stop_subagents(handle: &chat::runtime::Handle, subagents: Vec<String>) -> Res
         stopped = stopped.and(stop);
     }
     stopped
+}
+
+/// Stops the background subagents that an interrupt asked to include them
+/// left running, or says that they go on. Claude Code's interrupt takes them
+/// with the turn; another provider's may end the turn alone.
+fn stop_included_subagents(
+    provider: crate::agent::Provider,
+    handle: &chat::runtime::Handle,
+) -> Result<(), String> {
+    if provider == crate::agent::Provider::Claude || handle.background_stops().with_turn {
+        return Ok(());
+    }
+    stop_remaining_subagents(provider, handle, "The turn was interrupted")
+}
+
+/// Stops the background subagents still at work where no interrupt took them,
+/// or says that they go on although `done` was.
+fn stop_remaining_subagents(
+    provider: crate::agent::Provider,
+    handle: &chat::runtime::Handle,
+    done: &str,
+) -> Result<(), String> {
+    let stops = handle.background_stops();
+    if stops.subagents.is_empty() {
+        return Ok(());
+    }
+    if stops.separately {
+        return stop_subagents(handle, stops.subagents)
+            .map_err(|error| format!("{done}, but not every subagent was stopped: {error}"));
+    }
+    Err(format!(
+        "{done}, but {} can't stop its background subagents. {}",
+        provider.label(),
+        handle.work_hold().subagents().detail()
+    ))
+}
+
+/// What an interrupt did where the provider had no turn of the agent's to end.
+const PROMPT_WITHDRAWN: &str = "The prompt was withdrawn unsent";
+const WAITING_CANCELLED: &str = "What was waiting was cancelled";
+
+/// `error`, with the prompts that were withdrawn although it failed.
+fn noting_withdrawn(error: String, withdrawn: usize) -> String {
+    if withdrawn == 0 {
+        return error;
+    }
+    format!(
+        "{}. The {withdrawn} prompt(s) waiting behind it were withdrawn unsent",
+        error.trim_end_matches('.')
+    )
 }
 
 /// Interrupts or answers an owned agent's provider without a console. The
@@ -3982,19 +4035,21 @@ fn control(
                 announce(host, &registry);
             }
             // The queue is already withdrawn, so a failure says so too.
-            let stopped = |error: String| match withdrawn {
-                0 => error,
-                count => format!(
-                    "{error}. The {count} prompt(s) waiting behind it were withdrawn unsent"
-                ),
-            };
+            let stopped = |error: String| noting_withdrawn(error, withdrawn);
             let chat = match &agent.session {
                 Some(HostedSession::Chat(session)) => Some(session.id),
                 _ => None,
             };
             match (active, &handle) {
                 (Some(active), handle) => {
-                    if !withdraw_undelivered(host, &mut dispatch, Some(active))? {
+                    if withdraw_undelivered(host, &mut dispatch, Some(active))? {
+                        // The provider has no turn of this run to end, but an
+                        // earlier one may have left subagents running.
+                        if including_subagents && let Some(handle) = handle {
+                            stop_remaining_subagents(agent.spec.provider, handle, PROMPT_WITHDRAWN)
+                                .map_err(stopped)?;
+                        }
+                    } else {
                         let handle = handle
                             .as_ref()
                             .ok_or_else(|| stopped(NO_LIVE_PROVIDER.into()))?;
@@ -4002,7 +4057,7 @@ fn control(
                             handle.interrupt_owned(Some(active), including_subagents)
                         })
                         .map_err(String::from);
-                        match interrupted {
+                        let ended_turn = match interrupted {
                             // A dispatcher claimed the run to carry on an
                             // update's stopped turn, and has yet to send
                             // anything: it finds the turn forgone, and
@@ -4012,8 +4067,26 @@ fn control(
                                     && registry
                                         .lock()
                                         .unwrap_or_else(|p| p.into_inner())
-                                        .agent_run_continuation_forgone(active)? => {}
-                            interrupted => interrupted.map_err(stopped)?,
+                                        .agent_run_continuation_forgone(active)? =>
+                            {
+                                false
+                            }
+                            interrupted => {
+                                interrupted.map_err(stopped)?;
+                                true
+                            }
+                        };
+                        if including_subagents {
+                            if ended_turn {
+                                stop_included_subagents(agent.spec.provider, handle)
+                            } else {
+                                stop_remaining_subagents(
+                                    agent.spec.provider,
+                                    handle,
+                                    WAITING_CANCELLED,
+                                )
+                            }
+                            .map_err(stopped)?;
                         }
                     }
                 }
@@ -4026,6 +4099,13 @@ fn control(
                         handle.interrupt_owned(None, including_subagents)
                     })
                     .map_err(|error| stopped(error.into()))?;
+                    if including_subagents {
+                        stop_included_subagents(agent.spec.provider, handle).map_err(stopped)?;
+                    }
+                }
+                (None, Some(handle)) if including_subagents => {
+                    stop_remaining_subagents(agent.spec.provider, handle, WAITING_CANCELLED)
+                        .map_err(stopped)?;
                 }
                 (None, _) => {}
             }
@@ -4399,19 +4479,32 @@ fn console(
             if forgone.ended {
                 announce(host, &registry);
             }
-            // A run that waited to carry on ended with no turn to stop.
-            if !withdraw_undelivered(host, &mut dispatch, None)?
-                && !(forgone.any() && handle.is_idle())
-            {
+            let provider = agent.spec.provider;
+            // A prompt still on its way, or a run that waited to carry on,
+            // ended with no turn to stop.
+            let without_turn = if withdraw_undelivered(host, &mut dispatch, None)? {
+                Some(PROMPT_WITHDRAWN)
+            } else {
+                (forgone.any() && handle.is_idle()).then_some(WAITING_CANCELLED)
+            };
+            if without_turn.is_none() {
                 super::unfinished::stopping(host, Some(terminal.id), &handle, || {
                     handle.interrupt_owned(None, including_subagents)
                 })
                 .map_err(String::from)?;
             }
+            let included = match without_turn {
+                _ if !including_subagents => Ok(()),
+                Some(done) => stop_remaining_subagents(provider, &handle, done),
+                None => stop_included_subagents(provider, &handle),
+            };
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .claim_agent_interaction(id, None)?;
+            // What they stopped stays stopped, so the person has the agent
+            // either way.
+            included?;
             Ok(Reply::Console(None))
         }
         ConsoleCommand::Control(command) => {

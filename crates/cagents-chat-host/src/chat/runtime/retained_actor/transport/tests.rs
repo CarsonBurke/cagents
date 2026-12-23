@@ -5002,6 +5002,20 @@ fn a_change_to_what_was_left_running_is_told_though_the_state_is_not() {
 }
 
 #[test]
+fn resident_parent_turn_defaults_to_none_for_older_helpers_and_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor = RemoteActor::fixture_at(dir.path().join("actor.sock"));
+    let mut state = (*actor.state()).clone();
+    state.parent_turn = Some(true);
+    let mut encoded = serde_json::to_value(&state).unwrap();
+    let decoded: Resident = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(decoded.parent_turn, Some(true));
+    encoded.as_object_mut().unwrap().remove("parent_turn");
+    let older: Resident = serde_json::from_value(encoded).unwrap();
+    assert_eq!(older.parent_turn, None);
+}
+
+#[test]
 fn resident_scheduled_turn_defaults_to_none_for_older_helpers_and_round_trips() {
     let dir = tempfile::tempdir().unwrap();
     let actor = RemoteActor::fixture_at(dir.path().join("actor.sock"));
