@@ -675,6 +675,51 @@ pub fn headline(message: &str) -> Cow<'_, str> {
     }
 }
 
+/// Why a chat isn't connected, in a reader's words. What reports it is written
+/// for whoever fixes cagents, and stays under Details.
+pub fn connection_cause(provider: Provider, message: &str) -> Cow<'_, str> {
+    let program = provider.label();
+    let says = |part: &str| message.contains(part);
+    if says("Saved Claude history could not be opened without starting")
+        || says("Exact native chat not found")
+        || says("isn't running this conversation any more")
+    {
+        return format!(
+            "{program} is no longer running for this chat, and opening it doesn't start it again."
+        )
+        .into();
+    }
+    if says("The saved native conversation could not be reattached") {
+        return format!("{program} couldn't be rejoined. Nothing it was doing was started again.")
+            .into();
+    }
+    if says("Cannot join existing Codex daemon") {
+        return "The Codex this chat was using can't be reached.".into();
+    }
+    if let Some(failure) = Failure::parse(provider, message) {
+        return format!("{}.", failure.summary).into();
+    }
+    const OURS: &[&str] = &[
+        "actor",
+        "admission",
+        "attach",
+        "daemon",
+        "fixture",
+        "handshake",
+        "native",
+        "proof",
+        "protocol",
+        "provider",
+        "socket",
+    ];
+    let said = headline(message);
+    let lower = said.to_ascii_lowercase();
+    if said.is_empty() || OURS.iter().any(|word| lower.contains(word)) {
+        return format!("{program} couldn't be reached.").into();
+    }
+    said
+}
+
 /// The first sentence of a provider's prose, without a parenthesis that
 /// only holds a link: the details keep the whole of it.
 fn first_sentence(prose: &str) -> String {
@@ -1422,6 +1467,34 @@ mod tests {
             assert_eq!(failure.kind, FailureKind::Capacity);
             assert_eq!(failure.summary, summary);
             assert_eq!(failure.action, "");
+        }
+    }
+
+    #[test]
+    fn why_a_chat_is_not_connected_is_said_in_plain_words() {
+        for (provider, message, cause) in [
+            (
+                Provider::Claude,
+                "Saved Claude history could not be opened without starting a provider. Its exact conversation and draft are retained.",
+                "Claude Code is no longer running for this chat, and opening it doesn't start it again.",
+            ),
+            (
+                Provider::Codex,
+                "Cannot join existing Codex daemon at /run/example.socket: gone",
+                "The Codex this chat was using can't be reached.",
+            ),
+            (
+                Provider::Claude,
+                "The daemon returned an invalid retired input queue",
+                "Claude Code couldn't be reached.",
+            ),
+            (
+                Provider::Claude,
+                "The project folder no longer exists.",
+                "The project folder no longer exists.",
+            ),
+        ] {
+            assert_eq!(connection_cause(provider, message), cause);
         }
     }
 

@@ -66,7 +66,7 @@ pub(super) enum RowBuild {
         disabled: bool,
     },
     EmptyState {
-        coming_up: bool,
+        page: super::saved_view::EmptyPage,
     },
     Notice {
         incident_index: usize,
@@ -126,7 +126,7 @@ struct PrefixKey {
     has_earlier: bool,
     paging_earlier: bool,
     paging_disabled: bool,
-    empty_state: Option<bool>,
+    empty_state: Option<super::saved_view::EmptyPage>,
     /// `(incident_index, key_hash, revision, card)` for unanchored notices.
     unanchored: Vec<(usize, u64, u64, bool)>,
 }
@@ -774,7 +774,7 @@ impl Runtime {
     ) -> (PrefixKey, Vec<LogicalRowSpec>) {
         let mut specs = Vec::new();
         let paging_earlier = self.paging() == Some(Page::Earlier);
-        let paging_disabled = self.disconnected || self.paging().is_some();
+        let paging_disabled = !self.can_page() || self.paging().is_some();
         if unloaded.before > 0.0 {
             let height = unloaded.before;
             specs.push(LogicalRowSpec {
@@ -800,8 +800,8 @@ impl Runtime {
                 },
             });
         }
-        let empty_state = self.nothing_said().then(|| self.provider_coming_up());
-        if let Some(coming_up) = empty_state {
+        let empty_state = self.nothing_said().then(|| self.empty_page());
+        if let Some(page) = empty_state {
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: 0,
@@ -809,7 +809,7 @@ impl Runtime {
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
                 footer: 0.0,
-                build: RowBuild::EmptyState { coming_up },
+                build: RowBuild::EmptyState { page },
             });
         }
         let mut unanchored_key = Vec::new();
@@ -1897,13 +1897,9 @@ impl Runtime {
                 paging_earlier,
                 disabled,
             } => earlier_history_view(self.target, *paging_earlier, *disabled),
-            RowBuild::EmptyState { coming_up } => widget::container(
-                design::transcript(if *coming_up {
-                    "This conversation is starting."
-                } else {
-                    "Your conversation appears here. Send a message to begin."
-                })
-                .class(cosmic::theme::Text::Custom(design::muted_text)),
+            RowBuild::EmptyState { page } => widget::container(
+                design::transcript(page.says(self.session.launch.provider.label()))
+                    .class(cosmic::theme::Text::Custom(design::muted_text)),
             )
             .center_x(Length::Fill)
             .padding(space::XXL)

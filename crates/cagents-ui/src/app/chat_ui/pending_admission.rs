@@ -496,6 +496,7 @@ impl Cagents {
                 recovery: None,
                 disconnect: None,
                 upgrade_committed: false,
+                upgrade_unsaved: false,
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: Some((scope, proof.clone())),

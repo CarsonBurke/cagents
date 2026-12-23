@@ -3,7 +3,7 @@ use super::*;
 impl Runtime {
     /// The page of history this conversation is waiting on, if any.
     pub(super) fn paging(&self) -> Option<Page> {
-        if self.disconnected {
+        if !self.can_page() {
             return None;
         }
         self.commands

@@ -924,6 +924,12 @@ impl Cagents {
                         drop(ready.fail(format!(
                             "This conversation's new place couldn't be saved: {failure}. The conversation itself is safe; retry to reconnect."
                         )));
+                        if let Some(Phase::Starting(attempt)) =
+                            self.chat_ui.phases.get_mut(&target.card)
+                            && attempt.target == target
+                        {
+                            attempt.upgrade_unsaved = true;
+                        }
                     }
                 }
                 return self.dispatch(Message::ChatUi(Action::Ready(target, ready)));
@@ -1258,6 +1264,7 @@ impl Cagents {
                 }
             }
             Action::Wake(target, wake) => return self.handle_chat_wake(target, wake),
+            Action::SavedViewOpened(view, ready) => return self.saved_view_opened(view, &ready),
             Action::SignIn(target, account) => return self.sign_in_chat(target, account),
             Action::ResumeAfterSignIn(target) => {
                 return self.resume_after_sign_in(target);
@@ -1278,6 +1285,15 @@ impl Cagents {
                 }
                 let session = runtime.session.clone();
                 let resumes = runtime.resumes_in_place();
+                let starts_again = runtime.connection_offer_stands()
+                    && runtime.snapshot.read_only_reason.is_none()
+                    && session.launch.provider == Provider::Claude
+                    && session.launch.session_id.is_some()
+                    && session.terminal.is_none()
+                    && !session.native_continuity.retains_provider();
+                if runtime.disconnected {
+                    runtime.connect.ask();
+                }
                 // The window is already reconnecting this agent's pane. The
                 // press makes that attempt now, and starts nothing it would
                 // not (see `reattach`).
@@ -1294,7 +1310,28 @@ impl Cagents {
                 let intent = if resumes {
                     chat::Intent::Resume
                 } else {
-                    self.chat_retry_intent(target.card, &session)
+                    match self.chat_retry_intent(target.card, &session) {
+                        // Joining alone can't bring back an agent that ended
+                        // with its connection, and this one has nowhere else
+                        // to be found. The press asks for it on the same
+                        // conversation: the one still running there, or else
+                        // one started again.
+                        chat::Intent::Restore if starts_again => {
+                            let connecting = self.start_chat(
+                                target.card,
+                                session,
+                                chat::Intent::RetryStart,
+                                None,
+                                false,
+                            );
+                            // It is still a chat to rejoin, not a launch of
+                            // the reader's to repeat: if this fails, the
+                            // window may bring it back by itself.
+                            self.chat_ui.explicit_starts.remove(&target.card);
+                            return connecting;
+                        }
+                        intent => intent,
+                    }
                 };
                 return self.start_chat(target.card, session, intent, None, false);
             }
@@ -2946,7 +2983,8 @@ impl Cagents {
                             runtime.scroll_memory.release(scroll::Edge::Latest);
                             runtime.scroll_memory.cancel_preserve(pending.id);
                         }
-                        if pending.page.is_some() || pending.seeks() {
+                        let reading = pending.page.is_some() || pending.seeks();
+                        if reading {
                             runtime.page_request = None;
                             runtime.earlier_asked = None;
                             runtime.later_asked = None;
@@ -2975,9 +3013,13 @@ impl Cagents {
                         } else if !pending.followups.is_empty() {
                             runtime.restore_followups();
                         }
-                        runtime.note(error.clone());
                         runtime.fork_requested = false;
-                        runtime.error = Some(error);
+                        // A page that didn't come leaves a chat as
+                        // unconnected as it was, for the reason it was.
+                        if !(reading && runtime.disconnected) {
+                            runtime.note(error.clone());
+                            runtime.error = Some(error);
+                        }
                         None
                     }
                 };

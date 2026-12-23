@@ -2560,7 +2560,7 @@ impl Cagents {
         }
         if !runtime.commands.is_idle()
             || runtime.queued.is_some()
-            || runtime.disconnected
+            || !runtime.can_page()
             || runtime.selected_subagent.is_some()
         {
             return Task::none();
@@ -2717,7 +2717,7 @@ impl Cagents {
                 runtime.scroll_memory.cancel_landing();
                 if !runtime.commands.is_idle()
                     || runtime.queued.is_some()
-                    || runtime.disconnected
+                    || !runtime.can_page()
                     || runtime.snapshot.history_loading
                 {
                     runtime.deferred_page = Some(HistoryNavigation::Seek);
@@ -2795,7 +2795,7 @@ impl Cagents {
         runtime.scroll_memory.release(scroll::Edge::Latest);
         if !runtime.commands.is_idle()
             || runtime.queued.is_some()
-            || runtime.disconnected
+            || !runtime.can_page()
             || runtime.snapshot.history_loading
         {
             // A provider page can insert items ahead of an index. Recompute
@@ -2854,14 +2854,28 @@ impl Cagents {
         if self.chat_start_pending(target.card) {
             return Task::none();
         }
+        let reconnects = self
+            .chat_runtime(target)
+            .is_some_and(Runtime::sends_by_reconnecting);
         let reconnect = self.handle_chat_ui(Action::Reconnect(target));
         if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get(&target.card)
-            && attempt.intent == chat::Intent::Resume
+            && (attempt.intent == chat::Intent::Resume || reconnects)
         {
             let attempted = attempt.target;
             if let Some(runtime) = self.chat_runtime_mut(target) {
                 runtime.idle_resume = Some((attempted, pending));
             }
+        } else if matches!(pending, IdleResumeAction::Submit { .. })
+            && self
+                .chat_ui
+                .deferred_pane_resumes
+                .contains_key(&target.card)
+            && let Some(runtime) = self.chat_runtime_mut(target)
+        {
+            // It connects once its pane is saved, without the message.
+            runtime.note_attempt(
+                "This chat is still connecting. Send again once it's back; your message is kept.",
+            );
         }
         reconnect
     }
@@ -2873,13 +2887,27 @@ impl Cagents {
     ) -> Task<Message> {
         match pending {
             IdleResumeAction::Submit { revision, mode } => {
-                let same_draft = self
+                match self
                     .chat_runtime(target)
-                    .is_some_and(|runtime| runtime.revision == revision);
-                if same_draft {
-                    self.handle_chat_ui(Action::Submit(target, mode))
-                } else {
-                    Task::none()
+                    .filter(|runtime| runtime.revision == revision)
+                    .map(Runtime::turn_under_way)
+                {
+                    // The turn it was to join ended while the chat was away.
+                    Some(false) => self.handle_chat_ui(Action::Submit(target, PromptMode::Send)),
+                    Some(true) => self.handle_chat_ui(Action::Submit(target, mode)),
+                    // A message the lost connection carried came back to the
+                    // box, or it was edited: what it holds now is not what
+                    // was sent.
+                    None => {
+                        if let Some(runtime) = self.chat_runtime_mut(target)
+                            && runtime.composer_has_draft()
+                        {
+                            runtime.note_attempt(
+                                "This chat is back, but the message box changed meanwhile. Check it, then send.",
+                            );
+                        }
+                        Task::none()
+                    }
                 }
             }
             IdleResumeAction::PermissionMode { mode, remember } => {
@@ -3002,13 +3030,12 @@ impl Cagents {
         // A queued first message goes out ahead of anything else, and
         // nothing is sent past it while it waits. Anything else given while
         // a command is on its way waits behind it, in order.
-        if runtime.disconnected
-            || (runtime.queued.is_some() != step.is_some())
+        if (runtime.queued.is_some() != step.is_some())
             || (step.is_some() && !runtime.commands.is_idle())
         {
             return None;
         }
-        let handle = runtime.handle().cloned()?;
+        let handle = runtime.handle_for(&command)?;
         if !handle.is_connected() {
             return None;
         }
@@ -3124,14 +3151,18 @@ impl Cagents {
                 runtime.prepare_local_prompt();
             }
         }
-        runtime.error = None;
+        // Reading on in a chat that isn't connected doesn't connect it.
+        let connected = !runtime.disconnected;
+        if connected {
+            runtime.error = None;
+        }
         let snapshot = runtime.snapshot.clone();
         runtime.commands.enqueue(pending, command, &snapshot);
         // The command queue owns `id` as soon as enqueue returns, even when
         // dispatch waits behind a command already in flight. Routing through
         // `dispatch_next_chat_command` keeps every dispatch behind the same
         // device gate while preserving immediate enqueue's draft-position anchor.
-        Some(self.dispatch_next_chat_command(target, Some(handle), false))
+        Some(self.dispatch_next_chat_command(target, connected.then_some(handle), false))
     }
 
     /// Sends the next command waiting behind one the provider has answered.
@@ -3199,8 +3230,7 @@ impl Cagents {
                 "The agent was stopped before it could cancel what's scheduled. It's still scheduled.",
             );
         }
-        let handle =
-            provided_handle.or_else(|| runtime.handle().cloned().filter(|_| !runtime.disconnected));
+        let handle = provided_handle.or_else(|| runtime.handle_for(&dispatch.command));
         if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
             runtime.commands.forget_draft_position(dispatch.id);
         }

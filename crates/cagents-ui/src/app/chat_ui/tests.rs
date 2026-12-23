@@ -13259,7 +13259,11 @@ fn enter_and_send_say_why_a_message_cannot_go_and_keep_it() {
         (
             Provider::Claude,
             "hello",
-            &disconnected,
+            // Without a conversation to go back to, sending can't connect it.
+            &|runtime| {
+                runtime.disconnected = true;
+                runtime.session.launch.session_id = None;
+            },
             "Press Reconnect above, then send. Your message is kept.",
         ),
         (
@@ -13411,6 +13415,7 @@ fn enter_while_a_pane_changes_says_what_it_waits_for() {
                 recovery: None,
                 disconnect: None,
                 upgrade_committed: false,
+                upgrade_unsaved: false,
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: None,
@@ -18372,7 +18377,9 @@ fn late_native_ownership_is_saved_even_while_the_chat_is_hidden() {
 /// retry has reopened it.
 #[test]
 fn a_successful_retry_clears_the_failed_reopen_notice() {
-    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    // A provider whose conversations only it can read; another's would open
+    // to be read.
+    let (mut app, card, _) = live_app_for(Provider::Muse, Some(KNOWN_THREAD));
     let session = chat_runtime(&app, card).session.clone();
     app.chat_forget(card);
     app.cards.insert(card, CardRuntime::Loading);
@@ -29220,6 +29227,7 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                 recovery: None,
                 disconnect: None,
                 upgrade_committed: false,
+                upgrade_unsaved: false,
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: None,
@@ -29281,6 +29289,7 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                     recovery: None,
                     disconnect: None,
                     upgrade_committed: false,
+                    upgrade_unsaved: false,
                     resume_committed: false,
                     shared_attachment: None,
                     reopening_admission: None,
@@ -29349,6 +29358,7 @@ fn explicit_codex_reopen_attaches_after_the_workspace_projects_its_successor() {
             recovery: None,
             disconnect: None,
             upgrade_committed: false,
+            upgrade_unsaved: false,
             resume_committed: false,
             shared_attachment: None,
             reopening_admission: None,
@@ -35932,6 +35942,7 @@ fn retained_live_model_upgrade_does_not_supersede_account_return_or_close_owners
                 }),
                 disconnect: None,
                 upgrade_committed: false,
+                upgrade_unsaved: false,
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: None,
@@ -35952,6 +35963,7 @@ fn retained_live_model_upgrade_does_not_supersede_account_return_or_close_owners
                     recovery: None,
                     disconnect: None,
                     upgrade_committed: false,
+                    upgrade_unsaved: false,
                     resume_committed: false,
                     shared_attachment: None,
                     reopening_admission: None,
@@ -36241,6 +36253,7 @@ fn retained_claude_identity_is_installed_only_after_its_exact_durable_receipt() 
                 recovery: None,
                 disconnect: None,
                 upgrade_committed: false,
+                upgrade_unsaved: false,
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: None,
@@ -36322,6 +36335,7 @@ fn retained_claude_identity_is_installed_only_after_its_exact_durable_receipt() 
                     recovery: None,
                     disconnect: None,
                     upgrade_committed: false,
+                    upgrade_unsaved: false,
                     resume_committed: false,
                     shared_attachment: None,
                     reopening_admission: None,

@@ -247,6 +247,8 @@ pub(super) struct Incident {
     pub at: Option<usize>,
     pub child_scope: Option<String>,
     live_limit_children: std::collections::BTreeSet<String>,
+    /// Whether the pane's own card above the composer speaks for it and
+    /// discloses its details, so the transcript leaves it out.
     pub active_recovery: bool,
     /// How many prompts in a row failed this way (see [`Exchanges`]).
     pub attempts: usize,
@@ -1313,6 +1315,9 @@ impl State {
             }
         }
         let recovering = runtime.auth_error().is_some();
+        // The pane's line above the composer says it isn't connected, and
+        // discloses why.
+        let unconnected = runtime.connection_offer_stands();
         for incident in &mut state.incidents {
             // Drawn where the latest attempt failed.
             if let Some((attempts, first_item)) = exchanges.repeated(incident) {
@@ -1321,19 +1326,33 @@ impl State {
             }
             incident.live_limit_children =
                 live_child_limits.remove(&incident.key).unwrap_or_default();
-            incident.active_recovery = recovering
-                && incident.kind == Some(FailureKind::Authentication)
-                && incident.sources.iter().any(|source| match source {
-                    Source::Local(_) | Source::Snapshot => true,
-                    Source::Note(index) => {
-                        let note = &runtime.failures[*index];
-                        runtime.active_auth_notice(&note.message, &note.text)
-                    }
-                    Source::Item(id) => contexts
-                        .get(id.as_str())
-                        .is_some_and(|owner| owner == &context),
-                    _ => false,
-                });
+            incident.active_recovery = unconnected
+                && !matches!(
+                    incident.kind,
+                    Some(
+                        FailureKind::AccountLimit
+                            | FailureKind::NoAllowance
+                            | FailureKind::Authentication
+                            | FailureKind::OutOfMemory
+                    )
+                )
+                && incident
+                    .sources
+                    .iter()
+                    .any(|source| matches!(source, Source::Local(_)))
+                || recovering
+                    && incident.kind == Some(FailureKind::Authentication)
+                    && incident.sources.iter().any(|source| match source {
+                        Source::Local(_) | Source::Snapshot => true,
+                        Source::Note(index) => {
+                            let note = &runtime.failures[*index];
+                            runtime.active_auth_notice(&note.message, &note.text)
+                        }
+                        Source::Item(id) => contexts
+                            .get(id.as_str())
+                            .is_some_and(|owner| owner == &context),
+                        _ => false,
+                    });
             let child_history_only = incident
                 .sources
                 .iter()
@@ -2429,6 +2448,13 @@ impl Runtime {
             body,
         )]))
     }
+}
+
+/// The room a [`Runtime::diagnostics_toggle`] takes, where one may come.
+pub(super) fn diagnostics_room() -> Element<'static, Message> {
+    crate::ui_controls::button::quiet("Details")
+        .keep_room_for(["Details", "Hide details"])
+        .into()
 }
 
 /// A line of a [`Runtime::failure_card`]'s body.

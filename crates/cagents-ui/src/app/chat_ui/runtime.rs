@@ -1832,6 +1832,8 @@ impl Runtime {
             commands: commands::Commands::default(),
             next_command: 0,
             disconnected: false,
+            saved_view: None,
+            connect: saved_view::Connect::default(),
             rejoin: reattach::Rejoin::Left,
             listed_models: 0,
             visible: AtomicBool::new(visible),
@@ -2903,6 +2905,7 @@ impl Runtime {
         self.start_blocked.is_none()
             && self.queued.is_none()
             && (self.is_draft()
+                || self.sends_by_reconnecting()
                 || (!self.disconnected
                     && (!self.provider_stopped() || self.can_send_after_idle_resume())
                     && self.snapshot.read_only_reason.is_none()
@@ -3687,7 +3690,7 @@ impl Runtime {
         let context = self.selected_subagent.clone();
         let theme = self.syntax_theme;
         let provider = self.session.launch.provider;
-        let handle = self.handle().cloned();
+        let handle = self.reader().cloned();
         let reader_proofs = self.scroll_memory.reader_proofs(context.as_deref());
         self.preparation.set_reader_proofs(reader_proofs.clone());
         self.preparation.set_provider(provider);

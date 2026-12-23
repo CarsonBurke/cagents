@@ -1674,6 +1674,12 @@ After a confirmed close, or a kernel boot change, the picker resumes the exact
 conversation from disk. Missing ownership evidence within the same boot keeps
 the conversation available and explains the refusal without starting a writer.
 
+A Claude or Codex chat that isn't connected, as after the computer restarts,
+still shows its saved conversation. Send a message to continue it: the chat
+connects first, then the message goes, once. If it can't connect, the message
+stays in the composer and a card says why. Conversations with other agents
+appear once they connect.
+
 ### Resume from the command line
 
 Without a window, as on a headless machine after a reboot, resume them from the

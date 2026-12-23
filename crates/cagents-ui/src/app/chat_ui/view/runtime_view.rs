@@ -119,7 +119,7 @@ impl Runtime {
     }
 
     pub(in crate::app::chat_ui) fn can_retry_history_seek(&self) -> bool {
-        !self.disconnected
+        self.can_page()
             && self.queued.is_none()
             && self.commands.is_idle()
             && self.paging().is_none()
@@ -593,7 +593,7 @@ impl Runtime {
                 .height(LATEST_JUMP_HEIGHT)
                 .padding([0.0, space::M])
                 .class(crate::ui_controls::floating_control_style())
-                .on_press_maybe((!self.disconnected).then(|| action(Action::Latest(target)))),
+                .on_press_maybe(self.can_page().then(|| action(Action::Latest(target)))),
             )
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1348,8 +1348,11 @@ impl Runtime {
 
     /// The errors this conversation reports as its state: its own and its
     /// provider's, leaving out notices of things the agent carried on past.
+    /// A chat that isn't connected says so itself; the last turn did not
+    /// fail for it.
     pub(in crate::app::chat_ui) fn reported_errors(&self) -> impl Iterator<Item = &str> {
         self.own_error()
+            .filter(|_| !self.connection_offer_stands())
             .into_iter()
             .chain(self.snapshot.error.as_deref())
             .filter(|message| !chat::failure::is_notice(message))

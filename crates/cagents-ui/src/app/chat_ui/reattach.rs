@@ -950,7 +950,9 @@ const FAILED_NEXT: &str = "Each one says why in its pane.";
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{answer_start, chat_runtime, fixture_handle, live_chat};
+    use super::super::tests::{
+        answer_start, chat_runtime, fixture_handle, live_chat, live_chat_for_provider,
+    };
     use super::*;
     use crate::daemon_health::State as Health;
 
@@ -1935,7 +1937,7 @@ mod tests {
                     runtime.stopped_controls(false, false, false, waiting_for_workspace),
                     width,
                 ),
-                height(runtime.stopped_notice(alone), width),
+                height(runtime.quiet_notice(alone, None), width),
             )
         };
         let groups: [&[Rejoin]; 2] = [
@@ -1995,7 +1997,7 @@ mod tests {
         );
         assert_eq!(
             height(runtime.stopped_controls(false, false, false, false), 420.0),
-            height(runtime.stopped_notice(stopped), 420.0)
+            height(runtime.stopped_notice(stopped, None), 420.0)
         );
     }
 
@@ -2106,6 +2108,34 @@ mod tests {
         let own = attempt(&app, card).expect("the window's attempt");
         assert_ne!(own, readers);
         assert_eq!(app.chat_ui.reattach.attempts(card), Some(1));
+    }
+
+    /// A press that asked for a lost Claude chat's agent and failed leaves the
+    /// chat for the window to bring back, as it was before the press.
+    #[test]
+    fn a_press_that_failed_leaves_the_chat_to_reconnect_by_itself() {
+        let mut app = test_app();
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("thread"));
+        lose(&mut app, card, Instant::now());
+        for _ in DELAYS {
+            make_attempt(&mut app, card);
+            refuse(&mut app, card, chat::Recovery::Retry);
+        }
+        assert!(app.chat_ui.reattach.gave_up(card));
+        let target = chat_runtime(&app, card).target;
+        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+        assert_eq!(
+            app.chat_ui.attempt(card).map(|attempt| attempt.intent),
+            Some(chat::Intent::RetryStart)
+        );
+        refuse(&mut app, card, chat::Recovery::Retry);
+
+        let back = Instant::now();
+        drop(app.daemon_reachable_again(back));
+        assert_eq!(app.chat_ui.reattach.due(card), Some(back + DELAYS[0]));
+        drop(app.pump_reattach(back + DELAYS[0]));
+        reconnect(&mut app, card);
+        assert!(!chat_runtime(&app, card).disconnected);
     }
 
     /// A managed agent's provider is the daemon's to start. A provider the
@@ -2475,7 +2505,7 @@ mod tests {
             "it still waits on the outage once a minute"
         );
         // Its quick attempts are spent with nothing on screen saying why:
-        // its last reason shows, and it can still be asked now.
+        // its last reason waits under Details, and it can still be asked now.
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.rejoin, Rejoin::Lingering);
         let stopped = runtime.stopped(false, false);
@@ -2490,9 +2520,12 @@ mod tests {
             stopped.primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
         );
+        assert_eq!(runtime.reported_errors().next(), None);
         assert_eq!(
-            runtime.reported_errors().collect::<Vec<_>>(),
-            ["fixture: the daemon refused"]
+            runtime
+                .connection_failure()
+                .map(|incident| incident.summary.as_str()),
+            Some("fixture: the daemon refused")
         );
 
         drop(app.update(Message::DaemonHealth(away())));
