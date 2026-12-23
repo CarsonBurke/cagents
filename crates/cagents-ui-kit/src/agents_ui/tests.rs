@@ -1,5 +1,7 @@
 //! The Agents view, driven as the window drives it.
 
+use std::collections::HashMap;
+
 use super::{list::DONE_SHOWN, *};
 use crate::{
     agent::{ActivityState, Provider},
