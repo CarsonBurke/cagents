@@ -2699,7 +2699,10 @@ fn a_stale_lifecycle_refusal_does_not_replace_the_current_notice() {
             replacement.host_incarnation = crate::model::HostIncarnation::new("new backend");
             drop(app.update_notifications(Action::HostBound(replacement)));
         }
-        app.status = Some(TransientNotice::success("Current action completed"));
+        app.status = Some(TransientNotice::success(
+            Raised::Background,
+            "Current action completed",
+        ));
         let refusal = Failure::permission_denied(
             &crate::control::ControlError::Remote {
                 code: crate::terminal_ipc::ProtocolErrorCode::PermissionDenied,

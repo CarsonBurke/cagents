@@ -497,12 +497,12 @@ impl Cagents {
             let cause = report.cause.trim();
             let notice = if report.is_error() {
                 if cause.is_empty() {
-                    TransientNotice::error(headline)
+                    TransientNotice::error(Raised::Asked, headline)
                 } else {
-                    TransientNotice::failure(headline, cause)
+                    TransientNotice::failure(Raised::Asked, headline, cause)
                 }
             } else {
-                let warning = TransientNotice::warning(headline);
+                let warning = TransientNotice::warning(Raised::Asked, headline);
                 if cause.is_empty() {
                     warning
                 } else {

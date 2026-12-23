@@ -175,9 +175,7 @@ impl Cagents {
         // What it says is fixed as the pane moves, so that a channel renamed
         // later doesn't rewrite it under the reader.
         self.report_notice(
-            TransientNotice::success(text)
-                .with_key(NoticeKey::PaneMoved)
-                .answering_gesture(),
+            TransientNotice::success(Raised::Asked, text).with_key(NoticeKey::PaneMoved),
         );
         task
     }

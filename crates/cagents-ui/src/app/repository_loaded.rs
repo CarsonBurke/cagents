@@ -167,8 +167,10 @@ impl Cagents {
             Ok(resolved) => resolved,
             Err(error) => {
                 self.status = Some(match error.cause {
-                    Some(cause) => TransientNotice::failure(error.summary.clone(), cause),
-                    None => TransientNotice::error(error.summary.clone()),
+                    Some(cause) => {
+                        TransientNotice::failure(Raised::Asked, error.summary.clone(), cause)
+                    }
+                    None => TransientNotice::error(Raised::Asked, error.summary.clone()),
                 });
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error.summary);
                 return Task::none();
@@ -176,6 +178,7 @@ impl Cagents {
         };
         if self.project_ui.is_reopening(&repository) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "This project is still opening. Try again when it finishes.",
             ));
             return Task::none();
@@ -188,6 +191,7 @@ impl Cagents {
                 .any(|key| *key == repository)
         {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Wait for this project to finish closing before reopening it.",
             ));
             return Task::none();
@@ -195,6 +199,7 @@ impl Cagents {
         if self.project_ui.closed.contains(&repository) {
             let Some(&observed) = closed_at_selection.get(&repository) else {
                 self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
                     "The project closed while it was opening. Open it again.",
                 ));
                 return Task::none();
@@ -685,7 +690,7 @@ impl Cagents {
                 self.repository_load
                     .github_availability
                     .insert(project_id, unavailable);
-                self.status = Some(TransientNotice::error(error.clone()));
+                self.status = Some(TransientNotice::error(Raised::Background, error.clone()));
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
                 task = self.apply_closed_project_tombstones();
             }

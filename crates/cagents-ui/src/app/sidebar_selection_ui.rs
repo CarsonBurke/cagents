@@ -1024,6 +1024,7 @@ impl Cagents {
             .any(|row| std::mem::discriminant(row) != std::mem::discriminant(&first))
         {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Select only projects, worktrees, or channels to delete together.",
             ));
             return Task::none();
@@ -1051,7 +1052,7 @@ impl Cagents {
                 self.focus_sidebar_selection()
             }
             Err(error) => {
-                self.status = Some(TransientNotice::warning(error));
+                self.status = Some(TransientNotice::warning(Raised::Asked, error));
                 Task::none()
             }
         }

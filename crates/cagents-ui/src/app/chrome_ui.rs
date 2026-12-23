@@ -1073,7 +1073,7 @@ impl Cagents {
             Action::AgentNameRemoved(result) => {
                 if let Err(failure) = result {
                     self.status = Some(
-                        TransientNotice::error("Couldn't remove the agent's name.")
+                        TransientNotice::error(Raised::Asked, "Couldn't remove the agent's name.")
                             .with_details(failure.cause()),
                     );
                 }

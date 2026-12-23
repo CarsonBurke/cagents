@@ -5946,7 +5946,10 @@ fn a_lost_connection_reads_plainly_and_is_probed_until_it_returns() {
 
     // The probe failing again while the device is away doesn't
     // raise the notice again over whatever came since.
-    app.status = Some(TransientNotice::warning("Something else"));
+    app.status = Some(TransientNotice::warning(
+        Raised::Background,
+        "Something else",
+    ));
     app.repository_load.generations.insert(project_id, 2);
     drop(app.device_project_loaded(project_id, 2, Err(disconnected(detail))));
     assert_eq!(app.status.as_ref().unwrap().message, "Something else");

@@ -108,6 +108,7 @@ impl Cagents {
             let device = crate::device::selected()
                 .map_or_else(|| "the device".to_owned(), |device| device.name.clone());
             TransientNotice::progress(
+                Raised::Asked,
                 NoticeKey::StoredImageOpen(digest.clone()),
                 format!("Opening {label} from {device}…"),
             )
@@ -158,10 +159,13 @@ impl Cagents {
                 let recovery = failure
                     .recovery()
                     .map_or_else(String::new, |recovery| format!(" {recovery}."));
-                let notice = TransientNotice::error(format!(
-                    "Couldn't open {label} in another app. {}.{recovery}",
-                    failure.reason()
-                ));
+                let notice = TransientNotice::error(
+                    Raised::Asked,
+                    format!(
+                        "Couldn't open {label} in another app. {}.{recovery}",
+                        failure.reason()
+                    ),
+                );
                 self.status = Some(match failure.detail() {
                     Some(detail) => notice.with_details(detail),
                     None => notice,

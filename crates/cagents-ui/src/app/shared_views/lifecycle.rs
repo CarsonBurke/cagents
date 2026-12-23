@@ -364,7 +364,8 @@ impl Cagents {
             }
         };
         self.report_notice(
-            TransientNotice::warning(message).with_key(NoticeKey::SharedEditorChange(card)),
+            TransientNotice::warning(Raised::Background, message)
+                .with_key(NoticeKey::SharedEditorChange(card)),
         );
     }
 
@@ -557,11 +558,14 @@ impl Cagents {
                 {
                     self.report_retained_editor_removal(id, view.retired.contains(&id));
                 } else if newly_local {
-                    self.status = Some(TransientNotice::warning(if view.retired.contains(&id) {
-                        "A pane was closed in another client. Its unsaved edits are retained here; save or discard them before closing it.".to_owned()
-                    } else {
-                        self.kept_here_notice(id, "Its unsaved edits stay here.")
-                    }));
+                    self.status = Some(TransientNotice::warning(
+                        Raised::Background,
+                        if view.retired.contains(&id) {
+                            "A pane was closed in another client. Its unsaved edits are retained here; save or discard them before closing it.".to_owned()
+                        } else {
+                            self.kept_here_notice(id, "Its unsaved edits stay here.")
+                        },
+                    ));
                 }
                 continue;
             }
@@ -587,6 +591,7 @@ impl Cagents {
             if !self.shared_views.retained.contains(&id) {
                 tracing::warn!(card = %id, scope = ?view.scope, "keeping a pane the shared view has neither listed nor retired");
                 self.status = Some(TransientNotice::warning(
+                    Raised::Background,
                     self.kept_here_notice(id, "It keeps working here."),
                 ));
             }

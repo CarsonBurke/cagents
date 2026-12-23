@@ -1,6 +1,6 @@
 //! Present daemon request failures in the person's terms, keeping transport
 //! and store vocabulary beneath them.
-use super::TransientNotice;
+use super::{Raised, TransientNotice};
 use crate::{automations::Request, control::ControlError, terminal_ipc::ProtocolErrorCode};
 
 #[derive(Clone, Copy, Debug)]
@@ -172,7 +172,7 @@ impl Failure {
     /// `activity` didn't happen, for the reason `cause` gives in its
     /// component's own words, which stay beneath.
     pub(super) fn of(activity: Activity, cause: impl std::fmt::Display) -> Self {
-        let notice = TransientNotice::failure(activity.failure(), cause);
+        let notice = TransientNotice::failure(Raised::Background, activity.failure(), cause);
         Self {
             message: notice.message,
             details: notice.details,
@@ -201,8 +201,8 @@ impl Failure {
         activity.refusal(true, true)
     }
 
-    pub(super) fn into_notice(self) -> TransientNotice {
-        let notice = TransientNotice::error(self.message);
+    pub(super) fn into_notice(self, raised: Raised) -> TransientNotice {
+        let notice = TransientNotice::error(raised, self.message);
         match self.details {
             Some(details) => notice.with_details(details),
             None => notice,
@@ -361,7 +361,7 @@ mod tests {
             assert_eq!(failure.message, expected);
             assert!(!failure.message.contains("PermissionDenied"));
             assert!(!failure.message.contains("Invalid agent session authority"));
-            let notice = failure.into_notice();
+            let notice = failure.into_notice(Raised::Asked);
             assert_eq!(notice.message, expected);
             assert!(
                 notice

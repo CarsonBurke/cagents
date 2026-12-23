@@ -245,7 +245,7 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
             );
             (summary, headline)
         };
-        let notice = TransientNotice::warning(headline.clone());
+        let notice = TransientNotice::warning(Raised::Background, headline.clone());
         let record = UpdateNoticeRecord {
             version: job.version.clone(),
             headline,
@@ -266,7 +266,7 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
         let headline = format!(
             "{subject} couldn't reconnect every saved session. Original processes are still running."
         );
-        let notice = TransientNotice::warning(headline.clone());
+        let notice = TransientNotice::warning(Raised::Background, headline.clone());
         let record = UpdateNoticeRecord {
             version: job.version.clone(),
             headline,
@@ -297,7 +297,7 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
             first_sentence_or_clamped(&base.notice.message, MAX_INLINE_UPDATE_NOTICE_BYTES)
         };
         let summary = concise.trim_end_matches('.').to_owned();
-        let notice = TransientNotice::error(concise.clone());
+        let notice = TransientNotice::error(Raised::Background, concise.clone());
         let record = UpdateNoticeRecord {
             version: job.version.clone(),
             headline: concise,
@@ -354,7 +354,7 @@ pub(super) fn present_update_complete(
         } else {
             format!("Updated to cagents {}", job.version)
         };
-        let notice = TransientNotice::success(headline.clone())
+        let notice = TransientNotice::success(Raised::Background, headline.clone())
             .with_key(NoticeKey::UpdateVerification(job.id.clone()));
         let record = UpdateNoticeRecord {
             version: job.version.clone(),
@@ -367,7 +367,8 @@ pub(super) fn present_update_complete(
     }
 
     let headline = format!("Updated to cagents {}", job.version);
-    let notice = TransientNotice::success(headline.clone()).with_details(job.message.clone());
+    let notice = TransientNotice::success(Raised::Background, headline.clone())
+        .with_details(job.message.clone());
     (notice, None)
 }
 

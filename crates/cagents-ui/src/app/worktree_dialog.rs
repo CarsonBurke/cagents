@@ -552,9 +552,9 @@ impl Cagents {
                         format!("Worktree setup copied {copied} file(s).")
                     };
                     self.status = Some(if skipped > 0 {
-                        TransientNotice::warning(summary)
+                        TransientNotice::warning(Raised::Asked, summary)
                     } else {
-                        TransientNotice::success(summary)
+                        TransientNotice::success(Raised::Asked, summary)
                     });
                 }
                 if let Some(command) = prepared.command {
@@ -566,6 +566,7 @@ impl Cagents {
             Err(error) => {
                 self.status = Some(
                     TransientNotice::warning(
+                        Raised::Asked,
                         "Created the worktree, but couldn't finish setting it up.",
                     )
                     .with_cause(error),

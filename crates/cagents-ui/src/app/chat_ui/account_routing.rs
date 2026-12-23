@@ -976,7 +976,9 @@ impl Cagents {
             ),
             _ => format!("{name} was restored."),
         };
-        self.status = Some(TransientNotice::success(notice).with_key(NoticeKey::ChatAttach(card)));
+        self.status = Some(
+            TransientNotice::success(Raised::Asked, notice).with_key(NoticeKey::ChatAttach(card)),
+        );
         if self.workspace_holds_chat_start(card) {
             // Restoring account files is independent. A new provider needs a
             // separate explicit Send or Retry once the writer returns.
@@ -2891,6 +2893,7 @@ impl Cagents {
         // beside, and lets its message be sent after all.
         if declined {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Another window already started this conversation. Your message is kept in its composer and was not sent.",
             ));
         }

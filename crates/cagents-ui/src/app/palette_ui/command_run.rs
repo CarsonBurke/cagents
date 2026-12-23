@@ -830,12 +830,16 @@ impl Cagents {
         let Some(flow) = current else {
             // The palette closed while it started: say how it went instead.
             self.status = Some(match result {
-                Ok(Response::Run(_)) => TransientNotice::success("Command started."),
-                Ok(Response::Refused(error)) => {
-                    TransientNotice::warning(format!("The command didn't start. {error}"))
-                }
-                Ok(_) => TransientNotice::warning("The command's start couldn't be confirmed."),
-                Err(failure) => TransientNotice::error("The command didn't start.")
+                Ok(Response::Run(_)) => TransientNotice::success(Raised::Asked, "Command started."),
+                Ok(Response::Refused(error)) => TransientNotice::warning(
+                    Raised::Asked,
+                    format!("The command didn't start. {error}"),
+                ),
+                Ok(_) => TransientNotice::warning(
+                    Raised::Asked,
+                    "The command's start couldn't be confirmed.",
+                ),
+                Err(failure) => TransientNotice::error(Raised::Asked, "The command didn't start.")
                     .with_details(failure.cause()),
             });
             return Task::none();

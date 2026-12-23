@@ -182,11 +182,12 @@ pub enum ChoiceFailure {
 impl ChoiceFailure {
     fn notice(self) -> TransientNotice {
         match self {
-            Self::Superseded(reason) => TransientNotice::warning(reason),
-            Self::Unsent(cause) => {
-                TransientNotice::warning("Couldn't send your update choice. Try again.")
-                    .with_cause(cause)
-            }
+            Self::Superseded(reason) => TransientNotice::warning(Raised::Asked, reason),
+            Self::Unsent(cause) => TransientNotice::warning(
+                Raised::Asked,
+                "Couldn't send your update choice. Try again.",
+            )
+            .with_cause(cause),
         }
     }
 }
@@ -1790,10 +1791,10 @@ impl Cagents {
         match Url::from_file_path(path) {
             Ok(url) => self.open_external_url(url),
             Err(()) => {
-                self.status = Some(TransientNotice::error(format!(
-                    "Could not open the update log at {}",
-                    path.display()
-                )));
+                self.status = Some(TransientNotice::error(
+                    Raised::Asked,
+                    format!("Could not open the update log at {}", path.display()),
+                ));
                 Task::none()
             }
         }
@@ -2013,7 +2014,10 @@ impl Cagents {
                 Some(UpdateState::InstallerAvailable { command, .. }) => {
                     chat_ui::invalidate_copy_intent();
                     let command = command.clone();
-                    self.status = Some(TransientNotice::success("Copied the installer command"));
+                    self.status = Some(TransientNotice::success(
+                        Raised::Asked,
+                        "Copied the installer command",
+                    ));
                     iced::clipboard::write(command)
                 }
                 _ => Task::none(),
@@ -2022,6 +2026,7 @@ impl Cagents {
                 Ok(url) => self.open_external_url(url),
                 Err(error) => {
                     self.status = Some(TransientNotice::failure(
+                        Raised::Asked,
                         "Couldn't open the release notes: their address isn't valid.",
                         error,
                     ));
@@ -2054,6 +2059,7 @@ impl Cagents {
                         // failure it showed, and `check_error` is only shown
                         // on the About page, so say so where the user is.
                         self.status = Some(TransientNotice::failure(
+                            Raised::Asked,
                             "Couldn't check for updates. Try again.",
                             &error,
                         ));
@@ -2129,7 +2135,10 @@ impl Cagents {
                     return Task::none();
                 };
                 chat_ui::invalidate_copy_intent();
-                self.status = Some(TransientNotice::success("Copied update details"));
+                self.status = Some(TransientNotice::success(
+                    Raised::Asked,
+                    "Copied update details",
+                ));
                 iced::clipboard::write(report)
             }
             Action::OpenNoticeLog(job_id) => {
@@ -2194,6 +2203,7 @@ impl Cagents {
                         && interruptions_available(wait.confirmation).is_some()
                 }) {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         crate::update::UpdateError::DecisionExpired.to_string(),
                     ));
                     return Task::none();
@@ -2241,7 +2251,7 @@ impl Cagents {
                 // here so the reason reaches the user as a notice instead of
                 // an opaque asynchronous failure.
                 if let Some(reason) = self.window_update_blocker() {
-                    self.status = Some(TransientNotice::warning(reason.to_owned()));
+                    self.status = Some(TransientNotice::warning(Raised::Asked, reason.to_owned()));
                     return Task::none();
                 }
                 let Some(UpdateState::Available { release }) = &self.update_ui.result else {
@@ -2268,7 +2278,7 @@ impl Cagents {
                 }
                 if let Some(reason) = self.window_update_blocker() {
                     self.update_ui.applying = false;
-                    self.status = Some(TransientNotice::warning(reason.to_owned()));
+                    self.status = Some(TransientNotice::warning(Raised::Asked, reason.to_owned()));
                     return Task::none();
                 }
                 if let Err(error) = &refreshed {
@@ -2294,9 +2304,10 @@ impl Cagents {
                         self.update_ui.result = Some(UpdateState::Current {
                             version: version.clone(),
                         });
-                        self.status = Some(TransientNotice::success(format!(
-                            "cagents {version} is already up to date"
-                        )));
+                        self.status = Some(TransientNotice::success(
+                            Raised::Asked,
+                            format!("cagents {version} is already up to date"),
+                        ));
                         Task::none()
                     }
                     ApplyFeedResolution::UseInstaller { release, command } => {
@@ -2304,9 +2315,12 @@ impl Cagents {
                         let version = release.version.clone();
                         self.update_ui.result =
                             Some(UpdateState::InstallerAvailable { release, command });
-                        self.status = Some(TransientNotice::warning(format!(
-                            "cagents {version} is available via the installer command in About settings"
-                        )));
+                        self.status = Some(TransientNotice::warning(
+                            Raised::Asked,
+                            format!(
+                                "cagents {version} is available via the installer command in About settings"
+                            ),
+                        ));
                         Task::none()
                     }
                 }
@@ -2318,6 +2332,7 @@ impl Cagents {
                     Ok(job) => self.update_ui.job = Some(*job),
                     Err(error) => {
                         self.status = Some(TransientNotice::failure(
+                            Raised::Asked,
                             "Couldn't start the update.",
                             &error,
                         ));
@@ -2392,9 +2407,10 @@ impl Cagents {
                                 shown.id == job.id && !shown.phase.is_terminal()
                             }) {
                                 self.status = Some(
-                                    TransientNotice::warning(format!(
-                                        "Update not installed: {summary}."
-                                    ))
+                                    TransientNotice::warning(
+                                        Raised::Background,
+                                        format!("Update not installed: {summary}."),
+                                    )
                                     .with_details(refusal.details().join("\n")),
                                 );
                             }

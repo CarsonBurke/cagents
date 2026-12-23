@@ -1246,9 +1246,8 @@ impl Cagents {
             ModelUpdate::RetitleRefused { channel, error } => {
                 tracing::warn!(%channel, %error, "the registry refused a change of a channel's name");
                 self.status = Some(
-                    TransientNotice::warning("Could not change the channel's name")
-                        .with_details(error)
-                        .answering_request(),
+                    TransientNotice::warning(Raised::Asked, "Could not change the channel's name")
+                        .with_details(error),
                 );
                 // A later change still unanswered brings its own row.
                 if self.note_channel_retitle_answered(channel) {
@@ -1342,11 +1341,14 @@ impl Cagents {
                         return self.reconcile_shared_views();
                     }
                     let Some(card) = closed else {
-                        self.status = Some(TransientNotice::warning(if fresh {
-                            error.as_str()
-                        } else {
-                            super::shared_views::PANE_CHANGE_NOT_SAVED
-                        }));
+                        self.status = Some(TransientNotice::warning(
+                            Raised::Background,
+                            if fresh {
+                                error.as_str()
+                            } else {
+                                super::shared_views::PANE_CHANGE_NOT_SAVED
+                            },
+                        ));
                         return self.reconcile_shared_views();
                     };
                     let projected = self.reconcile_shared_views();
@@ -1383,9 +1385,8 @@ impl Cagents {
             }
             ModelUpdate::NavigationFailed(error) => {
                 self.status = Some(
-                    TransientNotice::warning("Could not reorder the sidebar")
-                        .with_workspace_error(error)
-                        .answering_request(),
+                    TransientNotice::warning(Raised::Asked, "Could not reorder the sidebar")
+                        .with_workspace_error(error),
                 );
                 Task::none()
             }
@@ -1436,9 +1437,8 @@ impl Cagents {
                     return Task::none();
                 }
                 self.status = Some(
-                    TransientNotice::error("Could not reopen project")
-                        .with_workspace_error(error)
-                        .answering_request(),
+                    TransientNotice::error(Raised::Asked, "Could not reopen project")
+                        .with_workspace_error(error),
                 );
                 self.apply_closed_project_tombstones()
             }
@@ -3685,6 +3685,7 @@ impl Cagents {
             if self.workspace_model.closed_projects.contains(&repository) {
                 self.settle_project_reopen(&repository, &reopen);
                 self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
                     "The replacement registry has this project closed. Open it again.",
                 ));
             } else if self.workspace_model.project(&repository).is_some() {
@@ -3782,6 +3783,7 @@ impl Cagents {
             }
             None if known_closed => {
                 self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
                     "The project closed while it was opening. Open it again.",
                 ));
                 return false;
@@ -3957,6 +3959,7 @@ impl Cagents {
             tracing::debug!(%error, "a shared workspace model edit was not queued");
             if navigation {
                 self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
                     "Could not save the sidebar order; try again once the selected device is connected",
                 ));
             }

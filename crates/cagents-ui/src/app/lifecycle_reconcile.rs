@@ -661,6 +661,7 @@ impl Cagents {
                             }
                             Err(message) => {
                                 self.status = Some(self.fail_runtime_notice(
+                                    Raised::Background,
                                     card,
                                     message,
                                     PaneFailure::Open,
@@ -691,8 +692,12 @@ impl Cagents {
                             schedule_sweep |= offscreen_hot(&self.lifecycle, card);
                         }
                         Err(message) => {
-                            self.status =
-                                Some(self.fail_runtime_notice(card, message, PaneFailure::Reload));
+                            self.status = Some(self.fail_runtime_notice(
+                                Raised::Background,
+                                card,
+                                message,
+                                PaneFailure::Reload,
+                            ));
                             tasks.push(cosmic::task::message(Message::LifecycleSweep));
                         }
                     }
@@ -1241,6 +1246,7 @@ impl Cagents {
             BrowserEvent::Error(error) => {
                 tracing::warn!(card = ?id, %error, "browser operation failed");
                 self.status = Some(TransientNotice::error(
+                    Raised::Background,
                     "A browser operation failed".to_owned(),
                 ));
             }
@@ -1248,8 +1254,11 @@ impl Cagents {
                 self.fail_runtime(id, reason.clone());
                 durable_changed = true;
                 self.status = Some(
-                    TransientNotice::error("The browser stopped unexpectedly".to_owned())
-                        .with_key(NoticeKey::PaneFailure(id)),
+                    TransientNotice::error(
+                        Raised::Background,
+                        "The browser stopped unexpectedly".to_owned(),
+                    )
+                    .with_key(NoticeKey::PaneFailure(id)),
                 );
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }

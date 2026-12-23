@@ -374,6 +374,7 @@ impl Cagents {
             .and_then(GitHubAvailability::repository_key)
         else {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 self.device_github_missing(project_id),
             ));
             return Task::none();
@@ -387,6 +388,7 @@ impl Cagents {
             Ok(url) => self.open_clicked_link(url),
             Err(error) => {
                 self.status = Some(TransientNotice::failure(
+                    Raised::Asked,
                     "Couldn't open the repository on GitHub: its address isn't valid.",
                     error,
                 ));

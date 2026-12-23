@@ -61,7 +61,7 @@ impl StripAttempt {
             Some(why) => format!("Couldn't {verb} {pane}. {why}"),
             None => format!("Couldn't {verb} {pane}."),
         };
-        TransientNotice::failure(message, error)
+        TransientNotice::failure(Raised::asked_if(self != Self::Restore), message, error)
     }
 }
 
@@ -492,7 +492,7 @@ impl Cagents {
             (false, _) => format!("{subject} may keep updating while hidden."),
         };
         self.status = Some(
-            TransientNotice::warning(message)
+            TransientNotice::warning(Raised::Background, message)
                 .with_details(error)
                 .with_key(NoticeKey::SurfaceVisibility),
         );
@@ -566,7 +566,7 @@ impl Cagents {
         let Some(reason) = self.workspace_write_hold_reason() else {
             return false;
         };
-        self.status = Some(TransientNotice::warning(reason));
+        self.status = Some(TransientNotice::warning(Raised::Asked, reason));
         true
     }
 
@@ -770,6 +770,7 @@ impl Cagents {
     pub(super) fn exit_after_language_servers(&mut self) -> Task<Message> {
         if crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery) {
             self.status = Some(TransientNotice::error(
+                Raised::Asked,
                 "Finish or resolve retained file operations before closing this window.",
             ));
             return Task::none();
@@ -872,11 +873,11 @@ impl Cagents {
         };
         self.report_notice(
             TransientNotice::error(
+                Raised::Asked,
                 "Window could not close because the workspace could not be saved.",
             )
             .with_details(format!("{error} {next}"))
-            .with_key(NoticeKey::WindowCloseSave)
-            .answering_request(),
+            .with_key(NoticeKey::WindowCloseSave),
         );
         self.open_chrome_popup_by_itself(chrome_ui::Popup::Notices);
     }

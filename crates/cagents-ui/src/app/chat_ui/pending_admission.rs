@@ -805,7 +805,8 @@ impl Cagents {
             .notice_pane_name(card)
             .unwrap_or_else(|| "this chat".to_owned());
         self.report_notice(
-            TransientNotice::warning(message(&pane)).with_key(NoticeKey::ChatAttach(card)),
+            TransientNotice::warning(Raised::Background, message(&pane))
+                .with_key(NoticeKey::ChatAttach(card)),
         );
     }
 

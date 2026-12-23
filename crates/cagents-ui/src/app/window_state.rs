@@ -76,7 +76,7 @@ pub(crate) struct StartupFailure {
 
 impl StartupFailure {
     pub(super) fn notice(self) -> super::TransientNotice {
-        super::TransientNotice::failure(self.headline, self.cause)
+        super::TransientNotice::failure(super::Raised::Background, self.headline, self.cause)
     }
 }
 

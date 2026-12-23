@@ -374,10 +374,13 @@ impl Cagents {
                         let input = transfer.finish();
                         if let Err(error) = result {
                             let discarded = input.discard_following();
-                            self.status = Some(TransientNotice::error(with_discard_notice(
-                                format!("{error}. Copy it again, then paste."),
-                                discarded,
-                            )));
+                            self.status = Some(TransientNotice::error(
+                                Raised::Asked,
+                                with_discard_notice(
+                                    format!("{error}. Copy it again, then paste."),
+                                    discarded,
+                                ),
+                            ));
                         }
                         self.report_terminal_input(card, TerminalRequest::Paste, input.release());
                         Task::none()
@@ -412,9 +415,10 @@ impl Cagents {
                         if delivered.is_ok()
                             && let Some(note) = note
                         {
-                            self.status = Some(TransientNotice::warning(with_discard_notice(
-                                note, discarded,
-                            )));
+                            self.status = Some(TransientNotice::warning(
+                                Raised::Asked,
+                                with_discard_notice(note, discarded),
+                            ));
                         }
                         self.report_terminal_input(card, source.request(), delivered);
                     }
@@ -422,10 +426,12 @@ impl Cagents {
                         let discarded = input.discard_following();
                         let _ = input.release();
                         self.status = Some(match error {
-                            TransferFailure::Refused(reason) => {
-                                TransientNotice::error(with_discard_notice(reason, discarded))
-                            }
+                            TransferFailure::Refused(reason) => TransientNotice::error(
+                                Raised::Asked,
+                                with_discard_notice(reason, discarded),
+                            ),
                             TransferFailure::Failed(cause) => TransientNotice::failure(
+                                Raised::Asked,
                                 with_discard_notice(
                                     format!(
                                         "Couldn't send {} to {}.",
@@ -485,7 +491,7 @@ impl Cagents {
         } else {
             self.terminal_took_request(card);
             if let Some(refusal) = refusal {
-                self.status = Some(TransientNotice::warning(refusal));
+                self.status = Some(TransientNotice::warning(Raised::Asked, refusal));
             }
         }
         // A drop is aimed the way a click is, so typing carries on in
@@ -568,7 +574,7 @@ impl Cagents {
             device.name
         );
         if progress.is_none() {
-            self.report_notice(TransientNotice::progress(key, message));
+            self.report_notice(TransientNotice::progress(Raised::Asked, key, message));
         } else if let Some(entry) = self
             .notices
             .entries

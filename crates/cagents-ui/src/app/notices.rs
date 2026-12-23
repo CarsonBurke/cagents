@@ -209,8 +209,32 @@ pub(super) enum CloseKeptCondition {
     UpdatePrepared,
 }
 
+/// Who a notice is for, which every place that raises one says: nothing
+/// guesses it, since either guess hides something. An answer taken for
+/// background work goes unseen, and background work taken for an answer
+/// interrupts someone who asked for nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Raised {
+    /// It answers something the person did: pressed, dropped, typed, or set
+    /// going earlier and is still waiting on. Said in the status bar as it
+    /// happens, whatever else is wrong; see [`notice_row`](super::notice_row).
+    Asked,
+    /// The app's own work: a poll, a reconnect, a restore, another window's
+    /// change. It waits in Notices, and gives way to the health banner when
+    /// that already says it.
+    Background,
+}
+
+impl Raised {
+    /// For work that either the person or the app may have started.
+    pub(super) fn asked_if(asked: bool) -> Self {
+        if asked { Self::Asked } else { Self::Background }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TransientNotice {
+    pub(super) raised: Raised,
     pub(super) severity: NoticeSeverity,
     /// What happened, in the reader's terms.
     pub(super) message: String,
@@ -223,13 +247,6 @@ pub(super) struct TransientNotice {
     /// Daemon attention notice mirrored into this in-app notice, so dismissing
     /// or viewing it acknowledges it in the daemon's durable journal too.
     pub(super) daemon_notice_id: Option<uuid::Uuid>,
-    /// Whether this is the only answer to something the reader asked for. The
-    /// daemon's health banner stands in for reports nobody asked for, but it
-    /// can't say that this request failed, and goes once the daemon answers.
-    pub(super) answers_request: bool,
-    /// Whether this answers a gesture on the spot, as a paste that could not
-    /// read the clipboard does.
-    pub(super) answers_gesture: bool,
 }
 
 /// Notices retained for review. Bounded because nothing else bounds them: the
@@ -328,16 +345,22 @@ impl NoticeLog {
             .iter()
             .position(|entry| match notice.key.as_ref() {
                 Some(key) => entry.notice.key.as_ref() == Some(key),
-                None => entry.notice == notice,
+                None => entry.notice.says_the_same_as(&notice),
             });
         if let Some(index) = previous {
             let mut entry = self.entries.remove(index).expect("index came from the log");
-            if entry.notice == notice {
+            if entry.notice.says_the_same_as(&notice) {
                 // Work under way raised again is the same work, not a repeat:
                 // "Repeated 2 times" would read as a second copy running.
                 if notice.severity != NoticeSeverity::Progress {
                     entry.repeats = entry.repeats.saturating_add(1);
-                    entry.put_away = false;
+                    // The app failing at it too is no news to someone who
+                    // put the answer to their own request away.
+                    entry.put_away &= notice.raised == Raised::Background;
+                }
+                // Nor does it stop being the answer to that request.
+                if notice.raised == Raised::Asked {
+                    entry.notice.raised = Raised::Asked;
                 }
                 entry.raised_at = now;
                 entry.expires_at = expires_at;
@@ -460,7 +483,7 @@ impl NoticeLog {
     /// What the reader is owed an answer to and hasn't put away, newest first.
     pub(super) fn answers(&self) -> impl Iterator<Item = &LoggedNotice> {
         self.recent()
-            .filter(|entry| entry.notice.is_answer() && !entry.put_away)
+            .filter(|entry| entry.notice.raised == Raised::Asked && !entry.put_away)
     }
 
     /// Takes the notice of `id` out of the status bar, with every other there
@@ -604,6 +627,7 @@ impl SaveHealthState {
 /// Nothing is lost: the window tells it again once saving works.
 pub(super) fn terminal_handoff_pending_notice(error: String) -> TransientNotice {
     TransientNotice::warning(
+        Raised::Background,
         "This window couldn't yet confirm that it saved its new terminals. It will try again once saving works.",
     )
     .with_cause(error)
@@ -618,12 +642,14 @@ pub(super) fn card_restore_notice(
     use cagents_window_store::RestoreProblem;
     let title = &warning.title;
     match &warning.problem {
-        RestoreProblem::Missing => TransientNotice::warning(format!(
-            "Could not restore “{title}”: its saved record is missing."
-        )),
-        RestoreProblem::Unreadable(reason) => TransientNotice::warning(format!(
-            "Could not restore “{title}”. Its saved data is kept."
-        ))
+        RestoreProblem::Missing => TransientNotice::warning(
+            Raised::Background,
+            format!("Could not restore “{title}”: its saved record is missing."),
+        ),
+        RestoreProblem::Unreadable(reason) => TransientNotice::warning(
+            Raised::Background,
+            format!("Could not restore “{title}”. Its saved data is kept."),
+        )
         .with_details(reason.clone()),
     }
     .with_key(NoticeKey::CardRestore(warning.card))
@@ -635,6 +661,7 @@ pub(super) fn card_restore_notice(
 pub(super) fn device_layouts_restore_notice(unread: usize) -> Option<TransientNotice> {
     (unread > 0).then(|| {
         TransientNotice::warning(
+            Raised::Background,
             "Could not restore some panes this window showed from other devices.",
         )
         .with_details(
@@ -644,7 +671,7 @@ pub(super) fn device_layouts_restore_notice(unread: usize) -> Option<TransientNo
 }
 
 pub(super) fn chat_return_unsaved_notice(card: CardId) -> TransientNotice {
-    TransientNotice::error("Return to terminal is not saved")
+    TransientNotice::error(Raised::Background, "Return to terminal is not saved")
         .with_details(
             "The terminal keeps running in this pane, but the change is not saved. If saving does not recover, close the pane: that ends the terminal and clears this notice.",
         )
@@ -652,8 +679,13 @@ pub(super) fn chat_return_unsaved_notice(card: CardId) -> TransientNotice {
 }
 
 impl TransientNotice {
-    pub(super) fn new(severity: NoticeSeverity, message: impl Into<String>) -> Self {
+    pub(super) fn new(
+        raised: Raised,
+        severity: NoticeSeverity,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
+            raised,
             severity,
             message: message.into(),
             details: None,
@@ -661,15 +693,28 @@ impl TransientNotice {
             close_kept_while: None,
             merged_worktree_fingerprint: None,
             daemon_notice_id: None,
-            answers_request: false,
-            answers_gesture: false,
         }
     }
 
-    /// Whether the reader is owed this where they are looking, as it happens,
-    /// rather than only in Notices.
-    pub(super) fn is_answer(&self) -> bool {
-        self.answers_request || self.answers_gesture
+    /// Whether this reports what `other` does, whoever either is for.
+    fn says_the_same_as(&self, other: &Self) -> bool {
+        let Self {
+            raised: _,
+            severity,
+            message,
+            details,
+            key,
+            close_kept_while,
+            merged_worktree_fingerprint,
+            daemon_notice_id,
+        } = self;
+        *severity == other.severity
+            && *message == other.message
+            && *details == other.details
+            && *key == other.key
+            && *close_kept_while == other.close_kept_while
+            && *merged_worktree_fingerprint == other.merged_worktree_fingerprint
+            && *daemon_notice_id == other.daemon_notice_id
     }
 
     /// How long the notice stays when nobody dismisses it: `None` for a
@@ -679,22 +724,6 @@ impl TransientNotice {
             Some(NoticeKey::PaneMoved) => NOTICE_OFFER_LIFETIME,
             _ => NOTICE_SUCCESS_LIFETIME,
         })
-    }
-
-    /// Shows the notice in the status bar; see [`Self::answers_gesture`].
-    pub(super) fn answering_gesture(mut self) -> Self {
-        self.answers_gesture = true;
-        self
-    }
-
-    /// Keeps the notice when the daemon's health banner is showing.
-    pub(super) fn answering_request(self) -> Self {
-        self.answering_request_if(true)
-    }
-
-    pub(super) fn answering_request_if(mut self, requested: bool) -> Self {
-        self.answers_request = requested;
-        self
     }
 
     pub(super) fn with_workspace_error(self, error: String) -> Self {
@@ -707,9 +736,10 @@ impl TransientNotice {
     }
 
     /// Whether the daemon's health banner, showing `health`, says all this
-    /// notice would.
+    /// notice would. It never can for an answer: it doesn't say that what the
+    /// person asked for failed, and it goes once the daemon responds.
     pub(super) fn replaced_by(&self, health: &crate::daemon_health::State) -> bool {
-        !self.answers_request
+        self.raised == Raised::Background
             && std::iter::once(&self.message)
                 .chain(&self.details)
                 .any(|text| crate::daemon_health::replaces_notice(health, text))
@@ -742,30 +772,34 @@ impl TransientNotice {
         self
     }
 
-    pub(super) fn success(message: impl Into<String>) -> Self {
-        Self::new(NoticeSeverity::Success, message)
+    pub(super) fn success(raised: Raised, message: impl Into<String>) -> Self {
+        Self::new(raised, NoticeSeverity::Success, message)
     }
 
     /// Work under way, reported under `key`. It never expires, so the key is
     /// what withdraws it, or replaces it with the outcome, once the work ends.
-    pub(super) fn progress(key: NoticeKey, message: impl Into<String>) -> Self {
-        Self::new(NoticeSeverity::Progress, message).with_key(key)
+    pub(super) fn progress(raised: Raised, key: NoticeKey, message: impl Into<String>) -> Self {
+        Self::new(raised, NoticeSeverity::Progress, message).with_key(key)
     }
 
-    pub(super) fn warning(message: impl Into<String>) -> Self {
-        Self::new(NoticeSeverity::Warning, message)
+    pub(super) fn warning(raised: Raised, message: impl Into<String>) -> Self {
+        Self::new(raised, NoticeSeverity::Warning, message)
     }
 
-    pub(super) fn error(message: impl Into<String>) -> Self {
-        Self::new(NoticeSeverity::Error, message)
+    pub(super) fn error(raised: Raised, message: impl Into<String>) -> Self {
+        Self::new(raised, NoticeSeverity::Error, message)
     }
 
     /// A failure told in two parts: `message` says, in the reader's terms,
     /// what didn't happen and what they can do about it; `cause` is the
     /// failing component's own report, kept beneath it for a bug report or a
     /// search. Raw error text never leads a notice built this way.
-    pub(super) fn failure(message: impl Into<String>, cause: impl std::fmt::Display) -> Self {
-        Self::error(message).with_cause(cause)
+    pub(super) fn failure(
+        raised: Raised,
+        message: impl Into<String>,
+        cause: impl std::fmt::Display,
+    ) -> Self {
+        Self::error(raised, message).with_cause(cause)
     }
 
     /// The notice as one block of text, its details beneath its message, for

@@ -5,9 +5,9 @@ impl Cagents {
         if let Some(reason) = self.chat_switch_blocker(card) {
             self.status = Some(
                 if self.chat_start_pending(card) || self.pending_terminal_spawn(card) {
-                    TransientNotice::warning(reason.into_owned())
+                    TransientNotice::warning(Raised::Asked, reason.into_owned())
                 } else {
-                    TransientNotice::error(reason.into_owned())
+                    TransientNotice::error(Raised::Asked, reason.into_owned())
                 },
             );
             return Task::none();
@@ -40,7 +40,7 @@ impl Cagents {
                 let session = match conversion(terminal) {
                     Ok(session) => session,
                     Err(error) => {
-                        self.status = Some(TransientNotice::error(error));
+                        self.status = Some(TransientNotice::error(Raised::Asked, error));
                         return Task::none();
                     }
                 };
@@ -68,6 +68,7 @@ impl Cagents {
                         crate::model::agent_recovery::fresh_recipe(&session.launch.recipe)
                     else {
                         self.status = Some(TransientNotice::error(
+                            Raised::Asked,
                             "This terminal's launch options cannot be reused for a native conversation.",
                         ));
                         return Task::none();
@@ -76,6 +77,7 @@ impl Cagents {
                     // and then switches to chat as that agent.
                     if self.pending_terminal_spawn(card) {
                         self.status = Some(TransientNotice::warning(
+                            Raised::Asked,
                             "This terminal is still starting. Switch once it has started or stopped.",
                         ));
                         return Task::none();
@@ -95,11 +97,14 @@ impl Cagents {
                         proof: None,
                         terminal: None,
                     };
-                    self.status = Some(TransientNotice::warning(if unrestricted {
-                        "This terminal's agent is not running, so a new conversation was opened beside it, with this terminal's approvals and sandbox left off."
-                    } else {
-                        "This terminal's agent is not running, so a new conversation was opened beside it."
-                    }));
+                    self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
+                        if unrestricted {
+                            "This terminal's agent is not running, so a new conversation was opened beside it, with this terminal's approvals and sandbox left off."
+                        } else {
+                            "This terminal's agent is not running, so a new conversation was opened beside it."
+                        },
+                    ));
                     return self.insert_chat_card(fresh, Some(card), draft_from);
                 }
                 // The daemon reattaches its exact managed thread automatically.
@@ -127,13 +132,15 @@ impl Cagents {
                         runtime
                     }
                     Some(CardRuntime::Chat(runtime)) if runtime.transition_blocker().is_some() => {
-                        self.status = runtime.transition_blocker().map(TransientNotice::error);
+                        self.status = runtime
+                            .transition_blocker()
+                            .map(|blocker| TransientNotice::error(Raised::Asked, blocker));
                         return Task::none();
                     }
                     _ => return self.return_chat_locally(card),
                 };
                 if let Some(reason) = runtime.handoff_blocker() {
-                    self.status = Some(TransientNotice::error(reason));
+                    self.status = Some(TransientNotice::error(Raised::Asked, reason));
                     return Task::none();
                 }
                 let Some(handle) = runtime.handle().cloned() else {
@@ -144,7 +151,7 @@ impl Cagents {
                 let terminal = match return_terminal(&session) {
                     Ok(terminal) => terminal,
                     Err(error) => {
-                        self.status = Some(TransientNotice::error(error));
+                        self.status = Some(TransientNotice::error(Raised::Asked, error));
                         return Task::none();
                     }
                 };
@@ -840,7 +847,7 @@ impl Cagents {
         if let Some(reason) = runtime.handoff_blocker()
             && !close
         {
-            self.status = Some(TransientNotice::error(reason));
+            self.status = Some(TransientNotice::error(Raised::Asked, reason));
             return Task::none();
         }
         let Some(snapshot) = runtime.handle().map(|handle| handle.snapshot()) else {
@@ -886,6 +893,7 @@ impl Cagents {
         self.chat_forget(target.card);
         if kept && !close {
             self.report_notice(TransientNotice::success(
+                Raised::Asked,
                 "Unsent chat work kept. Switch back to chat or use Resume conversation after closing the terminal.",
             ));
         }

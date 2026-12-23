@@ -172,7 +172,10 @@ impl Cagents {
             }
             Effect::Copy(text) => {
                 chat_ui::invalidate_copy_intent();
-                self.status = Some(TransientNotice::success(format!("Copied {text}")));
+                self.status = Some(TransientNotice::success(
+                    Raised::Asked,
+                    format!("Copied {text}"),
+                ));
                 iced::clipboard::write(text).map(cosmic::Action::App)
             }
         }

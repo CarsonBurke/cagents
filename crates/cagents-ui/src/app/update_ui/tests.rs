@@ -122,7 +122,7 @@ fn a_failed_update_does_not_repeat_what_this_window_reported() {
 #[test]
 fn a_completed_update_shows_success_and_keeps_the_pane_notice() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let pane = TransientNotice::warning("Gemini could not reconnect.");
+    let pane = TransientNotice::warning(Raised::Background, "Gemini could not reconnect.");
     app.status = Some(pane.clone());
     let mut job = UpdateJob {
         id: "updated".into(),
@@ -818,8 +818,10 @@ fn the_update_icon_sits_immediately_right_of_the_alerts() {
         !update_only.iter().any(|id| id == "chrome.notices"),
         "available updates must not duplicate their toolbar icon in Notices"
     );
-    app.notices
-        .record(TransientNotice::warning("A saved notice"));
+    app.notices.record(TransientNotice::warning(
+        Raised::Background,
+        "A saved notice",
+    ));
     app.window_geometry.width = 1600.0;
     let card = app.workspace.focused().expect("a focused pane");
 

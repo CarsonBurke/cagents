@@ -284,10 +284,13 @@ impl Cagents {
         // off. Say why nothing happens instead.
         checkout.workers.retain(|worker| worker.strong_count() != 0);
         if checkout.workers.len() >= WORKERS_PER_CHECKOUT {
-            self.status = Some(TransientNotice::warning(format!(
-                "Earlier reads of {} haven’t finished, so it can’t be read again yet.",
-                repository.display()
-            )));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "Earlier reads of {} haven’t finished, so it can’t be read again yet.",
+                    repository.display()
+                ),
+            ));
             return Task::none();
         }
         retry.due = retry.due.min(now);

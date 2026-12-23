@@ -194,6 +194,7 @@ impl Cagents {
                     })
                 {
                     self.status = Some(TransientNotice::error(
+                        Raised::Background,
                         "The shared conversation did not confirm its saved upgrade lineage.",
                     ));
                     return Task::none();
@@ -209,6 +210,7 @@ impl Cagents {
                         || handle.snapshot().session_id != replacement.launch.session_id
                     {
                         self.status = Some(TransientNotice::error(
+                            Raised::Background,
                             "The provider did not confirm the exact upgraded conversation. Its saved identity is retained.",
                         ));
                         return Task::none();
@@ -253,6 +255,7 @@ impl Cagents {
                         })
                     {
                         self.status = Some(TransientNotice::error(
+                            Raised::Background,
                             "The reopened conversation did not match the saved one. Its saved identity is retained.",
                         ));
                         return self.retire_chat(target.card, Some(handle), None);
@@ -287,6 +290,7 @@ impl Cagents {
                         || handle.snapshot().session_id != source.launch.session_id
                     {
                         self.status = Some(TransientNotice::error(
+                            Raised::Background,
                             "The provider did not confirm the saved conversation. Its original account and identity are retained.",
                         ));
                         return self.retire_chat(target.card, Some(handle), None);
@@ -1036,9 +1040,12 @@ impl Cagents {
                             "reopen"
                         };
                         self.status = Some(
-                            TransientNotice::error(format!("Could not {verb} {pane}."))
-                                .with_details(failure.message)
-                                .with_key(NoticeKey::ChatAttach(target.card)),
+                            TransientNotice::error(
+                                Raised::Background,
+                                format!("Could not {verb} {pane}."),
+                            )
+                            .with_details(failure.message)
+                            .with_key(NoticeKey::ChatAttach(target.card)),
                         );
                     }
                     Task::none()

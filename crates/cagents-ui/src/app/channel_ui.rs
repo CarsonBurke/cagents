@@ -1213,11 +1213,11 @@ impl Cagents {
                 if let Err(error) = result {
                     self.status = Some(
                         TransientNotice::error(
+                            Raised::asked_if(requested_here),
                             "The channel was removed, but closing its sessions failed",
                         )
                         .with_workspace_error(error)
-                        .with_key(NoticeKey::ChannelDelete(id))
-                        .answering_request_if(requested_here),
+                        .with_key(NoticeKey::ChannelDelete(id)),
                     );
                 }
                 return Task::none();
@@ -1265,10 +1265,12 @@ impl Cagents {
                         })
                         .unwrap_or(Cow::Borrowed("the channel"));
                     self.status = Some(
-                        TransientNotice::error(format!("Could not delete {title}"))
-                            .with_workspace_error(error.clone())
-                            .with_key(NoticeKey::ChannelDelete(id))
-                            .answering_request_if(requested_here),
+                        TransientNotice::error(
+                            Raised::asked_if(requested_here),
+                            format!("Could not delete {title}"),
+                        )
+                        .with_workspace_error(error.clone())
+                        .with_key(NoticeKey::ChannelDelete(id)),
                     );
                     self.channel_ui.failed.insert(id, error);
                     self.refresh_sidebar_channels();
@@ -1439,7 +1441,10 @@ impl Cagents {
         if self.project_ui.removing.contains_key(&project.repository)
             || self.project_ui.closed.contains(&project.repository)
         {
-            self.status = Some(TransientNotice::warning("That project is being removed."));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "That project is being removed.",
+            ));
             return None;
         }
         // Its new panes start in this directory, so it must not be removed
@@ -1691,7 +1696,7 @@ impl Cagents {
                     } else {
                         self.channel_ui.deleting.remove(&id);
                         self.channel_ui.failed.insert(id, changed.into());
-                        self.status = Some(TransientNotice::warning(changed));
+                        self.status = Some(TransientNotice::warning(Raised::Asked, changed));
                         self.refresh_sidebar_channels();
                     }
                 }
@@ -1700,7 +1705,7 @@ impl Cagents {
                         tasks.push(self.resume_channel_deletion(id));
                     } else {
                         self.cancel_channel_deletion(id);
-                        self.status = Some(TransientNotice::warning(changed));
+                        self.status = Some(TransientNotice::warning(Raised::Asked, changed));
                     }
                 }
             }
@@ -1761,7 +1766,7 @@ impl Cagents {
             }
         }
         if active {
-            self.status = Some(TransientNotice::warning(error).answering_request());
+            self.status = Some(TransientNotice::warning(Raised::Asked, error));
         }
     }
 
@@ -2751,7 +2756,7 @@ impl Cagents {
                 continue;
             };
             if let Some(blocker) = self.channel_deletion_blocker(&cards) {
-                self.status = Some(TransientNotice::warning(blocker));
+                self.status = Some(TransientNotice::warning(Raised::Asked, blocker));
                 continue;
             }
             self.channel_ui.deferred_project_deletions.remove(&id);
@@ -2907,7 +2912,7 @@ impl Cagents {
             self.channel_ui.deleting.remove(&id);
             self.channel_ui.failed.insert(id, reason.into());
             self.status =
-                Some(TransientNotice::warning(reason).with_key(NoticeKey::ChannelDelete(id)));
+                Some(TransientNotice::warning(Raised::Asked, reason).with_key(NoticeKey::ChannelDelete(id)));
             self.refresh_sidebar_channels();
             Task::none()
         } else if starting {
@@ -3306,6 +3311,7 @@ impl Cagents {
         }
         if retained_scope.is_some() {
             self.status = Some(TransientNotice::warning(
+                Raised::Background,
                 "A channel was deleted in another client. Your unsaved work and running conversations stay in its worktree.",
             ));
         }

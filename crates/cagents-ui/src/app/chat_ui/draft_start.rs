@@ -1185,10 +1185,10 @@ impl Cagents {
             runtime.note_attempt(note);
         } else {
             let pane = self.pane_name(target.card);
-            self.status = Some(TransientNotice::warning(format!(
-                "Couldn’t send from {pane}. {}",
-                note.into()
-            )));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                format!("Couldn’t send from {pane}. {}", note.into()),
+            ));
         }
         Task::none()
     }
@@ -3407,6 +3407,7 @@ impl Cagents {
             }
             _ => {
                 self.status = Some(TransientNotice::error(
+                    Raised::Asked,
                     "Only explicit HTTP, HTTPS, and local file links can be opened from chat.",
                 ));
                 Task::none()

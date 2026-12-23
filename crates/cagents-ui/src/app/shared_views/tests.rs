@@ -224,7 +224,7 @@ fn a_pane_closed_elsewhere_takes_its_reopen_failure_with_it() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     let report = |card: CardId| {
-        TransientNotice::error("Could not reopen a conversation.")
+        TransientNotice::error(Raised::Background, "Could not reopen a conversation.")
             .with_details(format!("{card:?}"))
             .with_key(NoticeKey::ChatAttach(card))
     };

@@ -706,12 +706,13 @@ mod tests {
         let mut app = app();
         raise(
             &mut app,
-            TransientNotice::warning("The channel is still in use.").answering_request(),
+            TransientNotice::warning(Raised::Asked, "The channel is still in use."),
         );
         let start = Instant::now();
         for index in 0..30 {
             app.notices.record_at(
                 TransientNotice::failure(
+                    Raised::Asked,
                     format!("Couldn't rename channel {index}."),
                     // However each part puts it.
                     if index % 2 == 0 {
@@ -719,8 +720,7 @@ mod tests {
                     } else {
                         format!("rename channel {index}: {DAEMON_OUTAGE_ERROR}")
                     },
-                )
-                .answering_request(),
+                ),
                 start + Duration::from_millis(33 * index),
             );
         }
@@ -755,7 +755,7 @@ mod tests {
         for (what, why) in [("a", "disk full"), ("b", "no such file")] {
             raise(
                 &mut app,
-                TransientNotice::failure(format!("Couldn't save {what}."), why).answering_request(),
+                TransientNotice::failure(Raised::Asked, format!("Couldn't save {what}."), why),
             );
         }
         assert_eq!(says(&app), Some(("Couldn't save b.".into(), 1)));
@@ -766,7 +766,10 @@ mod tests {
     #[test]
     fn background_reports_stay_out_of_the_row() {
         let mut app = app();
-        raise(&mut app, TransientNotice::error("Couldn't read usage."));
+        raise(
+            &mut app,
+            TransientNotice::error(Raised::Background, "Couldn't read usage."),
+        );
         assert_eq!(says(&app), None);
         assert_eq!(app.notice_control_severity(), Some(NoticeSeverity::Error));
     }
@@ -774,7 +777,7 @@ mod tests {
     #[test]
     fn a_failure_stays_until_it_is_hidden_and_comes_back_when_it_happens_again() {
         let mut app = app();
-        let failure = || TransientNotice::warning("Couldn't paste into “zsh”.").answering_request();
+        let failure = || TransientNotice::warning(Raised::Asked, "Couldn't paste into “zsh”.");
         raise(&mut app, failure());
         app.notices
             .expire(Instant::now() + Duration::from_secs(3_600));
@@ -790,20 +793,43 @@ mod tests {
         assert_eq!(says(&app), Some(("Couldn't paste into “zsh”.".into(), 0)));
     }
 
+    /// The app running into what the person's own request did is the same
+    /// failure: it takes neither the answer from them nor their dismissal.
+    #[test]
+    fn background_work_failing_alike_leaves_the_answer_as_it_was() {
+        let mut app = app();
+        let failure = |raised| TransientNotice::error(raised, "Couldn't reload Work.");
+        let answer = Some(("Couldn't reload Work.".into(), 0));
+        raise(&mut app, failure(Raised::Background));
+        assert_eq!(says(&app), None);
+        raise(&mut app, failure(Raised::Asked));
+        assert_eq!(says(&app), answer);
+        raise(&mut app, failure(Raised::Background));
+        assert_eq!(says(&app), answer);
+        assert_eq!(app.notices.len(), 1);
+
+        let id = app.notices.recent().next().unwrap().id;
+        drop(app.update(Message::NoticeRow(Action::PutAway(Source::Logged(id)))));
+        raise(&mut app, failure(Raised::Background));
+        assert_eq!(says(&app), None);
+        raise(&mut app, failure(Raised::Asked));
+        assert_eq!(says(&app), answer);
+    }
+
     /// While the pointer or the keyboard is on the answer it neither leaves
     /// nor gives way, so a control doesn't change as it is pressed.
     #[test]
     fn the_answer_the_person_is_on_stays() {
         let mut app = app();
         app.notices.record_at(
-            TransientNotice::success("Saved.").answering_request(),
+            TransientNotice::success(Raised::Asked, "Saved."),
             Instant::now(),
         );
         attend(&mut app, true);
         assert_eq!(app.notices.next_expiry(), None, "it doesn't count down");
         raise(
             &mut app,
-            TransientNotice::error("Couldn't close “zsh”.").answering_request(),
+            TransientNotice::error(Raised::Asked, "Couldn't close “zsh”."),
         );
         assert_eq!(says(&app), Some(("Saved.".into(), 1)));
 
@@ -839,14 +865,16 @@ mod tests {
                 .collect::<Vec<_>>()
             };
             // The Notices control itself is in the header either way.
-            app.notices
-                .record(TransientNotice::error("Couldn't read usage."));
+            app.notices.record(TransientNotice::error(
+                Raised::Background,
+                "Couldn't read usage.",
+            ));
             app.settle_notice_row();
             let before = controls(&app);
             assert!(before.len() > 4, "{before:?}");
             raise(
                 &mut app,
-                TransientNotice::error("Couldn't close “zsh”.").answering_request(),
+                TransientNotice::error(Raised::Asked, "Couldn't close “zsh”."),
             );
             assert_eq!(controls(&app), before, "width {width}, bar {bar}");
             let nodes = accessible_nodes(

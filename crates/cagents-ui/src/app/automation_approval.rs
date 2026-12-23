@@ -1420,21 +1420,23 @@ impl Cagents {
                             receipt.is_command() && receipt.state().approved().is_some();
                         self.status = Some(match (receipt, receipt.state()) {
                             (Proposal::Automation(automation), ProposalState::Approved { .. }) => {
-                                TransientNotice::success(format!(
-                                    "Enabled automation {}",
-                                    automation.definition.name
-                                ))
+                                TransientNotice::success(
+                                    Raised::Asked,
+                                    format!("Enabled automation {}", automation.definition.name),
+                                )
                             }
                             (Proposal::Automation(_), _) => TransientNotice::warning(
+                                Raised::Asked,
                                 "Automation request declined; no schedule was created",
                             ),
                             (Proposal::Command(command), ProposalState::Approved { .. }) => {
-                                TransientNotice::success(format!(
-                                    "Saved command {}",
-                                    command.definition.name
-                                ))
+                                TransientNotice::success(
+                                    Raised::Asked,
+                                    format!("Saved command {}", command.definition.name),
+                                )
                             }
                             (Proposal::Command(_), _) => TransientNotice::warning(
+                                Raised::Asked,
                                 "Command request declined; no command was saved",
                             ),
                         });

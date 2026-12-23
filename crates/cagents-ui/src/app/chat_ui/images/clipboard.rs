@@ -294,12 +294,13 @@ impl Cagents {
         };
         let Some(image) = image.cloned() else {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "That image is no longer shown. Open it again to copy it.",
             ));
             return Task::none();
         };
         if !supported() {
-            self.status = Some(TransientNotice::warning(UNSUPPORTED));
+            self.status = Some(TransientNotice::warning(Raised::Asked, UNSUPPORTED));
             return Task::none();
         }
         copy_tiles(image)
@@ -320,6 +321,7 @@ impl Cagents {
         };
         let Some(resolved) = resolved else {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "That image is no longer shown. Open it again to use it.",
             ));
             return Task::none();
@@ -338,7 +340,7 @@ impl Cagents {
                 _ => Task::none(),
             },
             ImageCommand::Copy if !supported() => {
-                self.status = Some(TransientNotice::warning(UNSUPPORTED));
+                self.status = Some(TransientNotice::warning(Raised::Asked, UNSUPPORTED));
                 Task::none()
             }
             ImageCommand::Copy => match resolved.source {
@@ -348,7 +350,8 @@ impl Cagents {
             ImageCommand::CopyPath => match resolved.path {
                 Some(path) => {
                     text_copy::invalidate();
-                    self.status = Some(TransientNotice::success("Copied image path"));
+                    self.status =
+                        Some(TransientNotice::success(Raised::Asked, "Copied image path"));
                     iced::clipboard::write(path).map(cosmic::Action::App)
                 }
                 None => Task::none(),

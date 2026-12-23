@@ -291,7 +291,12 @@ impl Cagents {
         })
     }
 
-    pub(super) fn record_terminal_save_failure(&mut self, card: CardId, failure: Failure) {
+    pub(super) fn record_terminal_save_failure(
+        &mut self,
+        raised: Raised,
+        card: CardId,
+        failure: Failure,
+    ) {
         let CardKind::Terminal(session) = &failure.reservation.pane.kind else {
             return;
         };
@@ -303,7 +308,7 @@ impl Cagents {
             return;
         }
         self.status = Some(
-            TransientNotice::error(TITLE)
+            TransientNotice::error(raised, TITLE)
                 .with_details(failure.error.reason.clone())
                 .with_key(NoticeKey::TerminalSave(card, terminal)),
         );
@@ -558,9 +563,10 @@ impl Cagents {
                                 |device| device.name.clone(),
                             );
                         self.resolve_terminal_save(card);
-                        self.status = Some(TransientNotice::success(format!(
-                            "Saved the terminal on {device}."
-                        )));
+                        self.status = Some(TransientNotice::success(
+                            Raised::Asked,
+                            format!("Saved the terminal on {device}."),
+                        ));
                         // The Retry save control goes with the notice, so
                         // focus returns to the pane, as after the primary's.
                         self.terminal_save.focus_after_save = Some((card, terminal));
@@ -585,7 +591,7 @@ impl Cagents {
                         entry.retry = None;
                         entry.failure.error = error;
                         let failure = entry.failure.clone();
-                        self.record_terminal_save_failure(card, failure);
+                        self.record_terminal_save_failure(Raised::Asked, card, failure);
                         Task::none()
                     }
                 }
@@ -681,7 +687,7 @@ mod tests {
         app.cards.insert(card, CardRuntime::Terminal(handle));
         app.lifecycle
             .register(card, Exposure::Visible, Residency::Hot, Instant::now());
-        app.record_terminal_save_failure(card, failure);
+        app.record_terminal_save_failure(Raised::Background, card, failure);
         // Match the application update boundary's status→history transfer.
         app.notices.record(app.status.take().unwrap());
         (app, card, terminal, directory)
@@ -959,8 +965,10 @@ mod tests {
     fn failed_retry_save_keeps_the_surface_and_one_notice_then_success_preserves_unrelated_errors()
     {
         let (mut app, card, terminal, _directory) = fixture();
-        app.notices
-            .record(TransientNotice::error("Unrelated failure"));
+        app.notices.record(TransientNotice::error(
+            Raised::Background,
+            "Unrelated failure",
+        ));
         let (operation, proof) = retry(&mut app, card, terminal);
         drop(app.update(Message::TerminalSave(Action::Finished {
             card,

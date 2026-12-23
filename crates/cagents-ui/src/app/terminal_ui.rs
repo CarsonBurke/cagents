@@ -1168,6 +1168,7 @@ impl Cagents {
         {
             if self.terminal_ui.paste.is_some() {
                 self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
                     "Finish the open paste confirmation, then paste the text again.",
                 ));
                 return Task::none();

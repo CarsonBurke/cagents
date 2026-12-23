@@ -30754,7 +30754,7 @@ fn a_switch_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
     // A report nobody asked for still leaves it to the banner.
     app.notices.clear();
     app.report_notice_under(
-        TransientNotice::error("Could not refresh.").with_details(reason),
+        TransientNotice::error(Raised::Background, "Could not refresh.").with_details(reason),
         &health,
     );
     assert!(app.notices.is_empty());

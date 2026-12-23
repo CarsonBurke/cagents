@@ -342,9 +342,9 @@ impl Cagents {
                 warning,
             } => {
                 let notice = if warning {
-                    TransientNotice::warning(text)
+                    TransientNotice::warning(Raised::Asked, text)
                 } else {
-                    TransientNotice::success(text)
+                    TransientNotice::success(Raised::Asked, text)
                 };
                 self.status = Some(match details {
                     Some(details) => notice.with_details(details),
@@ -533,6 +533,7 @@ impl Cagents {
                     }
                     None => {
                         self.status = Some(TransientNotice::warning(
+                            Raised::Asked,
                             "The candidate was dismissed; its worktree isn’t open in this window, so it was kept",
                         ));
                         Task::none()
@@ -580,6 +581,7 @@ impl Cagents {
             .map(|project| project.id)
         else {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Open the candidate’s project in this window to open its pull request",
             ));
             return Task::none();

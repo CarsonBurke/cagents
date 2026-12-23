@@ -1743,7 +1743,8 @@ impl Application for Cagents {
             app.notices.record(notice);
         }
         for warning in settings_warnings {
-            app.notices.record(TransientNotice::warning(warning));
+            app.notices
+                .record(TransientNotice::warning(Raised::Background, warning));
         }
         // Every startup failure is reported: a layout that couldn't be
         // restored mustn't hide why settings changes aren't saved.
@@ -2509,7 +2510,8 @@ impl Application for Cagents {
         self.reconcile_terminal_review_owner();
         self.cancel_stale_pr_creations();
         if let Some(notice) = crate::diagnostics::take_notice() {
-            self.notices.record(TransientNotice::warning(notice));
+            self.notices
+                .record(TransientNotice::warning(Raised::Background, notice));
         }
         // An update can run inside another's admission, before that one's
         // handler: its postlude answers only for its own messages.
@@ -2749,6 +2751,7 @@ fn browser_command(
     {
         tracing::warn!(?card, %error, "browser command failed");
         *status = Some(TransientNotice::error(
+            Raised::Asked,
             "A browser operation failed".to_owned(),
         ));
     }

@@ -1357,10 +1357,10 @@ impl Cagents {
                 .iter()
                 .find(|stopping| stopping.session.id == id)
                 .map_or("", |stopping| stopping.title.as_str());
-            self.status = Some(
-                TransientNotice::success(format!("Stopped {}.", named(title, "the conversation")))
-                    .answering_gesture(),
-            );
+            self.status = Some(TransientNotice::success(
+                Raised::Asked,
+                format!("Stopped {}.", named(title, "the conversation")),
+            ));
         }
         // A shared view put the closed pane back while its conversation
         // stopped. Its stop stays saved until the pane is gone, so a window

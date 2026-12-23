@@ -822,8 +822,8 @@ impl Cagents {
                     mw.reason.in_app_summary()
                 ),
             };
-            let mut transient =
-                TransientNotice::warning(message).with_key(NoticeKey::MergedWorktree(worktree_id));
+            let mut transient = TransientNotice::warning(Raised::Background, message)
+                .with_key(NoticeKey::MergedWorktree(worktree_id));
             transient.daemon_notice_id = Some(notice.id);
             incoming.push((notice.id, transient));
         }
@@ -1120,12 +1120,14 @@ impl Cagents {
                 // Keep one real read outstanding, including across host changes.
                 if self.notification_ui.lifecycle_read.is_some() {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "Another automation receipt is still loading. Try again in a moment, or find this automation in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }
                 if !self.can_open_lifecycle_notice() {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "Return to the workspace and finish any open edit or request, then find this automation in Automations.",
                     ));
                     return self.activate_main_window(None);
@@ -1137,6 +1139,7 @@ impl Cagents {
                     .filter(|proof| proof.is_complete())
                 else {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "The notification service is not connected. This automation's current state is in Automations.",
                     ));
                     return self.activate_main_window(None);
@@ -1147,6 +1150,7 @@ impl Cagents {
                     || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
                 {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "This automation notice can't be opened in the current workspace. The automation's current state is in Automations.",
                     ));
                     return self.activate_main_window(None);
@@ -1197,7 +1201,7 @@ impl Cagents {
                 }
                 let result = match result {
                     Err(LifecycleReadError::Refused(failure)) => {
-                        self.status = Some(failure.into_notice());
+                        self.status = Some(failure.into_notice(Raised::Asked));
                         return self.activate_main_window(None);
                     }
                     result => result.map_err(|_| ()),
@@ -1234,7 +1238,10 @@ impl Cagents {
                 if snapshot.diagnostic != self.notification_ui.snapshot.diagnostic
                     && let Some(diagnostic) = &snapshot.diagnostic
                 {
-                    self.status = Some(TransientNotice::warning(diagnostic.clone()));
+                    self.status = Some(TransientNotice::warning(
+                        Raised::Background,
+                        diagnostic.clone(),
+                    ));
                 }
                 self.notification_ui.acknowledged.retain(|id| {
                     snapshot
@@ -1296,6 +1303,7 @@ impl Cagents {
                 if let Err(error) = result {
                     self.status = Some(
                         TransientNotice::warning(
+                            Raised::Background,
                             "Couldn't send desktop alerts for new review requests.",
                         )
                         .with_cause(error),
@@ -1360,7 +1368,7 @@ impl Cagents {
                     } else {
                         "That merged worktree is no longer open in Projects."
                     };
-                    self.status = Some(TransientNotice::warning(message));
+                    self.status = Some(TransientNotice::warning(Raised::Asked, message));
                 }
                 Task::none()
             }
@@ -1392,11 +1400,13 @@ impl Cagents {
                 }));
                 let Some(session) = session else {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "The recipient terminal is no longer available here. Messages remain unread.",
                     ));
                     return self.activate_main_window(None);
                 };
                 self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
                     "Messages remain unread. Run cagents inbox in the recipient terminal.",
                 ));
                 self.update_notifications(Action::Activated(Target::Session(session.id)))
@@ -1435,6 +1445,7 @@ impl Cagents {
                     self.notification_ui.session_activation = None;
                     self.notification_ui.activation_attempt = None;
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "This agent's pane is not open in this window.",
                     ));
                 }
@@ -1443,6 +1454,7 @@ impl Cagents {
             Action::Activated(Target::AgentRun(run)) => {
                 if self.modal_is_open() || !self.automation_ui.can_open_run() {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "Finish the open automation edit or request, then open this run from its history in Automations.",
                     ));
                     return self.activate_main_window(None);
@@ -1470,12 +1482,13 @@ impl Cagents {
             }
             Action::Tested(outcome) => {
                 self.notification_ui.testing = false;
-                self.status = Some(test_notice(outcome).answering_request());
+                self.status = Some(test_notice(outcome));
                 Task::none()
             }
             Action::Failed(error) => {
                 self.status = Some(
                     TransientNotice::warning(
+                        Raised::Background,
                         "Couldn't update desktop alerts for this window, so some may be missed or out of date.",
                     )
                     .with_cause(error),
@@ -1943,19 +1956,24 @@ fn test_notice(outcome: Result<TestOutcome, String>) -> TransientNotice {
         // macOS posts through Script Editor, which reports nothing back:
         // a notice its notification permission refuses still looks sent.
         Ok(TestOutcome::Sent) if cfg!(target_os = "macos") => TransientNotice::success(
+            Raised::Asked,
             "Test notification handed to macOS. It comes from Script Editor; if none appeared, allow Script Editor in System Settings > Notifications.",
         ),
         Ok(TestOutcome::Sent) => TransientNotice::success(
+            Raised::Asked,
             "Test notification sent. Your desktop decides how it looks and whether it plays a sound.",
         ),
         Ok(TestOutcome::Unavailable(error)) => TransientNotice::failure(
+            Raised::Asked,
             "Your desktop's notification service isn't available, so the test notification wasn't shown.",
             error,
         ),
-        Ok(TestOutcome::TimedOut) => {
-            TransientNotice::error("Your desktop's notification service did not answer in time.")
-        }
+        Ok(TestOutcome::TimedOut) => TransientNotice::error(
+            Raised::Asked,
+            "Your desktop's notification service did not answer in time.",
+        ),
         Err(error) => TransientNotice::failure(
+            Raised::Asked,
             "Couldn't send a test notification, because cagents' background service didn't answer. Try again.",
             error,
         ),

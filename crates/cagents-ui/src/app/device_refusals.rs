@@ -318,7 +318,10 @@ impl Cagents {
 
     fn refuse_elsewhere(&mut self, device: DeviceKey) {
         tracing::debug!(?device, "refused an action for another device's project");
-        self.status = Some(TransientNotice::warning(elsewhere_notice(device)));
+        self.status = Some(TransientNotice::warning(
+            Raised::Asked,
+            elsewhere_notice(device),
+        ));
     }
 }
 

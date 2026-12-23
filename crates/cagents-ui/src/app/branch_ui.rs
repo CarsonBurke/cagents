@@ -611,11 +611,10 @@ impl Cagents {
                 || path.to_string(),
                 |name| name.to_string_lossy().into_owned(),
             );
-            self.status = Some(TransientNotice::warning(comparison_refused(
-                &name,
-                refusal,
-                self.retained_editor_blocker(card),
-            )));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                comparison_refused(&name, refusal, self.retained_editor_blocker(card)),
+            ));
             return (focus, None);
         }
         let (card, prepare) =

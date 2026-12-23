@@ -1029,6 +1029,7 @@ impl Cagents {
             Err(error) => {
                 // Only binding the folder's account to the launch can fail.
                 self.status = Some(TransientNotice::failure(
+                    Raised::Asked,
                     format!(
                         "Couldn't start a {} chat with the account this folder uses. Pick a different account for it in Accounts, then try again.",
                         provider.label()
@@ -2528,7 +2529,7 @@ impl Cagents {
         let note = note.into();
         match self.cards.get_mut(&card) {
             Some(CardRuntime::Chat(runtime)) => runtime.note_attempt(note),
-            _ => self.status = Some(TransientNotice::warning(note)),
+            _ => self.status = Some(TransientNotice::warning(Raised::Asked, note)),
         }
     }
 
@@ -2689,6 +2690,7 @@ impl Cagents {
                 .is_some_and(|card| card.existence.is_open())
             {
                 self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
                     "The shared workspace changed. Review the conversation before trying again.",
                 ));
             }
@@ -2888,10 +2890,12 @@ impl Cagents {
             .notice_pane_name(card)
             .unwrap_or_else(|| "a conversation".to_owned());
         self.status = Some(
-            TransientNotice::error(format!("Could not return {pane} to a terminal."))
-                .with_details(reason)
-                .with_key(NoticeKey::ChatReturn(card))
-                .answering_request(),
+            TransientNotice::error(
+                Raised::Asked,
+                format!("Could not return {pane} to a terminal."),
+            )
+            .with_details(reason)
+            .with_key(NoticeKey::ChatReturn(card)),
         );
         cosmic::task::message(Message::ChromeUi(chrome_ui::Action::ShowNoticesFor(card)))
     }
@@ -2910,15 +2914,20 @@ impl Cagents {
             .notice_pane_name(card)
             .unwrap_or_else(|| "a terminal".to_owned());
         let notice = if recovery == chat::Recovery::Retry {
-            TransientNotice::warning(format!("{pane} can't switch to native chat yet."))
+            TransientNotice::warning(
+                Raised::Asked,
+                format!("{pane} can't switch to native chat yet."),
+            )
         } else {
-            TransientNotice::error(format!("Could not switch {pane} to native chat."))
+            TransientNotice::error(
+                Raised::Asked,
+                format!("Could not switch {pane} to native chat."),
+            )
         };
         self.report_notice(
             notice
                 .with_details(reason)
-                .with_key(NoticeKey::ChatAttach(card))
-                .answering_request(),
+                .with_key(NoticeKey::ChatAttach(card)),
         );
         cosmic::task::message(Message::ChromeUi(chrome_ui::Action::ShowNoticesFor(card)))
     }
@@ -3076,10 +3085,13 @@ impl Cagents {
             return self.remove_chat_card(card, None).unwrap_or_else(Task::none);
         }
         if self.pane_transfer_pending(card) {
-            let notice = TransientNotice::warning(format!(
-                "{} is moving to a channel. Wait for the move to finish before closing it.",
-                self.notice_pane_subject(card)
-            ));
+            let notice = TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "{} is moving to a channel. Wait for the move to finish before closing it.",
+                    self.notice_pane_subject(card)
+                ),
+            );
             self.report_close_kept_while(card, CloseKeptCondition::Transferring, notice);
             return Task::none();
         }
@@ -3289,7 +3301,7 @@ impl Cagents {
         let launch = match local_return_launch(&session, mode) {
             Ok(launch) => launch,
             Err(error) => {
-                self.status = Some(TransientNotice::error(error));
+                self.status = Some(TransientNotice::error(Raised::Asked, error));
                 return Task::none();
             }
         };

@@ -523,6 +523,7 @@ impl Cagents {
                 }
                 let Some(agent) = openable_run_agent(&detail) else {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "This run has no agent to open. Its result remains in history.",
                     ));
                     return Task::none();
@@ -552,15 +553,19 @@ impl Cagents {
             .card_state(CardId::from_uuid(agent.id.as_uuid()))
             .is_some_and(|card| !card.existence.is_open())
         {
-            self.status = Some(TransientNotice::warning(format!(
-                "This agent's pane was closed in this window.{remains}"
-            )));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                format!("This agent's pane was closed in this window.{remains}"),
+            ));
             return None;
         }
         let Some(placement) = self.workspace_model.agent_view_scope(agent).cloned() else {
-            self.status = Some(TransientNotice::warning(format!(
-                "This agent's exact pane is no longer available in a single view.{remains}"
-            )));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "This agent's exact pane is no longer available in a single view.{remains}"
+                ),
+            ));
             return None;
         };
         if self
@@ -579,6 +584,7 @@ impl Cagents {
                     .find(|channel| channel.id == *id)
                 else {
                     self.status = Some(TransientNotice::error(
+                        Raised::Asked,
                         "The agent's project and channel are not loaded in this window. Open the project, then try again.",
                     ));
                     return None;
@@ -591,6 +597,7 @@ impl Cagents {
                     || self.worktree_view_scope(path).as_ref() != Some(&placement)
                 {
                     self.status = Some(TransientNotice::error(
+                        Raised::Asked,
                         "The agent's worktree view is not loaded in this window. Open its project, then try again.",
                     ));
                     return None;

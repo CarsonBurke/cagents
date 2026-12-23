@@ -534,6 +534,7 @@ impl Cagents {
             != Some(&dialog.repository)
         {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "GitHub identity is stale. Refresh and reopen Create pull request.",
             ));
             self.dialogs.pull_request = Some(dialog);
@@ -572,7 +573,7 @@ impl Cagents {
                     Some(device_request)
                 }
                 Err(reason) => {
-                    self.status = Some(TransientNotice::error(reason.to_owned()));
+                    self.status = Some(TransientNotice::error(Raised::Asked, reason.to_owned()));
                     self.dialogs.pull_request = Some(dialog);
                     return Task::none();
                 }
@@ -617,14 +618,18 @@ impl PullRequestNotSent {
     pub(super) fn notice(self) -> TransientNotice {
         match self {
             Self::Refused(cause) => TransientNotice::failure(
+                Raised::Asked,
                 "Couldn't create the pull request. Your title and description are kept, so you can try again.",
                 cause,
             ),
             Self::DeviceOutdated(device) => {
                 let device = device.as_deref().unwrap_or("The device this project is on");
-                TransientNotice::error(format!(
-                    "{device} has an older cagents that can't create pull requests from here. Update it, then try again."
-                ))
+                TransientNotice::error(
+                    Raised::Asked,
+                    format!(
+                        "{device} has an older cagents that can't create pull requests from here. Update it, then try again."
+                    ),
+                )
             }
         }
     }
@@ -635,6 +640,7 @@ impl PullRequestNotSent {
 pub(super) fn not_created_notice(failure: &crate::process::ProcessFailure) -> TransientNotice {
     if failure.exit_code == Some(4) {
         TransientNotice::failure(
+            Raised::Asked,
             "Couldn't create the pull request because the GitHub CLI isn't signed in. Run gh auth login, then try again. Your title and description are kept.",
             failure,
         )
@@ -683,7 +689,7 @@ fn pull_request_refused(error: &crate::github_identity::GitHubValidationError) -
             "This project's GitHub details can't be used. Refresh, then reopen Create pull request."
         }
     };
-    TransientNotice::failure(message, error)
+    TransientNotice::failure(Raised::Asked, message, error)
 }
 
 #[cfg(test)]
