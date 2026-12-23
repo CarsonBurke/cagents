@@ -1028,3 +1028,44 @@ fn an_outcome_requires_the_conversation_it_followed_after_a_reset() {
         );
     }
 }
+
+/// A helper's outcomes are read some time after they happened.
+#[test]
+fn a_failed_outcome_is_remembered_unless_a_later_turn_had_started() {
+    use crate::{chat::unfinished::Request, notifications::Kind as Outcome};
+
+    let left = |outcome, turn| {
+        let fixture = ScriptedActors::new(1);
+        let actor = &fixture.actors[0];
+        let (unfinished, _writer) =
+            crate::host::unfinished::Handle::at(&fixture.root.path().join("chats.sqlite3"))
+                .unwrap();
+        let services = fixture.host.services();
+        services.set_unfinished(Some(unfinished.clone()));
+        {
+            let mut script = actor.script();
+            script.outbox_ack = 5;
+            script.attention_turn = Some(turn);
+        }
+        actor.handle.refresh_retained_state().unwrap();
+        let target = SemanticTarget {
+            handle: actor.handle.clone(),
+            source: actor.source.clone(),
+            identity: actor.identity.clone(),
+            notifications: None,
+        };
+        remember_failure(&fixture.host, &target, outcome, 5).unwrap();
+        let mut kinds = unfinished
+            .serve(&fixture.host, Request::Read)
+            .chats
+            .into_iter()
+            .map(|chat| (chat.session == actor.source.id, chat.fact.kind));
+        kinds.next()
+    };
+    let failed = Some((true, crate::chat::unfinished::FAILED.to_owned()));
+    // The turn that failed started after the fourth outcome.
+    assert_eq!(left(Outcome::Failed, (2, 4)), failed);
+    // Another followed it.
+    assert_eq!(left(Outcome::Failed, (3, 5)), None);
+    assert_eq!(left(Outcome::Succeeded, (2, 4)), None);
+}

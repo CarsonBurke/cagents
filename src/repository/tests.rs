@@ -2169,6 +2169,7 @@ fn both_halves_of_a_ref_listing_name_a_remote_the_same_way() {
         remote_refs: refs.remote.clone(),
         remote_heads: refs.remote_heads.clone(),
         operation: None,
+        upstream_replaced: 0,
     };
     assert_eq!(
         snapshot
@@ -3830,6 +3831,20 @@ fn mutation_locks_serialize_one_common_directory_and_release_it() {
 }
 
 #[test]
+fn a_cancelled_wait_leaves_the_lock_to_the_next() {
+    let locks = MutationLocks::new();
+    let key = Path::new("/repo/.git");
+    let cancellation = CancellationToken::new();
+    let first = locks.lock_unless_cancelled(key, &cancellation).unwrap();
+    cancellation.cancel();
+    assert!(locks.lock_unless_cancelled(key, &cancellation).is_none());
+    assert_eq!(locks.tracked_keys(), 1, "its holder's");
+    drop(first);
+    assert_eq!(locks.tracked_keys(), 0);
+    drop(locks.lock(key));
+}
+
+#[test]
 fn compact_line_counts_only_display_measured_nonzero_sides() {
     assert_eq!(line_change_counts(Some(881), Some(0)), "+881");
     assert_eq!(line_change_counts(Some(0), Some(3)), "−3");
@@ -4077,6 +4092,7 @@ fn working_files_are_classified_by_tag_and_counted_once_per_path() {
         vec![path("c.txt"), path("skipped.txt"), path("u.txt")]
     );
     assert_eq!(files.tracked_count, 2);
+    assert_eq!(files.untracked, [2]);
 }
 
 #[test]

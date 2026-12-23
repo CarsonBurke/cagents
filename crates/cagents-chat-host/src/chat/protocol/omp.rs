@@ -4,9 +4,10 @@ use super::{
 };
 use crate::agent_execution::{CompactionOutcome, MAX_DIAGNOSTIC_BYTES};
 use crate::chat::activity::{ActivityStamp, ParentActivity, RunActivity, TurnBoundary};
+use crate::chat::omp_rpc::{self, chunks, model_id};
 use crate::chat::{
     self, Answer, ChangeKind, Choice, Command, CommandAction, Event, Field, FileChange, Item,
-    ItemContent, Launch, Model, Phase, PromptMode, Request, Role, ToolStatus,
+    ItemContent, Launch, Phase, PromptMode, Request, Role, ToolStatus,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -16,7 +17,6 @@ use std::{
 };
 
 mod adapter;
-mod chunks;
 mod parse;
 use parse::*;
 pub(super) mod saved_outcome;

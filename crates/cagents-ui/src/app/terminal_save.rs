@@ -100,7 +100,6 @@ pub(super) fn terminal_save_notice_view(
     // While it works, Retry stays, busy, so Copy beside it stays put.
     let retry = props.wait_reason.is_none().then(|| {
         notice_surface_busy_action(
-            severity,
             "Retry save",
             "Retrying save…",
             props.retrying,
@@ -118,7 +117,7 @@ pub(super) fn terminal_save_notice_view(
             .name("Copy terminal save details")
             .width(ICON_CONTROL_SIZE)
             .height(ICON_CONTROL_SIZE)
-            .class(notice_surface_button(severity))
+            .class(notice_surface_button())
             .on_press(Message::TerminalSave(Action::CopyDetails(card, terminal))),
         "Copy details",
     );
@@ -127,10 +126,10 @@ pub(super) fn terminal_save_notice_view(
             Some(title) => format!("{title}: {TITLE}"),
             None => TITLE.into(),
         }),
-        notice_surface_details(severity, props.reason.clone()),
+        notice_surface_details(props.reason.clone()),
     ];
     if let Some(reason) = props.wait_reason {
-        details.push(notice_surface_details(severity, reason.to_owned()));
+        details.push(notice_surface_details(reason.to_owned()));
     }
     notice_surface(
         severity,
@@ -292,7 +291,12 @@ impl Cagents {
         })
     }
 
-    pub(super) fn record_terminal_save_failure(&mut self, card: CardId, failure: Failure) {
+    pub(super) fn record_terminal_save_failure(
+        &mut self,
+        raised: Raised,
+        card: CardId,
+        failure: Failure,
+    ) {
         let CardKind::Terminal(session) = &failure.reservation.pane.kind else {
             return;
         };
@@ -304,7 +308,7 @@ impl Cagents {
             return;
         }
         self.status = Some(
-            TransientNotice::error(TITLE)
+            TransientNotice::error(raised, TITLE)
                 .with_details(failure.error.reason.clone())
                 .with_key(NoticeKey::TerminalSave(card, terminal)),
         );
@@ -461,6 +465,22 @@ impl Cagents {
             .collect()
     }
 
+    /// The controls of those notices, in the order they are drawn.
+    pub(super) fn terminal_save_focus_ids(&self) -> Vec<String> {
+        self.terminal_save
+            .entries
+            .keys()
+            .filter_map(|card| Some((card, self.terminal_save_notice_props(*card)?)))
+            .flat_map(|(card, props)| {
+                let control = |name: &str| format!("card.{card}.terminal-save.{name}.popup");
+                (props.wait_reason.is_none() && !props.retrying)
+                    .then(|| control("retry"))
+                    .into_iter()
+                    .chain([control("copy")])
+            })
+            .collect()
+    }
+
     pub(super) fn update_terminal_save(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::CopyDetails(card, terminal) => {
@@ -543,9 +563,10 @@ impl Cagents {
                                 |device| device.name.clone(),
                             );
                         self.resolve_terminal_save(card);
-                        self.status = Some(TransientNotice::success(format!(
-                            "Saved the terminal on {device}."
-                        )));
+                        self.status = Some(TransientNotice::success(
+                            Raised::Asked,
+                            format!("Saved the terminal on {device}."),
+                        ));
                         // The Retry save control goes with the notice, so
                         // focus returns to the pane, as after the primary's.
                         self.terminal_save.focus_after_save = Some((card, terminal));
@@ -570,7 +591,7 @@ impl Cagents {
                         entry.retry = None;
                         entry.failure.error = error;
                         let failure = entry.failure.clone();
-                        self.record_terminal_save_failure(card, failure);
+                        self.record_terminal_save_failure(Raised::Asked, card, failure);
                         Task::none()
                     }
                 }
@@ -666,7 +687,7 @@ mod tests {
         app.cards.insert(card, CardRuntime::Terminal(handle));
         app.lifecycle
             .register(card, Exposure::Visible, Residency::Hot, Instant::now());
-        app.record_terminal_save_failure(card, failure);
+        app.record_terminal_save_failure(Raised::Background, card, failure);
         // Match the application update boundary's status→history transfer.
         app.notices.record(app.status.take().unwrap());
         (app, card, terminal, directory)
@@ -705,7 +726,6 @@ mod tests {
         let laid_out = |busy: bool| {
             let mut row: Element<'_, Message> = widget::row::with_children(vec![
                 notice_surface_busy_action(
-                    NoticeSeverity::Error,
                     "Retry save",
                     "Retrying save…",
                     busy,
@@ -945,8 +965,10 @@ mod tests {
     fn failed_retry_save_keeps_the_surface_and_one_notice_then_success_preserves_unrelated_errors()
     {
         let (mut app, card, terminal, _directory) = fixture();
-        app.notices
-            .record(TransientNotice::error("Unrelated failure"));
+        app.notices.record(TransientNotice::error(
+            Raised::Background,
+            "Unrelated failure",
+        ));
         let (operation, proof) = retry(&mut app, card, terminal);
         drop(app.update(Message::TerminalSave(Action::Finished {
             card,

@@ -79,14 +79,15 @@ impl Cagents {
     }
 
     /// The usage surfaces and the existing background policy for providers
-    /// that can switch accounts between turns. An Accounts pane behind
-    /// another tab is not one: it catches up when it comes back into view.
+    /// whose work can go on another account, which is chosen by what each has
+    /// left. An Accounts pane behind another tab is not one: it catches up
+    /// when it comes back into view.
     pub(super) fn accounts_surface_visible(&self) -> bool {
         self.settings.show_status_bar
             || self.accounts_pane_on_screen()
             || [Provider::Claude, Provider::Codex]
                 .into_iter()
-                .any(|provider| self.account_ui.registry.automatic(provider))
+                .any(|provider| self.account_ui.chooses_account(provider))
     }
 
     /// Whether the Accounts pane is open and on screen.
@@ -142,7 +143,7 @@ impl Cagents {
                             Some(CardRuntime::Accounts) => true,
                             Some(CardRuntime::Chat(runtime)) => {
                                 runtime.session.launch.provider == provider
-                                    && self.account_ui.registry.automatic(provider)
+                                    && self.account_ui.chooses_account(provider)
                             }
                             _ => false,
                         }
@@ -256,7 +257,11 @@ impl Cagents {
                 // cannot be found, which would take every added account for
                 // one since removed.
                 if let (Some(cache), Ok(_), Some(_)) = (&cache, &registry, &homes) {
-                    let keep = accounts.iter().filter_map(Account::cache_key).collect();
+                    let keep = accounts
+                        .iter()
+                        .filter_map(Account::cache_key)
+                        .chain(Account::system(Provider::Omp).models_key())
+                        .collect();
                     if let Err(error) = cache.prune(&keep, now) {
                         tracing::debug!(%error, "the account usage cache could not be pruned");
                     }
@@ -448,7 +453,7 @@ impl Cagents {
     /// may have grown, and a reading ages into staleness by itself.
     pub(super) fn refresh_forecasts(&mut self) -> Task<Message> {
         let shown =
-            self.utility_card(&CardKind::Accounts).is_some() || self.account_ui.popover.is_some();
+            self.utility_card(&CardKind::Accounts).is_some() || self.accounts_popup_is_open();
         if !shown {
             return Task::none();
         }
@@ -590,51 +595,59 @@ impl Cagents {
         }
     }
 
-    /// The account the open status bar popover shows: a chrome popup, open
-    /// from its provider's chip.
+    /// Whether the status bar's accounts popup is open: a chrome popup, open
+    /// from the bar's account control.
+    pub(in crate::app) fn accounts_popup_is_open(&self) -> bool {
+        self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Accounts)
+    }
+
+    /// The account whose details the open accounts popup shows, or None
+    /// while it lists them all.
     pub(super) fn account_popover(&self) -> Option<&AccountState> {
-        let Some(chrome_ui::Popup::Account(provider)) = self.chrome_ui.open_popup() else {
+        if !self.accounts_popup_is_open() {
             return None;
-        };
+        }
         self.account_ui
             .popover
             .as_ref()
             .and_then(|id| self.account_ui.account(id))
-            .filter(|account| account.account.provider == provider)
     }
 
-    /// Closes the status bar's account popover; whether it was open.
+    /// Closes the status bar's accounts popup; whether it was open.
     pub(super) fn close_account_popover(&mut self) -> bool {
-        let open = self.account_popover().is_some();
-        if let Some(popup @ chrome_ui::Popup::Account(_)) = self.chrome_ui.open_popup() {
-            self.chrome_ui.close_popup(popup);
+        let open = self.accounts_popup_is_open();
+        if open {
+            self.chrome_ui.close_popup(chrome_ui::Popup::Accounts);
         }
         self.account_ui.popover = None;
         open
     }
 
-    /// Keeps the account popover's chrome popup and the account it shows
-    /// together, however either went: the popup closing, or another taking
-    /// its place, forgets the account; the account going, or its provider
-    /// being turned off, closes the popup.
+    /// Keeps the accounts popup and what it shows together, however either
+    /// went: the popup closing, or another taking its place, forgets the
+    /// account; the account going, or its agent being turned off, goes back
+    /// to the list; and with nothing left to list, the popup closes.
     pub(in crate::app) fn reconcile_account_popover(&mut self) {
-        let popup_open = matches!(
-            self.chrome_ui.open_popup(),
-            Some(chrome_ui::Popup::Account(_))
-        );
-        // As long as it has something to show: see `account_popover_content`.
-        let shown = self
-            .account_popover()
-            .is_some_and(|account| self.chip_lead(account.account.provider).is_some());
-        if (popup_open && !shown) || (!popup_open && self.account_ui.popover.is_some()) {
-            self.close_account_popover();
+        if self.accounts_popup_is_open() {
+            if self.popup_accounts().next().is_none() {
+                self.close_account_popover();
+            } else if self
+                .account_ui
+                .popover
+                .as_ref()
+                .is_some_and(|id| !self.popup_accounts().any(|account| &account.id == id))
+            {
+                self.account_ui.popover = None;
+            }
+        } else if self.account_ui.popover.is_some() {
+            self.account_ui.popover = None;
         }
     }
 
     /// Escape in the open account popover or menu: withdraws the question
     /// it asks, else dismisses it back to `opener`.
     pub(in crate::app) fn escape_account_popup(&mut self, opener: widget::Id) -> Task<Message> {
-        if self.account_popover().is_some() {
+        if self.accounts_popup_is_open() {
             if let Some(id) = self.usage_reset_asked(true) {
                 return self.update_account_ui(Action::ResetCancel(id));
             }
@@ -651,8 +664,8 @@ impl Cagents {
     /// to, when one is open.
     pub(super) fn account_escape_opener(&self) -> Option<widget::Id> {
         let state = &self.account_ui;
-        if let Some(account) = self.account_popover() {
-            return Some(chip_id(account.account.provider));
+        if self.accounts_popup_is_open() {
+            return Some(widget::Id::new(BAR_CONTROL_ID));
         }
         if state.table.add_menu {
             return Some(table::add_id());
@@ -672,7 +685,7 @@ impl Cagents {
                 state.reset.confirmation = None;
             }
         }
-        if self.account_popover().is_none() && !self.account_ui.table.has_popup() {
+        if !self.accounts_popup_is_open() && !self.account_ui.table.has_popup() {
             return None;
         }
         if self.modal_is_open() {
@@ -1237,16 +1250,13 @@ impl Cagents {
 
     /// Looks up what `account` can choose from now, for a draft about to
     /// choose. The cache answers while its list is recent and came from the
-    /// CLI now installed; otherwise the CLI is asked.
+    /// CLI now installed; otherwise the CLI is asked. A device's daemon does
+    /// the same with its own cache and CLIs.
     pub(in crate::app) fn read_account_models(&mut self, account: Account) -> Task<Message> {
         let id = account.id();
         let provider = account.provider;
         let now = now_ms();
-        // Omp has no probe: its conversations report its models.
-        if provider == Provider::Omp
-            || !self.account_ui.uses(provider)
-            || self.account_ui.cli_missing(provider)
-        {
+        if !self.account_ui.uses(provider) || self.account_ui.cli_missing(provider) {
             return Task::none();
         }
         if self
@@ -1258,48 +1268,25 @@ impl Cagents {
             return Task::none();
         }
         let device = crate::device::is_remote();
-        if device
-            && self
-                .account_ui
-                .account_catalogs
-                .get(&provider)
-                .and_then(|catalogs| catalogs.get(&id))
-                .is_some_and(|catalog| {
-                    now.saturating_sub(catalog.observed_at) < schedule::STALE_AFTER
-                })
-        {
-            return Task::none();
-        }
         let cache = self.account_ui.cache.clone();
         if !device && cache.is_none() || !self.account_ui.models_reading.insert(id.clone()) {
             return Task::none();
         }
         cosmic::task::future(async move {
             let listed = if device {
+                let id = id.clone();
                 tokio::task::spawn_blocking(move || {
-                    match crate::device_service::request(
-                        crate::device_service::Operation::AccountProbe {
-                            account,
-                            force: false,
-                        },
-                    ) {
-                        Ok(crate::device_service::Reply::AccountProbe(value)) => {
-                            match serde_json::from_value(value) {
-                                Ok(Outcome::Answered { catalog, .. }) => catalog,
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    }
+                    crate::device_service::request_account_models(&id)
                 })
                 .await
-                .unwrap_or_default()
+                .map_err(|error| error.to_string())
+                .and_then(|listed| listed)
             } else {
-                probe::read_models(account, cache)
-                    .await
-                    .inspect_err(|error| tracing::debug!(%error, "account models not read"))
-                    .ok()
+                probe::read_models(account, cache).await.map(Some)
             };
+            let listed = listed
+                .inspect_err(|error| tracing::debug!(%error, "account models not read"))
+                .unwrap_or_default();
             Message::AccountUi(Action::ModelsRead(id, provider, listed))
         })
     }
@@ -1491,24 +1478,25 @@ impl Cagents {
                 // Refused before the home was made, so pressing Add again
                 // tries the same thing afresh.
                 Err(RequestError::Refused(refusal)) => {
-                    self.status = Some(TransientNotice::warning(format!(
-                        "{}, so no {} account was added. Try again in a moment.",
-                        refusal.cause(),
-                        provider.label()
-                    )));
+                    self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
+                        format!(
+                            "{}, so no {} account was added. Try again in a moment.",
+                            refusal.cause(),
+                            provider.label()
+                        ),
+                    ));
                     Task::none()
                 }
                 Err(RequestError::Failed(error)) => {
-                    self.status = Some(
-                        TransientNotice::failure(
-                            format!(
-                                "Couldn't add the {} account on the device. Try again.",
-                                provider.label()
-                            ),
-                            error,
-                        )
-                        .answering_request(),
-                    );
+                    self.status = Some(TransientNotice::failure(
+                        Raised::Asked,
+                        format!(
+                            "Couldn't add the {} account on the device. Try again.",
+                            provider.label()
+                        ),
+                        error,
+                    ));
                     Task::none()
                 }
             },
@@ -1522,13 +1510,11 @@ impl Cagents {
                         let requested = !self.account_ui.discovery_manual.is_empty();
                         self.account_ui.discovery_manual.clear();
                         self.account_ui.focus_discovery_pending = false;
-                        self.status = Some(
-                            TransientNotice::failure(
-                                "Couldn't read the device's accounts. Try again.",
-                                error,
-                            )
-                            .answering_request_if(requested),
-                        );
+                        self.status = Some(TransientNotice::failure(
+                            Raised::asked_if(requested),
+                            "Couldn't read the device's accounts. Try again.",
+                            error,
+                        ));
                         return Task::none();
                     }
                 };
@@ -1584,13 +1570,11 @@ impl Cagents {
                 let recipe = match result {
                     Ok(recipe) => recipe,
                     Err(error) => {
-                        self.status = Some(
-                            TransientNotice::failure(
-                                "Couldn't prepare the sign-in on the device. Try again.",
-                                error,
-                            )
-                            .answering_request(),
-                        );
+                        self.status = Some(TransientNotice::failure(
+                            Raised::Asked,
+                            "Couldn't prepare the sign-in on the device. Try again.",
+                            error,
+                        ));
                         return Task::none();
                     }
                 };
@@ -1600,20 +1584,16 @@ impl Cagents {
                     .is_some_and(|state| self.account_sign_in_running(&state.account))
                 {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "This account is already signing in. Finish or close its sign-in terminal first.",
                     ));
                     return Task::none();
                 }
-                let now = now_ms();
-                if let Some(state) = self.account_ui.account_mut(&id) {
-                    state.begin_sign_in(now);
-                }
-                let (task, terminal) = self.open_login_terminal(recipe, "Sign in on device".into());
-                if let Some(state) = self.account_ui.account_mut(&id) {
-                    state.sign_in_terminal = Some(terminal);
-                }
-                task
+                self.open_account_sign_in(&id, recipe)
             }
+            Action::SignInWorked(card) => self.sign_in_worked(card),
+            Action::LeaveSignIn(card) => self.leave_sign_in(card),
+            Action::SendAgainShown(card) => self.send_again_shown(card),
             Action::Tick => {
                 let probe = self.probe_accounts(Trigger::Tick);
                 Task::batch([probe, self.refresh_forecasts()])
@@ -1664,7 +1644,8 @@ impl Cagents {
                         } else {
                             "Couldn't read your added accounts, so they aren't listed yet."
                         };
-                        self.status = Some(TransientNotice::failure(message, error));
+                        self.status =
+                            Some(TransientNotice::failure(Raised::Background, message, error));
                     }
                     Err(_) => {}
                 }
@@ -1839,21 +1820,31 @@ impl Cagents {
                 let shown = self.account_popover().map(|account| account.id.clone());
                 let opening = id
                     .filter(|id| shown.as_ref() != Some(id))
-                    .and_then(|id| Some((self.account_ui.account(&id)?.account.provider, id)));
-                let Some((provider, id)) =
-                    opening.filter(|_| self.settings.show_status_bar && !self.modal_is_open())
-                else {
+                    .filter(|id| self.account_ui.account(id).is_some())
+                    .filter(|_| self.settings.show_status_bar && !self.modal_is_open());
+                let Some(id) = opening else {
                     self.close_account_popover();
                     return Task::none();
                 };
                 self.account_ui.popover = Some(id.clone());
-                let open = self.open_chrome_popup(chrome_ui::Popup::Account(provider));
+                // Already open on the list, it moves the keyboard to the
+                // details that took the list's place.
+                let open = self.open_chrome_popup(chrome_ui::Popup::Accounts);
                 let now = now_ms();
                 self.account_ui.now_ms = now;
                 // Opening the popover is the reader looking at the figures.
                 let probe = self
                     .probe_account(&id, Trigger::Focus, now)
                     .unwrap_or_else(Task::none);
+                Task::batch([open, probe, self.refresh_forecasts()])
+            }
+            Action::AccountList => {
+                if !self.settings.show_status_bar || self.modal_is_open() {
+                    return Task::none();
+                }
+                self.account_ui.popover = None;
+                let open = self.open_chrome_popup(chrome_ui::Popup::Accounts);
+                let probe = self.probe_accounts(Trigger::Focus);
                 Task::batch([open, probe, self.refresh_forecasts()])
             }
             Action::PreviewRow { id, key, included } => {
@@ -1887,34 +1878,6 @@ impl Cagents {
                     rows.push(key);
                 }
                 self.save_settings_task(false)
-            }
-            Action::ShowAccount(id) => {
-                let Some(account) = self
-                    .account_ui
-                    .account(&id)
-                    .map(|state| state.account.clone())
-                else {
-                    return Task::none();
-                };
-                self.account_ui.popover = Some(id.clone());
-                let now = now_ms();
-                self.account_ui.now_ms = now;
-                let probe = self
-                    .probe_account(&id, Trigger::Focus, now)
-                    .unwrap_or_else(Task::none);
-                let conflict = self
-                    .account_ui
-                    .account(&id)
-                    .and_then(|state| self.account_ui.login_conflict(state));
-                let save = if account.is_brokered() || conflict.is_some() {
-                    // Omp chooses its own account for new conversations.
-                    Task::none()
-                } else {
-                    self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
-                        registry.set_default(&account)
-                    })
-                };
-                Task::batch([probe, save])
             }
             Action::OpenPane => {
                 self.close_account_popover();
@@ -2014,26 +1977,27 @@ impl Cagents {
                 Task::none()
             }
             Action::Saved { origin, result } => {
+                let raised = Raised::asked_if(matches!(origin, RegistrySaveOrigin::Requested));
                 match result {
                     Ok(registry) => self.account_ui.set_registry(*registry),
                     // Refused before anything was saved: the accounts still
                     // show what the device has, and the same change can be
                     // made again.
                     Err(RequestError::Refused(refusal)) => {
-                        self.status = Some(TransientNotice::warning(format!(
-                            "{}, so the change to your accounts was not saved. Try again in a moment.",
-                            refusal.cause()
-                        )));
+                        self.status = Some(TransientNotice::warning(
+                            raised,
+                            format!(
+                                "{}, so the change to your accounts was not saved. Try again in a moment.",
+                                refusal.cause()
+                            ),
+                        ));
                     }
                     Err(RequestError::Failed(error)) => {
-                        let notice = TransientNotice::failure(
+                        self.status = Some(TransientNotice::failure(
+                            raised,
                             "Couldn't save the change to your accounts. Try again.",
                             error,
-                        );
-                        self.status = Some(match origin {
-                            RegistrySaveOrigin::Requested => notice.answering_request(),
-                            RegistrySaveOrigin::Background => notice,
-                        });
+                        ));
                     }
                 }
                 Task::none()
@@ -2092,11 +2056,14 @@ impl Cagents {
                         self.account_ui.set_registry(registry);
                         self.account_ui.table.link = None;
                         self.status = Some(
-                            TransientNotice::success(if recovered {
-                                "That account home is already listed."
-                            } else {
-                                "Existing account home added."
-                            })
+                            TransientNotice::success(
+                                Raised::Asked,
+                                if recovered {
+                                    "That account home is already listed."
+                                } else {
+                                    "Existing account home added."
+                                },
+                            )
                             .with_key(NoticeKey::AccountLink),
                         );
                         let id = self
@@ -2112,20 +2079,25 @@ impl Cagents {
                     // stays open to add it again.
                     Err(RequestError::Refused(refusal)) => {
                         self.status = Some(
-                            TransientNotice::warning(format!(
-                                "{}, so the account home was not added. Try again in a moment.",
-                                refusal.cause()
-                            ))
+                            TransientNotice::warning(
+                                Raised::Asked,
+                                format!(
+                                    "{}, so the account home was not added. Try again in a moment.",
+                                    refusal.cause()
+                                ),
+                            )
                             .with_key(NoticeKey::AccountLink),
                         );
                         Task::none()
                     }
                     Err(RequestError::Failed(error)) => {
                         self.status = Some(
-                            TransientNotice::error("Could not use that account home.")
-                                .with_details(self.account_ui.address_display.text(&error))
-                                .with_key(NoticeKey::AccountLink)
-                                .answering_request(),
+                            TransientNotice::error(
+                                Raised::Asked,
+                                "Could not use that account home.",
+                            )
+                            .with_details(self.account_ui.address_display.text(&error))
+                            .with_key(NoticeKey::AccountLink),
                         );
                         Task::none()
                     }
@@ -2228,13 +2200,11 @@ impl Cagents {
                     // With its original card gone, the sign-in counts as ended.
                     Ok(()) => Task::batch([self.retire_offstrip_card(card), self.check_logins()]),
                     Err(error) => {
-                        self.status = Some(
-                            TransientNotice::failure(
-                                "Couldn't stop the sign-in. Try again.",
-                                error,
-                            )
-                            .answering_request_if(requested),
-                        );
+                        self.status = Some(TransientNotice::failure(
+                            Raised::asked_if(requested),
+                            "Couldn't stop the sign-in. Try again.",
+                            error,
+                        ));
                         Task::none()
                     }
                 }
@@ -2459,6 +2429,7 @@ impl Cagents {
                         // attempt said.
                         left_behind.map(|error| {
                             TransientNotice::failure(
+                                Raised::Asked,
                                 "The account was removed, but some of its files were left behind.",
                                 error,
                             )
@@ -2466,14 +2437,18 @@ impl Cagents {
                     }
                     // Refused before anything was admitted, so the account
                     // is still listed and still works.
-                    Err(RequestError::Refused(refusal)) => Some(TransientNotice::warning(format!(
-                        "{}, so {} was not removed. Try again in a moment.",
-                        refusal.cause(),
-                        name.as_deref().unwrap_or("the account")
-                    ))),
+                    Err(RequestError::Refused(refusal)) => Some(TransientNotice::warning(
+                        Raised::Asked,
+                        format!(
+                            "{}, so {} was not removed. Try again in a moment.",
+                            refusal.cause(),
+                            name.as_deref().unwrap_or("the account")
+                        ),
+                    )),
                     // Nothing came back to say what changed, so the account
                     // stays as last listed.
                     Err(RequestError::Failed(error)) => Some(TransientNotice::failure(
+                        Raised::Asked,
                         format!(
                             "Couldn't remove {}. Try again.",
                             name.as_deref().unwrap_or("the account")
@@ -2482,7 +2457,7 @@ impl Cagents {
                     )),
                 };
                 match notice {
-                    Some(notice) => self.status = Some(notice.with_key(key).answering_request()),
+                    Some(notice) => self.status = Some(notice.with_key(key)),
                     None => self.resolve_notice(key),
                 }
                 // A reply kept by the forgotten row can no longer release
@@ -2499,7 +2474,7 @@ impl Cagents {
                 self.account_ui.table.provider_menu = None;
                 self.account_ui.table.confirm_remove = None;
                 self.account_ui.table.add_menu = false;
-                Task::none()
+                self.account_menu_focus()
             }
             Action::OwnCodexConfig(own) => {
                 self.account_ui.table.own_codex_config = own;
@@ -2511,7 +2486,7 @@ impl Cagents {
                     self.account_ui.table.menu = None;
                     self.account_ui.table.provider_menu = None;
                 }
-                Task::none()
+                self.account_menu_focus()
             }
             Action::Sort(sort) => {
                 self.account_ui.table.sort = sort;
@@ -2535,7 +2510,7 @@ impl Cagents {
             Action::ProviderMenu(provider) => {
                 self.account_ui.table.close_popups();
                 self.account_ui.table.provider_menu = provider;
-                Task::none()
+                self.account_menu_focus()
             }
             Action::ChartRange(range) => {
                 if self.account_ui.table.range == range {
@@ -2545,6 +2520,15 @@ impl Cagents {
                 self.refresh_forecasts()
             }
         }
+    }
+
+    /// Puts the keyboard in the pane's open menu, when one was opened with it.
+    fn account_menu_focus(&self) -> Task<Message> {
+        let table = &self.account_ui.table;
+        if table.menu.is_none() && table.provider_menu.is_none() && !table.add_menu {
+            return Task::none();
+        }
+        crate::ui_controls::enter_popover(table::open_menu_id())
     }
 
     /// Whether the Accounts pane shows `provider`'s usage history above its
@@ -2574,6 +2558,7 @@ impl Cagents {
         let watch = self.login_watch(&id);
         let now = now_ms();
         let state = self.account_ui.account_mut(&id).expect("account checked");
+        let was_confirmed = state.login_confirmed();
         let Some(completion) = state.probe.complete(reply, installed, watch, now) else {
             return Task::none();
         };
@@ -2582,7 +2567,16 @@ impl Cagents {
             return self.routing_probe_finished(&id);
         };
         if effects.clear_login_terminal {
-            state.sign_in_terminal = None;
+            state.end_sign_in();
+        }
+        // One begun before the sign-in worked has the next one behind it.
+        if state.queued.is_none() {
+            state.reading_sign_in = None;
+        }
+        if state.login_confirmed() {
+            let signed_in = std::mem::take(&mut state.sign_in_unread) || !was_confirmed;
+            state.confirmed.readings += 1;
+            state.confirmed.sign_ins += u64::from(signed_in);
         }
         let present = state.probe.present();
         let registry_key = state.account.registry_key();
@@ -2596,7 +2590,8 @@ impl Cagents {
             self.refresh_chat_drafts();
         }
         if !present && self.account_ui.popover.as_ref() == Some(&id) {
-            self.close_account_popover();
+            // Back to the list, which closes once it has nothing left.
+            self.account_ui.popover = None;
         }
         let remember = registry_key
             .zip(effects.learned_identity)
@@ -2684,9 +2679,12 @@ impl Cagents {
             account = %id,
             "account home reports a different login than it was added with"
         );
-        self.status = Some(TransientNotice::error(format!(
-            "{name} is now signed in to a different login ({now}) than it was added with. Sign it in again, or remove it."
-        )));
+        self.status = Some(TransientNotice::error(
+            Raised::Background,
+            format!(
+                "{name} is now signed in to a different login ({now}) than it was added with. Sign it in again, or remove it."
+            ),
+        ));
     }
 
     /// A synchronous fence covering discovery and terminals awaiting spawn.
@@ -2701,6 +2699,7 @@ impl Cagents {
 
     /// Finds the CLI to sign in with off the interface thread, as probes do.
     pub(super) fn sign_in(&mut self, id: AccountId, device: bool) -> Task<Message> {
+        self.sign_ins.asked_in = None;
         let Some(account) = self
             .account_ui
             .account(&id)
@@ -2710,6 +2709,7 @@ impl Cagents {
         };
         if self.account_sign_in_running(&account) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "This account is already signing in. Finish or close its sign-in terminal first.",
             ));
             return Task::none();
@@ -2720,7 +2720,10 @@ impl Cagents {
             .expect("account checked above")
             .owner;
         if account.provider == Provider::Codex && !device && self.codex_browser_busy() {
-            self.status = Some(TransientNotice::warning(account::login::BUSY));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                account::login::BUSY,
+            ));
             return Task::none();
         }
         self.account_ui.preparing_logins.insert(owner);
@@ -2736,7 +2739,7 @@ impl Cagents {
                         crate::device_service::Operation::AccountLogin { account },
                     )? {
                         crate::device_service::Reply::Login(recipe) => Ok(recipe),
-                        _ => Err("The device did not prepare its provider login".into()),
+                        _ => Err("The device didn't start the sign-in.".into()),
                     }
                 })
                 .await
@@ -2799,7 +2802,11 @@ impl Cagents {
         let program = match program {
             Ok(program) => Some(program),
             Err(error) => {
-                self.status = Some(TransientNotice::warning(error));
+                self.status = Some(TransientNotice::failure(
+                    Raised::Asked,
+                    "Couldn't start the sign-in.",
+                    error,
+                ));
                 return Task::none();
             }
         };
@@ -2810,6 +2817,7 @@ impl Cagents {
         // home's login before this one found the CLI.
         if self.account_sign_in_running(&state.account) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "This account is already signing in. Finish or close its sign-in terminal first.",
             ));
             return Task::none();
@@ -2827,22 +2835,13 @@ impl Cagents {
                     )
                 });
         let Some(launch) = launch else {
-            self.status = Some(TransientNotice::error(format!(
-                "{} could not be started to sign in.",
-                state.name()
-            )));
+            self.status = Some(TransientNotice::error(
+                Raised::Asked,
+                format!("{} could not be started to sign in.", state.name()),
+            ));
             return Task::none();
         };
-        let title = format!("Sign in to {}", state.name());
-        let now = now_ms();
-        if let Some(state) = self.account_ui.account_mut(id) {
-            state.begin_sign_in(now);
-        }
-        let (task, terminal) = self.open_login_terminal(launch, title);
-        if let Some(state) = self.account_ui.account_mut(id) {
-            state.sign_in_terminal = Some(terminal);
-        }
-        task
+        self.open_account_sign_in(id, launch)
     }
 
     pub(super) fn login_watch(&self, id: &AccountId) -> LoginWatch {
@@ -2875,7 +2874,7 @@ impl Cagents {
         if let Some(state) = self.account_ui.account_mut(id)
             && state.probe.watch_login(watch, now)
         {
-            state.sign_in_terminal = None;
+            state.end_sign_in();
         }
     }
 
@@ -2905,6 +2904,24 @@ impl Cagents {
             conflict @ LoginConflict::Changed { .. } => Some(conflict.detail()),
             _ => None,
         }
+    }
+
+    pub(in crate::app) fn account_login_confirmed(&self, id: &AccountId) -> LoginConfirmed {
+        self.account_ui
+            .account(id)
+            .map(|state| state.confirmed)
+            .unwrap_or_default()
+    }
+
+    /// Whether a sign-in to `account` has just worked in this window, which
+    /// is still reading what it signed in as.
+    pub(in crate::app) fn account_reading_sign_in(&self, account: &Account) -> bool {
+        /// A reading that takes longer has no answer to wait for.
+        const WAIT_MS: Millis = 30_000;
+        self.account_ui
+            .account(&account.id())
+            .and_then(|state| state.reading_sign_in)
+            .is_some_and(|since| now_ms().saturating_sub(since) < WAIT_MS)
     }
 
     pub(in crate::app) fn account_sign_in_running(&self, account: &Account) -> bool {
@@ -2967,10 +2984,14 @@ impl Cagents {
     /// how a sign-in terminal opens, ends or closes. The accounts each signs
     /// in to are matched again when the accounts may have changed, which
     /// costs nothing while no sign-in runs.
-    pub(in crate::app) fn sync_sign_ins(&mut self) {
+    ///
+    /// Answers the sign-ins that have worked since it last ran, each to be
+    /// taken up by an update of its own (see [`Self::sign_in_worked`]).
+    pub(in crate::app) fn sync_sign_ins(&mut self) -> Task<Message> {
         if self.sign_ins_current() {
-            return;
+            return Task::none();
         }
+        let mut worked = Vec::new();
         if self.sign_ins.source.as_ptr() != Arc::as_ptr(&self.durable) {
             let running = self
                 .running_sign_ins()
@@ -2980,7 +3001,17 @@ impl Cagents {
                     accounts: Vec::new(),
                 })
                 .collect();
-            self.sign_ins.running = running;
+            worked = std::mem::replace(&mut self.sign_ins.running, running)
+                .into_iter()
+                .map(|ended| ended.card)
+                .filter(|card| self.sign_in_finished(*card))
+                .collect();
+            let mut returns = std::mem::take(&mut self.sign_ins.returns);
+            returns.retain(|card, _| {
+                self.card_state(*card)
+                    .is_some_and(|state| state.existence.is_open())
+            });
+            self.sign_ins.returns = returns;
             self.sign_ins.source = Arc::downgrade(&self.durable);
         }
         for sign_in in &mut self.sign_ins.running {
@@ -2993,6 +3024,11 @@ impl Cagents {
                 .collect();
         }
         self.sign_ins.accounts = self.account_ui.revision;
+        Task::batch(
+            worked
+                .into_iter()
+                .map(|card| cosmic::task::message(Message::AccountUi(Action::SignInWorked(card)))),
+        )
     }
 
     /// Opens a terminal running a provider's login, which keeps no
@@ -3008,20 +3044,7 @@ impl Cagents {
         // scope rebuild keeps it in the strip it was opened in.
         let session = fresh_terminal_session(launch);
         let terminal = session.id;
-        let task = self.insert_terminal_card(session, None);
-        let card = self
-            .durable
-            .cards
-            .iter()
-            .find(
-                |card| matches!(&card.kind, CardKind::Terminal(session) if session.id == terminal),
-            )
-            .map(|card| card.id);
-        if let Some(card) = card
-            && let Some(state) = self.card_state_mut(card)
-        {
-            state.title = title;
-        }
+        let task = self.insert_filed_terminal_card(session, None, None, Some(title));
         (task, terminal)
     }
 
@@ -3213,13 +3236,17 @@ impl Cagents {
         }
         let Some(homes) = self.account_ui.homes.clone() else {
             self.status = Some(TransientNotice::error(
-                "Accounts cannot be added: this system offers no data directory.",
+                Raised::Asked,
+                "Can't add accounts: Cagents found no folder on this computer to keep them in.",
             ));
             return Task::none();
         };
         if provider == Provider::Codex && !device {
             if self.codex_browser_busy() {
-                self.status = Some(TransientNotice::warning(account::login::BUSY));
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    account::login::BUSY,
+                ));
                 return Task::none();
             }
             self.account_ui.browser_preparing = true;
@@ -3241,10 +3268,10 @@ impl Cagents {
         let Some(homes) = self.account_ui.homes.clone() else {
             self.status = Some(
                 TransientNotice::error(
-                    "Accounts cannot be added: this system offers no data directory.",
+                    Raised::Asked,
+                    "Can't add accounts: Cagents found no folder on this computer to keep them in.",
                 )
-                .with_key(NoticeKey::SignIn(key))
-                .answering_request(),
+                .with_key(NoticeKey::SignIn(key)),
             );
             return Task::none();
         };
@@ -3354,14 +3381,14 @@ impl Cagents {
             Ok(ready) => ready,
             Err(error) => {
                 let notice = TransientNotice::failure(
+                    Raised::Asked,
                     format!(
                         "Couldn't add {} {} account. Try again.",
                         article(provider, false),
                         provider.label()
                     ),
                     error,
-                )
-                .answering_request();
+                );
                 self.account_home_failed(source, notice);
                 return Task::none();
             }
@@ -3379,10 +3406,13 @@ impl Cagents {
         let Some(launch) = launch else {
             self.account_home_failed(
                 source,
-                TransientNotice::error(format!(
-                    "{} could not be started to sign in.",
-                    probe::cli_name(provider)
-                )),
+                TransientNotice::error(
+                    Raised::Asked,
+                    format!(
+                        "{} could not be started to sign in.",
+                        probe::cli_name(provider)
+                    ),
+                ),
             );
             if source.is_some() {
                 return self.discard_cancelled_code_home(key, home);
@@ -3714,7 +3744,7 @@ impl Cagents {
                                 .map_err(|error| RequestError::Failed(error.to_string()))
                         }
                         _ => Err(RequestError::Failed(
-                            "The device did not verify its provider login".into(),
+                            "The device didn't confirm the sign-in.".into(),
                         )),
                     }
                 })
@@ -3748,7 +3778,7 @@ impl Cagents {
                 // The CLI can retain an identity after its credentials have
                 // expired. Keep the configured home pending and retry rather
                 // than register it or mistake this for a cancelled sign-in.
-                Outcome::Failed("The provider needs this account to sign in again".into())
+                Outcome::Failed("This account's sign-in expired. Sign in again.".into())
             }
             outcome => outcome,
         };
@@ -3782,7 +3812,7 @@ impl Cagents {
                 // would still claim cagents is trying, so it gives way to this.
                 if !login.recovered || self.notice_stands(NoticeKey::SignIn(key)) {
                     self.status = Some(
-                        TransientNotice::warning(format!(
+                        TransientNotice::warning(Raised::asked_if(!login.recovered), format!(
                             "{} could not say which account signed in. cagents will check again the next time it starts.",
                             probe::cli_name(login.provider)
                         ))
@@ -3893,7 +3923,9 @@ impl Cagents {
                 refusal.cause()
             )
         };
-        self.status = Some(TransientNotice::warning(notice).with_key(NoticeKey::SignIn(key)));
+        self.status = Some(
+            TransientNotice::warning(Raised::Background, notice).with_key(NoticeKey::SignIn(key)),
+        );
     }
 
     pub(super) fn login_settled(
@@ -3936,7 +3968,7 @@ impl Cagents {
                     login.next_check =
                         now_ms() + LOGIN_RETRY * Millis::from(login.discard_failures);
                     self.status = Some(
-                        TransientNotice::warning(format!(
+                        TransientNotice::warning(Raised::Background, format!(
                             "The unfinished {provider} sign-in could not be discarded yet. cagents will try again."
                         ))
                         .with_details(error.to_string())
@@ -3947,7 +3979,7 @@ impl Cagents {
                 if login.discard_cancelled_code {
                     login.phase = LoginPhase::DiscardFailed;
                     self.status = Some(
-                        TransientNotice::error(format!(
+                        TransientNotice::error(Raised::asked_if(!login.recovered), format!(
                             "The unfinished {provider} sign-in could not be discarded. Retry from Accounts."
                         ))
                         .with_details(error.to_string())
@@ -3964,7 +3996,7 @@ impl Cagents {
                 // Each retry replaces the warning before it, and the save that
                 // lands replaces it with the outcome.
                 self.status = Some(
-                    TransientNotice::warning(format!(
+                    TransientNotice::warning(Raised::Background, format!(
                         "The new {provider} account could not be saved yet. cagents will try again."
                     ))
                     .with_details(error.to_string())
@@ -4004,8 +4036,10 @@ impl Cagents {
                     added.push(' ');
                     added.push_str(ANTIGRAVITY_TELEMETRY_NOTE);
                 }
-                self.status =
-                    Some(TransientNotice::success(added).with_key(NoticeKey::SignIn(key)));
+                self.status = Some(
+                    TransientNotice::success(Raised::asked_if(!login.recovered), added)
+                        .with_key(NoticeKey::SignIn(key)),
+                );
                 self.close_settled_sign_in(login.provider, &login.home)
             }
             Ok(Settled::Duplicate { existing, registry }) => {
@@ -4018,8 +4052,11 @@ impl Cagents {
                     .map(|state| self.account_ui.display_name(state))
                     .unwrap_or_else(|| "an account you already have".into());
                 self.status = Some(
-                    TransientNotice::warning(format!("That login is already added as {name}."))
-                        .with_key(NoticeKey::SignIn(key)),
+                    TransientNotice::warning(
+                        Raised::asked_if(!login.recovered),
+                        format!("That login is already added as {name}."),
+                    )
+                    .with_key(NoticeKey::SignIn(key)),
                 );
                 self.close_settled_sign_in(login.provider, &login.home)
             }
@@ -4042,7 +4079,7 @@ impl Cagents {
                     format!("The new {provider} account could not be saved.")
                 };
                 self.status = Some(
-                    TransientNotice::error(message)
+                    TransientNotice::error(Raised::asked_if(!login.recovered), message)
                         .with_details(error.to_string())
                         .with_key(NoticeKey::SignIn(key)),
                 );
@@ -4095,12 +4132,7 @@ impl Cagents {
     /// leaves the choice to cagents: the provider has no default account and
     /// the pane's project chose none.
     pub(in crate::app) fn most_to_spare(&self, provider: Provider) -> Option<&forecast::NextUp> {
-        let registry = &self.account_ui.registry;
-        if !registry.automatic(provider)
-            || self.accounts_project().is_some_and(|(_, _, repository)| {
-                registry.project_choice(repository, provider).is_some()
-            })
-        {
+        if !self.account_ui.registry.automatic(provider) || self.project_decides(provider) {
             return None;
         }
         // The forecast is a tick old at most; an account archived or found
@@ -4115,57 +4147,115 @@ impl Cagents {
         })
     }
 
-    /// Which of `provider`'s accounts new work started from the pane's
-    /// project, or outside one, starts on, and whether the reader chose it
-    /// or cagents does. None where the project's own choice decides, which
-    /// the pane tags "This project".
-    pub(in crate::app) fn starts_new_work(&self, provider: Provider) -> Option<StartsNewWork> {
-        let registry = &self.account_ui.registry;
-        if registry.automatic(provider)
-            && self.accounts_project().is_some_and(|(_, _, repository)| {
-                registry.project_choice(repository, provider).is_some()
-            })
-        {
-            return None;
-        }
-        self.account_ui.starts_new_work(provider, now_ms())
+    /// Whether the pane's project chose an account of `provider` for its own
+    /// work, which then starts there whatever is chosen outside it.
+    pub(super) fn project_decides(&self, provider: Provider) -> bool {
+        self.accounts_project().is_some_and(|(_, _, repository)| {
+            self.account_ui
+                .registry
+                .project_choice(repository, provider)
+                .is_some()
+        })
     }
 
-    /// The account `provider` starts new work on outside a project.
+    /// Which of `provider`'s accounts new work started from the pane's
+    /// project, or outside one, starts on, and whether the reader chose it
+    /// or cagents does. Where the project's own choice decides, which the
+    /// pane tags "This project", only the reader's default is left to name.
+    pub(in crate::app) fn starts_new_work(&self, provider: Provider) -> Option<StartsNewWork> {
+        let starts = self.account_ui.starts_new_work(provider, now_ms())?;
+        if self.project_decides(provider) {
+            starts.default_only()
+        } else {
+            Some(starts)
+        }
+    }
+
+    /// The account `provider` starts new work on outside a project now.
     pub(in crate::app) fn default_account(&self, provider: Provider) -> Account {
         self.account_ui.new_work_account(provider, now_ms())
     }
 
-    /// Whether a new conversation of `provider` has more than one listed
-    /// account the daemon could route it to. OMP keeps its own logins.
-    pub(in crate::app) fn routes_new_chats(&self, provider: Provider) -> bool {
+    /// Whether a new conversation of `provider` launched as `recipe` has
+    /// another account the daemon could route it to while the one it shows is
+    /// out. OMP keeps its own logins.
+    pub(in crate::app) fn routes_new_chat(
+        &self,
+        provider: Provider,
+        recipe: &LaunchRecipe,
+    ) -> bool {
         provider != Provider::Omp
-            && self
-                .account_ui
-                .of(provider)
-                .filter(|state| self.account_ui.listed(state))
-                .nth(1)
-                .is_some()
+            && self.account_ui.another_account(
+                &self
+                    .chat_account(provider, recipe)
+                    .and_then(|shown| self.known_account(&shown))
+                    .unwrap_or_else(|| self.account_ui.chosen_account(provider)),
+            )
     }
 
-    pub(in crate::app) fn automatic_accounts_for_directory(
+    /// Whether no account of `provider` was chosen for the project that
+    /// holds `directory`.
+    pub(in crate::app) fn project_leaves_account(
         &self,
         provider: Provider,
         directory: &Path,
     ) -> bool {
-        self.account_ui.registry.automatic(provider)
-            && self
-                .project_for_directory(directory)
-                .is_none_or(|(_, _, repository)| {
-                    self.account_ui
-                        .registry
-                        .project_choice(repository, provider)
-                        .is_none()
+        self.project_for_directory(directory)
+            .is_none_or(|(_, _, repository)| {
+                self.account_ui
+                    .registry
+                    .project_choice(repository, provider)
+                    .is_none()
+            })
+    }
+
+    /// Whose choice keeps a conversation launched as `recipe` on its account
+    /// while that account is out, or None where it goes on under another.
+    pub(in crate::app) fn account_held_by(
+        &self,
+        provider: Provider,
+        recipe: &LaunchRecipe,
+    ) -> Option<HeldBy> {
+        let registry = &self.account_ui.registry;
+        let account = self
+            .running_account(provider, recipe)
+            .and_then(|choice| self.account_ui.account(&choice.id))
+            .map(|state| &state.account);
+        let recorded = Hold::recorded(recipe);
+        // Every composer drawn asks, so its project is looked for only
+        // where some project has an account of its own.
+        if registry.projects_choose(provider)
+            && let Some((_, _, repository)) = self
+                .project_for_directory(&recipe.working_directory)
+                .filter(|(_, _, repository)| {
+                    registry.project_choice(repository, provider).is_some()
                 })
+        {
+            return Some(
+                if account.is_some_and(|account| registry.is_project_default(repository, account)) {
+                    HeldBy::Project
+                } else if recorded == Some(Hold::Pinned) {
+                    HeldBy::Conversation
+                } else {
+                    HeldBy::ProjectElsewhere
+                },
+            );
+        }
+        match registry.hold(None, provider, account, recorded) {
+            Hold::Preferred => None,
+            Hold::Pinned => Some(HeldBy::Conversation),
+        }
+    }
+
+    /// Whether work on `current` has another listed account it could go to,
+    /// whatever that one has left.
+    pub(in crate::app) fn another_account(&self, current: &Account) -> bool {
+        self.account_ui.another_account(current)
     }
 
     /// Keep an account until the provider reports exhaustion. Alternatives
     /// need current successful quota evidence and a nonconflicting identity.
+    #[cfg(test)]
     pub(in crate::app) fn automatic_account(&self, current: &Account) -> Option<Account> {
         self.account_ui.automatic_alternate(current, now_ms())
     }
@@ -4174,8 +4264,31 @@ impl Cagents {
         self.account_ui.routing_blocked(current, now_ms())
     }
 
-    pub(in crate::app) fn available_routing_account(&self, current: &Account) -> Option<Account> {
-        self.account_ui.available_alternate(current, now_ms())
+    /// The account a conversation on `model` moves to from `current`.
+    pub(in crate::app) fn available_routing_account(
+        &self,
+        current: &Account,
+        model: Option<&str>,
+    ) -> Option<Account> {
+        self.account_ui
+            .available_alternate(current, model, now_ms())
+    }
+
+    /// Why a conversation on `model` can't leave `current`, once no account
+    /// was found for it.
+    pub(in crate::app) fn no_alternate_note(
+        &self,
+        current: &Account,
+        model: Option<&str>,
+    ) -> &'static str {
+        if model.is_some_and(|model| {
+            self.account_ui
+                .passed_over_for_model(current, model, now_ms())
+        }) {
+            account::routing::NO_ALTERNATE_LISTS_MODEL
+        } else {
+            account::routing::NO_ALTERNATE
+        }
     }
 
     pub(in crate::app) fn routing_account_available(&self, account: &Account) -> bool {
@@ -4203,19 +4316,12 @@ impl Cagents {
             .map(|state| state.account.clone())
     }
 
+    /// Changes which accounts are chosen, as a saved choice does.
     #[cfg(test)]
-    pub(in crate::app) fn set_provider_automatic_for_test(
-        &mut self,
-        provider: Provider,
-        automatic: bool,
-    ) {
-        if automatic {
-            self.account_ui.registry.set_automatic(provider);
-        } else {
-            self.account_ui
-                .registry
-                .set_default(&Account::system(provider));
-        }
+    pub(in crate::app) fn choose_accounts_for_test(&mut self, change: impl FnOnce(&mut Registry)) {
+        let mut registry = self.account_ui.registry.clone();
+        change(&mut registry);
+        self.account_ui.set_registry(registry);
     }
 
     /// While Send checks stale backups, prefer the first confirmed account in
@@ -4223,12 +4329,13 @@ impl Cagents {
     pub(in crate::app) fn routing_alternate_in_order(
         &self,
         current: &Account,
+        model: Option<&str>,
         remaining: &BTreeSet<AccountId>,
         confirmed_before_timeout: Option<&BTreeSet<AccountId>>,
     ) -> Option<(Account, bool)> {
         let now = now_ms();
         let mut earlier_pending = false;
-        for candidate in self.account_ui.alternate_accounts(current) {
+        for candidate in self.account_ui.alternates_offering(current, model, now) {
             if confirmed_before_timeout.is_none_or(|ids| ids.contains(&candidate.id))
                 && self.account_ui.usage_available_for_routing(candidate, now)
             {
@@ -4329,36 +4436,49 @@ impl Cagents {
             .and_then(|directory| self.project_for_directory(directory))
     }
 
+    /// The account `provider` starts new work in `directory` on now: its
+    /// project's own, whatever is left of it, or the one new work starts on
+    /// outside a project.
     pub(in crate::app) fn default_account_for_directory(
         &self,
         provider: Provider,
         directory: &Path,
     ) -> Account {
         match self.project_for_directory(directory) {
-            Some((_, _, repository)) => self.default_account_for_repository(provider, repository),
+            Some((_, _, repository)) => self
+                .project_account(provider, repository)
+                .unwrap_or_else(|| self.default_account(provider)),
             None => self.default_account(provider),
         }
     }
 
-    /// The account `provider` starts new work on in the project at
-    /// `repository`.
-    pub(in crate::app) fn default_account_for_repository(
+    /// The account to save with work that will start in the project at
+    /// `repository` later: the one chosen for it, by its project or as the
+    /// reader's default, even while it is out, or the one cagents would choose
+    /// now.
+    pub(in crate::app) fn lasting_account_for_repository(
         &self,
         provider: Provider,
         repository: &Path,
     ) -> Account {
-        let registry = &self.account_ui.registry;
-        let preferred =
-            registry.project_default_account(repository, provider, self.account_ui.homes.as_ref());
-        let preferred = self
-            .account_ui
-            .account(&preferred.id())
-            .map_or(preferred.clone(), |state| state.account.clone());
-        if registry.automatic(provider) && registry.project_choice(repository, provider).is_none() {
-            self.automatic_account(&preferred).unwrap_or(preferred)
-        } else {
-            preferred
-        }
+        self.project_account(provider, repository)
+            .unwrap_or_else(|| {
+                if self.account_ui.registry.automatic(provider) {
+                    self.default_account(provider)
+                } else {
+                    self.account_ui.chosen_account(provider)
+                }
+            })
+    }
+
+    /// The account the project at `repository` chose for `provider`.
+    fn project_account(&self, provider: Provider, repository: &Path) -> Option<Account> {
+        let account = self.account_ui.registry.fixed_account(
+            repository,
+            provider,
+            self.account_ui.homes.as_ref(),
+        )?;
+        Some(self.known_account(&account.id()).unwrap_or(account))
     }
 
     /// The account named `id`, if it is still known.
@@ -4458,6 +4578,7 @@ impl Cagents {
         if !choosable && gauge.is_none() {
             return None;
         }
+        let held = self.account_held_by(provider, recipe);
         Some(ChatAccounts {
             current: current.map_or("Other home", |current| current.label.as_str()),
             gauge,
@@ -4466,6 +4587,10 @@ impl Cagents {
                 accounts: &offered.accounts,
                 current: running,
             },
+            held,
+            rerouted: current
+                .filter(|_| held.is_none())
+                .and_then(|current| self.starts_new_work(provider)?.rerouted(&current.id)),
         })
     }
 

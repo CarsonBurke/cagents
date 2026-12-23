@@ -1,15 +1,15 @@
 //! A pane's inspector as vertical, collapsible sections.
 //!
-//! A chat pane's conversation is its inspector's subject, so it leads with
-//! what that conversation produced: its Work, each pull request it worked on
-//! and each worktree it edited. Then what it runs and what it will do next:
-//! its Agents, the subagents it started, and what is Scheduled to run it
-//! again by itself. Then the pull requests it only Mentioned.
-//! Beneath them, one switch shows the changes or files of the work chosen
-//! there, and its header names that work, so the changes shown never belong
-//! to a worktree the reader has to guess at. An editor pane adds what its
-//! language server found. Each section says how much it holds in its header,
-//! so a collapsed one still reads at a glance.
+//! A chat pane's conversation is its inspector's subject. One switch shows
+//! the changes or files of the worktree its work is in, and that section's
+//! header names the branch, so the changes shown never belong to a worktree
+//! the reader has to guess at. Beneath it is what the conversation produced:
+//! its Work, each pull request it worked on and each worktree it edited. Then
+//! what it runs and what it will do next: its Agents, the subagents it
+//! started, and what is Scheduled to run it again by itself. Then the pull
+//! requests it only Mentioned. An editor pane adds what its language server
+//! found. Each section says how much it holds in its
+//! header, so a collapsed one still reads at a glance.
 //!
 //! Which sections are expanded is the window's, so every pane's inspector
 //! folds the same way.
@@ -79,7 +79,23 @@ impl WorkspaceView {
 
 impl Section {
     /// Every section, in the order they stack until the reader moves one.
+    /// The workspace is a summary of two lines until it is unfolded and the
+    /// lists of a chat's work have no limit, so it comes before them: the
+    /// changes to commit are never beneath every pull request of a long chat.
     pub const ALL: [Self; 8] = [
+        Self::Environment,
+        Self::Workspace,
+        Self::Work,
+        Self::Agents,
+        Self::Scheduled,
+        Self::Mentioned,
+        Self::Problems,
+        Self::Locations,
+    ];
+
+    /// The order [`Self::ALL`] was while a worktree's changes sat beneath its
+    /// row in Work. See [`Order::CHANGES_LEAD`].
+    const FORMER_DEFAULT: [Self; 8] = [
         Self::Environment,
         Self::Work,
         Self::Agents,
@@ -120,6 +136,13 @@ impl Default for Order {
 }
 
 impl Order {
+    /// Saved after the sections' names since [`Section::Workspace`] comes
+    /// before [`Section::Work`] by default. A window saves its order whether
+    /// or not the reader moved anything, so one without this that is
+    /// [`Section::FORMER_DEFAULT`] was never arranged, and one with it was.
+    /// A build that doesn't know the name skips it, as it does any other.
+    const CHANGES_LEAD: &'static str = "ChangesLead";
+
     fn rank(&self, section: Section) -> usize {
         self.0
             .iter()
@@ -194,14 +217,25 @@ fn lead_with_environment(order: &mut [Section]) {
 
 impl serde::Serialize for Order {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(|section| section.saved_name()))
+        serializer.collect_seq(
+            self.0
+                .iter()
+                .map(|section| section.saved_name())
+                .chain([Self::CHANGES_LEAD]),
+        )
     }
 }
 
 impl<'de> serde::Deserialize<'de> for Order {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let names = Vec::<String>::deserialize(deserializer)?;
-        Ok(Self::from_names(names.iter().map(String::as_str)))
+        let order = Self::from_names(names.iter().map(String::as_str));
+        let arranged = names.iter().any(|name| name == Self::CHANGES_LEAD);
+        Ok(if order.0 == Section::FORMER_DEFAULT && !arranged {
+            Self::default()
+        } else {
+            order
+        })
     }
 }
 
@@ -242,9 +276,9 @@ pub struct Sections {
 }
 
 impl Default for Sections {
-    /// What the conversation did leads, expanded, then a line or two
-    /// summing up its worktree's changes. The file list is a click away
-    /// rather than a tall tree beneath it.
+    /// A line or two summing up the worktree's changes, then what the
+    /// conversation did, expanded. The file list is a click away rather than
+    /// a tall tree above it.
     fn default() -> Self {
         Self {
             environment: false,
@@ -334,7 +368,17 @@ pub enum Action {
     /// its pane follows no conversation; see
     /// [`Cagents::workspace_folds_in_pane`].
     ToggleInPane(CardId),
+    /// Show `card`'s uncommitted changes and put the keyboard in the commit
+    /// box above them.
+    Commit(CardId),
+    /// `card`'s commit box is to take the keyboard, now or as soon as its
+    /// changes are read; see [`Cagents::commit_box_due`].
+    FocusCommitBox(CardId),
 }
+
+/// How long a commit box still takes the keyboard once its changes are
+/// read. Later than that the reader has gone on with something else.
+const COMMIT_BOX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The space between an expanded section and the header after it, in place
 /// of a rule. With the list's own padding above it and the header's below,
@@ -386,16 +430,31 @@ pub(super) fn section_chevron_id(card: CardId, section: Section) -> widget::Id {
     card_control_id(card, &format!("inspector.chevron.{section:?}"))
 }
 
+/// The room a section header's title keeps from the header's controls, its
+/// button's inset included.
+const HEADER_TITLE_ROOM: f32 = 76.0;
+
+/// The narrowest inspector whose Environment header names the device beside
+/// the quick actions. A narrower one shows only its icon.
+const NAMED_DEVICE_WIDTH: f32 = 256.0;
+
+/// How many controls fit beside the title of a section's header in an
+/// inspector `width` wide, the disclosure chevron included.
+fn header_slots(width: f32) -> usize {
+    let row = width - 2.0 * (super::pane_inspector::CARD_GAP + design::list::GUTTER);
+    let slots = (row - HEADER_TITLE_ROOM) / (design::DENSE_ROW_HEIGHT + space::XXS);
+    slots.max(1.0) as usize
+}
+
 impl Cagents {
     /// Whether `card`'s workspace section folds in its pane alone: the pane
     /// follows no conversation's pull requests or worktrees, as a terminal
-    /// or editor doesn't. The window's fold, which a chat's changes beneath
-    /// its work set, doesn't apply to it then: it opens unless folded in
-    /// this pane, so an editor or terminal shows its files and changes at
-    /// once, even beside an editor's Problems or Locations, whose folds stay
-    /// the window's. This depends on the pane and the settings, never on
-    /// what has loaded, so the section does not fold away when a list
-    /// arrives.
+    /// or editor doesn't. The window's fold, which the chats' inspectors
+    /// share, doesn't apply to it then: it opens unless folded in this pane,
+    /// so an editor or terminal shows its files and changes at once, even
+    /// beside an editor's Problems or Locations, whose folds stay the
+    /// window's. This depends on the pane and the settings, never on what
+    /// has loaded, so the section does not fold away when a list arrives.
     fn workspace_folds_in_pane(&self, card: CardId) -> bool {
         !self.tracks_work(card) && !self.tracks_mentions(card)
     }
@@ -600,6 +659,22 @@ impl Cagents {
                     save_settings = false;
                 }
             }
+            Action::Commit(card) => {
+                if !self.pane_can_commit(card) {
+                    return Task::none();
+                }
+                self.pane_inspectors
+                    .set_workspace_view(card, WorkspaceView::SourceControl);
+                self.context_sections.changes_shown = true;
+                let reveal = self.reveal_context_section(card, Section::Workspace);
+                // Asked for apart, so it follows whatever gives the pane
+                // the keyboard as the palette closes.
+                return Task::batch([
+                    reveal,
+                    cosmic::task::message(Message::ContextSection(Action::FocusCommitBox(card))),
+                ]);
+            }
+            Action::FocusCommitBox(card) => return self.focus_commit_box(card),
         }
         let save = if save_settings {
             self.save_settings_task(false)
@@ -621,6 +696,99 @@ impl Cagents {
             Task::none()
         };
         Task::batch([save, reload, secondary])
+    }
+
+    /// The worktree `card`'s inspector can commit in: one this window lists
+    /// and reads, rather than a plain folder.
+    fn commit_worktree(&self, card: CardId) -> Option<ActiveWorktreeKey> {
+        if !self.pane_has_inspector(card) {
+            return None;
+        }
+        self.pane_worktree_key(card, &self.work_summary(card).scope)
+            .filter(|key| !self.folder_scope(key))
+    }
+
+    /// Whether `card` has a commit box to go to.
+    pub(super) fn pane_can_commit(&self, card: CardId) -> bool {
+        self.commit_worktree(card).is_some()
+    }
+
+    /// Puts the keyboard in `card`'s commit box, or, while its changes are
+    /// still being read, waits for them. With nothing to commit there is no
+    /// box, and the empty list says so.
+    fn focus_commit_box(&mut self, card: CardId) -> Task<Message> {
+        self.input_focus.commit_box = None;
+        if self.workspace.focused() != Some(card) || !self.pane_inspectors.is_open(card) {
+            return Task::none();
+        }
+        let Some(key) = self.commit_worktree(card) else {
+            return Task::none();
+        };
+        let read = self
+            .source_control_model(&key)
+            .map(|source| &source.data_state);
+        match read {
+            Some(sidebar::SidebarDataState::Ready) => {
+                let tab = if self.sidebar_state.changes_tab() == sidebar::ChangesTab::Changes {
+                    Task::none()
+                } else {
+                    self.dispatch(Message::InspectorSidebar(
+                        card,
+                        SidebarAction::SetChangesTab {
+                            key: key.clone(),
+                            tab: sidebar::ChangesTab::Changes,
+                        },
+                    ))
+                };
+                // Asked of a box that isn't drawn, the keyboard would leave
+                // the pane for nowhere.
+                if !self
+                    .source_control_model(&key)
+                    .is_some_and(|source| sidebar::offers_commit(&self.sidebar_state, source))
+                {
+                    return tab;
+                }
+                let field =
+                    sidebar::commit_message_focus_id_for(sidebar::PanelScope::Pane(card), &key);
+                Task::batch([
+                    tab,
+                    crate::ui_controls::focus_and_reveal(
+                        field,
+                        super::pane_inspector::card_sections_id(card),
+                    )
+                    .map(cosmic::Action::App),
+                ])
+            }
+            Some(sidebar::SidebarDataState::Error(_)) => Task::none(),
+            Some(sidebar::SidebarDataState::Loading) | None => {
+                self.input_focus.commit_box = Some((card, Instant::now()));
+                Task::none()
+            }
+        }
+    }
+
+    /// Once the changes a commit box waits on are read, what gives it the
+    /// keyboard. One that waited too long, or whose reader went on typing or
+    /// pressing elsewhere, waits no more.
+    pub(super) fn commit_box_due(&mut self) -> Option<Task<Message>> {
+        let (card, since) = self.input_focus.commit_box?;
+        if self.workspace.focused() != Some(card)
+            || since.elapsed() > COMMIT_BOX_WAIT
+            // Whoever has pressed something since is busy where they are.
+            || self.input_focus.input_trace.pressed_since(since)
+        {
+            self.input_focus.commit_box = None;
+            return None;
+        }
+        let key = self.commit_worktree(card)?;
+        let read = self.source_control_model(&key)?;
+        if matches!(read.data_state, sidebar::SidebarDataState::Loading) {
+            return None;
+        }
+        self.input_focus.commit_box = None;
+        Some(cosmic::task::message(Message::ContextSection(
+            Action::FocusCommitBox(card),
+        )))
     }
 
     /// Expands `section` and opens `card`'s inspector, for a command that
@@ -677,31 +845,15 @@ impl Cagents {
         let work = self.work_summary(card);
         let work_shown = self.work_shown(card, &work);
         let mentions_shown = self.mentions_shown(card, &work);
-        // A chat's changes and files go beneath the row of the work they
-        // are, rather than in a section of their own repeating it, while
-        // an expanded list draws that row.
-        let beneath = |section, shown, mentions| {
-            shown
-                && self.context_sections.is_open(section)
-                && self.chat_card(card)
-                && self.lists_shown_work(card, &work, mentions)
-        };
-        let (mut in_work, mut in_mentions) = (None, None);
-        if beneath(Section::Work, work_shown, false) {
-            in_work = Some(self.inline_workspace(card, &work));
-        } else if beneath(Section::Mentioned, mentions_shown, true) {
-            in_mentions = Some(self.inline_workspace(card, &work));
-        } else {
-            panes.push(self.workspace_pane(card, work.scope.clone(), false));
-        }
         if work_shown {
-            panes.push(self.work_pane(card, &work, in_work));
+            panes.push(self.work_pane(card, work.count));
         }
         panes.extend(self.agents_pane(card));
         panes.extend(self.scheduled_pane(card));
         if mentions_shown {
-            panes.push(self.mentioned_pane(card, &work, in_mentions));
+            panes.push(self.mentioned_pane(card, work.mentioned));
         }
+        panes.push(self.workspace_pane(card, work.scope));
         panes.extend(self.language_server_panes(card));
         let order = &self.context_sections.order;
         panes.sort_by_key(|pane| order.rank(pane.section));
@@ -733,21 +885,33 @@ impl Cagents {
             .filter(|pane| pane.section != Section::Environment)
             .nth(1)
             .is_some();
-        // Watch every non-Environment section whose chevron is currently
-        // rendered (Workspace always renders either standalone or inline inside
-        // Work/Mentioned) so focus transfers to its chevron when its grip
-        // disappears without attempting to focus a vanished section's chevron.
+        // A header short of room does without its grip: the section moves
+        // again once the inspector is wider. The workspace's switch is one
+        // control that takes the place of two.
+        let slots = header_slots(self.pane_inspector_width(card));
+        let grips: Vec<Section> = panes
+            .iter()
+            .filter(|pane| {
+                let controls = pane.controls.len()
+                    + if pane.revealed.is_some() { 2 } else { 0 }
+                    + usize::from(pane.section == Section::Workspace);
+                movable && pane.section != Section::Environment && controls + 2 <= slots
+            })
+            .map(|pane| pane.section)
+            .collect();
+        // Watch every section drawn beneath Environment, so focus transfers
+        // to its chevron when its grip disappears without attempting to focus
+        // a vanished section's chevron.
         let grip_fallbacks = Section::ALL
             .into_iter()
             .filter(|&section| {
-                section != Section::Environment
-                    && (section == Section::Workspace
-                        || panes.iter().any(|pane| pane.section == section))
+                section != Section::Environment && panes.iter().any(|pane| pane.section == section)
             })
             .map(|section| {
-                let present = movable && panes.iter().any(|pane| pane.section == section);
                 (
-                    present.then(|| section_grip_id(card, section)),
+                    grips
+                        .contains(&section)
+                        .then(|| section_grip_id(card, section)),
                     section_chevron_id(card, section),
                 )
             })
@@ -783,8 +947,7 @@ impl Cagents {
                     controls,
                     revealed,
                     open,
-                    movable,
-                    false,
+                    grips.contains(&section),
                 )
             };
             let mut block = widget::column::with_capacity(2)
@@ -813,10 +976,11 @@ impl Cagents {
         // sections that scroll, and none moves above it.
         let header = (blocks.first().map(|(section, _)| *section) == Some(Section::Environment))
             .then(|| blocks.remove(0).1);
+        let modal_free = !self.modal_is_open();
         let sections = crate::section_reorder::scrolled(
             header,
             blocks,
-            !self.modal_is_open(),
+            modal_free,
             move |section, before| {
                 Message::ContextSection(Action::Move {
                     card,
@@ -827,19 +991,22 @@ impl Cagents {
             // Arrow keys move between the card's rows, across its sections,
             // revealing a row through the scrollable.
             |sections| {
-                crate::interaction::overflow_fade_y(
-                    widget::scrollable(
-                        widget::container(sections)
-                            .padding(Padding::ZERO.bottom(space::XS))
-                            .width(Length::Fill),
-                    )
-                    .id(super::pane_inspector::card_sections_id(card))
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .width(Length::Fill)
-                    .height(Length::Shrink),
-                    design::base,
+                crate::interaction::retain_row_focus(
+                    crate::interaction::overflow_fade_y(
+                        widget::scrollable(
+                            widget::container(sections)
+                                .padding(Padding::ZERO.bottom(space::XS))
+                                .width(Length::Fill),
+                        )
+                        .id(super::pane_inspector::card_sections_id(card))
+                        .direction(iced::widget::scrollable::Direction::Vertical(
+                            design::scrollbar(),
+                        ))
+                        .width(Length::Fill)
+                        .height(Length::Shrink),
+                        design::base,
+                    ),
+                    modal_free,
                 )
             },
         );
@@ -894,14 +1061,21 @@ impl Cagents {
             "{device}, environment, {}",
             if open { "expanded" } else { "collapsed" }
         );
-        let label: Element<'a, Message> = widget::row::with_children(vec![
-            crate::ui_controls::passive_icon(Icon::Display.handle(), design::COMPACT_ICON_SIZE),
-            crate::ui_controls::FadeText::heading(device).into(),
+        let mut lead: Vec<Element<'a, Message>> = Vec::with_capacity(2);
+        lead.push(crate::ui_controls::passive_icon(
+            Icon::Display.handle(),
+            design::COMPACT_ICON_SIZE,
+        ));
+        if self.pane_inspector_width(card) >= NAMED_DEVICE_WIDTH {
+            lead.push(crate::ui_controls::FadeText::heading(device).into());
+        }
+        let label = crate::ui_controls::trailing(
+            widget::row::with_children(lead)
+                .spacing(space::XS)
+                .align_y(Alignment::Center),
             crate::ui_controls::passive_icon(chevron.handle(), design::COMPACT_ICON_SIZE),
-        ])
-        .spacing(space::XS)
-        .align_y(Alignment::Center)
-        .into();
+            space::XS,
+        );
         let disclosure = widget::button::custom(widget::container(label).center_y(Length::Fill))
             .name(name)
             .id(section_header_id(card, Section::Environment))
@@ -941,71 +1115,6 @@ impl Cagents {
         .into()
     }
 
-    /// `pane`, the workspace section, drawn beneath the row of the work
-    /// it shows the changes and files of: its header, without the work's
-    /// name the row already gives or a grip, since it moves with the row,
-    /// then, while expanded, its body.
-    fn inline_workspace<'a>(
-        &'a self,
-        card: CardId,
-        work: &pull_request_ui::WorkSummary,
-    ) -> Element<'a, Message> {
-        let Pane {
-            section,
-            title,
-            tip,
-            spoken,
-            count,
-            description,
-            controls,
-            body,
-            ..
-        } = self.workspace_pane(card, work.scope.clone(), true);
-        let open = body.is_some();
-        // The row above names the branch a chat's changes are titled with;
-        // here they are titled with what they are.
-        let (title, spoken) = if tip.is_some() {
-            let view = self.workspace_view();
-            (
-                Cow::Borrowed(view.label()),
-                spoken.or_else(|| Some(title.into_owned())),
-            )
-        } else {
-            (title, spoken)
-        };
-        let header = self.section_header_in(
-            card,
-            section,
-            title,
-            tip,
-            spoken,
-            count,
-            None,
-            description,
-            controls,
-            None,
-            open,
-            false,
-            true,
-        );
-        let mut column = widget::column::with_capacity(2)
-            .push(header)
-            .width(Length::Fill);
-        if let Some(body) = body {
-            column = column.push(body);
-        }
-        // Starting on the row's label column sets it beneath that row, apart
-        // from the section headers on the list's edge.
-        widget::container(column)
-            .padding(
-                Padding::ZERO
-                    .left(design::list::TEXT_INDENT)
-                    .bottom(space::XS),
-            )
-            .width(Length::Fill)
-            .into()
-    }
-
     /// A section's header, as the inspector card draws it.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -1035,13 +1144,10 @@ impl Cagents {
             None,
             open,
             true,
-            false,
         )
     }
 
-    /// A section's header, or, `inline`, the header of the workspace
-    /// section drawn within the Work list, which has no grip and keeps to
-    /// the list's gutter.
+    /// A section's header, with a grip when the section is `movable`.
     #[allow(clippy::too_many_arguments)]
     fn section_header_in<'a>(
         &self,
@@ -1057,7 +1163,6 @@ impl Cagents {
         revealed: Option<Element<'a, Message>>,
         open: bool,
         movable: bool,
-        inline: bool,
     ) -> Element<'a, Message> {
         // Every section keeps its disclosure, expanded or not. A workspace
         // section in a pane that follows no conversation folds in that pane
@@ -1068,16 +1173,23 @@ impl Cagents {
             if open { "expanded" } else { "collapsed" }
         );
         let mut label: Vec<Element<'a, Message>> = Vec::with_capacity(4);
-        let heading = design::section_heading(title).wrapping(iced::widget::text::Wrapping::None);
-        label.push(match tip {
+        let heading = crate::ui_controls::FadeText::section_heading(title);
+        let heading: Element<'a, Message> = match tip {
             Some(tip) => crate::interaction::tooltip(heading, tip),
             None => heading.into(),
+        };
+        label.push(match count {
+            Some((count, tone)) => {
+                name.push_str(", ");
+                name.push_str(description.as_deref().unwrap_or(&count));
+                crate::ui_controls::trailing(
+                    heading,
+                    crate::ui_controls::count_badge(count, tone),
+                    space::XS,
+                )
+            }
+            None => heading,
         });
-        if let Some((count, tone)) = count {
-            name.push_str(", ");
-            name.push_str(description.as_deref().unwrap_or(&count));
-            label.push(crate::ui_controls::count_badge(count, tone));
-        }
         let has_scope = scope.is_some();
         if let Some((icon, scope)) = scope {
             name.push_str(", for ");
@@ -1085,7 +1197,9 @@ impl Cagents {
             label.push(
                 widget::row::with_children(vec![
                     crate::ui_controls::passive_icon(icon, design::COMPACT_ICON_SIZE),
-                    crate::ui_controls::FadeText::caption(scope).into(),
+                    crate::ui_controls::FadeText::caption(scope)
+                        .least(24.0)
+                        .into(),
                 ])
                 .spacing(space::XXS)
                 .align_y(Alignment::Center)
@@ -1137,7 +1251,7 @@ impl Cagents {
         // The grip names the section, not the branch a workspace's title
         // adds, and leads the hover cluster. A section with no other beneath
         // Environment to move past has none.
-        if movable && !inline {
+        if movable {
             let named = match section {
                 Section::Workspace => self.workspace_view_for(card).label(),
                 _ => &spoken,
@@ -1179,7 +1293,7 @@ impl Cagents {
                     .align_y(Alignment::Center)
                     .width(Length::Fill),
             )
-            .padding([space::XXS, if inline { 0.0 } else { design::list::GUTTER }])
+            .padding([space::XXS, design::list::GUTTER])
             .width(Length::Fill),
             &region,
         )
@@ -1210,9 +1324,15 @@ impl Cagents {
     /// checkout is, the folder's path, and the branch with its upstream.
     fn environment_section(&self, card: CardId, elsewhere: bool) -> Element<'_, Message> {
         let place = self.pane_place(card);
+        // What ends a row is secondary to its name.
+        let trailing_room = (self.pane_inspector_width(card) * 0.4).min(160.0);
         let remote = elsewhere || crate::device::is_remote();
         let mut rows: Vec<Element<'_, Message>> = Vec::with_capacity(3);
+        // A tooltip says in full what a narrow inspector cuts short.
         let detail = |icon: Icon, text: String, trailing: Option<String>| -> Element<'_, Message> {
+            let whole = trailing
+                .as_ref()
+                .map_or_else(|| text.clone(), |trailing| format!("{text} · {trailing}"));
             let mut row: Vec<Element<'_, Message>> = vec![
                 widget::container(crate::ui_controls::passive_icon(
                     icon.handle(),
@@ -1230,15 +1350,15 @@ impl Cagents {
                         crate::ui_controls::FadeText::caption(trailing)
                             .class(cosmic::theme::Text::Custom(design::muted_text)),
                     )
-                    .max_width(160.0)
+                    .max_width(trailing_room)
                     .into(),
                 );
             }
-            widget::row::with_children(row)
+            let row = widget::row::with_children(row)
                 .spacing(design::list::GAP)
                 .align_y(Alignment::Center)
-                .height(design::DENSE_ROW_HEIGHT)
-                .into()
+                .height(design::DENSE_ROW_HEIGHT);
+            crate::interaction::tooltip(row, whole)
         };
         match place.project {
             Some(project) => {
@@ -1247,15 +1367,13 @@ impl Cagents {
                     project,
                     Some(if remote { "Remote" } else { "Local" }.to_owned()),
                 ));
-                rows.push(
-                    widget::container(
-                        crate::ui_controls::FadeText::caption(place.path)
-                            .class(cosmic::theme::Text::Custom(design::muted_text)),
-                    )
-                    .padding(Padding::ZERO.left(design::list::ICON + design::list::GAP))
-                    .width(Length::Fill)
-                    .into(),
-                );
+                let path = widget::container(
+                    crate::ui_controls::FadeText::caption(place.path.clone())
+                        .class(cosmic::theme::Text::Custom(design::muted_text)),
+                )
+                .padding(Padding::ZERO.left(design::list::ICON + design::list::GAP))
+                .width(Length::Fill);
+                rows.push(crate::interaction::tooltip(path, place.path));
             }
             None => rows.push(detail(Icon::Folder, place.label, None)),
         }
@@ -1277,25 +1395,19 @@ impl Cagents {
 
     /// `card`'s Work section, which [`Self::work_shown`] includes only once
     /// its conversation's list holds work.
-    fn work_pane<'a>(
-        &'a self,
-        card: CardId,
-        work: &pull_request_ui::WorkSummary,
-        inline: Option<Element<'a, Message>>,
-    ) -> Pane<'a> {
+    fn work_pane(&self, card: CardId, count: usize) -> Pane<'_> {
         let open = self.context_sections.is_open(Section::Work);
-        let count = work.count;
         Pane {
             section: Section::Work,
             title: "Work".into(),
             tip: None,
             spoken: None,
-            count: (count > 0).then(|| (count.to_string(), CountTone::Neutral)),
+            count: Some((count.to_string(), CountTone::Neutral)),
             scope: None,
             description: None,
             controls: Vec::new(),
             revealed: Some(self.work_header_controls(card)),
-            body: open.then(|| self.work_section(card, work, inline)),
+            body: open.then(|| self.work_list(card, false)),
         }
     }
 
@@ -1432,14 +1544,8 @@ impl Cagents {
 
     /// `card`'s Mentioned section, which [`Self::mentions_shown`] includes
     /// only once its conversation names pull requests.
-    fn mentioned_pane<'a>(
-        &'a self,
-        card: CardId,
-        work: &pull_request_ui::WorkSummary,
-        inline: Option<Element<'a, Message>>,
-    ) -> Pane<'a> {
+    fn mentioned_pane(&self, card: CardId, count: usize) -> Pane<'_> {
         let open = self.context_sections.is_open(Section::Mentioned);
-        let count = work.mentioned;
         Pane {
             section: Section::Mentioned,
             title: "Mentioned".into(),
@@ -1453,7 +1559,7 @@ impl Cagents {
             )),
             controls: Vec::new(),
             revealed: None,
-            body: open.then(|| self.mentioned_section(card, work, inline)),
+            body: open.then(|| self.work_list(card, true)),
         }
     }
 
@@ -1477,21 +1583,12 @@ impl Cagents {
                         .or_else(|| self.sidebar_state.active_worktree().cloned()),
                 }
             }
-            pull_request_ui::WorkScope::Elsewhere { .. }
-            | pull_request_ui::WorkScope::Unlisted { .. }
-            | pull_request_ui::WorkScope::Removed(_) => None,
+            pull_request_ui::WorkScope::Removed(_) => None,
         }
     }
 
-    /// `card`'s workspace section, showing `scope`'s changes or files,
-    /// drawn `inline` beneath a row of the Work list, which is already
-    /// inset by the card's gutter.
-    fn workspace_pane(
-        &self,
-        card: CardId,
-        scope: pull_request_ui::WorkScope,
-        inline: bool,
-    ) -> Pane<'_> {
+    /// `card`'s workspace section, showing `scope`'s changes or files.
+    fn workspace_pane(&self, card: CardId, scope: pull_request_ui::WorkScope) -> Pane<'_> {
         let open = self.workspace_open(card);
         let key = self.pane_worktree_key(card, &scope);
         let source = key
@@ -1513,11 +1610,8 @@ impl Cagents {
                 .workspace_view(card)
                 .unwrap_or(self.context_sections.workspace_view)
         };
-        // Work this window cannot read has no changes to count.
-        let readable = matches!(
-            scope,
-            pull_request_ui::WorkScope::Focus | pull_request_ui::WorkScope::Worktree { .. }
-        );
+        // A worktree out of reach has no changes to count.
+        let readable = !matches!(scope, pull_request_ui::WorkScope::Removed(_));
         let indicators = (git && readable).then(|| {
             if let Some(key) = key.as_ref() {
                 self.worktree_indicators_for(key)
@@ -1540,27 +1634,34 @@ impl Cagents {
             ),
             _ => (None, None),
         };
+        let switch_to = |choice: WorkspaceView| {
+            crate::ui_controls::icon_button(
+                choice.icon(),
+                format!("Show {}", choice.label().to_lowercase()),
+            )
+            .dense()
+            .on_press_maybe((!self.modal_is_open()).then_some(Message::ContextSection(
+                Action::ShowIn { card, view: choice },
+            )))
+        };
         // One view is not a choice: a plain folder draws no switch.
-        let controls = if git {
-            vec![crate::ui_controls::segmented_controls(
-                [WorkspaceView::SourceControl, WorkspaceView::Files]
-                    .into_iter()
-                    .map(|choice| {
-                        crate::ui_controls::icon_button(
-                            choice.icon(),
-                            format!("Show {}", choice.label().to_lowercase()),
-                        )
-                        .dense()
-                        .selected(open && view == choice)
-                        .on_press_maybe((!self.modal_is_open()).then_some(Message::ContextSection(
-                            Action::ShowIn { card, view: choice },
-                        )))
-                        .into()
-                    })
-                    .collect(),
-            )]
-        } else {
-            Vec::new()
+        let switch = |whole: bool| -> Option<Element<'_, Message>> {
+            let views = [WorkspaceView::SourceControl, WorkspaceView::Files];
+            git.then(|| {
+                if whole {
+                    crate::ui_controls::segmented_controls(
+                        views
+                            .into_iter()
+                            .map(|choice| switch_to(choice).selected(open && view == choice).into())
+                            .collect(),
+                    )
+                } else {
+                    // Short of room, the title says which view this is and
+                    // the switch offers the other.
+                    let [changes, files] = views;
+                    switch_to(if view == changes { files } else { changes }).into()
+                }
+            })
         };
         // Every open inspector shows its own worktree's changes and files
         // directly, sharing source-control state across panes on the same
@@ -1569,7 +1670,8 @@ impl Cagents {
         let mut title: Cow<'_, str> = view.label().into();
         let mut tip = None;
         let mut spoken = None;
-        let mut controls = controls;
+        let mut controls: Vec<Element<'_, Message>> = Vec::new();
+        let mut whole_switch = true;
         let mut body = None;
         let (mut count, mut description) = (count, description);
         // A chat's changes lead with a summary; an editor pane, where the
@@ -1584,8 +1686,25 @@ impl Cagents {
         let panel = shows_panel.then(|| self.workspace_panel_for(card, view, source, listed));
         if let Some(panel) = panel {
             if let Some((branch, about)) = panel.title {
-                spoken = Some(format!("{title}, {branch}"));
-                title = branch.into();
+                // Work names a pull request by its title and number, so the
+                // number is what says which of its rows this belongs to. It
+                // leads, to outlast the branch in a narrow inspector.
+                let number = key.as_ref().and_then(|key| {
+                    self.pull_request_inspector
+                        .pull_request_on(card, &branch, |path| {
+                            self.sidebar_model.worktree_at(path).as_ref() == Some(key)
+                        })
+                });
+                (title, spoken) = match number {
+                    Some(number) => (
+                        format!("#{number} · {branch}").into(),
+                        Some(format!("{title}, #{number}, {branch}")),
+                    ),
+                    None => {
+                        let spoken = format!("{title}, {branch}");
+                        (branch.into(), Some(spoken))
+                    }
+                };
                 tip = Some(about);
                 // The Uncommitted pill beneath counts the changes.
                 (count, description) = (None, None);
@@ -1603,22 +1722,36 @@ impl Cagents {
                 ));
             }
             let map_action = move |action| Message::InspectorSidebar(card, action);
+            let mut copy_branch = panel.copy_branch;
+            let mut arrange = if listed { panel.controls } else { Vec::new() };
+            // Beside the chevron. A header short of room gives up copying the
+            // branch, then half its switch, then how the list is arranged;
+            // what acts on the branch stays.
+            let mut wanted = 1
+                + leading.len()
+                + usize::from(copy_branch.is_some())
+                + usize::from(panel.upload.is_some())
+                + arrange.len()
+                + if git { 2 } else { 0 };
+            let slots = header_slots(self.pane_inspector_width(card));
+            if wanted > slots && copy_branch.take().is_some() {
+                wanted -= 1;
+            }
+            if wanted > slots && git {
+                whole_switch = false;
+                wanted -= 1;
+            }
+            if wanted > slots {
+                arrange.clear();
+            }
             leading.extend(
-                panel
-                    .copy_branch
+                copy_branch
                     .into_iter()
+                    .chain(panel.download)
                     .chain(panel.upload)
+                    .chain(arrange)
                     .map(move |control| control.map(map_action)),
             );
-            if listed {
-                leading.extend(
-                    panel
-                        .controls
-                        .into_iter()
-                        .map(move |control| control.map(map_action)),
-                );
-            }
-            leading.append(&mut controls);
             controls = leading;
             // A failed push or a refused read is said even while the list
             // is folded away. Each part keeps its place in the column, so the
@@ -1650,11 +1783,12 @@ impl Cagents {
             // and highlights line up with them.
             body = Some(
                 widget::container(inner)
-                    .padding([0.0, if inline { 0.0 } else { design::list::GUTTER }])
+                    .padding([0.0, design::list::GUTTER])
                     .width(Length::Fill)
                     .into(),
             );
         }
+        controls.extend(switch(whole_switch));
         // The header names the work only where the branch beneath does not.
         // A remote device's panels show the device, not this work.
         let header = (tip.is_none() && !crate::device::is_remote())
@@ -1667,13 +1801,6 @@ impl Cagents {
         let body = match body {
             Some(body) => Some(body),
             None => open.then(|| match scope {
-                pull_request_ui::WorkScope::Elsewhere {
-                    repository,
-                    number,
-                    url,
-                    ..
-                } => self.elsewhere_body(repository, number, url),
-                pull_request_ui::WorkScope::Unlisted { label } => self.unlisted_body(label),
                 pull_request_ui::WorkScope::Removed(missing) => self.removed_body(&missing),
                 pull_request_ui::WorkScope::Focus | pull_request_ui::WorkScope::Worktree { .. } => {
                     iced::widget::Space::new().into()
@@ -1760,51 +1887,6 @@ impl Cagents {
             .unwrap_or_default()
     }
 
-    /// A pull request with no worktree here has no changes or files to show
-    /// in this window, which says so rather than showing another worktree's.
-    fn elsewhere_body(
-        &self,
-        repository: GitHubRepoKey,
-        number: u64,
-        url: Option<Url>,
-    ) -> Element<'_, Message> {
-        let mut actions: Vec<Element<'_, Message>> = Vec::with_capacity(1);
-        if let Some(url) = url {
-            actions.push(
-                crate::ui_controls::button::secondary("Open pull request")
-                    .icon(Icon::PopOut.handle())
-                    .name(format!("Open #{number}"))
-                    .on_press_maybe((!self.modal_is_open()).then(|| {
-                        Message::PullRequestUi(pull_request_ui::Action::Open {
-                            repository,
-                            number,
-                            url,
-                        })
-                    }))
-                    .into(),
-            );
-        }
-        let mut lines: Vec<Element<'_, Message>> = vec![
-            design::heading(format!("#{number} isn't checked out here"))
-                .wrapping(iced::widget::text::Wrapping::Word)
-                .width(Length::Fill)
-                .into(),
-            design::caption("Its changes show once a worktree in Projects is on its branch.")
-                .wrapping(iced::widget::text::Wrapping::Word)
-                .width(Length::Fill)
-                .into(),
-        ];
-        lines.extend(actions);
-        widget::container(
-            widget::column::with_children(lines)
-                .spacing(space::S)
-                .width(Length::Fill),
-        )
-        .padding(space::L)
-        .width(Length::Fill)
-        .into()
-    }
-
     /// The indicators of the worktree `card`'s inspector speaks for when no
     /// active key was resolved directly: the work it shows, else its card's own.
     fn pane_worktree_indicators(
@@ -1877,28 +1959,6 @@ impl Cagents {
             widget::column::with_children(body)
                 .spacing(space::S)
                 .width(Length::Fill),
-        )
-        .padding(space::L)
-        .width(Length::Fill)
-        .into()
-    }
-
-    /// A worktree Projects does not list: this window reads only those, so
-    /// it says so rather than showing another worktree's changes.
-    fn unlisted_body(&self, label: String) -> Element<'_, Message> {
-        widget::container(
-            widget::column::with_children(vec![
-                design::heading(format!("{label} isn't in Projects"))
-                    .wrapping(iced::widget::text::Wrapping::Word)
-                    .width(Length::Fill)
-                    .into(),
-                design::caption("Its changes show once its project is open in Projects.")
-                    .wrapping(iced::widget::text::Wrapping::Word)
-                    .width(Length::Fill)
-                    .into(),
-            ])
-            .spacing(space::S)
-            .width(Length::Fill),
         )
         .padding(space::L)
         .width(Length::Fill)
@@ -2032,12 +2092,57 @@ fn upstream_label(target: &crate::repository::PushTarget) -> Option<String> {
 pub(super) mod tests {
     use super::*;
 
+    /// Commit changes waits for the worktree's changes to be read, and then
+    /// puts the keyboard in the box above them, if there are any.
+    #[test]
+    fn a_commit_box_takes_the_keyboard_once_its_changes_are_read() {
+        use crate::sidebar::{PanelScope, SourceControlModel, test_support};
+        let (mut app, card) = super::super::pane_inspector::tests::worktree_app();
+        let key = test_support::fix_key();
+        app.open_pane_inspector_now(card);
+        app.sidebar_model.source_control = Some(SourceControlModel::loading(key.clone()));
+        drop(app.focus_commit_box(card));
+        assert!(app.input_focus.commit_box.is_some(), "it waits");
+        assert!(app.commit_box_due().is_none());
+        assert!(app.input_focus.commit_box.is_some(), "and goes on waiting");
+
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(
+            key.clone(),
+            &test_support::snapshot(),
+        ));
+        assert!(app.commit_box_due().is_some());
+        assert!(app.input_focus.commit_box.is_none(), "asked for once");
+        let field = sidebar::commit_message_focus_id_for(PanelScope::Pane(card), &key);
+        let focus = app.focus_commit_box(card);
+        assert_eq!(
+            super::super::tests::task_focuses(focus, &field),
+            (true, false)
+        );
+
+        // Read too late, or for a pane no longer in front, it asks nothing.
+        app.input_focus.commit_box = Instant::now()
+            .checked_sub(COMMIT_BOX_WAIT * 2)
+            .map(|since| (card, since));
+        assert!(app.commit_box_due().is_none());
+        assert!(app.input_focus.commit_box.is_none());
+
+        // Nor from someone who has gone on typing where they were.
+        app.input_focus.commit_box = Some((card, Instant::now()));
+        app.input_focus
+            .input_trace
+            .record(&iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                iced::mouse::Button::Left,
+            )));
+        assert!(app.commit_box_due().is_none());
+        assert!(app.input_focus.commit_box.is_none());
+    }
+
     #[test]
     fn the_section_order_is_saved_by_name_and_survives_sections_added_or_dropped_since() {
         let mut order = Order::default();
-        order.place(Section::Workspace, Some(Section::Work), &Section::ALL);
+        order.place(Section::Agents, Some(Section::Workspace), &Section::ALL);
         let saved = serde_json::to_value(order).unwrap();
-        assert_eq!(saved[1], "Workspace");
+        assert_eq!(saved[1], "Agents");
         assert_eq!(serde_json::from_value::<Order>(saved).unwrap(), order);
         // A name this build doesn't know is skipped, and a section the save
         // lacks goes back after the section it follows by default.
@@ -2071,7 +2176,8 @@ pub(super) mod tests {
             serde_json::from_value(serde_json::json!(["Work", "Environment", "Agents"])).unwrap();
         assert_eq!(
             order.0[..3],
-            [Section::Environment, Section::Work, Section::Agents]
+            [Section::Environment, Section::Work, Section::Workspace],
+            "and Workspace, which it lacks, follows where Environment was"
         );
         // A window saved before the order existed keeps the default.
         let sections: Sections =
@@ -2081,42 +2187,64 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_window_that_saved_the_former_order_unmoved_gets_todays() {
+        // As a build that led with Work saved its order.
+        let former =
+            |order: Order| serde_json::to_value(order.0.map(|section| section.saved_name()));
+        let read = |saved| serde_json::from_value::<Order>(saved).unwrap();
+        let restored = read(former(Order(Section::FORMER_DEFAULT)).unwrap());
+        assert_eq!(restored, Order::default());
+        assert_eq!(
+            restored.0[..3],
+            [Section::Environment, Section::Workspace, Section::Work],
+            "the changes come before a list of any length"
+        );
+        // One the reader arranged stays as it was left.
+        let mut moved = Order(Section::FORMER_DEFAULT);
+        moved.place(Section::Agents, Some(Section::Work), &Section::ALL);
+        assert_eq!(read(former(moved).unwrap()), moved);
+        // So does that same order, arranged since it stopped being the default.
+        let arranged = Order(Section::FORMER_DEFAULT);
+        assert_eq!(read(serde_json::to_value(arranged).unwrap()), arranged);
+    }
+
+    #[test]
     fn a_section_dropped_after_the_last_one_shown_lands_there_not_after_hidden_ones() {
-        let shown = [Section::Environment, Section::Work, Section::Workspace];
+        let shown = [Section::Environment, Section::Workspace, Section::Agents];
         let mut order = Order::default();
-        order.place(Section::Work, None, &shown);
-        // Problems and Locations, which this pane doesn't show, stay after
-        // it, so it shows last here and where it was dropped elsewhere.
+        order.place(Section::Workspace, None, &shown);
+        // The sections this pane doesn't show stay after it, so it shows last
+        // here and where it was dropped elsewhere.
         assert_eq!(
             order.0,
             [
                 Section::Environment,
+                Section::Work,
                 Section::Agents,
+                Section::Workspace,
                 Section::Scheduled,
                 Section::Mentioned,
-                Section::Workspace,
-                Section::Work,
                 Section::Problems,
                 Section::Locations,
             ]
         );
         let mut again = order;
-        again.place(Section::Work, None, &shown);
+        again.place(Section::Workspace, None, &shown);
         assert_eq!(again, order, "dropping it where it is moves nothing");
-        order.place(Section::Work, Some(Section::Agents), &shown);
+        order.place(Section::Workspace, Some(Section::Work), &shown);
         assert_eq!(order, Order::default());
     }
 
     #[test]
     fn environment_always_heads_the_inspector() {
-        let shown = [Section::Environment, Section::Work, Section::Workspace];
+        let shown = [Section::Environment, Section::Workspace, Section::Work];
         let mut order = Order::default();
         order.place(Section::Environment, None, &shown);
         assert_eq!(order, Order::default(), "Environment doesn't move");
-        order.place(Section::Workspace, Some(Section::Environment), &shown);
+        order.place(Section::Work, Some(Section::Environment), &shown);
         assert_eq!(
             order.0[..3],
-            [Section::Environment, Section::Workspace, Section::Work],
+            [Section::Environment, Section::Work, Section::Workspace],
             "a section put before Environment goes just after it"
         );
     }
@@ -2137,12 +2265,12 @@ pub(super) mod tests {
         // A move made in another pane, which shows Work, is the window's.
         drop(app.handle_context_section(Action::Move {
             card,
-            section: Section::Workspace,
-            before: Some(Section::Work),
+            section: Section::Work,
+            before: Some(Section::Workspace),
         }));
         assert_eq!(
             app.context_sections.order.0[..3],
-            [Section::Environment, Section::Workspace, Section::Work]
+            [Section::Environment, Section::Work, Section::Workspace]
         );
         assert_eq!(app.context_section_order(card), shown);
         // The order is kept with the window, and a restart restores it.
@@ -2358,6 +2486,31 @@ pub(super) mod tests {
             .chain(accessible.children())
             .filter_map(|node| node.node().label().map(ToOwned::to_owned))
             .collect()
+    }
+
+    /// Work lists a pull request by its title and number, so Source control
+    /// leads its branch with the number of the row it belongs to. A branch
+    /// on a row of its own is named the same in both already.
+    #[test]
+    fn source_control_names_the_pull_request_whose_row_it_belongs_to() {
+        use crate::work::Relation;
+        use pull_request_ui::tests::{edited, working_app};
+        let header = |worktree| {
+            let (mut app, panes) = working_app(&[(4, Relation::Created)], vec![worktree]);
+            app.context_sections.set_open(Section::Workspace, true);
+            let pane = app.workspace_pane(panes.chat, app.work_summary(panes.chat).scope);
+            (pane.title.into_owned(), pane.spoken.unwrap())
+        };
+        assert_eq!(
+            header(edited("/repo/main", Some(4))),
+            ("#4 · main".into(), "Source control, #4, main".into())
+        );
+        let unnumbered = ("main".to_owned(), "Source control, main".to_owned());
+        assert_eq!(header(edited("/repo/main", None)), unnumbered);
+        // Another branch was checked out since the list was built.
+        let mut moved = edited("/repo/main", Some(4));
+        moved.branch = Some("fix".into());
+        assert_eq!(header(moved), unnumbered);
     }
 
     #[test]
@@ -2647,6 +2800,7 @@ pub(super) mod tests {
         app.sidebar_model = sidebar::test_support::panel_model();
         app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
         let card = app.workspace.focused().unwrap();
+        drop(app.workspace.resize_viewport(1600.0));
         let project = app.sidebar_model.projects[0].id;
         let repository = app.sidebar_model.projects[0].repository.clone();
         let worktree = app.sidebar_model.projects[0].worktrees[0].path.clone();

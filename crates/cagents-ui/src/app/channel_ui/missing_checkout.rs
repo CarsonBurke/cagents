@@ -412,7 +412,7 @@ impl Cagents {
                 })
                 .id(widget::Id::new("missing-checkout.recreate"))
                 .name("Make the worktree again on its branch, where it was")
-                .class(notice_surface_button(severity))
+                .class(notice_surface_button())
                 .on_press_maybe(
                     (acts && !recreating)
                         .then_some(Message::MissingCheckout(Action::Recreate(missing.channel))),
@@ -438,7 +438,7 @@ impl Cagents {
                     "Retry sharing"
                 })
                 .id(widget::Id::new("missing-checkout.retry-sharing"))
-                .class(notice_surface_button(severity))
+                .class(notice_surface_button())
                 .on_press_maybe(
                     (acts && !missing.retrying && !publishing)
                         .then_some(Message::MissingCheckout(Action::RetrySharing(id))),
@@ -460,7 +460,7 @@ impl Cagents {
                 } else {
                     "Show why sharing failed"
                 })
-                .class(notice_surface_button(severity))
+                .class(notice_surface_button())
                 .on_press_maybe(
                     enabled.then_some(Message::MissingCheckout(Action::ToggleDetails(id))),
                 )
@@ -471,14 +471,14 @@ impl Cagents {
             widget::button::text("Delete channel")
                 .id(widget::Id::new("missing-checkout.close"))
                 .name("Delete this channel and close its panes")
-                .class(notice_surface_button(severity))
+                .class(notice_surface_button())
                 .on_press_maybe(acts.then_some(Message::MissingCheckout(Action::Close(id))))
                 .into(),
         ));
         let footer = missing
             .detail
             .filter(|_| details_open)
-            .map(|detail| notice_surface_details(severity, detail));
+            .map(notice_surface_details);
         notice_surface_with_footer(
             severity,
             design::body(text).width(Length::Fill).into(),

@@ -352,11 +352,11 @@ impl Cagents {
         let guidance = change.blocker.guidance();
         let message = match change.source {
             RetainedEditorChangeSource::Replacement(_) => {
-                format!("Another client changed this pane. {guidance}")
+                format!("This pane changed in another window. {guidance}")
             }
             RetainedEditorChangeSource::Removal { retired: true } => {
                 format!(
-                    "A pane was closed in another client. The editor stays open here. {guidance}"
+                    "This file's pane was closed in another window. It stays open here. {guidance}"
                 )
             }
             RetainedEditorChangeSource::Removal { retired: false } => {
@@ -364,7 +364,8 @@ impl Cagents {
             }
         };
         self.report_notice(
-            TransientNotice::warning(message).with_key(NoticeKey::SharedEditorChange(card)),
+            TransientNotice::warning(Raised::Background, message)
+                .with_key(NoticeKey::SharedEditorChange(card)),
         );
     }
 
@@ -557,11 +558,14 @@ impl Cagents {
                 {
                     self.report_retained_editor_removal(id, view.retired.contains(&id));
                 } else if newly_local {
-                    self.status = Some(TransientNotice::warning(if view.retired.contains(&id) {
-                        "A pane was closed in another client. Its unsaved edits are retained here; save or discard them before closing it.".to_owned()
-                    } else {
-                        self.kept_here_notice(id, "Its unsaved edits stay here.")
-                    }));
+                    self.status = Some(TransientNotice::warning(
+                        Raised::Background,
+                        if view.retired.contains(&id) {
+                            "A pane was closed in another window. Your unsaved edits are still here; save or discard them before closing it.".to_owned()
+                        } else {
+                            self.kept_here_notice(id, "Its unsaved edits stay here.")
+                        },
+                    ));
                 }
                 continue;
             }
@@ -587,6 +591,7 @@ impl Cagents {
             if !self.shared_views.retained.contains(&id) {
                 tracing::warn!(card = %id, scope = ?view.scope, "keeping a pane the shared view has neither listed nor retired");
                 self.status = Some(TransientNotice::warning(
+                    Raised::Background,
                     self.kept_here_notice(id, "It keeps working here."),
                 ));
             }
@@ -1417,9 +1422,18 @@ impl Cagents {
                 .find(|channel| channel.id == *id && !channel.title.is_empty()),
             Scope::Worktree { .. } => None,
         };
-        let title = match self.chat_channel_title(state, channel) {
-            Some(title) if self.given_pane_name(card).is_none() => title,
-            _ => self.card_display_title(state),
+        // Closed, it is no longer the channel's first chat, but it was if no
+        // chat still open there came before it.
+        let led = channel.filter(|channel| {
+            let first = channel
+                .cards
+                .iter()
+                .find(|id| **id == card || self.is_open_chat(**id));
+            matches!(state.kind, CardKind::Chat(_)) && first.is_none_or(|id| *id == card)
+        });
+        let title = match led {
+            Some(channel) => self.card_display_title_in_channel(state, || Some(channel)),
+            None => self.card_display_title(state),
         };
         (!title.is_empty()).then(|| title.to_owned())
     }
@@ -1853,7 +1867,7 @@ impl Cagents {
                     let accessible_name = (given.is_some() || !held)
                         .then(|| {
                             crate::workspace::normalize_card_name(given.unwrap_or_else(|| {
-                                browser_host::presentation_title(&pane.kind, &pane.title)
+                                browser_host::presentation_title(&pane.kind, pane.shown_title())
                             }))
                         })
                         .flatten()
@@ -1880,7 +1894,7 @@ impl Cagents {
                             .or(pane.agent_title.as_deref())
                             .or(held)
                             .unwrap_or_else(|| {
-                                browser_host::presentation_title(&pane.kind, &pane.title)
+                                browser_host::presentation_title(&pane.kind, pane.shown_title())
                             }),
                         CardWidth::Fraction(pane.width_fraction),
                     )

@@ -632,11 +632,21 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
         state.discussion.composer.as_ref().unwrap().content.text(),
         "Unsaved text"
     );
-    assert!(state.restart_blocker().is_some());
-    assert!(state.cache_save_error);
+    // Waiting wouldn't save it, and neither would another try here, so the
+    // reason stays in view and a refused press points at it.
+    let blocked = state.restart_blocker().unwrap();
+    assert!(blocked.contains("The reason is above"), "{blocked}");
+    drop(state.update(super::super::Action::Open(target(2))));
+    assert_eq!(state.refused(2), Some(blocked));
+    assert_eq!(
+        state.unsaved_draft_reason(),
+        Some("Draft changed in another window")
+    );
     drop(state.update_inner(super::super::Action::RetryCacheSave));
+    let blocked = state.restart_blocker().unwrap();
+    assert!(blocked.contains("still being saved"), "{blocked}");
     assert!(state.cache_dirty);
-    assert!(!state.cache_save_error);
+    assert_eq!(state.unsaved_draft_reason(), None);
     assert!(!state.discussion.drafts_saved);
 }
 
@@ -790,6 +800,124 @@ fn resolve_and_reply_controls_remain_usable_during_background_refresh() {
     assert!(!state.refreshing);
 }
 
+/// Each write is named for what it is while something else waits for it.
+#[test]
+fn a_write_under_way_is_named_for_what_it_is() {
+    let reply = |add_to_review| Mutation::Reply {
+        thread: "thread".into(),
+        body: "Yes".into(),
+        add_to_review,
+    };
+    let comment = |single| Mutation::Comment {
+        anchor: anchor(),
+        body: "Why?".into(),
+        single,
+    };
+    for (mutation, named) in [
+        (comment(true), "Your comment is still being sent."),
+        (
+            comment(false),
+            "Your comment is still being added to your review.",
+        ),
+        (
+            Mutation::FileComment {
+                path: "file.rs".into(),
+                body: "Why?".into(),
+                single: true,
+            },
+            "Your comment is still being sent.",
+        ),
+        (reply(false), "Your reply is still being sent."),
+        (
+            reply(true),
+            "Your reply is still being added to your review.",
+        ),
+        (
+            Mutation::Edit {
+                comment: "comment".into(),
+                body: "Why not?".into(),
+            },
+            "Your edited comment is still being saved.",
+        ),
+        (
+            Mutation::Delete {
+                comment: "comment".into(),
+            },
+            "Your comment is still being deleted.",
+        ),
+        (
+            Mutation::Discard {
+                review_id: "review".into(),
+            },
+            "Your review is still being discarded.",
+        ),
+        (
+            Mutation::Submit {
+                request: SubmitReviewRequest {
+                    pull_request_id: "PR_1".into(),
+                    commit_oid: "a".repeat(40),
+                    review_id: None,
+                    event: ReviewEvent::Comment,
+                    body: "Looks right".into(),
+                },
+                comments: Vec::new(),
+            },
+            "Your review is still being sent.",
+        ),
+    ] {
+        let write = Write::from(&mutation);
+        assert!(write.sending.starts_with(named), "{}", write.sending);
+    }
+    assert!(UNCONFIRMED.contains(CHECKED_GITHUB));
+}
+
+/// A review with a write under way isn't left, and names what it is sending.
+#[test]
+fn a_pull_request_that_cannot_open_yet_says_why() {
+    let mut state = ready();
+    assert_eq!(state.refused(1), None);
+    drop(state.update_discussion(Action::Begin(anchor())));
+    state.discussion.composer.as_mut().unwrap().content =
+        text_editor::Content::with_text("Is this still needed?");
+    drop(state.update_discussion(Action::SaveNow));
+    let reason = "Your comment is still being sent. Try again once it's posted.";
+    drop(state.update(super::super::Action::Open(target(2))));
+    assert_eq!(state.refused(2), Some(reason));
+    assert_eq!(state.restart_blocker(), Some(reason));
+    assert_eq!(state.discussion_write_blocker(), Some(reason));
+
+    state.discussion.busy = false;
+    drop(state.update_discussion(Action::Cancel));
+    drop(state.update_discussion(Action::Resolve {
+        thread: "thread".into(),
+        resolved: true,
+    }));
+    drop(state.update(super::super::Action::Open(target(2))));
+    assert_eq!(
+        state.refused(2),
+        Some("The thread is still being resolved. Try again once it's done.")
+    );
+    state.discussion.busy = false;
+    drop(state.update(super::super::Action::Open(target(2))));
+    assert_eq!(state.refused(2), None);
+}
+
+/// A remote can name the repository in another case than GitHub does later.
+/// What was being written comes back all the same.
+#[test]
+fn a_parked_draft_returns_however_its_repository_is_spelled() {
+    let mut state = ready();
+    state.discussion.summary = text_editor::Content::with_text("half a thought");
+    drop(state.update(super::super::Action::Close));
+    let mut respelled = target(1);
+    respelled.repository.owner.make_ascii_uppercase();
+    respelled.repository.name.make_ascii_uppercase();
+    assert_ne!(respelled.repository, target(1).repository);
+    drop(state.update(super::super::Action::Open(respelled)));
+    assert_eq!(state.discussion.summary.text(), "half a thought");
+    assert!(state.parked_discussions.is_empty());
+}
+
 #[test]
 fn review_navigation_preserves_drafts_and_blocks_unresolved_writes() {
     let mut state = ready();
@@ -835,6 +963,26 @@ fn review_navigation_preserves_drafts_and_blocks_unresolved_writes() {
     assert_eq!(state.generation, generation);
     assert_eq!(state.discussion.unknown.as_deref(), Some("lost receipt"));
     assert!(!state.can_mutate_discussion());
+}
+
+/// A write under way keeps its review open, and what was asked of the one
+/// that didn't open must not move it either.
+#[test]
+fn a_review_that_stays_open_for_its_write_keeps_its_file() {
+    use crate::pull_request_review::Action as ReviewAction;
+
+    let mut state = ready().with_descriptions(false);
+    state.discussion.busy = true;
+    for action in [
+        ReviewAction::ShowDescription(2),
+        ReviewAction::ReviewChanges(2),
+        ReviewAction::ResumeReview(2),
+    ] {
+        drop(state.update(ReviewAction::Open(target(2))));
+        drop(state.update(action));
+        assert_eq!(state.target.as_ref().unwrap().pull_request.number, 1);
+        assert_eq!(state.selected(), Some(&RepoPath::parse("file.rs").unwrap()));
+    }
 }
 
 #[test]
@@ -928,7 +1076,7 @@ fn a_comment_cannot_join_a_review_of_an_older_head_but_can_post_now() {
     assert!(state.discussion.composer.is_some(), "the draft is kept");
     drop(state.update_discussion(Action::SaveNow));
     assert!(state.discussion.busy, "a single comment needs no review");
-    assert_eq!(state.discussion.applied_notice, "Comment posted to GitHub.");
+    assert_eq!(state.discussion.write.applied, "Comment posted to GitHub.");
 }
 
 #[test]
@@ -975,6 +1123,19 @@ fn dismissing_the_review_returns_to_its_control() {
         &review
     ));
     assert!(!state.discussion.review_open);
+}
+
+/// The popover opens with the keyboard in the review's summary, so Tab goes
+/// on to its choices and Submit rather than to the pane behind it.
+#[test]
+fn opening_the_review_takes_the_keyboard() {
+    use crate::ui_controls::accessibility_probe::keyboard_enters;
+    let mut state = ready();
+    let popup = state.question_ids.review_popup.clone();
+    let task = state.update_discussion(Action::ToggleReview);
+    assert!(keyboard_enters(state.review_control(false), task, &popup));
+    let task = state.update_discussion(Action::ToggleReview);
+    assert!(!keyboard_enters(state.review_control(false), task, &popup));
 }
 
 #[test]
@@ -1119,7 +1280,7 @@ fn a_draft_comments_disabled_actions_say_why() {
     );
     assert_eq!(
         described(&state, "Delete draft comment").as_deref(),
-        Some("Wait for the GitHub write to finish")
+        Some("Your review change is still being sent. Try again once it's done.")
     );
 }
 
@@ -1175,6 +1336,20 @@ fn thread_index_keeps_sides_and_outdated_discussions_separate() {
     drop(state.update_discussion(Action::Reply("right".into())));
     assert!(state.composer_at("file.rs", None, None, true, Some([0, 0])));
     assert!(!state.composer_at("file.rs", None, None, true, Some([7, 7])));
+    assert_eq!(state.draft_path(), Some("file.rs"));
+}
+
+/// A comment stays where it was started while the review shows another file
+/// or its description, so the list of files says where that is.
+#[test]
+fn a_comment_not_sent_stays_with_its_file() {
+    let mut state = ready();
+    assert_eq!(state.draft_path(), None);
+    drop(state.update_discussion(Action::Begin(anchor())));
+    state.selected = None;
+    assert_eq!(state.draft_path(), Some("file.rs"));
+    drop(state.update_discussion(Action::Cancel));
+    assert_eq!(state.draft_path(), None);
 }
 
 #[test]

@@ -20,7 +20,7 @@ fn proof() -> HostSessionProof {
     }
 }
 
-fn session() -> chat::Session {
+pub(in crate::mobile_bridge) fn session() -> chat::Session {
     chat::Session {
         id: TerminalId::new(),
         proof: None,
@@ -454,10 +454,9 @@ fn refresh_read_checkpoint(transient_read: bool) {
     };
     assert_eq!(fresh.session, chat_id.to_string());
     assert!(fresh.reset);
-    assert_eq!(
-        fresh.state.title.as_deref(),
-        Some("The refreshed conversation")
-    );
+    // The phone calls a conversation what its list does, not what the
+    // conversation's provider does.
+    assert_eq!(fresh.state.title, None);
     let checkpoint = fresh.read_checkpoint.unwrap().parse().unwrap();
     assert_ne!(old_checkpoint, checkpoint);
 

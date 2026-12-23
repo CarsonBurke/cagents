@@ -1,0 +1,116 @@
+//! What a session is called by the names saved around it: its pane's, its
+//! channel's and its agent's. With its conversation's own title, these give
+//! the one name every listing, message and notification uses; see
+//! `workspace_model::ChatNames` for the order.
+use super::Registry;
+use crate::{
+    agent_execution::agent_label,
+    model::TerminalId,
+    workspace_model::{ChatNames, UNNAMED_CONVERSATION},
+};
+use rusqlite::{OptionalExtension, params};
+
+/// The names saved around one session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::host) struct SavedNames {
+    person: Option<String>,
+    agent: Option<String>,
+    channel: Option<String>,
+    started_as: Option<String>,
+    /// The title the channel took from its first chat, which is this one. A
+    /// chat that has not begun gave it none: an earlier one did.
+    learned: Option<String>,
+}
+
+impl SavedNames {
+    /// The session's name, given what its conversation is titled.
+    pub(in crate::host) fn name(&self, conversation: Option<&str>) -> Option<String> {
+        ChatNames {
+            person: self.person.as_deref(),
+            agent: self.agent.as_deref(),
+            channel: self.channel.as_deref(),
+            started_as: self.started_as.as_deref(),
+            conversation: conversation
+                .filter(|title| !title.is_empty())
+                .or(self.learned.as_deref()),
+        }
+        .title()
+        .map(str::to_owned)
+    }
+}
+
+/// How much of an agent's first task is read to name it, which is what
+/// `workspace_model::request_title` looks at.
+const TASK_CHARS: usize = 32 * 1024;
+
+impl Registry {
+    /// The names saved around `session`: those of the one pane that shows it,
+    /// and the agent it runs for.
+    pub(in crate::host) fn saved_names(&self, session: TerminalId) -> Result<SavedNames, String> {
+        let error = |error: rusqlite::Error| error.to_string();
+        let mut names = SavedNames::default();
+        let placement = self.chat_placement(session)?;
+        if placement.panes.len() == 1
+            && let Some(pane) = placement.panes.first()
+        {
+            // A chat is a channel's first when no other precedes it, which is
+            // the one whose conversation names the channel.
+            let row = self
+                .db
+                .prepare_cached(
+                    "SELECT p.user_title, p.agent_title, c.title, c.title_source,
+                            p.provider_session IS NOT NULL
+                       FROM panes p
+                       JOIN view_scopes s ON s.id = p.scope
+                       LEFT JOIN channels c ON c.id = s.channel AND c.title <> ''
+                        AND p.kind = 'chat'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM panes earlier
+                             WHERE earlier.scope = p.scope AND earlier.kind = 'chat'
+                               AND (earlier.position, earlier.id) < (p.position, p.id))
+                      WHERE p.id = ?1",
+                )
+                .map_err(error)?
+                .query_row([pane.to_string()], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, bool>(4)?,
+                    ))
+                })
+                .optional()
+                .map_err(error)?;
+            if let Some((person, agent, title, source, begun)) = row {
+                names.person = person;
+                names.agent = agent;
+                if source == Some(crate::model::ChannelTitleSource::Manual as i64) {
+                    names.channel = title;
+                } else if begun && source != Some(crate::model::ChannelTitleSource::Agent as i64) {
+                    names.learned = title.filter(|title| title != UNNAMED_CONVERSATION);
+                }
+            }
+        }
+        names.started_as = self
+            .db
+            .prepare_cached(
+                "SELECT json_extract(a.record, '$.name'),
+                        (SELECT substr(json_extract(r.request, '$.prompt'), 1, ?2)
+                           FROM agent_runs r WHERE r.agent = a.id ORDER BY r.rowid LIMIT 1)
+                   FROM live_agents a WHERE a.session_id = ?1",
+            )
+            .map_err(error)?
+            .query_row(params![session.to_string(), TASK_CHARS as i64], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            })
+            .optional()
+            .map_err(error)?
+            .filter(|(name, task)| name.is_some() || task.is_some())
+            .map(|(name, task)| agent_label(name.as_deref().unwrap_or_default(), task.as_deref()));
+        Ok(names)
+    }
+}

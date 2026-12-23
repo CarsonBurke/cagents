@@ -68,7 +68,7 @@ description = "Report missing prerequisites and whether the build host answers"
 run = "scripts/doctor"
 
 [tasks."prune:worktrees"]
-description = "Preview or safely prune clean merged Git worktrees and local branches (pass --apply to remove)"
+description = "Preview or safely prune clean merged Git worktrees and local branches, keeping any with ignored files such as .env (pass --apply to remove)"
 run = "scripts/prune-worktrees"
 
 # Development ----------------------------------------------------------------
@@ -295,7 +295,8 @@ run = "scripts/check-format --write"
 description = "Check formatting without rewriting anything"
 run = "scripts/check-format"
 
-# What GitHub CI runs, except the Rust lanes, which test:cli and test:editor run.
+# What GitHub CI runs, except the Rust lanes, which test:cli, test:editor, test:ui and
+# test:host run.
 [tasks.ci]
 description = "Run the checks GitHub CI runs, except its Rust lanes: formatting, protocol contracts, bundled asset hashes and script suites"
 usage = 'arg "[unexpected]..." var=#true hide=#true'

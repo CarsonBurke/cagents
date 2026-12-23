@@ -630,12 +630,11 @@ pub(in crate::host) fn notify_chat_changed(
             added_request_id,
             Some(stream.session.launch.recipe.working_directory.as_path()),
         );
-        let actor_state = stream.handle.activity();
         let actor_gen = stream.handle.resident_generation();
-        let state = if has_pending {
-            ActivityState::Approval
+        let (state, background) = if has_pending {
+            (ActivityState::Approval, None)
         } else {
-            actor_state
+            stream.handle.status()
         };
         let generation = actor_gen.saturating_add(overlay_gen);
         host.chat_presentation().broadcast_stream(
@@ -645,6 +644,7 @@ pub(in crate::host) fn notify_chat_changed(
                 chat_id,
                 state,
                 generation,
+                background,
             },
         );
         host.chat_presentation().broadcast_stream(

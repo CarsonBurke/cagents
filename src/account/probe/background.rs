@@ -59,9 +59,7 @@ pub(super) fn publishable(
     snapshot: &UsageSnapshot,
     quota: Option<&AntigravityProbe>,
 ) -> bool {
-    if snapshot.status == UsageStatus::Unavailable
-        || snapshot.detail.as_deref() == Some("Reset availability could not be refreshed")
-    {
+    if snapshot.status == UsageStatus::Unavailable || snapshot.unread_resets().is_some() {
         return false;
     }
     if snapshot.status == UsageStatus::NeedsLogin {

@@ -1,0 +1,241 @@
+//! Keeps the counts up to date, a small step at a time.
+use super::find::{self, Root, Transcript};
+use super::read::{self, Place};
+use super::store::{Progress, Store, Turn};
+use crate::agent::Provider;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+/// How much of a transcript a step reads.
+const BUDGET: u64 = 4 << 20;
+/// How long after it was made a response is counted. A conversation cagents
+/// started moments ago may not be known yet to be one whose cost is reported.
+pub const SETTLING_MS: i64 = 60_000;
+/// How often the progress is saved while transcripts are read.
+const PROGRESS_MS: i64 = 1_000;
+
+/// What a look over the transcripts goes by.
+#[derive(Debug, Default)]
+pub struct Sweep<'a> {
+    pub roots: &'a [Root],
+    /// The running conversations whose cost is reported as their turns end,
+    /// by session, each with when it was first seen running. What they use is
+    /// counted a turn at a time, together with its cost.
+    pub running: HashMap<String, i64>,
+    pub now_ms: i64,
+}
+
+/// Reads what is new in every transcript into a [`Store`].
+pub struct Counter {
+    store: Store,
+    places: HashMap<PathBuf, Place>,
+    /// Until when each conversation with a reported cost has settled.
+    settled: HashMap<String, i64>,
+    running: HashMap<String, i64>,
+    /// How long each transcript was when nothing more could be read from it:
+    /// its last record may be cut off, or it can't be opened.
+    done: HashMap<PathBuf, u64>,
+    pending: VecDeque<Transcript>,
+    progress: Progress,
+    /// When the transcripts were looked over the time before.
+    before_ms: Option<i64>,
+    saved_ms: i64,
+}
+
+impl Counter {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let store = Store::open(path)?;
+        Ok(Self {
+            places: store.places()?,
+            settled: store.settled()?,
+            progress: store.progress()?,
+            store,
+            running: HashMap::new(),
+            done: HashMap::new(),
+            pending: VecDeque::new(),
+            before_ms: None,
+            saved_ms: 0,
+        })
+    }
+
+    pub fn store(&mut self) -> &mut Store {
+        &mut self.store
+    }
+
+    /// Whether any transcript waits to be read.
+    pub fn idle(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Looks for what is new since the last time, by size alone.
+    pub fn sweep(&mut self, sweep: Sweep<'_>, cancel: &AtomicBool) -> Result<(), String> {
+        let found = find::transcripts(sweep.roots, cancel);
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let paths: HashSet<&Path> = found.iter().map(|found| found.path.as_path()).collect();
+        // A transcript is only gone where its root could be looked through: an
+        // unmounted disk must not have everything on it read again.
+        let gone: Vec<PathBuf> = self
+            .places
+            .keys()
+            .filter(|path| !paths.contains(path.as_path()))
+            .filter(|path| {
+                sweep
+                    .roots
+                    .iter()
+                    .any(|root| path.starts_with(&root.path) && root.path.exists())
+            })
+            .cloned()
+            .collect();
+        drop(paths);
+        if !gone.is_empty() {
+            self.store.forget(gone.iter().map(PathBuf::as_path))?;
+            for path in &gone {
+                self.places.remove(path);
+                self.done.remove(path);
+            }
+        }
+        self.running = sweep.running;
+        self.pending = find::order(
+            found
+                .into_iter()
+                .filter(|transcript| self.wants(transcript))
+                .collect(),
+        );
+        self.before_ms = self.progress.at_ms;
+        self.progress.at_ms = Some(sweep.now_ms);
+        self.save(sweep.now_ms)
+    }
+
+    /// Takes the totals a conversation reported at the end of a turn, and
+    /// puts its transcripts first.
+    pub fn settle(
+        &mut self,
+        turn: &Turn<'_>,
+        transcript: Option<(&Root, &Path)>,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.store.settle(turn)?;
+        if turn.now.cost.is_some() {
+            self.settled.insert(turn.session.to_owned(), turn.now.at_ms);
+        }
+        if let Some((root, path)) = transcript {
+            for transcript in find::of_conversation(root, path, cancel) {
+                self.pending.retain(|other| other.path != transcript.path);
+                if self.wants(&transcript) {
+                    self.pending.push_front(transcript);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn wants(&self, transcript: &Transcript) -> bool {
+        self.places
+            .get(&transcript.path)
+            .is_none_or(|place| place.offset != transcript.len)
+            && self.done.get(&transcript.path) != Some(&transcript.len)
+    }
+
+    /// Until when the responses in `transcript` are to be counted.
+    fn until(&self, transcript: &Transcript, now_ms: i64) -> Option<i64> {
+        (transcript.provider == Provider::Claude).then(|| {
+            find::claude_conversation(&transcript.path)
+                .and_then(|session| {
+                    let seen = self.running.get(session)?;
+                    // Its last turn may have been cut short before this one
+                    // began, and never settles.
+                    Some(
+                        self.settled
+                            .get(session)
+                            .copied()
+                            .unwrap_or(seen - SETTLING_MS),
+                    )
+                })
+                .unwrap_or(now_ms - SETTLING_MS)
+        })
+    }
+
+    /// Reads one step, and answers how many bytes it took: `None` once
+    /// nothing waits.
+    pub fn step(&mut self, now_ms: i64, cancel: &AtomicBool) -> Result<Option<u64>, String> {
+        let Some(transcript) = self.pending.front().cloned() else {
+            return Ok(None);
+        };
+        let place = self.places.get(&transcript.path);
+        let Some(step) = read::step(
+            transcript.provider,
+            &transcript.path,
+            place.unwrap_or(&Place::default()),
+            BUDGET,
+            self.until(&transcript, now_ms),
+            cancel,
+        ) else {
+            // It is gone, or can't be read as it is.
+            if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                self.done.insert(transcript.path, transcript.len);
+                self.pending.pop_front();
+                self.progressed(now_ms)?;
+            }
+            return Ok(Some(0));
+        };
+        if place != Some(&step.place) {
+            self.store.advance(
+                transcript.provider,
+                &transcript.account,
+                &transcript.path,
+                &step.used,
+                &step.place,
+            )?;
+            self.places.insert(transcript.path.clone(), step.place);
+        }
+        if !step.more {
+            if !step.held {
+                self.done.insert(transcript.path, transcript.len);
+            }
+            self.pending.pop_front();
+        }
+        self.progressed(now_ms)?;
+        Ok(Some(step.bytes))
+    }
+
+    fn progressed(&mut self, now_ms: i64) -> Result<(), String> {
+        if self.pending.is_empty() || now_ms - self.saved_ms >= PROGRESS_MS {
+            self.save(now_ms)?;
+        }
+        Ok(())
+    }
+
+    fn save(&mut self, now_ms: i64) -> Result<(), String> {
+        let behind = self
+            .pending
+            .iter()
+            .filter(|transcript| {
+                self.places
+                    .get(&transcript.path)
+                    .is_none_or(|place| !place.whole)
+                    // One that appeared since the last look only holds what
+                    // was used since.
+                    && self
+                        .before_ms
+                        .is_none_or(|before| transcript.modified_ms < before)
+            })
+            .map(|transcript| transcript.modified_ms);
+        let mut progress = Progress {
+            at_ms: self.progress.at_ms,
+            ..Progress::default()
+        };
+        for modified_ms in behind {
+            progress.since_ms = progress.since_ms.max(Some(modified_ms));
+            progress.left += 1;
+        }
+        self.saved_ms = now_ms;
+        self.progress = progress;
+        self.store.set_progress(progress)
+    }
+}
+
+#[cfg(test)]
+mod tests;

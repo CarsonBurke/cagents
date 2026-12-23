@@ -130,7 +130,14 @@ async fn broker_rejects_work_requiring_a_permanently_unavailable_journal() {
     let review = || ReviewUpdate::Observed(VecDeque::new());
     handle.enqueue_review_update(review()).unwrap();
     let receipt = handle
-        .commit_retained_turn(TerminalId::new(), Uuid::new_v4(), 1, 1, BTreeSet::new())
+        .commit_retained_turn(
+            TerminalId::new(),
+            Uuid::new_v4(),
+            1,
+            1,
+            BTreeSet::new(),
+            || (),
+        )
         .unwrap();
     let mut broker = std::pin::pin!(run(
         Arc::downgrade(&shared),
@@ -2397,7 +2404,7 @@ fn retained_turn_before_the_portal_send_defers_only_its_lineage() {
     assert!(!retained_turn_pending(&reference, &prior));
 
     let receipt = handle
-        .commit_retained_turn(session, Uuid::new_v4(), 1, 2, [predecessor].into())
+        .commit_retained_turn(session, Uuid::new_v4(), 1, 2, [predecessor].into(), || ())
         .unwrap();
     assert!(retained_turn_pending(&reference, &prior));
     assert!(retained_turn_pending(&reference, &previous));
@@ -2437,8 +2444,11 @@ fn retained_turn_keeps_its_delivery_fence_across_failed_and_suspended_writes() {
     let (shared, _receiver) = shared();
     let handle = Handle(shared.clone());
     let actor = Uuid::new_v4();
+    let (started, starts) = std::sync::mpsc::channel();
     let receipt = handle
-        .commit_retained_turn(session, actor, 1, 2, [predecessor].into())
+        .commit_retained_turn(session, actor, 1, 2, [predecessor].into(), move || {
+            started.send(()).unwrap();
+        })
         .unwrap();
 
     let mut pending = take_pending(&shared);
@@ -2446,6 +2456,7 @@ fn retained_turn_keeps_its_delivery_fence_across_failed_and_suspended_writes() {
         .flush_retained_turns(store.journal().unwrap(), false, |_| panic!("uncommitted"))
         .unwrap_err();
     assert!(error.contains("write refused"));
+    assert!(starts.try_recv().is_err());
     store.retry_failed_write(error, now);
     let mut pending = pending.deferred().followed_by(take_pending(&shared));
     assert!(store.journal().is_err());
@@ -2474,6 +2485,7 @@ fn retained_turn_keeps_its_delivery_fence_across_failed_and_suspended_writes() {
         })
         .unwrap();
     assert_eq!(receipt.try_recv(), Ok(Ok(())));
+    assert_eq!(starts.try_iter().count(), 1);
     assert_eq!(shared.retained_turn_slots.available_permits(), MAX_PENDING);
     assert_eq!(
         delivery,
@@ -2492,7 +2504,9 @@ fn retained_turn_keeps_its_delivery_fence_across_failed_and_suspended_writes() {
         .unwrap()
         .unwrap();
     let retry = handle
-        .commit_retained_turn(session, actor, 1, 2, [predecessor].into())
+        .commit_retained_turn(session, actor, 1, 2, [predecessor].into(), || {
+            panic!("a turn started twice")
+        })
         .unwrap();
     take_pending(&shared)
         .flush_retained_turns(journal, false, |_| {
@@ -2516,7 +2530,7 @@ fn a_detached_retained_turn_settles_during_ordinary_shutdown() {
     let handle = Handle(shared.clone());
     drop(
         handle
-            .commit_retained_turn(session, Uuid::new_v4(), 1, 2, BTreeSet::new())
+            .commit_retained_turn(session, Uuid::new_v4(), 1, 2, BTreeSet::new(), || ())
             .unwrap(),
     );
     let mut pending = take_pending(&shared).deferred();
@@ -2551,11 +2565,11 @@ fn retirement_settles_older_retained_markers_before_releasing_their_replay_fence
         .unwrap();
 
     let queued = handle
-        .commit_retained_turn(session, old_actor, 1, 2, [predecessor].into())
+        .commit_retained_turn(session, old_actor, 1, 2, [predecessor].into(), || ())
         .unwrap();
     let deferred = take_pending(&shared).deferred();
     let shared_duplicate = handle
-        .commit_retained_turn(session, old_actor, 1, 2, [predecessor].into())
+        .commit_retained_turn(session, old_actor, 1, 2, [predecessor].into(), || ())
         .unwrap();
     // A first genuine start from another retiring actor also has to
     // commit even though the original actor no longer owns a pane.
@@ -2572,12 +2586,13 @@ fn retirement_settles_older_retained_markers_before_releasing_their_replay_fence
             1,
             2,
             [another_predecessor].into(),
+            || (),
         )
         .unwrap();
     handle.retire(another_session);
     handle.retire(session);
     let replacement = handle
-        .commit_retained_turn(session, Uuid::new_v4(), 1, 2, BTreeSet::new())
+        .commit_retained_turn(session, Uuid::new_v4(), 1, 2, BTreeSet::new(), || ())
         .unwrap();
 
     let mut pending = deferred.followed_by(take_pending(&shared));

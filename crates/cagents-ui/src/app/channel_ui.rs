@@ -51,21 +51,84 @@ pub(super) fn close_captured_chat(
     source: crate::chat::Session,
 ) -> Result<(), String> {
     let socket = endpoint.socket_path().map_err(|error| error.to_string())?;
-    let Some(mut client) = connect_for_chat_close(&socket, &source)? else {
+    let Some(mut client) =
+        connect_for_chat_close(&socket, &source).map_err(ChatCloseConnectError::into_reason)?
+    else {
         return Ok(());
     };
     close_captured_chat_with(&mut client, &source)
 }
 
+/// A connection to stop `source` over, or `None` when no daemon runs and it
+/// is known to have ended with it. Nothing has been asked of the daemon yet
+/// when this fails, so one that didn't answer is told apart from a refusal:
+/// the stop is still to be sent.
 pub(super) fn connect_for_chat_close(
     socket: &std::path::Path,
     source: &crate::chat::Session,
-) -> Result<Option<crate::control::ControlClient>, String> {
-    let client = connect(socket)?;
+) -> Result<Option<crate::control::ControlClient>, ChatCloseConnectError> {
+    let client = try_connect(socket).map_err(|error| {
+        if unanswered(&error) {
+            ChatCloseConnectError::Unanswered(cannot_close_sessions(&error))
+        } else {
+            ChatCloseConnectError::Refused(cannot_close_sessions(&error))
+        }
+    })?;
     if client.is_none() {
-        no_daemon_captured_close_result(source)?;
+        no_daemon_captured_close_result(source).map_err(ChatCloseConnectError::Refused)?;
     }
     Ok(client)
+}
+
+/// Why no connection was made to stop a conversation over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ChatCloseConnectError {
+    /// The daemon is there but didn't answer in time, or the connection
+    /// broke: asked again later, it may well take the stop.
+    Unanswered(String),
+    /// Asking again changes nothing by itself.
+    Refused(String),
+}
+
+impl ChatCloseConnectError {
+    pub(super) fn into_reason(self) -> String {
+        match self {
+            Self::Unanswered(reason) | Self::Refused(reason) => reason,
+        }
+    }
+}
+
+/// Finding the daemon, or starting it, before a stop is tried again.
+impl From<crate::terminal::HostedTerminalStartError> for ChatCloseConnectError {
+    fn from(error: crate::terminal::HostedTerminalStartError) -> Self {
+        use crate::terminal::HostedTerminalStartError as E;
+        let slow = match &error {
+            E::Connect(error) | E::HostProtocol(error) => unanswered(error),
+            E::HostSocket { source, .. } => source.kind() != std::io::ErrorKind::PermissionDenied,
+            E::HostReadyTimeout { .. } | E::UpdateInProgress(_) => true,
+            _ => false,
+        };
+        let reason = error.to_string();
+        if slow {
+            Self::Unanswered(reason)
+        } else {
+            Self::Refused(reason)
+        }
+    }
+}
+
+/// Whether `error`, from connecting, means only that the daemon is slow or
+/// went away meanwhile. One of another version, or that turns this window
+/// away, answers the same however often it is asked.
+fn unanswered(error: &crate::control::ControlError) -> bool {
+    use crate::{control::ControlError as E, terminal::ipc::FrameError};
+    match error {
+        E::Connect(error) => error.kind() != std::io::ErrorKind::PermissionDenied,
+        E::ReplyTimeout { .. } | E::ConnectionClosed | E::Frame(FrameError::Io(_)) => true,
+        E::NotSent(error) => unanswered(error),
+        E::Remote { retryable, .. } | E::ConnectionRejected { retryable, .. } => *retryable,
+        _ => false,
+    }
 }
 
 fn no_daemon_captured_close_result(source: &crate::chat::Session) -> Result<(), String> {
@@ -74,7 +137,7 @@ fn no_daemon_captured_close_result(source: &crate::chat::Session) -> Result<(), 
         || source.native_continuity.retains_provider()
     {
         return Err(
-            "Reconnect the daemon to confirm the retained native provider has stopped".into(),
+            "Its agent may still be running, and only Cagents' background service can tell. Try again once it answers".into(),
         );
     }
     Ok(())
@@ -420,7 +483,7 @@ fn no_daemon_close_result(sessions: &[CardKind]) -> Result<(), String> {
         .iter()
         .any(|kind| matches!(kind, CardKind::Chat(session) if may_have_retained_owner(session)))
     {
-        Err("Reconnect the daemon to confirm the retained native provider has stopped".into())
+        Err("Its agent may still be running, and only Cagents' background service can tell. Try again once it answers".into())
     } else {
         Ok(())
     }
@@ -429,6 +492,16 @@ fn no_daemon_close_result(sessions: &[CardKind]) -> Result<(), String> {
 /// A connection to the daemon, or `None` when no daemon is running. Retained
 /// native owners can outlive it, so callers must not treat this as their exit.
 fn connect(socket: &std::path::Path) -> Result<Option<crate::control::ControlClient>, String> {
+    try_connect(socket).map_err(|error| cannot_close_sessions(&error))
+}
+
+fn cannot_close_sessions(error: &crate::control::ControlError) -> String {
+    format!("Cannot reach the daemon to close sessions: {error}")
+}
+
+fn try_connect(
+    socket: &std::path::Path,
+) -> Result<Option<crate::control::ControlClient>, crate::control::ControlError> {
     match crate::control::ControlClient::connect(socket) {
         Ok(client) => Ok(Some(client)),
         Err(crate::control::ControlError::Connect(error))
@@ -439,9 +512,7 @@ fn connect(socket: &std::path::Path) -> Result<Option<crate::control::ControlCli
         {
             Ok(None)
         }
-        Err(error) => Err(format!(
-            "Cannot reach the daemon to close sessions: {error}"
-        )),
+        Err(error) => Err(error),
     }
 }
 
@@ -556,7 +627,7 @@ pub struct State {
     /// are projected again then.
     pub(super) schedule_changes_at: Option<u64>,
     /// The same for the rows outside the channels; see
-    /// [`Cagents::refresh_row_schedules`].
+    /// [`Cagents::refresh_chat_rows`].
     pub(super) row_schedule_changes_at: Option<u64>,
     /// A confirmed deletion waiting while the user saves or discards the
     /// unsaved editors it named, with the consent they gave.
@@ -610,6 +681,9 @@ pub struct State {
     reopening: HashMap<ChannelId, PendingReopen>,
     deferred_writes: HashMap<ChannelId, DeferredChannelWrite>,
     deferred_titles: HashMap<CardId, DeferredChannelTitle>,
+    /// The numbers that tell apart a project's channels that took the same
+    /// title from their conversations.
+    same_names: super::same_names::SameNames<ProjectId, ChannelId>,
     /// Emptied channels waiting for their view publication to settle, by the
     /// incarnation the close saw, with what made each a candidate. The
     /// registry checks that incarnation and the settled view revision before
@@ -886,6 +960,22 @@ impl Consent {
         self.conversations
     }
 
+    /// The agents among its panes that `state` shows in the middle of what
+    /// they were asked, waiting for the person or their own background work
+    /// included. Read as the confirmation is drawn:
+    /// one can start or finish while it is open.
+    pub(super) fn working_agents(&self, state: &crate::sidebar::SidebarState) -> Vec<CardId> {
+        self.panes
+            .iter()
+            .map(|(card, _)| *card)
+            .filter(|card| {
+                state
+                    .card_activity(*card)
+                    .is_some_and(|activity| activity.state.is_unfinished())
+            })
+            .collect()
+    }
+
     /// The conversations and terminals deleting closes, as the confirmation
     /// names them: "its conversation and 2 terminals".
     fn closes(&self) -> Option<String> {
@@ -1028,11 +1118,84 @@ impl State {
 impl Cagents {
     /// Utility panes and closed chats do not own the channel conversation name.
     pub(super) fn channel_primary_chat(&self, channel: &ProjectChannel) -> Option<CardId> {
-        channel.cards.iter().copied().find(|id| {
-            self.card_state(*id).is_some_and(|card| {
-                card.existence.is_open() && matches!(card.kind, CardKind::Chat(_))
-            })
-        })
+        channel
+            .cards
+            .iter()
+            .copied()
+            .find(|id| self.is_open_chat(*id))
+    }
+
+    pub(super) fn is_open_chat(&self, card: CardId) -> bool {
+        self.card_state(card)
+            .is_some_and(|card| card.existence.is_open() && matches!(card.kind, CardKind::Chat(_)))
+    }
+
+    /// The conversation that opening channel `id` goes to instead of `front`:
+    /// a pane that holds no conversation of its own, as a shell, a page or a
+    /// sign-in does. `None` where `front` is a conversation, or the channel
+    /// shows none.
+    fn chat_behind(&self, id: ChannelId, front: Option<CardId>) -> Option<CardId> {
+        let front = front?;
+        let state = self.card_state(front)?;
+        let converses = match &state.kind {
+            CardKind::Chat(_) => true,
+            CardKind::Terminal(_) if self.card_signs_in_to(front).is_some() => false,
+            // An agent the reader started in a shell is one too.
+            CardKind::Terminal(session) => {
+                crate::agent::Provider::recognize_launch(&session.launch).is_some()
+                    || self.sidebar_state.card_activity(front).is_some()
+            }
+            _ => false,
+        };
+        if converses {
+            return None;
+        }
+        let channel = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)?;
+        let there = |chat: &CardId| {
+            self.workspace.order().any(|card| card == *chat) && !self.closes_out_of_sight(*chat)
+        };
+        // The one they came from, which needn't be the channel's first.
+        let came_from = self
+            .workspace
+            .arrived_from(front)
+            .filter(|card| self.is_chat_card(*card));
+        [self.sign_in_origin_chat(front), came_from]
+            .into_iter()
+            .flatten()
+            .find(|chat| channel.cards.contains(chat))
+            .or_else(|| self.channel_primary_chat(channel))
+            .filter(there)
+    }
+
+    /// Has channel `id` open on its conversation rather than on a finished
+    /// sign-in left in front of it, which is an errand and not where the
+    /// reader was. One still running is what they come back to.
+    fn set_aside_sign_in(&mut self, id: ChannelId) {
+        let Some(index) = self
+            .durable
+            .channels
+            .iter()
+            .position(|channel| channel.id == id)
+        else {
+            return;
+        };
+        let channel = &self.durable.channels[index];
+        let Some(sign_in) = channel.focused.filter(|card| {
+            self.card_signs_in_to(*card).is_some() && self.ended_terminal(*card).is_some()
+        }) else {
+            return;
+        };
+        let chat = self
+            .sign_in_started_in(sign_in)
+            .filter(|chat| channel.cards.contains(chat) && self.is_chat_card(*chat))
+            .or_else(|| self.channel_primary_chat(channel));
+        if let Some(chat) = chat {
+            Arc::make_mut(&mut self.durable).channels[index].focused = Some(chat);
+        }
     }
 
     /// Shows channel `id` with a default pane when it holds none, recording
@@ -1142,11 +1305,11 @@ impl Cagents {
                 if let Err(error) = result {
                     self.status = Some(
                         TransientNotice::error(
+                            Raised::asked_if(requested_here),
                             "The channel was removed, but closing its sessions failed",
                         )
                         .with_workspace_error(error)
-                        .with_key(NoticeKey::ChannelDelete(id))
-                        .answering_request_if(requested_here),
+                        .with_key(NoticeKey::ChannelDelete(id)),
                     );
                 }
                 return Task::none();
@@ -1194,10 +1357,12 @@ impl Cagents {
                         })
                         .unwrap_or(Cow::Borrowed("the channel"));
                     self.status = Some(
-                        TransientNotice::error(format!("Could not delete {title}"))
-                            .with_workspace_error(error.clone())
-                            .with_key(NoticeKey::ChannelDelete(id))
-                            .answering_request_if(requested_here),
+                        TransientNotice::error(
+                            Raised::asked_if(requested_here),
+                            format!("Could not delete {title}"),
+                        )
+                        .with_workspace_error(error.clone())
+                        .with_key(NoticeKey::ChannelDelete(id)),
                     );
                     self.channel_ui.failed.insert(id, error);
                     self.refresh_sidebar_channels();
@@ -1257,6 +1422,16 @@ impl Cagents {
             // nothing, and this refuses anything that raced it.
             Action::Open(id) if self.channel_ui.is_deleting(id) => Task::none(),
             Action::Open(id) => {
+                let shown = self.durable.active_channel == Some(id) && !self.slots_shown();
+                // The row is the conversation's, so choosing it while a pane
+                // that only stands beside that conversation is in front goes
+                // to the conversation.
+                if shown && let Some(chat) = self.chat_behind(id, self.remembered_focus()) {
+                    return self.choose_workspace_card(chat);
+                }
+                if !shown {
+                    self.set_aside_sign_in(id);
+                }
                 // Going to the channel already open goes back to the pane
                 // last chosen there, not one the pointer crossed on its way
                 // to the sidebar. Callers going to a pane of their own focus
@@ -1299,13 +1474,7 @@ impl Cagents {
                 {
                     self.refresh_sidebar_channels();
                 }
-                let focus = self.nested_modal_focus_target().unwrap_or_else(|| {
-                    self.workspace
-                        .focused()
-                        .map(|card| self.card_keyboard_focus(card))
-                        .unwrap_or_else(|| widget::Id::new(TOOLBAR_FOCUS_ID))
-                });
-                iced::widget::operation::focus(focus).map(cosmic::Action::App)
+                self.focus_after_dialog()
             }
         }
     }
@@ -1368,7 +1537,10 @@ impl Cagents {
         if self.project_ui.removing.contains_key(&project.repository)
             || self.project_ui.closed.contains(&project.repository)
         {
-            self.status = Some(TransientNotice::warning("That project is being removed."));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "That project is being removed.",
+            ));
             return None;
         }
         // Its new panes start in this directory, so it must not be removed
@@ -1620,7 +1792,7 @@ impl Cagents {
                     } else {
                         self.channel_ui.deleting.remove(&id);
                         self.channel_ui.failed.insert(id, changed.into());
-                        self.status = Some(TransientNotice::warning(changed));
+                        self.status = Some(TransientNotice::warning(Raised::Asked, changed));
                         self.refresh_sidebar_channels();
                     }
                 }
@@ -1629,7 +1801,7 @@ impl Cagents {
                         tasks.push(self.resume_channel_deletion(id));
                     } else {
                         self.cancel_channel_deletion(id);
-                        self.status = Some(TransientNotice::warning(changed));
+                        self.status = Some(TransientNotice::warning(Raised::Asked, changed));
                     }
                 }
             }
@@ -1690,7 +1862,7 @@ impl Cagents {
             }
         }
         if active {
-            self.status = Some(TransientNotice::warning(error).answering_request());
+            self.status = Some(TransientNotice::warning(Raised::Asked, error));
         }
     }
 
@@ -2680,7 +2852,7 @@ impl Cagents {
                 continue;
             };
             if let Some(blocker) = self.channel_deletion_blocker(&cards) {
-                self.status = Some(TransientNotice::warning(blocker));
+                self.status = Some(TransientNotice::warning(Raised::Asked, blocker));
                 continue;
             }
             self.channel_ui.deferred_project_deletions.remove(&id);
@@ -2836,7 +3008,7 @@ impl Cagents {
             self.channel_ui.deleting.remove(&id);
             self.channel_ui.failed.insert(id, reason.into());
             self.status =
-                Some(TransientNotice::warning(reason).with_key(NoticeKey::ChannelDelete(id)));
+                Some(TransientNotice::warning(Raised::Asked, reason).with_key(NoticeKey::ChannelDelete(id)));
             self.refresh_sidebar_channels();
             Task::none()
         } else if starting {
@@ -3235,7 +3407,8 @@ impl Cagents {
         }
         if retained_scope.is_some() {
             self.status = Some(TransientNotice::warning(
-                "A channel was deleted in another client. Your unsaved work and running conversations stay in its worktree.",
+                Raised::Background,
+                "A channel was deleted in another window. Your unsaved work and running conversations stay in its worktree.",
             ));
         }
         Some(if was_active {
@@ -3402,17 +3575,13 @@ impl Cagents {
                 Some(closes) => format!("Delete \"{}\" and close {closes}?", dialog.title),
             }),
         ];
+        let working = dialog.consent.working_agents(&self.sidebar_state);
+        rows.extend(self.stopped_cards(&working).map(super::notice_warning));
         if let Some(kept) = &dialog.kept {
             rows.push(design::caption(kept.as_str()).into());
         }
         if let Some(unsaved) = unsaved_editors_notice(&dialog.consent.unsaved) {
-            rows.push(
-                widget::text::body(unsaved)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .width(Length::Fill)
-                    .into(),
-            );
+            rows.push(super::notice_warning(unsaved));
         }
         if dialog.changed {
             rows.push(
@@ -3548,6 +3717,7 @@ impl Cagents {
         super::terminal_output_tests::record_sidebar_refresh();
         self.sidebar_state
             .set_channel_selected(self.durable.active_channel.is_some());
+        self.sync_failures();
         self.refresh_attention_projection();
         let registry = self.workspace_model.identity;
         let durable = &self.durable;
@@ -3586,6 +3756,23 @@ impl Cagents {
                 .collect::<HashSet<_>>();
             self.channel_ui.failed.retain(|id, _| live.contains(id));
         }
+        let positions = durable
+            .channels
+            .iter()
+            .enumerate()
+            .map(|(position, channel)| (channel.id, position))
+            .collect::<HashMap<_, _>>();
+        self.channel_ui.same_names.replace(
+            project_channels
+                .values()
+                .flatten()
+                .filter(|channel| !channel.title.is_empty() && !channel.title_source.is_given())
+                .map(|channel| (channel.id, (channel.project_id, channel.title.clone())))
+                .collect(),
+        );
+        self.channel_ui
+            .same_names
+            .renumber(|id| positions.get(id).copied().unwrap_or(usize::MAX));
         // The active channel's strip can run ahead of its saved card list: a
         // pane inserted mid-strip is appended there until the next save. Its
         // panes are read in strip order, so the leftmost agent leads at once.
@@ -3628,7 +3815,7 @@ impl Cagents {
                 let title = if channel.title.is_empty() {
                     Cow::Borrowed(unnamed.as_ref())
                 } else {
-                    Cow::Borrowed(channel.title.as_str())
+                    Cow::Borrowed(channel_ui.same_names.shown(channel.id, &channel.title))
                 };
                 let selected = durable.active_channel == Some(channel.id);
                 let deletion = channel_ui.row_deletion(channel.id);
@@ -3637,6 +3824,8 @@ impl Cagents {
                 let mut has_panes = false;
                 let mut members = sidebar::ChannelMembers::default();
                 let mut schedules = Vec::new();
+                let mut unfinished = Vec::new();
+                let mut backgrounds = Vec::new();
                 let mut notification_preview: Option<&super::notification_ui::Preview> = None;
                 let mut session_channel_title = None;
                 let panes = match &active_order {
@@ -3680,6 +3869,8 @@ impl Cagents {
                     {
                         chats += 1;
                     }
+                    unfinished.extend(self.notification_ui.unfinished.fact(card));
+                    backgrounds.extend(state.card_background(*id));
                     let attention = state.card_attention(*id);
                     // Only a chat's connection reports a schedule, so one
                     // left from a chat since handed to a terminal is stale.
@@ -3754,6 +3945,8 @@ impl Cagents {
                 }
                 let activity = attention.activity();
                 let unread = attention.unread != 0;
+                let unfinished = sidebar::Unfinished::of(unfinished);
+                let background = sidebar::background_line(backgrounds, now);
                 let scheduled =
                     super::chat_ui::schedule_row_headline(schedules.iter().copied(), now);
                 if let Some(at) = schedules
@@ -3818,6 +4011,8 @@ impl Cagents {
                         && row.deletion == deletion
                         && row.notification_preview.as_ref() == notification_preview
                         && row.scheduled == scheduled
+                        && row.unfinished == unfinished
+                        && row.background == background
                         && row.branch.as_deref() == branch
                 });
                 if !unchanged {
@@ -3845,6 +4040,8 @@ impl Cagents {
                     row = row
                         .with_notification_preview(notification_preview.cloned())
                         .with_scheduled(scheduled)
+                        .with_unfinished(unfinished)
+                        .with_background(background)
                         .with_branch(branch.map(str::to_owned));
                     changed_rows.push((position, index, row));
                 }
@@ -3856,7 +4053,7 @@ impl Cagents {
         }
         self.work_ui.place_sessions(places);
         self.channel_ui.schedule_changes_at = schedule_changes_at;
-        self.refresh_row_schedules(now);
+        self.refresh_chat_rows(now);
         if changed_rows.is_empty() && row_counts.is_empty() {
             return;
         }
@@ -3878,11 +4075,13 @@ impl Cagents {
 
 impl Cagents {
     /// What the rows outside the channels say of the scheduled chats they
-    /// show, as a channel's row says of its own: a worktree's or checkout's,
-    /// a pane's, and a folded header's. Where a chat shows depends on the
-    /// pane checkouts and attention owners the worktree pass derives after
-    /// the channels', so both passes end here.
-    pub(super) fn refresh_row_schedules(&mut self, now: u64) {
+    /// show, of what resting ones left running and of what stopped ones left
+    /// unfinished, as a channel's row
+    /// says of its own: a worktree's or checkout's, a pane's, and a folded
+    /// header's. Where a chat shows depends on the pane checkouts and
+    /// attention owners the worktree pass derives after the channels', so
+    /// both passes end here.
+    pub(super) fn refresh_chat_rows(&mut self, now: u64) {
         let mut changes_at = None::<u64>;
         let mut row_schedules = BTreeMap::new();
         for (row, schedules) in self
@@ -3902,6 +4101,26 @@ impl Cagents {
         }
         self.sidebar_state.set_row_schedules(row_schedules);
         self.channel_ui.row_schedule_changes_at = changes_at;
+        let unfinished = self
+            .sidebar_state
+            .chat_rows(
+                &self.durable,
+                &self.sidebar_model.projects,
+                self.unfinished_cards(),
+            )
+            .into_iter()
+            .filter_map(|(row, facts)| Some((row, sidebar::Unfinished::of(facts)?)))
+            .collect();
+        self.sidebar_state.set_row_unfinished(unfinished);
+        let backgrounds = self
+            .sidebar_state
+            .background_rows(&self.durable, &self.sidebar_model.projects)
+            .into_iter()
+            .filter_map(|(row, agents)| {
+                Some((row, Arc::from(sidebar::background_line(agents, now)?)))
+            })
+            .collect();
+        self.sidebar_state.set_row_backgrounds(backgrounds);
     }
 
     /// Folds attention into the rows the sidebar draws: counts first, then
