@@ -673,7 +673,35 @@ pub struct KeptChatDraft {
     /// linked to the exact terminal that took its place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub returned_terminal: Option<TerminalId>,
+    /// Messages the conversation may already have: see [`UnconfirmedMessage`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed: Vec<UnconfirmedMessage>,
     pub closed_at_unix_ms: i64,
+}
+
+/// A message sent whose outcome nobody confirmed. The conversation may have
+/// it, so it is never put in the composer nor sent by itself: the window that
+/// shows the conversation next says so, and asks its daemon what became of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnconfirmedMessage {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::chat::Attachment>,
+    pub mode: crate::chat::PromptMode,
+    #[serde(flatten)]
+    pub sending: MessageSending,
+    /// The earlier times it was sent, oldest first. Each may have arrived.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<MessageSending>,
+}
+
+/// One time a message was sent: the key it went under, and the daemon it
+/// went to, once it did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageSending {
+    pub key: crate::chat::DeliveryKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<HostSessionProof>,
 }
 
 pub type ExitedQueueKey = (TerminalId, [u8; 32]);
@@ -723,7 +751,10 @@ impl KeptChatDraft {
     pub const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.attachments.is_empty() && self.waiting.is_empty()
+        self.text.is_empty()
+            && self.attachments.is_empty()
+            && self.waiting.is_empty()
+            && self.unconfirmed.is_empty()
     }
 
     pub fn has_saved_data(&self) -> bool {
@@ -2519,6 +2550,10 @@ pub struct WorkspaceState {
     /// keyed by the chat's card: see [`UpdateHeldPrompt`].
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub chat_update_held: HashMap<CardId, Vec<UpdateHeldPrompt>>,
+    /// Messages each chat may already have, in the order they were written:
+    /// see [`UnconfirmedMessage`].
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub chat_unconfirmed: HashMap<CardId, Vec<UnconfirmedMessage>>,
     /// Provider-declined prompts outlive a runtime and its pane allocation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovered_chat_prompts: Vec<RecoveredChatPrompts>,
@@ -2662,6 +2697,7 @@ impl Default for WorkspaceState {
             chat_draft_models: HashMap::new(),
             chat_waiting_messages: HashMap::new(),
             chat_update_held: HashMap::new(),
+            chat_unconfirmed: HashMap::new(),
             recovered_chat_prompts: Vec::new(),
             kept_chat_drafts: HashMap::new(),
             returned_chat_queues: BTreeMap::new(),

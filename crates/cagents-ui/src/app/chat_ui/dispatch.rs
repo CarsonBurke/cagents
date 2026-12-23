@@ -106,7 +106,8 @@ impl Cagents {
         let recovery_target = match &action {
             Action::CommandFinished(target, ..)
             | Action::ProviderParkedBeforeSend(target, _)
-            | Action::MessageRefused(target, ..) => Some(*target),
+            | Action::UnconfirmedBecame(target, _)
+            | Action::AskDeliveringAgain(target) => Some(*target),
             _ => mutation,
         };
         let insertion_before = mutation.filter(|target| {
@@ -167,7 +168,16 @@ impl Cagents {
             )),
             _ => None,
         };
+        // What was picked for a draft, or its permissions having been read,
+        // settles what stands in for the choices for new chats.
+        let settled = match &action {
+            Action::DraftPermissionResolved(target, ..) => Some(target.card),
+            action => action.settings_choice().map(|target| target.card),
+        };
         let task = Task::batch([failed_start_cleanup, self.handle_chat_ui_inner(action)]);
+        if settled.is_some() {
+            self.note_draft_stand_ins(settled);
+        }
         let task = if let Some(target) = recovery_target
             && self.chat_runtime_mut(target).is_some()
             && self.checkpoint_card_recovered_prompts(target.card)
@@ -1846,6 +1856,9 @@ impl Cagents {
                     runtime.permissions_form.page = page;
                 }
             }
+            Action::MakeDefault(target, part) => return self.make_default(target, part),
+            Action::UndoDefault(target) => return self.undo_default(target),
+            Action::OpenNewChatsSettings => return self.open_new_chats_settings(),
             Action::PermissionRuleText(target, text) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.permissions_form.rule = text;
@@ -2641,7 +2654,6 @@ impl Cagents {
                     && !runtime.composer_has_draft()
                     && runtime.commands.unsent().nth(1).is_none()
                     && runtime.followups.is_empty();
-                runtime.commands.never_delivered(id);
                 let snapshot = Arc::make_mut(&mut runtime.snapshot);
                 snapshot.provider_parked = true;
                 snapshot.exited = true;
@@ -2657,12 +2669,52 @@ impl Cagents {
                 };
                 return Task::batch([restored, submit]);
             }
-            Action::MessageRefused(target, id, error) => {
+            Action::UnconfirmedBecame(target, answers) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                runtime.commands.never_delivered(id);
-                return self.handle_chat_ui_inner(Action::CommandFinished(target, id, Err(error)));
+                let again = answers
+                    .iter()
+                    .any(|(_, became)| *became == chat::sent::Became::Pending);
+                let changed = answers
+                    .iter()
+                    .any(|(_, became)| *became != chat::sent::Became::Pending);
+                let returned: Vec<_> = answers
+                    .into_iter()
+                    .filter_map(|(key, became)| runtime.commands.became(key, became))
+                    .collect();
+                let came_back = !returned.is_empty();
+                if came_back {
+                    // What waited behind them comes back with them.
+                    let note = match (returned.len(), runtime.followups.is_empty()) {
+                        (1, true) => "Your message wasn't sent. It's back in the composer.",
+                        (1, false) => {
+                            "Your message wasn't sent. It's back in the composer, with what waited behind it."
+                        }
+                        (_, true) => "Your messages weren't sent. They're back in the composer.",
+                        (_, false) => {
+                            "Your messages weren't sent. They're back in the composer, with what waited behind them."
+                        }
+                    };
+                    runtime.note_attempt(note);
+                    runtime.take_back_lined_up(returned);
+                }
+                runtime.prepare_local_prompt();
+                if changed {
+                    self.persist();
+                }
+                if again {
+                    return cosmic::task::future(async move {
+                        tokio::time::sleep(commands::ASK_DELIVERING_EVERY).await;
+                        Message::ChatUi(Action::AskDeliveringAgain(target))
+                    });
+                }
+            }
+            Action::AskDeliveringAgain(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.commands.ask_delivering_again();
+                    return self.ask_unconfirmed(target);
+                }
             }
             Action::CommandFinished(target, id, result) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -2732,12 +2784,12 @@ impl Cagents {
                 let answer_session = runtime.session.id;
                 let answer_ok = result.is_ok();
                 let mut followups_sent = false;
+                let mut doubted = false;
                 let mut due = Task::none();
                 // A message whose outcome is unknown, with what the
-                // provider said of it, where it said anything. One sent
-                // again stays unknown whatever went wrong this time, as its
-                // first sending may still arrive, unless the daemon says
-                // that was refused too: see [`Action::MessageRefused`].
+                // provider said of it, where it said anything. A copy of
+                // one stays unknown whatever went wrong this time: the
+                // first may have arrived.
                 let unconfirmed = match &result {
                     Err(error) => {
                         let outcome = chat::failure::DeliveryOutcome::parse(error)
@@ -2818,6 +2870,7 @@ impl Cagents {
                         // nothing of its first sending: it goes back to
                         // being not confirmed, as it was.
                         runtime.commands.return_unconfirmed(outgoing, command);
+                        doubted = true;
                         runtime.prepare_local_prompt();
                         runtime.note(error);
                         None
@@ -2829,30 +2882,9 @@ impl Cagents {
                         // going, as not confirmed, and what was written
                         // after it still goes. Held follow-ups it carried
                         // are in it now.
-                        if !pending.followups.is_empty() {
-                            let before = runtime.followups.len();
-                            runtime
-                                .followups
-                                .retain(|followup| !pending.followups.contains(&followup.id));
-                            followups_sent = runtime.followups.len() != before;
-                            let _ = runtime.present();
-                        }
-                        // The reader can still find it to write again,
-                        // whatever becomes of it here.
-                        if let Some(sent) = pending.sent.take() {
-                            runtime.remember_with_attachments(
-                                sent,
-                                std::mem::take(&mut pending.sent_attachments),
-                            );
-                        }
-                        let connection = runtime.handle().cloned();
-                        runtime.commands.hold_unconfirmed(
-                            outgoing,
-                            command,
-                            outcome.notice,
-                            connection.as_ref(),
-                        );
-                        runtime.prepare_local_prompt();
+                        runtime.commands.hold_unconfirmed(outgoing, command);
+                        runtime.let_go_as_unconfirmed(&mut pending);
+                        doubted = true;
                         // An outcome about the conversation is its state too.
                         if !outcome.notice {
                             runtime.note(error.clone());
@@ -3004,8 +3036,9 @@ impl Cagents {
                     self.sync_decision_inbox_summary();
                 }
                 // Sent follow-ups were saved with the draft, so a restart
-                // before the next save would offer them to send again.
-                if followups_sent {
+                // before the next save would offer them to send again. So
+                // was one now in doubt, which is no longer to be offered.
+                if followups_sent || doubted {
                     self.persist();
                 }
                 if let Some((prompt, has_image)) = first_prompt {
@@ -3017,6 +3050,7 @@ impl Cagents {
                 return Task::batch([
                     remember,
                     due,
+                    self.ask_unconfirmed(target),
                     self.next_chat_command(target),
                     self.dispatch_queued(target),
                     self.resume_history_navigation(target),
@@ -3064,6 +3098,7 @@ impl Cagents {
                     && runtime.commands.take_unconfirmed(key).is_some()
                 {
                     runtime.prepare_local_prompt();
+                    self.persist();
                 }
             }
             Action::CommandsDue(target) => {
@@ -4106,6 +4141,7 @@ impl Cagents {
                         Some(mode.clone()),
                     );
                     Arc::make_mut(&mut runtime.snapshot).permission_mode = Some(mode.clone());
+                    runtime.draft_mode_chosen = true;
                     let session = runtime.session.clone();
                     self.replace_chat_conversation(target.card, session);
                     let remember = if chosen {

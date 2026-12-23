@@ -1350,6 +1350,7 @@ impl Cagents {
                         into.set_candidates_enabled(settings.candidates_enabled);
                         into.chat_permission_modes = settings.chat_permission_modes.clone();
                         into.chat_model_preferences = settings.chat_model_preferences.clone();
+                        into.new_agents = settings.new_agents.clone();
                         into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
                         into.notify_merged_worktrees = settings.notify_merged_worktrees;
                     };
@@ -1357,7 +1358,7 @@ impl Cagents {
                         adopt(Arc::make_mut(&mut saved.settings));
                     }
                     drop(lane);
-                    self.observe_chat_model_preferences(&settings);
+                    let new_chats = self.new_chat_defaults();
                     let previous = self.settings.clone();
                     adopt(&mut self.settings);
                     adopt(Arc::make_mut(&mut self.settings_persistence.base));
@@ -1371,10 +1372,13 @@ impl Cagents {
                             .preferences(self.settings.notifications);
                     }
                     let candidates = self.sync_candidates_enabled();
-                    if self.account_ui.set_turned_off(&self.settings) {
-                        return Task::batch([candidates, self.accounts_surface_changed()]);
-                    }
-                    return candidates;
+                    let accounts = if self.account_ui.set_turned_off(&self.settings) {
+                        self.accounts_surface_changed()
+                    } else {
+                        Task::none()
+                    };
+                    let drafts = self.new_chat_defaults_changed(&new_chats);
+                    return Task::batch([candidates, accounts, drafts]);
                 }
                 Task::none()
             }
@@ -2798,13 +2802,22 @@ impl Cagents {
                 self.settings_ui.search.clear();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.category = category;
-                crate::settings_widgets::reveal_content_start()
+                Task::batch([
+                    crate::settings_widgets::reveal_content_start(),
+                    self.read_startable_modes(),
+                ])
             }
             Message::SettingsSearchChanged(query) => {
                 self.palette.clear_pressed_key_filter();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
+                // A search reaches the New chats settings from any page.
+                let modes = if self.settings_ui.search.is_empty() {
+                    self.read_startable_modes()
+                } else {
+                    Task::none()
+                };
                 self.settings_ui.search = query;
-                crate::settings_widgets::reveal_content_start()
+                Task::batch([crate::settings_widgets::reveal_content_start(), modes])
             }
             Message::SelectConflictLayout(layout) => {
                 self.palette.clear_pressed_key_filter();
@@ -2814,6 +2827,11 @@ impl Cagents {
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
+            Message::NewChats(change) => self.change_new_chats(change),
+            Message::StartableModesRead(modes) => {
+                self.settings_ui.startable_modes = modes;
+                Task::none()
+            }
             Message::SettingsDraftChanged { field, value } => {
                 self.queue_setting_input(field, value)
             }
@@ -2899,7 +2917,7 @@ impl Cagents {
             Message::BranchUi(action) => self.update_branch_ui(action),
             Message::AccountUi(action) => {
                 let task = self.update_account_ui(action);
-                self.note_unlisted_models(None);
+                self.note_draft_stand_ins(None);
                 task
             }
             Message::ResumeConversation(action) => {

@@ -7353,6 +7353,8 @@ fn device_discovery_updates_cached_presence_before_releasing_manual_usage() {
         supports_antigravity_resume_policy: true,
         new_agents: None,
         signed_out: Default::default(),
+        turned_off: Default::default(),
+        proven: Default::default(),
     };
     drop(app.update(Message::AccountUi(Action::RemoteLoaded(
         generation.wrapping_sub(1),

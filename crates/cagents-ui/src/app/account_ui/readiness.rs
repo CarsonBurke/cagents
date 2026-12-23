@@ -68,23 +68,6 @@ impl Readiness {
         matches!(self, Self::SignedOut { .. } | Self::Missing)
     }
 
-    /// How early an agent is tried for a new conversation, among those that
-    /// are not missing: one known signed out comes last, and one nothing was
-    /// ever confirmed for comes after the others.
-    pub(in crate::app) fn preference(self) -> u8 {
-        match self {
-            Self::SignedOut { .. } | Self::Missing => 2,
-            Self::Unknown | Self::SelfManaged | Self::Unconfirmed { signed_in_at: None } => 1,
-            Self::Ready
-            | Self::OutOfUsage
-            | Self::Checking
-            | Self::Unreported
-            | Self::Unconfirmed {
-                signed_in_at: Some(_),
-            } => 0,
-        }
-    }
-
     pub(in crate::app) fn label(self) -> &'static str {
         match self {
             Self::Ready => "Ready",

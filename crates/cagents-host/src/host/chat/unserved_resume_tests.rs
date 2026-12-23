@@ -531,7 +531,11 @@ exec /bin/sleep 60
     let running = if boot {
         let settings = crate::instance::settings_path().unwrap();
         std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        std::fs::write(settings, "resume_sessions_after_reboot = true\n").unwrap();
+        let opted_in = crate::settings::AppSettings {
+            resume_sessions_after_reboot: true,
+            ..Default::default()
+        };
+        crate::settings::save(settings, &opted_in).unwrap();
         if mode == PairedResume::StalledBoot {
             use crate::notifications::{Application, Kind, Preferences};
             let notifications =

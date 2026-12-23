@@ -157,14 +157,17 @@ impl Cagents {
         self.available_chat_provider().unwrap_or(Provider::Codex)
     }
 
-    /// The provider a new conversation starts on: the focused or latest open
-    /// conversation's, else Codex, else the first other provider with native
-    /// chat. Each must be turned on, and not known to lack its CLI where this
-    /// window's conversations run, as Accounts reports: a device window
-    /// skips a provider its device doesn't have. `None` when none qualifies.
+    /// The provider a new conversation starts on, as
+    /// [`crate::new_agents::Defaults::harness`] resolves this window's
+    /// defaults: starting with what was used last, the focused or latest
+    /// open conversation's, else the one last used; otherwise the one chosen
+    /// in Settings. One turned off, missing or signed out where this
+    /// window's conversations run, as Accounts reports, gives way to the
+    /// first that can start one. `None` when none can.
     pub(in crate::app) fn available_chat_provider(&self) -> Option<Provider> {
         let available = |provider| self.chat_provider_available(provider);
-        self.workspace
+        let current = self
+            .workspace
             .focused()
             .and_then(|card| self.card_state(card))
             .into_iter()
@@ -180,8 +183,8 @@ impl Cagents {
                     Some(session.launch.provider)
                 }
                 _ => None,
-            })
-            .or_else(|| self.default_chat_provider())
+            });
+        self.new_chat_harness(current).provider
     }
 
     /// Whether `provider` is turned on and not known to lack its CLI where
@@ -191,17 +194,10 @@ impl Cagents {
     }
 
     /// The provider a new conversation starts on when no open conversation
-    /// names one: Codex, else the first other available provider with native
-    /// chat, passing over one that is signed out, or was never confirmed to
-    /// be signed in, while another could answer. It depends only on
-    /// Accounts, so every window of a device agrees.
+    /// names one. It depends only on the defaults and Accounts, so every
+    /// window of a computer agrees.
     pub(in crate::app) fn default_chat_provider(&self) -> Option<Provider> {
-        std::iter::once(Provider::Codex)
-            .chain(crate::account::Account::REPORTED)
-            .filter(|provider| {
-                provider.has_native_chat() && self.chat_provider_available(*provider)
-            })
-            .min_by_key(|provider| self.account_ui.readiness(*provider).preference())
+        self.new_chat_harness(None).provider
     }
 
     /// Whether every agent this window could start a conversation on is known
@@ -310,10 +306,11 @@ impl Cagents {
             %card,
             from = runtime.session.launch.provider.label(),
             to = provider.label(),
-            "moved an untouched draft to a provider that can answer"
+            "restarted an untouched draft as a new one"
         );
         runtime.snapshot = Arc::new(snapshot);
         runtime.unlisted_preference = unlisted;
+        runtime.draft_mode_chosen = false;
         runtime.set_session(session.clone());
         runtime.model_picker = None;
         runtime.close_account_picker();
@@ -647,6 +644,13 @@ impl Cagents {
             .filter(|(card, _)| open_cards.contains(card))
             .map(|(card, held)| (*card, held.clone()))
             .collect::<HashMap<_, _>>();
+        let mut chat_unconfirmed = self
+            .chat_ui
+            .unconfirmed
+            .iter()
+            .filter(|(card, _)| open_cards.contains(card))
+            .map(|(card, messages)| (*card, messages.clone()))
+            .collect::<HashMap<_, _>>();
         let open_chat_runtimes = self
             .cards
             .iter()
@@ -670,6 +674,12 @@ impl Cagents {
             let held = runtime.update_held_prompts(holds);
             if !held.is_empty() {
                 chat_update_held.entry(*card).or_default().extend(held);
+            }
+            let unconfirmed = runtime
+                .commands
+                .unconfirmed_to_save(commands::Leaving::Window);
+            if !unconfirmed.is_empty() {
+                chat_unconfirmed.insert(*card, unconfirmed);
             }
             let (draft, attachments) = runtime.persistent_draft_without_update_held(holds);
             if let Some(delivery) = runtime.pending_draft_delivery(&draft, &attachments) {
@@ -764,6 +774,9 @@ impl Cagents {
         }
         if chat_update_held != self.durable.chat_update_held {
             Arc::make_mut(&mut self.durable).chat_update_held = chat_update_held;
+        }
+        if chat_unconfirmed != self.durable.chat_unconfirmed {
+            Arc::make_mut(&mut self.durable).chat_unconfirmed = chat_unconfirmed;
         }
         if repository_navigation != self.durable.repository_navigation {
             let durable = Arc::make_mut(&mut self.durable);
@@ -1763,6 +1776,9 @@ impl Cagents {
     /// conversation's first message, once.
     pub(in crate::app) fn restore_saved_draft(&mut self, card: CardId, runtime: &mut Runtime) {
         runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
+        if let Some(messages) = self.chat_ui.unconfirmed.remove(&card) {
+            runtime.commands.restore_unconfirmed(messages);
+        }
         let sending_on_close = self.chat_ui.sending_on_close.remove(&card);
         let delivery = self
             .chat_ui
@@ -1821,6 +1837,7 @@ impl Cagents {
         runtime.is_some_and(|runtime| {
             runtime.closed_elsewhere
                 || runtime.has_unsent_words_or_attachments()
+                || !runtime.commands.unconfirmed().is_empty()
                 || runtime.transition_blocker().is_some()
         }) || self
             .chat_ui
@@ -1832,6 +1849,11 @@ impl Cagents {
                 .draft_attachments
                 .get(&card)
                 .is_some_and(|images| !images.is_empty())
+            || self
+                .chat_ui
+                .unconfirmed
+                .get(&card)
+                .is_some_and(|messages| !messages.is_empty())
     }
 
     /// Gives `to` the model and effort picked in `from`'s draft, when a shared
@@ -1915,6 +1937,7 @@ impl Cagents {
         self.forget_saved_draft_echo(card);
         self.chat_ui.drafts.remove(&card);
         self.chat_ui.draft_attachments.remove(&card);
+        self.chat_ui.unconfirmed.remove(&card);
         self.chat_ui.recovered_draft_selections.remove(&card);
     }
 
@@ -1936,6 +1959,17 @@ impl Cagents {
                 .entry(to)
                 .or_default()
                 .extend(held);
+        }
+        if let Some(messages) = self.chat_ui.unconfirmed.remove(&from) {
+            match self.cards.get_mut(&to) {
+                Some(CardRuntime::Chat(runtime)) => runtime.commands.restore_unconfirmed(messages),
+                _ => self
+                    .chat_ui
+                    .unconfirmed
+                    .entry(to)
+                    .or_default()
+                    .extend(messages),
+            }
         }
         let delivery = self.chat_ui.draft_deliveries.remove(&from);
         let text = self.chat_ui.drafts.remove(&from);
@@ -2079,6 +2113,14 @@ impl Cagents {
                         .is_some_and(|handle| handle.has_accepted_user_input()))
             {
                 self.chat_ui.draft_models.remove(&card);
+            }
+            let unconfirmed = runtime
+                .commands
+                .unconfirmed_to_save(commands::Leaving::Chat);
+            if unconfirmed.is_empty() {
+                self.chat_ui.unconfirmed.remove(&card);
+            } else {
+                self.chat_ui.unconfirmed.insert(card, unconfirmed);
             }
             let (draft, attachments) = runtime.persistent_draft();
             if let Some(delivery) = runtime.pending_draft_delivery(&draft, &attachments) {
