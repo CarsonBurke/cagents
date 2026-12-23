@@ -2366,26 +2366,24 @@ impl Runtime {
     /// Readiness for the updater's saved-pane gate; no provider is launched here.
     pub(in crate::app) fn restored_pane_ready(&self) -> Result<bool, String> {
         if self.is_draft() {
-            return Err("A hosted conversation became an unstarted draft".into());
+            return Err("A hosted chat became an unstarted draft".into());
         }
         if self.disconnected {
             return Err(self
                 .error
                 .clone()
-                .unwrap_or_else(|| "Conversation is disconnected".into()));
+                .unwrap_or_else(|| "Chat is disconnected".into()));
         }
-        let handle = self
-            .handle()
-            .ok_or("Conversation has no native attachment")?;
+        let handle = self.handle().ok_or("Chat has no native attachment")?;
         if !handle.is_connected() {
-            return Err("Conversation connection closed during recovery".into());
+            return Err("Chat connection closed during recovery".into());
         }
         let snapshot = handle.snapshot();
         if self.is_saved_history_snapshot(&snapshot) {
             return Ok(!snapshot.history_loading);
         }
         if snapshot.exited || snapshot.read_only_reason.is_some() {
-            return Err("Conversation cannot accept a message after recovery".into());
+            return Err("Chat cannot accept a message after recovery".into());
         }
         Ok(snapshot.ready && !snapshot.history_loading)
     }

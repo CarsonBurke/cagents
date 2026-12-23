@@ -58,7 +58,7 @@ fn execute_requests(
             } = response
             else {
                 return Err(protocol_error(unexpected_response(
-                    "native chat capacity",
+                    "chat capacity",
                     &response,
                 )));
             };
@@ -69,7 +69,7 @@ fn execute_requests(
                 .map_err(protocol_error)?;
             let ServerResponse::ChatReleaseInspected { inspection } = response else {
                 return Err(protocol_error(unexpected_response(
-                    "native chat release inspection",
+                    "chat release inspection",
                     &response,
                 )));
             };
@@ -100,14 +100,14 @@ fn execute_requests(
             } = response
             else {
                 return Err(protocol_error(unexpected_response(
-                    "native chat release",
+                    "chat release",
                     &response,
                 )));
             };
             if inspection.proof != proof || inspection.release_blocked.is_some() {
                 return Err(AppError::new(
                     "chat_release",
-                    "The daemon did not confirm release of the exact inspected handle; inspect its current state before retrying",
+                    "The background service did not confirm release of the exact inspected handle; inspect its current state before retrying",
                 ));
             }
             inspection_output(inspection, false)

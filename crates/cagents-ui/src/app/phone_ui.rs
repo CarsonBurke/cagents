@@ -117,15 +117,27 @@ impl Question {
 /// asked about one and beside those already paired.
 fn can(allowed: &Allowed) -> String {
     let mut can = vec![
-        "read your conversations, code and pull requests",
+        "read your chats, code and pull requests",
         "message your agents",
         "approve what they ask",
     ];
     if allowed.allows(Ability::StartWork) {
         can.push("start agents in your projects");
     }
+    if allowed.allows(Ability::Publish) {
+        can.extend(["commit changes", "push them", "open pull requests"]);
+    }
     let last = can.pop().unwrap_or_default();
     format!("{} and {last}, as you", can.join(", "))
+}
+
+/// What a phone `allowed` this can't do that one allowed now can.
+fn cannot(allowed: Option<&Allowed>) -> &'static str {
+    if allowed.is_some_and(|allowed| allowed.allows(Ability::StartWork)) {
+        "Can't commit or push"
+    } else {
+        "Can't start agents, commit or push"
+    }
 }
 
 /// What the person agrees to by allowing a phone: all of [`Allowed::asked`].
@@ -1155,7 +1167,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
                     .class(cosmic::theme::Text::Custom(design::warning_text))
                     .into()
             }
-            None if lacks => muted("Can't start agents"),
+            None if lacks => muted(cannot(allowed.as_ref())),
             None => muted(short_fingerprint(&fingerprint)),
         };
         let allow = (lacks && phone.missing_executable.is_none()).then(|| {
@@ -1631,13 +1643,18 @@ mod tests {
     fn what_a_phone_can_do_names_only_what_it_was_allowed() {
         assert_eq!(
             can(&Allowed::follow()),
-            "read your conversations, code and pull requests, message your agents and approve \
+            "read your chats, code and pull requests, message your agents and approve \
              what they ask, as you"
         );
         let asked = can(&Allowed::asked());
-        assert!(
-            asked.ends_with(", approve what they ask and start agents in your projects, as you")
-        );
+        assert!(asked.ends_with(
+            ", approve what they ask, start agents in your projects, commit changes, push \
+                 them and open pull requests, as you"
+        ));
+        // One paired when the question named only starting agents.
+        let earlier: Allowed = [Ability::StartWork].into_iter().collect();
+        assert!(can(&earlier).ends_with(" and start agents in your projects, as you"));
+        assert_eq!(cannot(Some(&earlier)), "Can't commit or push");
         assert!(allows().contains(&asked));
     }
 }

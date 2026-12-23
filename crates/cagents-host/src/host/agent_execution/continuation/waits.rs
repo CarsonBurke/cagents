@@ -31,7 +31,7 @@ use crate::{
         chat::Availability,
         model::{HeldRun, LimitWait, WaitPhase},
     },
-    model::{RunId, TerminalId},
+    model::{AgentId, RunId, TerminalId},
     terminal_ipc::{
         ProtocolError, ProtocolErrorCode,
         named::{LimitWaitChange, LimitWaitState, LimitWaitView, LimitWaits, LimitWaitsReply},
@@ -1056,6 +1056,9 @@ pub(in crate::host) struct ChoosingMode {
     owed: Option<String>,
     /// What it takes the place of, where the conversation waits.
     kept: Option<(Option<String>, bool)>,
+    /// The agent whose conversation it is, and what it takes the place of
+    /// there.
+    agent: Option<(AgentId, Option<String>)>,
 }
 
 /// The person chooses `mode` for `chat`. Saved before its process is told, so
@@ -1079,6 +1082,7 @@ pub(in crate::host) fn choosing_mode(
         owed: modes.get(&conversation),
         held,
         kept: None,
+        agent: None,
     };
     let saved = match host.services().execution_registry() {
         Some(registry) => choosing.save(&mut registry.lock().unwrap_or_else(|p| p.into_inner())),
@@ -1105,6 +1109,12 @@ impl ChoosingMode {
                 return Err("the wait changed meanwhile".into());
             }
             self.kept = Some((mode, chosen));
+        }
+        if let Some(agent) = registry.agent_for_session(self.chat)? {
+            // Whatever ends the process can leave nothing else that knows it.
+            let before = registry.agent_chosen_mode(agent.id)?;
+            registry.choose_agent_mode(agent.id, Some(&self.mode))?;
+            self.agent = Some((agent.id, before));
         }
         Ok(())
     }
@@ -1134,6 +1144,13 @@ impl ChoosingMode {
             if let Err(error) = owed_modes::save(host) {
                 tracing::warn!(chat = %self.chat, %error, "cannot save the permission mode a conversation is still owed yet");
             }
+        }
+        if let Some((agent, mode)) = self.agent
+            && let Err(error) = with_registry(host, |registry| {
+                registry.choose_agent_mode(agent, mode.as_deref())
+            })
+        {
+            tracing::warn!(chat = %self.chat, %error, "cannot save that an agent keeps the permission mode it had");
         }
         if let Some((mode, chosen)) = self.kept {
             change_waiting(host, self.chat, |wait| {

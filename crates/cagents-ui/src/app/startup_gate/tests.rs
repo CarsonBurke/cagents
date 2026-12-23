@@ -782,7 +782,7 @@ fn a_late_retained_restore_settles_the_previously_waiting_pane() {
     );
     assert!(
         app.startup_gave_up_caption(card)
-            .contains("cannot reconnect until the terminal service restarts")
+            .contains("cannot reconnect until the background service restarts")
     );
 }
 
@@ -815,7 +815,7 @@ fn a_changed_pane_inventory_at_the_deadline_keeps_the_confirmed_restore() {
             assert!(
                 reported(&app)
                     .unwrap()
-                    .contains("still restoring 2 saved sessions")
+                    .contains("still restoring 2 saved chats and terminals")
             );
         }
         let retained = inspect_late(
@@ -1321,7 +1321,7 @@ fn settled_panes_wait_out_a_restore_until_the_inventory_cap() {
     let reason = reported(&app).expect("the cap bounds a restore");
     assert_readable(reason);
     assert!(
-        reason.contains("still restoring 1 saved session"),
+        reason.contains("still restoring 1 saved chat or terminal"),
         "{reason}"
     );
     assert!(!app.startup_gate.saving);
@@ -1912,7 +1912,7 @@ fn a_chat_with_the_store_unavailable_is_not_told_it_reopens_on_its_own() {
 }
 
 /// What an updater from before relaunch grouping writes, in a stopped update.
-const OLDER_RETAINED_JOB: &str = "primary: recovery-incomplete: the terminal service could not reconnect saved sessions after the update: Upgrade restore retained original ownership: terminal dimensions or scrollback are outside supported bounds; checkpoint retained at /home/someone/.local/state/daemon-upgrade.json. Their original processes were kept and nothing was closed or deleted; this window remains available. The update has not been verified.; window-2: recovery-incomplete: the terminal service could not reconnect saved sessions after the update: Upgrade restore retained original ownership: terminal dimensions or scrollback are outside supported bounds; checkpoint retained at /home/someone/.local/state/daemon-upgrade.json. Their original processes were kept and nothing was closed or deleted; this window remains available. The update has not been verified.";
+const OLDER_RETAINED_JOB: &str = "primary: recovery-incomplete: the background service could not reconnect saved chats and terminals after the update: Upgrade restore retained original ownership: terminal dimensions or scrollback are outside supported bounds; checkpoint retained at /home/someone/.local/state/daemon-upgrade.json. Their original processes were kept and nothing was closed or deleted; this window remains available. The update has not been verified.; window-2: recovery-incomplete: the background service could not reconnect saved chats and terminals after the update: Upgrade restore retained original ownership: terminal dimensions or scrollback are outside supported bounds; checkpoint retained at /home/someone/.local/state/daemon-upgrade.json. Their original processes were kept and nothing was closed or deleted; this window remains available. The update has not been verified.";
 
 #[test]
 fn a_stopped_update_leads_with_its_steps_whichever_build_wrote_it() {

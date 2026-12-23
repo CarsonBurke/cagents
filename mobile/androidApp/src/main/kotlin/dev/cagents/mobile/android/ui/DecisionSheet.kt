@@ -87,6 +87,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -638,7 +639,14 @@ private fun DecisionPanel(
             .then(if (fit == Fit.Stacked) Modifier.animateContentSize() else Modifier),
         // On a tall sheet the header stays put while the request scrolls
         // beneath it; on a short one it scrolls away with the request.
-        header = { if (fit == Fit.Stacked) Column(Modifier.verticalScroll(headScroll)) { header(null) } },
+        header = {
+            if (fit == Fit.Stacked) {
+                Column {
+                    Column(Modifier.weight(1f, fill = false).verticalScroll(headScroll)) { header(null) }
+                    MoreBelow(headScroll, held = 0, files = 0, style = MaterialTheme.typography.titleLarge)
+                }
+            }
+        },
         body = {
             if (fit == Fit.Stacked) {
                 inline(Modifier.heightIn(max = room.preferred).verticalScroll(scroll))
@@ -741,14 +749,15 @@ internal fun moreBelow(below: Int, held: Int, files: Int): String {
 }
 
 /**
- * The line beneath a request that says how much of it is still out of view,
- * so that part of it is never taken for all of it. It keeps its place at the
+ * The line beneath a request, or a headline too long for its place, that says
+ * how much of it is still out of view, so that part of it is never taken for
+ * all of it; its lines are as tall as [style]'s. It keeps its place at the
  * end, so reaching that moves nothing.
  */
 @Composable
-private fun MoreBelow(scroll: ScrollState, held: Int, files: Int) {
+private fun MoreBelow(scroll: ScrollState, held: Int, files: Int, style: TextStyle = MaterialTheme.typography.bodyMedium) {
     val line = with(LocalDensity.current) {
-        val height = MaterialTheme.typography.bodyMedium.lineHeight
+        val height = style.lineHeight
         if (height.isSp) height.toPx() else 20.dp.toPx()
     }
     val overflows by remember(scroll) { derivedStateOf { scroll.maxValue in 1 until Int.MAX_VALUE } }
@@ -877,7 +886,7 @@ private fun Header(
 private fun Lead(decision: Decision) {
     when (decision.kind) {
         DecisionKind.Question -> when {
-            decision.fields.isEmpty() && decision.prose.isNotBlank() -> Prose(decision.prose)
+            decision.fields.isEmpty() && decision.prose.isNotBlank() -> WholeText(decision.prose)
             else -> decision.questionNote?.let {
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -887,11 +896,11 @@ private fun Lead(decision: Decision) {
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Box(Modifier.padding(horizontal = 4.dp, vertical = 8.dp)) { PlanText(decision.prose) }
+            Box(Modifier.padding(horizontal = 4.dp, vertical = 8.dp)) { WholeText(decision.prose) }
         }
         else -> when {
             decision.prose.isBlank() -> Unit
-            decision.proseIsMarkdown -> Prose(decision.prose)
+            decision.proseIsMarkdown -> WholeText(decision.prose)
             // Plain, so nothing the agent wrote is drawn as anything else.
             else -> SelectionContainer { Text(decision.prose, style = MaterialTheme.typography.bodyLarge) }
         }
@@ -968,20 +977,15 @@ private fun Fields(
     }
 }
 
-/** A plan, all of it: its text as written where Markdown would pass over any. */
+/** Markdown the person answers for, all of it: its text as written where Markdown would pass over any. */
 @Composable
-private fun PlanText(text: String) {
+private fun WholeText(text: String) {
     val blocks = remember(text) { wholeMarkdown(text) }
     if (blocks == null) {
         SelectionContainer { Text(text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.fillMaxWidth()) }
     } else {
         MarkdownBlocks(blocks, Modifier.fillMaxWidth(), MaterialTheme.typography.bodyLarge, whole = true)
     }
-}
-
-@Composable
-private fun Prose(text: String) {
-    MarkdownText(text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.fillMaxWidth())
 }
 
 /**

@@ -116,15 +116,15 @@ impl From<bool> for ViewTransition<'_> {
 fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'static, Message> {
     let text = match transition {
         ViewTransition::CheckingAccountUsage => "Checking usage on other accounts…".into(),
-        ViewTransition::ChoosingAccount => "Choosing an account for this conversation…".into(),
-        ViewTransition::FirstStart => "Starting this conversation…".into(),
+        ViewTransition::ChoosingAccount => "Choosing an account for this chat…".into(),
+        ViewTransition::FirstStart => "Starting this chat…".into(),
         ViewTransition::PreparingAutomaticDraft => "Preparing to send on another account…".into(),
         ViewTransition::MovingAccount {
             send: Some(PendingSend::Cancelling),
             ..
         } => "Cancelling…".into(),
         ViewTransition::MovingAccount { account, send } => format!(
-            "Moving this conversation to {}{}…",
+            "Moving this chat to {}{}…",
             account.unwrap_or("another account"),
             if send.is_some() {
                 " before sending your message"
@@ -132,12 +132,12 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
                 ""
             },
         ),
-        ViewTransition::Connecting => "Connecting to this conversation…".into(),
-        ViewTransition::Resuming => "Resuming conversation…".into(),
-        ViewTransition::Returning => "Returning this conversation to its terminal…".into(),
-        ViewTransition::Closing => "Closing this conversation…".into(),
+        ViewTransition::Connecting => "Connecting to this chat…".into(),
+        ViewTransition::Resuming => "Resuming chat…".into(),
+        ViewTransition::Returning => "Returning this chat to its terminal…".into(),
+        ViewTransition::Closing => "Closing this chat…".into(),
         ViewTransition::WaitingForWorkspace => WAITING_FOR_WORKSPACE.into(),
-        _ => "Updating this conversation…".into(),
+        _ => "Updating this chat…".into(),
     };
     let send = match transition {
         ViewTransition::CheckingAccountUsage
@@ -1329,8 +1329,8 @@ fn composer_placeholder(mode: Option<PromptMode>, busy: bool) -> &'static str {
     match mode {
         // Until the turn a message just sent starts shows, there is no turn
         // in view to steer: what is written next joins it.
-        Some(PromptMode::Steer) if busy => "Steer this turn",
-        Some(PromptMode::Queue) => "Queue for the next turn",
+        Some(PromptMode::Steer) if busy => "Send while it works",
+        Some(PromptMode::Queue) => "Send when it's done",
         Some(PromptMode::Send | PromptMode::Steer) | None => "Message",
     }
 }
@@ -1379,16 +1379,16 @@ fn submit_control(
     let alternate_chord = format!("{command}+Shift+Enter");
     let verb = match mode {
         PromptMode::Send => "Send message",
-        PromptMode::Steer => "Steer the active turn",
-        PromptMode::Queue => "Queue for the next turn",
+        PromptMode::Steer => "Send while it works",
+        PromptMode::Queue => "Send when it's done",
     };
     let tip = crate::interaction::RichTip::new(verb);
     let tip = match refusal {
         Some(refusal) => tip.note(refusal),
         None => {
             let instead = match alternate {
-                Some(PromptMode::Queue) => Some("Queue for the next turn"),
-                Some(PromptMode::Steer) => Some("Steer the active turn"),
+                Some(PromptMode::Queue) => Some("Send when it's done"),
+                Some(PromptMode::Steer) => Some("Send while it works"),
                 Some(PromptMode::Send) | None => None,
             };
             let tip = tip.shortcut(primary);
@@ -1519,7 +1519,7 @@ impl QueueTiming {
             Self::NextStep => (Some(Icon::Send), "Goes in at the agent's next step"),
             Self::AfterCompaction => (
                 Some(Icon::Send),
-                "Waiting for the agent to finish compacting the conversation",
+                "Waiting for the agent to finish compacting the chat",
             ),
             Self::WithAgent => (
                 Some(Icon::Send),
@@ -3174,11 +3174,11 @@ impl Cagents {
                 "Checking usage on other accounts. Cancel to keep editing your message.".into()
             }
             ViewTransition::ChoosingAccount => {
-                "Choosing an account for this conversation. Cancel to keep editing your message."
+                "Choosing an account for this chat. Cancel to keep editing your message."
                     .into()
             }
             ViewTransition::WaitingForWorkspace => {
-                "This conversation is waiting for the shared workspace. Try sending in a moment; your message is kept."
+                "This chat is waiting for the shared workspace. Try sending in a moment; your message is kept."
                     .into()
             }
             // The composer still holds the message being sent.
@@ -3187,16 +3187,16 @@ impl Cagents {
             }
             ViewTransition::FirstStart if runtime.is_draft() => return None,
             ViewTransition::FirstStart => {
-                "Starting this conversation. Try sending in a moment; your message is kept.".into()
+                "Starting this chat. Try sending in a moment; your message is kept.".into()
             }
             ViewTransition::Resuming => format!(
-                "{provider} is starting again on this conversation. Try sending in a moment; your message is kept."
+                "{provider} is starting again on this chat. Try sending in a moment; your message is kept."
             ),
             ViewTransition::MovingAccount {
                 account,
                 send: Some(PendingSend::Waiting),
             } => format!(
-                "This message is sent once the conversation has moved to {}. To change it first, press Cancel.",
+                "This message is sent once the chat has moved to {}. To change it first, press Cancel.",
                 account.unwrap_or("another account")
             ),
             ViewTransition::MovingAccount {
@@ -3207,15 +3207,15 @@ impl Cagents {
                 account,
                 send: None,
             } => format!(
-                "This conversation is moving to {}. Try sending once it has moved; your message is kept.",
+                "This chat is moving to {}. Try sending once it has moved; your message is kept.",
                 account.unwrap_or("another account")
             ),
             ViewTransition::Connecting => {
-                "Connecting to this conversation. Try sending in a moment; your message is kept."
+                "Connecting to this chat. Try sending in a moment; your message is kept."
                     .into()
             }
             ViewTransition::Returning => {
-                "This conversation is going back to its terminal, so it can't take messages here. Your message is kept for when you open it in chat again."
+                "This chat is going back to its terminal, so it can't take messages here. Your message is kept for when you open it in chat again."
                     .into()
             }
             // Start a new conversation closes this one and takes the draft
@@ -3223,14 +3223,14 @@ impl Cagents {
             ViewTransition::Closing
                 if matches!(phase, Some(Phase::Closing { restart: Some(_), .. })) =>
             {
-                "A new conversation is starting with your message. Send it once it is ready."
+                "A new chat is starting with your message. Send it once it is ready."
                     .into()
             }
             ViewTransition::Closing => {
-                "This conversation is closing, so it can't take messages.".into()
+                "This chat is closing, so it can't take messages.".into()
             }
             ViewTransition::SessionChange => {
-                "This conversation is being updated. Try sending in a moment; your message is kept."
+                "This chat is being updated. Try sending in a moment; your message is kept."
                     .into()
             }
         };
@@ -3390,7 +3390,7 @@ impl Cagents {
                     f32::from(design::ROW_ICON_SIZE),
                     design::accent_color,
                 ),
-                design::body("Connecting to native chat…").into(),
+                design::body("Connecting to chat…").into(),
             ])
             .spacing(step::GAP_S)
             .align_y(Alignment::Center)
@@ -4162,9 +4162,10 @@ fn fast_mode_tooltip(mode: &crate::chat::FastMode) -> String {
         "Enable faster responses for subsequent turns. This can use more allowance or cost more."
             .into()
     } else if mode.state == crate::chat::FastModeState::Cooldown {
-        "Fast mode is temporarily cooling down. The provider will resume it when available; click to turn it off.".into()
+        "Fast mode is temporarily cooling down. The agent will resume it when available; click to turn it off.".into()
     } else {
-        "Use the provider's faster mode for subsequent turns. It can use more allowance or cost more.".into()
+        "Use the agent's faster mode for subsequent turns. It can use more allowance or cost more."
+            .into()
     }
 }
 
@@ -4282,7 +4283,7 @@ fn cost_estimate_label(estimate: crate::chat::pricing::CostEstimate) -> (String,
     );
     let mut tooltip = "API-equivalent text token estimate using the model, cached input, and service tier reported for observed requests. Rates checked 2026-10-12. ChatGPT plan usage is not billed per token; tool fees and regional premiums are excluded.".to_owned();
     if estimate.partial {
-        tooltip.push_str(" Some usage could not be fully priced or reconciled, including unobserved earlier requests. This is a partial estimate, not a complete conversation total.");
+        tooltip.push_str(" Some usage could not be fully priced or reconciled, including unobserved earlier requests. This is a partial estimate, not a complete chat total.");
     }
     (label, tooltip)
 }

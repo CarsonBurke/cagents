@@ -1122,7 +1122,7 @@ impl Runtime {
                 format!("{provider} is stopping this turn; send {it} once it has stopped.").into()
             }
             Some(standing) if standing.in_flight() && self.waiting_for_compaction() => format!(
-                "{} for {provider} to finish compacting the conversation.",
+                "{} for {provider} to finish compacting the chat.",
                 if one { "It waits" } else { "They wait" }
             )
             .into(),
@@ -1134,7 +1134,7 @@ impl Runtime {
             Some(chat::SendNow::Requested) => format!("Asking {provider} to take {it} now…").into(),
             Some(chat::SendNow::Delivering) => format!(
                 "{} in at {provider}'s next step, which can wait for work already under way, \
-                 such as compacting the conversation.",
+                 such as compacting the chat.",
                 if one { "It goes" } else { "They go" }
             )
             .into(),
@@ -1184,7 +1184,7 @@ impl Runtime {
         // Enabled, it says how it differs from Stop, the other way to reach
         // a working turn.
         let tooltip: Cow<'_, str> = if transitioning {
-            "Wait for the conversation to finish changing before sending queued messages.".into()
+            "Wait for the chat to finish changing before sending queued messages.".into()
         } else if held {
             let these = if one { "this one goes" } else { "these go" };
             format!(
@@ -2924,7 +2924,7 @@ impl Runtime {
             let mut request_rows: Vec<Element<'_, Message>> = Vec::new();
             if self.selected_child().is_some() {
                 request_rows.push(
-                    design::caption("Main conversation")
+                    design::caption("Main chat")
                         .class(cosmic::theme::Text::Custom(design::muted_text))
                         .into(),
                 );

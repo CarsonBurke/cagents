@@ -151,6 +151,44 @@ impl TerminalFilePart {
     }
 }
 
+const STORE_DIRECTORY: &str = "chat-file-uploads";
+
+/// Where this installation's daemon keeps the files it is sent.
+pub fn store_directory() -> Option<std::path::PathBuf> {
+    Some(
+        crate::instance::project_dirs()?
+            .data_dir()
+            .join(STORE_DIRECTORY),
+    )
+}
+
+/// Removes the file a daemon answered it keeps at `path`, and the folder of
+/// its own it has there. Nothing but such a file of `store`, which is
+/// [`store_directory`] outside tests, is touched. For a file no draft or
+/// message names, by whoever sent it.
+pub fn remove(store: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    use crate::fs_safety::{self, Root};
+    let elsewhere = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let name = path.file_name().ok_or_else(elsewhere)?;
+    let folder = path
+        .parent()
+        .filter(|folder| folder.parent() == Some(store))
+        .and_then(std::path::Path::file_name)
+        .filter(|folder| {
+            // Named as the store names them, which nothing else in it is.
+            folder.to_str().is_some_and(|folder| {
+                uuid::Uuid::try_parse(folder)
+                    .is_ok_and(|upload| upload.simple().to_string() == folder)
+            })
+        })
+        .ok_or_else(elsewhere)?;
+    let store = Root::open(store)?;
+    let held = fs_safety::open_directory_beneath(&store, folder.as_ref())
+        .map_err(std::io::Error::other)?;
+    fs_safety::unlink_within(&held, name).map_err(std::io::Error::other)?;
+    fs_safety::remove_directory_within(&store, folder).map_err(std::io::Error::other)
+}
+
 /// The name the device stores a file under: the last component of what it
 /// was called, if that is a usable file name, and `attachment` otherwise.
 #[cfg(feature = "host")]
@@ -194,7 +232,6 @@ mod receive {
     /// [`super::super::image_upload`].
     pub(super) const IDLE: Duration =
         crate::control::DEVICE_OPERATION_DEADLINE.saturating_add(Duration::from_secs(30));
-    const STORE_DIRECTORY: &str = "chat-file-uploads";
     const PARTIAL: &str = ".partial";
 
     const INTERRUPTED: &str = "The file transfer was interrupted.";
@@ -235,10 +272,8 @@ mod receive {
 
     impl Store {
         fn open() -> Result<Self, String> {
-            let path = crate::instance::project_dirs()
-                .ok_or("This device has no application data folder for files sent to it.")?
-                .data_dir()
-                .join(STORE_DIRECTORY);
+            let path = super::store_directory()
+                .ok_or("This device has no application data folder for files sent to it.")?;
             Self::at(&path)
         }
 
@@ -1277,6 +1312,38 @@ mod tests {
             assert_eq!(partials(store), 1);
             forget_connection(connection);
             assert_eq!(partials(store), 0);
+        });
+    }
+
+    #[test]
+    fn a_file_no_message_took_is_removed_with_its_folder_and_nothing_else() {
+        with_store(|store| {
+            let mut kept = Vec::new();
+            for name in ["build.log", "notes.pdf"] {
+                let part = parts(b"fixture", name, Provider::Codex).remove(0);
+                let Reply::FileStaging {
+                    attachment: Some(attachment),
+                    ..
+                } = receive(9_011, part).unwrap()
+                else {
+                    panic!("a whole file is attached");
+                };
+                kept.push(attachment.path);
+            }
+            // A folder that only looks like the store's, and one of the store
+            // that isn't a file's own.
+            let elsewhere = store.with_file_name("elsewhere");
+            let alike = elsewhere.join(uuid::Uuid::new_v4().simple().to_string());
+            std::fs::create_dir_all(&alike).unwrap();
+            for path in [alike.join("build.log"), store.join(".partial/build.log")] {
+                std::fs::write(&path, b"fixture").unwrap();
+                assert!(remove(store, &path).is_err());
+                assert!(path.exists());
+            }
+
+            remove(store, &kept[0]).unwrap();
+            assert!(!kept[0].parent().unwrap().exists());
+            assert!(kept[1].exists());
         });
     }
 

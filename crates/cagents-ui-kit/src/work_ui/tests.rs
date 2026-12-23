@@ -1503,7 +1503,7 @@ fn a_detached_checkout_is_called_by_its_folder() {
     assert!(
         names
             .iter()
-            .any(|name| name == "Open pr-207-review, Detached worktree, In progress"),
+            .any(|name| name == "Open pr-207-review, Detached worktree, Started"),
         "{names:?}"
     );
     let (texts, _) = row_words(&state, &card);
@@ -1526,7 +1526,7 @@ fn a_detached_checkout_is_called_by_its_folder() {
     )];
     assert_eq!(
         open_name(&card, Holds::default()),
-        "Open pr-207-review, detached HEAD, An agent is working, In progress"
+        "Open pr-207-review, detached HEAD, An agent is working, Started"
     );
     card.sessions.clear();
     // The primary checkout's folder is the project's name, which would
@@ -1561,8 +1561,10 @@ fn a_card_leads_with_the_words_its_commits_or_its_agent_have_for_it() {
             "{texts:?}"
         );
         assert!(
-            names.iter().any(|name| name
-                == "Open Rank search results by recency, feat/search, Branch, In progress"),
+            names
+                .iter()
+                .any(|name| name
+                    == "Open Rank search results by recency, feat/search, Branch, Started"),
             "{names:?}"
         );
     }
@@ -1588,7 +1590,7 @@ fn a_card_leads_with_the_words_its_commits_or_its_agent_have_for_it() {
     );
     assert_eq!(
         open_name(&card, Holds::default()),
-        "Open Rank search results by recency, try, detached HEAD, An agent is working, In progress"
+        "Open Rank search results by recency, try, detached HEAD, An agent is working, Started"
     );
 }
 

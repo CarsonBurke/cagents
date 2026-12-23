@@ -71,11 +71,11 @@ pub(super) enum EmptyPage {
 impl EmptyPage {
     pub(super) fn says(self, provider: &str) -> Cow<'static, str> {
         match self {
-            Self::Unbegun => "Your conversation appears here. Send a message to begin.".into(),
-            Self::Starting => "This conversation is starting.".into(),
-            Self::OpeningSaved => "Opening the saved conversation.".into(),
+            Self::Unbegun => "Your chat appears here. Send a message to begin.".into(),
+            Self::Starting => "This chat is starting.".into(),
+            Self::OpeningSaved => "Opening the saved chat.".into(),
             Self::NeedsConnection => {
-                format!("Your conversation appears here once {provider} connects.").into()
+                format!("Your chat appears here once {provider} connects.").into()
             }
         }
     }
@@ -313,12 +313,12 @@ impl Cagents {
             Some(Ok(handle)) => {
                 runtime.saved_view = Some(SavedView::Open(view, handle));
                 if let Err(error) = runtime.present() {
-                    tracing::debug!(card = %view.card, %error, "could not follow a saved conversation");
+                    tracing::debug!(card = %view.card, %error, "could not follow a saved chat");
                 }
                 self.saved_view_changed(view)
             }
             Some(Err(failure)) => {
-                tracing::debug!(card = %view.card, error = %failure.message, "could not read an unconnected chat's saved conversation");
+                tracing::debug!(card = %view.card, error = %failure.message, "could not read an unconnected chat's saved chat");
                 runtime.saved_view = Some(SavedView::Unavailable);
                 Task::none()
             }

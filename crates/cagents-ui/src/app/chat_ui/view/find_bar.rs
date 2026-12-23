@@ -11,7 +11,7 @@ impl Runtime {
         // however it got there: a click, Ctrl+F or the Previous and Next
         // buttons handing it back.
         let field = crate::interaction::focused_key(
-            crate::ui_controls::field::search("Find in conversation", query)
+            crate::ui_controls::field::search("Find in chat", query)
                 .id(card_control_id(target.card, "chat-find"))
                 .on_input(move |query| action(Action::Find(target, query)))
                 .width(Length::Fill),
@@ -142,7 +142,7 @@ impl Runtime {
                 again.clone(),
             ),
             Missing::NeedsResume => (
-                "Older messages load when the conversation is resumed. They aren't searched."
+                "Older messages load when the chat is resumed. They aren't searched."
                     .to_owned(),
                 None,
             ),
@@ -167,7 +167,7 @@ impl Runtime {
                 && !self.snapshot.subagents.is_empty())
             .then(|| {
                 (
-                    "Agents' own conversations aren't searched. Open one to search it.".to_owned(),
+                    "Agents' own chats aren't searched. Open one to search it.".to_owned(),
                     None,
                 )
             })

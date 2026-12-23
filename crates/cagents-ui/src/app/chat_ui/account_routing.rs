@@ -63,18 +63,18 @@ impl Cagents {
     pub(super) fn chat_settings_unavailable(&self, card: CardId) -> Option<&'static str> {
         if self.chat_closed_elsewhere(card) {
             return Some(
-                "This conversation was closed in another window, so its settings can't change here.",
+                "This chat was closed in another window, so its settings can't change here.",
             );
         }
         match self.chat_ui.phases.get(&card) {
-            Some(Phase::Returning { .. }) => Some(
-                "This conversation is going back to its terminal, so its settings can't change here.",
-            ),
+            Some(Phase::Returning { .. }) => {
+                Some("This chat is going back to its terminal, so its settings can't change here.")
+            }
             Some(Phase::Closing { .. }) => {
-                Some("This conversation is closing, so its settings can't change.")
+                Some("This chat is closing, so its settings can't change.")
             }
             _ if self.chat_start_pending(card) => {
-                Some("This conversation's settings can change once it is ready. Try again then.")
+                Some("This chat's settings can change once it is ready. Try again then.")
             }
             _ => None,
         }
@@ -163,7 +163,7 @@ impl Cagents {
                         }
                         format!("This is your only {provider} account. Accounts adds another.")
                     }
-                    None => "This conversation's account can't be changed from here.".into(),
+                    None => "This chat's account can't be changed from here.".into(),
                 };
                 self.say_in_chat(card, note);
                 return Task::none();
@@ -172,14 +172,14 @@ impl Cagents {
                 let note = if runtime.snapshot.capabilities.model_selection {
                     format!("{provider} hasn't listed its models yet.")
                 } else {
-                    format!("{provider} can't change this conversation's model.")
+                    format!("{provider} can't change this chat's model.")
                 };
                 self.say_in_chat(card, note);
                 return Task::none();
             }
             GlobalShortcut::ChatPermissions => {
                 let note = if runtime.snapshot.capabilities.permission_modes.is_empty() {
-                    format!("{provider} offers no permission modes here.")
+                    format!("{provider} offers no permissions here.")
                 } else {
                     runtime.permission_change_turn_refusal()
                 };
@@ -436,7 +436,7 @@ impl Cagents {
         let refusal = if runtime.is_draft() {
             runtime.draft_choice_refusal("the model")
         } else {
-            Some("This conversation has started. Choose from the models it offers now.".into())
+            Some("This chat has started. Choose from the models it offers now.".into())
         };
         if let Some(refusal) = refusal {
             runtime.note_attempt(refusal);
@@ -665,12 +665,12 @@ impl Cagents {
             return Task::none();
         };
         let refusal = if !runtime.is_draft() {
-            Some("This conversation's account can't be changed from here.".into())
+            Some("This chat's account can't be changed from here.".into())
         } else if account
             .as_ref()
             .is_none_or(|account| account.provider != runtime.session.launch.provider)
         {
-            Some("That account is no longer available for this conversation.".into())
+            Some("That account is no longer available for this chat.".into())
         } else {
             runtime.draft_choice_refusal("the account")
         };
@@ -704,7 +704,7 @@ impl Cagents {
             Err((reason, note)) => {
                 let note = match reason {
                     SendRefusal::Starting => {
-                        "This conversation is already starting, so its account can't be changed now. Your draft is kept.".into()
+                        "This chat is already starting, so its account can't be changed now. Your draft is kept.".into()
                     }
                     SendRefusal::StaleComposer => {
                         "This draft changed before the account could be changed. Check it and choose the account again.".into()
@@ -820,7 +820,7 @@ impl Cagents {
             ) {
                 return Err((
                     SendRefusal::PermissionModeChanged,
-                    "Review the draft’s permission mode, then try again.".into(),
+                    "Review the draft’s permissions, then try again.".into(),
                 ));
             }
         }
@@ -1317,7 +1317,7 @@ impl Cagents {
             return self.decline_send(
                 target,
                 SendRefusal::StaleComposer,
-                "The conversation changed while checking usage. Your message is kept. Press Send again.",
+                "The chat changed while checking usage. Your message is kept. Press Send again.",
             );
         }
         if runtime.revision != send.revision
@@ -1329,7 +1329,7 @@ impl Cagents {
             return self.decline_send(
                 target,
                 SendRefusal::PermissionModeChanged,
-                "The permission mode changed while checking usage. Review it and send again.",
+                "The permissions changed while checking usage. Review them and send again.",
             );
         }
         let model = runtime.chosen_model();
@@ -1378,7 +1378,7 @@ impl Cagents {
                 if source_refilled {
                     "The original account has usage available again. Your message is kept. Press Send to use that account."
                 } else {
-                    "The conversation can no longer switch accounts. Your message is kept. Review the account and press Send again."
+                    "The chat can no longer switch accounts. Your message is kept. Review the account and press Send again."
                 },
             );
         };
@@ -1649,7 +1649,7 @@ impl Cagents {
             return self.decline_send(
                 target,
                 SendRefusal::PermissionModeChanged,
-                "The permission mode changed while choosing its account. Review it and send again.",
+                "The permissions changed while choosing its account. Review them and send again.",
             );
         }
         let model = runtime.chosen_model();
@@ -1766,7 +1766,7 @@ impl Cagents {
         {
             self.say_in_chat(
                 target.card,
-                "A new conversation can start once the shared workspace is ready. Try again then.",
+                "A new chat can start once the shared workspace is ready. Try again then.",
             );
             return Task::none();
         }
@@ -1811,7 +1811,7 @@ impl Cagents {
         if let Some(reason) = self.deleting_worktree_reason(&directory) {
             self.say_in_chat(
                 target.card,
-                format!("{reason} A new conversation can't start there."),
+                format!("{reason} A new chat can't start there."),
             );
             return Task::none();
         }
@@ -1835,7 +1835,7 @@ impl Cagents {
         ) {
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.note_attempt(
-                    "The permission mode can’t be kept on the other account. Your draft is still here.",
+                    "The permissions can’t be kept on the other account. Your draft is still here.",
                 );
             }
             return Task::none();
@@ -1887,7 +1887,7 @@ impl Cagents {
         if let Err(error) = bind_chat_account(&mut replacement.launch.recipe, &account) {
             self.say_in_chat(
                 card,
-                format!("Couldn’t move this conversation to that account. {error}"),
+                format!("Couldn’t move this chat to that account. {error}"),
             );
             return Task::none();
         }
@@ -1904,7 +1904,7 @@ impl Cagents {
         if !chat::is_account_recovery(&source, &replacement) {
             self.say_in_chat(
                 card,
-                "This conversation can’t move to that account while keeping its launch settings.",
+                "This chat can’t move to that account while keeping its launch settings.",
             );
             return Task::none();
         }
@@ -1994,9 +1994,8 @@ impl Cagents {
             send.settings.permission_mode,
             snapshot.permission_mode.as_deref(),
         ) {
-            runtime.note_attempt(
-                "Review the permission mode on the new account, then press Send again.",
-            );
+            runtime
+                .note_attempt("Review the permissions on the new account, then press Send again.");
         } else if changed(send.settings.model, snapshot.selected_model.as_deref())
             || changed(send.settings.reasoning, snapshot.reasoning.as_deref())
         {
@@ -2406,8 +2405,7 @@ impl Cagents {
                     (_, true) => "Checking the account's sign-in…".into(),
                     (Some(failure), false) => failure.clone(),
                     (None, false) => {
-                        "Restore the account to continue this conversation where its history is."
-                            .to_owned()
+                        "Restore the account to continue this chat where its history is.".to_owned()
                     }
                 })
                 .into(),
@@ -2432,7 +2430,7 @@ impl Cagents {
                     design::caption(if draft {
                         RELINK_DRAFT_NOTE
                     } else {
-                        "Relink the original account home, then retry this conversation."
+                        "Relink the original account home, then retry this chat."
                     })
                     .into(),
                     widget::selectable_text(self.account_ui.display_home_path(home))
@@ -2457,13 +2455,13 @@ impl Cagents {
             let waiting_for_workspace = self.workspace_holds_chat_start(card);
             content.push(
                 design::caption(if pending {
-                    "Checking the saved conversation on the selected account…"
+                    "Checking the saved chat on the selected account…"
                 } else if waiting_for_workspace && !choices.is_empty() {
                     WAITING_FOR_WORKSPACE
                 } else if restoring.is_some() {
-                    "Or continue on another account. The conversation's identity stays unchanged until the provider confirms it."
+                    "Or continue on another account. The chat's identity stays unchanged until the agent confirms it."
                 } else {
-                    "Continue this saved conversation on another account. Its identity stays unchanged until the provider confirms it."
+                    "Continue this saved chat on another account. Its identity stays unchanged until the agent confirms it."
                 })
                 .into(),
             );
@@ -2679,7 +2677,7 @@ impl Cagents {
                     // rather than one it may not start in.
                     return cagents_conversation_history::remote::draft_permission(launch)
                         .unwrap_or_else(|error| {
-                            tracing::warn!(%error, "the device's draft permission mode could not be read");
+                            tracing::warn!(%error, "the device's draft permissions could not be read");
                             None
                         })
                         .into();
@@ -3061,7 +3059,7 @@ impl Cagents {
         if declined {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "Another window already started this conversation. Your message is kept in its composer and was not sent.",
+                "Another window already started this chat. Your message is kept in its composer and was not sent.",
             ));
         }
         self.carry_unsent_chat_to_shared(card, session);

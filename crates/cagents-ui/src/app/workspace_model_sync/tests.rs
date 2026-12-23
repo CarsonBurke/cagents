@@ -1129,10 +1129,7 @@ fn absent_channel_candidates_preserve_local_order_duplicates_and_shared_flags() 
             .iter()
             .any(|(id, _)| *id == present || *id == skipped_adoption)
     );
-    assert_eq!(
-        locals, before,
-        "titles, conversations and focus are untouched"
-    );
+    assert_eq!(locals, before, "titles, chats and focus are untouched");
 
     assert_eq!(
         channels_absent_from_model(&locals, &[]),
@@ -2792,7 +2789,7 @@ fn model_read_publishes_new_managed_chat_before_initialized_view_projection() {
                 id: target,
                 card: primary.unwrap(),
                 expected_revision: model.views[0].revision,
-                title: "New conversation title".into(),
+                title: "New chat title".into(),
                 source: crate::model::ChannelTitleSource::Provider,
             },
             5 => ModelEdit::CreateChannel {
@@ -2889,7 +2886,7 @@ fn model_read_publishes_new_managed_chat_before_initialized_view_projection() {
             let expected_title = match metadata_edge {
                 2 => Some("New manual title"),
                 3 => Some("New provider title"),
-                4 => Some("New conversation title"),
+                4 => Some("New chat title"),
                 _ => None,
             };
             if let Some(title) = expected_title {
@@ -5948,7 +5945,7 @@ fn unloaded_spawn_label_is_stable_across_opening_and_all_chrome_surfaces() {
     assert_eq!(app.workspace_model.sequence, sequence);
     assert!(
         app.chat_start_pending(pane.id),
-        "the conversation is still unloaded"
+        "the chat is still unloaded"
     );
     assert_eq!(
         app.card_display_title(app.card_state(pane.id).unwrap()),
@@ -7655,7 +7652,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
     assert!(
         before_rows
             .iter()
-            .any(|(label, _)| label == "Project parent, 1 agent working, 1 unread conversation"),
+            .any(|(label, _)| label == "Project parent, 1 agent working, 1 unread chat"),
         "{before_rows:?}"
     );
     assert!(
@@ -8369,7 +8366,7 @@ fn a_deleted_channel_detaches_its_cards_without_a_second_host_close() {
         .expect("the card is tombstoned rather than forgotten");
     assert!(
         !card.existence.is_open(),
-        "a conversation that lived only in the channel goes with it"
+        "a chat that lived only in the channel goes with it"
     );
 }
 

@@ -390,7 +390,7 @@ fn status_words(status: cagents::account::UsageStatus) -> &'static str {
 fn source_words(source: cagents::account::UsageSource) -> &'static str {
     use cagents::account::UsageSource;
     match source {
-        UsageSource::Live => "from a running conversation",
+        UsageSource::Live => "from a running chat",
         UsageSource::Probe => "from a usage probe",
         UsageSource::Cache => "from the shared cache",
         UsageSource::Recorded => "from the provider's own record",

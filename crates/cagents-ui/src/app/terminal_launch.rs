@@ -642,7 +642,7 @@ fn recover_terminal_batched(
             recovered
                 .expected_host
                 .clone()
-                .ok_or("completed holder has no owning daemon")?,
+                .ok_or("completed holder has no owning background service")?,
         )
     } else {
         terminal_start_mode(&recovered.session)?
@@ -662,7 +662,7 @@ pub(super) fn recover_terminal(
             recovered
                 .expected_host
                 .clone()
-                .ok_or("completed holder has no owning daemon")?,
+                .ok_or("completed holder has no owning background service")?,
         )
     } else {
         terminal_start_mode(&recovered.session)?
@@ -808,7 +808,7 @@ pub(super) fn open_terminal(
                     .is_some_and(|proof| proof != client.proof())
                 {
                     return Err(
-                        "The terminal service changed. Try starting the terminal again.".into(),
+                        "The background service changed. Try starting the terminal again.".into(),
                     );
                 }
                 session.transcript_path = client

@@ -1,5 +1,6 @@
 package dev.cagents.mobile.client
 
+import dev.cagents.mobile.protocol.Accounts
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.DetailPage
 import dev.cagents.mobile.protocol.ErrorCode
@@ -7,10 +8,14 @@ import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.RemoteError
 import dev.cagents.mobile.protocol.Event
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.MAX_STAGED_BYTES
+import dev.cagents.mobile.protocol.MAX_UPLOAD_FILES
 import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.RequestSummary
+import dev.cagents.mobile.protocol.LimitWait
+import dev.cagents.mobile.protocol.LimitWaitChange
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
@@ -23,6 +28,8 @@ import dev.cagents.mobile.protocol.Welcome
 import dev.cagents.mobile.protocol.PullRequestPage
 import dev.cagents.mobile.protocol.Work
 import dev.cagents.mobile.protocol.WorkChanges
+import dev.cagents.mobile.protocol.WorkDone
+import dev.cagents.mobile.protocol.WorkNext
 import dev.cagents.mobile.protocol.WorkOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -58,9 +65,12 @@ import kotlinx.atomicfu.locks.synchronized
 import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 
 sealed interface ConnectionState {
     /** Not connecting: not started, or stopped while the app is in the background. */
@@ -182,6 +192,8 @@ data class ControllerConfig(
     val backoffMax: Duration = 30.seconds,
     /** How long we keep an existing connection if the network stays available in the background. */
     val backgroundGrace: Duration = 30.seconds,
+    /** How much longer we keep it for a message whose files are still on their way. */
+    val uploadGrace: Duration = 10.minutes,
     /** A connection that lasted this long starts the backoff over when it drops. */
     val stableAfter: Duration = 10.seconds,
     /** How long after the computer couldn't list its work to ask again. */
@@ -383,8 +395,9 @@ class RemoteController(
      * Follows the app going to the background and back. In the background
      * overview watches stop at once, and open conversations stop once their
      * requests are answered. An existing connection can stay open for
-     * [ControllerConfig.backgroundGrace]. Coming back resumes the watches
-     * and, if [connect], starts or wakes the connection loop.
+     * [ControllerConfig.backgroundGrace], and longer while files go to the
+     * computer. Coming back resumes the watches and, if [connect], starts or
+     * wakes the connection loop.
      */
     fun setForeground(foreground: Boolean, connect: Boolean = true) {
         locked {
@@ -399,6 +412,7 @@ class RemoteController(
                 backgroundStop?.cancel()
                 backgroundStop = scope.launch {
                     delay(config.backgroundGrace)
+                    withTimeoutOrNull(config.uploadGrace) { uploading.first { it == 0 } }
                     val self = coroutineContext.job
                     // A newer lifecycle event may have already superseded this timer.
                     stopping.withLock {
@@ -517,6 +531,54 @@ class RemoteController(
         )
     }
 
+    /**
+     * Sends [text] with [files], and [images], in one message. The files go
+     * first, in parts, which [progress] follows from 0 to 1; until it is null
+     * nothing has been said to the agent, and cancelling leaves nothing on
+     * the computer. The message itself goes once, over the connection that
+     * took the files: when that ends first, it isn't tried again here.
+     */
+    @OptIn(ExperimentalUuidApi::class)
+    suspend fun sendFiles(
+        session: String,
+        text: String,
+        mode: SendMode,
+        images: List<ImageAttachment>,
+        files: List<OutgoingFile>,
+        progress: (Float?) -> Unit,
+    ) {
+        val bridge = current
+        if (bridge == null || _state.value.welcome == null) {
+            throw ConnectionLost("Not connected to the computer.", unsent = true)
+        }
+        if (!_state.value.supports(Feature.AttachFiles)) {
+            throw RequestFailed(RemoteError(ErrorCode.UnknownOp, "This computer's cagents takes no files. Update it to send them."))
+        }
+        if (images.size > MAX_UPLOAD_IMAGES || files.size > MAX_UPLOAD_FILES || files.sumOf { it.size } > MAX_STAGED_BYTES) {
+            throw RequestFailed(RemoteError(ErrorCode.BadRequest, "That is more than goes with one message. Remove a photo or file."))
+        }
+        // Fresh each time: what an earlier try left on the computer is dropped there.
+        val uploads = files.map { Uuid.random().toString() }
+        holding(session) {
+            uploading.update { it + 1 }
+            try {
+                try {
+                    stageFiles(files, uploads, timeSource, { bridge.call(it) }, progress)
+                } catch (e: ConnectionLost) {
+                    throw ConnectionLost(e.message.orEmpty(), unsent = true)
+                }
+                progress(null)
+                bridge.call(Call.SendFiles(session, text, mode, images, uploads))
+            } catch (e: Exception) {
+                // Those the message took are no longer the computer's to drop.
+                scope.launch { runCatching { bridge.call(Call.DiscardFiles(uploads)) } }
+                throw e
+            } finally {
+                uploading.update { it - 1 }
+            }
+        }
+    }
+
     suspend fun readDetail(request: Call.ReadDetail): DetailPage {
         // Reads can end with their watch when the app goes to the background.
         val bridge = current ?: throw ConnectionLost("Not connected to the computer.")
@@ -611,6 +673,14 @@ class RemoteController(
         return page
     }
 
+    /** What can be done next with the work [item]; see docs/mobile-api.md#committing-pushing-and-pull-requests. */
+    suspend fun workNext(item: String): WorkNext =
+        answer(Call.ReadWorkNext(item)).next ?: throw unexpected("what can be done next")
+
+    /** Commits, pushes or opens a pull request, as [step] asks, and says what came of it. */
+    suspend fun takeStep(step: Call): WorkDone =
+        answer(step).done ?: throw unexpected("what came of it", ErrorCode.OutcomeUnknown)
+
     /** What [request] found; see docs/mobile-api.md#saved-conversations. */
     suspend fun searchHistory(request: Call.SearchHistory): SavedConversations =
         answer(request).saved ?: throw unexpected("what it found")
@@ -625,6 +695,16 @@ class RemoteController(
         return StartedAgent(ok.agent ?: throw unexpected("the agent it started", ErrorCode.OutcomeUnknown), ok.session)
     }
 
+    /** The computer's accounts and what each has left; see docs/mobile-api.md#accounts-and-usage-limits. */
+    suspend fun readAccounts(): Accounts = answer(Call.ReadAccounts).accounts ?: throw unexpected("its accounts")
+
+    /** How [session]'s conversation goes on after a usage limit; null when none stops it. */
+    suspend fun readLimitWait(session: String): LimitWait? = answer(Call.ReadLimitWait(session)).limit
+
+    /** Changes how it goes on, and says how it does since. */
+    suspend fun changeLimitWait(session: String, change: LimitWaitChange): LimitWait? =
+        answer(Call.ChangeLimitWait(session, change)).limit
+
     private fun unexpected(what: String, code: ErrorCode = ErrorCode.Internal) =
         RequestFailed(RemoteError(code, "The computer didn't say $what."))
 
@@ -636,17 +716,24 @@ class RemoteController(
     private suspend fun answer(call: Call): ServerLine.Ok {
         val bridge = current ?: throw ConnectionLost("Not connected to the computer.", unsent = true)
         if (call !is Call.OnSession) return bridge.call(call)
-        val session = call.session
+        return holding(call.session) { bridge.call(call) }
+    }
+
+    /** How many messages with files are being sent. */
+    private val uploading = MutableStateFlow(0)
+
+    /** Runs [block], keeping [session]'s conversation watched meanwhile, also in the background or once closed. */
+    private suspend fun <T> holding(session: String, block: suspend () -> T): T {
         locked { inFlight[session] = (inFlight[session] ?: 0) + 1 }
         try {
-            return bridge.call(call)
+            return block()
         } finally {
             val last = locked {
                 val left = inFlight.getValue(session) - 1
                 if (left == 0) inFlight -= session else inFlight[session] = left
                 left == 0
             }
-            if (last && !foreground.value) sync(session, SyncKind.Settle)
+            if (last && (!foreground.value || session !in _state.value.conversations)) sync(session, SyncKind.Settle)
         }
     }
 
@@ -897,9 +984,12 @@ class RemoteController(
                 }
             }
             // An ended conversation, whose updates stopped or can't be read, is
-            // let go unless asked for again; in the background, every one is
-            // once its requests are answered.
-            val wanted = held != null && looking && (force || held.ended == null)
+            // let go unless asked for again; in the background or closed, every
+            // one is once its requests are answered, which need its watch.
+            val wanted = when (held) {
+                null -> session in watched && locked { session in inFlight }
+                else -> looking && (force || held.ended == null)
+            }
             val call = when {
                 wanted && (force || session !in watched) -> {
                     watched += session

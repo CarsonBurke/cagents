@@ -4,7 +4,7 @@ use cagents::{
     account::info::Report,
     agent::Provider,
     agent_execution::{self, Agent, Operation, Origin, Placement, Spec, State, Surface, Target},
-    automations,
+    automations, device_service,
     model::{BootId, ChannelId, HostIncarnation, HostSessionId, HostSessionProof},
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     terminal::ipc::{
@@ -802,6 +802,25 @@ fn accepted_wait_output(
                     );
                     continue;
                 }
+                // This daemon says it can't start agents on the person's
+                // defaults, so a spawn reads them first. They fixed none.
+                if matches!(
+                    &request.request,
+                    ClientRequest::DeviceOperation {
+                        operation: device_service::Operation::AccountsRead
+                    }
+                ) {
+                    respond(
+                        &mut stream,
+                        request.request_id,
+                        ServerMessage::Response {
+                            response: ServerResponse::DeviceOperation {
+                                reply: device_service::Reply::Accounts(serde_json::json!({})),
+                            },
+                        },
+                    );
+                    continue;
+                }
                 let ClientRequest::Agent { operation, .. } = request.request else {
                     panic!("request outside private agent contract");
                 };
@@ -1106,7 +1125,7 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
         ),
         (
             Listing::Work,
-            "IN PROGRESS (1)\nCARD ",
+            "STARTED (1)\nCARD ",
             "No cards in project Fixture",
             "fixture/branch",
         ),
@@ -1236,7 +1255,7 @@ fn work_alone_lists_the_board_in_its_json_envelope() {
                 "forge": "not_github"
             }],
             "stale_after_days": 7,
-            "holders_unavailable": "the running daemon is older than this command. \
+            "holders_unavailable": "the running background service is older than this command. \
                                     Restart cagents to update it",
             "cards": [{
                 "card": "fixture/branch",

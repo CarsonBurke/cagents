@@ -36,7 +36,7 @@ class WorkFactsTest {
         assertEquals(listOf("2 checks running"), checks(CheckCounts(passed = 3, pending = 2)))
         assertEquals(listOf("Checks passed"), checks(CheckCounts(passed = 3, skipped = 1)))
         assertEquals(listOf("1 check cancelled"), checks(CheckCounts(passed = 3, cancelled = 1)), "those that passed don't make up for it")
-        assertEquals(emptyList(), checks(CheckCounts(skipped = 1)))
+        assertEquals(listOf("Ready to merge"), checks(CheckCounts(skipped = 1)), "one skipped neither passed nor holds it up")
     }
 
     @Test

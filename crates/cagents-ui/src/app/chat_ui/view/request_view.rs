@@ -196,7 +196,7 @@ impl<'a> RequestCard<'a> {
         let mut rows: Vec<Element<'a, Message>> = Vec::new();
         if self.surface == RequestSurface::TranscriptOverSubagent {
             rows.push(
-                design::caption("Main conversation")
+                design::caption("Main chat")
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             );
@@ -1086,27 +1086,27 @@ pub(super) fn prompt_answering_view<'a>(
     let (note_text, switch, enabled) = match note.review {
         PromptReview::Deciding => (
             format!("{name} is deciding this; you can answer first"),
-            "Turn off for this session",
+            "Turn off for this chat",
             false,
         ),
         PromptReview::Queued => (
             format!("{name} will decide this; you can answer first"),
-            "Turn off for this session",
+            "Turn off for this chat",
             false,
         ),
         PromptReview::Retrying => (
             format!("{name} couldn't decide this yet and will try again; you can answer first"),
-            "Turn off for this session",
+            "Turn off for this chat",
             false,
         ),
         PromptReview::Left => (
             format!("{name} left this for you"),
-            "Turn off for this session",
+            "Turn off for this chat",
             false,
         ),
         PromptReview::Off => (
-            format!("{name} is off for this session"),
-            "Turn on for this session",
+            format!("{name} is off for this chat"),
+            "Turn on for this chat",
             true,
         ),
         PromptReview::PersonOnly => unreachable!("handled above"),

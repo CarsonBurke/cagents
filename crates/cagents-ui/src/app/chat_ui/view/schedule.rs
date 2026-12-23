@@ -1154,8 +1154,8 @@ impl Runtime {
     ) -> Element<'a, Message> {
         let state = AutomationState::of(automation, now, calendar);
         let relation = match automation.relation {
-            crate::automations::Relation::Requested => "Asked for in this conversation",
-            crate::automations::Relation::RunsHere => "Runs in this conversation",
+            crate::automations::Relation::Requested => "Asked for in this chat",
+            crate::automations::Relation::RunsHere => "Runs in this chat",
             crate::automations::Relation::Channel => "Runs in this channel",
         };
         let mut about = vec![relation.to_owned()];
@@ -2259,8 +2259,7 @@ mod tests {
         };
         let nightly = name(0);
         assert!(
-            nightly
-                .starts_with("Nightly triage, automation, asked for in this conversation, runs "),
+            nightly.starts_with("Nightly triage, automation, asked for in this chat, runs "),
             "{nightly}"
         );
         assert!(nightly.ends_with(", opens in Automations"), "{nightly}");

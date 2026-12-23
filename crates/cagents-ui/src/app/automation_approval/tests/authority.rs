@@ -620,7 +620,7 @@ fn absent_daemon_error(
     };
     assert!(
         UnixStream::connect(&socket).is_err(),
-        "no daemon was started"
+        "no background service was started"
     );
     if reconnects {
         assert!(

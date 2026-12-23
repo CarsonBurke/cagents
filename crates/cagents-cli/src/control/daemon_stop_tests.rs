@@ -205,7 +205,7 @@ fn stop_waits_through_listener_drain_lease_release_and_process_exit() {
     waiter.join().unwrap();
     assert_eq!(output.data["stopped"], true);
     assert_eq!(output.data["outcome"], "accepted");
-    assert!(output.human.starts_with("Daemon stopped:"));
+    assert!(output.human.starts_with("Background service stopped:"));
 }
 
 #[test]
@@ -280,7 +280,7 @@ fn pin_failure_still_requests_shutdown_without_claiming_completion() {
             let reason = output
                 .human
                 .strip_prefix(
-                    "Shutdown accepted; could not identify the daemon process to wait for: ",
+                    "Shutdown accepted; could not identify the background service process to wait for: ",
                 )
                 .unwrap();
             assert!(reason.contains("daemon lock metadata"));

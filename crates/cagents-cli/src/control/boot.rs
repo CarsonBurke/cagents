@@ -29,13 +29,13 @@ pub(super) fn execute(command: BootCommand) -> Result<CommandOutput, AppError> {
     if !cfg!(target_os = "linux") {
         return Err(AppError::new(
             "daemon_boot",
-            "Starting the daemon at boot uses a systemd user unit, which only Linux has",
+            "Starting the background service at boot uses a systemd user unit, which only Linux has",
         ));
     }
     if cagents::instance::IS_DEVELOPMENT {
         return Err(AppError::new(
             "daemon_boot",
-            "A development build's daemon starts with the development runner; install a release to start it at boot",
+            "A development build's background service starts with the development runner; install a release to start it at boot",
         ));
     }
     let unit = unit_path()?;
@@ -256,7 +256,7 @@ fn check_unit_is_read(unit: &Path) -> Result<(), AppError> {
         "daemon_boot",
         match loaded {
             None => format!(
-                "Your systemd user manager does not read units from {}, so it could not start the daemon at boot. It reads ~/.config/systemd/user unless its own XDG_CONFIG_HOME says otherwise; run this with the XDG_CONFIG_HOME it uses",
+                "Your systemd user manager does not read units from {}, so it could not start the background service at boot. It reads ~/.config/systemd/user unless its own XDG_CONFIG_HOME says otherwise; run this with the XDG_CONFIG_HOME it uses",
                 directory.display()
             ),
             Some(loaded) => format!(
@@ -385,7 +385,7 @@ fn disable(unit: &Path) -> Result<CommandOutput, AppError> {
                     unit.display()
                 )),
                 Err(error) => warnings.push(format!(
-                    "{}. Removed the local cagents unit at {} and kept the daemon's boot record",
+                    "{}. Removed the local cagents unit at {} and kept the background service's boot record",
                     error.message,
                     unit.display()
                 )),
@@ -431,7 +431,7 @@ fn disable(unit: &Path) -> Result<CommandOutput, AppError> {
                 }
             }
             Err(error) => warnings.push(format!(
-                "Cannot find the daemon's runtime directory ({error}), so a daemon an update starts later in this boot may still take its session variables from the user manager"
+                "Cannot find the background service's runtime directory ({error}), so a background service an update starts later in this boot may still take its session variables from the user manager"
             )),
         }
     }
@@ -528,24 +528,24 @@ fn starting(status: &Status) -> Vec<String> {
     }
     if let Some(error) = &status.systemd_error {
         return vec![format!(
-            "Whether the daemon starts at boot is unknown. {error}"
+            "Whether the background service starts at boot is unknown. {error}"
         )];
     }
     if !status.installed {
-        return vec!["The daemon starts at a graphical login, not at boot. `cagents daemon boot enable` starts it at boot."
+        return vec!["The background service starts at a graphical login, not at boot. `cagents daemon boot enable` starts it at boot."
             .to_owned()];
     }
     let mut lines = vec![match (status.enabled, status.linger) {
-        (true, Some(true)) => "The daemon starts at boot, before anyone logs in.".to_owned(),
+        (true, Some(true)) => "The background service starts at boot, before anyone logs in.".to_owned(),
         (true, Some(false)) => {
-            "The daemon's boot unit is enabled, but it starts only once you log in.".to_owned()
+            "The background service's boot unit is enabled, but it starts only once you log in.".to_owned()
         }
         (true, None) => {
-            "The daemon's boot unit is enabled; whether it starts before anyone logs in is unknown, because loginctl did not say whether lingering is on."
+            "The background service's boot unit is enabled; whether it starts before anyone logs in is unknown, because loginctl did not say whether lingering is on."
                 .to_owned()
         }
         (false, _) => format!(
-            "The daemon's boot unit is installed but not enabled; `systemctl --user enable {UNIT}` enables it."
+            "The background service's boot unit is installed but not enabled; `systemctl --user enable {UNIT}` enables it."
         ),
     }];
     match status.linger {
@@ -1225,7 +1225,7 @@ esac
         };
         assert_eq!(
             human(&ready),
-            "The daemon starts at boot, before anyone logs in.\nStopped chats and agents resume when this computer starts."
+            "The background service starts at boot, before anyone logs in.\nStopped chats and agents resume when this computer starts."
         );
     }
 

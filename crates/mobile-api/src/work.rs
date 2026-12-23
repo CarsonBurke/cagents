@@ -73,6 +73,22 @@ pub struct WorkItem {
     /// [`Session::id`](crate::Session::id).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<String>,
+    /// What became of its open pull request's conflicts, failed checks and
+    /// reviews that ask for changes, once the computer has dealt with them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_back: Option<SentBack>,
+}
+
+/// Whether a pull request's problems went back to its agent, or why they wait
+/// for the person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentBack {
+    /// In the desktop's words.
+    pub text: String,
+    /// The person has to do something: its agent can't, or was asked often
+    /// enough.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_you: bool,
 }
 
 fn is_zero(count: &u32) -> bool {
@@ -225,4 +241,87 @@ pub struct WorkCommit {
     pub author: String,
     /// Unix milliseconds when it was committed.
     pub at: u64,
+}
+
+/// What can be done next with an item, as `work.next` answers. Each offer
+/// says all that carrying it out would do, and is absent when there is
+/// nothing to do or it can't be done yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkNext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<CommitOffer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<PushOffer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<PullRequestOffer>,
+    /// What stands in the way of the rest, in words for the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
+/// The commit that would be made.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitOffer {
+    /// Names what is offered, for the request that carries it out.
+    pub seen: String,
+    pub branch: String,
+    /// Every file with changes, by path.
+    pub files: Vec<FileChange>,
+    /// How many files `files` leaves out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more_files: u32,
+    /// Those the person or an agent has staged, when that is only part of
+    /// the changes, so that they can be committed alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged: Vec<FileChange>,
+}
+
+/// The push that would be made.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushOffer {
+    /// As [`CommitOffer::seen`].
+    pub seen: String,
+    pub branch: String,
+    /// What the remote lacks, newest first, without merges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<WorkCommit>,
+    /// It lacks older commits that `commits` leaves out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_commits: bool,
+    /// The remote's name on the computer, and where it is, without any
+    /// credentials.
+    pub remote: String,
+    pub address: String,
+    pub remote_branch: String,
+    /// The remote has no such branch yet, as far as the computer knows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub creates: bool,
+}
+
+/// The pull request that would be opened.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestOffer {
+    /// As [`CommitOffer::seen`].
+    pub seen: String,
+    /// Where it is opened, such as `github.com/acme/shop`.
+    pub repository: String,
+    /// The branch it merges into, and the one it merges: `owner:branch` when
+    /// that is in another repository.
+    pub base: String,
+    pub head: String,
+    /// What its commits say, to begin with.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+}
+
+/// What a commit, a push or a new pull request came to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkDone {
+    /// In words for the person.
+    pub text: String,
+    /// The page of a pull request that was opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }

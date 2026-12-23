@@ -2822,9 +2822,9 @@ impl Runtime {
     }
     pub(super) fn find_error(&self) -> Option<&'static str> {
         match self.find_navigation.raw.failed {
-            Some(RawFailure::TooLarge) => Some(
-                "Search is too large to finish. Try a shorter query or a smaller conversation.",
-            ),
+            Some(RawFailure::TooLarge) => {
+                Some("Search is too large to finish. Try a shorter query or a smaller chat.")
+            }
             Some(RawFailure::Worker) => Some("Search could not finish. Retry search."),
             _ => None,
         }

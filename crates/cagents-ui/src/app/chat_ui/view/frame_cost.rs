@@ -694,10 +694,7 @@ fn conversation_status_is_reused_across_frames_and_text_only_publications() {
         "Responding · 31 subagents working · 1 waiting"
     );
     assert_eq!(pane.runtime.status.borrow().builds, builds + 1);
-    assert_eq!(
-        pane.runtime.conversation_status(true).1,
-        "Switching session"
-    );
+    assert_eq!(pane.runtime.conversation_status(true).1, "Switching chat");
     assert_eq!(pane.runtime.own_conversation_status().1, "Responding");
 
     pane.runtime.error = Some(format!(

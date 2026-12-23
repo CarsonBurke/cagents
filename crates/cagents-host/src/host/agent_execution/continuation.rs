@@ -36,7 +36,7 @@ use crate::{
         routing::{Hold, Selected},
     },
     agent::Provider,
-    agent_execution::{Lineage, directory::UsageLimit},
+    agent_execution::{HostedSession, Lineage, directory::UsageLimit},
     chat::{self, Command, runtime},
     host::{
         chat::Availability,
@@ -78,6 +78,9 @@ const PATIENCE: Duration = Duration::from_secs(35);
 const READY: Duration = Duration::from_secs(20);
 const CONFIRM: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
+/// How often the modes of the agents at work are read. One in a helper is asked
+/// for its whole snapshot, so not on each pass.
+const MODES: Duration = Duration::from_secs(30);
 /// How soon to look again at an agent whose run hasn't settled yet.
 const SETTLING: Duration = Duration::from_secs(1);
 /// How long a close waits for the move it interrupts: what a provider may take
@@ -122,6 +125,8 @@ struct State {
     /// When the next conversation that waited may start, so that those one
     /// reset lets go on don't all start at once.
     next_start: u64,
+    /// When the modes of the agents at work are next read.
+    modes_due: u64,
 }
 
 /// A conversation was asked to go on.
@@ -408,6 +413,17 @@ impl Continuations {
             .or_else(|| Turn::of(host, chat))
     }
 
+    fn keep_modes(&self, host: &SharedHost, now: u64) {
+        {
+            let mut state = self.state();
+            if now < state.modes_due {
+                return;
+            }
+            state.modes_due = after(now, MODES);
+        }
+        keep_modes(host);
+    }
+
     /// Takes one step for each conversation `limits` says a usage limit
     /// stops. Returns when to look again.
     pub(super) fn step(
@@ -420,6 +436,7 @@ impl Continuations {
         if let Err(error) = owed_modes::save(host) {
             tracing::warn!(%error, "cannot save which conversations have their permission mode back");
         }
+        self.keep_modes(host, now);
         let saved = held_runs(host).and_then(|held| {
             Ok((
                 held,
@@ -2052,6 +2069,70 @@ pub(in crate::host) fn mode_chosen(
         });
     if let Err(error) = waiting {
         tracing::warn!(%chat, %error, "mail that waits for a permission mode goes out later");
+    }
+}
+
+/// Keeps the permission mode each agent at work has, which its provider or an
+/// approved plan can change too. One not in a turn may be in a process that
+/// has yet to be given it back.
+fn keep_modes(host: &SharedHost) {
+    let working = match with_registry(host, |registry| registry.working_agent_modes()) {
+        Ok(working) => working,
+        Err(error) => {
+            tracing::warn!(%error, "cannot read which agents are at work");
+            return;
+        }
+    };
+    for (agent, chat, kept) in working {
+        let Some(mode) = host
+            .chat_presentation()
+            .handle(chat)
+            .and_then(|handle| handle.permission_mode())
+            .filter(|mode| kept.as_ref() != Some(mode))
+        else {
+            continue;
+        };
+        if let Err(error) = with_registry(host, |registry| {
+            registry.choose_agent_mode(agent, Some(&mode))
+        }) {
+            tracing::warn!(%chat, %error, "cannot save the permission mode of an agent at work");
+        }
+    }
+}
+
+/// Owes the conversation of `agent`, opened again by a daemon that never saw
+/// the process it was in, the permission mode it had there. The new process
+/// has the one the agent was started with.
+pub(super) fn owe_chosen_mode(
+    host: &SharedHost,
+    agent: &crate::agent_execution::Agent,
+) -> Result<(), String> {
+    let Some(HostedSession::Chat(session)) = &agent.session else {
+        return Ok(());
+    };
+    let Some(mode) = with_registry(host, |registry| registry.agent_chosen_mode(agent.id))? else {
+        return Ok(());
+    };
+    let conversation =
+        conversation(host, session.id).map_or_else(|| conversation_of(session), |(id, _)| id);
+    // What they choose from here on comes after this.
+    let _held = host
+        .services()
+        .owed_modes()
+        .hold(&conversation, CONFIRM)
+        .ok_or(SETTINGS_ON_THE_WAY)?;
+    owed_modes::owe(host, &conversation, Some(&mode))
+}
+
+/// The computer ends this daemon and the agents with it, as when it shuts
+/// down. Their runs go on once a daemon serves again.
+pub(in crate::host) fn cut_off_at_exit(host: &SharedHost) {
+    match with_registry(host, |registry| registry.cut_off_agent_runs(now())) {
+        Ok(0) => {}
+        Ok(runs) => tracing::info!(runs, "agents at work go on when cagents next runs"),
+        Err(error) => {
+            tracing::warn!(%error, "agents at work will not go on by themselves");
+        }
     }
 }
 
