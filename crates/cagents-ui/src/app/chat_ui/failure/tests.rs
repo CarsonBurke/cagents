@@ -503,6 +503,7 @@ fn diagnostic_disclosure_keeps_copy_action_and_focus_when_expanded() {
         child_scope: None,
         live_limit_children: Default::default(),
         active_recovery: false,
+        attempts: 1,
     };
     let renderer = crate::app::tests::headless_renderer();
     let mut tree = Tree::new(

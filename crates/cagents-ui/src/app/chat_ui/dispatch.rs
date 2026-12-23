@@ -4206,7 +4206,7 @@ impl Cagents {
                 // the composer to send.
                 return self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
             }
-            Action::SendAgain(target) => return self.send_unanswered_again(target),
+            Action::SendUnanswered(target) => return self.send_unanswered_again(target),
             Action::Complete(target, choice, otherwise) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();

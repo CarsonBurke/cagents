@@ -133,7 +133,7 @@ fn a_refused_automatic_check_says_nothing_and_leaves_the_reader_a_way_on() {
 #[test]
 fn the_message_is_sent_again_with_one_press_after_signing_in() {
     let (mut app, card, target, handle, _) = expired();
-    drop(app.handle_chat_ui(Action::SendAgain(target)));
+    drop(app.handle_chat_ui(Action::SendUnanswered(target)));
     assert_eq!(chat_runtime(&app, card).commands.outgoing().count(), 0);
     publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
 
@@ -154,7 +154,7 @@ fn the_message_is_sent_again_with_one_press_after_signing_in() {
     app.chat_runtime_mut(target)
         .unwrap()
         .replace_draft(text_editor::Content::with_text("Something else"));
-    drop(app.handle_chat_ui(Action::SendAgain(target)));
+    drop(app.handle_chat_ui(Action::SendUnanswered(target)));
     assert_eq!(
         chat_runtime(&app, card).composer.text().trim(),
         "Something else"
@@ -163,7 +163,7 @@ fn the_message_is_sent_again_with_one_press_after_signing_in() {
         .unwrap()
         .replace_draft(text_editor::Content::new());
 
-    drop(app.handle_chat_ui(Action::SendAgain(target)));
+    drop(app.handle_chat_ui(Action::SendUnanswered(target)));
     let runtime = chat_runtime(&app, card);
     let sent: Vec<_> = runtime
         .commands

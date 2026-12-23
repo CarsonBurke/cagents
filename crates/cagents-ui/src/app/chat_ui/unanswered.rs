@@ -99,7 +99,12 @@ impl Runtime {
     /// The control is offered only while there is no draft it would set
     /// aside; sending that draft is the other way on.
     pub(super) fn unanswered_notice(&self) -> Option<Element<'static, Message>> {
-        let severity = crate::app::NoticeSeverity::Info;
+        let signed_in = self.signed_in_turn == Some(self.snapshot.turn_generation);
+        let severity = if signed_in {
+            crate::app::NoticeSeverity::Success
+        } else {
+            crate::app::NoticeSeverity::Warning
+        };
         let (text, label, name, message) = match self.unanswered()? {
             Unanswered::Untouched => {
                 let whole = self.last_message().is_some();
@@ -111,7 +116,7 @@ impl Runtime {
                     },
                     "Send again",
                     "Send your last message again",
-                    whole.then_some(Action::SendAgain(self.target)),
+                    whole.then_some(Action::SendUnanswered(self.target)),
                 )
             }
             Unanswered::Unfinished => (
@@ -121,7 +126,7 @@ impl Runtime {
                 Some(Action::CheckAndContinue(self.target)),
             ),
         };
-        let text = if self.signed_in_turn == Some(self.snapshot.turn_generation) {
+        let text = if signed_in {
             format!("Signed in. {text}")
         } else {
             text.to_owned()
@@ -134,7 +139,7 @@ impl Runtime {
                     label,
                     name,
                     card_control_id(self.target.card, "send-again"),
-                    view::action(message),
+                    action(message),
                 )
             });
         Some(

@@ -248,7 +248,7 @@ mod tests {
         let keyed = |source: &str| {
             let mut adapter = Claude::default();
             adapter
-                .receive(json!({"type":"system","subtype":"init","session_id":"s","apiKeySource":source}))
+                .receive(json!({"type":"system","subtype":"init","session_id":uuid::Uuid::new_v4().to_string(),"apiKeySource":source}))
                 .unwrap();
             adapter
         };
