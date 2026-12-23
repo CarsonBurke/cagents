@@ -89,6 +89,9 @@ class AppGraph(private val app: Application) {
 
     /** Conversations the app's own notifications ask to open. */
     val conversationLinks = ConversationLinks { computers.byId(it) != null }
+
+    /** What other apps shared, until it is in a chat's message. */
+    val sharedIn = SharedIn()
     val attentionPrefs = PreferencesSetStore(app.getSharedPreferences("attention", Context.MODE_PRIVATE))
     val agentNotifications: AgentNotifications = AgentNotifications(
         app,

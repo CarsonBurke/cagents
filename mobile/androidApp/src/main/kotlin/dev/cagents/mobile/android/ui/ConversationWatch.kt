@@ -11,6 +11,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.cagents.mobile.android.Shared
 import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftFile
 import dev.cagents.mobile.android.data.DraftKeeper
@@ -165,25 +166,27 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
      * main thread, and says of the last that doesn't go why. A picture goes
      * as a photo, as it does on the desktop, while there is room for one of
      * at most [photoLimit], or as a file where it can't be read as one.
+     * [left] gets those not added yet when the screen goes first.
      */
-    fun attachFiles(context: Context, uris: List<Uri>, photoLimit: Int) {
+    fun attachFiles(context: Context, uris: List<Uri>, photoLimit: Int, left: (List<Uri>) -> Unit = {}) {
         if (uris.isEmpty()) return
         val app = context.applicationContext
         attachError = null
         preparingFiles += uris.size
         viewModelScope.launch {
-            var left = uris.size
+            var waiting = uris.size
             try {
                 snapshotFlow { restored }.first { it }
                 addingFiles.withLock {
                     for (uri in uris) {
                         attachFile(app, uri, photoLimit)?.let { attachError = it }
                         preparingFiles--
-                        left--
+                        waiting--
                     }
                 }
             } finally {
-                preparingFiles -= left
+                preparingFiles -= waiting
+                if (waiting > 0) left(uris.takeLast(waiting))
             }
         }
     }
@@ -225,6 +228,36 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
             "$name couldn’t be kept on this phone, which may be full. Free some space and try again."
         } catch (_: Exception) {
             "$name couldn’t be read. Try choosing it again."
+        }
+    }
+
+    /** Whether the draft is to show although a decision waits, since something was just added to it. */
+    var showDraft by mutableStateOf(false)
+
+    /**
+     * Adds what other apps shared for this chat to the draft: the words after
+     * any there, and the files as [attachFiles] does. A message on its way
+     * goes first, as it was, so what is added isn't taken for part of it.
+     * Until it is added it waits, also for the chat to show again.
+     */
+    fun addShared(context: Context, photoLimit: Int) {
+        viewModelScope.launch {
+            snapshotFlow { restored && !sending }.first { it }
+            vm.takeShared(session).forEach {
+                add(context, it, photoLimit)
+                showDraft = true
+            }
+        }
+    }
+
+    private fun add(context: Context, shared: Shared, photoLimit: Int) {
+        if (shared.text.isNotEmpty()) {
+            val all = listOf(text.trimEnd(), shared.text).filter(String::isNotEmpty).joinToString("\n\n")
+            input = TextFieldValue(all, TextRange(all.length))
+        }
+        keep()
+        attachFiles(context, shared.files.map(Uri::parse), photoLimit) { rest ->
+            vm.keepShared(session, Shared(files = rest.map(Uri::toString)))
         }
     }
 
