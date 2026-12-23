@@ -2917,17 +2917,17 @@ fn the_checkouts_toggle_says_what_it_does_in_every_project() {
             (
                 crate::settings::SidebarWorktrees::Grouped,
                 Toggled::True,
-                "Hide checkouts",
+                "Hide worktrees",
             ),
             (
                 crate::settings::SidebarWorktrees::Expanded,
                 Toggled::True,
-                "Hide checkouts",
+                "Hide worktrees",
             ),
             (
                 crate::settings::SidebarWorktrees::Hidden,
                 Toggled::False,
-                "Show checkouts in every project",
+                "Show worktrees in every project",
             ),
         ] {
             state.set_sidebar_worktrees(mode);
@@ -2959,7 +2959,7 @@ fn the_checkouts_toggle_says_what_it_does_in_every_project() {
             let toggle = buttons.get(bell + 1).expect("beside the bell");
             assert_eq!(
                 (toggle.label(), toggle.toggled()),
-                (Some("Show checkouts"), Some(pressed)),
+                (Some("Show worktrees"), Some(pressed)),
                 "{mode:?}, compact {compact}: the name stays and it is pressed while they show"
             );
             assert!(
@@ -2994,11 +2994,11 @@ fn the_checkouts_toggle_names_the_all_view_from_attention() {
     for (mode, tooltip) in [
         (
             crate::settings::SidebarWorktrees::Grouped,
-            "Hide checkouts in the All view",
+            "Hide worktrees in the All view",
         ),
         (
             crate::settings::SidebarWorktrees::Hidden,
-            "Show checkouts in the All view",
+            "Show worktrees in the All view",
         ),
     ] {
         state.set_sidebar_worktrees(mode);
@@ -8386,7 +8386,7 @@ fn cached_sidebar_project_submenu_opens_over_expanded_rows_at_label_and_arrow() 
             let label = probe
                 .texts
                 .iter()
-                .find(|(text, _)| text == "Checkouts in sidebar")
+                .find(|(text, _)| text == "Worktrees in the sidebar")
                 .unwrap_or_else(|| panic!("{case}: project menu missing: {:?}", probe.texts))
                 .1;
             let folder = probe
@@ -8441,7 +8441,7 @@ fn cached_sidebar_project_submenu_opens_over_expanded_rows_at_label_and_arrow() 
             let show_entries = probe
                 .texts
                 .iter()
-                .filter(|(text, _)| text == "Show checkouts in every project")
+                .filter(|(text, _)| text == "Show worktrees in every project")
                 .count();
             assert_eq!(
                 show_entries,
