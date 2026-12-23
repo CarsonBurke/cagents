@@ -569,7 +569,9 @@ impl Runtime {
     /// the closing line leaves it to it: with the request itself above the
     /// composer, the conversation says once that it waits. A plan's own row
     /// says it already; no other coordination card does.
-    pub(in crate::app::chat_ui) fn wait_on_newest_row(&self) -> Option<crate::sidebar::AttentionState> {
+    pub(in crate::app::chat_ui) fn wait_on_newest_row(
+        &self,
+    ) -> Option<crate::sidebar::AttentionState> {
         let snapshot = &self.snapshot;
         if snapshot.requests.is_empty() || snapshot.has_later {
             return None;
