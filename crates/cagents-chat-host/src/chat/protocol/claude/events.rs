@@ -292,6 +292,7 @@ impl Claude {
                 level_tasks,
                 level_tasks_due,
                 published_tasks,
+                published_commands,
                 task_parents,
                 stranded_agents,
                 started_tasks,

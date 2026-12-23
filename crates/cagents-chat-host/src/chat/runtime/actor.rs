@@ -2982,6 +2982,11 @@ impl Actor {
             self.published_schedule = state.schedule.clone();
             state.schedule.outline()
         });
+        let commands = (state.background_commands != self.published_commands).then(|| {
+            self.published_commands
+                .clone_from(&state.background_commands);
+            state.background_commands.clone()
+        });
         drop(state);
         self.adapter.maintain_turn_outcome(unknown);
         let baselined = std::mem::replace(&mut self.attention_baselined, true);
@@ -3011,6 +3016,9 @@ impl Actor {
                 generation,
                 schedule,
             });
+        }
+        if let Some(commands) = commands {
+            (self.notify)(Update::BackgroundCommands(commands));
         }
         if became_ready {
             (self.notify)(Update::Ready);

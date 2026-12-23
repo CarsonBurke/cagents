@@ -1551,6 +1551,9 @@ struct Claude {
     /// changed since they were last published.
     level_tasks_due: bool,
     published_tasks: Tasks,
+    /// Every command among them, by what it does, as last published: what
+    /// an exit would lose.
+    published_commands: Vec<String>,
     /// The task that started each task Claude Code reported, oldest first, at
     /// any depth, so work started by a waiting agent's helper still counts as
     /// that agent's.

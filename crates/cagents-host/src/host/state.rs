@@ -1966,6 +1966,7 @@ impl HostState {
         if let (Some(work), Some(record)) = (self.services.work(), self.chats.get(&id)) {
             work.chat_added(id, record.session().launch.provider);
         }
+        super::unfinished::hosted(self, id);
         if let Some(titles) = self.services.channel_titles() {
             titles.offer(super::workspace::titles::Target::Chat(id));
         }
@@ -2398,6 +2399,13 @@ impl HostState {
         self.exited_queue_archive
             .get()
             .forget_resident(record.execution_instance());
+        if self
+            .services
+            .unfinished()
+            .is_some_and(|unfinished| unfinished.removed(id))
+        {
+            self.watchers_state.notifications_changed();
+        }
         self.mobile_chat_ended(id);
         // Its lineage may have no live conversation left for its messages.
         if let Some(courier) = self.services.mailbox() {
@@ -3902,6 +3910,7 @@ impl HostState {
                 }
             };
         }
+        let mut confirmed = false;
         let (require_empty, expected_generation) = match operation {
             ShutdownOperation::Stop {
                 require_empty,
@@ -3933,6 +3942,7 @@ impl HostState {
                         current_count: count,
                     };
                 }
+                confirmed = true;
                 (false, Some(capability.inventory_generation))
             }
             ShutdownOperation::Preflight => return ShutdownOutcome::InvalidCapability,
@@ -3952,6 +3962,9 @@ impl HostState {
         }
         if retry {
             self.retry_failed_ordinary_exit_cleanup();
+        }
+        if confirmed && let Some(unfinished) = self.services.unfinished() {
+            unfinished.exit_confirmed();
         }
         self.begin_shutdown();
         ShutdownOutcome::Accepted {
@@ -3976,6 +3989,9 @@ impl HostState {
 
     fn begin_shutdown(&mut self) {
         self.lifecycle.set_shutting_down(true);
+        if let Some(unfinished) = self.services.unfinished() {
+            unfinished.exiting();
+        }
         self.claude_settings.clear();
         self.shutdown_signal.send_replace(());
         self.mail_posted.notify();

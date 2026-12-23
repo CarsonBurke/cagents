@@ -298,6 +298,23 @@ mod automation_reply_json {
     }
 }
 
+/// Reads what stopped agents left unfinished, or settles it as the person;
+/// see [`crate::chat::unfinished`]. As JSON, so a fact can gain fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatUnfinished(
+    #[serde(with = "automation_reply_json")] pub crate::chat::unfinished::Request,
+);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatUnfinishedReply(
+    #[serde(with = "automation_reply_json")] pub crate::chat::unfinished::Reply,
+);
+
+impl Operation for ChatUnfinished {
+    const CAPABILITY: Capability = Capability::ChatUnfinished;
+    type Reply = ChatUnfinishedReply;
+}
+
 /// Lists the agents a conversation started through cagents: those whose
 /// origin is its lineage, open or closed, newest first. The person's window
 /// may read any conversation's; an agent session only its own lineage's.
@@ -1075,6 +1092,68 @@ mod tests {
         let response = NamedEnvelope::new(311, 44, proof, feature, &reply).unwrap();
         assert_eq!(
             response.decode_payload::<RemoveAgentNameReply>().unwrap(),
+            reply
+        );
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_unfinished_frames_match_the_recording() {
+        use crate::chat::unfinished::{CUT_OFF, Chat, Fact, Reply, Request};
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The payload is JSON, so
+        // a fact can gain fields without changing how these frames read.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/chat.unfinished.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let session = TerminalId::from_uuid(uuid::Uuid::from_u128(1));
+        let read = ChatUnfinished(Request::Read);
+        let framed =
+            NamedEnvelope::new(319, 46, proof.clone(), ChatUnfinished::CAPABILITY, &read).unwrap();
+        assert_eq!(framed.decode_payload::<ChatUnfinished>().unwrap(), read);
+        let settle = ChatUnfinished(Request::Settle(vec![session]));
+        let reply = ChatUnfinishedReply(Reply {
+            chats: vec![Chat {
+                session,
+                provider: crate::agent::Provider::Claude,
+                conversation: Some("conversation".into()),
+                fact: Fact {
+                    kind: CUT_OFF.into(),
+                    words: "cut off".into(),
+                    unfinished: true,
+                    at_ms: Some(1),
+                    detail: crate::chat::unfinished::still_running(&["Build".into()]),
+                    pull_request: None,
+                },
+            }],
+            unchecked: Vec::new(),
+        });
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), ChatUnfinished::CAPABILITY.name().into());
+        let request =
+            NamedEnvelope::new(319, 46, proof.clone(), ChatUnfinished::CAPABILITY, &settle)
+                .unwrap();
+        assert_eq!(request.decode_payload::<ChatUnfinished>().unwrap(), settle);
+        let response =
+            NamedEnvelope::new(319, 46, proof, ChatUnfinished::CAPABILITY, &reply).unwrap();
+        assert_eq!(
+            response.decode_payload::<ChatUnfinishedReply>().unwrap(),
             reply
         );
         for (name, envelope) in [("request", request), ("response", response)] {

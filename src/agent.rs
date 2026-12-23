@@ -188,6 +188,18 @@ impl ActivityState {
         matches!(self, Self::Idle | Self::Background | Self::Scheduled)
     }
 
+    /// Whether what the agent was asked still goes on, at work or in its
+    /// background, or waits on the user. One that finished may still have
+    /// left something running or scheduled, which `background` says.
+    pub fn is_unfinished(self, background: Option<&background::Background>) -> bool {
+        match self {
+            Self::Background => background.is_some_and(|background| background.unfinished),
+            Self::Working => true,
+            Self::Unknown | Self::Idle | Self::Scheduled => false,
+            Self::Waiting | Self::Approval | Self::Question | Self::Plan => true,
+        }
+    }
+
     /// What the state is, to someone who sees nothing else of the agent, in
     /// the words every view says it in. One that is idle, or of which
     /// nothing is known, has nothing to say.
@@ -199,7 +211,7 @@ impl ActivityState {
             Self::Approval => Some("Waiting for your permission"),
             Self::Question => Some("Waiting for your answer"),
             Self::Plan => Some("Waiting for you to review a plan"),
-            Self::Background => Some("Background work running"),
+            Self::Background => Some("Running something in the background"),
             Self::Scheduled => Some("Runs again by itself"),
         }
     }

@@ -139,6 +139,16 @@ impl Claude {
             self.published_tasks = tasks.clone();
             step.events.push(Event::LeftRunning(tasks));
         }
+        let commands = self
+            .level_tasks
+            .iter()
+            .filter(|(_, task)| task.command)
+            .map(|(_, task)| task.label.clone())
+            .collect::<Vec<_>>();
+        if commands != self.published_commands {
+            self.published_commands.clone_from(&commands);
+            step.events.push(Event::BackgroundCommands(commands));
+        }
     }
 
     /// Claude Code's level signal: every live background task, replacing the

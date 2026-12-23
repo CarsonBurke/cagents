@@ -716,6 +716,7 @@ pub(super) fn apply_projected_event(
         Event::Waiting(waiting) => state.waiting = waiting,
         Event::BackgroundTasks(live) => state.background_tasks = live,
         Event::LeftRunning(tasks) => state.left_running = tasks,
+        Event::BackgroundCommands(commands) => state.background_commands = commands,
         Event::Schedule(schedule) => state.schedule = schedule,
         Event::Status { busy, detail } => {
             if busy {
