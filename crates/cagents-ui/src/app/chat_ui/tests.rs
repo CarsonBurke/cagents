@@ -4686,6 +4686,7 @@ fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
             item: 0,
             inside: None,
         },
+        known: None,
         newest: None,
         since: None,
         done: true,
