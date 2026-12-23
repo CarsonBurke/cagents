@@ -1368,7 +1368,7 @@ pub(super) fn execute_with_context(
             .map_err(|error| limited_refusal(error, limit.as_ref(), now))?;
             if let Some(limit) = limit {
                 let notice = format!(
-                    "Its provider last stopped at a usage limit ({}); the run fails the same way unless the limit has lifted, as when the conversation's account changed.",
+                    "Its provider last stopped at a usage limit ({}); if it still holds, a Claude or Codex run waits until there is usage again, and any other fails.",
                     super::sessions::limit_phrase(&limit, now)
                 );
                 output.human = format!("{}\n{notice}", output.human);
@@ -2189,6 +2189,16 @@ fn with_standing_once(
             "\nStopped by a usage limit: {}",
             super::sessions::limit_phrase(limit, now)
         ));
+        // Its daemon holds such a run rather than end it.
+        if member
+            .session
+            .delegation
+            .as_ref()
+            .and_then(|delegation| delegation.run_state)
+            .is_some_and(|state| !state.wait_ready())
+        {
+            standing.push_str("\nThe run goes on by itself once there is usage again");
+        }
     }
     if let Some(account) = member
         .account

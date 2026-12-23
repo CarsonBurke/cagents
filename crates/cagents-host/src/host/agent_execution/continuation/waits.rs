@@ -1,0 +1,1353 @@
+//! How each conversation a usage limit stopped goes on, from the
+//! [row](LimitWait) that is saved for it.
+//!
+//! A new row goes on at once if it can. Where no account has room, the row
+//! says which one is back first and when, and the conversation waits for that.
+//! An account that has room again sooner is found by looking now and then, as
+//! is one whose reset nobody knows.
+//!
+//! The row outlives the process it is about, so a conversation can wait for
+//! hours after its provider was paused, or over a restart. It is then opened
+//! again first, with the settings it had. Whether someone went on with it
+//! meanwhile is judged by the turns its process has counted, and in a process
+//! started since by the last turn in the provider's own history. Where neither
+//! tells, or the daemon ended just as it asked, the person decides.
+//!
+//! The registry decides between the daemon, about to ask, and the person, who
+//! ends the wait: each changes the row only as they last read it.
+
+use super::{
+    Asked, Attempt, Continuations, Kept, Lineage, MODE_NOT_SAVED, Outcome, RECENT, RECHECK, RETRY,
+    Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn,
+    account_selection::AccountSelection, after, conversation_of, give_up, lineage_of, mailbox, now,
+    owed_modes, resume, runtime, sooner, with_registry,
+};
+use crate::{
+    account::AccountId,
+    agent::Provider,
+    agent_execution::{HostedSession, directory::UsageLimit, same_chat_process},
+    chat::{Launch, Session, Snapshot},
+    host::{
+        chat::Availability,
+        model::{HeldRun, LimitWait, WaitPhase},
+    },
+    model::{RunId, TerminalId},
+    terminal_ipc::{
+        ProtocolError, ProtocolErrorCode,
+        named::{LimitWaitChange, LimitWaitState, LimitWaitView, LimitWaits, LimitWaitsReply},
+    },
+    update::in_flight::ResumePoint,
+};
+use std::{collections::BTreeMap, time::Duration};
+
+/// How long after its reset an account is asked for more, since the provider
+/// may take a moment to act on it.
+const GRACE: Duration = Duration::from_secs(30);
+/// How often usage is read again where nobody knows when it is back.
+const REREAD: Duration = Duration::from_secs(15 * 60);
+/// How soon to try again to open a conversation that couldn't be opened.
+const REOPEN: Duration = Duration::from_secs(5 * 60);
+/// How long past its end a wait still starts work by itself.
+const OVERDUE: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a missing directory is waited for, as while a drive is mounted.
+const MOUNTED: Duration = Duration::from_secs(10 * 60);
+/// How long a permission mode the person chooses waits for another choice of
+/// theirs to reach the conversation.
+const ANOTHER_CHOICE: Duration = Duration::from_secs(1);
+/// How far apart conversations that waited start.
+const SPACING: Duration = Duration::from_secs(5);
+/// How long an account that refused a conversation just as it was asked to go
+/// on there is left alone, at first and at most.
+const BACK_OFF: Duration = Duration::from_secs(5 * 60);
+const LONGEST_BACK_OFF: Duration = Duration::from_secs(60 * 60);
+
+/// What only this daemon knows of a [`LimitWait`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Followed {
+    /// The turn it is stopped after, in the process it was last seen in.
+    turn: Option<Turn>,
+    /// Whether that is the process the limit stopped, whose settings and
+    /// limit are its own.
+    original: bool,
+    /// Don't look at the accounts before this.
+    look: Option<u64>,
+    /// Since when its directory is missing.
+    missing: Option<u64>,
+    /// How many attempts in a row were refused.
+    failures: u8,
+    /// The person asked for it to go on now.
+    pressed: bool,
+    /// The windows were told that it is overdue.
+    overdue: bool,
+}
+
+/// What to begin, and what was known when that was decided.
+pub(super) struct Begin {
+    pub wait: LimitWait,
+    /// The process that has it, unless it has none.
+    pub live: Option<(TerminalId, Turn, runtime::Handle)>,
+    /// Whether that is the process the limit stopped, still running.
+    pub original: bool,
+    /// What its provider says stops that process.
+    pub limit: Option<UsageLimit>,
+    pub pressed: bool,
+    /// Read the usage of every account again, since one is due back.
+    pub reread: bool,
+    /// The account it has isn't asked for more before this.
+    pub not_before: u64,
+}
+
+/// What an attempt leaves of the wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum After {
+    /// No account has room. The row says what it waits for.
+    Waits,
+    /// Something changed meanwhile, so it is looked at again.
+    Look,
+    /// It could not be opened now.
+    Closed,
+    /// Nothing changed, and it is tried again a few times.
+    Refused,
+    Asked,
+    /// Nobody can tell whether it was asked, or went on otherwise.
+    Unsure,
+    /// It can't go on by itself.
+    Stays,
+    /// The person came first.
+    Over,
+}
+
+pub(super) enum Stepped {
+    Look(Option<u64>),
+    Begun,
+}
+
+/// What a wait comes to now.
+enum Look {
+    /// Someone went on with, ended or closed the conversation.
+    Over(Option<(TerminalId, Turn)>),
+    /// Look again at this time, or at the next edge.
+    At(Option<u64>),
+    Begin(Box<Begin>),
+}
+
+impl Asked {
+    /// Until when the account that refused it then is left alone.
+    fn not_before(&self) -> u64 {
+        let Some(doublings) = self.again.checked_sub(1) else {
+            return 0;
+        };
+        after(
+            self.at,
+            (BACK_OFF * 2u32.pow(doublings.min(4))).min(LONGEST_BACK_OFF),
+        )
+    }
+}
+
+impl State {
+    fn not_before(&self, lineage: Lineage) -> u64 {
+        self.asked.get(&lineage).map_or(0, Asked::not_before)
+    }
+}
+
+impl Continuations {
+    /// The conversation is about to be asked to go on, `here` under the
+    /// account that stopped it.
+    pub(super) fn asked(&self, lineage: Lineage, here: bool) {
+        let at = now();
+        let mut state = self.state();
+        state
+            .asked
+            .retain(|_, asked| at < after(asked.at, LONGEST_BACK_OFF + RECENT));
+        let again = match state.asked.get(&lineage) {
+            _ if !here => 0,
+            Some(last) if at < after(last.not_before(), RECENT) => last.again + 1,
+            _ => 1,
+        };
+        state.asked.insert(lineage, Asked { at, again });
+    }
+
+    pub(super) fn asked_lately(&self, lineage: Lineage, now: u64) -> bool {
+        self.state()
+            .asked
+            .get(&lineage)
+            .is_some_and(|asked| now < after(asked.at, RECENT))
+    }
+
+    /// Saves that the conversation in `chat` is to go on after `stop`, unless
+    /// that is saved already.
+    pub(super) fn follow_stop(
+        &self,
+        host: &SharedHost,
+        chat: TerminalId,
+        stop: Stop,
+        run: Option<RunId>,
+        now: u64,
+    ) -> Result<(), String> {
+        let (session, handle) = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let record = state
+                .chats
+                .get(&chat)
+                .ok_or("the conversation is no longer hosted")?;
+            (record.current_session(), record.handle())
+        };
+        let snapshot = handle
+            .snapshot(None)
+            .ok_or("its provider is no longer running")?;
+        let point = ResumePoint::capture(session.launch.provider, &snapshot)
+            .or_else(|| ResumePoint::saved(&session.launch));
+        // Read after the turn's own input, which a newer turn would replace.
+        if Turn::of(host, chat) != Some(stop.turn) {
+            return Ok(());
+        }
+        let lineage = lineage_of(host, chat)?;
+        let on = AccountSelection::installation()?
+            .running(host, &session)
+            .map(|account| account.id());
+        let asked = self.state().asked.get(&lineage).map(|asked| asked.at);
+        with_registry(host, |registry| {
+            let saved = registry.limit_wait(lineage)?.is_some_and(|wait| {
+                wait.stopped_ms == stop.at
+                    // Stopped again since it was asked, not still.
+                    || point.is_some()
+                        && wait.point == point
+                        && wait.run == run
+                        && asked.is_none_or(|asked| asked > stop.at)
+            });
+            if saved {
+                return Ok(());
+            }
+            let wait = LimitWait::new(
+                lineage,
+                session,
+                on,
+                stop.at,
+                point,
+                Kept::of(&snapshot),
+                run,
+            );
+            registry.follow_limit_stop(wait)?;
+            self.state().waits.insert(
+                lineage,
+                Followed {
+                    turn: Some(stop.turn),
+                    original: true,
+                    ..Followed::default()
+                },
+            );
+            Ok(())
+        })?;
+        tracing::info!(%chat, age_ms = now.saturating_sub(stop.at), "a usage limit stopped a conversation that is to go on");
+        Ok(())
+    }
+
+    /// Takes one step for each saved wait, until one begins to go on.
+    pub(super) fn step_waits(
+        &self,
+        courier: &mailbox::Handle,
+        host: &SharedHost,
+        held: &BTreeMap<TerminalId, HeldRun>,
+        limits: &BTreeMap<TerminalId, UsageLimit>,
+        now: u64,
+    ) -> Stepped {
+        let waits = match with_registry(host, |registry| registry.limit_waits()) {
+            Ok(waits) => waits,
+            Err(error) => {
+                tracing::warn!(%error, "cannot read which conversations wait for usage");
+                return Stepped::Look(Some(after(now, RETRY)));
+            }
+        };
+        self.state()
+            .waits
+            .retain(|lineage, _| waits.iter().any(|wait| wait.lineage == *lineage));
+        if mailbox::defers_for_update(host) {
+            // The release of the update wakes the courier.
+            return Stepped::Look(None);
+        }
+        let mut due = None;
+        for wait in waits {
+            let chat = wait.session.id;
+            let (lineage, waited) = (wait.lineage, wait.waits_for.is_some());
+            match self.look(courier, host, wait, held, limits, now) {
+                Ok(Look::Over(turn)) => {
+                    if let Err(error) = self.over(courier, host, lineage, turn) {
+                        tracing::warn!(%chat, %error, "cannot forget that a conversation waits for usage");
+                        due = sooner(due, after(now, RETRY));
+                    }
+                }
+                Ok(Look::At(at)) => {
+                    if let Some(at) = at {
+                        due = sooner(due, at);
+                    }
+                }
+                Ok(Look::Begin(begin)) => {
+                    let next = self.state().next_start;
+                    if waited && !begin.pressed && now < next {
+                        due = sooner(due, next);
+                    } else if self.begin(courier, host, *begin) {
+                        return Stepped::Begun;
+                    } else {
+                        due = sooner(due, after(now, RETRY));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%chat, %error, "cannot tell whether a conversation that waits for usage can go on");
+                    due = sooner(due, after(now, RETRY));
+                }
+            }
+        }
+        Stepped::Look(due)
+    }
+
+    fn look(
+        &self,
+        courier: &mailbox::Handle,
+        host: &SharedHost,
+        mut wait: LimitWait,
+        held: &BTreeMap<TerminalId, HeldRun>,
+        limits: &BTreeMap<TerminalId, UsageLimit>,
+        now: u64,
+    ) -> Result<Look, String> {
+        if let Some(run) = wait.run
+            && !held.values().any(|held| held.run == run && held.may_go_on)
+        {
+            // Whoever ended it, or took the agent over, decides what is next.
+            return Ok(Look::Over(None));
+        }
+        let live = match hosted(host, &wait)? {
+            Some((_, Availability::Retiring, _)) => {
+                return Ok(Look::At(Some(after(now, RETRY))));
+            }
+            Some((chat, availability, handle)) => {
+                let Some(turn) = Turn::of(host, chat) else {
+                    return Ok(Look::At(Some(after(now, RETRY))));
+                };
+                match self.at_the_stop(host, &mut wait, chat, turn, availability, &handle)? {
+                    Some(true) => {}
+                    Some(false) => return Ok(Look::Over(None)),
+                    None => return Ok(Look::At(Some(after(now, RETRY)))),
+                }
+                Some((chat, turn, availability, handle))
+            }
+            None => {
+                if let Some(until) = self.missing(&wait, now) {
+                    return Ok(if now < until {
+                        Look::At(Some(after(now, RECHECK).min(until)))
+                    } else {
+                        Look::Over(None)
+                    });
+                }
+                if gone(host, &wait)? {
+                    return Ok(Look::Over(None));
+                }
+                adopt_shown(host, &mut wait)?;
+                None
+            }
+        };
+        let stopped = live.as_ref().map(|(chat, turn, ..)| (*chat, *turn));
+        if let Some((chat, turn)) = stopped
+            && self.wrote_since(chat, &Stop::new(turn, wait.stopped_ms))
+        {
+            return Ok(Look::Over(stopped));
+        }
+        let followed = self
+            .state()
+            .waits
+            .get(&wait.lineage)
+            .copied()
+            .unwrap_or_default();
+        if stopped.is_some_and(|(chat, turn)| self.has_ended(chat, &turn))
+            && wait.phase == WaitPhase::Waiting
+            && !followed.pressed
+        {
+            if wait.run.is_some() {
+                return Ok(Look::Over(stopped));
+            }
+            wait.phase = WaitPhase::Ended;
+            with_registry(host, |registry| registry.change_limit_wait(&mut wait))?;
+            courier.plan_changed(sessions(host, &wait)?);
+            return Ok(Look::At(None));
+        }
+        if wait.phase != WaitPhase::Waiting {
+            return Ok(Look::At(None));
+        }
+        let original = followed.original
+            && live
+                .as_ref()
+                .is_some_and(|(_, _, availability, _)| *availability == Availability::Running);
+        if !followed.pressed {
+            // Nobody was told that it goes on, so it does so only soon.
+            let forgotten =
+                original && wait.waits_for.is_none() && now > after(wait.stopped_ms, RECENT);
+            if forgotten || wait.run.is_some() && overdue(&wait, now) {
+                return Ok(Look::Over(stopped));
+            }
+            if overdue(&wait, now) {
+                // It can have become so while the computer slept, when the
+                // windows still say that it goes on by itself.
+                let mut state = self.state();
+                let followed = state.waits.entry(wait.lineage).or_default();
+                let told = std::mem::replace(&mut followed.overdue, true);
+                drop(state);
+                if !told {
+                    courier.plan_changed(sessions(host, &wait)?);
+                }
+                return Ok(Look::At(None));
+            }
+        }
+        if let Some((chat, _, Availability::Running, handle)) = &live
+            && let Err(at) = self.ready(courier, host, *chat, handle, wait.stopped_ms, now)
+        {
+            return Ok(Look::At(at));
+        }
+        let limit = live
+            .as_ref()
+            .and_then(|(chat, ..)| limits.get(chat))
+            .cloned();
+        let reread = match self.due(host, &wait, followed, original, limit.is_some(), now)? {
+            Ok(reread) => reread,
+            Err(at) => return Ok(Look::At(Some(at))),
+        };
+        let not_before = self.state().not_before(wait.lineage);
+        Ok(Look::Begin(Box::new(Begin {
+            live: live.map(|(chat, turn, _, handle)| (chat, turn, handle)),
+            original,
+            limit,
+            pressed: followed.pressed,
+            reread,
+            not_before,
+            wait,
+        })))
+    }
+
+    /// Whether to see now if `wait` can go on, and then whether to read the
+    /// usage of its accounts again for that. Otherwise when to.
+    fn due(
+        &self,
+        host: &SharedHost,
+        wait: &LimitWait,
+        followed: Followed,
+        original: bool,
+        limited: bool,
+        now: u64,
+    ) -> Result<Result<bool, u64>, String> {
+        if let Some(look) = followed.look.filter(|look| now < *look) {
+            return Ok(Err(look));
+        }
+        if followed.pressed {
+            return Ok(Ok(wait.waits_for.is_some()));
+        }
+        let Some(waits) = &wait.waits_for else {
+            return Ok(Ok(false));
+        };
+        let again = match waits.until_ms {
+            Some(until) => after(until, GRACE),
+            None => after(waits.seen_ms, REREAD),
+        };
+        if now >= again {
+            return Ok(Ok(true));
+        }
+        // A reading newer than the stop can show room before the reset.
+        let here = now >= self.state().not_before(wait.lineage);
+        let lifted = original
+            && !limited
+            && here
+            && waits.until_ms.is_none_or(|until| after(now, GRACE) < until);
+        if lifted || sooner_than_known(host, wait, here)? {
+            return Ok(Ok(false));
+        }
+        let look = after(now, RECHECK);
+        if let Some(followed) = self.state().waits.get_mut(&wait.lineage) {
+            followed.look = Some(look);
+        }
+        Ok(Err(look.min(again)))
+    }
+
+    /// Whether the conversation is still where the limit stopped it, in
+    /// `turn` of the process `chat`. `None` until that has read its history.
+    fn at_the_stop(
+        &self,
+        host: &SharedHost,
+        wait: &mut LimitWait,
+        chat: TerminalId,
+        turn: Turn,
+        availability: Availability,
+        handle: &runtime::Handle,
+    ) -> Result<Option<bool>, String> {
+        let known = self
+            .state()
+            .waits
+            .get(&wait.lineage)
+            .and_then(|followed| followed.turn)
+            .filter(|known| known.instance == turn.instance);
+        if let Some(known) = known {
+            return Ok(Some(known == turn));
+        }
+        let running = availability == Availability::Running;
+        let Some(snapshot) = handle
+            .snapshot(None)
+            .filter(|snapshot| !snapshot.history_loading && (snapshot.ready || !running))
+        else {
+            return Ok(None);
+        };
+        let session = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            match state.chats.get(&chat) {
+                Some(record) => record.current_session(),
+                None => return Ok(None),
+            }
+        };
+        match went_on(wait, &session.launch, Some(&snapshot)) {
+            Some(true) => return Ok(Some(false)),
+            Some(false) => {}
+            // Its owner waits for it, and learns from its answer.
+            None if wait.run.is_some() => {}
+            None if wait.phase == WaitPhase::Waiting => wait.phase = WaitPhase::Asking,
+            None => {}
+        }
+        wait.on = account_in(wait, &session);
+        wait.session = session;
+        with_registry(host, |registry| registry.change_limit_wait(wait))?;
+        let mut state = self.state();
+        let followed = state.waits.entry(wait.lineage).or_default();
+        followed.turn = Some(turn);
+        followed.original = false;
+        Ok(Some(true))
+    }
+
+    /// The conversation waits no more.
+    fn over(
+        &self,
+        courier: &mailbox::Handle,
+        host: &SharedHost,
+        lineage: Lineage,
+        stopped: Option<(TerminalId, Turn)>,
+    ) -> Result<(), String> {
+        let Some(wait) = with_registry(host, |registry| {
+            let wait = registry.limit_wait(lineage)?;
+            if let Some(wait) = &wait {
+                registry.forget_limit_wait(wait)?;
+            }
+            Ok(wait)
+        })?
+        else {
+            return Ok(());
+        };
+        self.state().waits.remove(&lineage);
+        if let Some((chat, turn)) = stopped {
+            self.leave(chat, turn);
+        }
+        if let Some(run) = wait.run {
+            give_up(host, run);
+        }
+        courier.plan_changed(sessions(host, &wait)?);
+        Ok(())
+    }
+
+    /// Settles what an attempt left of the wait of `lineage`, which it made
+    /// for `turn` of `chat`.
+    pub(super) fn conclude(
+        &self,
+        courier: &mailbox::Handle,
+        host: &SharedHost,
+        lineage: Lineage,
+        chat: TerminalId,
+        turn: Option<Turn>,
+        outcome: &Outcome,
+    ) {
+        let now = now();
+        let (after_, stopped) = {
+            let mut state = self.state();
+            let followed = state.waits.entry(lineage).or_default();
+            // What the person asked for outlasts what came in between.
+            followed.pressed &= matches!(outcome.after, After::Look | After::Refused);
+            followed.overdue = false;
+            let look = match outcome.after {
+                After::Waits => Some(RECHECK),
+                After::Look => Some(SETTLING),
+                After::Closed => Some(REOPEN),
+                After::Refused => Some(RETRY),
+                _ => None,
+            };
+            followed.look = look.map(|look| after(now, look));
+            followed.failures = match outcome.after {
+                After::Refused => followed.failures + 1,
+                After::Look | After::Closed => followed.failures,
+                _ => 0,
+            };
+            let given_up = followed.failures >= super::ATTEMPTS;
+            followed.pressed &= !given_up;
+            if outcome.successor.is_some() {
+                // The next look finds where it is.
+                followed.turn = None;
+                followed.original = false;
+            }
+            if matches!(outcome.after, After::Asked | After::Unsure) {
+                state.next_start = after(now, SPACING);
+            }
+            (
+                if given_up {
+                    After::Stays
+                } else {
+                    outcome.after
+                },
+                turn.map(|turn| (chat, turn)),
+            )
+        };
+        let settled =
+            match after_ {
+                After::Asked => self.over(courier, host, lineage, None),
+                After::Over => {
+                    self.ended_or_over(courier, host, lineage, stopped, outcome.successor.as_ref())
+                }
+                After::Stays => with_registry(host, |registry| registry.limit_wait(lineage))
+                    .and_then(|wait| match wait {
+                        Some(wait)
+                            if wait.run.is_none()
+                                && (wait.waits_for.is_some() || wait.phase == WaitPhase::Ended) =>
+                        {
+                            let arrived = arrived_in(&wait, outcome.successor.as_ref());
+                            self.change(courier, host, lineage, |wait| {
+                                wait.phase = WaitPhase::Ended;
+                                if let Some((session, on)) = arrived {
+                                    wait.session = session;
+                                    wait.on = on;
+                                }
+                            })
+                        }
+                        // Nobody was told that it goes on.
+                        _ => self.over(courier, host, lineage, stopped),
+                    }),
+                After::Unsure => self.change(courier, host, lineage, |wait| {
+                    wait.phase = WaitPhase::Asking;
+                }),
+                After::Waits => self.change(courier, host, lineage, |_| {}),
+                After::Look | After::Closed | After::Refused => Ok(()),
+            };
+        if let Err(error) = settled {
+            tracing::warn!(%chat, %error, "cannot save how a limited conversation goes on");
+        }
+    }
+
+    /// The person came first. One they stopped stays saved as stopped, so that
+    /// no later daemon takes it for one that is to go on.
+    fn ended_or_over(
+        &self,
+        courier: &mailbox::Handle,
+        host: &SharedHost,
+        lineage: Lineage,
+        stopped: Option<(TerminalId, Turn)>,
+        successor: Option<&Session>,
+    ) -> Result<(), String> {
+        let wait = with_registry(host, |registry| registry.limit_wait(lineage))?;
+        let Some(wait) = wait.filter(|wait| wait.phase == WaitPhase::Ended && wait.run.is_none())
+        else {
+            return self.over(courier, host, lineage, stopped);
+        };
+        let arrived = arrived_in(&wait, successor);
+        self.change(courier, host, lineage, |wait| {
+            if let Some((session, on)) = arrived {
+                wait.session = session;
+                wait.on = on;
+            }
+        })
+    }
+
+    /// When a conversation whose directory is missing is given up, counted
+    /// from when that was first seen. None while it is there.
+    fn missing(&self, wait: &LimitWait, now: u64) -> Option<u64> {
+        let there = wait.session.launch.recipe.working_directory.is_dir();
+        let mut state = self.state();
+        let missing = &mut state.waits.entry(wait.lineage).or_default().missing;
+        if there {
+            *missing = None;
+            return None;
+        }
+        Some(after(*missing.get_or_insert(now), MOUNTED))
+    }
+
+    /// Changes the row of `lineage`, if it still has one, and has the windows
+    /// that show the conversation ask what it does next.
+    fn change(
+        &self,
+        courier: &mailbox::Handle,
+        host: &SharedHost,
+        lineage: Lineage,
+        change: impl FnOnce(&mut LimitWait),
+    ) -> Result<(), String> {
+        let changed = with_registry(host, |registry| {
+            let Some(mut wait) = registry.limit_wait(lineage)? else {
+                return Ok(None);
+            };
+            change(&mut wait);
+            registry.change_limit_wait(&mut wait)?;
+            Ok(Some(wait))
+        })?;
+        if let Some(wait) = changed {
+            courier.plan_changed(sessions(host, &wait)?);
+        }
+        Ok(())
+    }
+}
+
+impl Attempt<'_> {
+    /// The conversation's process with the settings it had, and those: the one
+    /// it has, or one opened for it. `kept` is what is saved of them.
+    pub(super) fn open_as_it_was(
+        &mut self,
+        open: Option<(Session, runtime::Handle)>,
+        kept: &Kept,
+    ) -> Result<(Session, runtime::Handle, Kept), Box<Outcome>> {
+        let from = self.chat;
+        let source = open
+            .as_ref()
+            .map_or_else(|| self.wait.session.clone(), |(session, _)| session.clone());
+        let runs = open.is_some()
+            && self
+                .host
+                .chat_presentation()
+                .availability_and_handle(from)
+                .is_some_and(|(availability, _)| availability == Availability::Running);
+        if !runs && !self.begin.pressed {
+            match went_on(&self.wait, &source.launch, None) {
+                Some(true) => return Err(Outcome::after(After::Over).into()),
+                None if self.wait.run.is_none() => {
+                    return Err(Outcome::after(After::Unsure).into());
+                }
+                _ => {}
+            }
+        }
+        // Neither the person nor mail begins a turn in the mode it was launched
+        // with, from before it can be reached, and what the person chose since
+        // the wait was read is not undone.
+        let conversation = conversation_of(&source);
+        self.hold_mode(&conversation)?;
+        if runs {
+            if let Some(moving) = &mut self.continuations.state().moving {
+                moving.successor = Some(from);
+            }
+            self.hold_mail(from);
+        }
+        // A message that no longer waits for it was noted before.
+        if self.ended() || self.wrote() {
+            return Err(Outcome::after(After::Over).into());
+        }
+        let owing = match self.owe(&conversation, kept) {
+            Ok(owing) => owing,
+            Err(error) => {
+                tracing::warn!(chat = %from, %error, "a limited conversation stays stopped: its permission mode could not be saved");
+                return Err(Outcome::refused().into());
+            }
+        };
+        let (session, handle) = match open {
+            Some(open) if runs => open,
+            parked => {
+                let parked = parked.map(|(_, handle)| handle);
+                match mailbox::with_control(self.host, || self.reopen(parked)) {
+                    Some(Ok(Some(opened))) => opened,
+                    None | Some(Ok(None)) => {
+                        self.owe_as_before(&conversation, owing);
+                        return Err(Outcome::after(After::Look).into());
+                    }
+                    Some(Err(error)) => {
+                        tracing::info!(chat = %from, %error, "a limited conversation could not be opened again yet");
+                        self.owe_as_before(&conversation, owing);
+                        return Err(Outcome::after(After::Closed).into());
+                    }
+                }
+            }
+        };
+        if !runs {
+            self.reopened = Some(session.clone());
+            if let Some(moving) = &mut self.continuations.state().moving {
+                moving.successor = Some(session.id);
+            }
+        }
+        self.hold_mail(session.id);
+        self.chat = session.id;
+        let restored = self.restore(&handle, kept).and_then(|given| {
+            let shown = handle.snapshot(None).ok_or("its provider ended")?;
+            Ok(given.then_some(shown))
+        });
+        let shown = match restored {
+            Ok(Some(shown)) => shown,
+            Ok(None) => return Err(Outcome::after(After::Look).into()),
+            Err(error) => {
+                tracing::warn!(chat = %session.id, %error, "a limited conversation doesn't have the settings it had yet");
+                let ended = handle.is_completed()
+                    || handle.snapshot(None).is_none_or(|snapshot| snapshot.exited);
+                if !runs && ended {
+                    self.owe_as_before(&conversation, owing);
+                }
+                return Err(Outcome::refused().into());
+            }
+        };
+        let turn = Turn::of(self.host, session.id);
+        self.turn = turn;
+        if let Some(moving) = &mut self.continuations.state().moving {
+            moving.turn = turn;
+        }
+        if went_on(&self.wait, &session.launch, Some(&shown)) == Some(true) {
+            return Err(Outcome::after(After::Over).into());
+        }
+        self.wait.on = account_in(&self.wait, &session);
+        self.wait.session = session.clone();
+        match self.save() {
+            Ok(true) => Ok((session, handle, Kept::of(&shown))),
+            Ok(false) => Err(Outcome::after(After::Look).into()),
+            Err(error) => {
+                tracing::warn!(chat = %session.id, %error, "cannot save where a limited conversation was opened again");
+                Err(Outcome::refused().into())
+            }
+        }
+    }
+
+    /// Opens the conversation again, as its next message would. `None` where
+    /// something else is doing so.
+    fn reopen(
+        &self,
+        parked: Option<runtime::Handle>,
+    ) -> Result<Option<(Session, runtime::Handle)>, String> {
+        let host = self.host;
+        let opened = if let Some(handle) = parked {
+            super::super::reopen_parked(host, self.chat, &handle)?.map(|(chat, _)| chat)
+        } else {
+            let registry = super::registry(host)?;
+            let agent = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .lineage_agent(self.wait.lineage)?
+                .filter(|agent| !agent.closed);
+            if let Some(agent) = agent {
+                let gate = super::super::start_gate(host, agent.id);
+                let Ok(_start) = gate.try_lock() else {
+                    return Ok(None);
+                };
+                let Some(HostedSession::Chat(source)) = &agent.session else {
+                    return Err("its agent has no conversation".into());
+                };
+                // The agent's record can lack the ID its provider confirmed,
+                // as a Claude agent's does, and no pane may show it.
+                let source = if source.launch.session_id.is_none()
+                    && same_chat_process(source, &self.wait.session)
+                {
+                    &self.wait.session
+                } else {
+                    source
+                };
+                Some(resume(host, &registry, &agent, source)?.id)
+            } else {
+                Some(
+                    resume::reopen(host, &self.wait.session, resume::Basis::Prompt)?
+                        .session
+                        .id,
+                )
+            }
+        };
+        let Some(chat) = opened else {
+            return Ok(None);
+        };
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let record = state
+            .chats
+            .get(&chat)
+            .ok_or("its provider ended as it was opened")?;
+        Ok(Some((record.current_session(), record.handle())))
+    }
+}
+
+/// The latest process that has the conversation.
+fn hosted(
+    host: &SharedHost,
+    wait: &LimitWait,
+) -> Result<Option<(TerminalId, Availability, runtime::Handle)>, String> {
+    let presentation = host.chat_presentation();
+    Ok(sessions(host, wait)?.into_iter().find_map(|chat| {
+        let (availability, handle) = presentation.availability_and_handle(chat)?;
+        (availability != Availability::Exited && !handle.is_read_only_history()).then_some((
+            chat,
+            availability,
+            handle,
+        ))
+    }))
+}
+
+/// Every process the conversation has had, the latest first.
+fn sessions(host: &SharedHost, wait: &LimitWait) -> Result<Vec<TerminalId>, String> {
+    let mut sessions = with_registry(host, |registry| registry.lineage_succession(wait.lineage))?;
+    for id in [wait.session.id, wait.lineage.0] {
+        if !sessions.contains(&id) {
+            sessions.push(id);
+        }
+    }
+    Ok(sessions)
+}
+
+/// Whether nothing shows the conversation any more, or its channel is gone, so
+/// that it is not to start again.
+fn gone(host: &SharedHost, wait: &LimitWait) -> Result<bool, String> {
+    let sessions = sessions(host, wait)?;
+    with_registry(host, |registry| {
+        if let Some(agent) = registry.lineage_agent(wait.lineage)? {
+            return Ok(agent.closed
+                || match agent.channel() {
+                    Some(channel) => registry.channel(channel)?.is_none(),
+                    None => false,
+                });
+        }
+        for session in sessions {
+            if !registry.chat_placement(session)?.panes.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
+}
+
+/// Goes by the process the conversation's pane or agent names, once none runs:
+/// a daemon can end after it moved the conversation there and before it saved
+/// that here.
+fn adopt_shown(host: &SharedHost, wait: &mut LimitWait) -> Result<(), String> {
+    let sessions = sessions(host, wait)?;
+    let shown = with_registry(host, |registry| {
+        if let Some(agent) = registry.lineage_agent(wait.lineage)? {
+            return Ok(match agent.session {
+                Some(HostedSession::Chat(session)) => Some(session),
+                _ => None,
+            });
+        }
+        for session in sessions {
+            if let Some(shown) = registry.chat_pane_descriptor(session)? {
+                return Ok(Some(shown));
+            }
+        }
+        Ok(None)
+    })?;
+    let Some(shown) = shown.filter(|shown| shown.id != wait.session.id) else {
+        return Ok(());
+    };
+    wait.on = account_in(wait, &shown);
+    wait.session = shown;
+    with_registry(host, |registry| registry.change_limit_wait(wait)).map(drop)
+}
+
+/// The account the conversation of `wait` has in `session`, a process of it.
+/// `None` where cagents can't tell, and then only what it waits for says when
+/// it goes on.
+pub(super) fn account_in(wait: &LimitWait, session: &Session) -> Option<AccountId> {
+    let accounts = match AccountSelection::installation() {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            tracing::warn!(chat = %session.id, %error, "cannot read which account a limited conversation has");
+            return None;
+        }
+    };
+    let on = |session: &Session| accounts.bound(&session.launch).map(|account| account.id());
+    let here = on(session);
+    if here.is_none() && on(&wait.session).is_none() {
+        // Neither launch names one, so it has the account it had.
+        return wait.on.clone();
+    }
+    here
+}
+
+/// Where a move took the conversation of `wait`, and the account it has there.
+fn arrived_in(
+    wait: &LimitWait,
+    successor: Option<&Session>,
+) -> Option<(Session, Option<AccountId>)> {
+    successor.map(|session| (session.clone(), account_in(wait, session)))
+}
+
+/// Whether someone went on with the conversation since the limit stopped it.
+/// `None` where its history doesn't tell.
+fn went_on(wait: &LimitWait, launch: &Launch, snapshot: Option<&Snapshot>) -> Option<bool> {
+    let point = wait.point.as_ref()?;
+    if point.advanced_on_disk(launch) {
+        return Some(true);
+    }
+    let last = snapshot
+        .and_then(|snapshot| ResumePoint::capture(launch.provider, snapshot))
+        .or_else(|| ResumePoint::saved(launch))?;
+    Some(last != *point)
+}
+
+/// Whether what is known of the accounts now lets `wait` go on before what it
+/// waits for, on its own one only where that is `here` to be asked, or says
+/// when that is where it wasn't known.
+fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<bool, String> {
+    let Some(waits) = &wait.waits_for else {
+        return Ok(true);
+    };
+    let provider = wait.session.launch.provider;
+    let accounts = AccountSelection::installation()?.for_conversation();
+    let model = super::super::settings::normalize_recorded_model(provider, wait.kept.model.clone());
+    let (model, effort) = (model.as_deref(), wait.kept.reasoning.as_deref());
+    if let Some(own) = wait
+        .on
+        .as_ref()
+        .and_then(|on| accounts.account(provider, on))
+        && (here && accounts.has_room(&own, wait.stopped_ms, model, effort)
+            || waits.until_ms.is_none()
+                && accounts
+                    .back(&own, model, effort)
+                    .is_some_and(|back| back > accounts.now()))
+    {
+        return Ok(true);
+    }
+    if waits.own {
+        return Ok(false);
+    }
+    let mut left = with_registry(host, |registry| {
+        registry.accounts_left(wait.lineage, accounts.now())
+    })?;
+    left.extend(wait.on.clone());
+    Ok(accounts
+        .select_elsewhere(provider, &left, model, effort)
+        .is_some())
+}
+
+/// Whether the usage `wait` is for has been back so long that starting the old
+/// work again would surprise the person.
+fn overdue(wait: &LimitWait, now: u64) -> bool {
+    let back = wait.waits_for.as_ref().map_or(wait.stopped_ms, |waits| {
+        waits.until_ms.unwrap_or(waits.seen_ms)
+    });
+    now > after(back, OVERDUE)
+}
+
+/// The person interrupted `chat`, so it doesn't go on by itself. An agent's
+/// run ends as its own interrupt has it.
+pub(super) fn interrupted(courier: &mailbox::Handle, host: &SharedHost, chat: TerminalId) {
+    let ended = lineage_of(host, chat).and_then(|lineage| {
+        let wait = with_registry(host, |registry| registry.limit_wait(lineage))?;
+        match wait {
+            // An agent's runs are its owner's to follow.
+            Some(wait) if wait.run.is_some() => return Ok(()),
+            None if !courier.continuations().follow_stopped(host, chat)? => return Ok(()),
+            _ => {}
+        }
+        courier
+            .continuations()
+            .change(courier, host, lineage, |wait| {
+                wait.phase = WaitPhase::Ended;
+            })
+    });
+    if let Err(error) = ended {
+        tracing::warn!(%chat, %error, "cannot save that a limited conversation stays stopped");
+    }
+}
+
+/// The person closes `chat`, so it never goes on by itself.
+pub(super) fn closed(host: &SharedHost, chat: TerminalId) {
+    let forgotten = with_registry(host, |registry| match registry.limit_wait_of(chat)? {
+        Some(wait) => registry.forget_limit_wait(&wait).map(drop),
+        None => Ok(()),
+    });
+    if let Err(error) = forgotten {
+        tracing::warn!(%chat, %error, "cannot forget that a closed conversation waits for usage");
+    }
+}
+
+/// The permission mode the person gives a conversation. Nobody else changes it
+/// until this is dropped, once the conversation's process was told.
+pub(in crate::host) struct ChoosingMode {
+    chat: TerminalId,
+    mode: String,
+    held: owed_modes::Held,
+    /// What it takes the place of, where the conversation was owed one.
+    owed: Option<String>,
+    /// What it takes the place of, where the conversation waits.
+    kept: Option<(Option<String>, bool)>,
+}
+
+/// The person chooses `mode` for `chat`. Saved before its process is told, so
+/// that nothing gives it the one it had after that. Refused where it can't be
+/// saved, and while the conversation is given the one it had.
+pub(in crate::host) fn choosing_mode(
+    host: &SharedHost,
+    chat: TerminalId,
+    mode: &str,
+) -> Result<ChoosingMode, String> {
+    let conversation = super::conversation(host, chat)
+        .map_or_else(|| chat.to_string(), |(conversation, _)| conversation);
+    let modes = host.services().owed_modes();
+    let held = modes
+        .hold(&conversation, ANOTHER_CHOICE)
+        .filter(|_| !super::arriving(host, chat))
+        .ok_or(SETTINGS_ON_THE_WAY)?;
+    let mut choosing = ChoosingMode {
+        chat,
+        mode: mode.to_owned(),
+        owed: modes.get(&conversation),
+        held,
+        kept: None,
+    };
+    let saved = match host.services().execution_registry() {
+        Some(registry) => choosing.save(&mut registry.lock().unwrap_or_else(|p| p.into_inner())),
+        None => choosing.save_reopening(host),
+    };
+    if let Err(error) = saved {
+        tracing::warn!(%chat, %error, "cannot save the permission mode the person chose");
+        choosing.refused(host);
+        return Err(MODE_NOT_SAVED.into());
+    }
+    Ok(choosing)
+}
+
+impl ChoosingMode {
+    fn save(&mut self, registry: &mut Registry) -> Result<(), String> {
+        if self.owed.is_some() {
+            self.held.owe(Some(&self.mode));
+            self.held.save(registry)?;
+        }
+        if let Some(mut wait) = registry.limit_wait_of(self.chat)? {
+            let mode = wait.kept.permission_mode.replace(self.mode.clone());
+            let chosen = std::mem::replace(&mut wait.mode_chosen, true);
+            if !registry.change_limit_wait(&mut wait)? {
+                return Err("the wait changed meanwhile".into());
+            }
+            self.kept = Some((mode, chosen));
+        }
+        Ok(())
+    }
+
+    /// A daemon that is still starting can't change what is saved, so a
+    /// conversation that waits takes no other mode until it can.
+    fn save_reopening(&self, host: &SharedHost) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if host.chat_presentation().has_deferred_native()
+            && Registry::read_reopening_workspace(|registry| registry.limit_wait_of(self.chat))?
+                .is_some()
+        {
+            return Err("the daemon is still starting".into());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = host;
+        if self.owed.is_some() {
+            self.held.owe(Some(&self.mode));
+        }
+        Ok(())
+    }
+
+    /// Its process did not take the mode.
+    pub(in crate::host) fn refused(self, host: &SharedHost) {
+        if self.owed.is_some() {
+            self.held.owe(self.owed.as_deref());
+            if let Err(error) = owed_modes::save(host) {
+                tracing::warn!(chat = %self.chat, %error, "cannot save the permission mode a conversation is still owed yet");
+            }
+        }
+        if let Some((mode, chosen)) = self.kept {
+            change_waiting(host, self.chat, |wait| {
+                wait.kept.permission_mode = mode;
+                wait.mode_chosen = chosen;
+            });
+        }
+    }
+}
+
+/// The person chose settings for `chat`, which it keeps when it goes on.
+pub(in crate::host) fn settings_chosen(
+    host: &SharedHost,
+    chat: TerminalId,
+    choose: impl FnOnce(&mut Kept),
+) {
+    change_waiting(host, chat, |wait| choose(&mut wait.kept));
+}
+
+fn change_waiting(host: &SharedHost, chat: TerminalId, change: impl FnOnce(&mut LimitWait)) {
+    let saved = with_registry(host, |registry| {
+        if let Some(mut wait) = registry.limit_wait_of(chat)? {
+            change(&mut wait);
+            registry.change_limit_wait(&mut wait)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = saved {
+        tracing::warn!(%chat, %error, "cannot save the settings a limited conversation goes on with");
+    }
+}
+
+fn refused(message: impl Into<String>) -> ProtocolError {
+    ProtocolError::new(ProtocolErrorCode::InvalidRequest, message.into(), false)
+}
+
+/// Makes `request`'s change, if it asks for one, and says what the
+/// conversations it names wait for.
+pub(in crate::host) fn plan(
+    host: &SharedHost,
+    request: &LimitWaits,
+) -> Result<LimitWaitsReply, ProtocolError> {
+    if let Some(change) = request.change {
+        let courier = host
+            .services()
+            .mailbox()
+            .ok_or_else(|| refused("The daemon is not ready to carry conversations on"))?;
+        for chat in &request.chats {
+            decide(&courier, host, *chat, change).map_err(refused)?;
+        }
+        courier.wake();
+    }
+    views(host, &request.chats).map_err(refused)
+}
+
+fn decide(
+    courier: &mailbox::Handle,
+    host: &SharedHost,
+    chat: TerminalId,
+    change: LimitWaitChange,
+) -> Result<(), String> {
+    let lineage = lineage_of(host, chat)?;
+    let continuations = courier.continuations();
+    let wait = with_registry(host, |registry| registry.limit_wait(lineage))?
+        .ok_or("This conversation no longer waits for usage.")?;
+    if change == LimitWaitChange::Stop {
+        if wait.run.is_some() {
+            return continuations.over(courier, host, lineage, None);
+        }
+        super::interrupted(host, chat);
+        return Ok(());
+    }
+    if continuations.moving_lineage(host, lineage)? {
+        return Err("This conversation is going on already.".into());
+    }
+    let sessions = sessions(host, &wait)?;
+    {
+        let mut state = continuations.state();
+        for id in &sessions {
+            // Asking for this outweighs having stopped it before.
+            state.ended.remove(id);
+        }
+        let followed = state.waits.entry(lineage).or_default();
+        followed.look = None;
+        followed.failures = 0;
+        followed.pressed = change == LimitWaitChange::Start;
+    }
+    continuations.change(courier, host, lineage, |wait| {
+        wait.phase = WaitPhase::Waiting;
+    })
+}
+
+fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, String> {
+    let now = now();
+    let waits = with_registry(host, |registry| {
+        if chats.is_empty() {
+            return Ok(registry
+                .limit_waits()?
+                .into_iter()
+                .map(|wait| (wait.session.id, wait))
+                .collect::<Vec<_>>());
+        }
+        let mut waits = Vec::new();
+        for chat in chats {
+            waits.extend(registry.limit_wait_of(*chat)?.map(|wait| (*chat, wait)));
+        }
+        Ok(waits)
+    })?;
+    if waits.is_empty() {
+        return Ok(LimitWaitsReply::default());
+    }
+    let accounts = AccountSelection::installation()?;
+    let courier = host.services().mailbox();
+    let mut views = Vec::new();
+    for (chat, wait) in waits {
+        // Until it waits for something, it is about to go on, or the person
+        // stopped it before it did. One that may have been asked needs them.
+        let waits_for = wait.waits_for.as_ref();
+        if waits_for.is_none() && wait.phase != WaitPhase::Asking {
+            continue;
+        }
+        let going = match &courier {
+            Some(courier) => {
+                let continuations = courier.continuations();
+                continuations.moving_lineage(host, wait.lineage)?
+                    || wait.phase == WaitPhase::Waiting && continuations.pressed(wait.lineage)
+            }
+            None => false,
+        };
+        views.push(LimitWaitView {
+            chat,
+            state: match wait.phase {
+                _ if going => LimitWaitState::Waiting,
+                WaitPhase::Waiting if overdue(&wait, now) => LimitWaitState::Overdue,
+                WaitPhase::Waiting => LimitWaitState::Waiting,
+                WaitPhase::Asking => LimitWaitState::Unsure,
+                WaitPhase::Ended => LimitWaitState::Ended,
+            },
+            until_ms: wait.until_ms(),
+            back: wait.until_ms().is_some_and(|until| now >= until),
+            own: waits_for.is_some_and(|waits| waits.own),
+            account: waits_for
+                .and_then(|waits| waits.account.as_ref())
+                .and_then(|account| {
+                    accounts
+                        .label_of(wait.session.launch.provider, account)
+                        .map(str::to_owned)
+                }),
+        });
+    }
+    Ok(LimitWaitsReply { waits: views })
+}
+
+impl Continuations {
+    /// Saves that a limit stopped the conversation in `chat`, where the
+    /// courier hasn't yet. False where none did.
+    fn follow_stopped(&self, host: &SharedHost, chat: TerminalId) -> Result<bool, String> {
+        let presentation = host.chat_presentation();
+        let Some((provider, handle)) = presentation.provider_and_handle(chat) else {
+            return Ok(false);
+        };
+        let (Some(turn), Some(at)) = (Turn::of(host, chat), handle.finished_at()) else {
+            return Ok(false);
+        };
+        if !matches!(provider, Provider::Claude | Provider::Codex)
+            || super::super::current_chat_limit(provider, &handle).is_none()
+            || with_registry(host, |registry| {
+                Ok(match registry.agent_for_session(chat)? {
+                    Some(agent) => !agent.closed && !registry.agent_is_interactive(agent.id)?,
+                    None => false,
+                })
+            })?
+        {
+            // An agent's owner learns of its stop.
+            return Ok(false);
+        }
+        self.follow_stop(host, chat, Stop::new(turn, at), None, now())?;
+        Ok(true)
+    }
+
+    /// Whether the person asked for the conversation of `lineage` to go on
+    /// and it is yet to, which can be after others.
+    fn pressed(&self, lineage: Lineage) -> bool {
+        let state = self.state();
+        state
+            .waits
+            .get(&lineage)
+            .is_some_and(|followed| followed.pressed)
+    }
+
+    /// Whether the conversation of `lineage` is being carried on now.
+    fn moving_lineage(&self, host: &SharedHost, lineage: Lineage) -> Result<bool, String> {
+        let source = self.state().moving.as_ref().map(|moving| moving.source);
+        source.map_or(Ok(false), |source| Ok(lineage_of(host, source)? == lineage))
+    }
+}
+
+#[cfg(test)]
+impl Continuations {
+    /// The directories found missing have been so for `wait`.
+    pub(super) fn missing_for(&self, wait: Duration) {
+        for followed in self.state().waits.values_mut() {
+            followed.missing = Some(now() - wait.as_millis() as u64);
+        }
+    }
+
+    /// Has the next pass look at every wait, as the one a minute later does.
+    pub(super) fn look_now(&self) {
+        for followed in self.state().waits.values_mut() {
+            followed.look = None;
+        }
+    }
+}

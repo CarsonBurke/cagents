@@ -5,9 +5,10 @@
 //! The row model keeps a [`Members`] tally rather than a list of sessions.
 //! It is a few counters, so the navigation cache compares it as cheaply as the
 //! row's other fields, and its display order follows from the counts alone:
-//! working agents, then those waiting for input, stopped by a usage limit,
-//! with something running in the background or idle, then terminals. Within one state, providers keep their declaration
-//! order, so a row does not reshuffle when an unrelated card moves.
+//! working agents, then those waiting for input, out of usage, with something
+//! running in the background or idle, then terminals. Within one state,
+//! providers keep their declaration order, so a row does not reshuffle when an
+//! unrelated card moves.
 //!
 //! Which member the mark stands for is the caller's to name with
 //! [`Members::add_lead`]: a channel row names its leftmost agent pane, the
@@ -103,7 +104,7 @@ impl MemberState {
             Self::Plan => "waiting for you to review a plan",
             Self::Question => "waiting for your answer",
             Self::Waiting => "waiting for your input",
-            Self::Limited => "stopped by a usage limit",
+            Self::Limited => "out of usage",
             Self::Background => "running something in the background",
             Self::Idle => "idle",
             Self::Running => "running",
@@ -878,7 +879,7 @@ mod tests {
                 0
             )
             .description(),
-            "2 Claude Code, working; Oh My Pi, stopped by a usage limit; Codex, running"
+            "2 Claude Code, working; Oh My Pi, out of usage; Codex, running"
         );
         assert_eq!(members(&[], 2).description(), "2 Terminals");
         assert_eq!(Members::default().description(), "");

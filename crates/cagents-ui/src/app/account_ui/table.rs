@@ -942,7 +942,7 @@ fn heading<'a>(
     // a card under it says so itself.
     if let Some(notice) = notice {
         name.push(crate::ui_controls::FadeText::caption(notice).into());
-        if missing && super::install_url(provider).is_some() {
+        if missing {
             name.push(
                 crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
                     .on_press(action(Action::Install(provider)))
@@ -1172,7 +1172,7 @@ fn group<'a>(
                 .width(Length::Fill)
                 .into(),
         ];
-        if missing && super::install_url(provider).is_some() {
+        if missing {
             notice.push(
                 crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
                     .on_press(Message::AccountUi(Action::Install(provider)))

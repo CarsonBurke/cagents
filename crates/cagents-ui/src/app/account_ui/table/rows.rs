@@ -1113,31 +1113,17 @@ pub(super) fn pool_summary<'a>(
             .into(),
         ),
         None => {
-            // An old history is not a new one: say when these accounts
-            // were last read, rather than that their history starts now.
+            // An old history is not a new one: only its chart is empty.
             let caption = if state.forecasts.history_unavailable {
                 "Usage history isn't available from this device.".to_owned()
+            } else if forecast.latest_reading.is_some() {
+                format!(
+                    "Nothing to chart from the last {} days yet. The chart fills in as cagents checks these accounts.",
+                    state.forecasts.range.seconds() / 86_400,
+                )
             } else {
-                match forecast.latest_reading {
-                    Some(at) => format!(
-                        "No readings in the last {} days; last checked {}. The chart fills in as cagents checks these accounts.",
-                        state.forecasts.range.seconds() / 86_400,
-                        match (
-                            jiff::Timestamp::from_second(at as i64),
-                            jiff::Timestamp::from_second(now as i64),
-                        ) {
-                            (Ok(at), Ok(now)) =>
-                                crate::ui_controls::Calendar::new(now, jiff::tz::TimeZone::system())
-                                    .recent(at)
-                                    .in_sentence(),
-                            _ => "a while ago".to_owned(),
-                        }
-                    ),
-                    None => {
-                        "History starts now. The chart fills in as cagents checks these accounts."
-                            .to_owned()
-                    }
-                }
+                "History starts now. The chart fills in as cagents checks these accounts."
+                    .to_owned()
             };
             parts.push(
                 design::caption(caption)

@@ -162,8 +162,13 @@ cmd_measure() {
     evidence drive click 480,930 >/dev/null
     sleep 1
     mark type
+    # `drive key` leaves 120 ms between keys, a quick typist's pace. `drive
+    # type` sends a phrase at once, which then waits for a single frame, so its
+    # keys say no more than one of them would.
     while short; do
-        evidence drive type 'please check how the reader handles a cut frame before the merge ' >/dev/null
+        for n in please check how the reader handles a cut frame; do
+            evidence drive key $(sed 's/./& /g' <<<"$n") space >/dev/null
+        done
     done
     evidence shot streams-typed
     mark end

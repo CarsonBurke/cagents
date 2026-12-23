@@ -1,4 +1,5 @@
 use super::*;
+use crate::text_selection::document::Document as _;
 
 pub fn view(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
     view_with_review(card, runtime, None, TabFocus::default())
@@ -67,6 +68,11 @@ pub fn preview_focus_id(card: CardId) -> widget::Id {
 /// the same reason [`editor_focus_id`] is: the focus operation the open
 /// action returns is performed on a later frame than the one that asked for
 /// it.
+/// The focus target of the comparison's text.
+pub fn diff_focus_id(card: CardId) -> widget::Id {
+    widget::Id::new(format!("repository.diff-text.{card}"))
+}
+
 pub fn find_focus_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.find"))
 }
@@ -1802,6 +1808,7 @@ fn disk_comparison_view<'a>(
                 DiffMode::Inline => inline_diff_row_with_review(
                     model,
                     &model.inline_rows[row],
+                    None,
                     &palette,
                     gutter,
                     code_width,
@@ -1812,6 +1819,7 @@ fn disk_comparison_view<'a>(
                 DiffMode::Split => split_diff_row_with_review(
                     model,
                     &model.split_rows[row],
+                    None,
                     &palette,
                     gutter,
                     code_width,
@@ -2792,7 +2800,11 @@ pub(super) fn diff_model_view<'a>(
                                 first.1.unwrap_or(0)..=last.1.unwrap_or(0),
                             )
                         });
-                        children.push(diff_fold_row(
+                        let wash = Element::new(diff_selection::FoldWash {
+                            document: runtime,
+                            rows: hidden.clone(),
+                        });
+                        let row = diff_fold_row(
                             card,
                             runtime,
                             model,
@@ -2803,7 +2815,8 @@ pub(super) fn diff_model_view<'a>(
                             },
                             gutter,
                             viewport_width,
-                        ));
+                        );
+                        children.push(iced::widget::stack([row, wash]).into());
                         continue;
                     }
                 };
@@ -2812,6 +2825,7 @@ pub(super) fn diff_model_view<'a>(
                     DiffMode::Inline => inline_diff_row_with_review(
                         model,
                         &model.inline_rows[row],
+                        Some((runtime, row)),
                         &palette,
                         gutter,
                         code_width,
@@ -2822,6 +2836,7 @@ pub(super) fn diff_model_view<'a>(
                     DiffMode::Split => split_diff_row_with_review(
                         model,
                         &model.split_rows[row],
+                        Some((runtime, row)),
                         &palette,
                         gutter,
                         code_width,
@@ -2913,7 +2928,7 @@ pub(super) fn diff_model_view<'a>(
                 .iter()
                 .map(|row| rows.offset(folded.display(*row)))
                 .collect();
-            Element::new(DiffScrollObserver {
+            let observed = Element::new(DiffScrollObserver {
                 content: scrollable,
                 policy: Some(DiffScrollPolicy::new(
                     &runtime.diff_scroll_seen,
@@ -2931,7 +2946,20 @@ pub(super) fn diff_model_view<'a>(
                         change_offsets,
                     }),
                 )),
-            })
+            });
+            let body = crate::text_selection::document::document(
+                observed,
+                runtime,
+                diff_focus_id(card),
+                format!("Changes from {old_label} to {new_label}"),
+                diff_selection::columns(
+                    runtime.diff_mode,
+                    viewport_width,
+                    gutter,
+                    geometry.code_viewport,
+                ),
+            );
+            crate::interaction::context_menu_lazy(body, move || runtime.diff_text_menu(card))
         })
         .into()
     };
@@ -3376,6 +3404,7 @@ pub(super) fn inline_diff_row<'a>(
     inline_diff_row_with_review(
         model,
         row,
+        None,
         &palette,
         gutter,
         code_width,
@@ -3389,6 +3418,7 @@ pub(super) fn inline_diff_row<'a>(
 pub(super) fn inline_diff_row_with_review<'a>(
     model: &'a DiffModel,
     row: &'a InlineDiffRow,
+    document: Option<(&'a RepositoryRuntime, usize)>,
     palette: &DiffPalette,
     gutter: f32,
     code_width: f32,
@@ -3438,6 +3468,7 @@ pub(super) fn inline_diff_row_with_review<'a>(
                 code_width,
                 horizontal,
                 (row.old_line, row.new_line),
+                document.map(|(document, row)| (document, diff_selection::UNIFIED, row)),
                 typography,
             ),
         ])
@@ -3460,6 +3491,7 @@ pub(super) fn split_diff_row<'a>(
     split_diff_row_with_review(
         model,
         row,
+        None,
         &palette,
         gutter,
         code_width,
@@ -3473,6 +3505,7 @@ pub(super) fn split_diff_row<'a>(
 pub(super) fn split_diff_row_with_review<'a>(
     model: &'a DiffModel,
     row: &'a SplitDiffRow,
+    document: Option<(&'a RepositoryRuntime, usize)>,
     palette: &DiffPalette,
     gutter: f32,
     code_width: f32,
@@ -3503,6 +3536,9 @@ pub(super) fn split_diff_row_with_review<'a>(
             code_width,
             horizontal,
             old_action,
+            document
+                .filter(|_| row.old_text.is_some())
+                .map(|(document, row)| (document, diff_selection::OLD, row)),
             typography,
         ),
         widget::container(iced::widget::Space::new())
@@ -3528,6 +3564,9 @@ pub(super) fn split_diff_row_with_review<'a>(
             code_width,
             horizontal,
             new_action,
+            document
+                .filter(|_| row.new_text.is_some())
+                .map(|(document, row)| (document, diff_selection::NEW, row)),
             typography,
         ),
     ])
@@ -3547,13 +3586,15 @@ fn diff_half<'a>(
     code_width: f32,
     horizontal: f32,
     action: Option<RepositoryAction>,
+    document: DiffRowPlace<'a>,
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
     diff_container(
         widget::row::with_children(vec![
             diff_review_gutter(lines.0.or(lines.1), gutter, action, typography),
             diff_text(
-                text, changed, syntax, kind, palette, code_width, horizontal, lines, typography,
+                text, changed, syntax, kind, palette, code_width, horizontal, lines, document,
+                typography,
             ),
         ])
         .align_y(Alignment::Center),
@@ -3603,6 +3644,13 @@ fn diff_gutter(
     .into()
 }
 
+/// The comparison a drawn text belongs to, with its side and row there.
+type DiffRowPlace<'a> = Option<(
+    &'a RepositoryRuntime,
+    crate::text_selection::document::Side,
+    usize,
+)>;
+
 #[allow(clippy::too_many_arguments)]
 fn diff_text<'a>(
     text: &'a str,
@@ -3613,6 +3661,7 @@ fn diff_text<'a>(
     code_width: f32,
     horizontal: f32,
     lines: (Option<u32>, Option<u32>),
+    document: DiffRowPlace<'a>,
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
     let spans = styled_line_spans::<()>(
@@ -3623,21 +3672,27 @@ fn diff_text<'a>(
         palette,
         Some(typography.font.family),
     );
+    let mut code = crate::text_selection::rich(spans)
+        .size(typography.size)
+        .font(typography.font)
+        .line_height(typography.line_box())
+        .wrapping(iced::widget::text::Wrapping::None);
+    if let Some((document, side, row)) = document {
+        code = code.row(document, side, row);
+    }
     Element::new(DiffHorizontalContent {
-        content: widget::container(
-            iced::widget::rich_text(spans)
-                .size(typography.size)
-                .font(typography.font)
-                .line_height(typography.line_box())
-                .wrapping(iced::widget::text::Wrapping::None)
-                .width(code_width),
-        )
-        .padding([0.0, DIFF_ROW_PADDING])
-        .into(),
+        content: widget::container(code)
+            .width(code_width + 2.0 * DIFF_ROW_PADDING)
+            .padding([0.0, DIFF_ROW_PADDING])
+            .into(),
         width: Length::Fill,
         content_width: code_width + 2.0 * DIFF_ROW_PADDING,
         offset: horizontal,
-        accessible_text: Some(DiffAccessibleText { text, lines }),
+        accessible_text: Some(DiffAccessibleText {
+            text,
+            lines,
+            place: document,
+        }),
         viewport: None,
     })
 }
@@ -3669,6 +3724,7 @@ fn diff_container<'a>(
 pub(super) struct DiffAccessibleText<'a> {
     text: &'a str,
     lines: (Option<u32>, Option<u32>),
+    place: DiffRowPlace<'a>,
 }
 
 /// Controls when [`DiffScrollObserver`] triggers a local relayout or emits a
@@ -4474,13 +4530,16 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffHorizonta
                 f64::from(bounds.x + bounds.width),
                 f64::from(bounds.y + bounds.height),
             ));
-            A11yTree::leaf(
-                node,
-                tree.state
-                    .downcast_ref::<DiffHorizontalState>()
-                    .a11y_id
-                    .clone(),
-            )
+            let id = text.place.map_or_else(
+                || {
+                    tree.state
+                        .downcast_ref::<DiffHorizontalState>()
+                        .a11y_id
+                        .clone()
+                },
+                |(document, side, row)| document.row_id(side, row),
+            );
+            A11yTree::leaf(node, id)
         } else {
             self.content
                 .as_widget()

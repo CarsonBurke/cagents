@@ -75,6 +75,11 @@ pub(super) struct TriageState {
 pub(super) struct State {
     disconnected_pending: HashMap<TerminalId, ActivityState>,
     cached_queue: DecisionQueue,
+    /// Chats that said they wait on the person while `cached_queue` had no
+    /// entry for them yet: one on screen counts by its snapshot, which follows
+    /// that word a moment later. Should it leave the screen in between, it
+    /// counts by its word alone, and nothing it publishes says so.
+    uncounted: HashSet<CardId>,
     pub(super) triage: Option<TriageState>,
     /// How many waiting agents the window title last counted.
     pub(super) titled: usize,
@@ -542,6 +547,12 @@ pub(super) fn is_structured_decision_state(state: ActivityState) -> bool {
     )
 }
 
+/// Whether an agent has something unread. One at work has more to say once
+/// it ends.
+fn has_news(attention: crate::sidebar::AttentionSummary) -> bool {
+    attention.unread != 0 && attention.working == 0
+}
+
 fn decision_activity_rank(state: ActivityState) -> u8 {
     match state {
         ActivityState::Approval => 3,
@@ -750,8 +761,7 @@ impl Cagents {
             {
                 failed.push(card.id);
             }
-            // Work in progress has more to say once it ends.
-            if attention.unread != 0 && attention.working == 0 {
+            if has_news(attention) {
                 news.push(card);
             }
         }
@@ -1011,6 +1021,99 @@ impl Cagents {
         let queue = self.decision_queue();
         self.sidebar_state.set_decisions(queue.summary());
         self.decision_inbox.cached_queue = queue;
+    }
+
+    /// [`Self::sync_decision_inbox_summary`] after chat `card` published
+    /// something, unless that leaves everything it would project as it is.
+    /// Working agents publish many times a second, and the full projection
+    /// walks every open chat of the window.
+    pub(super) fn sync_decision_inbox_for(&mut self, card: CardId, session: TerminalId) {
+        if self.decision_inbox_outdated_by(card, session) {
+            self.sync_decision_inbox_summary();
+        }
+        let mut uncounted = std::mem::take(&mut self.decision_inbox.uncounted);
+        uncounted.insert(card);
+        uncounted.retain(|card| {
+            self.card_says_it_waits(*card)
+                && !self
+                    .decision_inbox
+                    .cached_queue
+                    .entries
+                    .iter()
+                    .any(|entry| entry.cards.contains(card))
+        });
+        self.decision_inbox.uncounted = uncounted;
+    }
+
+    /// Whether the cached queue may be out of date now that chat `card`
+    /// published something: the conversation is in it, or has something to put
+    /// there, or an entry is no longer what it was, or a conversation that
+    /// waits has yet to be counted. Triage follows more than the queue, so it
+    /// is always brought up to date.
+    fn decision_inbox_outdated_by(&self, card: CardId, session: TerminalId) -> bool {
+        let focused = self.workspace.focused();
+        self.decision_inbox.triage.is_some()
+            || !self.decision_inbox.uncounted.is_empty()
+            || self.card_awaits_decision(card)
+            || self.card_counts_otherwise(card, session)
+            || self
+                .decision_inbox
+                .cached_queue
+                .entries
+                .iter()
+                .any(|entry| {
+                    entry.session == session
+                        || entry.cards.contains(&card)
+                        || self
+                            .project_decision_entry(entry.session, entry.cards.clone(), focused)
+                            .as_ref()
+                            != Some(entry)
+                })
+    }
+
+    /// Whether chat `card` now waits for the user, has failed or has news,
+    /// where the cached queue says it doesn't, or the other way round. These
+    /// count by the chat's mark alone; see [`DecisionQueue::asking`].
+    fn card_counts_otherwise(&self, card: CardId, session: TerminalId) -> bool {
+        let listed = |cards: &[CardId]| {
+            cards.iter().any(|listed| {
+                *listed == card
+                    || self.card_state(*listed).is_some_and(
+                        |listed| matches!(&listed.kind, CardKind::Chat(chat) if chat.id == session),
+                    )
+            })
+        };
+        let attention = self.sidebar_state.card_attention(card);
+        let queue = &self.decision_inbox.cached_queue;
+        let asks = attention.waits_on_user() && !self.card_says_it_waits(card);
+        let failed = attention.failure().is_some();
+        asks != listed(&queue.asking)
+            || failed != listed(&queue.failed)
+            || (has_news(attention) && !asks && !failed) != listed(&queue.unread)
+    }
+
+    /// Whether the activity `card` last reported is a decision to make. It is
+    /// all a chat out of sight counts by: the requests it still holds may have
+    /// been answered since.
+    fn card_says_it_waits(&self, card: CardId) -> bool {
+        self.sidebar_state
+            .card_activity(card)
+            .is_some_and(|entry| is_structured_decision_state(entry.state))
+    }
+
+    /// Whether `card` itself holds something [`Self::project_decision_entry`]
+    /// can count as a decision.
+    fn card_awaits_decision(&self, card: CardId) -> bool {
+        self.card_says_it_waits(card)
+            || matches!(
+                self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime))
+                    if !runtime.snapshot_requests().is_empty()
+                        || runtime
+                            .handle()
+                            .and_then(|handle| handle.resident_snapshot_with_clock())
+                            .is_some_and(|(resident, _)| !resident.requests.is_empty())
+            )
     }
 
     fn can_navigate_for_decision(&self) -> bool {
@@ -1589,7 +1692,25 @@ mod tests {
         let (state, background) = handle.take_activity();
         let activity = app.chat_runtime(target).unwrap().observed_activity(state);
         app.observe_agent_status_for_card(card, Some(activity), background);
-        app.sync_decision_inbox_summary();
+        let session = app.chat_runtime(target).unwrap().session.id;
+        app.sync_decision_inbox_for(card, session);
+        assert_eq!(app.decision_queue(), app.decision_inbox.cached_queue);
+    }
+
+    /// Has `card` report `state` alone, as [`Wake::Activity`] does.
+    ///
+    /// [`Wake::Activity`]: crate::chat::client::Wake::Activity
+    fn report_activity(app: &mut Cagents, card: CardId, state: ActivityState) {
+        let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+            panic!("expected live chat runtime");
+        };
+        let handle = runtime.handle().cloned().expect("live handle");
+        handle.observe_activity_for_test(state);
+        let (state, background) = handle.take_activity();
+        let activity = runtime.observed_activity(state);
+        let session = runtime.session.id;
+        app.observe_agent_status_for_card(card, Some(activity), background);
+        app.sync_decision_inbox_for(card, session);
     }
 
     fn add_live_chat(app: &mut Cagents, title: &str) -> (CardId, Target, TerminalId) {
@@ -1767,6 +1888,123 @@ mod tests {
                 Some(Step::Agent(&term_card))
             );
         }
+    }
+
+    /// What a working agent publishes leaves the queue alone, and the request
+    /// it stops on, and the answer to that, each reach it.
+    #[test]
+    fn a_publishing_chat_projects_the_queue_only_while_it_awaits_a_decision() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (waiting, _, waiting_session) = add_live_chat(&mut app, "waiting");
+        let (working, _, working_session) = add_live_chat(&mut app, "working");
+        show_chat(&mut app, waiting, true);
+        show_chat(&mut app, working, true);
+        let ask = |id| {
+            vec![sample_request(
+                RequestKind::Approval,
+                id,
+                "Run",
+                "cargo test",
+            )]
+        };
+
+        publish_requests(&mut app, waiting, ask("first"));
+        publish_requests(&mut app, working, Vec::new());
+        assert_eq!(app.sidebar_state.decisions().pending, 1);
+        assert!(!app.decision_inbox_outdated_by(working, working_session));
+        assert!(app.decision_inbox_outdated_by(waiting, waiting_session));
+        publish_requests(&mut app, working, ask("second"));
+        assert_eq!(app.sidebar_state.decisions().pending, 2);
+        publish_requests(&mut app, working, Vec::new());
+        assert_eq!(app.sidebar_state.decisions().pending, 1);
+
+        let sessions: Vec<_> = app
+            .decision_inbox
+            .cached_queue
+            .entries
+            .iter()
+            .map(|entry| entry.session)
+            .collect();
+        assert_eq!(sessions, [waiting_session]);
+
+        // Hidden, a chat counts by its activity, which here has not said that
+        // it waits; the next wake of any other notices.
+        show_chat(&mut app, waiting, false);
+        app.observe_agent_activity_for_card(waiting, None);
+        assert!(app.decision_inbox_outdated_by(working, working_session));
+    }
+
+    /// A chat keeps the request it showed when it left the screen. Once that is
+    /// answered elsewhere it holds up nothing, and other chats' wakes stay cheap.
+    #[test]
+    fn a_hidden_chat_answered_elsewhere_leaves_the_queue_settled() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (asking, _, _) = add_live_chat(&mut app, "asking");
+        let (working, _, working_session) = add_live_chat(&mut app, "working");
+        show_chat(&mut app, asking, true);
+        show_chat(&mut app, working, true);
+        publish_requests(&mut app, working, Vec::new());
+        let request = sample_request(RequestKind::Approval, "first", "Run", "cargo test");
+        publish_requests(&mut app, asking, vec![request]);
+        show_chat(&mut app, asking, false);
+        assert_eq!(app.sidebar_state.decisions().pending, 1);
+
+        report_activity(&mut app, asking, ActivityState::Working);
+        assert_eq!(app.sidebar_state.decisions().pending, 0);
+        assert!(
+            app.card_awaits_decision(asking),
+            "it still holds the request"
+        );
+        assert!(app.decision_inbox.uncounted.is_empty());
+        assert!(!app.decision_inbox_outdated_by(working, working_session));
+    }
+
+    /// A chat that waits for something other than a decision, or failed,
+    /// counts by its mark, and so does its going on.
+    #[test]
+    fn a_hidden_chat_that_waits_or_fails_is_counted_until_it_goes_on() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (chat, _, session) = add_live_chat(&mut app, "elsewhere");
+        show_chat(&mut app, chat, true);
+        publish_requests(&mut app, chat, Vec::new());
+        show_chat(&mut app, chat, false);
+        let counted = |app: &Cagents| {
+            let queue = &app.decision_inbox.cached_queue;
+            (queue.asking.len(), queue.failed.len())
+        };
+        report_activity(&mut app, chat, ActivityState::Waiting);
+        assert_eq!(counted(&app), (1, 0));
+        report_activity(&mut app, chat, ActivityState::Working);
+        assert_eq!(counted(&app), (0, 0));
+
+        // A run that failed counts once it is over, until it is tried again.
+        let failed = [(chat, crate::sidebar::Failure::Failed)];
+        app.sidebar_state.set_failures(failed.into());
+        report_activity(&mut app, chat, ActivityState::Idle);
+        assert_eq!(counted(&app), (0, 1));
+        report_activity(&mut app, chat, ActivityState::Working);
+        assert_eq!(counted(&app), (0, 0));
+        assert!(!app.decision_inbox_outdated_by(chat, session));
+    }
+
+    /// A chat on screen says it waits before its request arrives, and leaves
+    /// the screen in between: the next wake of any other chat counts it.
+    #[test]
+    fn a_chat_hidden_before_its_request_arrives_is_counted_by_the_next_wake() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (asking, _, _) = add_live_chat(&mut app, "asking");
+        let (working, _, _) = add_live_chat(&mut app, "working");
+        show_chat(&mut app, asking, true);
+        show_chat(&mut app, working, true);
+        publish_requests(&mut app, asking, Vec::new());
+
+        report_activity(&mut app, asking, ActivityState::Approval);
+        assert_eq!(app.sidebar_state.decisions().pending, 0);
+
+        show_chat(&mut app, asking, false);
+        publish_requests(&mut app, working, Vec::new());
+        assert_eq!(app.sidebar_state.decisions().pending, 1);
+        assert!(app.decision_inbox.uncounted.is_empty());
     }
 
     #[test]

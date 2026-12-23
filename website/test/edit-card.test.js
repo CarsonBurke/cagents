@@ -50,7 +50,7 @@ test("every theme tints its edit cards and keeps their code legible on every gro
   // Sampled from the app's own edit cards (#8212's screenshots).
   assert.equal(dark.colours["diff-add"], "#2a4534");
   assert.equal(dark.colours["diff-del"], "#4d3837");
-  assert.equal(light.colours["diff-add-em"], "#8aa999");
+  assert.equal(light.colours["diff-add-em"], "#b7d2c0");
   for (const { key, colours } of themes()) {
     for (const ground of ["add", "del", "add-em", "del-em"]) {
       for (const [name, value] of Object.entries(colours)) {

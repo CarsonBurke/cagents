@@ -105,6 +105,7 @@ pub enum GlobalShortcut {
     OpenCandidates,
     /// Opens the next agent to look at: waiting, failed, then unread.
     NextDecision,
+    EndChat,
     PreviousDecision,
     MovePaneLeft,
     MovePaneRight,
@@ -444,6 +445,12 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         scope: ShortcutScope::Workspace,
     },
     ShortcutDescriptor {
+        action: GlobalShortcut::EndChat,
+        label: "End chat",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
         action: GlobalShortcut::MovePaneLeft,
         label: "Move pane left",
         repeatable: false,
@@ -727,6 +734,7 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::OpenWorktrees => &shortcuts.open_worktrees,
         GlobalShortcut::OpenCandidates => &shortcuts.open_candidates,
         GlobalShortcut::NextDecision => &shortcuts.next_decision,
+        GlobalShortcut::EndChat => &shortcuts.end_chat,
         GlobalShortcut::PreviousDecision => &shortcuts.previous_decision,
         GlobalShortcut::MovePaneLeft => &shortcuts.move_pane_left,
         GlobalShortcut::MovePaneRight => &shortcuts.move_pane_right,

@@ -1,8 +1,8 @@
 use super::*;
 
 pub(crate) use crate::dialog_ui::{
-    MAX_HEIGHT, confirmation_actions, scrolled_region, scrolling_surface_with_actions,
-    scrolling_with_actions, surface,
+    MAX_HEIGHT, confirmation_actions, confirmation_actions_beside, scrolled_region,
+    scrolling_surface_with_actions, scrolling_with_actions, surface,
 };
 
 pub(crate) use crate::question::{
@@ -184,7 +184,8 @@ impl Cagents {
         }
     }
 
-    /// The "Don't ask again" checkbox of a routine question.
+    /// The "Don't ask again" checkbox of a routine question, for the far end
+    /// of its [`confirmation_actions_beside`].
     pub(super) fn dont_ask_again_control(
         &self,
         confirmation: settings::Confirmation,

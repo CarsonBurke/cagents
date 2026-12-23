@@ -171,12 +171,11 @@ fn default_pane_preferences_update_independently_and_reject_invalid_choices() {
 #[test]
 fn panes_side_by_side_takes_the_whole_count_the_stepper_writes() {
     let settings = AppSettings::default();
-    // The stepper writes three decimals; the default reads as unchanged.
     assert_eq!(
-        settings_update(&settings, SettingsField::PanesSideBySide, "6.000"),
+        settings_update(&settings, SettingsField::PanesSideBySide, "6"),
         SettingsDecision::Unchanged
     );
-    for (value, count) in [("4.000", 4), ("8", 8), ("2.000", 2)] {
+    for (value, count) in [("4", 4), ("8", 8), ("2.000", 2)] {
         let SettingsDecision::Persist(updated) =
             settings_update(&settings, SettingsField::PanesSideBySide, value)
         else {
@@ -199,57 +198,57 @@ fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
         (
             SettingsField::TerminalScrollSize,
             "11",
-            "Scroll size must be 1–10 lines.",
+            "Lines per wheel step must be 1–10 lines.",
         ),
         (
             SettingsField::TerminalScrollSize,
             "lots",
-            "Scroll size must be 1–10 lines.",
+            "Lines per wheel step must be 1–10 lines.",
         ),
         (
             SettingsField::TerminalScrollbackMib,
             "1025",
-            "Scrollback must be 0–1,024 MiB.",
+            "Output to keep must be 0–1,024 MB.",
         ),
         (
             SettingsField::TerminalFontFamily,
             long_family.as_str(),
-            "Font family must be at most 128 bytes.",
+            "Font must be at most 128 bytes.",
         ),
         (
             SettingsField::ManagedWorktreeDirectory,
             " ",
-            "Enter a directory for managed worktrees.",
+            "Enter a folder for worktrees.",
         ),
         (
             SettingsField::MaxHotCards,
             "0",
-            "Maximum hot panes must be a whole number, at least 1.",
+            "Panes kept ready must be a whole number, at least 1.",
         ),
         (
             SettingsField::PanesSideBySide,
             "9",
-            "Panes side by side must be 2–8 panes.",
+            "Most panes side by side must be 2–8.",
         ),
         (
             SettingsField::PanesSideBySide,
             "1",
-            "Panes side by side must be 2–8 panes.",
+            "Most panes side by side must be 2–8.",
         ),
         (
             SettingsField::PanesSideBySide,
             "4.5",
-            "Panes side by side must be 2–8 panes.",
+            "Most panes side by side must be 2–8.",
         ),
         (
             SettingsField::PanesSideBySide,
             "-3",
-            "Panes side by side must be 2–8 panes.",
+            "Most panes side by side must be 2–8.",
         ),
         (
             SettingsField::PanesSideBySide,
             "lots",
-            "Panes side by side must be 2–8 panes.",
+            "Most panes side by side must be 2–8.",
         ),
     ] {
         assert_eq!(refusal(field, value), explanation, "{value:?}");
@@ -382,4 +381,133 @@ fn newer_shortcuts_are_listed_beside_the_ones_they_belong_with() {
             .position(|other| other == field)
     });
     assert_eq!(sorted, SettingsField::SHORTCUTS);
+}
+
+/// A settings file as 0.2.19 wrote it, with every choice changed from its
+/// default.
+const SETTINGS_0_2_19: &str = include_str!("settings-0.2.19.toml");
+
+/// [`SETTINGS_0_2_19`] as this build loads it, from a copy in a folder of its
+/// own, and again after this build saved it.
+pub(crate) fn settings_from_0_2_19() -> (AppSettings, AppSettings) {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("settings.toml");
+    std::fs::write(&path, SETTINGS_0_2_19).unwrap();
+    let loaded = settings::load(&path).unwrap();
+    settings::save(&path, &loaded).unwrap();
+    let saved = settings::load(&path).unwrap();
+    (loaded, saved)
+}
+
+#[test]
+fn every_choice_saved_by_0_2_19_keeps_its_value() {
+    use agent::Provider;
+    use notifications::Field;
+    use settings::{ComposerStatusBarItem as Item, Confirmation, Experiment};
+
+    let (loaded, saved) = settings_from_0_2_19();
+    assert_eq!(loaded, saved, "saving again changes nothing");
+    let defaults = AppSettings::default();
+    for (field, value) in [
+        (SettingsField::MaxHotCards, "72"),
+        (SettingsField::HibernationDelayMs, "12345"),
+        (SettingsField::FocusFollowsMouse, "false"),
+        (SettingsField::AppTheme, "nord"),
+        (SettingsField::UiScale, "1.125"),
+        (SettingsField::TerminalLineHeight, "1.4"),
+        (SettingsField::TerminalScrollSpeed, "1.1"),
+        (SettingsField::TerminalPadding, "5"),
+        (SettingsField::TerminalScrollSize, "4"),
+        (SettingsField::TerminalCursorStyle, "block"),
+        (SettingsField::TerminalTheme, "light"),
+        (SettingsField::TerminalMinimumContrast, "high"),
+        (SettingsField::TerminalFontSize, "15.5"),
+        (SettingsField::TerminalFontFamily, "Fira Code"),
+        (SettingsField::InspectorWidth, "405"),
+        (SettingsField::DefaultColumnFraction, "0.55"),
+        (SettingsField::TerminalScrollbackMib, "77"),
+        (SettingsField::LinkOpenDestination, "system_default"),
+        (SettingsField::LinkOpenGesture, "control_shift_click"),
+        (SettingsField::PullRequestOpenTarget, "link"),
+        (SettingsField::ManagedWorktreeDirectory, "../worktrees/"),
+        (SettingsField::NotifyMergedWorktrees, "true"),
+        (SettingsField::WorktreeSort, "alphabetical"),
+        (SettingsField::SidebarWorktrees, "expanded"),
+        (SettingsField::DefaultWorktreePane, "terminal"),
+        (SettingsField::DefaultChannelPane, "terminal"),
+        (SettingsField::EditorAutoSave, "false"),
+        (SettingsField::EditorFontFamily, "Iosevka"),
+        (SettingsField::EditorFontSize, "13.5"),
+        (SettingsField::ConfirmMultilinePaste, "false"),
+        (
+            SettingsField::BrowserSearchUrl,
+            "https://example.com/search?q={query}",
+        ),
+        (SettingsField::EditorWrapLines, "true"),
+        (SettingsField::EditorWrapProse, "false"),
+        (SettingsField::DiffHideUnchanged, "false"),
+        (SettingsField::EditorSyntaxTheme, "ocean"),
+        (SettingsField::ChatEnterSends, "false"),
+        (SettingsField::DictationModel, "parakeet-tdt-0.6b-v2"),
+        (SettingsField::DictationSends, "true"),
+        (SettingsField::ChatExpandToolGroups, "true"),
+        (SettingsField::ChatContentFraction, "0.8"),
+        (SettingsField::PanesSideBySide, "3"),
+        (SettingsField::ShowStatusBar, "false"),
+        (SettingsField::AccountUsageDisplay, "used"),
+        (SettingsField::ContextUsageDisplay, "left"),
+        (SettingsField::ShowWorktreeChangesIcons, "false"),
+        (SettingsField::ShowMentionedPullRequests, "true"),
+        (SettingsField::PullRequestCopyFormat, "markdown"),
+        (SettingsField::InspectorOpenByDefault, "false"),
+        (SettingsField::InspectorShowWork, "false"),
+        (SettingsField::RelaunchAgentsOnUpgrade, "false"),
+        (SettingsField::ResumeSessionsAfterReboot, "true"),
+        (SettingsField::CreditCagentsInCommits, "true"),
+        (SettingsField::CheckForUpdates, "false"),
+        (SettingsField::WorkStaleAfterDays, "21"),
+        (SettingsField::CandidatesEnabled, "false"),
+        (SettingsField::ComposerStatusBar(Item::Branch), "true"),
+        (SettingsField::ComposerStatusBar(Item::Account), "false"),
+        (SettingsField::ComposerStatusBar(Item::Model), "false"),
+        (SettingsField::ComposerStatusBar(Item::Permissions), "false"),
+        (SettingsField::ComposerStatusBar(Item::Context), "false"),
+        (SettingsField::ComposerStatusBar(Item::Cost), "true"),
+        (SettingsField::ComposerStatusBar(Item::Schedule), "true"),
+        (SettingsField::ShortcutRenamePane, "Ctrl+Alt+F8"),
+        (SettingsField::Notifications(Field::Enabled), "false"),
+        (SettingsField::Notifications(Field::Success), "false"),
+        (SettingsField::Notifications(Field::Failure), "false"),
+        (SettingsField::Notifications(Field::Waiting), "false"),
+        (SettingsField::Notifications(Field::WhileFocused), "true"),
+        (SettingsField::Notifications(Field::ReviewRequests), "false"),
+        (SettingsField::Notifications(Field::MessagePreviews), "true"),
+        (
+            SettingsField::Confirm(Confirmation::StopWorkingChat),
+            "false",
+        ),
+        (
+            SettingsField::Confirm(Confirmation::CloseActiveTerminal),
+            "false",
+        ),
+        (SettingsField::UseProvider(Provider::Codex), "false"),
+        (
+            SettingsField::Experiment(Experiment::SidebarCheckouts),
+            "true",
+        ),
+        (SettingsField::Experiment(Experiment::WorkspaceView), "true"),
+    ] {
+        assert_eq!(
+            settings_update(&saved, field, value),
+            SettingsDecision::Unchanged,
+            "{field:?} is no longer {value}"
+        );
+        assert!(
+            matches!(
+                settings_update(&defaults, field, value),
+                SettingsDecision::Persist(_)
+            ),
+            "{field:?}: {value} is the default, so losing it would go unnoticed"
+        );
+    }
 }

@@ -95,13 +95,15 @@ The generator leaves `bin/` empty, so the provider a card launches is the first
 (`/usr/local/bin:/usr/bin:/bin`); native-evidence puts its synthetic Claude in
 `bin/`. When a window opens, it reconnects every open chat card in every
 channel, not only those on screen, as it does for any workspace. A seeded
-daemon has hosted none of them, so none reconnects:
+daemon has hosted none of them, so none reconnects. Each chat on screen shows
+its saved conversation, says that it isn't connected, and keeps the reason
+under **Details**:
 
-- a Claude chat shows "Saved Claude history could not be opened without
-  starting a provider" and starts nothing;
+- a Claude chat's is "Saved Claude history could not be opened without
+  starting a provider", and nothing starts;
 - a Codex chat that has a session asks for a Codex app-server under the
   fixture's `CODEX_HOME`. In native-evidence, with no `codex` on the recipe's
-  `PATH`, it shows "Cannot join existing Codex daemon" and no `codex` runs.
+  `PATH`, its reason is "Cannot join existing Codex daemon" and no `codex` runs.
   The app sends a start for each such card, so with `codex` on that `PATH`
   expect one signed-out `codex` per open Codex card, confined to the fixture.
 
@@ -227,14 +229,14 @@ live process is absent:
 | Dirty worktrees | An agent waiting for attention |
 | Unread counts per worktree and project, including the `99+` cap | A failed update, which comes from the daemon's journal |
 | Open, closed and retired cards; channel order and titles; drafts | Terminal scrollback and running processes |
-| Conversation history the resume reader reads from the providers' files | A seeded chat card's history when a window opens, which needs a daemon that hosted it |
+| Conversation history the resume reader reads from the providers' files, also in a seeded chat card on screen | A seeded Antigravity, Muse or Oh My Pi chat's history, which only its provider can read |
 
 The Claude transcripts read back through the app's resume reader with the
-messages `plan.json` counts, which the Rust tests check for every intact one. A
-seeded chat card does not show its history when a window opens (see the launch
-environment above). Nothing hosts the seeded cards, so the first pane a window
-shows opens in its disconnected state: a terminal as "Terminal unavailable"
-with Retry and Close, and a chat with a connection error and Reconnect.
+messages `plan.json` counts, which the Rust tests check for every intact one.
+Nothing hosts the seeded cards, so the first pane a window shows opens in its
+disconnected state: a terminal as "Terminal unavailable" with Retry and Close,
+and a chat with its saved conversation and Reconnect (see the launch
+environment above).
 `check-codex` below verifies the rollouts a real `codex` reads.
 
 ## Other commands

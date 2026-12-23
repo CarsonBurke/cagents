@@ -1265,13 +1265,15 @@ fn a_report_another_command_printed_is_no_work() {
         ]
     );
     let output = format!("{ours}https://github.com/o/r/pull/3\n");
-    assert_eq!(
-        of(&work(
-            "git push && cat >pr.md <<'BODY'\nWhat changed.\nBODY\ngh pr create --body-file pr.md",
-            &output,
-            None,
-        ))[0],
-        (branch(Some(("o", "r")), "mine"), Relation::Pushed),
+    // The pull request it created sorts ahead of the branch it pushed.
+    let signals = of(&work(
+        "git push && cat >pr.md <<'BODY'\nWhat changed.\nBODY\ngh pr create --body-file pr.md",
+        &output,
+        None,
+    ));
+    assert!(
+        signals.contains(&(branch(Some(("o", "r")), "mine"), Relation::Pushed)),
+        "{signals:?}"
     );
 }
 

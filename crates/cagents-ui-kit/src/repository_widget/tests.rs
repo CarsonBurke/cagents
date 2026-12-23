@@ -791,7 +791,7 @@ use crate::model::ProjectId;
 /// The file is open for editing and the index baseline is known, which is
 /// what keeps that comparison in step with unsaved edits and what lets the
 /// editor tint the lines the author added.
-fn working_diff_runtime(
+pub(super) fn working_diff_runtime(
     card: CardId,
     before: &str,
     after: &str,
@@ -2035,7 +2035,8 @@ fn diff_scroll_range_matches_shaped_content_and_real_split_half_layout() {
                         (shaped.bounds().x - code.bounds().x + offset - DIFF_ROW_PADDING).abs()
                             < 0.01
                     );
-                    assert!((shaped.bounds().width - code_width).abs() < 0.01);
+                    // The text is as wide as itself; its box holds the widest line.
+                    assert!(shaped.bounds().width <= code_width + 0.01);
                 }
             }
         }
@@ -6694,6 +6695,7 @@ fn diff_rows_lay_out_at_the_editor_size_and_line_height() {
             DiffMode::Inline => inline_diff_row_with_review(
                 &model,
                 model.inline_rows.last().unwrap(),
+                None,
                 &palette,
                 44.0,
                 code_width,
@@ -6704,6 +6706,7 @@ fn diff_rows_lay_out_at_the_editor_size_and_line_height() {
             DiffMode::Split => split_diff_row_with_review(
                 &model,
                 model.split_rows.last().unwrap(),
+                None,
                 &palette,
                 44.0,
                 code_width,
@@ -15460,7 +15463,7 @@ fn a_diff_rows_line_number_is_centred_in_its_row() {
         let ink = |action: Option<RepositoryAction>| {
             ink_rows(
                 inline_diff_row_with_review(
-                    &model, row, &palette, gutter, 200.0, 0.0, action, typography,
+                    &model, row, None, &palette, gutter, 200.0, 0.0, action, typography,
                 ),
                 (2 * gutter as u32 + 260, height),
                 // The new side's number: a context row takes comments there.

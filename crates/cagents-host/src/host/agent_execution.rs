@@ -33,6 +33,7 @@ mod directory;
 pub(super) use directory::{Live, live_session, live_sessions, named, tally};
 pub(super) mod mailbox;
 pub(super) mod observations;
+pub(super) mod owed_modes;
 mod ownership;
 pub(super) mod presenter;
 pub(super) use observations::{flush_observations, observed};
@@ -4381,7 +4382,16 @@ fn console(
             {
                 return Err(continuation::SETTINGS_ON_THE_WAY.into());
             }
-            handle.command(command)?;
+            let choosing = mode
+                .as_ref()
+                .map(|mode| continuation::choosing_mode(host, terminal.id, mode))
+                .transpose()?;
+            if let Err(error) = handle.try_command(command) {
+                if let (chat::runtime::Rejection::Refused(_), Some(choosing)) = (&error, choosing) {
+                    choosing.refused(host);
+                }
+                return Err(String::from(error).into());
+            }
             if let Some(mode) = mode {
                 continuation::mode_chosen(host, terminal.id, &handle, mode);
             }

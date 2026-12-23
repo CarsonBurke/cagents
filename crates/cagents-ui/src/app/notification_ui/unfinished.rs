@@ -253,6 +253,23 @@ impl Cagents {
             })
     }
 
+    /// The open chats whose accounts have no usage left, by pane.
+    pub(in crate::app) fn limited_cards(&self) -> BTreeMap<CardId, Fact> {
+        self.cards
+            .iter()
+            .filter_map(|(card, runtime)| match runtime {
+                CardRuntime::Chat(runtime) => Some((*card, runtime.limit_fact()?)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every row that speaks for a chat whose usage limit changed says so.
+    pub(in crate::app) fn refresh_limit_rows(&mut self) {
+        self.refresh_sidebar_channels();
+        self.refresh_candidate_halts();
+    }
+
     /// Every open chat that left something unfinished, by its pane.
     pub(in crate::app) fn unfinished_cards(&self) -> impl Iterator<Item = (CardId, &Fact)> {
         self.durable

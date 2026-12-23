@@ -687,8 +687,9 @@ fn a_limit_is_told_in_words_that_stay_true_after_it_resets() {
     }
 }
 
-/// The listing says a chat failed or ran out until its next turn, so what the
-/// person marked as done is known from the window.
+/// The listing says a chat failed until its next turn, so what the person
+/// marked as done is known from the window. A limit is nothing to mark: it
+/// shows until it resets.
 #[test]
 fn a_chat_marked_as_done_is_done_until_it_goes_wrong_again() {
     let mut failed = chat(1, "Export taxes", ActivityState::Idle, 20);
@@ -706,7 +707,7 @@ fn a_chat_marked_as_done_is_done_until_it_goes_wrong_again() {
         settled: [session(1), session(2)].into(),
         ..Window::default()
     });
-    assert_eq!(groups(&state), [Group::Done; 2]);
+    assert_eq!(groups(&state), [Group::Done, Group::NotFinished]);
     assert_eq!(row(&state, "Export taxes").mark, None);
     state.set_window(Window::default());
     assert_eq!(groups(&state), [Group::NotFinished; 2]);

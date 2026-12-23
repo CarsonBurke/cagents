@@ -35,6 +35,10 @@ if [ "${1:-}" = auth ] && [ "${2:-}" = login ]; then
         exit 1
     fi
     rm -f "$refused_login"
+    # A sign-in signs in whoever this names, where a scene shows one.
+    if [ -f "$config/fixture-auth-after-login.json" ]; then
+        mv -- "$config/fixture-auth-after-login.json" "$config/fixture-auth-status.json"
+    fi
     printf '%s\n' 'Login successful.'
     exit 0
 fi
@@ -180,9 +184,12 @@ if [ "$probe" = false ] && [ -n "$resumed" ] && [ -f "$config/fixture-resume-par
     fi
     parent=$resume_parent
 fi
+# Claude dates every line of a transcript, and cagents counts no work it can't
+# date. The wire carries no such field.
+written_at='(now | {timestamp: (strftime("%Y-%m-%dT%H:%M:%S.") + (. * 1000 | floor % 1000 + 1000 | tostring | .[1:]) + "Z")})'
 persist_record() {
     record=$(printf '%s' "$1" | jq -c --arg session "$session" --arg cwd "$cwd" --arg parent "$parent" \
-        '. + {sessionId:$session,cwd:$cwd,parentUuid:(if $parent == "null" then null else $parent end)}')
+        "$written_at"' + . + {sessionId:$session,cwd:$cwd,parentUuid:(if $parent == "null" then null else $parent end)}')
     printf '%s\n' "$record" >> "$history"
     parent=$(printf '%s' "$record" | jq -r '.uuid')
 }
@@ -705,7 +712,7 @@ frames_turn() {
                 persist_record "$(printf '%s' "$frame" | jq -c 'del(._history, ._linked)')"
             else
                 printf '%s' "$frame" | jq -c --arg session "$session" --arg cwd "$cwd" \
-                    'del(._history) + {sessionId:$session,cwd:$cwd}' >> "$history"
+                    "$written_at"' + del(._history) + {sessionId:$session,cwd:$cwd}' >> "$history"
             fi
             continue
         fi

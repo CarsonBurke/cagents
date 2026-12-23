@@ -123,7 +123,7 @@ impl CloseIntent {
         } else if self.active || (self.leave.is_empty() && !self.abandon_exited) {
             // Close anyway can meet a terminal the daemon hosts after all,
             // which asks about its active processes as any Close does.
-            "Close active processes?".into()
+            "Close a terminal that is running something?".into()
         } else {
             "Closing pane".into()
         }
@@ -132,7 +132,7 @@ impl CloseIntent {
     /// What the dialog's body says beneath its title.
     fn body(&self) -> &str {
         self.detail.as_deref().unwrap_or(if self.pending {
-            "Checking terminal identity and closing…"
+            "Closing…"
         } else if self.unconfirmed && self.leaves_running {
             UNCONFIRMED_SHARED_CLOSE
         } else if self.unconfirmed && !self.leave.is_empty() {
@@ -140,7 +140,7 @@ impl CloseIntent {
         } else if self.unconfirmed {
             UNCONFIRMED_CLOSE
         } else {
-            "This terminal or its paired conversation still owns running processes. Closing stops them."
+            "Closing stops what this terminal, or the chat it belongs to, is still running."
         })
     }
 
@@ -411,6 +411,15 @@ impl Cagents {
             return Task::none();
         };
         self.terminal_close_state.hidden.insert(card);
+        self.settle_hidden_pane(card, update)
+    }
+
+    /// Settles the strip and the keyboard once `card` was taken out of sight.
+    pub(super) fn settle_hidden_pane(
+        &mut self,
+        card: CardId,
+        update: ViewportUpdate,
+    ) -> Task<Message> {
         let viewport = self.apply_viewport(update, false, DurableChange::None);
         match self.workspace.focused() {
             // The keyboard went to the pane beside it, or is owed to a chat
@@ -444,6 +453,7 @@ impl Cagents {
             // A pane in another strip is hidden again when its strip is built.
             let _ = self.workspace.hide_card(*card);
         }
+        self.rehide_put_away();
     }
 
     /// Returns a pane hidden for a close that didn't complete. The strip
@@ -453,9 +463,44 @@ impl Cagents {
         if !self.terminal_close_state.hidden.remove(&card) {
             return;
         }
+        // One ended without its tab shows what kept it.
+        self.put_away.remove(card);
         if let Some(update) = self.workspace.show_card(card) {
             self.terminal_close_state.kept_panes.push(update);
         }
+    }
+
+    /// Lists `card` among the panes Reopen closed pane brings back.
+    fn log_closed_pane(&mut self, card: CardState, destination: Option<WorkspaceDestination>) {
+        self.recently_closed.push((card, destination));
+        if self.recently_closed.len() > 32 {
+            self.recently_closed.remove(0);
+        }
+    }
+
+    /// Closes the chat `card` when the strip on screen isn't its own, as one
+    /// put away in another channel is. Its conversation ends separately, as
+    /// for any chat close.
+    pub(super) fn remove_offstrip_chat(&mut self, card: CardId) -> Option<Task<Message>> {
+        let closed = self
+            .card_state(card)
+            .filter(|state| state.existence.is_open())?
+            .clone();
+        let destination = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card))
+            .map(|channel| WorkspaceDestination::Channel(channel.id));
+        let retired = self.retire_offstrip_card(card);
+        if self
+            .card_state(card)
+            .is_some_and(|state| state.existence.is_open())
+        {
+            return None;
+        }
+        self.log_closed_pane(closed, destination);
+        Some(retired)
     }
 
     /// Whether something is still working towards removing `card` once its
@@ -710,7 +755,8 @@ impl Cagents {
                 self.update(if unasked {
                     Message::CloseCardUnasked(card)
                 } else {
-                    Message::CloseCard(card)
+                    // Its close was decided when it was asked for.
+                    Message::EndCard(card)
                 })
             });
             // Both stand: neither pane's reason may go unsaid.
@@ -1586,11 +1632,8 @@ impl Cagents {
                     }
             };
             self.recently_closed.retain(|(closed, _)| !again(closed));
-            self.recently_closed
-                .push((card, self.closed_pane_destination(id)));
-            if self.recently_closed.len() > 32 {
-                self.recently_closed.remove(0);
-            }
+            let destination = self.closed_pane_destination(id);
+            self.log_closed_pane(card, destination);
         }
         // Its daemon's answer was only for this close. A pane the registry
         // keeps after all comes back as one that hasn't been closed, so
@@ -2148,7 +2191,7 @@ impl Cagents {
         if !self.terminal_close_dialog_visible() {
             return None;
         }
-        let mut rows: Vec<Element<'_, Message>> = vec![
+        let rows: Vec<Element<'_, Message>> = vec![
             crate::design::title(intent.title()).into(),
             // Panes can share a title's first words, and a group close asks
             // about each in turn, so this says exactly which one is meant.
@@ -2166,9 +2209,6 @@ impl Cagents {
             .into(),
             crate::design::body(intent.body()).into(),
         ];
-        if intent.offers_dont_ask_again() {
-            rows.push(self.dont_ask_again_control(QUESTION, !intent.pending));
-        }
         // A detail is an outcome the dialog is reporting, not a question it is
         // asking: it offers one way out rather than a refusal beside a
         // destructive button that can never be pressed. The dismissal keeps
@@ -2192,7 +2232,10 @@ impl Cagents {
                     .into(),
             ]
         } else {
-            vec![super::dialog_ui::confirmation_actions(
+            vec![super::dialog_ui::confirmation_actions_beside(
+                intent
+                    .offers_dont_ask_again()
+                    .then(|| self.dont_ask_again_control(QUESTION, !intent.pending)),
                 crate::ui_controls::button::secondary("Cancel")
                     .id(cancel_id())
                     .on_press_maybe((!intent.pending).then_some(Message::CancelTerminalClose)),

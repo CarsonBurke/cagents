@@ -37,6 +37,8 @@ pub use formatting::{
 };
 use rows::{Derived, Tracked};
 
+/// Why an automation can't be added while no project is open.
+const NEEDS_PROJECT: &str = "Open a project folder first";
 const PAGE: usize = 50;
 /// How many of an automation's newest lifecycle receipts are read to find
 /// why it was paused: enough to reach past the edits made since.
@@ -50,7 +52,13 @@ const LIST_WIDTH: f32 = 240.0;
 /// The most of a narrow pane's height the stacked list takes from the
 /// selection below it, including short split panes.
 const STACKED_LIST_SHARE: f32 = 0.4;
-const SCHEDULES: [&str; 5] = ["Hourly", "Daily", "Weekdays", "Weekly", "Cron"];
+const SCHEDULES: [&str; 5] = [
+    "Every hour",
+    "Every day",
+    "Every weekday",
+    "Every week",
+    "Custom (cron)",
+];
 /// What can start an automation's runs, as the editor offers it.
 const TRIGGERS: [&str; 3] = [
     "On a schedule",
@@ -130,7 +138,9 @@ pub enum Field {
     Model,
     Permission,
     Timezone,
-    Hour,
+    /// The time of day a daily, weekday or weekly schedule runs at.
+    Time,
+    /// The minute of each hour an hourly schedule runs at.
     Minute,
     Cron,
     Timeout,
@@ -510,7 +520,7 @@ struct DraftValues {
     effort: Option<String>,
     permission: String,
     timezone: String,
-    hour: String,
+    time: String,
     minute: String,
     cron: String,
     timeout: String,
@@ -544,7 +554,7 @@ pub struct Draft {
     /// Zones suggested for the typed timezone, or `None` once it resolves;
     /// recomputed when the timezone changes rather than on every redraw.
     timezone_matches: Option<Vec<&'static str>>,
-    hour: String,
+    time: String,
     minute: String,
     cron: String,
     timeout: String,
@@ -596,7 +606,7 @@ impl Draft {
                 .unwrap_or_else(|| "UTC".into()),
             loaded_timezone: None,
             timezone_matches: None,
-            hour: "9".into(),
+            time: clock_time(9, 0),
             minute: "0".into(),
             cron: "0 9 * * 1-5".into(),
             timeout: "30".into(),
@@ -699,13 +709,11 @@ impl Draft {
             }
             SchedulePattern::Daily { hour, minute } => {
                 self.schedule = 1;
-                self.hour = hour.to_string();
-                self.minute = minute.to_string();
+                self.time = clock_time(*hour, *minute);
             }
             SchedulePattern::Weekdays { hour, minute } => {
                 self.schedule = 2;
-                self.hour = hour.to_string();
-                self.minute = minute.to_string();
+                self.time = clock_time(*hour, *minute);
             }
             SchedulePattern::Weekly {
                 weekday,
@@ -714,8 +722,7 @@ impl Draft {
             } => {
                 self.schedule = 3;
                 self.weekday = usize::from(*weekday).saturating_sub(1);
-                self.hour = hour.to_string();
-                self.minute = minute.to_string();
+                self.time = clock_time(*hour, *minute);
             }
             SchedulePattern::Cron { expression } => {
                 self.schedule = 4;
@@ -764,7 +771,7 @@ impl Draft {
             effort: self.launch.effort.clone(),
             permission: self.permission.clone(),
             timezone: self.timezone.clone(),
-            hour: self.hour.clone(),
+            time: self.time.clone(),
             minute: self.minute.clone(),
             cron: self.cron.clone(),
             timeout: self.timeout.clone(),
@@ -859,6 +866,24 @@ impl Draft {
         true
     }
 
+    /// The name typed, or else the one suggested from the instructions.
+    fn effective_name(&self) -> String {
+        match self.name.trim() {
+            "" => self.suggested_name(),
+            name => name.into(),
+        }
+    }
+
+    /// A name made of how the instructions begin, so that one needn't be
+    /// typed; empty while they are.
+    fn suggested_name(&self) -> String {
+        self.prompt
+            .lines()
+            .map(|line| name_from(&line.text))
+            .find(|name| !name.is_empty())
+            .unwrap_or_default()
+    }
+
     fn dirty(&self) -> bool {
         self.baseline
             .as_ref()
@@ -916,28 +941,34 @@ impl Draft {
     /// The schedule as entered, with a timezone the database knows. The daemon
     /// checks the same again when saving.
     fn schedule(&self) -> Result<Schedule, String> {
-        let parse = |text: &str, label: &str| {
-            text.trim()
-                .parse::<u8>()
-                .map_err(|_| format!("Enter a valid {label}"))
-        };
+        let time =
+            || parse_time(&self.time).ok_or("Enter a time, such as 9:30 or 21:30".to_owned());
         let pattern = match self.schedule {
             0 => SchedulePattern::Hourly {
-                minute: parse(&self.minute, "minute")?,
+                minute: self
+                    .minute
+                    .trim()
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|minute| *minute < 60)
+                    .ok_or("Enter how many minutes past the hour, from 0 to 59")?,
             },
-            1 => SchedulePattern::Daily {
-                hour: parse(&self.hour, "hour")?,
-                minute: parse(&self.minute, "minute")?,
-            },
-            2 => SchedulePattern::Weekdays {
-                hour: parse(&self.hour, "hour")?,
-                minute: parse(&self.minute, "minute")?,
-            },
-            3 => SchedulePattern::Weekly {
-                weekday: self.weekday as u8 + 1,
-                hour: parse(&self.hour, "hour")?,
-                minute: parse(&self.minute, "minute")?,
-            },
+            1 => {
+                let (hour, minute) = time()?;
+                SchedulePattern::Daily { hour, minute }
+            }
+            2 => {
+                let (hour, minute) = time()?;
+                SchedulePattern::Weekdays { hour, minute }
+            }
+            3 => {
+                let (hour, minute) = time()?;
+                SchedulePattern::Weekly {
+                    weekday: self.weekday as u8 + 1,
+                    hour,
+                    minute,
+                }
+            }
             _ => SchedulePattern::Cron {
                 expression: self.cron.clone(),
             },
@@ -969,13 +1000,16 @@ impl Draft {
             .account
             .and_then(|index| self.accounts.get(index))
             .filter(|account| account.provider == provider(self.provider))
-            .ok_or("Choose an explicit provider account")?;
+            .ok_or_else(|| format!("Choose an account for {}", provider(self.provider).label()))?;
         let target = self
             .target
             .and_then(|index| self.targets.get(index))
-            .ok_or("Choose an open project and working directory")?;
+            .ok_or("Choose the project it works in")?;
+        if self.prompt.text().trim().is_empty() {
+            return Err("Say what the agent should do".into());
+        }
         let value = Definition {
-            name: self.name.trim().into(),
+            name: self.effective_name(),
             prompt: self.prompt.text(),
             agent: Spec {
                 provider: provider(self.provider),
@@ -1007,7 +1041,7 @@ impl Draft {
                     timeout_seconds: self
                         .timeout
                         .parse()
-                        .map_err(|_| "Enter a valid precheck timeout")?,
+                        .map_err(|_| "Enter how many seconds the command may run, from 1 to 300")?,
                 })
             } else {
                 None
@@ -3298,7 +3332,7 @@ impl State {
                         Field::Model => &mut draft.launch.model,
                         Field::Permission => &mut draft.permission,
                         Field::Timezone => &mut draft.timezone,
-                        Field::Hour => &mut draft.hour,
+                        Field::Time => &mut draft.time,
                         Field::Minute => &mut draft.minute,
                         Field::Cron => &mut draft.cron,
                         Field::Timeout => &mut draft.timeout,
@@ -4075,11 +4109,16 @@ impl State {
                     if !removed_builtins.is_empty() && !self.rows.is_empty() {
                         listing.push(crate::design::section_heading("Built-in").into());
                         for key in &removed_builtins {
-                            listing.push(button_owned(
+                            let add = button_owned(
                                 format!("Add {}", builtin::name(key).unwrap_or(key)),
                                 Action::AddBuiltin(key),
                                 !busy && self.has_targets && !self.list_settling(),
-                            ));
+                            );
+                            listing.push(if self.has_targets {
+                                add
+                            } else {
+                                crate::interaction::disabled_tooltip(add, NEEDS_PROJECT)
+                            });
                         }
                     }
                     // A read in flight is announced by the header's progress,
@@ -4118,22 +4157,35 @@ impl State {
                                 .icon(crate::ui_controls::Icon::Alarm.handle()),
                         )
                     } else {
-                        let placeholder = crate::ui_controls::placeholder("No automations yet")
+                        // The built-in ones arrive with the first project, so
+                        // without one the list isn't known to be empty.
+                        let placeholder = crate::ui_controls::placeholder(if self.has_targets {
+                            "No automations yet"
+                        } else {
+                            "Open a project to use automations"
+                        })
                             .icon(crate::ui_controls::Icon::Alarm.handle())
-                            .detail(
-                                "Run an agent on a schedule, or when an agent asks for permission, in an open project. Automations keep running while this window is closed.",
-                            );
+                            .detail(if self.has_targets {
+                                "Run an agent on a schedule, or when an agent asks for permission, in an open project. Automations keep running while this window is closed."
+                            } else {
+                                "Run an agent on a schedule, or when an agent asks for permission. Open a project folder first: automations run in one."
+                            });
                         Some(match removed_builtins.first() {
-                            Some(key) => placeholder.action(
-                                crate::ui_controls::button::secondary(format!(
+                            Some(key) => {
+                                let add = crate::ui_controls::button::secondary(format!(
                                     "Add {}",
                                     builtin::name(key).unwrap_or(key)
                                 ))
                                 .on_press_maybe(
                                     (!busy && self.has_targets && !self.list_settling())
                                         .then_some(Action::AddBuiltin(key)),
-                                ),
-                            ),
+                                );
+                                placeholder.action(if self.has_targets {
+                                    add
+                                } else {
+                                    add.disabled_reason(NEEDS_PROJECT)
+                                })
+                            }
                             None => placeholder,
                         })
                     };

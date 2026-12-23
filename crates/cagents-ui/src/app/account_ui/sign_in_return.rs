@@ -135,8 +135,9 @@ impl Cagents {
 
     /// Takes up a sign-in that worked: its accounts are read at once, rather
     /// than when their next reading is due, and a reader still looking at
-    /// its tab goes back to where they started it. One who has gone
-    /// elsewhere stays there, and the tab says it worked.
+    /// its tab goes back to where they started it, which the start page is
+    /// once the tab is gone. One who has gone elsewhere stays there, and the
+    /// tab says it worked.
     pub(super) fn sign_in_worked(&mut self, card: CardId) -> Task<Message> {
         let Some(CardKind::Terminal(session)) = self.card_state(card).map(|state| &state.kind)
         else {
@@ -187,12 +188,14 @@ impl Cagents {
             self.refresh_login_watch(&id, now);
             tasks.extend(self.probe_account(&id, Trigger::Manual, now));
         }
-        if self.remembered_focus() == Some(card)
-            && !self.workspace_inputs_blocked()
-            && let Some(origin) = self.sign_in_origin(card)
-        {
-            tasks.push(self.go_back_to(origin));
-            tasks.push(self.tidy_ended_terminal(card));
+        if self.remembered_focus() == Some(card) && !self.workspace_inputs_blocked() {
+            let origin = self.sign_in_origin(card);
+            if let Some(origin) = origin {
+                tasks.push(self.go_back_to(origin));
+            }
+            if origin.is_some() || self.start_ui.signs_in_through(terminal) {
+                tasks.push(self.tidy_ended_terminal(card));
+            }
         }
         Task::batch(tasks)
     }
@@ -221,7 +224,11 @@ impl Cagents {
 
     /// Brings `origin` forward for a reader whose sign-in started there.
     fn go_back_to(&mut self, origin: CardId) -> Task<Message> {
-        let shown = self.open_in_slot(origin).unwrap_or_else(Task::none);
+        let shown = Task::batch([
+            // Its tab may have been closed while it carried on.
+            self.bring_back(origin),
+            self.open_in_slot(origin).unwrap_or_else(Task::none),
+        ]);
         let focus = match self.workspace.focus(origin) {
             Ok(update) => {
                 let focus = self.apply_viewport(update, true, DurableChange::None);

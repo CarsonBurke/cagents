@@ -728,6 +728,7 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
         Command::ToggleProjects => Icon::Sidebar,
         Command::FilterAttention => Icon::Filter,
         Command::NextDecision | Command::PreviousDecision => Icon::Attention,
+        Command::EndChat => Icon::Stop,
         Command::ToggleCheckouts | Command::OpenWorktrees => Icon::Worktree,
         Command::OpenProject => Icon::OpenFolder,
         Command::RenamePane => Icon::Rename,
@@ -2456,6 +2457,7 @@ impl Cagents {
                 sidebar::search_is_reachable(&self.sidebar_model, self.projects_sidebar_mode())
             }
             Command::RenamePane | Command::CloseFocusedCard => focused.is_some(),
+            Command::EndChat => focused.is_some_and(|card| self.holds_agent(card)),
             Command::ClonePane => focused
                 .and_then(|card| self.card_state(card))
                 .is_some_and(|card| card.existence.is_open() && !card.kind.is_utility()),
@@ -3077,6 +3079,10 @@ impl Cagents {
     /// Reopens this exact closed pane, including after its channel's retirement
     /// settles. A later close must never change the intent being replayed.
     pub(super) fn reopen_closed_pane(&mut self, id: CardId) -> Task<Message> {
+        // Only its tab closed: the live chat gets it back.
+        if self.is_put_away(id) {
+            return self.focus_attention_card(id);
+        }
         if !self.closed_pane_reopen_admitted(id) {
             self.refuse_workspace_write();
             return Task::none();
@@ -3177,32 +3183,53 @@ impl Cagents {
                     && self.resume_existing_while_held(session).is_some())
     }
 
+    /// What Reopen closed pane brings back: the tab this window closed last,
+    /// wherever it was closed. Closing a channel's last tab leaves the
+    /// channel, so undoing it has to work from where that lands.
     fn latest_reopen_candidate(&self) -> Option<CardId> {
+        let recent = self
+            .recently_closed
+            .iter()
+            .rposition(|(_, destination)| self.reopens_from_anywhere(*destination));
+        self.last_put_away(recent)
+            .or_else(|| recent.map(|at| self.returned_reopen_origin(&self.recently_closed[at].0)))
+            .or_else(|| self.latest_kept_chat_here())
+    }
+
+    /// Whether a pane closed in `destination` reopens there whatever this
+    /// window shows: in the place on screen, or in a channel, which it goes
+    /// to. A folder's or worktree's own strip takes back only what was closed
+    /// while it shows.
+    fn reopens_from_anywhere(&self, destination: Option<WorkspaceDestination>) -> bool {
+        destination == self.active_workspace_destination()
+            || matches!(destination, Some(WorkspaceDestination::Channel(id))
+            if !matches!(
+                self.closed_channel_home(id),
+                None | Some(channel_ui::ClosedCardHome::Strip)
+            ))
+    }
+
+    /// The draft a closed terminal came from, where it is kept, or `card`.
+    fn returned_reopen_origin(&self, card: &CardState) -> CardId {
+        match &card.kind {
+            CardKind::Terminal(terminal) => self
+                .terminal_return_draft(terminal.id, None)
+                .filter(|origin| self.kept_chat_entry(*origin).is_some())
+                .unwrap_or(card.id),
+            _ => card.id,
+        }
+    }
+
+    /// The chat last saved with unsent work that belongs here.
+    fn latest_kept_chat_here(&self) -> Option<CardId> {
         let scope = self.active_workspace_destination();
-        // The latest pane closed here, or in a channel that retired when it
-        // closed, which reopening brings back.
-        let recent = self.recently_closed.iter().rfind(|(_, saved_scope)| {
-            *saved_scope == scope
-                || matches!(saved_scope, Some(WorkspaceDestination::Channel(id))
-                    if self.closed_channel_reopens_from(*id, scope))
-        });
-        recent
-            .map(|(card, _)| match &card.kind {
-                CardKind::Terminal(terminal) => self
-                    .terminal_return_draft(terminal.id, None)
-                    .filter(|origin| self.kept_chat_entry(*origin).is_some())
-                    .unwrap_or(card.id),
-                _ => card.id,
-            })
-            .or_else(|| {
-                self.durable
-                    .kept_chat_drafts
-                    .keys()
-                    .filter_map(|id| self.kept_chat_entry(*id))
-                    .filter(|entry| self.can_reopen_kept_chat_here(entry, scope))
-                    .max_by_key(|entry| (entry.updated_at_unix_ms, entry.card))
-                    .map(|entry| entry.card)
-            })
+        self.durable
+            .kept_chat_drafts
+            .keys()
+            .filter_map(|id| self.kept_chat_entry(*id))
+            .filter(|entry| self.can_reopen_kept_chat_here(entry, scope))
+            .max_by_key(|entry| (entry.updated_at_unix_ms, entry.card))
+            .map(|entry| entry.card)
     }
 
     fn can_reopen_kept_chat_here(
@@ -3292,6 +3319,10 @@ impl Cagents {
                     message => message,
                 })
                 .map_or_else(Task::none, |message| self.dispatch(message)),
+            Command::EndChat => match self.workspace.focused() {
+                Some(card) if self.holds_agent(card) => self.dispatch(Message::EndCard(card)),
+                _ => Task::none(),
+            },
             Command::FocusProjectSearch => self.dispatch(Message::FocusProjectSearch),
             Command::FindInPane => {
                 if self.settings_card_focused() {
