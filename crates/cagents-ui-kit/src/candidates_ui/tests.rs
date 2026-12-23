@@ -951,7 +951,7 @@ fn an_agent_that_went_on_is_not_said_to_have_stopped() {
             })
             .to_vec();
         state.set_halts(HashMap::from([(session(1), cut_off(None))]));
-        halted_rows(&state) == ["Filed"]
+        halted_rows(&state).contains(&"Filed".to_owned())
     };
     for id in [1, 2] {
         assert!(!says_stopped(id, ActivityState::Working), "{id}");
