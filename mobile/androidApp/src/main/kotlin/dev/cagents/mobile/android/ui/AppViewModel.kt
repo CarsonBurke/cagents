@@ -128,13 +128,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun save(new: ConnectionSettings, computer: String?) = graph.computers.update { all ->
         val old = computer?.let(all::byId) ?: all.all.firstOrNull { it.reach == new.cleaned().reach }
-        all.saving(new, known = old, show = computer == null).also { saved ->
+        // The fields say nothing of what it is called, nor, set up over again, of how its key was learned.
+        val kept = new.copy(name = old?.name.orEmpty(), paired = new.paired || (computer == null && old?.paired == true))
+        all.saving(kept, known = old, show = computer == null).also { saved ->
             val now = saved.all.firstOrNull { it !in all.all }
             if (old == null || now == null) return@also
             graph.hostKeys.carry(now.hosts.associate { old.copy(port = now.port).hostKeyId(it) to now.hostKeyId(it) })
             // A key trusted for another computer once at an address new to this one doesn't vouch for it.
             graph.hostKeys.forget(now.strangers(besides = old.hostKeyIds, graph.hostKeys::typedKey))
         }
+    }
+
+    /**
+     * [target]'s sheet goes on with on [computer], with what was written in
+     * it, which stays here until it is kept there. Null when that computer is
+     * no longer on the phone.
+     */
+    internal fun startOn(target: NewWorkTarget, computer: String): NewWorkTarget? {
+        val to = byId(computer) ?: return null
+        val from = byId(target.computer)
+        val next = NewWorkTarget.of(to.projectToStartIn(), kind = target.kind, computer = computer)
+        val left = from?.newWork(target)
+        val run = to.newWork(next)
+        viewModelScope.launch {
+            val text = left?.prompt.orEmpty()
+            if (text.isNotBlank() && run.take(text)) left?.handedOver()
+            from?.closeNewWork(target.sheet)
+        }
+        return next
     }
 
     /** A conversation the app's own notification asked for, until it is shown. */

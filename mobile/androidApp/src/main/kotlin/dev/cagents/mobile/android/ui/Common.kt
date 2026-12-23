@@ -35,6 +35,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -237,7 +238,7 @@ private fun OutOfDateBanner(
 
 /** How long ago [mark] was, kept current while shown: `just now`, `40 seconds ago`, `2 min ago`. */
 @Composable
-private fun ageOf(mark: TimeMark): String {
+internal fun ageOf(mark: TimeMark): String {
     var elapsed by remember(mark) { mutableStateOf(mark.elapsedNow()) }
     LaunchedEffect(mark) {
         while (true) {
@@ -305,13 +306,32 @@ private fun Banner(
     }
 }
 
+/** The host key question of the first of [computers] that has one the person hasn't put off, one at a time. */
+@Composable
+fun HostKeyDialogs(computers: List<MainViewModel>, onPairAgain: () -> Unit) {
+    val asking = computers.map { vm ->
+        key(vm.id) {
+            val link by vm.link.collectAsStateWithLifecycle()
+            val dismissed by vm.dismissedHostKey.collectAsStateWithLifecycle()
+            val fingerprint = when (val failure = (link.connection as? ConnectionState.NeedsAction)?.failure) {
+                is ConnectFailure.UnknownHostKey -> failure.fingerprint
+                is ConnectFailure.HostKeyChanged -> failure.fingerprint
+                else -> null
+            }
+            vm.takeIf { fingerprint != null && fingerprint != dismissed }
+        }
+    }.firstNotNullOfOrNull { it } ?: return
+    key(asking.id) { HostKeyDialog(asking, onPairAgain) }
+}
+
 /**
  * Asks the person to trust a computer seen for the first time, or warns when
  * a trusted one presents a different key.
  */
 @Composable
-fun HostKeyDialogs(vm: MainViewModel, onPairAgain: () -> Unit) {
+private fun HostKeyDialog(vm: MainViewModel, onPairAgain: () -> Unit) {
     val remote by vm.remote.collectAsStateWithLifecycle()
+    val among by vm.among.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val failure = (remote.connection as? ConnectionState.NeedsAction)?.failure
     val dismissedFor by vm.dismissedHostKey.collectAsStateWithLifecycle()
@@ -321,7 +341,7 @@ fun HostKeyDialogs(vm: MainViewModel, onPairAgain: () -> Unit) {
             AlertDialog(
                 onDismissRequest = { vm.dismissHostKey(failure.fingerprint) },
                 icon = { Icon(Icons.Outlined.Key, contentDescription = null) },
-                title = { Text("Trust ${failure.host.ifEmpty { settings.host }}?") },
+                title = { Text("Trust ${named(among, failure.host.ifEmpty { settings.host })}?") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("This is the first connection to this computer. Check that its fingerprint matches before trusting it.")
@@ -342,11 +362,11 @@ fun HostKeyDialogs(vm: MainViewModel, onPairAgain: () -> Unit) {
             AlertDialog(
                 onDismissRequest = { vm.dismissHostKey(failure.fingerprint) },
                 icon = { Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
-                title = { Text("${failure.host.ifEmpty { settings.host }} changed its identity") },
+                title = { Text("${named(among, failure.host.ifEmpty { settings.host })} changed its identity") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("Its host key differs from the one you trusted. If you didn't reinstall the computer or its SSH server, someone may be impersonating it.")
-                        if (settings.name.isNotEmpty()) {
+                        if (settings.paired) {
                             Text("If you did, pair again from the computer to trust its new key.")
                         }
                         Text("Now", style = MaterialTheme.typography.labelMedium)
@@ -360,7 +380,7 @@ fun HostKeyDialogs(vm: MainViewModel, onPairAgain: () -> Unit) {
                 },
                 dismissButton = {
                     // A paired computer's key came from its pairing code, so a new one comes from a new code.
-                    if (settings.name.isNotEmpty()) {
+                    if (settings.paired) {
                         TextButton(onClick = {
                             vm.dismissHostKey(failure.fingerprint)
                             onPairAgain()
@@ -376,6 +396,9 @@ fun HostKeyDialogs(vm: MainViewModel, onPairAgain: () -> Unit) {
         else -> Unit
     }
 }
+
+/** The address a key question is about, with the computer's name where the phone has several. */
+private fun named(computer: String?, host: String): String = if (computer == null || computer == host) host else "$computer ($host)"
 
 @Composable
 fun Fingerprint(fingerprint: String) {

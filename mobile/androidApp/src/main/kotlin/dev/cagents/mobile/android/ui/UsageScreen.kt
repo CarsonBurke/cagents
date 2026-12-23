@@ -55,7 +55,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.LocalClock
 import dev.cagents.mobile.client.accountStatus
-import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.pairAgainToSeeUsage
 import dev.cagents.mobile.client.refilled
 import dev.cagents.mobile.client.usageHint
@@ -88,8 +87,7 @@ internal fun rememberLocalClock(): LocalClock {
 @Composable
 internal fun UsageScreen(vm: MainViewModel, snackbar: SnackbarHostState, onBack: () -> Unit, onSettings: () -> Unit) {
     val link by vm.link.collectAsStateWithLifecycle()
-    val settings by vm.settings.collectAsStateWithLifecycle()
-    val computer = computerName(settings.name, link.host, settings.host).ifBlank { "your computer" }
+    val computer by vm.name.collectAsStateWithLifecycle()
     val reading = vm.accountsReading
     val shown by reading.shown.collectAsStateWithLifecycle()
     val clock = rememberLocalClock()

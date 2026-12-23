@@ -77,7 +77,6 @@ import androidx.window.core.layout.WindowSizeClass
 import dev.cagents.mobile.client.ChannelPlace
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
-import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.place
 import dev.cagents.mobile.client.placeOf
@@ -116,7 +115,8 @@ fun ChannelScreen(
 ) {
     val agents by vm.agents.collectAsStateWithLifecycle()
     val link by vm.link.collectAsStateWithLifecycle()
-    val settings by vm.settings.collectAsStateWithLifecycle()
+    val computer by vm.name.collectAsStateWithLifecycle()
+    val among by vm.among.collectAsStateWithLifecycle()
     val starting by vm.starting.collectAsStateWithLifecycle()
     val tree = agents?.tree
     val dismissed = agents?.dismissed.orEmpty()
@@ -124,10 +124,9 @@ fun ChannelScreen(
     val place = remember(tree, route.place, route.tab) {
         tree?.let { it.place(route.place) ?: route.tab?.let(it::placeOf)?.let(it::place) }
     }
-    val computer = computerName(settings.name, link.host, settings.host).ifBlank { "your computer" }
     // A short window, as a phone on its side, keeps the chrome to a line each.
     val short = !currentWindowAdaptiveInfoV2().windowSizeClass.isHeightAtLeastBreakpoint(WindowSizeClass.HEIGHT_DP_MEDIUM_LOWER_BOUND)
-    val frame = PlaceFrame(vm, link, computer, snackbar, onBack, onSettings, onUsage, onShown, onOpenWork, short)
+    val frame = PlaceFrame(vm, link, computer, among, snackbar, onBack, onSettings, onUsage, onShown, onOpenWork, short)
     // A closed tab's conversation is no longer followed, even when it was the place's last.
     val stores = viewModel { TabStores() }
     val open = place?.tabs?.map { it.id }.orEmpty()
@@ -145,7 +144,7 @@ fun ChannelScreen(
     val project = place?.project?.takeIf { link.startWork && link.projects.orEmpty().any { listed -> listed.id == it.id } }
     var newWork by rememberSaveable(route.place, stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
     val startHere: ((SessionSurface?) -> Unit)? = if (project != null && channel != null) {
-        { kind -> newWork = NewWorkTarget.of(project.id, channel.id, kind) }
+        { kind -> newWork = NewWorkTarget.of(project.id, channel.id, kind, vm.id) }
     } else {
         null
     }
@@ -203,6 +202,8 @@ private class PlaceFrame(
     val vm: MainViewModel,
     val link: Link,
     val computer: String,
+    /** The computer, where the phone has others too. */
+    val among: String?,
     val snackbar: SnackbarHostState,
     val onBack: (() -> Unit)?,
     val onSettings: () -> Unit,
@@ -242,7 +243,7 @@ private fun PlaceScaffold(
                     navigationIcon = {
                         frame.onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
                     },
-                    title = { PlaceTitle(place, key, frame.short) },
+                    title = { PlaceTitle(place, key, frame.among, frame.short) },
                 )
                 if (!chat) {
                     ConnectionBanner(
@@ -356,8 +357,8 @@ private fun Tabs(
     var showingTabs by rememberSaveable { mutableStateOf(false) }
     val showing = tabs.firstOrNull { it.id == selected } ?: tabs.first()
     val showingView by remember(vm, showing.id) {
-        combine(vm.remote, vm.settings) { remote, settings -> ConversationView.of(remote, settings, showing.id) }.distinctUntilChanged()
-    }.collectAsStateWithLifecycle(remember(showing.id) { ConversationView.of(vm.remote.value, vm.settings.value, showing.id) })
+        combine(vm.remote, vm.name) { remote, computer -> ConversationView.of(remote, computer, showing.id) }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(remember(showing.id) { ConversationView.of(vm.remote.value, vm.name.value, showing.id) })
     FollowWork(vm)
     val work by vm.work.collectAsStateWithLifecycle()
     val changes = remember(work, showing.id) { work.work?.items?.firstOrNull { showing.id in it.sessions }?.id }
@@ -366,6 +367,7 @@ private fun Tabs(
     if (showingTabs) {
         TabsSheet(
             place = place,
+            among = frame.among,
             selected = showing.id,
             dismissed = dismissed,
             pending = pending?.takeIf { !it.late && tabs.none(it::isOf) },
@@ -540,7 +542,7 @@ private fun placeTitle(place: ChannelPlace): String =
 
 /** The bar's title: the place's name, and beneath it its project and worktree. */
 @Composable
-private fun PlaceTitle(place: ChannelPlace?, key: String, short: Boolean) {
+private fun PlaceTitle(place: ChannelPlace?, key: String, among: String?, short: Boolean) {
     Column {
         Text(
             place?.let(::placeTitle) ?: if (key.startsWith("channel/")) "Channel" else "Session",
@@ -551,7 +553,7 @@ private fun PlaceTitle(place: ChannelPlace?, key: String, short: Boolean) {
             val worktree = place.channel?.worktree ?: place.tabs.firstOrNull()?.worktree
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    place.project?.name?.ifBlank { null } ?: "Outside projects",
+                    listOfNotNull(among, place.project?.name?.ifBlank { null } ?: "Outside projects").joinToString(" · "),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -575,6 +577,7 @@ private fun dev.cagents.mobile.client.RowState?.needsYou(): Boolean = this != nu
 @Composable
 private fun TabsSheet(
     place: ChannelPlace,
+    among: String?,
     selected: String,
     dismissed: Set<String>,
     pending: PendingStart?,
@@ -584,7 +587,7 @@ private fun TabsSheet(
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 8.dp)) {
-            Box(Modifier.padding(start = 24.dp, end = 24.dp, bottom = 8.dp)) { PlaceTitle(place, place.key, short = false) }
+            Box(Modifier.padding(start = 24.dp, end = 24.dp, bottom = 8.dp)) { PlaceTitle(place, place.key, among, short = false) }
             Column(Modifier.selectableGroup()) {
                 place.tabs.forEachIndexed { index, session ->
                     val state = RowMark.stateOf(session, dismissed)

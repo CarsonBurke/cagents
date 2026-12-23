@@ -85,7 +85,6 @@ import dev.cagents.mobile.client.WorkFile
 import dev.cagents.mobile.client.WorkReading
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.WorkSteps
-import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.everyFile
 import dev.cagents.mobile.client.pairAgainToPublish
@@ -238,7 +237,6 @@ fun WorkItemScreen(
 ) {
     FollowWork(vm)
     val link by vm.link.collectAsStateWithLifecycle()
-    val settings by vm.settings.collectAsStateWithLifecycle()
     val work by vm.work.collectAsStateWithLifecycle()
     val agents by vm.agents.collectAsStateWithLifecycle()
     val model = viewModel(key = "work/$id") { WorkItemModel(vm) }
@@ -256,7 +254,8 @@ fun WorkItemScreen(
     val uris = LocalUriHandler.current
     val project = remember(work, item) { work.work?.projects?.firstOrNull { it.id == item?.project }?.name }
     val scroll = TopAppBarDefaults.pinnedScrollBehavior()
-    val computer = computerName(settings.name, link.host, settings.host)
+    val computer by vm.name.collectAsStateWithLifecycle()
+    val among by vm.among.collectAsStateWithLifecycle()
     val sessions = remember(agents, item?.sessions) { agents?.tree?.sessions.orEmpty().filter { it.id in item?.sessions.orEmpty() } }
     if (publishes) {
         StepSheet(
@@ -280,12 +279,15 @@ fun WorkItemScreen(
                             onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
                         },
                         title = {
-                            Text(
-                                listOfNotNull(project, item?.pullRequest?.let { "#${it.number}" }).joinToString(" "),
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Column {
+                                Text(
+                                    listOfNotNull(project, item?.pullRequest?.let { "#${it.number}" }).joinToString(" "),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                among?.let { OnComputer(it, onChoose = null) }
+                            }
                         },
                         actions = {
                             val url = reading.pullRequest?.url ?: item?.pullRequest?.url
@@ -300,7 +302,7 @@ fun WorkItemScreen(
                         hasData = item != null,
                         live = link.live,
                         lastHeard = link.lastHeard,
-                        computer = computerName(settings.name, link.host, settings.host).ifBlank { "your computer" },
+                        computer = computer,
                         onRetry = vm::retryNow,
                         onSettings = onSettings,
                         onReviewHostKey = vm::reviewHostKey,

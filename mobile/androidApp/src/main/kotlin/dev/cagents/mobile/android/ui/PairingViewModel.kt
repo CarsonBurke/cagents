@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.ssh.PhoneKey
+import dev.cagents.mobile.android.ssh.names
 import dev.cagents.mobile.pairing.PairOutcome
 import dev.cagents.mobile.pairing.PairingCode
 import kotlinx.coroutines.CancellationException
@@ -25,9 +26,9 @@ sealed interface PairingState {
 
     /**
      * A code waiting for the person to confirm: one from a link or the
-     * clipboard, or one the camera read ([fromCamera]) that would replace
-     * the computer this phone uses or trusts a different key at some of
-     * its addresses; see [warnings].
+     * clipboard, or one the camera read ([fromCamera]) for a
+     * computer that is like one this phone has but isn't it; see
+     * [warnings].
      */
     data class Confirm(val code: PairingCode, val warnings: PairingWarnings, val fromCamera: Boolean = false) : PairingState
 
@@ -124,7 +125,7 @@ class PairingViewModel(app: Application, link: String? = null) : AndroidViewMode
 
     private fun confirmation(code: PairingCode, fromCamera: Boolean = false) = PairingState.Confirm(
         code,
-        PairingWarnings.of(code, graph.settings.settings.value, graph.hostKeys::pinnedKey),
+        PairingWarnings.of(code, graph.settings.computers.value),
         fromCamera,
     )
 
@@ -158,7 +159,7 @@ class PairingViewModel(app: Application, link: String? = null) : AndroidViewMode
     private fun start(code: PairingCode) {
         _hint.value = null
         _state.value = PairingState.Connecting(code)
-        val before = graph.settings.settings.value
+        val known = graph.settings.computers.value.all.firstOrNull(code::names)?.computerId
         job = viewModelScope.launch {
             val outcome = try {
                 val fingerprint = withContext(Dispatchers.IO) { PhoneKey.get(getApplication()).fingerprint }
@@ -170,12 +171,9 @@ class PairingViewModel(app: Application, link: String? = null) : AndroidViewMode
             }
             _state.value = when (outcome) {
                 is PairOutcome.Paired -> {
-                    // Connect with the phone's own key to the computer just saved.
-                    // In the app's scope: leaving this screen, which comes next, mustn't cancel it.
-                    val changed = !before.sameComputer(graph.settings.settings.value)
-                    // Drafts were written to the old computer's conversations.
-                    if (changed && before.isComplete) graph.drafts.clear()
-                    graph.scope.launch { graph.controller.restart(computerChanged = changed) }
+                    // One added connects by itself. One the phone had connects again, with what it now allows,
+                    // in the app's scope: leaving this screen, which comes next, mustn't cancel it.
+                    known?.let(graph.computers::byId)?.let { link -> graph.scope.launch { link.controller.restart(computerChanged = false) } }
                     PairingState.Paired(code)
                 }
                 PairOutcome.Declined -> PairingState.Declined(code)

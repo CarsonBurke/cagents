@@ -12,14 +12,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
+import dev.cagents.mobile.android.ui.AppViewModel
 import dev.cagents.mobile.android.ui.CagentsApp
 import dev.cagents.mobile.android.ui.CagentsTheme
 import dev.cagents.mobile.android.ui.EscapeKey
-import dev.cagents.mobile.android.ui.MainViewModel
 import dev.cagents.mobile.pairing.PairingCode
 
 class MainActivity : ComponentActivity() {
-    private val vm: MainViewModel by viewModels()
+    private val app: AppViewModel by viewModels()
     private val escape = EscapeKey()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -38,7 +38,7 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             CagentsTheme {
-                CagentsApp(lock, vm, escape)
+                CagentsApp(lock, app, escape)
             }
         }
     }
@@ -68,6 +68,6 @@ class MainActivity : ComponentActivity() {
         // Reopened from Recents, the activity gets the link it was first opened with again.
         if (intent == null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         val link = intent.takeIf { it.action == Intent.ACTION_VIEW }?.dataString ?: return
-        if (link.startsWith("${PairingCode.SCHEME}:", ignoreCase = true)) vm.openPairingLink(link)
+        if (link.startsWith("${PairingCode.SCHEME}:", ignoreCase = true)) app.openPairingLink(link)
     }
 }

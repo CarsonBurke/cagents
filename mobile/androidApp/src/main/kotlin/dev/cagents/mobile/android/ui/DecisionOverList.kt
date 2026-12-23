@@ -60,9 +60,10 @@ internal fun DecisionOverList(vm: MainViewModel, session: String, snackbar: Snac
         onDispose { vm.closeConversation(session) }
     }
     val view by remember(session) {
-        combine(vm.remote, vm.settings) { remote, settings -> ConversationView.of(remote, settings, session) }.distinctUntilChanged()
-    }.collectAsStateWithLifecycle(remember(session) { ConversationView.of(vm.remote.value, vm.settings.value, session) })
+        combine(vm.remote, vm.name) { remote, computer -> ConversationView.of(remote, computer, session) }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(remember(session) { ConversationView.of(vm.remote.value, vm.name.value, session) })
     val conversation = view.conversation?.takeIf { it.loaded }
+    val among by vm.among.collectAsStateWithLifecycle()
     val decisions = rememberDecisionSheetState(session, request = view.leadingRequest)
     val requests = conversation?.state?.requests.orEmpty()
     LaunchedEffect(requests.map { it.id }, view.leadingRequest) { decisions.keepInFront(requests, view.leadingRequest) }
@@ -137,7 +138,7 @@ internal fun DecisionOverList(vm: MainViewModel, session: String, snackbar: Snac
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            conversation.state.title ?: view.listedName?.text ?: "Conversation",
+                            listOfNotNull(conversation.state.title ?: view.listedName?.text ?: "Conversation", among?.let { "on $it" }).joinToString(" · "),
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,

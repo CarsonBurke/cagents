@@ -74,9 +74,11 @@ class AnswerWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                 // It closed just then, as in the background.
             }
         }
+        // The computer the answer was written for, whatever is saved meanwhile.
+        val settings = link.settings.value
         val transport = SshBridgeTransport(
             phoneKey = { PhoneKey.get(applicationContext) },
-            settings = { link.settings.value },
+            settings = { settings },
             hostKeys = applicationContext.graph.hostKeys,
         )
         giveAnswer(transport, answer, ControllerConfig().clientName, BuildConfig.VERSION_NAME)

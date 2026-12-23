@@ -168,12 +168,6 @@ class Navigator(
         current.value = destination
     }
 
-    /** Opens [place], where an agent was just started on [computer], from Projects, which is about to show that computer. */
-    fun openStarted(computer: String, place: String) {
-        removeAll { it is ComputerKey && it !is ComputerRoute && it.computer != computer && it in stacks.getValue(Destination.Projects) }
-        openChannel(computer, place)
-    }
-
     fun push(key: NavKey) {
         stacks.getValue(destination).add(key)
     }

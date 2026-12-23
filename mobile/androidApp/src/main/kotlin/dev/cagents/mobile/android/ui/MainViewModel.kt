@@ -108,6 +108,10 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     val name: StateFlow<String> = graph.settings.computers.map { it.names[id] }.filterNotNull().distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, graph.settings.computers.value.names[id] ?: on.name)
 
+    /** [name] while the phone has other computers too, for screens to say which this is; null when there is no other to mistake it for. */
+    val among: StateFlow<String?> = combine(name, graph.settings.computers) { name, computers -> name.takeIf { computers.all.size > 1 } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, name.value.takeIf { graph.settings.computers.value.all.size > 1 })
+
     /** [tree], the problems the person cleared in Attention, which its marks leave out, and what each agent is doing. */
     internal data class Agents(val tree: AgentsTree, val computerChanges: Int, val dismissed: Set<String>, val states: AgentStates)
 
@@ -918,7 +922,9 @@ internal data class Answering(val session: String, val token: String) {
 private val ConnectionState.failing: Boolean get() = when (this) {
     is ConnectionState.Connecting -> lastFailure != null
     is ConnectionState.Retrying, is ConnectionState.NeedsAction, ConnectionState.Unresponsive -> true
-    ConnectionState.Connected, ConnectionState.Offline -> false
+    // The phone is what is offline, but so nothing it asked can be answered.
+    ConnectionState.Offline -> true
+    ConnectionState.Connected -> false
 }
 
 /** How long a computer fails to answer before Attention sets it apart. */

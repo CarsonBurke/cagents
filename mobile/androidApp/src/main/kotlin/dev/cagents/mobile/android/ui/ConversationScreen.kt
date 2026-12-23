@@ -67,7 +67,6 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.Decision
@@ -77,7 +76,6 @@ import dev.cagents.mobile.client.TimelineRow
 import dev.cagents.mobile.client.conversationTimeline
 import dev.cagents.mobile.client.transcriptRows
 import dev.cagents.mobile.client.RemoteState
-import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendQueueNowLabel
 import dev.cagents.mobile.protocol.ConversationState
@@ -115,9 +113,9 @@ fun ConversationScreen(
     // Only what this screen shows, so the session list and other
     // conversations changing don't recompose it.
     val view by remember(session) {
-        combine(vm.remote, vm.settings) { remote, settings -> ConversationView.of(remote, settings, session) }
+        combine(vm.remote, vm.name) { remote, computer -> ConversationView.of(remote, computer, session) }
             .distinctUntilChanged()
-    }.collectAsStateWithLifecycle(remember(session) { ConversationView.of(vm.remote.value, vm.settings.value, session) })
+    }.collectAsStateWithLifecycle(remember(session) { ConversationView.of(vm.remote.value, vm.name.value, session) })
     val conversation = view.conversation
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     // A tab beside the one showing, as while swiping between them, isn't read.
@@ -290,11 +288,11 @@ internal data class ConversationView(
         if (ownTitle == null && listedName != null) listedName.besideIt(providerLabel) else providerLabel
 
     companion object {
-        fun of(remote: RemoteState, settings: ConnectionSettings, session: String): ConversationView {
+        fun of(remote: RemoteState, computer: String, session: String): ConversationView {
             val listed = remote.sessions?.firstOrNull { it.id == session }
             return ConversationView(
                 remote.conversations[session], listed?.let(::sessionName), listed?.providerLabel, listed?.directory,
-                remote.connection, Capabilities.of(remote, settings), remote.live, remote.lastHeard,
+                remote.connection, Capabilities.of(remote, computer), remote.live, remote.lastHeard,
                 leadingRequest = listed?.request?.id,
                 provider = listed?.provider,
                 limit = listed?.limit,
@@ -332,10 +330,10 @@ internal data class Capabilities(
     fun withoutHints(): Capabilities = copy(missing = emptySet())
 
     companion object {
-        fun of(remote: RemoteState, settings: ConnectionSettings): Capabilities = Capabilities(
+        fun of(remote: RemoteState, computer: String): Capabilities = Capabilities(
             served = Feature.entries.filterTo(mutableSetOf(), remote::supports),
             missing = Feature.entries.filterTo(mutableSetOf(), remote::lacks),
-            computer = computerName(settings.name, remote.welcome?.host, settings.host),
+            computer = computer,
         )
     }
 }

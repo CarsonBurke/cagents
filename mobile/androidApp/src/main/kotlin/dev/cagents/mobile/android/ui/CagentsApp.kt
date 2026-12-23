@@ -167,7 +167,7 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
                         onOpenSession = { openSession(vm, it) },
                         onOpenStarted = { computer, place ->
                             app.show(computer)
-                            navigator.openStarted(computer, place)
+                            navigator.openChannel(computer, place)
                         },
                         searchAsked = searchAsked,
                         onSearching = { searchAsked = false },

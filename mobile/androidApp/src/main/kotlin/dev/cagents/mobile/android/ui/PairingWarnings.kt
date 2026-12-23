@@ -1,33 +1,33 @@
 package dev.cagents.mobile.android.ui
 
-import dev.cagents.mobile.android.data.ConnectionSettings
+import dev.cagents.mobile.android.data.Computers
 import dev.cagents.mobile.android.ssh.HostKeyStore
-import dev.cagents.mobile.android.ssh.PinnedKey
 import dev.cagents.mobile.android.ssh.names
 import dev.cagents.mobile.pairing.PairingCode
 
 /**
- * What to tell the person before pairing with a code: whether it [replaces]
- * the computer this phone uses now (its name), and which of the code's
- * addresses this phone [conflicts] with, trusting another key there.
+ * What to tell the person before pairing with a code, by the names of the
+ * computers this phone has: whether it is one of them, [known], paired
+ * again, or another, but [alike] one in its name or an address.
  */
-data class PairingWarnings(val replaces: String?, val conflicts: List<String>) {
-    val any: Boolean get() = replaces != null || conflicts.isNotEmpty()
+data class PairingWarnings(val known: String?, val alike: String?) {
+    /** Whether the person should confirm a code they pointed the camera at. */
+    val any: Boolean get() = alike != null
 
     companion object {
         /**
-         * A code [names] the computer it is for by its Ed25519 key, so only
-         * an Ed25519 pin conflicts with it: one of another type, trusted on
-         * first use, may be the same computer's other key.
+         * A code [names] the computer it is for by its host key, so another
+         * with the same name or address is another computer: the same one
+         * reinstalled, one on another network, or one posing as it.
          */
-        fun of(code: PairingCode, current: ConnectionSettings, pinned: (hostKeyId: String) -> PinnedKey?): PairingWarnings {
-            val atCodePort = current.copy(port = code.port)
-            val conflicts = code.hosts.filter { host ->
-                val pin = pinned(atCodePort.hostKeyId(host))
-                pin != null && (pin.type == null || pin.type == HostKeyStore.ED25519) && pin.fingerprint != code.hostKey
-            }
-            val replaces = current.label.takeIf { current.isComplete && !code.names(current) }
-            return PairingWarnings(replaces, conflicts)
+        fun of(code: PairingCode, computers: Computers): PairingWarnings {
+            computers.all.firstOrNull(code::names)?.let { return PairingWarnings(known = computers.names[it.computerId], alike = null) }
+            fun String.plain() = trim().lowercase()
+            val addresses = code.hosts.mapTo(HashSet()) { it.plain() }
+            // Another account on the same computer is no stranger.
+            val others = computers.all.filter { it.hostKeys[HostKeyStore.ED25519] != code.hostKey }
+            val alike = others.firstOrNull { it.label.plain() == code.name.plain() } ?: others.firstOrNull { one -> one.hosts.any { it.plain() in addresses } }
+            return PairingWarnings(known = null, alike = alike?.let { computers.names[it.computerId] })
         }
     }
 }

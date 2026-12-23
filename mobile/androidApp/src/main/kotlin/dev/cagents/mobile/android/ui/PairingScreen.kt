@@ -123,7 +123,7 @@ fun PairingScreen(
         ) {
             when (val s = state) {
                 PairingState.Scanning -> Scanning(hint, cameraAsk, onScanned = vm::scanned, onPaste = paste, onManual = onManual)
-                is PairingState.Confirm -> Confirm(s.code, s.warnings.replaces, s.warnings.conflicts, s.fromCamera, onPair = vm::confirm, onCancel = vm::scanAgain)
+                is PairingState.Confirm -> Confirm(s.code, s.warnings, s.fromCamera, onPair = vm::confirm, onCancel = vm::scanAgain)
                 is PairingState.Connecting -> Progress("Connecting to ${s.code.name}…") {
                     OutlinedButton(onClick = vm::scanAgain) { Text("Cancel") }
                 }
@@ -273,8 +273,7 @@ private fun Scanning(hint: String?, cameraAsk: CameraAsk, onScanned: (String?) -
 @Composable
 private fun Confirm(
     code: PairingCode,
-    replaces: String?,
-    conflicts: List<String>,
+    warnings: PairingWarnings,
     fromCamera: Boolean,
     onPair: () -> Unit,
     onCancel: () -> Unit,
@@ -287,22 +286,18 @@ private fun Confirm(
         style = MaterialTheme.typography.bodyMedium,
         textAlign = TextAlign.Center,
     )
-    if (replaces != null) {
+    warnings.known?.let {
         Text(
-            if (replaces.equals(code.name, ignoreCase = true)) {
-                "It isn't the $replaces this phone connects to now, and replaces it."
-            } else {
-                "It replaces $replaces as the computer this phone connects to."
-            },
+            "This phone already has $it. Pairing again updates it and keeps what this phone holds for it.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
     }
-    if (conflicts.isNotEmpty()) {
+    warnings.alike?.let {
         Text(
-            "This phone trusts a different computer at ${conflicts.joinToString(", ")}. " +
-                "Pair only if you reinstalled that computer or its SSH server.",
+            "This isn’t the $it this phone already has: its identity is different. It is added as another computer. " +
+                "If you reinstalled $it, remove the old one in Settings afterwards.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.error,
             textAlign = TextAlign.Center,
