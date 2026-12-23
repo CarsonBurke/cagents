@@ -215,7 +215,8 @@ fun ProjectsScreen(
                 contentPadding = PaddingValues(bottom = padding.calculateBottomPadding() + if (link.canStartChat && words.isEmpty()) NewChatRoom else 16.dp),
                 modifier = Modifier.fillMaxWidth().weight(1f),
             ) {
-                if (finding.active || found.counts.isNotEmpty()) {
+                // A chosen state stays to be let go of, though nothing is in it.
+                if (state != null || found.counts.isNotEmpty()) {
                     item(key = "states", contentType = "states") {
                         StateChips(found.counts, state) { finding.look(finding.query, it, list) }
                     }
