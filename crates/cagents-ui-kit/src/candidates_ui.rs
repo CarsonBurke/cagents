@@ -102,10 +102,11 @@ impl Seen {
 }
 
 /// What keeps an agent from finishing its work, other than a question for the
-/// person, in the words its chat and the sidebar say it in.
+/// person.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Halt {
-    /// Its account has no usage left: "Out of usage until 17:00".
+    /// Its account has no usage left, as [`crate::agents_ui::out_of_usage`]
+    /// says it.
     OutOfUsage(String),
     /// It stopped before it was done, and nobody asked it to.
     Stopped(crate::chat::unfinished::Fact),
@@ -604,12 +605,11 @@ impl State {
         self.halts = halts;
     }
 
-    /// What keeps the agent on `row` from finishing, and its chat: one of
-    /// those in its worktree, or the one that filed it, which the board no
-    /// longer lists once it exits. Nothing while an agent there goes on, or
-    /// waits for the person: the row says that instead.
-    fn halt(&self, row: &Row) -> Option<(TerminalId, &Halt)> {
-        let halt = |chat: TerminalId| Some((chat, self.halts.get(&chat)?));
+    /// What keeps the agents on `row` from finishing, by their chats: those in
+    /// its worktree, and the one that filed it, which the board no longer
+    /// lists once it exits. Nothing while an agent there goes on, or waits
+    /// for the person: the row says that instead.
+    fn halts(&self, row: &Row) -> HashMap<TerminalId, &Halt> {
         let agents = row
             .item
             .and_then(|item| self.board.as_ref()?.items.get(item))
@@ -631,7 +631,7 @@ impl State {
                 }
         };
         if agents.clone().any(goes_on) {
-            return None;
+            return HashMap::new();
         }
         let filed_by = row
             .filed
@@ -641,21 +641,34 @@ impl State {
         agents
             .map(|session| session.id)
             .chain(filed_by)
-            .filter_map(halt)
-            .max_by_key(|(_, halt)| match halt {
-                Halt::OutOfUsage(_) => (false, None),
-                Halt::Stopped(fact) => (true, fact.at_ms),
+            .filter_map(|chat| Some((chat, self.halts.get(&chat)?)))
+            .collect()
+    }
+
+    /// The one of [`Self::halts`] that `row` tells of: the latest to stop,
+    /// and a usage limit only where none did.
+    fn halt(&self, row: &Row) -> Option<(TerminalId, &Halt)> {
+        self.halts(row)
+            .into_iter()
+            .max_by_key(|(chat, halt)| match halt {
+                Halt::OutOfUsage(_) => (false, None, *chat),
+                Halt::Stopped(fact) => (true, fact.at_ms, *chat),
             })
     }
 
-    /// The chats of the selected rows whose agents stopped.
-    fn selected_stopped(&self) -> Vec<TerminalId> {
+    /// Every chat that stopped on each selected row that has one, so that a
+    /// row marked as done doesn't go on to tell of another.
+    fn selected_stopped(&self) -> Vec<Vec<TerminalId>> {
         self.selected_rows()
             .into_iter()
-            .filter_map(|row| match self.halt(row)? {
-                (chat, Halt::Stopped(_)) => Some(chat),
-                (_, Halt::OutOfUsage(_)) => None,
+            .map(|row| {
+                self.halts(row)
+                    .into_iter()
+                    .filter(|(_, halt)| matches!(halt, Halt::Stopped(_)))
+                    .map(|(chat, _)| chat)
+                    .collect::<Vec<_>>()
             })
+            .filter(|stopped| !stopped.is_empty())
             .collect()
     }
 
@@ -946,7 +959,7 @@ impl State {
             }
             Action::OpenChat(chat) => vec![Effect::OpenChat(chat)],
             Action::SettleSelected => {
-                let stopped = self.selected_stopped();
+                let stopped = self.selected_stopped().concat();
                 if stopped.is_empty() {
                     return Vec::new();
                 }

@@ -757,6 +757,17 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
         &[(session(1), cut_off(None)), (session(2), limit.clone())],
     );
     assert!(row_name(&both).contains(", Cut off. "));
+    item.sessions = vec![agent(2, ActivityState::Idle)];
+    let mut two = state(
+        &item,
+        &[(session(1), cut_off(None)), (session(2), cut_off(None))],
+    );
+    two.update(Action::SelectAll);
+    let Some(Effect::Settle(mut settled)) = two.update(Action::SettleSelected).pop() else {
+        panic!("both stopped");
+    };
+    settled.sort();
+    assert_eq!(settled, [session(1), session(2)]);
     item.sessions = vec![agent(2, ActivityState::Approval)];
     let asking = row_name(&state(&item, &[(session(2), limit.clone())]));
     assert!(asking.contains("Waiting for your permission"), "{asking}");
