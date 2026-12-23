@@ -15377,7 +15377,7 @@ fn fold_label_ink(font_size: f32, line_height: f32) -> (f32, (usize, usize)) {
     let element = diff_fold_row(
         card,
         &runtime,
-        model: Arc::new(model),
+        model,
         DiffFold {
             fold,
             hidden: rows,
