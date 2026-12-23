@@ -4841,6 +4841,16 @@ main:has(> .closing:last-child) + .footer {
   overflow-wrap: anywhere;
 }
 
+.table-scroll td .chord {
+  overflow-wrap: normal;
+}
+
+@media (max-width: 30rem) {
+  .table-scroll :is(th, td) {
+    padding-inline: 0.625rem;
+  }
+}
+
 .table-scroll td .nowrap {
   white-space: normal;
 }
@@ -5039,6 +5049,13 @@ main:has(> .closing:last-child) + .footer {
   padding: 0.4375rem 0;
   color: var(--link);
   line-height: 1.4;
+}
+
+/* A finger's width apart on touch screens. */
+@media (hover: none) {
+  .docs-task-group a {
+    padding-block: 0.625rem;
+  }
 }
 
 .docs-task-group a:hover {

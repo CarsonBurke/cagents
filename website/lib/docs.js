@@ -408,10 +408,12 @@ markdown.renderer.rules.table_close = (tokens, index, options, env) => {
   env.table = false;
   return `</table></div>\n`;
 };
-// In a table, a setting's name may wrap after an underscore or a dot, so
-// its column needn't be as wide as the longest name.
+// In a table, a setting's name may wrap after an underscore or a dot, and a
+// shortcut after a plus, so the column needn't be as wide as the longest.
+const CHORD = /^(?:Ctrl|Cmd|Alt|Option|Shift|F\d+)(?:\+|$)/;
 markdown.renderer.rules.code_inline = (tokens, index, options, env) => {
   const text = escapeHtml(tokens[index].content);
+  if (env.table && CHORD.test(text)) return `<code class="chord">${text.replace(/\+(?=.)/g, "+<wbr>")}</code>`;
   return `<code>${env.table ? text.replace(/([_./])(?=\w)/g, "$1<wbr>") : text}</code>`;
 };
 markdown.renderer.rules.heading_open = (tokens, index) => {

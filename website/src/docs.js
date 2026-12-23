@@ -130,6 +130,12 @@ if (search) {
       show("", "");
     }
   });
+  // A result on this page scrolls to its section, out from under the list.
+  list.addEventListener("click", (event) => {
+    if (!event.target.closest("a")) return;
+    list.hidden = true;
+    input.blur();
+  });
   // Results close when focus or a click leaves the search.
   search.addEventListener("focusout", (event) => {
     if (!search.contains(event.relatedTarget)) list.hidden = true;
