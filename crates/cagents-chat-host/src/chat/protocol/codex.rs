@@ -1682,7 +1682,7 @@ fn stopped_marker(turn: &str) -> Item {
 fn turn_detail(status: &Value) -> String {
     match status.as_str() {
         Some("interrupted") => chat::TURN_INTERRUPTED.into(),
-        Some("failed") => "Turn failed".into(),
+        Some("failed") => chat::TURN_FAILED.into(),
         _ => String::new(),
     }
 }

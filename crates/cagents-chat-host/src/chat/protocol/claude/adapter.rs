@@ -123,8 +123,9 @@ impl Adapter for Claude {
         self.controls
             .retain(|_, request| interrupt_generation(request) != Some(generation));
         // A named abort can arrive in a success envelope. The turn ended
-        // early, but only the matching reply can attribute that to Stop.
-        ended.outcome = crate::notifications::Kind::Failed;
+        // early, but only the matching reply can attribute that to Stop, and
+        // the reader asked for one, so it is no failure to try again either.
+        ended.outcome = crate::notifications::Kind::Interrupted;
         let reason = "Claude ended the turn before confirming Stop";
         ended.abort_diagnostic = Some(match ended.abort_diagnostic.take() {
             Some(detail) => format!("{reason}. {detail}"),
