@@ -923,8 +923,10 @@ share prepared document storage; long Notice previews preserve the existing
 three-line policy. Ready values must match the current canonical item before
 installation, and rejected or evicted payloads use the existing reclaimer.
 
-Find Next/Previous retains its existing matching-turn/item counts and temporary
-disclosure ownership. Raw group discovery, provider-aware disclosure plans,
+Find counts matching messages and steps in the whole conversation. The daemon
+searches its cache beyond the loaded window on its own read-only connection,
+one bounded answer (8 MiB, 50 ms or 512 matches) per request, and keeps no state
+between them. In the window, raw group discovery, provider-aware disclosure plans,
 rendered-block lookup and lazy visible Flow highlights share one try-admitted
 worker. A fixed aggregate small-input path handles tiny searches synchronously.
 Unicode query folding and its matcher table are shared across phases. Large

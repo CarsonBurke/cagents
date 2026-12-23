@@ -4650,6 +4650,117 @@ fn publish_live_history(app: &mut Cagents, target: Target, handle: &ClientHandle
     });
 }
 
+/// Has the daemon find one match, a hundred items before the loaded part.
+pub(super) fn found_before_the_window(app: &mut Cagents, target: Target) -> Task<Message> {
+    use chat::find::{Earlier, Found, Match, Place, Start};
+
+    let runtime = app.chat_runtime(target).unwrap();
+    let epoch = find_navigation::query_epoch_for_test(runtime);
+    let ask = find_navigation::whole::Ask {
+        from: Start::Newest,
+        retry: false,
+        after: Duration::ZERO,
+    };
+    let found = Found {
+        matches: vec![Match {
+            item: "old-100".into(),
+            index: 100,
+            hidden: None,
+        }],
+        start: 328,
+        end: 0,
+        next: Place {
+            item: 0,
+            inside: None,
+        },
+        known: None,
+        newest: None,
+        since: None,
+        done: true,
+        earlier: Earlier::None,
+    };
+    app.handle_chat_ui(Action::FindWhole(target, epoch, ask, Some(Ok(Some(found)))))
+}
+
+#[test]
+fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "needle".into(),
+    ));
+    assert_eq!(chat_runtime(&app, card).find_count(), "No matches");
+
+    drop(found_before_the_window(&mut app, target));
+    assert_eq!(chat_runtime(&app, card).find_count(), "1 match");
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::Seek { index: 100 }));
+    assert_eq!(runtime.find_count(), "1 of 1");
+    assert_eq!(
+        runtime.snapshot.history.before, 200,
+        "what they read stays until the match is loaded"
+    );
+    // Stepping again on the way asks for nothing more.
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    settle(&mut app, card, Ok(()));
+    assert!(chat_runtime(&app, card).commands.is_idle());
+
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history.before = 36;
+        snapshot.history.after = 164;
+        snapshot.items = (36..164)
+            .map(|index| {
+                presentation_text(
+                    &format!("old-{index}"),
+                    if index == 100 { "a needle" } else { "hay" },
+                )
+            })
+            .collect();
+    });
+    drop(find_navigation::settle_current_find_for_test(
+        &mut app, target,
+    ));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.find_matches.len(), 1);
+    assert_eq!(runtime.find_count(), "1 of 1");
+    assert!(
+        find_navigation::lands_on_for_test(runtime, "old-100"),
+        "the match is gone to once it is loaded"
+    );
+    assert!(runtime.commands.is_idle(), "and asked for only once");
+}
+
+#[test]
+fn closing_find_on_the_way_to_a_match_leaves_the_reader_where_they_are() {
+    for close in [Action::CloseFind as fn(Target) -> Action, |target| {
+        Action::Find(target, String::new())
+    }] {
+        let (mut app, card, target, handle) = history_app();
+        publish_live_history(&mut app, target, &handle);
+        drop(find_navigation::find_for_test(
+            &mut app,
+            target,
+            "needle".into(),
+        ));
+        drop(found_before_the_window(&mut app, target));
+        drop(find_navigation::step_for_test(&mut app, target, true));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.sought, Some(100));
+        assert_eq!(runtime.scroll_memory.landing(), Some(100));
+
+        drop(app.handle_chat_ui(close(target)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.sought, None);
+        assert_eq!(runtime.scroll_memory.landing(), None);
+        assert_eq!(runtime.deferred_page, None);
+        settle(&mut app, card, Ok(()));
+        assert!(chat_runtime(&app, card).commands.is_idle());
+    }
+}
+
 #[test]
 fn a_deferred_hold_uses_the_current_window_after_queued_commands() {
     let (mut app, card, target, handle) = history_app();
@@ -6336,17 +6447,17 @@ fn find_actions_restore_automatic_disclosures_and_keep_explicit_choices() {
         runtime.find_matches.iter().collect::<Vec<_>>(),
         vec!["prompt"]
     );
-    assert!(
-        ["automatic", "manual", "changed"]
-            .iter()
-            .all(|id| runtime.expanded.contains(*id))
+    // The reader is at the end, so the last match opens, and only that one.
+    assert_eq!(
+        runtime.expanded,
+        HashSet::from(["manual".into(), "changed".into()])
     );
     assert_eq!(runtime.opened.get("prompt"), Some(&true));
     assert!(
         runtime.commands.is_idle(),
         "Find must not send provider commands"
     );
-    assert_eq!(output_count(runtime, &renderer, &mut rendered_tree), 3);
+    assert_eq!(output_count(runtime, &renderer, &mut rendered_tree), 2);
     // Explicitly close and reopen one automatic row: its final open choice
     // belongs to the user and survives a new query and search closure.
     drop(app.handle_chat_ui(Action::Toggle(target, "changed".into())));
@@ -10285,11 +10396,10 @@ fn child_find_ownership_follows_window_pruning_and_preserves_manual_choices() {
         "Find ownership must follow the pruned child choice budget"
     );
     assert!(runtime.child_expanded["same-child"].contains(&last_item));
-    // A step drawn as one row opens its tool call for the match.
-    assert!(runtime.child_expanded["same-child"].contains(&last_part));
+    // Only the match the reader is at is open.
+    assert!(!runtime.child_expanded["same-child"].contains(&last_part));
     drop(app.handle_chat_ui(Action::Toggle(target, last_item.clone().into())));
     drop(app.handle_chat_ui(Action::Toggle(target, last_item.clone().into())));
-    drop(app.handle_chat_ui(Action::Toggle(target, last_part.clone().into())));
     drop(app.handle_chat_ui(Action::Toggle(target, last_part.clone().into())));
     drop(app.handle_chat_ui(Action::CloseFind(target)));
     let runtime = chat_runtime(&app, card);
@@ -10350,7 +10460,7 @@ fn selected_child_find_searches_visible_scope_and_preserves_explicit_disclosures
             .collect::<Vec<_>>(),
         vec!["same#opaque-id"]
     );
-    drop(app.handle_chat_ui(Action::FindNext(target, true)));
+    drop(find_navigation::step_for_test(&mut app, target, true));
     assert!(chat_runtime(&app, card).child_expanded["two"].contains("same#opaque-id"));
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("one".into()))));
     let runtime = chat_runtime(&app, card);

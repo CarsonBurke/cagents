@@ -1969,28 +1969,23 @@ impl Cagents {
                     return view::completion_scroll(target, offset);
                 }
             }
-            Action::Find(target, query) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.find_navigation.cancel_all();
-                    runtime.restore_find_disclosures();
-                    runtime.find = Some(query);
-                    runtime.refresh_find();
-                    runtime.find_index = runtime.find_matches.len().saturating_sub(1);
-                }
-                // Just refreshed: stepping must not search the transcript again.
-                return self.chat_find_step(target, true);
-            }
+            Action::Find(target, query) => return self.find_typed(target, query),
             // Pressing the Previous or Next button blurs the search field;
             // the keyboard goes back to it, so Enter keeps stepping through
             // matches instead of reaching the composer and sending the draft.
             Action::FindNext(target, forward) => {
                 return Task::batch([
-                    self.chat_find_next(target, forward),
+                    self.find_step(target, forward),
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
                         .map(cosmic::Action::App),
                 ]);
             }
             Action::FindRetry(target) => return self.retry_find(target),
+            Action::FindTryAgain(target) => return self.try_whole_find_again(target),
+            Action::FindWhole(target, epoch, ask, found) => {
+                return self.find_whole(target, epoch, ask, found);
+            }
+            Action::FindFrom(target, seen) => return self.find_from(target, seen),
             Action::FindAvailable => {
                 let targets: Vec<_> = self
                     .cards
@@ -2053,6 +2048,8 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.keep_find_place();
                     runtime.find_navigation.cancel_all();
+                    runtime.cancel_find_jump();
+                    runtime.find_navigation.whole.clear();
                     runtime.restore_find_disclosures();
                     runtime.find = None;
                     runtime.refresh_failure_previews();

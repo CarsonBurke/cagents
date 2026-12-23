@@ -650,6 +650,15 @@ impl ControlClient {
         self.capabilities.contains(capability)
     }
 
+    /// What this connection and its daemon both understand.
+    #[cfg(any(
+        feature = "ui",
+        all(any(test, feature = "test-support"), feature = "host")
+    ))]
+    pub(crate) fn capabilities(&self) -> crate::terminal_ipc::capabilities::Capabilities {
+        self.capabilities
+    }
+
     /// The stream and proof of a connection that has asked nothing since its
     /// handshake, for a client that goes on in a protocol of its own, as a
     /// native chat does, without connecting and handshaking again.

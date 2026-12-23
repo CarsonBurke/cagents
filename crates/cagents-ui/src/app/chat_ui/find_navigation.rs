@@ -2,6 +2,8 @@
 use super::*;
 use std::sync::Weak;
 
+pub(super) mod whole;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct IntentEpoch(u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +37,7 @@ pub(super) struct State {
     search: Arc<AtomicU64>,
     pending: Option<Pending>,
     raw: RawState,
+    pub(super) whole: whole::Whole,
 }
 impl State {
     #[cfg(test)]
@@ -78,10 +81,12 @@ impl State {
     }
     pub(super) fn cancel(&mut self) {
         self.cancel_navigation();
+        self.whole.stay();
     }
     pub(super) fn cancel_all(&mut self) {
         self.search.fetch_add(1, Ordering::AcqRel);
         self.raw.cancel();
+        self.whole.window_unsearched();
         self.cancel_navigation();
     }
     fn cancel_navigation(&mut self) {
@@ -114,7 +119,9 @@ struct Pending {
     intent: Intent,
     context: Option<String>,
     query: String,
+    /// The group and the item of the match, once there is one.
     key: Option<String>,
+    item: Option<String>,
     sources: Vec<(String, Weak<chat::Item>)>,
     document: Option<DocumentEpoch>,
     hit: Option<Hit>,
@@ -152,6 +159,36 @@ fn items<'a>(runtime: &'a Runtime, key: &str) -> Vec<&'a Arc<chat::Item>> {
         .filter_map(|index| runtime.snapshot.items.get(index))
         .collect()
 }
+/// The items a match's own text is in: all of its parts where it is long,
+/// and the launch whose row holds it where it is an agent's report.
+fn match_items<'a>(runtime: &'a Runtime, key: &str, item: &str) -> Vec<&'a Arc<chat::Item>> {
+    let holder = report_holder(runtime, item);
+    let item = holder.as_deref().unwrap_or(item);
+    let mut items = items(runtime, key);
+    items.retain(|shown| canonical(&shown.id) == item);
+    items
+}
+/// An item's own ID, whether or not it is drawn in parts.
+fn canonical(id: &str) -> &str {
+    chat::TranscriptPart::parse(id).map_or(id, |part| part.item)
+}
+/// The launch whose row holds the report `item`.
+fn report_holder(runtime: &Runtime, item: &str) -> Option<String> {
+    if runtime.selected_subagent.is_some() {
+        return None;
+    }
+    runtime
+        .reports
+        .iter()
+        .find(|(_, (_, report))| {
+            runtime
+                .snapshot
+                .items
+                .get(*report)
+                .is_some_and(|report| canonical(&report.id) == item)
+        })
+        .map(|(launch, _)| canonical(launch).to_owned())
+}
 fn sources_match(runtime: &Runtime, pending: &Pending) -> bool {
     pending.sources.iter().all(|(id, source)| {
         runtime
@@ -173,8 +210,9 @@ impl Cagents {
     pub(super) fn begin_find_navigation(
         &mut self,
         target: Target,
-        key: Option<String>,
+        found: Option<(String, String)>,
     ) -> Task<Message> {
+        let (key, item) = found.unzip();
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
@@ -187,12 +225,16 @@ impl Cagents {
             action(Action::FindExpired(target, expiry))
         })
         .abortable();
-        let anchor = key.as_ref().map(|key| runtime.find_plan_anchor(key));
+        let anchor = key
+            .as_ref()
+            .zip(item.as_ref())
+            .map(|(key, item)| runtime.find_plan_anchor(key, item));
         runtime.find_navigation.pending = Some(Pending {
             intent: intent.clone(),
             context: runtime.selected_subagent.clone(),
             query: runtime.find.clone().unwrap_or_default(),
             key,
+            item,
             sources: Vec::new(),
             document: None,
             hit: None,
@@ -236,42 +278,16 @@ impl Cagents {
             || runtime.selected_subagent != pending.context
             || runtime.find.as_ref() != Some(&pending.query)
         {
-            runtime.find_navigation.cancel();
+            runtime.find_navigation.cancel_navigation();
             return Task::none();
         }
-        if pending
-            .key
-            .as_ref()
-            .is_some_and(|key| !runtime.find_matches.contains(key))
-        {
-            pending.key = None;
-            pending.hit = None;
-            pending.document = None;
-        }
-        let Some(key) = &pending.key else {
-            if runtime.find_matches.is_empty() {
-                runtime.find_navigation.pending = Some(pending);
-                return Task::none();
-            }
-            runtime.find_index = (runtime.find_index + 1) % runtime.find_matches.len();
-            let key = runtime.find_matches[runtime.find_index].clone();
-            runtime.apply_find_plan(&key);
-            let anchor = runtime.find_plan_anchor(&key);
-            pending.key = Some(key);
-            if pending.passes >= 16 {
-                runtime.find_navigation.cancel_navigation();
-                return Task::none();
-            }
-            pending.passes += 1;
+        let Some((key, item)) = pending.key.as_ref().zip(pending.item.as_ref()) else {
             runtime.find_navigation.pending = Some(pending);
-            return Task::batch([
-                scroll::find_anchor(target, anchor, intent.clone()).map(cosmic::Action::App),
-                later(target, intent, false),
-            ]);
+            return Task::none();
         };
-        let current = items(runtime, key);
+        let current = match_items(runtime, key, item);
         if current.is_empty() {
-            runtime.find_navigation.cancel();
+            runtime.find_navigation.cancel_navigation();
             return Task::none();
         }
         if pending.sources.is_empty() || !sources_match(runtime, &pending) {
@@ -401,8 +417,10 @@ impl Cagents {
         target: Target,
         geometry_changed: bool,
     ) -> Task<Message> {
-        if let Some(task) = self.start_raw_find(target) {
-            return task;
+        let window = self.start_raw_find(target);
+        let whole = self.follow_whole_find(target);
+        if let Some(window) = window {
+            return Task::batch([window, whole]);
         }
         let intent = self.chat_runtime_mut(target).and_then(|runtime| {
             runtime
@@ -411,13 +429,250 @@ impl Cagents {
                 .as_ref()
                 .map(|pending| pending.intent.clone())
         });
-        intent.map_or_else(Task::none, |intent| {
+        let navigation = intent.map_or_else(Task::none, |intent| {
             if geometry_changed {
                 later(target, intent, true)
             } else {
                 self.resume_find_navigation(target, intent, false)
             }
+        });
+        Task::batch([navigation, whole])
+    }
+    /// Searches for the text just typed, from where the reader is.
+    pub(super) fn find_typed(&mut self, target: Target, query: String) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.find_navigation.cancel_all();
+        runtime.restore_find_disclosures();
+        if query.is_empty() {
+            runtime.cancel_find_jump();
+        }
+        runtime.find = Some(query);
+        runtime.find_navigation.whole.begin();
+        runtime.refresh_find();
+        self.find_wanted(target)
+    }
+    /// Goes to the next match, or the one before.
+    pub(super) fn find_step(&mut self, target: Target, forward: bool) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.refresh_find();
+        runtime.find_navigation.whole.step(forward);
+        self.find_wanted(target)
+    }
+    fn find_wanted(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self
+            .chat_runtime_mut(target)
+            .filter(|runtime| runtime.find.as_ref().is_some_and(|query| !query.is_empty()))
+        else {
+            return Task::none();
+        };
+        let window = if runtime.find_navigation.raw.complete {
+            Task::none()
+        } else {
+            self.begin_find_navigation(target, None)
+        };
+        Task::batch([
+            window,
+            self.read_find_origin(target),
+            self.follow_whole_find(target),
+        ])
+    }
+    /// Asks for what is still to be searched beyond the loaded window, and
+    /// goes to the match the reader wants once it is known.
+    fn follow_whole_find(&mut self, target: Target) -> Task<Message> {
+        let ask = self.ask_whole_find(target);
+        let go = self.go_to_match(target);
+        Task::batch([ask, go])
+    }
+    fn ask_whole_find(&mut self, target: Target) -> Task<Message> {
+        use whole::Loaded;
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        let Some(query) = runtime.find.clone().filter(|query| !query.is_empty()) else {
+            return Task::none();
+        };
+        if !runtime.visible.load(Ordering::Relaxed) {
+            return Task::none();
+        }
+        let handle = runtime
+            .reader()
+            .filter(|handle| handle.is_connected())
+            .cloned();
+        let loaded = if runtime.selected_subagent.is_some() {
+            Some(Loaded::Whole)
+        } else if query.len() > chat::find::QUERY_LIMIT {
+            Some(Loaded::Failed)
+        } else {
+            match &handle {
+                None => Some(Loaded::Unconnected),
+                Some(handle) if !handle.finds() => Some(Loaded::Older),
+                Some(_) => None,
+            }
+        };
+        let search = runtime.find_navigation.search.clone();
+        let epoch = search.load(Ordering::Acquire);
+        let generation = runtime.snapshot.generation;
+        if loaded.is_none() && runtime.find_navigation.whole.begins(epoch) {
+            let (_, places) = find_places(runtime);
+            runtime.find_navigation.whole.know(&places);
+        }
+        let Some(ask) =
+            runtime
+                .find_navigation
+                .whole
+                .ask(epoch, generation, loaded, Instant::now())
+        else {
+            return Task::none();
+        };
+        let Some(handle) = handle else {
+            return Task::none();
+        };
+        let request = chat::find::Request {
+            chat: handle.id(),
+            query,
+            from: ask.from,
+            directory: runtime
+                .session
+                .launch
+                .recipe
+                .working_directory
+                .to_string_lossy()
+                .into_owned(),
+            home: crate::ui_controls::home_folder().map(|home| home.to_string_lossy().into_owned()),
+            retry: ask.retry,
+            known: runtime.find_navigation.whole.known().map(str::to_owned),
+        };
+        cosmic::task::future(async move {
+            if !ask.after.is_zero() {
+                tokio::time::sleep(ask.after).await;
+            }
+            let found = if search.load(Ordering::Acquire) == epoch {
+                Some(
+                    tokio::task::spawn_blocking(move || handle.find(&request))
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string())),
+                )
+            } else {
+                None
+            };
+            action(Action::FindWhole(target, epoch, ask, found))
         })
+    }
+    pub(super) fn find_whole(
+        &mut self,
+        target: Target,
+        epoch: u64,
+        ask: whole::Ask,
+        found: Option<Result<Option<chat::find::Found>, String>>,
+    ) -> Task<Message> {
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            let current = runtime.find_navigation.search.load(Ordering::Acquire);
+            if let Some(Err(error)) = &found {
+                tracing::warn!(%error, chat = %runtime.session.id, "a conversation could not be searched");
+            }
+            runtime
+                .find_navigation
+                .whole
+                .answer(epoch, current, ask, found, Instant::now());
+            // Where the answer started it over, the window's matches are as
+            // they were.
+            if runtime.find_navigation.raw.complete
+                && !runtime.find_navigation.whole.window_searched()
+            {
+                runtime.take_window_matches();
+            }
+        }
+        self.follow_whole_find(target)
+    }
+    /// Takes where the reader is as where a search starts from.
+    pub(super) fn find_from(
+        &mut self,
+        target: Target,
+        seen: Option<(String, String)>,
+    ) -> Task<Message> {
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            let (_, places) = find_places(runtime);
+            let behind = runtime.find_navigation.whole.align(&places);
+            let place = |item: &str| Some(*places.get(canonical(item))? + behind);
+            let seen = seen.and_then(|(first, last)| Some((place(&first)?, place(&last)?)));
+            runtime.find_navigation.whole.set_origin(seen);
+        }
+        self.follow_whole_find(target)
+    }
+    /// Reads where the reader is, unless this search already knows.
+    fn read_find_origin(&mut self, target: Target) -> Task<Message> {
+        self.chat_runtime_mut(target)
+            .filter(|runtime| runtime.find_navigation.whole.needs_origin())
+            .map_or_else(Task::none, |runtime| {
+                let rows = raw_items(runtime)
+                    .iter()
+                    .map(|item| (scroll::item_id(&item.id), item.id.clone()))
+                    .collect();
+                scroll::items_on_screen(target, rows)
+                    .map(move |seen| cosmic::Action::App(action(Action::FindFrom(target, seen))))
+            })
+    }
+    /// Goes to the match the reader wants, bringing the window to it first
+    /// where it is not loaded. What they see stays until it is.
+    fn go_to_match(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        let whole = &mut runtime.find_navigation.whole;
+        let Some(at) = whole.go().or_else(|| whole.arriving()) else {
+            return Task::none();
+        };
+        let Some(item) = whole.hit(at).map(|hit| hit.item.clone()) else {
+            whole.arrived();
+            return Task::none();
+        };
+        let key = group_of(runtime, &item);
+        if let Some(key) = &key
+            && !runtime.find_navigation.raw.complete
+            && !runtime.find_navigation.whole.searched_window_holds(at)
+            && runtime.current_plans(key, &item).0.is_empty()
+        {
+            // The window has just come here, and its search says what to open.
+            runtime.find_navigation.whole.await_window(at);
+            return Task::none();
+        }
+        if let Some(key) = key {
+            runtime.find_navigation.whole.arrived();
+            runtime.find_index = runtime.find_matches.get_index_of(&key).unwrap_or_default();
+            runtime.restore_find_disclosures();
+            runtime.apply_find_plan(&key, &item);
+            return self.begin_find_navigation(target, Some((key, item)));
+        }
+        // One without a match drives the search of the window.
+        if runtime
+            .find_navigation
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.key.is_some())
+        {
+            runtime.find_navigation.cancel_navigation();
+        }
+        // A page on its way can move every place, so the window is asked for
+        // once it has arrived.
+        if !runtime.commands.is_idle()
+            || runtime.queued.is_some()
+            || !runtime.can_page()
+            || runtime.snapshot.history_loading
+            || runtime.sought == Some(at)
+            || find_places(runtime).0.items.contains(&at)
+        {
+            runtime.find_navigation.whole.await_window(at);
+            return Task::none();
+        }
+        if !runtime.find_navigation.whole.arrive(at) {
+            return Task::none();
+        }
+        runtime.scroll_memory.cancel_history_wheel();
+        self.seek_history(target, at, Some(crate::interaction::OVERFLOW_FADE))
     }
     pub(super) fn find_indexed(
         &mut self,
@@ -445,7 +700,7 @@ impl Cagents {
             return self.resume_current_find(target, true);
         }
         if !intent.current() || !runtime.visible.load(Ordering::Relaxed) {
-            runtime.find_navigation.cancel();
+            runtime.find_navigation.cancel_navigation();
             return Task::none();
         }
         let now = document_epoch(runtime);
@@ -501,7 +756,7 @@ impl Cagents {
             || runtime.selected_subagent != pending.context
             || runtime.find.as_ref() != Some(&pending.query)
         {
-            runtime.find_navigation.cancel();
+            runtime.find_navigation.cancel_navigation();
             return Task::none();
         }
         let now = document_epoch(runtime);
@@ -536,7 +791,7 @@ impl Cagents {
             return Task::none();
         }
         if pending.passes >= 16 {
-            runtime.find_navigation.cancel();
+            runtime.find_navigation.cancel_navigation();
             return Task::none();
         }
         pending.passes += 1;
@@ -569,7 +824,7 @@ impl Cagents {
                 .as_ref()
                 .is_some_and(|pending| pending.intent.epoch == intent.epoch)
         {
-            runtime.find_navigation.cancel();
+            runtime.find_navigation.cancel_navigation();
         }
     }
 }
@@ -698,6 +953,8 @@ struct RawState {
     in_flight: Option<Arc<AtomicBool>>,
     failed: Option<RawFailure>,
     run: u64,
+    /// How many items come before the window being searched.
+    before: u64,
     complete: bool,
     deferred: Option<u64>,
     accepted: Option<RawOutput>,
@@ -723,6 +980,7 @@ struct RawInput {
     // A command's caption names its directory relative to this one. It changes
     // only with the session, whose handle the stamp already holds.
     directory: std::path::PathBuf,
+    home: Option<std::path::PathBuf>,
     // Captured on the UI thread; the scan charges it from a worker.
     metadata: MetadataCapacity,
 }
@@ -736,6 +994,10 @@ struct RawItem {
 #[derive(Clone)]
 struct ItemPlan {
     id: String,
+    /// Whether the item itself holds the text, and the agent's report in its
+    /// row that does.
+    own: bool,
+    report: Option<String>,
     source: Weak<chat::Item>,
     expand: bool,
     parts: Vec<String>,
@@ -972,6 +1234,7 @@ impl Runtime {
             }
             self.find_index = 0;
             self.find_navigation.cancel();
+            self.find_navigation.whole.clear();
             return;
         }
         let mut stamp = raw_stamp(self);
@@ -1000,6 +1263,7 @@ impl Runtime {
             self.find_navigation.search.fetch_add(1, Ordering::AcqRel);
             stamp.query.0 = self.find_navigation.search.load(Ordering::Acquire);
             self.find_navigation.raw.cancel();
+            self.find_navigation.whole.restart();
         }
         self.find_navigation.raw.stamp = Some(stamp);
         self.find_matches = current_groups(self).into();
@@ -1037,34 +1301,79 @@ impl Runtime {
                     });
                 self.find_navigation.raw.accepted = Some(result);
                 self.find_navigation.raw.complete = true;
+                self.take_window_matches();
                 register_highlights(self);
             }
         }
     }
+    /// Counts the matches of the last scan of the window among those of the
+    /// whole conversation.
+    /// Leaves the reader where they are, though the window may already be on
+    /// its way to a match.
+    pub(super) fn cancel_find_jump(&mut self) {
+        let Some(at) = self.find_navigation.whole.place() else {
+            return;
+        };
+        if self.scroll_memory.landing() == Some(at) {
+            self.scroll_memory.cancel_landing();
+        }
+        if self.sought == Some(at) {
+            self.sought = None;
+            self.deferred_page = None;
+        }
+    }
+
+    fn take_window_matches(&mut self) {
+        let Some(accepted) = self.find_navigation.raw.accepted.clone() else {
+            return;
+        };
+        let (window, places) = find_places(self);
+        let mut found: Vec<(u64, String)> = accepted
+            .groups
+            .iter()
+            .flat_map(|(_, plans)| plans.iter())
+            .flat_map(|plan| {
+                let own = plan.own.then(|| canonical(&plan.id));
+                own.into_iter().chain(plan.report.as_deref())
+            })
+            .filter_map(|item| Some((*places.get(item)?, item.to_owned())))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        self.find_navigation.whole.window(window, places, found);
+    }
+
     // The raw worker has already matched these exact immutable sources. Use
     // its plans to choose the typed diagnostic's actual mounted anchor.
-    fn find_plan_anchor(&mut self, key: &str) -> iced::advanced::widget::Id {
-        let plans = self
-            .find_navigation
-            .raw
-            .accepted
-            .as_ref()
-            .and_then(|result| result.groups.iter().find(|(group, _)| group == key))
-            .map(|(_, plans)| plans.clone())
-            .unwrap_or_default();
+    fn find_plan_anchor(&mut self, key: &str, item: &str) -> [iced::advanced::widget::Id; 2] {
+        let group = self.find_anchor(key);
+        let (plans, _) = self.current_plans(key, item);
         for plan in plans.iter() {
             if self.find_plan_item(plan).is_none() {
                 continue;
             }
             if self.selected_subagent.is_some() {
                 if let Some(anchor) = self.reveal_failure_for_find(&plan.id) {
-                    return self.find_anchor(&anchor);
+                    return [self.find_anchor(&anchor), group];
                 }
             } else if let Some(incident) = self.failure_ui.item(&plan.id) {
-                return self.find_anchor(&format!("failure:{}", incident.key));
+                return [
+                    self.find_anchor(&format!("failure:{}", incident.key)),
+                    group,
+                ];
             }
         }
-        self.find_anchor(key)
+        let row = match_items(self, key, item)
+            .first()
+            .map_or_else(|| group.clone(), |item| scroll::item_id(&item.id));
+        [row, group]
+    }
+
+    /// The loaded item `id` names, or its first part.
+    pub(super) fn find_item(&self, id: &str) -> Option<&Arc<chat::Item>> {
+        raw_items(self)
+            .iter()
+            .find(|item| canonical(&item.id) == id)
     }
 
     fn find_plan_item(&self, plan: &ItemPlan) -> Option<&Arc<chat::Item>> {
@@ -1115,16 +1424,21 @@ impl Runtime {
             .then_some(fold)
     }
 
-    /// The current match's plans, and which of them lie in its group.
-    fn current_plans(&self, key: &str) -> (Arc<[ItemPlan]>, Vec<bool>) {
-        let plans = self
+    /// The plans of the match in `item`, and which of them lie in its group.
+    fn current_plans(&self, key: &str, item: &str) -> (Vec<ItemPlan>, Vec<bool>) {
+        let plans: Vec<ItemPlan> = self
             .find_navigation
             .raw
             .accepted
             .as_ref()
             .and_then(|result| result.groups.iter().find(|(group, _)| group == key))
-            .map(|(_, plans)| plans.clone())
-            .unwrap_or_default();
+            .into_iter()
+            .flat_map(|(_, plans)| plans.iter())
+            .filter(|plan| {
+                (plan.own && canonical(&plan.id) == item) || plan.report.as_deref() == Some(item)
+            })
+            .cloned()
+            .collect();
         let stamped = stamped_group(self, key);
         let in_group = plans
             .iter()
@@ -1153,7 +1467,15 @@ impl Runtime {
         else {
             return;
         };
-        let (plans, in_group) = self.current_plans(&key);
+        let Some(item) = self
+            .find_navigation
+            .whole
+            .current()
+            .map(|hit| hit.item.clone())
+        else {
+            return;
+        };
+        let (plans, in_group) = self.current_plans(&key, &item);
         if self.strip_holds_match(&key, &plans, &in_group) {
             self.find_disclosure.manual_turn(&key);
         }
@@ -1165,8 +1487,27 @@ impl Runtime {
         }
     }
 
-    pub(super) fn apply_find_plan(&mut self, key: &str) {
-        let (plans, in_group) = self.current_plans(key);
+    /// Opens what the match in `item` lies in, for this search only.
+    pub(super) fn apply_find_plan(&mut self, key: &str, item: &str) {
+        let (mut plans, mut in_group) = self.current_plans(key, item);
+        if plans.is_empty() {
+            // The part of an output that holds it is not shown, so its row
+            // opens on the part that is.
+            plans = match_items(self, key, item)
+                .into_iter()
+                .filter(|item| item.content.is_step())
+                .take(1)
+                .map(|item| ItemPlan {
+                    id: item.id.clone(),
+                    own: true,
+                    report: None,
+                    source: Arc::downgrade(item),
+                    expand: true,
+                    parts: Vec::new(),
+                })
+                .collect();
+            in_group = vec![true; plans.len()];
+        }
         let child = self.selected_subagent.clone();
         // The group's strip opens on a match among its steps, not on one in
         // the prose or the agents' rows drawn outside it.
@@ -1340,24 +1681,29 @@ fn raw_scan_inner(
                 Some(read) => matches_checked(&read, &pattern, current),
                 None => Some(false),
             };
-            let matched = contains_checked(&item.content, &input.directory, &pattern, current)?
-                || match &item.content {
-                    ItemContent::Text { text, .. } => labelled(text)?,
-                    // A notice's body is drawn verbatim; other deliveries
-                    // are prose with labelled links.
-                    ItemContent::Delivery { kind, body, .. }
-                        if *kind != chat::DeliveryKind::Notice =>
-                    {
-                        labelled(body)?
-                    }
-                    _ => false,
-                };
+            let matched = chat::find::item_holds(
+                item,
+                &input.directory,
+                input.home.as_deref(),
+                &pattern,
+                current,
+            )? || match &item.content {
+                ItemContent::Text { text, .. } => labelled(text)?,
+                // A notice's body is drawn verbatim; other deliveries are
+                // prose with labelled links.
+                ItemContent::Delivery { kind, body, .. } if *kind != chat::DeliveryKind::Notice => {
+                    labelled(body)?
+                }
+                _ => false,
+            };
             let coordinated = chat::coordination::recognize(item, input.provider);
             if !current() {
                 return None;
             }
             charge(item.id.len().checked_add(128)?)?;
             let mut parts = Vec::new();
+            let mut own = matched;
+            let mut report = None;
             // What a coordinating step said and collected is drawn, folded,
             // in its open detail; a match there opens the detail and unfolds
             // the part it is in.
@@ -1416,7 +1762,17 @@ fn raw_scan_inner(
                 );
                 let mut opens = place.is_some();
                 for (part, text) in texts {
-                    if matches_checked(text, &pattern, current)? || labelled(text)? {
+                    if chat::find::holds(text, chat::find::Reading::Prose, &pattern, current)?
+                        || labelled(text)?
+                    {
+                        if part == super::coordination::REPORT_PART {
+                            report = raw
+                                .report
+                                .as_ref()
+                                .map(|report| canonical(&report.id).to_owned());
+                        } else {
+                            own = true;
+                        }
                         let part = super::coordination::step_part(place, &part);
                         charge(item.id.len().checked_add(part.len())?.checked_add(128)?)?;
                         parts.push(format!("{}#{part}", item.id));
@@ -1490,13 +1846,16 @@ fn raw_scan_inner(
                     current,
                 )?,
                 ItemContent::Delivery { body, .. } => {
-                    matches_checked(body, &pattern, current)? || labelled(body)?
+                    chat::find::holds(body, chat::find::Reading::Prose, &pattern, current)?
+                        || labelled(body)?
                 }
                 _ => false,
             };
             if matched || !parts.is_empty() {
                 plans.push(ItemPlan {
                     id: item.id.clone(),
+                    own,
+                    report,
                     source: Arc::downgrade(item),
                     expand: (raw_disclosure && matched) || delivery || row_parts,
                     parts,
@@ -1534,97 +1893,6 @@ fn matches_checked(
     current: &impl Fn() -> bool,
 ) -> Option<bool> {
     find::matched_pattern_checked(text, pattern, 0, current).map(|result| result.truncated)
-}
-fn contains_checked(
-    content: &ItemContent,
-    directory: &std::path::Path,
-    pattern: &find::Pattern,
-    current: &impl Fn() -> bool,
-) -> Option<bool> {
-    // A command's directory is matched as its caption reads, and not at all
-    // when the caption leaves it out.
-    let directory_shown;
-    let mut texts: Vec<&str> = Vec::new();
-    match content {
-        ItemContent::Text { text, .. } => texts.push(text),
-        ItemContent::Command {
-            command,
-            output,
-            label,
-            working_directory,
-            ..
-        } => {
-            directory_shown = super::turn::command_directory(working_directory, directory);
-            texts.extend([command.as_str(), output.as_str(), label.as_str()]);
-            texts.extend(directory_shown.as_deref());
-        }
-        ItemContent::Tool {
-            name,
-            input,
-            output,
-            ..
-        } => {
-            if matches_checked(name, pattern, current)? {
-                return Some(true);
-            }
-            // The input and output are matched as the detail shows them,
-            // which is what a match is revealed in. Reading them is the
-            // costly part, so it waits until nothing cheaper has matched.
-            for text in [
-                tool_text::tool_output(output).0,
-                tool_text::tool_input(input).0,
-            ] {
-                if !current() {
-                    return None;
-                }
-                if matches_checked(&text, pattern, current)? {
-                    return Some(true);
-                }
-            }
-            return Some(false);
-        }
-        ItemContent::Changes { changes, status } => {
-            let pending = matches!(
-                status,
-                chat::ToolStatus::Running | chat::ToolStatus::Waiting
-            );
-            for change in changes {
-                texts.extend([change.path.as_str(), change.diff.as_str()]);
-                if let chat::ChangeKind::Renamed { from } = &change.kind {
-                    texts.push(from)
-                }
-                if change.patch_too_large && !pending {
-                    texts.push("Patch too large to show");
-                }
-            }
-        }
-        ItemContent::WebSearch { query, results } => {
-            texts.push(query);
-            for result in results {
-                texts.extend([
-                    result.title.as_str(),
-                    result.url.as_str(),
-                    result.snippet.as_str(),
-                ]);
-            }
-        }
-        ItemContent::Image {
-            path, description, ..
-        } => texts.extend([path.as_str(), description.as_str()]),
-        // Its sender's address is not shown, so it is not a match either.
-        ItemContent::Delivery {
-            from,
-            summary,
-            body,
-            ..
-        } => texts.extend([from.as_str(), summary.as_str(), body.as_str()]),
-    }
-    for text in texts {
-        if matches_checked(text, pattern, current)? {
-            return Some(true);
-        }
-    }
-    Some(false)
 }
 impl Cagents {
     fn start_raw_find(&mut self, target: Target) -> Option<Task<Message>> {
@@ -1677,6 +1945,7 @@ impl Cagents {
         let query_epoch = clock.load(Ordering::Acquire);
         let epoch = runtime.find_navigation.raw.clock.load(Ordering::Acquire);
         runtime.find_navigation.raw.run = runtime.find_navigation.raw.run.wrapping_add(1);
+        runtime.find_navigation.raw.before = runtime.snapshot.history.before;
         let run = runtime.find_navigation.raw.run;
         runtime.find_navigation.raw.in_flight = Some(work.alive());
         Some(cosmic::task::future(async move {
@@ -1736,6 +2005,7 @@ impl Cagents {
                 runtime.find_navigation.raw.accepted = None;
                 runtime.find_navigation.raw.highlight_context = None;
                 runtime.find_navigation.raw.complete = false;
+                runtime.find_navigation.whole.window_unsearched();
                 if !runtime.find_matches.is_empty() {
                     runtime.find_matches.edit().clear();
                 }
@@ -1764,6 +2034,12 @@ impl Cagents {
         runtime.find_index = previous
             .and_then(|key| runtime.find_matches.get_index_of(&key))
             .unwrap_or_else(|| runtime.find_matches.len().saturating_sub(1));
+        // A window that has moved since is searched next.
+        if runtime.find_navigation.raw.complete
+            || runtime.find_navigation.raw.before == runtime.snapshot.history.before
+        {
+            runtime.take_window_matches();
+        }
         register_highlights(runtime);
         self.resume_current_find(target, true)
     }
@@ -1777,7 +2053,15 @@ impl Cagents {
             runtime.find_index = 0;
             runtime.refresh_find_work();
         }
-        self.begin_find_navigation(target, None)
+        let waiting = self.begin_find_navigation(target, None);
+        Task::batch([waiting, self.resume_current_find(target, false)])
+    }
+    /// Searches again for what a search left out.
+    pub(super) fn try_whole_find_again(&mut self, target: Target) -> Task<Message> {
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.find_navigation.whole.try_again();
+        }
+        self.follow_whole_find(target)
     }
 }
 
@@ -2105,6 +2389,7 @@ fn capture_raw(runtime: &Runtime) -> RawInput {
         provider: runtime.session.launch.provider,
         labels: runtime.pull_request_labels.clone(),
         directory: runtime.session.launch.recipe.working_directory.clone(),
+        home: crate::ui_controls::home_folder().map(Into::into),
         metadata: metadata_capacity(),
     }
 }
@@ -2225,6 +2510,73 @@ pub(super) fn inline_highlights(target: Target, text: &str) -> Marks {
         .map_or_else(Marks::default, |found| found.ranges.into())
 }
 
+/// The loaded window as places in the conversation, and the place of each
+/// item it draws.
+fn find_places(runtime: &Runtime) -> (whole::Window, HashMap<String, u64>) {
+    let items = raw_items(runtime);
+    let (before, starts, window) = if runtime.selected_subagent.is_some() {
+        (0, (0..items.len()).collect::<Vec<_>>(), None)
+    } else {
+        let history = runtime.snapshot.history;
+        (
+            history.before,
+            runtime.window_items().collect(),
+            Some(history),
+        )
+    };
+    let mut places = HashMap::with_capacity(items.len());
+    for (offset, row) in starts.iter().enumerate() {
+        places
+            .entry(canonical(&items[*row].id))
+            .or_insert(before + offset as u64);
+    }
+    // What no row draws is no match either.
+    let mut drawn: HashSet<&str> = raw_groups(runtime)
+        .iter()
+        .flat_map(|(_, group)| group)
+        .filter_map(|(index, _)| items.get(*index))
+        .map(|item| canonical(&item.id))
+        .collect();
+    if runtime.selected_subagent.is_none() {
+        drawn.extend(
+            runtime
+                .reports
+                .values()
+                .filter_map(|(_, report)| items.get(*report))
+                .map(|item| canonical(&item.id)),
+        );
+    }
+    let places = places
+        .into_iter()
+        .filter(|(item, _)| drawn.contains(item))
+        .map(|(item, at)| (item.to_owned(), at))
+        .collect();
+    let window = whole::Window {
+        items: before..before + starts.len() as u64,
+        newest: window.is_none_or(|history| history.after == 0),
+        oldest: window.is_none_or(|history| history.earlier() == 0)
+            && (runtime.selected_subagent.is_some() || !runtime.snapshot.has_earlier),
+    };
+    (window, places)
+}
+
+/// The group that draws `item`, if the window holds it.
+fn group_of(runtime: &Runtime, item: &str) -> Option<String> {
+    let holder = report_holder(runtime, item);
+    let item = holder.as_deref().unwrap_or(item);
+    let items = raw_items(runtime);
+    raw_groups(runtime)
+        .into_iter()
+        .find(|(_, group)| {
+            group.iter().any(|(index, _)| {
+                items
+                    .get(*index)
+                    .is_some_and(|shown| canonical(&shown.id) == item)
+            })
+        })
+        .map(|(key, _)| key)
+}
+
 fn current_groups(runtime: &Runtime) -> indexmap::IndexSet<String> {
     let Some(accepted) = &runtime.find_navigation.raw.accepted else {
         return indexmap::IndexSet::new();
@@ -2341,6 +2693,31 @@ pub(super) fn find_for_test(app: &mut Cagents, target: Target, query: String) ->
     finish_raw_find_for_test(app, target, task)
 }
 
+/// Steps as the reader would, from the end where no screen says where they are.
+#[cfg(test)]
+pub(super) fn step_for_test(app: &mut Cagents, target: Target, forward: bool) -> Task<Message> {
+    let task = app.handle_chat_ui(Action::FindNext(target, forward));
+    let asks = app
+        .chat_runtime_mut(target)
+        .is_some_and(|runtime| runtime.find_navigation.whole.needs_origin());
+    if asks {
+        app.handle_chat_ui(Action::FindFrom(target, None))
+    } else {
+        task
+    }
+}
+
+#[cfg(test)]
+pub(super) fn query_epoch_for_test(runtime: &Runtime) -> u64 {
+    runtime.find_navigation.search.load(Ordering::Acquire)
+}
+/// Whether Find is going to the match in `item`.
+#[cfg(test)]
+pub(super) fn lands_on_for_test(runtime: &Runtime, item: &str) -> bool {
+    let pending = runtime.find_navigation.pending.as_ref();
+    pending.is_some_and(|pending| pending.item.as_deref() == Some(item))
+}
+
 /// Settle the accepted current query after a publication/context change. Do
 /// not issue another Find action: query identity and disclosure ownership stay
 /// those of the real user request being refreshed.
@@ -2366,6 +2743,13 @@ fn finish_raw_find_for_test(
             .chat_runtime_mut(target)
             .is_some_and(|runtime| runtime.find_navigation.raw.complete)
         {
+            // No screen says where the reader is, so they are at the end.
+            if app
+                .chat_runtime_mut(target)
+                .is_some_and(|runtime| runtime.find_navigation.whole.needs_origin())
+            {
+                return app.handle_chat_ui(Action::FindFrom(target, None));
+            }
             let needs_reveal = app.chat_runtime_mut(target).is_some_and(|runtime| {
                 !runtime.find_matches.is_empty()
                     && runtime
@@ -2434,6 +2818,7 @@ impl Runtime {
             contexts.borrow_mut().remove(&self.target);
         });
         self.find_navigation.cancel_navigation();
+        self.find_navigation.whole.window_unsearched();
     }
     pub(super) fn find_error(&self) -> Option<&'static str> {
         match self.find_navigation.raw.failed {
@@ -2444,6 +2829,7 @@ impl Runtime {
             _ => None,
         }
     }
+    #[cfg(test)]
     pub(super) fn find_searching(&self) -> bool {
         self.find.as_ref().is_some_and(|query| !query.is_empty())
             && !self.find_navigation.raw.complete

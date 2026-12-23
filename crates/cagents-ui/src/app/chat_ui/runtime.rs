@@ -3574,6 +3574,7 @@ impl Runtime {
             self.dismiss_image_viewer();
             self.deferred_hold = false;
             self.restore_find_disclosures();
+            self.find_navigation.whole.clear();
             self.find_matches.edit().clear();
             self.find_index = 0;
             self.switch_child_cache(selected.as_deref());
@@ -3772,6 +3773,12 @@ impl Runtime {
             None => Some(&*self.unfolded),
         };
         let is_parent = context.is_none();
+        // What the reader sees first: the rows around the place they asked
+        // for, or those their saved window showed.
+        let reading = is_parent
+            .then(|| self.landing_rows(snapshot))
+            .flatten()
+            .unwrap_or_else(|| self.scroll_memory.reading_rows(context.as_deref()));
         let mut dirty_parent_all =
             is_parent && self.cache_synced_stamp.get() != Some(self.cache.stamp());
         let mut dirty_parent_items: Vec<usize> = Vec::new();
@@ -3924,13 +3931,12 @@ impl Runtime {
         let start = resume.unwrap_or(0).min(items.len());
         let end = resume.map_or(items.len(), |_| start.saturating_add(128).min(items.len()));
         let mut stopped = false;
-        // Admit the rows a returning reader's saved window showed first, then
+        // Admit the rows the reader sees first ahead of the rest, those then
         // from the newest item back: the streaming answer and the rows a
         // reader at the latest edge sees come next, and admission that runs
         // out leaves the oldest history waiting. The cursor stores the
-        // newest-back position; the saved window's rows lead every pass, and
+        // newest-back position; the rows seen first lead every pass, and
         // are cheap to pass over once staged.
-        let reading = self.scroll_memory.reading_rows(context.as_deref());
         let returning: Vec<usize> = (0..items.len())
             .rev()
             .filter(|&index| reading.contains(&items[index].id))

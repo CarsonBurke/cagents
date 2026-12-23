@@ -2,6 +2,7 @@
 //! keep both long conversations and a single enormous message pageable, and
 //! let one enormous tool result be shown as an excerpt and copied whole.
 mod file_changes;
+mod find;
 #[cfg(test)]
 pub(crate) mod history_test;
 mod text_copy;
@@ -370,6 +371,8 @@ pub struct Store {
     reading: Reading,
     cached_earlier: bool,
     provider_earlier: bool,
+    /// Until when a search wants the provider's earlier pages.
+    find_until: Option<std::time::Instant>,
     /// How many items the provider said it holds before its latest page,
     /// when it can tell.
     provider_unfetched: Option<u64>,
@@ -893,6 +896,7 @@ impl Store {
                 reading: Reading::Newest,
                 cached_earlier: false,
                 provider_earlier: false,
+                find_until: None,
                 provider_unfetched: None,
                 provider_floor: None,
                 item_count: 0,
@@ -2600,7 +2604,7 @@ impl Store {
     }
     /// Whether [`Store::fill`] would ask for a page now.
     pub(super) fn wants_fill(&self) -> bool {
-        self.room
+        (self.room || self.finding())
             && self.provider_earlier
             && self.fill == Fill::Idle
             && !self.dirty

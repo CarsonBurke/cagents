@@ -2380,9 +2380,17 @@ and path so the producer can supply a concrete supported image.
   a paragraph. Shift-click extends the selection, and dragging beyond the
   transcript scrolls it. `Ctrl+A` selects the transcript when its text has
   focus. Each code block also has its own **Copy** button.
-- With chat focused, `Ctrl+F` finds matching transcript turns, including tool
-  output. Enter visits the next match, Shift+Enter the previous one, and
-  Escape closes find. Matching prose is highlighted and matching tools expand.
+- With chat focused, `Ctrl+F` searches the whole chat: messages,
+  commands and tool input and output, changes, reasoning and agents' reports.
+  The count is of messages and steps that contain the text. The title a pull
+  request or issue link shows, and formatted text inside steps that start or
+  message agents, count once that part is loaded. Enter visits the
+  next match, Shift+Enter the previous one, and Escape closes find. The match
+  you are at opens if it is folded, and folds again when you move on. A line
+  below the text says when part of the chat isn't searched.
+- **Home** and **End** go to the start and end of the chat while the
+  message field is empty; with a draft they move the cursor, and `Ctrl+Home`
+  and `Ctrl+End` move the chat.
 - While an agent is working, messages you send wait in the queue above the
   composer. `Up` in an empty composer (or `Alt+Up` with a draft) takes the
   newest one back to edit. Escape in the composer interrupts active

@@ -375,34 +375,6 @@ impl Cagents {
         )
     }
 
-    pub(super) fn chat_find_next(&mut self, target: Target, forward: bool) -> Task<Message> {
-        if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.refresh_find();
-        }
-        self.chat_find_step(target, forward)
-    }
-
-    /// Moves to the next or previous of the matches Find last refreshed.
-    pub(super) fn chat_find_step(&mut self, target: Target, forward: bool) -> Task<Message> {
-        let Some(runtime) = self.chat_runtime_mut(target) else {
-            return Task::none();
-        };
-        if runtime.find_matches.is_empty() {
-            if runtime.find.as_ref().is_some_and(|query| !query.is_empty()) {
-                return self.begin_find_navigation(target, None);
-            }
-            runtime.find_navigation.cancel();
-            return Task::none();
-        }
-        runtime.find_index = if forward {
-            (runtime.find_index + 1) % runtime.find_matches.len()
-        } else {
-            (runtime.find_index + runtime.find_matches.len() - 1) % runtime.find_matches.len()
-        };
-        let key = runtime.find_matches[runtime.find_index].clone();
-        runtime.reveal_child_find_match(&key);
-        self.begin_find_navigation(target, Some(key))
-    }
     pub(super) fn refresh_file_suggestions(
         &mut self,
         target: Target,

@@ -5,6 +5,7 @@ use iced_accessibility::accesskit::Live;
 
 mod composer_view;
 mod default_footer;
+mod find_bar;
 mod model_picker;
 mod new_chat_row;
 mod request_plan;
