@@ -418,3 +418,15 @@ fn a_key_opens_the_menu_for_the_selection() {
         Some("fn main() {")
     );
 }
+
+/// Asking about the selected lines hands them on as the start of a message.
+#[test]
+fn asking_an_agent_quotes_the_selected_lines() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let (from, to) = (pane.at(UNIFIED, 3, 0.0), pane.at(UNIFIED, 3, 8.0));
+    pane.drag(from, to);
+    let quote = pane.runtime.diff_quote().unwrap();
+    assert!(quote.contains(":2, in the unstaged changes:"), "{quote}");
+    assert!(quote.contains("\n    let new = 2;\n"), "{quote}");
+    assert_eq!(pane.runtime.diff_text_menu(pane.card).len(), 9);
+}

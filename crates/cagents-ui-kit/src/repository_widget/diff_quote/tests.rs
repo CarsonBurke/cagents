@@ -151,3 +151,48 @@ fn a_reference_names_the_new_lines_and_says_when_they_are_old() {
     assert_eq!(of(&["two", "three"], false), "was.rs:2-3 (old)");
     assert_eq!(of(&["four", "five"], true), "was.rs:4-5 (old)");
 }
+
+fn quoted(before: &str, after: &str, mode: DiffMode, side: Side, rows: Range<usize>) -> String {
+    let model = build_diff(before, after);
+    let path = Path::new("src/list.rs");
+    Lines::new(&model, mode, rows)
+        .quote(path, path, side, "the unstaged changes")
+        .unwrap()
+}
+
+/// A message quotes lines of one version as code, and removed lines beside
+/// others with the signs that tell them apart.
+#[test]
+fn a_quote_says_where_the_lines_are_and_which_are_removed() {
+    let (before, after) = ("one\ntwo\nthree\n", "one\nTWO\nthree\n");
+    assert_eq!(
+        quoted(before, after, DiffMode::Inline, UNIFIED, 0..1),
+        "About src/list.rs:1, in the unstaged changes:\n\n```rs\none\n```\n\n"
+    );
+    assert_eq!(
+        quoted(before, after, DiffMode::Inline, UNIFIED, 0..4),
+        "About src/list.rs:1-3, in the unstaged changes:\n\n```diff\n one\n-two\n+TWO\n three\n```\n\n"
+    );
+    assert_eq!(
+        quoted(before, after, DiffMode::Split, OLD, 1..2),
+        "About src/list.rs:2 (old), in the unstaged changes:\n\n```rs\ntwo\n```\n\n"
+    );
+}
+
+/// Backticks in the code don't end the quote, and a long selection gives its
+/// first lines and says so.
+#[test]
+fn a_quote_holds_any_code_and_is_never_long() {
+    let quote = quoted("", "```\nlet a;\n```\n", DiffMode::Inline, UNIFIED, 0..3);
+    assert!(
+        quote.contains("\n````rs\n```\nlet a;\n```\n````\n"),
+        "{quote}"
+    );
+    let long: String = (0..500).map(|line| format!("line {line}\n")).collect();
+    let quote = quoted("", &long, DiffMode::Inline, UNIFIED, 0..500);
+    assert!(quote.contains("list.rs:1-500,"), "{quote}");
+    assert!(
+        quote.ends_with("line 199\n```\n(The first 200 of 500 lines.)\n\n"),
+        "{quote}"
+    );
+}

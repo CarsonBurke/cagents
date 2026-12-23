@@ -142,6 +142,7 @@ use cagents_ui_transcript::chat_ui::{
     table_layout, tool_title, unloaded, virtualized,
 };
 use draft_images::TrayPlace;
+mod ask_about_lines;
 mod attachment_inserts;
 mod auth_recovery;
 mod background_close;

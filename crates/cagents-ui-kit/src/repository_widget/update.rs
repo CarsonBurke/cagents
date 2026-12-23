@@ -172,6 +172,7 @@ impl RepositoryRuntime {
                 Task::none()
             }
             RepositoryAction::NewTerminal { .. }
+            | RepositoryAction::AskAboutLines { .. }
             | RepositoryAction::CopyImage { .. }
             | RepositoryAction::DirectorySearchLoaded { .. } => Task::none(),
             RepositoryAction::Clipboard { card, op } => {
