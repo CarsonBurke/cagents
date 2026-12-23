@@ -14,7 +14,17 @@ A pane that hibernates, or that cagents reopens after a restart, comes
 back on the page it showed, scrolled where it was left, with its back and
 forward history.
 
-A page's popup becomes a new-window request. Only text reaches the
+A window a page opens gets a pane of its own, beside the page's, and the two
+stay connected as in any browser: a sign-in's popup reaches the page that opened
+it through `window.opener`, and closing itself closes its pane and gives the
+keyboard back to the page. A page that opens one after the person has gone on to
+another pane or channel leaves them there; the window waits beside its page.
+While a page and a popup window it opened are both open, neither hibernates,
+which would part them, and the page stays another 30 seconds once the window
+closes, to finish what the window told it. Pages opened as tabs hibernate as
+usual. A restart, or a switch to drawing in software after a GPU failure,
+reopens each page on its own. An agent's page opens its windows through the
+daemon, as separate pages of the agent's. Only text reaches the
 clipboard: a page that copies an image is refused, and a page that reads
 the clipboard with `navigator.clipboard.read` or `readText` reads its text
 only, and only once the person allows it each time. A paste is plain

@@ -271,6 +271,23 @@ pub struct RemovalPlan {
     pub merged_pull_request: Option<u64>,
 }
 
+/// Asks for the removal plan of the card named by `item`, and whether its
+/// worktree may go together with others the person doesn't review one by one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanClearing {
+    pub scope: Scope,
+    pub item: String,
+}
+
+/// The answer to [`PlanClearing`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearingPlan {
+    pub plan: RemovalPlan,
+    /// Why the worktree stays: removing it would lose something, or it is in
+    /// use or was until recently.
+    pub stays: Option<String>,
+}
+
 impl RemovalPlan {
     /// What removal keeps and loses, in a sentence.
     pub fn summary(&self) -> String {

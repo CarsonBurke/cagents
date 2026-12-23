@@ -134,7 +134,15 @@ fn key_reference(key: &PullRequestKey) -> Reference {
 /// `None` while it runs or when the provider does not say.
 pub fn command(command: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
     let mut signals = Vec::new();
-    script(command, output, succeeded, 0, true, &mut signals);
+    script(
+        command,
+        output,
+        succeeded,
+        0,
+        true,
+        names_gh_once(command),
+        &mut signals,
+    );
     // Any pull request URL in the command itself, such as `curl` or
     // `gh api` against one, at least names it.
     for key in pull_request_urls(command) {
@@ -149,6 +157,7 @@ fn script(
     succeeded: Option<bool>,
     depth: usize,
     owns_result: bool,
+    only_gh: bool,
     signals: &mut Vec<Signal>,
 ) {
     let Some((commands, result)) = shell::simple_commands(command, depth) else {
@@ -169,22 +178,60 @@ fn script(
             continue;
         };
         let owns_result = result == Some(index);
+        // After `||` it may not have run.
+        let only_gh = only_gh && !simple.guarded;
         match program_name(program) {
             "cd" => directory = rest.first().cloned(),
             "git" => git(rest, output, succeeded, &directory, signals),
             "gh" => {
-                let output = if owns_result { output } else { "" };
-                gh(rest, output, succeeded, &directory, signals);
+                let printed = if owns_result {
+                    Printed::Last(output)
+                } else if only_gh {
+                    Printed::Somewhere(output)
+                } else {
+                    Printed::Unknown
+                };
+                gh(rest, printed, succeeded, &directory, signals);
             }
             _ if depth < 2 => {
                 if let Some(inner) = shell::script(words) {
                     // A directory change in the wrapper cannot change ours.
-                    script(inner, output, succeeded, depth + 1, owns_result, signals);
+                    script(
+                        inner,
+                        output,
+                        succeeded,
+                        depth + 1,
+                        owns_result,
+                        only_gh,
+                        signals,
+                    );
                 }
             }
             _ => {}
         }
     }
+}
+
+/// Whether `gh` stands once in a shell line, wherever a shell could run it:
+/// in a substitution, after `timeout 60`, or in a wrapper's script. Text that
+/// only mentions it counts too, which can only miss a pull request.
+fn names_gh_once(command: &str) -> bool {
+    command
+        .split(|character: char| !character.is_alphanumeric() && !"_-.".contains(character))
+        .filter(|word| *word == "gh")
+        .count()
+        == 1
+}
+
+/// Where in a script's output one of its `gh` commands printed.
+enum Printed<'a> {
+    /// At the end: the output and the exit status are the command's own.
+    Last(&'a str),
+    /// Anywhere: other commands share the output and the exit status, but
+    /// the line names no other `gh`.
+    Somewhere(&'a str),
+    /// Another command may have printed whatever looks like its output.
+    Unknown,
 }
 
 /// A plain cat can relay a create's output and `gh pr view --web` opens a
@@ -707,7 +754,7 @@ fn takes_value(subcommand: Option<&str>, flag: &str) -> bool {
 
 fn gh(
     args: &[String],
-    output: &str,
+    printed: Printed,
     succeeded: Option<bool>,
     directory: &Option<String>,
     signals: &mut Vec<Signal>,
@@ -748,25 +795,7 @@ fn gh(
             if dry_run {
                 return;
             }
-            let (output, reported_failure) = output_before_metadata(output);
-            let mut lines = output.lines().rev();
-            let url = lines.next().map(str::trim).unwrap_or("");
-            let existing = lines
-                .find(|line| !line.trim().is_empty())
-                .is_some_and(|line| line.trim_end().ends_with("already exists:"));
-            if (succeeded == Some(false) || reported_failure) && !existing {
-                return;
-            }
-            // gh prints the URL on its own line, including when it reports
-            // that the branch already has a pull request.
-            if let Ok(key) = PullRequestKey::from_url(url) {
-                let relation = if existing {
-                    Relation::Pushed
-                } else {
-                    Relation::Created
-                };
-                signals.push(signal(key_reference(&key), relation));
-            }
+            signals.extend(created(printed, succeeded));
             return;
         }
         "checkout" | "co" => Relation::CheckedOut,
@@ -793,6 +822,91 @@ fn gh(
         },
     };
     signals.push(signal(reference, relation));
+}
+
+/// The pull request `gh pr create` printed. It prints the address on a line
+/// of its own, including when it reports that the branch already has a pull
+/// request, and since 2.106 also a hint on stderr, before or after it, on how
+/// to wait for that pull request.
+///
+/// An address inside other text is never the created one: a hint's, a body's
+/// or a push's. An address on its own line is the created one if the command
+/// printed last and it ends the output, or if the line names no other `gh`
+/// and every hint names the same address. Only `gh` prints that hint, but its
+/// other commands, such as `gh pr view`, print it too.
+fn created(printed: Printed, succeeded: Option<bool>) -> Option<Signal> {
+    let (before, url) = match printed {
+        Printed::Last(output) => {
+            let (output, reported_failure) = output_before_metadata(output);
+            let (before, url) = split_last_line(output_before_hint(output));
+            let failed = succeeded == Some(false) || reported_failure;
+            if failed && !reports_existing(before) {
+                return None;
+            }
+            (before, url)
+        }
+        // The exit status is another command's, but the hint shows that this
+        // one got as far as having a pull request.
+        Printed::Somewhere(output) => {
+            let mut hinted = output.lines().filter_map(hinted_address);
+            let url = hinted.next()?;
+            // Another pull request's hint came from something else, such as
+            // a log, and which of them is the created one is unknown.
+            if hinted.any(|other| other != url) {
+                return None;
+            }
+            let before = output.match_indices(url).find_map(|(start, _)| {
+                let (before, after) = (&output[..start], &output[start + url.len()..]);
+                let whole_line = (before.is_empty() || before.ends_with('\n'))
+                    && (after.is_empty() || after.starts_with(['\r', '\n']));
+                whole_line.then_some(before)
+            })?;
+            (before, url)
+        }
+        Printed::Unknown => return None,
+    };
+    let key = PullRequestKey::from_url(url.trim()).ok()?;
+    let relation = if reports_existing(before) {
+        Relation::Pushed
+    } else {
+        Relation::Created
+    };
+    Some(signal(key_reference(&key), relation))
+}
+
+/// Whether what `gh pr create` printed before an address says that the
+/// branch already has that pull request.
+fn reports_existing(before: &str) -> bool {
+    before.trim_end().ends_with("already exists:")
+}
+
+/// The text before the last line, and that line.
+fn split_last_line(text: &str) -> (&str, &str) {
+    text.rsplit_once('\n').unwrap_or(("", text))
+}
+
+/// Remove a hint that ends the output: a `hint:` line and the indented lines
+/// that continue it.
+fn output_before_hint(output: &str) -> &str {
+    let mut rest = output;
+    loop {
+        let (before, line) = split_last_line(rest);
+        if line.starts_with("hint: ") {
+            return before.trim_end();
+        }
+        if !line.starts_with("  ") || before.is_empty() {
+            return output;
+        }
+        rest = before;
+    }
+}
+
+/// The pull request a line of `gh`'s hint says how to wait for.
+fn hinted_address(line: &str) -> Option<&str> {
+    line.trim_start()
+        .strip_prefix("gh event listen --resource ")?
+        .split_whitespace()
+        .next()
 }
 
 /// Remove provider framing after stdout and remember a reported exit failure.

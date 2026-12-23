@@ -1636,6 +1636,50 @@ fn notification_panic_publishes_failure_preserves_attention_and_releases_request
 }
 
 #[test]
+fn a_queued_failure_outlasts_the_success_of_overlapping_work() {
+    let session = TerminalId::new();
+    let target = Target::Session(session);
+    let outcome = |target: &Target, kind: Kind| Pending {
+        events: [(
+            target.clone(),
+            Event {
+                target: target.clone(),
+                ..Event::session(
+                    session,
+                    crate::agent::Provider::Omp,
+                    "/work".into(),
+                    crate::notifications::Evidence {
+                        key: format!("{kind:?}"),
+                        kind,
+                    },
+                )
+            },
+        )]
+        .into(),
+        ..Pending::default()
+    };
+    let kept = |target: &Target, first, then| {
+        outcome(target, first)
+            .followed_by(outcome(target, then))
+            .events[target]
+            .evidence
+            .kind
+    };
+    for later in [Kind::Succeeded, Kind::Cancelled, Kind::Interrupted] {
+        assert_eq!(kept(&target, Kind::Failed, later), Kind::Failed);
+        assert_eq!(kept(&target, later, Kind::Failed), Kind::Failed);
+    }
+    assert_eq!(kept(&target, Kind::Failed, Kind::Waiting), Kind::Waiting);
+    assert_eq!(
+        kept(&target, Kind::Succeeded, Kind::Cancelled),
+        Kind::Cancelled
+    );
+    // A run has one outcome, so a later one corrects it.
+    let run = Target::AgentRun(crate::model::RunId::new());
+    assert_eq!(kept(&run, Kind::Failed, Kind::Succeeded), Kind::Succeeded);
+}
+
+#[test]
 fn waiting_resolution_keeps_a_newer_open_request() {
     let session = TerminalId::new();
     let target = Target::Session(session);

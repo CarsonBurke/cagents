@@ -13,6 +13,7 @@ mod handle;
 pub(crate) mod holder;
 mod input_queue;
 mod joins;
+mod last_agent;
 mod manager_environment;
 mod pty_reader;
 #[cfg(test)]
@@ -757,6 +758,7 @@ struct PublishedState {
     activity: Mutex<Option<TerminalOutputActivity>>,
     agent_activity: Mutex<Option<crate::agent::Activity>>,
     agent_process: Mutex<Option<AgentProcess>>,
+    last_agent: Mutex<last_agent::LastAgent>,
     waiting_agent: Mutex<Option<WaitingAgent>>,
     agent_observer: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     semantic_events: OnceLock<Weak<Sender<TerminalEvent>>>,
@@ -925,6 +927,7 @@ impl PublishedState {
             activity: Mutex::new(None),
             agent_activity: Mutex::new(None),
             agent_process: Mutex::new(None),
+            last_agent: Mutex::default(),
             waiting_agent: Mutex::new(None),
             agent_observer: OnceLock::new(),
             semantic_events: OnceLock::new(),

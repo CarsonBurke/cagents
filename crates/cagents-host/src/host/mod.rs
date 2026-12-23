@@ -39,6 +39,8 @@ mod lifecycle;
 mod lock;
 mod model;
 mod notifications;
+mod phone_access;
+mod private_store;
 #[cfg(all(test, target_os = "linux"))]
 mod provider_shutdown_tests;
 mod provider_status;
@@ -1518,6 +1520,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         .services
         .set_background_chat_closes(Some(close_journal));
     let host: SharedHost = Arc::new(crate::host::state::HostLock::new(state));
+    // Only the daemon that holds the saved state knows what the person allowed.
+    if saved_state_claim.is_some() {
+        host.phone_access().open(
+            receipt_root.join(phone_access::FILE),
+            crate::mobile::pairing::AuthorizedKeys::of_user(),
+        );
+    }
     #[cfg(target_os = "macos")]
     let mut local_publication = standby
         .as_mut()

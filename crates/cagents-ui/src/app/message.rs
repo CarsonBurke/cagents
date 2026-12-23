@@ -441,6 +441,16 @@ pub enum Message {
         token: Option<String>,
     },
     OpenBrowserFromPage(Url),
+    /// Shows the window the page in pane `opener` opened, at its address.
+    #[cfg(target_os = "linux")]
+    OpenPageWindow {
+        opener: CardId,
+        url: Url,
+        window: crate::browser::PageWindow,
+    },
+    /// The page in this pane closed itself, as a sign-in's window does.
+    #[cfg(target_os = "linux")]
+    PageClosed(CardId),
     OpenBrowserInSystem(CardId),
     BrowserSystemOpened {
         card: CardId,

@@ -47,11 +47,12 @@
 # with neither `features` nor `conversation_details`, so the app shows what
 # it does for an older computer.
 #
-# Phones are paired as the desktop pairs them, allowed to start work
-# (`--start-work`), when CAGENTS_BIN_DIR's cagents knows that flag; one from
-# before it pairs them as it did. --without-start-work plays a phone paired
-# before the desktop asked about starting work: the bridge withholds
-# `start_work` and refuses its requests.
+# Phones are paired as the desktop pairs them: the line names the phone, and
+# `cagents mobile allow` has the fixture's daemon record that it is allowed. A
+# CAGENTS_BIN_DIR from before that gets the line it wrote, with `--start-work`
+# if it knows the flag. --without-start-work plays a phone allowed before the
+# desktop asked about starting work: the bridge withholds `start_work` and
+# refuses its requests.
 #
 # --host-key picks the host key's type, ed25519 by default; pairing codes
 # need ed25519, but a computer set up by hand may have any. --certificate
@@ -75,13 +76,40 @@ state=$base/state
 
 die() { echo "mobile-pair-fixture: $*" >&2; exit 1; }
 
+# The fingerprint of a public KEY.
+fingerprint() { ssh-keygen -lf /dev/stdin <<<"$1" | cut -d' ' -f2; }
+
+# What KEY's bridge says of its phone after --mobile: its name, or the most
+# it may do for a cagents that keeps no record of that.
+bridge_scope() {
+    if [ "${names_phones:-false}" = true ]; then
+        printf ' --phone %s' "$(fingerprint "$1")"
+    else
+        printf '%s' "${scope:-}"
+    fi
+}
+
+# allow_phone KEY: has the daemon the bridges reach allow it, as the desktop
+# does when the person presses Allow.
+allow_phone() {
+    [ "${names_phones:-false}" = true ] || return 0
+    local allow=(mobile allow "$(fingerprint "$1")")
+    ! ${without_start_work:-false} || allow+=(--follow-only)
+    if [ -n "${evidence_task:-}" ]; then
+        "${evidence_tool:?}" --task "$evidence_task" cli "${allow[@]}"
+    else
+        env HOME="$base/home" XDG_RUNTIME_DIR="$base/run" "$bin/cagents" "${allow[@]}"
+    fi
+}
+
 # What an authorized phone's key runs: the bridge, with a HOME and runtime
 # directory of the fixture's own, or inside a native-evidence task's fixture.
+# bridge_command KEY
 bridge_command() {
     if [ -n "${evidence_task:-}" ]; then
-        printf '%s --task %s cli daemon bridge --mobile%s' "${evidence_tool:?}" "$evidence_task" "${scope:-}"
+        printf '%s --task %s cli daemon bridge --mobile%s' "${evidence_tool:?}" "$evidence_task" "$(bridge_scope "$1")"
     else
-        printf 'env HOME=%s/home XDG_RUNTIME_DIR=%s/run %s/cagents daemon bridge --mobile%s' "$base" "$base" "$bin" "${scope:-}"
+        printf 'env HOME=%s/home XDG_RUNTIME_DIR=%s/run %s/cagents daemon bridge --mobile%s' "$base" "$base" "$bin" "$(bridge_scope "$1")"
     fi
     if [ "${without_features:-false}" = true ]; then
         printf ' | /usr/bin/python3 -I -u %s/without-features.py' "$base"
@@ -111,16 +139,18 @@ paired_keys() {
     fi
 }
 
-# pair KEY NAME: the phone's line as the desktop writes it, in paired_keys,
-# once, as the desktop doesn't pair a key twice.
+# pair KEY NAME: allows the phone and writes its line as the desktop does, in
+# paired_keys, once, as the desktop doesn't pair a key twice.
 pair_phone() {
     local keys
     keys=$(paired_keys)
     mkdir -p "$(dirname "$keys")"
     chmod 700 "$(dirname "$keys")"
-    if [ -f "$keys" ] && grep -qF -- " $1 " "$keys"; then return; fi
-    printf 'command="%s/cagents daemon bridge --mobile%s",restrict %s %s\n' "$bin" "${scope:-}" "$1" "$2" >>"$keys"
-    chmod 600 "$keys"
+    if ! { [ -f "$keys" ] && grep -qF -- " $1 " "$keys"; }; then
+        printf 'command="%s/cagents daemon bridge --mobile%s",restrict %s %s\n' "$bin" "$(bridge_scope "$1")" "$1" "$2" >>"$keys"
+        chmod 600 "$keys"
+    fi
+    allow_phone "$1"
 }
 [ $# -ge 1 ] || die "usage: see the comment at the top of $0"
 command=$1
@@ -220,7 +250,11 @@ EOF
         printf 'hosts=(%s)\n' "$(printf '%q ' "${hosts[@]}")"
         printf 'evidence_task=%q\n' "$evidence_task"
         printf 'without_features=%q\n' "$without_features"
-        # What the phone's forced command allows besides --mobile.
+        printf 'without_start_work=%q\n' "$without_start_work"
+        if "$bin/cagents" daemon bridge --help 2>/dev/null | grep -q -- --phone; then
+            printf 'names_phones=true\n'
+        fi
+        # What the forced command of an older cagents allows besides --mobile.
         if ! $without_start_work && "$bin/cagents" daemon bridge --help 2>/dev/null | grep -q -- --start-work; then
             printf 'scope=%q\n' ' --start-work'
         else
@@ -371,6 +405,7 @@ allow | decline)
     [ -e "$base/pairing" ] || die "no pairing; run code first"
     # shellcheck source=/dev/null
     source "$state"
+    bridge=
     if [ "$command" = allow ]; then
         # The desktop pairs the phone before it answers, so a phone that
         # registers as soon as it connects finds itself paired.
@@ -378,8 +413,9 @@ allow | decline)
         request=$(/usr/bin/python3 -I -c 'import json, sys; r = json.load(open(sys.argv[1])); print(r["key"]); print(r["name"])' \
             "$directory/request.json")
         pair_phone "$(sed -n 1p <<<"$request")" "$(sed -n 2p <<<"$request")"
+        bridge=$(bridge_command "$(sed -n 1p <<<"$request")")
     fi
-    /usr/bin/python3 -I - "$base" "$command" "$(bridge_command)" <<'PY'
+    /usr/bin/python3 -I - "$base" "$command" "$bridge" <<'PY'
 import json, os, sys, tempfile
 base, outcome, bridge = sys.argv[1:]
 directory, line = open(os.path.join(base, "pairing")).read().split("\n", 1)
@@ -406,7 +442,7 @@ authorize)
     [[ $* != *$'\n'* && $* =~ $pattern ]] || die "authorize needs an Ed25519 or P-256 phone public key"
     key="${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
     ssh-keygen -lf /dev/stdin <<<"$key" >/dev/null 2>&1 || die "invalid phone public key"
-    printf 'command="%s",restrict %s phone-by-hand\n' "$(bridge_command)" "$key" >>"$base/authorized_keys"
+    printf 'command="%s",restrict %s phone-by-hand\n' "$(bridge_command "$key")" "$key" >>"$base/authorized_keys"
     pair_phone "$key" phone-by-hand
     echo "authorized $key"
     ;;

@@ -642,6 +642,7 @@ fn running_agent_page() -> (Cagents, CardId, BrowserId) {
             profile: profile(app.workspace_model.browser_agents[0].lineage),
             driven: true,
             agent_connected: false,
+            opener: None,
         })),
     );
     drop(app.settle_browser_agents());

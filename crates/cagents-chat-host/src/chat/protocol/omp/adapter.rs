@@ -683,7 +683,6 @@ impl Adapter for Omp {
                             self.loop_end = None;
                             self.stop_requested = false;
                             self.turn_error = TurnError::default();
-                            self.failed_prompt = None;
                             self.confirm_session_settled = false;
                             self.requests.clear();
                             self.calls.clear();
@@ -723,7 +722,7 @@ impl Adapter for Omp {
                             {
                                 self.legacy_pause = false;
                                 self.stop_requested = false;
-                                self.failed_prompt = None;
+                                let failed_prompt = self.failed_prompt.take();
                                 self.confirm_session_settled = false;
                                 if let Some(Execution {
                                     phase: ExecutionPhase::Settled { yielded, .. },
@@ -753,12 +752,21 @@ impl Adapter for Omp {
                                     );
                                 } else if retired {
                                     // A turn of the reader's own, with no run
-                                    // to answer for it, still says so.
-                                    TurnBoundary::Finished {
-                                        key: None,
-                                        outcome: crate::notifications::Kind::Interrupted,
-                                    }
-                                    .publish(&mut step.events);
+                                    // to answer for it, still says so. A prompt
+                                    // that failed before the stop stays failed.
+                                    let outcome = match failed_prompt {
+                                        Some(failed) => {
+                                            self.turn_error.report(
+                                                crate::notifications::Kind::Failed,
+                                                Some(&failed.reason),
+                                                &mut step,
+                                            );
+                                            crate::notifications::Kind::Failed
+                                        }
+                                        None => crate::notifications::Kind::Interrupted,
+                                    };
+                                    TurnBoundary::Finished { key: None, outcome }
+                                        .publish(&mut step.events);
                                 }
                             }
                         }
