@@ -8,12 +8,12 @@
 - `--held-approval` opens a Claude and a Codex chat whose turn asks to run a
   command and waits for the person. After the update each must either still
   wait, and carry on when it is answered, or say that it stopped.
-- `--go-back converted` then installs OLD again as docs/daemon.md describes:
-  it closes the windows, stops NEW's daemon and converts the shared store with
-  NEW's `daemon downgrade-store` before it installs OLD. `--go-back
-  unconverted` leaves the conversion out, as a person who only runs OLD's
-  installer does, and then installs NEW again. The seeded agents, chats,
-  channels and unsent text must be there at the end of either.
+- `--go-back converted` then returns to OLD, which the update kept installed,
+  as docs/daemon.md describes: it closes the windows, stops NEW's daemon,
+  converts the shared store with NEW's `daemon downgrade-store` and selects OLD
+  with the installer. `--go-back unconverted` leaves the conversion out, as a
+  person who only selects OLD does, and then selects NEW again. The seeded
+  agents, chats, channels and unsent text must be there at the end of either.
 """
 from contextlib import closing
 import json
@@ -195,7 +195,9 @@ def painted(rehearsal, window, phrase, visible, timeout=20):
     deadline = time.monotonic()+timeout
     while True:
         observation = rehearsal.observe_window(window)
-        found = observation is not None and visible(words(observation), phrase)
+        # OCR misreads the letter beside the text cursor, which is the first
+        # once a window reopens.
+        found = observation is not None and visible(words(observation), phrase.split(' ', 1)[1])
         if found or time.monotonic() >= deadline:
             return found, observation
 
@@ -266,8 +268,17 @@ def missing(before, after):
     return lost
 
 
+def select(rehearsal, args, version):
+    """Serve VERSION, installed already, once nothing runs."""
+    code, output = rehearsal.call('install', args.new_dir, args.new_version, args.new_installer,
+                                  '--select', version, '--stage-only', timeout=180, check=False)
+    if code:
+        rehearsal.errors.append(f'going back: the installer refused to select {version} (exit {code})')
+    return {'exit': code, 'output': output[-3000:]}
+
+
 def go_back(rehearsal, args, visible):
-    """Install OLD over NEW, and for `unconverted` NEW again."""
+    """Run OLD again, and for `unconverted` NEW after it."""
     saved = read(rehearsal.root)
     evidence = saved['go_back'] = {'how': args.go_back, 'schema': saved.get('old_schema')}
     before = evidence['before'] = inventory(rehearsal)
@@ -276,10 +287,8 @@ def go_back(rehearsal, args, visible):
     try:
         if args.go_back == 'converted':
             _, evidence['converted'] = rehearsal.cli('--no-start', 'daemon', 'downgrade-store', str(saved['old_schema']))
-        code, output = rehearsal.call('install', args.old_dir, args.old_version, args.old_installer, timeout=180, check=False)
-        evidence['install'] = {'exit': code, 'output': output[-3000:]}
-        if code:
-            rehearsal.errors.append(f'going back: OLD\'s installer exited {code}')
+        evidence['select_old'] = select(rehearsal, args, args.old_version)
+        if evidence['select_old']['exit']:
             return
         rehearsal.open_windows(slots)
         rehearsal.wait_windows(slots, version=args.old_version)
@@ -293,7 +302,9 @@ def go_back(rehearsal, args, visible):
                 rehearsal.save_observed_shot(f'went-back-{slot}', observation)
         if args.go_back == 'unconverted':
             rehearsal.close_everything(slots)
-            rehearsal.call('install', args.new_dir, args.new_version, args.new_installer, timeout=180)
+            evidence['select_new'] = select(rehearsal, args, args.new_version)
+            if evidence['select_new']['exit']:
+                return
             rehearsal.open_windows(slots)
             rehearsal.wait_windows(slots, version=args.new_version)
             evidence['forward_again'] = inventory(rehearsal)

@@ -2844,7 +2844,7 @@ if [ "$PENDING_RECOVERY_INSPECTED" -eq 0 ] && [ -z "${CAGENTS_DAEMON_LEASE_FD:-}
 fi
 [ "$CANDIDATE_MARKER_MISMATCH" -eq 0 ] \
     || fail "the retained candidate archive differs; the existing tree was preserved. Inspect '$NEW_VERSION_DIR/bin/cagents' --no-start daemon status"
-[ "$EXISTING_INSTALLED" -eq 0 ] || fail "version $VERSION is already installed at $PREFIX; inspect '$NEW_VERSION_DIR/bin/cagents' --no-start daemon status before retrying"
+[ "$EXISTING_INSTALLED" -eq 0 ] || fail "version $VERSION is already installed at $PREFIX; inspect '$NEW_VERSION_DIR/bin/cagents' --no-start daemon status before retrying, or run that version with a newer release's installer and --select $VERSION --stage-only (docs/daemon.md, Failure and rollback)"
 
 # A copy at a link path is compared with the finished candidate files, so the
 # rewritten desktop and autostart entries count, and with the current version.

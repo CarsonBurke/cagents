@@ -4345,7 +4345,7 @@ All three options record what they found in `records/after/carried.json`.
 and another into the seeded Codex chat in the second one, and sends neither.
 After the update each must still be in its composer, and must not have been
 sent. With `--restart-after-update` they are checked again after the restart,
-and with `--go-back` after OLD is installed again.
+and with `--go-back` after OLD runs again.
 
 `--held-approval` also opens a Claude and a Codex chat whose turns ask to run a
 command and wait for the person. After the update, a request that still waits
@@ -4354,13 +4354,13 @@ longer waits must have ended its run; a run that still reads as waiting, with
 nothing left to answer, fails the rehearsal. The report's Notes say which
 happened to each.
 
-`--go-back` installs OLD again once the update has been checked. `--go-back
+`--go-back` returns to OLD once the update has been checked. `--go-back
 converted` follows [Daemon](daemon.md#failure-and-rollback): it closes the
 windows, stops NEW's daemon, runs NEW's `daemon downgrade-store` with the
-schema OLD's store had, and installs OLD, which must then serve every seeded
-agent and channel. `--go-back unconverted` leaves the conversion out, as
-running only OLD's installer does. It records what OLD's windows show, installs
-NEW again and requires everything to be back. All three options record what
+schema OLD's store had, and selects OLD, which must then serve every seeded
+agent and channel. `--go-back unconverted` leaves the conversion out. It
+records what OLD's windows show, selects NEW again and requires everything to
+be back. All three options record what
 they found in `unfinished.json`.
 
 `--permission-reviewer` rehearses the Permission reviewer becoming a built-in
