@@ -82,6 +82,7 @@ CASES = (
     Case("provider-stdout-noise.py", "HOME", "omp-pipe", name="stdout_noise_omp_home"),
     Case("provider-stdout-noise.py", "CODEX_HOME", "codex-pipe", name="stdout_noise_codex_config"),
     Case("factory-day.py", "CLAUDE_CONFIG_DIR", "day-work"),
+    Case("browser-import-profiles.py", "HOME"),
     Case("claude-long-history.py", "HOME", "long-history"),
     Case("claude-damaged-history.py", "HOME", "damaged-history"),
     Case("claude-steered-history.py", "HOME", "steered-history"),
