@@ -1024,6 +1024,29 @@ fn another_holder_has_the_board_sent_again() {
     assert_eq!(sent(&daemon), first + 1);
 }
 
+/// Nothing else may change on the board until then.
+#[test]
+fn the_board_is_looked_at_again_when_a_size_may_be_tried_again() {
+    use super::super::{own, sizes::Measured};
+    use crate::host::delivery::DeliveryQueue;
+
+    let daemon = Daemon::new();
+    let window = Arc::new(DeliveryQueue::new(1, 16));
+    let watcher = (1, Arc::downgrade(&window));
+    daemon.work.publication().watchers.extend([watcher]);
+    daemon.work.republish(&daemon.host);
+    let within = Duration::from_secs(10 * 60);
+    assert!(daemon.work.republish(&daemon.host) > within);
+
+    let span = own::Span {
+        forks: vec!["base".into()],
+        head: "large".into(),
+    };
+    let given_up = Measured::Unfinished(Instant::now());
+    Arc::make_mut(&mut daemon.work.shared().sizes).insert(Arc::new(span), given_up);
+    assert!(daemon.work.republish(&daemon.host) <= within);
+}
+
 #[test]
 fn a_client_asks_who_holds_the_boards_cards() {
     use crate::{control::ControlClient, host::client};
