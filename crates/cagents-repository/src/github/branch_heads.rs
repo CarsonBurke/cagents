@@ -12,18 +12,20 @@ use super::*;
 /// at one point.
 pub const BRANCH_HEAD_BATCH: usize = 50;
 
-/// A pull request's identity and what a row shows of it. The aggregate check
-/// state comes through the head branch, an object rather than a connection,
-/// so it costs nothing; a pull request whose branch is gone or has moved on
-/// shows its checks as unknown.
-pub(super) const BRANCH_HEAD_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt mergedAt closedAt url reviewDecision mergeable additions deletions changedFiles headRepository{name owner{login}} headRef{target{...on Commit{oid statusCheckRollup{state}}}}";
+/// A pull request's identity and what a row shows of it.
+pub(super) const ROW_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} createdAt updatedAt mergedAt closedAt url reviewDecision mergeable additions deletions changedFiles headRepository{name owner{login}}";
+/// Its aggregate check state, through the head branch, an object rather than
+/// a connection, so it costs nothing; a pull request whose branch is gone or
+/// has moved on shows its checks as unknown.
+pub(super) const HEAD_CHECKS: &str = "headRef{target{...on Commit{oid statusCheckRollup{state}}}}";
 
 /// How many pull requests one branch's lookup reads. A branch with this many
 /// or more, such as a fork's `main`, can't be resolved safely.
 const BRANCH_CANDIDATES: usize = 100;
 
 /// A checked-out branch, from the repository its upstream names, at its
-/// local head commit.
+/// local head commit, or one named without a commit, whose `head_oid` is
+/// empty.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BranchHead {
     pub head_repository: GitHubRepoKey,
@@ -35,7 +37,7 @@ pub struct BranchHead {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchPullRequest {
     /// The pull request at its commit, else the only one from its source
-    /// repository.
+    /// repository; for a branch without a commit, the open one first.
     Found(Box<PullRequest>),
     /// None that is safely this checkout's: none at all, several at its
     /// commit, or too many to tell apart.
@@ -153,10 +155,26 @@ impl<E: ProcessExecutor> GitHubService<E> {
         heads: &[BranchHead],
         cancellation: &CancellationToken,
     ) -> Vec<BranchPullRequest> {
+        self.read_branch_heads(repository, heads, None, cancellation)
+            .0
+    }
+
+    /// As [`Self::resolve_branch_heads`], with each request allowed
+    /// `timeout`, and the failure that left the rest unasked.
+    pub fn read_branch_heads(
+        &self,
+        repository: &GitHubRepoKey,
+        heads: &[BranchHead],
+        timeout: Option<Duration>,
+        cancellation: &CancellationToken,
+    ) -> (Vec<BranchPullRequest>, Option<GitHubError>) {
         if heads.is_empty() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
-        let shared_ctx = (!cancellation.is_cancelled())
+        // A branch named without a commit can come to head another pull
+        // request at any time, which no shared answer would show.
+        let shareable = heads.iter().all(|head| !head.head_oid.is_empty());
+        let shared_ctx = (shareable && !cancellation.is_cancelled())
             .then(|| {
                 Some((
                     polling::shared_root()?,
@@ -197,21 +215,21 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .filter_map(|(index, answer)| answer.is_none().then_some(index))
             .collect();
         let mut updates = Vec::new();
-        let mut failed = false;
+        let mut failure = None;
         for chunk in miss_indices.chunks(BRANCH_HEAD_BATCH) {
-            failed = failed || cancellation.is_cancelled();
+            if cancellation.is_cancelled() {
+                break;
+            }
             let batch_heads: Vec<BranchHead> =
                 chunk.iter().map(|&index| heads[index].clone()).collect();
-            let batch_answers = match (!failed)
-                .then(|| self.branch_head_batch(repository, &batch_heads, cancellation))
-                .and_then(Result::ok)
-            {
-                Some(batch) => batch,
-                None => {
-                    failed = true;
-                    vec![BranchPullRequest::Unanswered; chunk.len()]
-                }
-            };
+            let batch_answers =
+                match self.branch_head_batch(repository, &batch_heads, timeout, cancellation) {
+                    Ok(batch) => batch,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                };
             let recorded_at = polling::now();
             for (&index, answer) in chunk.iter().zip(batch_answers) {
                 if let (Some(keys), Some(ttl)) = (&disk_keys, branch_head_ttl_secs(&answer)) {
@@ -248,16 +266,18 @@ impl<E: ProcessExecutor> GitHubService<E> {
             }
             let _ = repo_cache::record_branch_heads(&root, updates, polling::now());
         }
-        answers
+        let answers = answers
             .into_iter()
             .map(|answer| answer.unwrap_or(BranchPullRequest::Unanswered))
-            .collect()
+            .collect();
+        (answers, failure)
     }
 
     fn branch_head_batch(
         &self,
         repository: &GitHubRepoKey,
         heads: &[BranchHead],
+        timeout: Option<Duration>,
         cancellation: &CancellationToken,
     ) -> Result<Vec<BranchPullRequest>, GitHubError> {
         let query = branch_heads_query(heads.len());
@@ -274,7 +294,18 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .zip(heads)
                 .map(|(name, head)| (name.as_str(), head.branch.as_str().into())),
         );
-        let data = self.graphql(repository, &query, variables, cancellation)?;
+        // A repository GitHub can't resolve leaves its branches unanswered
+        // without saying that GitHub can't be reached.
+        let data = self.graphql_allowing_not_found(
+            repository,
+            &query,
+            variables,
+            cancellation,
+            GraphQlRead {
+                repository_may_be_missing: true,
+                timeout,
+            },
+        )?;
         Ok(heads
             .iter()
             .zip(&names)
@@ -307,7 +338,7 @@ fn branch_heads_query(branches: usize) -> String {
     for index in 0..branches {
         parameters.push_str(&format!(",$b{index}:String!"));
         connections.push_str(&format!(
-            " b{index}:pullRequests(headRefName:$b{index},first:{BRANCH_CANDIDATES},orderBy:{{field:UPDATED_AT,direction:DESC}}){{nodes{{{BRANCH_HEAD_FIELDS}}}}}"
+            " b{index}:pullRequests(headRefName:$b{index},first:{BRANCH_CANDIDATES},orderBy:{{field:UPDATED_AT,direction:DESC}}){{nodes{{{ROW_FIELDS} {HEAD_CHECKS}}}}}"
         ));
     }
     format!(
@@ -315,8 +346,8 @@ fn branch_heads_query(branches: usize) -> String {
     )
 }
 
-/// A row read with [`BRANCH_HEAD_FIELDS`], with its head branch's check
-/// state only while that branch still points at the pull request's head.
+/// A row read with [`ROW_FIELDS`] and [`HEAD_CHECKS`], with its head
+/// branch's check state only while that branch still points at the pull request's head.
 pub(super) fn decode_branch_pull_request(
     mut node: serde_json::Value,
     repository: &GitHubRepoKey,
@@ -344,6 +375,11 @@ fn select_branch_head(candidates: Vec<PullRequest>, head: &BranchHead) -> Branch
         .into_iter()
         .filter(|pr| pr.head_ref_name == head.branch && pr.belongs_to_head(&head.head_repository))
         .collect::<Vec<_>>();
+    // Nothing local says which pull request a branch named without a commit
+    // means, so an earlier one its name was used for gives way to an open one.
+    if head.head_oid.is_empty() && matching.iter().any(|pr| pr.state.0 == "OPEN") {
+        matching.retain(|pr| pr.state.0 == "OPEN");
+    }
     let mut exact = matching
         .iter()
         .enumerate()
@@ -551,6 +587,32 @@ mod tests {
         assert!(moved.status_check_rollup.is_none());
     }
 
+    /// A chat names a branch without saying at which commit.
+    #[test]
+    fn a_branch_named_without_a_commit_is_its_only_open_pull_requests() {
+        let forge = Forge::new(vec![
+            pull_request(1, "reused", "new", "OPEN"),
+            pull_request(2, "reused", "old", "MERGED"),
+            pull_request(3, "done", "a", "MERGED"),
+            pull_request(4, "twice", "a", "OPEN"),
+            pull_request(5, "twice", "b", "OPEN"),
+            pull_request(6, "retired", "a", "CLOSED"),
+            pull_request(7, "retired", "b", "MERGED"),
+        ]);
+        let service = GitHubService::new("gh", forge);
+        let (answers, failure) = service.read_branch_heads(
+            &repository(),
+            &["reused", "done", "twice", "retired"].map(|branch| head(branch, "")),
+            Some(Duration::from_secs(9)),
+            &CancellationToken::new(),
+        );
+        assert!(failure.is_none());
+        assert_eq!(
+            answers.iter().map(number).collect::<Vec<_>>(),
+            [Some(1), Some(3), None, None]
+        );
+    }
+
     #[test]
     fn a_failed_batch_leaves_the_rest_unasked() {
         let forge = Arc::new(Forge {
@@ -562,8 +624,9 @@ mod tests {
         let heads = (0..120)
             .map(|index| head(&format!("branch-{index}"), "a"))
             .collect::<Vec<_>>();
-        let answers =
-            service.resolve_branch_heads(&repository(), &heads, &CancellationToken::new());
+        let (answers, failure) =
+            service.read_branch_heads(&repository(), &heads, None, &CancellationToken::new());
+        assert!(failure.is_some());
         assert_eq!(answers.len(), 120);
         assert!(
             answers
@@ -630,11 +693,23 @@ mod tests {
             third.iter().map(number).collect::<Vec<_>>(),
             [Some(11), Some(12), None]
         );
-        let queries = forge.queries.lock().unwrap();
+        let queries = forge.queries.lock().unwrap().clone();
         assert_eq!(queries.len(), 2);
         // Only the single uncached branch (`fresh-b`) should be queried ($b0, no $b1).
         assert!(queries[1].contains("$b0:String!"), "query: {}", queries[1]);
         assert!(!queries[1].contains("$b1:String!"), "query: {}", queries[1]);
+
+        // Named without a commit, the branch may head another pull request by
+        // now, so GitHub is asked each time.
+        for asked in 3..5 {
+            let answers = service.resolve_branch_heads(
+                &repository(),
+                &[head("cached-a", "")],
+                &CancellationToken::new(),
+            );
+            assert_eq!(number(&answers[0]), Some(11));
+            assert_eq!(forge.queries.lock().unwrap().len(), asked);
+        }
     }
 
     #[test]

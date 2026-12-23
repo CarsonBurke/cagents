@@ -192,6 +192,12 @@ folds them.
 the pull requests, branches and edited directories the table names, with
 their relations.
 
+Add `--survey` for a chat that names many of other people's pull requests at
+once: the turn answers with a table of 20, some among the fifty newest, which
+the window lists itself, and some older, which link by number alone until
+the inspector's list names them. Every one should become a link, with the
+inspector open or closed.
+
 An Antigravity or Muse chat can replay the same turn. Start the session with
 `--acp`, run the script, then send the chat a prompt that contains the word
 `work`. The offline ACP agent reports each step the way Antigravity does: a
@@ -440,9 +446,8 @@ before the limit keep their pull requests and say they may be out of date.
 tool_projects=$(evidence env python3 "$tool/tests/fixtures/work-board-projects.py" |
     python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin)["projects"]))')
 for project in $tool_projects; do evidence cli project open "$project" >/dev/null; done
-evidence drive key ctrl+shift+p >/dev/null
-evidence drive type 'Open Work board' >/dev/null
-evidence drive key Return >/dev/null
+. "$tool/tests/fixtures/lib/palette.sh"
+palette 'Open Work board'
 evidence drive wait 'In review' --timeout 30 >/dev/null
 sleep 10    # the first poll of every project
 evidence env python3 "$tool/tests/fixtures/work-board-projects.py" rate-limit >/dev/null
@@ -1052,7 +1057,7 @@ the separate option below.
 | `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn. `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases. `pending-approval` leaves the child Quinn waiting on its command approval, so its transcript's bar says it waits for your permission. `delete-with-pending-approval` deletes a child after it asks for command approval. `delete-with-late-approval` sends a second approval after deletion. `request-limit` leaves 130 approvals pending, two more than cagents holds. |
 | `terminal-escape` | `terminal-escape-codex.py` | streams terminal escapes; see the script for the file that completes the stream |
 | `usage-resets` | `codex-usage-resets.py` | reports invented usage and reset credits; consumes update only its private fixture state |
-| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, anything else to run the tests. A run answering permission prompts, such as the Permission reviewer's, gets its verdicts instead: approve the tests, deny the deletion, leave the deploy for the person. A prompt whose words include "take your time" keeps that run deciding for 25 seconds first |
+| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, anything else to run the tests. A run answering permission prompts, such as the Permission reviewer's, gets its verdicts instead: approve the tests, deny the deletion, leave the deploy for the person. A prompt whose words include "take your time" keeps that run deciding for 25 seconds first. One that includes "stop responding" hangs it, and "stop responding once" hangs only the first run, so cagents ends it after six minutes and the next one decides. "crash once" ends the first run's app server mid-turn |
 
 `start` copies the peers and their shared helpers into
 `TASK/fixture/libexec/codex`, since the peers load their transport from beside them, creates `home/.codex`, and

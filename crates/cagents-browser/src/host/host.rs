@@ -25,6 +25,7 @@ use cagents_browser::{
     protocol::{self as wire, Event, MenuCommand, MouseButton, PaneId, Pointer, Request, Touch},
     touch::{Finger, Fingers, Heard},
     transport::{self, Channel},
+    zoom,
 };
 use cef::*;
 
@@ -77,6 +78,8 @@ struct Pane {
     buffers: Vec<shm::Buffer>,
     /// A GPU frame arrived for it.
     painted: bool,
+    /// The latest check that one did: see [`watch_frames`].
+    frames_check: u64,
     /// Its main frame committed a document, after which a GPU frame is due.
     /// Until then the browser's list holds at most Chromium's initial empty
     /// entry, which the next commit replaces, so it isn't reported as
@@ -138,8 +141,20 @@ struct Pane {
     /// An agent's DevTools connection has a session on it: see
     /// [`Request::SetConnected`].
     connected: bool,
-    /// The page's JavaScript dialog waiting for the agent to answer it.
+    /// The page's JavaScript dialog waiting for the agent or the person to
+    /// answer it.
     dialog: Option<HeldDialog>,
+    /// The dialogs its other frames asked while the person has `dialog`, in
+    /// order: see [`next_dialog`].
+    waiting: VecDeque<Question>,
+    /// The person went elsewhere while the page waited on a dialog, so it
+    /// asks nothing more until then, or until its next document, or until
+    /// they stop, stay or use it again.
+    leaving: Option<Instant>,
+    /// The person has been asked by the page's document before.
+    asked: bool,
+    /// They want no more of its dialogs.
+    silenced: bool,
     /// Keeps the observer that hears which DevTools target the pane is,
     /// until it has.
     devtools: Option<Registration>,
@@ -164,6 +179,12 @@ struct Pane {
     menu: Option<Menu>,
     /// The page that opened it, until CEF has created its browser.
     opening: Option<Opening>,
+    /// While its page is searched, the match last found and how many there
+    /// are.
+    found: Option<(u32, u32)>,
+    /// How large its page shows, as last reported; none before the first
+    /// report, as the UI may hold what an earlier pane of its card said.
+    zoom: Option<u32>,
 }
 
 /// A window a page opened, whose browser CEF is creating.
@@ -194,6 +215,7 @@ impl Pane {
             targets: Vec::new(),
             buffers: Vec::new(),
             painted: false,
+            frames_check: 0,
             committed: false,
             loaded: false,
             stopped: false,
@@ -220,6 +242,10 @@ impl Pane {
             driven: false,
             connected: false,
             dialog: None,
+            waiting: VecDeque::new(),
+            leaving: None,
+            asked: false,
+            silenced: false,
             devtools: None,
             forgetting: None,
             workers: None,
@@ -228,6 +254,8 @@ impl Pane {
             let_go: false,
             menu: None,
             opening: None,
+            found: None,
+            zoom: None,
         }
     }
 }
@@ -251,13 +279,34 @@ struct Menu {
     frame: String,
 }
 
-/// A page's JavaScript dialog that waits, with nothing shown, for the
-/// agent's `Page.handleJavaScriptDialog`. CEF hears that answer itself and
-/// then resets the dialog state, which lets this go.
+/// A page's JavaScript dialog that waits for the person, whom the UI asks,
+/// or, with nothing shown, for the agent's `Page.handleJavaScriptDialog`.
+/// CEF hears an agent's answer itself and then resets the dialog state,
+/// which lets this go.
 struct HeldDialog {
+    question: Question,
+    /// The UI shows it under this number.
+    shown: Option<u64>,
+}
+
+/// A JavaScript dialog a page asks for.
+struct Question {
     callback: JsdialogCallback,
+    /// A prompt's holds the text it offers whole, however much of it the UI
+    /// is shown.
+    kind: wire::DialogKind,
+    origin: Option<String>,
+    embedder: Option<String>,
+    message: String,
+    /// Whether the page had asked before, once the UI has shown it.
+    again: Option<bool>,
+}
+
+impl Question {
     /// It asks whether to leave the page, which letting go of it allows.
-    unload: bool,
+    fn unload(&self) -> bool {
+        matches!(self.kind, wire::DialogKind::Leave { .. })
+    }
 }
 
 /// Input held while a paste finishes: the paste's text arrives from the
@@ -511,7 +560,7 @@ pub fn stop() {
     let dialogs: Vec<_> = with_host(|host| {
         host.panes
             .values_mut()
-            .filter_map(|pane| pane.dialog.take())
+            .map(|pane| (pane.dialog.take(), std::mem::take(&mut pane.waiting)))
             .collect()
     });
     drop(dialogs);
@@ -582,6 +631,9 @@ pub fn handle(request: Option<Request>) {
         | Request::Forward { pane }
         | Request::Reload { pane, .. }
         | Request::Stop { pane }
+        | Request::Find { pane, .. }
+        | Request::StopFinding { pane }
+        | Request::Zoom { pane, .. }
         | Request::Resize { pane, .. }
         | Request::SetHidden { pane, .. }
         | Request::SetFocus { pane, .. }
@@ -592,6 +644,7 @@ pub fn handle(request: Option<Request>) {
         | Request::Ime { pane, .. }
         | Request::Paste { pane, .. }
         | Request::ContextMenu { pane, .. }
+        | Request::AnswerDialog { pane, .. }
         | Request::SetDriven { pane, .. }
         | Request::SetConnected { pane, .. }
         | Request::FetchPdf { pane, .. }
@@ -601,6 +654,61 @@ pub fn handle(request: Option<Request>) {
             return;
         }
         _ => {}
+    }
+    // Input meant for a page that waits on the person's answer would reach it
+    // all at once after. What ends an earlier press still goes.
+    if let Request::Pointer {
+        pane,
+        action: Pointer::Press { .. },
+        ..
+    }
+    | Request::Touch {
+        pane,
+        action: Touch::Press,
+        ..
+    }
+    | Request::Wheel { pane, .. }
+    | Request::Key {
+        pane,
+        pressed: true,
+        ..
+    }
+    | Request::Ime { pane, .. } = &request
+        && asks_person(*pane)
+    {
+        return;
+    }
+    // Someone who goes on using the page isn't leaving it.
+    if let Request::Pointer {
+        pane,
+        action: Pointer::Press { .. },
+        ..
+    }
+    | Request::Touch {
+        pane,
+        action: Touch::Press,
+        ..
+    }
+    | Request::Key {
+        pane,
+        pressed: true,
+        ..
+    } = &request
+    {
+        with_host(|host| {
+            if let Some(state) = host.panes.get_mut(pane) {
+                state.leaving = None;
+            }
+        });
+    }
+    // Chromium loads nothing in a page that waits on its dialog, so going
+    // elsewhere refuses it. The question before leaving asks about just that.
+    if let Request::Navigate { pane, .. }
+    | Request::Back { pane }
+    | Request::Forward { pane }
+    | Request::Reload { pane, .. } = &request
+    {
+        refuse_dialog(*pane);
     }
     // An input method empties its preedit just before it commits; anything
     // else after the empty preedit ends the composition without text.
@@ -628,6 +736,9 @@ pub fn handle(request: Option<Request>) {
         with_host(|host| {
             if let Some(state) = host.panes.get_mut(pane) {
                 state.restore_scroll = None;
+                if matches!(request, Request::Stop { .. }) {
+                    state.leaving = None;
+                }
             }
         });
     }
@@ -753,6 +864,40 @@ pub fn handle(request: Option<Request>) {
         Request::Stop { pane } => {
             if let Some(browser) = browser(pane) {
                 browser.stop_load();
+            }
+        }
+        Request::Find {
+            pane,
+            text,
+            match_case,
+            forward,
+            next,
+        } => {
+            with_host(|host| {
+                if let Some(state) = host.panes.get_mut(&pane)
+                    && !(next && state.found.is_some())
+                {
+                    state.found = Some((0, 0));
+                }
+            });
+            if let Some(browser) = browser_host(pane) {
+                // Chromium itself starts over for another text or case, or
+                // once stopped. What CEF calls finding the next match is
+                // selecting one at all rather than only counting them.
+                browser.find(
+                    Some(&CefString::from(text.as_str())),
+                    forward.into(),
+                    match_case.into(),
+                    1,
+                );
+            }
+        }
+        Request::StopFinding { pane } => stop_finding(pane),
+        Request::Zoom { pane, step } => {
+            if let Some(browser) = browser_host(pane) {
+                let percent = zoom::step(zoom::percent(browser.zoom_level()), step);
+                browser.set_zoom_level(zoom::level(percent));
+                report_zoom();
             }
         }
         Request::Resize { pane, size, scale } => {
@@ -931,6 +1076,13 @@ pub fn handle(request: Option<Request>) {
         Request::Ime { pane, ime } => input_method(pane, ime),
         Request::Paste { pane, id, text } => paste(pane, id, text),
         Request::ContextMenu { pane, id, command } => context_menu_command(pane, id, command),
+        Request::AnswerDialog {
+            pane,
+            id,
+            accept,
+            text,
+            silence,
+        } => answer_dialog(pane, id, accept, text, silence),
         Request::SetDriven { pane, driven } => {
             let changed = with_host(|host| {
                 let state = host.panes.get_mut(&pane)?;
@@ -938,9 +1090,8 @@ pub fn handle(request: Option<Request>) {
                 (state.driven != driven).then(|| state.driven = driven)
             });
             if changed.is_some() {
-                if !driven {
-                    dismiss_dialog(pane);
-                }
+                // Whoever it waited for no longer answers it.
+                dismiss_dialog(pane, false);
                 guard_workers(pane);
             }
         }
@@ -950,8 +1101,9 @@ pub fn handle(request: Option<Request>) {
                     state.connected = connected;
                 }
             });
-            if !connected {
-                dismiss_dialog(pane);
+            // The person answers a pane its agent doesn't drive.
+            if !connected && driven(pane) {
+                dismiss_dialog(pane, false);
             }
         }
         Request::DownloadDecision { pane, id, decision } => {
@@ -1106,60 +1258,229 @@ pub fn driven(pane: PaneId) -> bool {
     with_host(|host| host.panes.get(&pane).is_some_and(|state| state.driven))
 }
 
-/// Keeps a page's JavaScript dialog waiting for the agent to answer it, if
-/// an agent drives `pane` and is connected to it now; otherwise CEF
-/// dismisses it, as it does any dialog in a windowless browser. `unload` is
-/// a `beforeunload`'s.
+/// Keeps a page's JavaScript dialog waiting for its answer, from the person,
+/// whom the UI asks, or from the agent that drives `pane` and is connected
+/// to it now. When there is no one to answer, CEF dismisses it, as it does
+/// any dialog in a windowless browser.
 ///
 /// An agent that attached without enabling the `Page` domain never hears of
 /// the dialog, so the page waits until it goes or the person takes over, as
 /// it would in any browser an agent drives over DevTools.
-pub fn hold_dialog(pane: PaneId, callback: &JsdialogCallback, unload: bool) -> bool {
-    let (hold, earlier) = with_host(|host| {
+pub fn hold_dialog(
+    pane: PaneId,
+    callback: &JsdialogCallback,
+    kind: wire::DialogKind,
+    origin: Option<String>,
+    message: String,
+) -> bool {
+    // The person reads whose words they are, and an embedded page's aren't
+    // those of the page around it.
+    let embedder = browser(pane)
+        .and_then(|browser| browser.main_frame())
+        .and_then(|main| page_origin(&CefString::from(&main.url()).to_string()))
+        .filter(|main| Some(main) != origin.as_ref())
+        .filter(|_| !matches!(kind, wire::DialogKind::Leave { .. }));
+    ask(
+        pane,
+        Question {
+            callback: callback.clone(),
+            kind,
+            origin,
+            embedder,
+            message,
+            again: None,
+        },
+    )
+}
+
+/// Holds `question` for its answer, or behind the one the person has now;
+/// `false` if no one answers it.
+///
+/// Chromium gives a page half a second to say whether it minds being left,
+/// then leaves it. It stops that clock while its question before leaving
+/// waits for an answer, but starts it again when a dialog of any of the
+/// page's frames ends. So nothing of the page's ends while that question is
+/// up: another's dialog isn't refused but waits, and one already shown goes
+/// behind it.
+fn ask(pane: PaneId, mut question: Question) -> bool {
+    let (hold, earlier, dialog) = with_host(|host| {
+        let id = next_request(host);
         let Some(state) = host.panes.get_mut(&pane) else {
-            return (false, None);
+            return (false, None, None);
         };
-        // CEF follows one dialog a pane's handler holds; a second, from
-        // another of the page's frames, takes its place there, so neither
-        // could be answered: both are dismissed.
+        if let Some(shown) = state.dialog.take_if(|dialog| dialog.shown.is_some()) {
+            if shown.question.unload() || !question.unload() {
+                state.dialog = Some(shown);
+                state.waiting.push_back(question);
+                return (true, None, None);
+            }
+            state.waiting.push_front(shown.question);
+        }
+        // An agent's DevTools answers only the latest dialog, which takes
+        // the earlier one's place in CEF, so neither could be answered: both
+        // are dismissed.
         if let Some(earlier) = state.dialog.take() {
-            return (false, Some(earlier));
+            return (false, Some(earlier), None);
         }
-        let hold = state.driven && state.connected && !state.closing;
-        if hold {
-            state.dialog = Some(HeldDialog {
-                callback: callback.clone(),
-                unload,
-            });
+        let unload = question.unload();
+        let hold = !state.closing
+            && if state.driven {
+                state.connected
+            } else {
+                let leaving = state.leaving.is_some_and(|until| Instant::now() < until);
+                unload || !(state.silenced || leaving)
+            };
+        if !hold {
+            return (false, None, None);
         }
-        (hold, None)
+        let dialog = (!state.driven).then(|| wire::Dialog {
+            id,
+            kind: question.kind.clone(),
+            origin: question.origin.clone(),
+            embedder: question.embedder.clone(),
+            message: question.message.clone(),
+            again: *question
+                .again
+                .get_or_insert_with(|| !unload && std::mem::replace(&mut state.asked, true)),
+        });
+        state.dialog = Some(HeldDialog {
+            question,
+            shown: dialog.is_some().then_some(id),
+        });
+        (true, None, dialog)
     });
     if let Some(earlier) = earlier {
-        dismiss(earlier);
+        dismiss(pane, earlier, false);
+    }
+    if dialog.is_some() {
+        send(Event::Dialog { pane, dialog }, Vec::new());
     }
     hold
 }
 
-/// Forgets the pane's held dialog once CEF has closed or reset it: the
-/// agent answered it, or the page went.
-pub fn dialog_gone(pane: PaneId) {
-    // Released outside the borrow: releasing a callback CEF hasn't run
-    // runs it, which calls back into the dialog handler.
-    let dialog = with_host(|host| host.panes.get_mut(&pane)?.dialog.take());
-    drop(dialog);
-}
-
-/// Dismisses the pane's held dialog, as CEF would have had nobody held
-/// it: a `beforeunload` lets the page go, and the others are cancelled.
-fn dismiss_dialog(pane: PaneId) {
-    // Taken outside the borrow: answering calls back into the handler.
-    if let Some(dialog) = with_host(|host| host.panes.get_mut(&pane)?.dialog.take()) {
-        dismiss(dialog);
+/// Asks the person what another frame asked while they had the dialog that
+/// has just ended, or refuses it if no one answers it any more.
+fn next_dialog(pane: PaneId) {
+    while let Some(question) = with_host(|host| host.panes.get_mut(&pane)?.waiting.pop_front()) {
+        let callback = question.callback.clone();
+        if ask(pane, question) {
+            return;
+        }
+        callback.cont(0, None);
     }
 }
 
-fn dismiss(dialog: HeldDialog) {
-    dialog.callback.cont(dialog.unload.into(), None);
+/// Whether the page in `pane` waits on a dialog the UI shows.
+fn asks_person(pane: PaneId) -> bool {
+    with_host(|host| {
+        host.panes
+            .get(&pane)
+            .and_then(|state| state.dialog.as_ref())
+            .is_some_and(|dialog| dialog.shown.is_some())
+    })
+}
+
+/// How long a page the person is leaving asks nothing more, if nothing else
+/// loads meanwhile: it may have nowhere to go, as back from its first page.
+const LEAVING: Duration = Duration::from_secs(5);
+
+/// Refuses the dialog the UI shows for `pane`, except the question before
+/// leaving its page, and those that would follow it: the page's script goes
+/// on, and may ask again, before the page goes.
+fn refuse_dialog(pane: PaneId) {
+    let dialog = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let dialog = state
+            .dialog
+            .take_if(|dialog| dialog.shown.is_some() && !dialog.question.unload())?;
+        state.leaving = Some(Instant::now() + LEAVING);
+        Some(dialog)
+    });
+    if let Some(dialog) = dialog {
+        dismiss(pane, dialog, false);
+        next_dialog(pane);
+    }
+}
+
+/// Answers the dialog the UI shows as `id`, if the page still waits on it.
+fn answer_dialog(pane: PaneId, id: u64, accept: bool, text: Option<String>, silence: bool) {
+    // Taken outside the borrow: answering calls back into the handler.
+    let dialog = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let dialog = state.dialog.take_if(|dialog| dialog.shown == Some(id))?;
+        state.silenced |= silence;
+        if dialog.question.unload() {
+            state.leaving = accept.then(|| Instant::now() + LEAVING);
+        }
+        Some(dialog)
+    });
+    if let Some(dialog) = dialog {
+        let Question { callback, kind, .. } = dialog.question;
+        // Accepted untouched, a prompt gives back all it offered.
+        let text = text.or(match kind {
+            wire::DialogKind::Prompt { text } => Some(text),
+            _ => None,
+        });
+        let text = text.map(|text| CefString::from(text.as_str()));
+        callback.cont(accept.into(), text.as_ref());
+        watch_frames(pane);
+        next_dialog(pane);
+    }
+}
+
+/// Forgets the pane's held dialog once CEF has closed or reset it: the
+/// agent answered it, or the page went, and with it what its other frames
+/// asked. CEF tells of one dialog at a time, so it says nothing of the end
+/// of one that waited for another's; the page's own going lets go of it.
+pub fn dialog_gone(pane: PaneId) {
+    // Released outside the borrow: releasing a callback CEF hasn't run
+    // runs it, which calls back into the dialog handler.
+    // An answer given here takes the dialog first, so what waits on that
+    // answer isn't let go of when CEF then tells of its end.
+    let gone = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        Some((state.dialog.take()?, std::mem::take(&mut state.waiting)))
+    });
+    let Some((dialog, waiting)) = gone else {
+        return;
+    };
+    if dialog.shown.is_some() {
+        send(Event::Dialog { pane, dialog: None }, Vec::new());
+    }
+    drop((dialog, waiting));
+    watch_frames(pane);
+}
+
+/// Dismisses the pane's held dialog, and those waiting behind it: see
+/// [`dismiss`].
+fn dismiss_dialog(pane: PaneId, closing: bool) {
+    // Taken outside the borrow: answering calls back into the handler.
+    let held = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        Some((state.dialog.take()?, std::mem::take(&mut state.waiting)))
+    });
+    if let Some((dialog, waiting)) = held {
+        dismiss(pane, dialog, closing);
+        for question in waiting {
+            let leaves = closing && question.unload();
+            question.callback.cont(leaves.into(), None);
+        }
+    }
+}
+
+/// Cancels `dialog`, except a `beforeunload`, which lets the page go where
+/// CEF would have, had nobody held it. The person who was asked whether to
+/// leave hasn't said so, and stays unless the pane is `closing`.
+fn dismiss(pane: PaneId, dialog: HeldDialog, closing: bool) {
+    let asked = dialog.shown.is_some();
+    if asked {
+        send(Event::Dialog { pane, dialog: None }, Vec::new());
+    }
+    let leaves = dialog.question.unload() && (closing || !asked);
+    dialog.question.callback.cont(leaves.into(), None);
+    if !closing {
+        watch_frames(pane);
+    }
 }
 
 /// The pane's DevTools target was reported, or couldn't be.
@@ -2056,7 +2377,7 @@ pub fn close(pane: PaneId) {
         );
     }
     // A held `beforeunload` must not keep the pane open.
-    dismiss_dialog(pane);
+    dismiss_dialog(pane, true);
     // A browser not created yet closes once it is: see [`created`].
     if let Some(browser) = browser {
         close_browser(browser);
@@ -2110,7 +2431,7 @@ fn retire(pane: PaneId) {
     if let Some(pool) = pool {
         send(Event::PoolRetired { pane, pool }, Vec::new());
     }
-    dismiss_dialog(pane);
+    dismiss_dialog(pane, true);
     if let Some(browser) = browser {
         if let Some(host) = browser.host() {
             host.set_audio_muted(1);
@@ -4165,12 +4486,86 @@ const LOADED_FRAME_MS: i64 = 3000;
 /// keeps loading: its first paint may wait for a slow stylesheet or script.
 const COMMITTED_FRAME_MS: i64 = 10_000;
 
+/// Chromium found `total` matches in the pane's page so far, and selected the
+/// one numbered `current`. It says less than one for either it doesn't know
+/// yet, and that there are none before it has searched every frame, which only
+/// a `last` report of the search has.
+pub fn found(pane: PaneId, current: i32, total: i32, last: bool) {
+    let found = with_host(|host| {
+        let found = host.panes.get_mut(&pane)?.found.as_mut()?;
+        if let Ok(total) = u32::try_from(total) {
+            found.1 = total;
+        }
+        match u32::try_from(current) {
+            // No match is selected once there are none.
+            _ if found.1 == 0 => found.0 = 0,
+            Ok(current) if current > 0 => found.0 = current,
+            _ => {}
+        }
+        (last || found.1 > 0).then_some(*found)
+    });
+    if let Some((current, total)) = found {
+        send(
+            Event::Found {
+                pane,
+                current,
+                total,
+            },
+            Vec::new(),
+        );
+    }
+}
+
+/// Ends the search of the pane's page, if there is one, leaving its match
+/// selected.
+fn stop_finding(pane: PaneId) {
+    let searched = with_host(|host| host.panes.get_mut(&pane)?.found.take()).is_some();
+    if searched && let Some(browser) = browser_host(pane) {
+        browser.stop_finding(0);
+    }
+}
+
+/// Reports every pane whose page shows at another size than it last did:
+/// Chromium keeps one for each site, which its panes share.
+pub fn report_zoom() {
+    let open: Vec<_> = with_host(|host| {
+        host.panes
+            .iter()
+            .filter_map(|(pane, state)| Some((*pane, state.browser.clone()?)))
+            .collect()
+    });
+    for (pane, browser) in open {
+        let Some(browser) = browser.host() else {
+            continue;
+        };
+        let percent = zoom::percent(browser.zoom_level());
+        let changed = with_host(|host| {
+            host.panes
+                .get_mut(&pane)
+                .is_some_and(|state| state.zoom.replace(percent) != Some(percent))
+        });
+        if changed {
+            send(Event::Zoomed { pane, percent }, Vec::new());
+        }
+    }
+}
+
 /// The pane's main frame committed a document.
 pub fn committed(pane: PaneId) {
+    // Chromium would carry the last page's search on in this one, whose
+    // matches it hasn't counted.
+    stop_finding(pane);
+    // The document that asked is gone.
+    dialog_gone(pane);
+    report_zoom();
     let first = with_host(|host| {
-        host.panes
-            .get_mut(&pane)
-            .is_some_and(|state| !std::mem::replace(&mut state.committed, true))
+        host.panes.get_mut(&pane).is_some_and(|state| {
+            // A new page has asked nothing yet.
+            state.asked = false;
+            state.silenced = false;
+            state.leaving = None;
+            !std::mem::replace(&mut state.committed, true)
+        })
     });
     if first {
         watch_frames(pane);
@@ -4190,21 +4585,24 @@ pub fn loaded(pane: PaneId) {
 }
 
 /// Checks, a while from now, that a GPU frame arrived for a pane that has a
-/// document and shows, until any pane has had one.
+/// document and shows, until any pane has had one. A check still waiting
+/// from an earlier call is dropped.
 fn watch_frames(pane: PaneId) {
-    let delay = with_host(|host| {
-        let state = host.panes.get(&pane)?;
-        if host.accelerated || state.software || state.hidden {
+    let check = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        if host.accelerated || state.software || state.hidden || state.closing {
             return None;
         }
-        match (state.loaded, state.committed) {
-            (true, _) => Some(LOADED_FRAME_MS),
-            (false, true) => Some(COMMITTED_FRAME_MS),
-            (false, false) => None,
-        }
+        let delay = match (state.loaded, state.committed) {
+            (true, _) => LOADED_FRAME_MS,
+            (false, true) => COMMITTED_FRAME_MS,
+            (false, false) => return None,
+        };
+        state.frames_check += 1;
+        Some((state.frames_check, delay))
     });
-    if let Some(delay) = delay {
-        let mut task = client::frames_task(pane);
+    if let Some((check, delay)) = check {
+        let mut task = client::frames_task(pane, check);
         post_delayed_task(ThreadId::UI, Some(&mut task), delay);
     }
 }
@@ -4213,7 +4611,7 @@ fn watch_frames(pane: PaneId) {
 /// other pane has had one either: Chromium's GPU process makes none here,
 /// as where it can't allocate the buffers it shares (issue #7844). The UI
 /// reopens the pane, and the panes it opens later, with software frames.
-pub fn check_frames(pane: PaneId) {
+pub fn check_frames(pane: PaneId, check: u64) {
     let mut outgoing = Vec::new();
     with_host(|host| {
         if host.accelerated {
@@ -4222,7 +4620,17 @@ pub fn check_frames(pane: PaneId) {
         let Some(state) = host.panes.get_mut(&pane) else {
             return;
         };
-        if state.software || state.painted || state.hidden || state.closing {
+        if state.frames_check != check
+            || state.software
+            || state.painted
+            || state.hidden
+            || state.closing
+        {
+            return;
+        }
+        // A page that waits on a dialog draws nothing; its answer starts
+        // the wait again.
+        if state.dialog.is_some() {
             return;
         }
         give_up(

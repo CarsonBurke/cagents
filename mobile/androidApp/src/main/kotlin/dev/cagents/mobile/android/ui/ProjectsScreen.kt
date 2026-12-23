@@ -96,17 +96,16 @@ fun ProjectsScreen(
     val settings by vm.settings.collectAsStateWithLifecycle()
     val now = rememberNow()
     var newWork by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
-    DestinationScaffold("Projects", vm, snackbar, onSettings) { link, padding ->
+    val frame by vm.link.collectAsStateWithLifecycle()
+    DestinationScaffold(
+        "Projects", vm, snackbar, onSettings,
+        onNewChat = ({ newWork = NewWorkTarget.of(vm.projectToStartIn()) }).takeIf { frame.canStartChat },
+    ) { link, padding ->
         // Before the list's early returns: a start under way stays in view if the projects go.
         newWork?.let { target ->
             NewWorkSheet(
                 vm,
                 target,
-                projectName = agents?.tree?.projects?.firstOrNull { it.id == target.project }?.name?.ifBlank { null } ?: "Untitled project",
-                channelTitle = null,
-                channelWorktree = null,
-                computer = computerName(settings.name, link.host, settings.host),
-                live = link.live,
                 // The channel shows the agent starting, and opens on its tab once it is listed.
                 onStarted = { onOpen(ChannelPlace.channelKey(it.channel), null) },
                 onDismiss = { newWork = null },
@@ -129,7 +128,7 @@ fun ProjectsScreen(
         val rows = Rows(list, selected, now, onOpen, shown.computerChanges, vm::alertSeen, shown.dismissed)
         LazyColumn(
             state = list,
-            contentPadding = PaddingValues(bottom = padding.calculateBottomPadding() + 16.dp),
+            contentPadding = PaddingValues(bottom = padding.calculateBottomPadding() + if (link.canStartChat) NewChatRoom else 16.dp),
             // Below the bars rather than scrolling under them, so a project's
             // header stays in sight while its rows scroll beneath it.
             modifier = Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()),
@@ -311,7 +310,7 @@ private fun ProjectHeader(
     list: LazyListState,
     key: String,
     onToggle: (() -> Unit)?,
-    /** Opens the New channel sheet for the project, when work can start from the phone. */
+    /** Opens the New chat sheet for the project, when work can start from the phone. */
     onNew: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
