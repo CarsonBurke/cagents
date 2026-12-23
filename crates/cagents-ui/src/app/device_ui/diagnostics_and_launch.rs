@@ -318,6 +318,11 @@ impl State {
         self.busy
     }
 
+    /// Whether the open file's text is on its way to the device.
+    pub(super) fn saving(&self) -> bool {
+        self.busy && matches!(self.pending, Some(Operation::Write { .. }))
+    }
+
     pub(super) fn can_browse(&self) -> bool {
         !self.path.is_empty() && (!self.busy || self.directory_read.is_some())
     }

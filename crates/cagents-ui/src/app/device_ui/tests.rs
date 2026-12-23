@@ -3943,10 +3943,11 @@ fn unsaved_file_blocks_navigation_and_close_until_explicit_save_or_discard() {
 #[test]
 fn save_acknowledgement_leaves_edits_made_during_the_write_dirty() {
     for (durability_error, notice) in [
-        (None, "Saved on device"),
+        // The later edits aren't on the device, so it doesn't say saved.
+        (None, None),
         (
             Some("directory sync failed"),
-            "Saved on device; durability could not be confirmed: directory sync failed",
+            Some("Saved on device; durability could not be confirmed: directory sync failed"),
         ),
     ] {
         let mut app = loaded_file();
@@ -3968,7 +3969,7 @@ fn save_acknowledgement_leaves_edits_made_during_the_write_dirty() {
         ));
         acknowledge_editor_save(&mut app, durability_error);
         assert!(!app.device_ui.busy);
-        assert_eq!(app.device_ui.notice.as_deref(), Some(notice));
+        assert_eq!(app.device_ui.notice.as_deref(), notice);
         assert_eq!(app.device_ui.content.text(), "unsaved draft!");
         assert!(app.device_ui.dirty());
 
@@ -6454,4 +6455,43 @@ fn content_matches_str_agrees_with_serialized_text() {
             assert!(!content_matches_str(&content, shorter));
         }
     }
+}
+
+/// While a save is on its way the open file says so, in place of the
+/// dialog's "Connecting…"; once acknowledged it says it is saved, until the
+/// next edit makes that untrue.
+#[test]
+fn a_save_says_it_is_saving_then_saved_until_the_next_edit() {
+    let shown = |app: &Cagents| {
+        super::super::chat_ui::tests::texts(app.device_dialog(), iced::Size::new(1200.0, 800.0))
+    };
+    let says = |texts: &[String], text: &str| texts.iter().any(|shown| shown == text);
+    let mut app = loaded_file();
+    let texts = shown(&app);
+    assert!(says(&texts, "Unsaved changes"), "{texts:?}");
+    assert!(!says(&texts, "Saving…"), "{texts:?}");
+
+    drop(app.update_device(Action::Save));
+    let texts = shown(&app);
+    assert!(says(&texts, "Saving…"), "{texts:?}");
+    for stale in ["Unsaved changes", "Connecting…", "Saved on device"] {
+        assert!(!says(&texts, stale), "{stale}: {texts:?}");
+    }
+
+    acknowledge_editor_save(&mut app, None);
+    let texts = shown(&app);
+    assert!(says(&texts, "Saved on device"), "{texts:?}");
+    assert!(!says(&texts, "Saving…"), "{texts:?}");
+
+    // Moving the cursor changes nothing that was saved.
+    drop(app.update_device(Action::Edit(text_editor::Action::Move(
+        text_editor::Motion::DocumentEnd,
+    ))));
+    assert_eq!(app.device_ui.notice.as_deref(), Some("Saved on device"));
+    drop(app.update_device(Action::Edit(text_editor::Action::Edit(
+        text_editor::Edit::Insert('!'),
+    ))));
+    let texts = shown(&app);
+    assert!(says(&texts, "Unsaved changes"), "{texts:?}");
+    assert!(!says(&texts, "Saved on device"), "{texts:?}");
 }
