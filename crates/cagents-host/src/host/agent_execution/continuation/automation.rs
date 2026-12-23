@@ -55,47 +55,74 @@ impl Run {
     }
 }
 
-/// What a firing says while its work waits. `back` is when the first account
-/// it may use is back, in Unix milliseconds; `every` says that more than one
-/// may take it and none can.
-fn waiting(
+/// What keeps an automation's work from its account.
+struct Stop<'a> {
     cause: Cause,
-    run: Run,
     provider: Provider,
-    name: Option<&str>,
+    /// The account's name.
+    name: Option<&'a str>,
+    /// More than one account may take the work, and none can.
     every: bool,
-    back: Option<u64>,
-    calendar: &Calendar,
-) -> String {
-    let (provider, verb) = (provider.label(), run.verb());
-    let account = || name.map_or_else(|| format!("the {provider} account"), str::to_owned);
-    match cause {
-        Cause::Usage => {
-            let out = if every {
-                format!("every {provider} account")
-            } else {
-                account()
-            };
-            let until = back
-                .and_then(timestamp_ms)
-                .and_then(|back| calendar.until(back));
-            match until {
-                Some(until) => format!(
-                    "{AWAITING_USAGE}: {out} is out until {until}. The run {verb} by itself then."
-                ),
-                None => format!(
-                    "{AWAITING_USAGE}: {out} is out. The run {verb} by itself once there is usage again."
-                ),
+    /// When the first of them is back.
+    until: Option<String>,
+}
+
+impl Stop<'_> {
+    /// What its firing says of it.
+    fn says(&self) -> String {
+        let provider = self.provider.label();
+        let account = || match self.name {
+            Some(name) => name.to_owned(),
+            None => format!("the {provider} account"),
+        };
+        match self.cause {
+            Cause::Usage => {
+                let out = if self.every {
+                    format!("every {provider} account")
+                } else {
+                    account()
+                };
+                match &self.until {
+                    Some(until) => format!("{out} is out until {until}."),
+                    None => format!("{out} is out."),
+                }
+            }
+            Cause::SignIn => {
+                format!("{} is signed out. Sign in to it under Accounts", account())
+            }
+            Cause::Capacity => format!("{provider} has no capacity for it now."),
+        }
+    }
+
+    /// What its firing says while `run` waits for that to pass.
+    fn waiting(&self, run: Run) -> String {
+        let (says, verb) = (self.says(), run.verb());
+        match self.cause {
+            Cause::Usage if self.until.is_some() => {
+                format!("{AWAITING_USAGE}: {says} The run {verb} by itself then.")
+            }
+            Cause::Usage => format!(
+                "{AWAITING_USAGE}: {says} The run {verb} by itself once there is usage again."
+            ),
+            Cause::SignIn => {
+                format!("{AWAITING_SIGN_IN}: {says}, and the run {verb} by itself.")
+            }
+            Cause::Capacity => {
+                format!("{AWAITING_CAPACITY}: {says} The run {verb} by itself once it has.")
             }
         }
-        Cause::SignIn => format!(
-            "{AWAITING_SIGN_IN}: {} is signed out. Sign in to it under Accounts, and the run {verb} by itself.",
-            account()
-        ),
-        Cause::Capacity => format!(
-            "{AWAITING_CAPACITY}: {provider} has no capacity for it now. The run {verb} by itself once it has."
-        ),
     }
+
+    /// What its firing says where the work can't wait.
+    fn refusal(&self) -> String {
+        let says = self.says();
+        format!("Could not start: {}.", says.trim_end_matches('.'))
+    }
+}
+
+/// How a firing says when `back`, in Unix milliseconds, is.
+fn until(back: Option<u64>, calendar: &Calendar) -> Option<String> {
+    calendar.until(timestamp_ms(back?)?)
 }
 
 /// Reads the accounts a firing waits for without holding up the scheduler,
@@ -221,23 +248,28 @@ pub(in crate::host) fn route(host: &SharedHost, spec: &Spec) -> Result<Routed, S
     if let Some(routed) = routed {
         return Ok(routed);
     }
-    let mut why = waiting(
+    let stop = Stop {
         cause,
-        Run::New,
-        spec.provider,
-        accounts.label(&account),
-        !others.is_empty() && barred.is_empty(),
-        first_back(&accounts, others.iter().chain([&account]), model, effort),
-        &Calendar::now(),
-    );
+        provider: spec.provider,
+        name: accounts.label(&account),
+        every: !others.is_empty() && barred.is_empty(),
+        until: until(
+            first_back(&accounts, others.iter().chain([&account]), model, effort),
+            &Calendar::now(),
+        ),
+    };
+    let mut why = stop.waiting(Run::New);
     let room_elsewhere = !barred.is_empty() && elsewhere(&BTreeSet::from([account.id()])).is_some();
     if room_elsewhere && accounts.may_route(Some(&spec.target.repository), spec.provider) {
         why.push_str(" To let it use an account with room now, choose Auto as its account.");
     }
-    Ok(Routed::to(AccountRoute::Wait(AccountWait {
-        why,
-        sign_in: (cause == Cause::SignIn).then(|| account.id()),
-    })))
+    Ok(Routed::to(AccountRoute::Wait {
+        wait: AccountWait {
+            why,
+            sign_in: (cause == Cause::SignIn).then(|| account.id()),
+        },
+        refusal: stop.refusal(),
+    }))
 }
 
 /// When the first of the accounts that `may` take the work is back.
@@ -440,15 +472,14 @@ impl Attempt<'_> {
                 .as_ref()
                 .and_then(|on| accounts.label_of(provider, on));
             AccountWait {
-                why: waiting(
-                    automation.cause,
-                    Run::Stopped,
+                why: Stop {
+                    cause: automation.cause,
                     provider,
-                    own,
-                    !waits.own,
-                    waits.until_ms,
-                    &Calendar::now(),
-                ),
+                    name: own,
+                    every: !waits.own,
+                    until: until(waits.until_ms, &Calendar::now()),
+                }
+                .waiting(Run::Stopped),
                 sign_in: self
                     .wait
                     .on
@@ -535,9 +566,22 @@ mod tests {
     #[test]
     fn a_wait_names_the_account_and_what_ends_it() {
         let back = Some(1_772_548_200_000);
-        let say = |cause, run, name, every, back| {
-            waiting(cause, run, Provider::Claude, name, every, back, &calendar())
+        let stop = |cause, name, every, back| Stop {
+            cause,
+            provider: Provider::Claude,
+            name,
+            every,
+            until: until(back, &calendar()),
         };
+        let say = |cause, run, name, every, back| stop(cause, name, every, back).waiting(run);
+        assert_eq!(
+            stop(Cause::Usage, Some("Work"), false, back).refusal(),
+            "Could not start: Work is out until tomorrow."
+        );
+        assert_eq!(
+            stop(Cause::SignIn, Some("Work"), false, None).refusal(),
+            "Could not start: Work is signed out. Sign in to it under Accounts."
+        );
         assert_eq!(
             say(Cause::Usage, Run::New, Some("Work"), false, back),
             "Waiting for usage: Work is out until tomorrow. The run starts by itself then."

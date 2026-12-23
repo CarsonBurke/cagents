@@ -1897,6 +1897,11 @@ impl Registry {
         Ok(automation)
     }
 
+    /// Whether what `automation` has under way only waits.
+    pub(crate) fn automation_run_waits(&self, automation: &Automation) -> Result<bool, String> {
+        active_firing_waits(&self.db, automation)
+    }
+
     /// Every material edit pauses execution until the user reviews it again.
     /// Changing only name or visibility preserves consent and the existing deadline.
     pub(crate) fn edit_automation(
@@ -1938,10 +1943,13 @@ impl Registry {
             || (material && target_changed);
         let new_target = definition.agent.target != automation.definition.agent.target;
         if material && (automation.active_firing.is_some() || automation.blocked.is_some()) {
-            return Err(
-                "Resolve the active or interrupted run before changing its execution definition"
-                    .into(),
-            );
+            return Err(match active_firing_waits(&tx, &automation)? {
+                true => CANCEL_WAITING.into(),
+                false => {
+                    "Resolve the active or interrupted run before changing its execution definition"
+                        .into()
+                }
+            });
         }
         if new_agent {
             require_closed_reuse(&tx, &automation)?;
@@ -3067,8 +3075,9 @@ pub(crate) enum AccountRoute {
     Saved,
     /// One that can take the work, and why this one.
     On(RunAccount),
-    /// None can take the work now. The firing waits.
-    Wait(AccountWait),
+    /// None can take the work now. The firing waits, or fails saying
+    /// `refusal` where its work is of no use later.
+    Wait { wait: AccountWait, refusal: String },
     /// Its directory or its account is not what it was saved with. The firing
     /// fails before anything is created for it.
     Refused(String),
@@ -3090,6 +3099,18 @@ const SLOT_WAITED: &str = "Waited for an agent slot before starting.";
 /// An active firing with no run that holds a precheck slot: in its precheck
 /// or awaiting that precheck's cleanup, not waiting for an agent slot.
 const HOLDS_PRECHECK: &str = "f.run_id IS NULL AND f.state<>'\"accepted\"'";
+
+/// Why an automation can't change while its run waits, and what lets it.
+pub(crate) const CANCEL_WAITING: &str =
+    "This automation has a run that is waiting. Cancel that run first, then make the change.";
+
+/// Whether what `automation` has under way only waits, for an account say.
+fn active_firing_waits(db: &Connection, automation: &Automation) -> Result<bool, String> {
+    let Some(firing) = automation.active_firing else {
+        return Ok(false);
+    };
+    Ok(read_firing(db, firing)?.waits_for().is_some())
+}
 
 /// Whether a firing claimed earlier may still start: its definition is the
 /// one it was claimed under, and a scheduled one's automation is enabled.
@@ -3173,7 +3194,13 @@ fn accept_firing(
         return Ok(None);
     }
     let creates_agent = matches!(&destination, Destination::New(_));
-    if creates_agent && let AccountRoute::Wait(wait) = route {
+    if creates_agent && let AccountRoute::Wait { wait, refusal } = route {
+        if definition.when.answers_prompts() {
+            // An agent is stopped until its prompt is answered, and a person
+            // may answer it instead.
+            refuse_start(tx, automation, firing, refusal.clone(), false, now_ms)?;
+            return Ok(None);
+        }
         // As when no agent slot is free: nothing was started, and the
         // scheduler asks again. A reused agent's conversation has an account
         // of its own, which may have moved since; its run waits if stopped.

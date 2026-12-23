@@ -429,6 +429,45 @@ fn an_automation_that_names_an_account_waits_for_it() {
     );
 }
 
+/// To use another account instead of waiting, the waiting run is cancelled
+/// first, and the refusal says so.
+#[test]
+fn a_waiting_automation_changes_account_once_its_run_is_cancelled() {
+    if isolated(
+        "host::automations::broker::account_tests::a_waiting_automation_changes_account_once_its_run_is_cancelled",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let mut fixture = Fixture::new("Read the owned fixture");
+    let mut definition = fixture.automation.definition.clone();
+    definition.agent.account = Some(fixture.accounts.default.id());
+    fixture.automation = service::create(&fixture.host, definition.clone()).unwrap();
+    let default = &fixture.accounts.default;
+    fixture.accounts.keep(default, UsageStatus::NeedsLogin, 0.0);
+    let firing = fixture.fire();
+    fixture.waits(&firing, AWAITING_SIGN_IN);
+    definition.agent.account = Some(fixture.accounts.other.id());
+    let id = fixture.automation.id;
+    let change = || {
+        let revision = {
+            let registry = fixture.handle.0.registry.lock().unwrap();
+            registry.automation(id).unwrap().revision
+        };
+        service::edit(&fixture.host, id, revision, definition.clone())
+    };
+    assert_eq!(change().unwrap_err(), crate::host::model::CANCEL_WAITING);
+    fixture.handle.cancel(id, firing.id).unwrap();
+    eventually("the waiting run being cancelled", || {
+        fixture.saved(&firing).state == FiringState::Cancelled
+    });
+    assert_eq!(
+        change().unwrap().definition.agent.account,
+        Some(fixture.accounts.other.id())
+    );
+}
+
 /// The scheduler that starts it is not the one that had it wait.
 #[test]
 fn a_new_run_waits_for_the_account_chosen_for_it() {

@@ -470,10 +470,16 @@ fn retire_reuse_under_control(
         );
     }
     if automation.active_firing.is_some() || automation.blocked.is_some() {
-        return Err(
+        let waits = agent_execution::registry(host)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation_run_waits(automation)?;
+        return Err(if waits {
+            crate::host::model::CANCEL_WAITING.into()
+        } else {
             "Resolve the active or interrupted run before changing or removing this automation"
-                .into(),
-        );
+                .into()
+        });
     }
     let Some(agent) = automation.reuse_agent else {
         return Ok(());
