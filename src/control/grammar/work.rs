@@ -29,7 +29,7 @@ pub enum WorkCommand {
     },
     /// Merge a pull request that is ready.
     #[command(
-        after_help = "Without --head this only shows the pull request, its last commit and where it goes, with the command that merges exactly that. One that isn't ready, has other commits by then or goes elsewhere is refused with the reason: nothing waits, and nothing is tried again later. Only you can do this, not an agent."
+        after_help = "Without --head this only shows the pull request, its last commit and where it goes, with the command that merges exactly that. One that isn't ready, has other commits by then or goes elsewhere is refused with the reason: nothing waits, and nothing is tried again later. The commit says what GitHub proposes, without lines that credit an AI. Only you can do this, not an agent."
     )]
     Land {
         /// The pull request's number in this project, its URL or

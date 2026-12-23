@@ -3,14 +3,18 @@
 
 use super::*;
 
-/// How long to wait before each further read while GitHub is still working out
-/// whether a pull request can be merged. It starts on that when it is asked,
-/// and takes a few seconds after another merge moved the base.
-const SETTLES_AFTER: [Duration; 3] = [
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-];
+/// What the commit of a merge is.
+#[derive(Debug, Clone, Copy)]
+pub enum MergeCommit<'a> {
+    /// What the person was shown, word for word. A merge that makes no commit
+    /// of its own has no message.
+    Shown {
+        method: MergeMethod,
+        message: Option<&'a MergeMessage>,
+    },
+    /// What GitHub proposes, without the lines that credit an AI.
+    Proposed,
+}
 
 /// What came of asking once.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,44 +26,23 @@ pub enum DecisionOutcome {
     Unknown,
 }
 
-/// Merges `key` into `into` if GitHub still finds it ready at `head`, which
-/// is asked first: what the person was shown may be a while old. GitHub itself
-/// refuses nothing over a check its rules don't require, and lets an
-/// administrator past the rules, so it merges only what it said is ready.
+/// Merges `key` into `into` if GitHub finds it ready at `head`, which is asked
+/// first: what the person was shown may be a while old. GitHub itself refuses
+/// nothing over a check its rules don't require, and may let an administrator
+/// past the rules it has. So only what it said is ready is merged, and not what
+/// it is still working out.
 pub fn merge_as_shown(
     api: &dyn GitHubReviewApi,
     key: &PullRequestKey,
     head: &str,
     into: &str,
-    cancellation: &CancellationToken,
-) -> DecisionOutcome {
-    merge_once_settled(api, key, head, into, &SETTLES_AFTER, cancellation)
-}
-
-fn merge_once_settled(
-    api: &dyn GitHubReviewApi,
-    key: &PullRequestKey,
-    head: &str,
-    into: &str,
-    settles_after: &[Duration],
+    commit: MergeCommit<'_>,
     cancellation: &CancellationToken,
 ) -> DecisionOutcome {
     let refused = |reason: &str| DecisionOutcome::Refused(reason.into());
-    let mut settles_after = settles_after.iter();
-    let now = loop {
-        let now = match read_as_shown(api, key, head, cancellation) {
-            Ok(now) => now,
-            Err(reason) => return DecisionOutcome::Refused(reason),
-        };
-        // Whatever it finds, a check that failed or still runs holds it back.
-        let is_settling = now.merge.is_some_and(|merge| {
-            merge.status == MergeStatus::Unknown
-                && matches!(merge.checks, None | Some(ChecksOutcome::Passed))
-        });
-        match settles_after.next() {
-            Some(wait) if is_settling => pause(*wait, cancellation),
-            _ => break now,
-        }
+    let now = match read_as_shown(api, key, head, cancellation) {
+        Ok(now) => now,
+        Err(reason) => return DecisionOutcome::Refused(reason),
     };
     let (Some(ready), Some(pull_request)) = (now.merge, &now.metadata) else {
         return refused("GitHub didn't say whether it can be");
@@ -73,23 +56,23 @@ fn merge_once_settled(
     if let Some(reason) = ready.held_back(pull_request) {
         return DecisionOutcome::Refused(reason);
     }
-    outcome(api.merge_pull_request(
-        &key.repository,
-        &now.context.pull_request_id,
-        head,
-        ready.method,
-        cancellation,
-    ))
-}
-
-/// Waits for `wait`, or until it is cancelled.
-fn pause(wait: Duration, cancellation: &CancellationToken) {
-    let (waker, woken) = std::sync::mpsc::sync_channel(1);
-    let _waker = cancellation.register_signal(waker);
-    if !cancellation.is_cancelled() {
-        // Either way there is nothing left to wait for.
-        let _ = woken.recv_timeout(wait);
-    }
+    let id = &now.context.pull_request_id;
+    let proposed;
+    let (method, message) = match commit {
+        MergeCommit::Shown { method, message } => (method, message),
+        MergeCommit::Proposed => {
+            let method = ready.method;
+            proposed = match api.proposed_merge_message(&key.repository, id, method, cancellation) {
+                Ok(message) => message.map(|message| MergeMessage {
+                    body: ai_credit::left_out(&message.body).0,
+                    ..message
+                }),
+                Err(error) => return DecisionOutcome::Refused(error.reported_detail()),
+            };
+            (method, proposed.as_ref())
+        }
+    };
+    outcome(api.merge_pull_request(&key.repository, id, head, method, message, cancellation))
 }
 
 /// Closes `key` without merging it, and keeps its branch, if its last commit
@@ -146,6 +129,3 @@ fn outcome(answer: Result<ReviewMutationOutcome<()>, GitHubError>) -> DecisionOu
         Err(error) => DecisionOutcome::Refused(error.reported_detail()),
     }
 }
-
-#[cfg(test)]
-mod tests;

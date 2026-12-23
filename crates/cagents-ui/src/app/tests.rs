@@ -4966,6 +4966,7 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
             repository: GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
             number: 1,
             url: Url::parse("https://github.com/o/r/pull/1").unwrap(),
+            changes: false,
         }),
         Message::PullRequestUi(pull_request_ui::Action::OpenChanges {
             card: focused,

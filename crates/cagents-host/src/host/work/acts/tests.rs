@@ -45,6 +45,8 @@ struct Forge {
     asked: Mutex<Vec<String>>,
     /// The base, branch, title and text of what was last opened.
     opened_with: Mutex<Vec<String>>,
+    /// What the commit of the last merge says.
+    merged_with: Mutex<Option<String>>,
     /// Where its branches are, when it has any.
     hub: Mutex<Option<PathBuf>>,
 }
@@ -59,6 +61,7 @@ impl Forge {
             answer: Mutex::default(),
             asked: Mutex::default(),
             opened_with: Mutex::default(),
+            merged_with: Mutex::default(),
             hub: Mutex::default(),
         })
     }
@@ -182,6 +185,14 @@ impl Forge {
             .then(|| json!({"data": {name: {"pullRequest": {"id": pull["id"]}}}}))
     }
 
+    /// What it would have the commit of a merge say.
+    fn proposes() -> Value {
+        json!({"data": {"node": {
+            "mergeHeadline": "Fix it (#7)",
+            "mergeBody": "Why.\n\nCo-authored-by: Claude <claude@example.com>",
+        }}})
+    }
+
     /// What is read just before it is asked to change something.
     fn read(&self) -> Value {
         let mut pull = self.pulls.lock().unwrap()[0].clone();
@@ -238,7 +249,13 @@ impl ProcessExecutor for Forge {
             .and_then(|query| query.split_once('{')?.1.split_once('('))
             .map(|(name, _)| name);
         let body = match mutation {
-            Some(name) => self.mutate(name, value("head")),
+            Some(name) => {
+                *self.merged_with.lock().unwrap() = value("headline")
+                    .zip(value("body"))
+                    .map(|(title, body)| format!("{title}\n\n{body}"));
+                self.mutate(name, value("head"))
+            }
+            None if value("query").unwrap().contains("mergeHeadline") => Some(Self::proposes()),
             None => Some(self.read()),
         };
         let body = body.ok_or_else(|| Self::lost(command))?;
@@ -291,6 +308,9 @@ fn a_pull_request_is_merged_or_closed_once() {
     assert_eq!(merge(&forge), Outcome::Merged);
     assert_eq!(merge(&forge), refused("it had already been merged"));
     assert_eq!(forge.asked(), ["mergePullRequest"]);
+    // As GitHub proposes it, but for the line that credits an AI.
+    let said = forge.merged_with.lock().unwrap().clone();
+    assert_eq!(said.as_deref(), Some("Fix it (#7)\n\nWhy."));
 
     let forge = Forge::with_one();
     assert_eq!(close(&forge), Outcome::Closed);
@@ -333,6 +353,11 @@ fn one_that_is_not_ready_is_refused_and_not_waited_for() {
         forge.change("rollup", json!(checks));
         assert_eq!(merge(&forge), refused(reason));
     }
+    // GitHub may let an administrator past the rules it hasn't looked at yet.
+    forge.change("mergeStateStatus", json!("UNKNOWN"));
+    forge.change("rollup", json!("SUCCESS"));
+    let reason = "GitHub is still working out whether it can be";
+    assert_eq!(merge(&forge), refused(reason));
     assert!(forge.asked().is_empty());
     // Nor is what GitHub itself refuses asked for again.
     forge.change("mergeStateStatus", json!("CLEAN"));

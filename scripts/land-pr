@@ -111,27 +111,19 @@ CONFLICT, HEAD_MOVED, REFUSED, CI_FAILED, TIMED_OUT = 3, 4, 5, 6, 7
 GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")
 
-AI = r"\b(claude|anthropic|openai|codex|chatgpt|gpt|copilot)(?![a-z])"
-# Lines removed from commit messages. Only lines shaped as a whole trailer or
-# footer go: commit bodies here often discuss Claude and Codex as providers,
-# and wrapped prose can start a line with "written by Codex ...".
-ATTRIBUTION = [re.compile(pattern, re.IGNORECASE) for pattern in (
-    # Co-Authored-By, Generated-by, Assisted-by ... whose value is an AI.
-    rf"^\s*[a-z]+(-[a-z]+)*-by:\s*\W*{AI}",
-    rf"^\s*ai(-[a-z]+)+:",  # AI-Assisted: and the like.
-    # A footer that is the whole line, with an optional emoji and link.
-    rf"^\W*(generated|made|created|built|written)\s+(with|by|using)\s+\W*(openai\s+)?{AI}"
-    r"([\s-]+(code|cli|opus|sonnet|haiku|agent|[\d.]+[a-z]?))*\W*(\([^)]*\))?\W*$",
-    r"noreply@(anthropic|openai)\.com",
-    r"claude\.com/claude-code",
-)]
+# The lines removed from commit messages, which the app's own merges leave out
+# too. The first names the AIs that {ai} stands for in the rest.
+AI, *ATTRIBUTION = [
+    line for line in (ROOT / "crates/cagents-repository/src/github/ai_credit.txt")
+    .read_text().splitlines()
+    if line and not line.startswith("#")]
+AI = rf"({AI})"
+ATTRIBUTION = [re.compile(pattern.replace("{ai}", AI), re.IGNORECASE) for pattern in ATTRIBUTION]
 # Attribution that may not remain anywhere: the title, which is never
 # stripped, and trailers quoted or indented mid-line. Prose that only
 # mentions a provider, a trailer or a footer passes.
-SURVIVORS = [re.compile(pattern, re.IGNORECASE) for pattern in (
-    *(pattern.pattern for pattern in ATTRIBUTION),
-    rf"\b[a-z]+-by:\s*\W*{AI}[^\n]*<[^>\s]+@[^>\s]+>",
-)]
+SURVIVORS = [*ATTRIBUTION,
+             re.compile(rf"\b[a-z]+-by:\s*\W*\b{AI}(?![a-z])[^\n]*<[^>\s]+@[^>\s]+>", re.IGNORECASE)]
 # Subjects of merges that only bring main into the branch.
 MAIN_SYNC = re.compile(rf"Merge (remote-tracking )?(branch )?'?(origin/)?{BASE}'?( of \S+)?( into \S+)?\s*",
                        re.IGNORECASE)

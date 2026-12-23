@@ -19,7 +19,9 @@
 #       files viewed or not, which rewrites their viewerViewedState here.
 #       It is ready to merge as its mergeStateStatus says (CLEAN unless given),
 #       by an account with fixtureViewerPermission (WRITE unless given), and
-#       merging it rewrites its state here.
+#       merging it rewrites its state here. fixtureMergeMessage, {title, body},
+#       is what GitHub proposes for the merge's commit, and becomes what the
+#       merge asked for.
 #       fixtureReviewThreads supplies the review threads, when present.
 #   home/.config/fixture-forge-issues.json  An array of issues, each with
 #       number, url (https://github.com/OWNER/NAME/issues/N), title, state
@@ -104,7 +106,7 @@ checks_jq='
             else . end))};'
 browser_jq="$checks_jq"'
     def browser_row:
-        del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission)
+        del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission, .fixtureMergeMessage)
         | .headRepository.owner = .headRepositoryOwner
         | .commits = {nodes: [{commit: {statusCheckRollup:
             (if (.statusCheckRollup // [] | length) == 0 then null
@@ -544,7 +546,7 @@ review_read() {
                 if length > $offset + 100 then ($offset + 100 | tostring) else null end);
         (.fixtureViewerPermission // "WRITE") as $permission
         | (if $section == "context" then
-            del(.fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission) + {viewerDidAuthor: (.author.login == $login),
+            del(.fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission, .fixtureMergeMessage) + {viewerDidAuthor: (.author.login == $login),
                 mergeStateStatus: (if .state == "OPEN" then .mergeStateStatus // "CLEAN" else "UNKNOWN" end),
                 commits: {nodes: [{commit: {statusCheckRollup:
                     (if (.statusCheckRollup // [] | length) == 0 then null
@@ -568,6 +570,17 @@ review_read() {
           end'
 }
 
+# What a merge's commit would say, for a seed found by its node id: its
+# fixtureMergeMessage, or else its title and number.
+merge_message() {
+    check_seed
+    ! "$include" || headers '200 OK' graphql
+    jq -c --arg id "$node" '[.[] | select(.id == $id)] | first
+        | {data: {node: (if . == null then null else
+            {mergeHeadline: (.fixtureMergeMessage.title // "\(.title) (#\(.number))"),
+             mergeBody: (.fixtureMergeMessage.body // "")} end)}}' "$pull_requests"
+}
+
 # mergePullRequest on a seed, found by its node id: merged when it is open, at
 # the expected head and ready, and otherwise refused in GitHub's words.
 merge_pull_request() {
@@ -589,8 +602,9 @@ merge_pull_request() {
         exit 1
     fi
     next=$(mktemp "$pull_requests.XXXXXX")
-    jq --arg id "$node" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
-        map(if .id == $id then . + {state: "MERGED", mergedAt: $now, closedAt: $now, updatedAt: $now}
+    jq --arg id "$node" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg title "$merge_title" --arg body "$merge_body" '
+        map(if .id == $id then . + {state: "MERGED", mergedAt: $now, closedAt: $now, updatedAt: $now,
+                fixtureMergeMessage: {title: $title, body: $body}}
             else . end)' "$pull_requests" > "$next"
     mv -- "$next" "$pull_requests"
     jq -nc --arg id "$node" '{data: {mergePullRequest: {pullRequest: {id: $id, state: "MERGED"}}}}'
@@ -671,7 +685,7 @@ review_not_found() {
 
 api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
-    node= review_path= merge_head= branches= numbers=
+    node= review_path= merge_head= merge_title= merge_body= branches= numbers=
     search_open= search_all= search_text= open_cursor= open_limit=50 all_limit=100 if_none_match=
     while [ "$#" -gt 0 ]; do
         case $1 in
@@ -705,6 +719,8 @@ api() {
                     pr=*) node=${1#pr=} ;;
                     path=*) review_path=${1#path=} ;;
                     head=*) merge_head=${1#head=} ;;
+                    headline=*) merge_title=${1#headline=} ;;
+                    body=*) merge_body=${1#body=} ;;
                     # A branch lookup's names, one per line: git allows no
                     # control character in one.
                     b[0-9]*=*) branches="$branches${1%%=*}	${1#*=}
@@ -797,7 +813,7 @@ api() {
                     | {data: {rateLimit: {cost: 1}, repository: ($asked | map({key: .[0], value: {nodes:
                         (.[1] as $branch | $seeds | map(select(.headRefName == $branch))
                         | sort_by(.updatedAt) | reverse
-                        | map(del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission)
+                        | map(del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission, .fixtureMergeMessage)
                             | .headRepository.owner = .headRepositoryOwner
                             | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
                                 (if (.statusCheckRollup // [] | length) == 0 then null
@@ -826,7 +842,7 @@ api() {
                                  stateReason: (.stateReason // (if .state == "CLOSED" then "COMPLETED" else null end)),
                                  url, updatedAt, author: (.author // {login: "octocat"})} end)
                           else
-                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission)
+                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission, .fixtureMergeMessage)
                             | .__typename = "PullRequest"
                             | .headRepository.owner = .headRepositoryOwner
                             | (.statusCheckRollup // []) as $rollup
@@ -858,7 +874,7 @@ api() {
                     | ($asked | map(.[1] as $number | [.[0], ($seeds
                         | map(select((.number | tostring) == $number)) | first
                         | if . == null then null else
-                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission)
+                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureViewerPermission, .fixtureMergeMessage)
                             | .headRepository.owner = .headRepositoryOwner
                             | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
                                 (if (.statusCheckRollup // [] | length) == 0 then null
@@ -981,6 +997,7 @@ api() {
                 | 'mutation($pr:ID!){f0:unmarkFileAsViewed('*) set_viewed ;;
             'mutation('*'){mergePullRequest('*) merge_pull_request ;;
             'mutation('*'){closePullRequest('*) close_pull_request ;;
+            'query('*'){node(id:$pullRequest){... on PullRequest{mergeHeadline:'*) merge_message ;;
             *'pullRequest(number:'*) review_not_found ;;
             *) unsupported api graphql ;;
         esac

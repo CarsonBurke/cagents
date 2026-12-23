@@ -22,6 +22,7 @@ use crate::process::{
     ProcessOutput, SystemProcessExecutor,
 };
 
+pub mod ai_credit;
 mod as_shown;
 mod authored;
 mod branch_heads;
@@ -40,11 +41,11 @@ mod review_refresh;
 pub mod review_requests;
 mod sidebar;
 mod work;
-pub use as_shown::{DecisionOutcome, close_as_shown, merge_as_shown};
+pub use as_shown::{DecisionOutcome, MergeCommit, close_as_shown, merge_as_shown};
 pub use authored::AuthoredPullRequests;
 pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
 pub use conditional::{ProbeOutcome, ProbeState, Revalidation, checks_settling, issues_probe_path};
-pub use merging::{ChecksOutcome, MergeMethod, MergeStatus, Mergeability};
+pub use merging::{ChecksOutcome, MergeMessage, MergeMethod, MergeStatus, Mergeability};
 pub use numbered::{Issue, Numbered, PULL_REQUEST_CHECKS_BATCH, PULL_REQUEST_NUMBER_BATCH};
 pub use review_batches::VIEWED_BATCH_SIZE;
 pub use review_refresh::ReviewRefresh;
@@ -1302,6 +1303,20 @@ pub trait GitHubReviewApi: Send + Sync {
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<()>, GitHubError>;
 
+    /// The message GitHub would give the commit of a merge by `method`, or
+    /// `None` when that makes no commit of its own.
+    fn proposed_merge_message(
+        &self,
+        _repository: &GitHubRepoKey,
+        _pull_request_id: &str,
+        _method: MergeMethod,
+        _cancellation: &CancellationToken,
+    ) -> Result<Option<MergeMessage>, GitHubError> {
+        Err(GitHubError::Inspection(
+            "Merging is unavailable with this review service".into(),
+        ))
+    }
+
     /// Merges a pull request at `head`, or not at all: a branch that has
     /// moved on, or a pull request GitHub doesn't find ready, is refused.
     fn merge_pull_request(
@@ -1310,6 +1325,7 @@ pub trait GitHubReviewApi: Send + Sync {
         _pull_request_id: &str,
         _head: &str,
         _method: MergeMethod,
+        _message: Option<&MergeMessage>,
         _cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
         Err(GitHubError::Inspection(
@@ -3413,15 +3429,33 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         Ok(outcome.map(drop))
     }
 
+    fn proposed_merge_message(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_request_id: &str,
+        method: MergeMethod,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<MergeMessage>, GitHubError> {
+        self.proposed_message(repository, pull_request_id, method, cancellation)
+    }
+
     fn merge_pull_request(
         &self,
         repository: &GitHubRepoKey,
         pull_request_id: &str,
         head: &str,
         method: MergeMethod,
+        message: Option<&MergeMessage>,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
-        self.merge_at(repository, pull_request_id, head, method, cancellation)
+        self.merge_at(
+            repository,
+            pull_request_id,
+            head,
+            method,
+            message,
+            cancellation,
+        )
     }
 
     fn close_pull_request(

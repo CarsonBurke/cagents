@@ -411,10 +411,14 @@ it again. The same controls are available in ceditor's Pull requests panel.
 **Merge**, beside **Review**, merges the pull request at the commit you're
 looking at, the way GitHub offers you first, which its tooltip names. While
 GitHub doesn't find it ready, the button is off and the line beneath says why:
-conflicts, a failed or running check, a missing approval. One press asks once.
-If the branch has moved or a check has failed since, nothing is merged and the
-pane says so, even after you've gone on to another pull request. Nothing waits
-to merge later. For a project on another device, merge it there or on GitHub.
+conflicts, a failed or running check, a missing approval. Pressing it asks
+first, with the title and message that the commit on the base branch will have,
+as GitHub proposes them. Change them as you like: what you see is what is sent.
+Lines that credit an AI, such as a `Co-authored-by` for one, are left out, and
+**Put back** returns them. If the branch has moved or a check has failed since,
+nothing is merged and the pane says so, even after you've gone on to another
+pull request. Nothing waits to merge later. For a project on another device,
+merge it there or on GitHub.
 
 Use **Create worktree from reviewed commit** in the PR header to work on that
 exact revision. The suggested branch includes the PR number and commit prefix;
@@ -776,7 +780,9 @@ how it is now. Each command does its work once and then says what came of it: a
 pull request with a running or failed check, a conflict or a missing review is
 not merged, with the reason, and nothing is tried again later. Right after
 another merge, GitHub takes a few seconds to work out whether the next one can be
-merged; `land` waits for that, but not for checks.
+merged, and `land` says so instead of merging: run it again. The commit says what
+GitHub proposes, without lines that credit an AI; use **Merge** in the review pane
+to read or change it first.
 
 `cagents work open-pr` shows the last commit of the branch, how many commits it
 adds, the repository it goes into and the fork it is pushed to, if any, and how

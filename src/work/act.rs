@@ -24,7 +24,8 @@ pub const PUSHED_WITHIN: Duration = Duration::from_secs(7 * 60);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Act {
-    /// Merges a pull request that GitHub finds ready. Refused once its last
+    /// Merges a pull request that GitHub finds ready, with the commit message
+    /// GitHub proposes less any lines that credit an AI. Refused once its last
     /// commit isn't `head` or it goes into another branch than `into`.
     Merge {
         pull_request: PullRequestKey,

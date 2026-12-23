@@ -1451,17 +1451,23 @@ fn a_merge_names_its_head_and_is_sent_once() {
     ]));
     let service = GitHubService::new("gh", fake.clone());
     let head = "a".repeat(40);
-    let merge = |head: &str| {
+    let merge_saying = |head: &str, message: Option<&MergeMessage>| {
         service.merge_pull_request(
             &repository(),
             "PR_1",
             head,
             MergeMethod::Squash,
+            message,
             &CancellationToken::new(),
         )
     };
+    let merge = |head: &str| merge_saying(head, None);
+    let message = MergeMessage {
+        title: "Keep labels upright (#1)".into(),
+        body: String::new(),
+    };
     assert!(matches!(
-        merge(&head).unwrap(),
+        merge_saying(&head, Some(&message)).unwrap(),
         ReviewMutationOutcome::Applied(())
     ));
     let refused = merge(&head).unwrap();
@@ -1482,14 +1488,49 @@ fn a_merge_names_its_head_and_is_sent_once() {
         "pullRequest=PR_1".to_owned(),
         format!("head={head}"),
         "method=SQUASH".to_owned(),
+        "headline=Keep labels upright (#1)".to_owned(),
+        // Sent though it is empty, so that GitHub writes none of its own.
+        "body=".to_owned(),
     ] {
         assert!(arguments.contains(&expected), "{expected}: {arguments:?}");
     }
+    assert!(
+        !argument_strings(&commands[1])
+            .iter()
+            .any(|argument| argument.starts_with("headline=") || argument.starts_with("body=")),
+        "a merge without a message leaves it to GitHub"
+    );
     assert!(
         arguments
             .iter()
             .any(|argument| argument.contains("expectedHeadOid:$head"))
     );
+}
+
+#[test]
+fn a_merge_message_is_read_only_for_a_merge_that_makes_a_commit() {
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        success(
+            br#"{"data":{"node":{"mergeHeadline":"Keep labels upright (#1)","mergeBody":"* one\n\n* two"}}}"#,
+        ),
+        success(br#"{"data":{"node":null}}"#),
+    ]));
+    let service = GitHubService::new("gh", fake.clone());
+    let proposed = |method| {
+        service.proposed_merge_message(&repository(), "PR_1", method, &CancellationToken::new())
+    };
+    assert_eq!(
+        proposed(MergeMethod::Squash).unwrap(),
+        Some(MergeMessage {
+            title: "Keep labels upright (#1)".into(),
+            body: "* one\n\n* two".into(),
+        })
+    );
+    assert!(proposed(MergeMethod::Merge).is_err());
+    assert_eq!(proposed(MergeMethod::Rebase).unwrap(), None);
+    let commands = fake.commands.lock().unwrap();
+    assert_eq!(commands.len(), 2);
+    assert!(argument_strings(&commands[0]).contains(&"method=SQUASH".to_owned()));
 }
 
 #[test]

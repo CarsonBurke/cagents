@@ -10,7 +10,7 @@ use branch::{Branch, Pushed};
 use super::Handle;
 use crate::{
     github::{
-        CreatePullRequestRequest, DecisionOutcome, GitHubError, GitHubService,
+        CreatePullRequestRequest, DecisionOutcome, GitHubError, GitHubService, MergeCommit,
         PullRequestCreationOutcome, close_as_shown, merge_as_shown,
     },
     host::state::SharedHost,
@@ -78,7 +78,14 @@ fn carry_out<E: ProcessExecutor, G: ProcessExecutor>(
             head,
             into,
         } => decided(
-            merge_as_shown(gh, pull_request, head, into, cancellation),
+            merge_as_shown(
+                gh,
+                pull_request,
+                head,
+                into,
+                MergeCommit::Proposed,
+                cancellation,
+            ),
             Outcome::Merged,
         ),
         Act::Close { pull_request, head } => decided(
