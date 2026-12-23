@@ -402,6 +402,13 @@ fn find_opens_a_fold_on_a_match_beneath_it_for_that_query() {
         "barrier".into(),
     ));
     let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(
+        runtime.opened.get(&key),
+        None,
+        "the answer holds it too, in view"
+    );
+    drop(find_navigation::step_for_test(&mut app, target, false));
+    let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(runtime.opened.get(&key), Some(&true), "find opened it");
     assert_eq!(
         runtime.find_disclosure.reader_turn(&key, &runtime.opened),

@@ -4655,6 +4655,83 @@ fn publish_live_history(app: &mut Cagents, target: Target, handle: &ClientHandle
 }
 
 #[test]
+fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
+    use chat::find::{Earlier, Found, Match, Place, Start};
+
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "needle".into(),
+    ));
+    assert_eq!(chat_runtime(&app, card).find_count(), "No matches");
+
+    // The daemon finds one a hundred items before the loaded part.
+    let epoch = find_navigation::query_epoch_for_test(chat_runtime(&app, card));
+    let ask = find_navigation::whole::Ask {
+        from: Start::Newest,
+        retry: false,
+        after: Duration::ZERO,
+    };
+    let found = Found {
+        matches: vec![Match {
+            item: "old-100".into(),
+            index: 100,
+            hidden: None,
+        }],
+        start: 328,
+        end: 0,
+        next: Place {
+            item: 0,
+            inside: None,
+        },
+        newest: None,
+        since: None,
+        done: true,
+        earlier: Earlier::None,
+    };
+    drop(app.handle_chat_ui(Action::FindWhole(target, epoch, ask, Some(Ok(Some(found))))));
+    assert_eq!(chat_runtime(&app, card).find_count(), "1 match");
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::Seek { index: 100 }));
+    assert_eq!(runtime.find_count(), "1 of 1");
+    assert_eq!(
+        runtime.snapshot.history.before, 200,
+        "what they read stays until the match is loaded"
+    );
+    // Stepping again on the way asks for nothing more.
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    settle(&mut app, card, Ok(()));
+    assert!(chat_runtime(&app, card).commands.is_idle());
+
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history.before = 36;
+        snapshot.history.after = 164;
+        snapshot.items = (36..164)
+            .map(|index| {
+                presentation_text(
+                    &format!("old-{index}"),
+                    if index == 100 { "a needle" } else { "hay" },
+                )
+            })
+            .collect();
+    });
+    drop(find_navigation::settle_current_find_for_test(
+        &mut app, target,
+    ));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.find_matches.len(), 1);
+    assert_eq!(runtime.find_count(), "1 of 1");
+    assert!(
+        find_navigation::lands_on_for_test(runtime, "old-100"),
+        "the match is gone to once it is loaded"
+    );
+    assert!(runtime.commands.is_idle(), "and asked for only once");
+}
+
+#[test]
 fn a_deferred_hold_uses_the_current_window_after_queued_commands() {
     let (mut app, card, target, handle) = history_app();
     publish_live_history(&mut app, target, &handle);

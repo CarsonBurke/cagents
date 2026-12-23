@@ -2680,6 +2680,17 @@ pub(super) fn step_for_test(app: &mut Cagents, target: Target, forward: bool) ->
     }
 }
 
+#[cfg(test)]
+pub(super) fn query_epoch_for_test(runtime: &Runtime) -> u64 {
+    runtime.find_navigation.search.load(Ordering::Acquire)
+}
+/// Whether Find is going to the match in `item`.
+#[cfg(test)]
+pub(super) fn lands_on_for_test(runtime: &Runtime, item: &str) -> bool {
+    let pending = runtime.find_navigation.pending.as_ref();
+    pending.is_some_and(|pending| pending.item.as_deref() == Some(item))
+}
+
 /// Settle the accepted current query after a publication/context change. Do
 /// not issue another Find action: query identity and disclosure ownership stay
 /// those of the real user request being refreshed.

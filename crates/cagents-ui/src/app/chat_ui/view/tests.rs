@@ -1618,7 +1618,11 @@ fn recorded_selected_child_actions_preserve_disclosure_of_colliding_parent() {
         texts.0.join(" ")
     };
     assert!(!inspect(app.chat_runtime_mut(target).unwrap()).contains("Distinct parent reasoning"));
-    drop(app.handle_chat_ui(Action::Find(target, "Distinct parent reasoning".into())));
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "Distinct parent reasoning".into(),
+    ));
     assert!(inspect(app.chat_runtime_mut(target).unwrap()).contains("Distinct parent reasoning"));
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("native-child".into()))));
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
@@ -3884,7 +3888,11 @@ fn selected_child_find_navigation_resolves_real_scoped_widget_anchors() {
         .into_iter()
         .map(|(child, id)| chat::Subagent {
             id: child.into(),
-            items: vec![Arc::new(item(id, "child needle"))],
+            // What follows it moves it off the screen, so Find scrolls.
+            items: vec![
+                Arc::new(item(id, "child needle")),
+                Arc::new(item("after", &"More.\n\n".repeat(40))),
+            ],
             ..native_child_fixture()
         })
         .collect();
@@ -3899,7 +3907,7 @@ fn selected_child_find_navigation_resolves_real_scoped_widget_anchors() {
     for (child, item, framed) in [("a", "bc", "1:abc"), ("ab", "c", "2:abc")] {
         drop(app.handle_chat_ui(Action::SelectSubagent(target, Some(child.into()))));
         preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-        let task = app.handle_chat_ui(Action::Find(target, "needle".into()));
+        let task = find_navigation::find_for_test(&mut app, target, "needle".into());
         let runtime = app.chat_runtime_mut(target).unwrap();
         assert_eq!(runtime.find_matches.iter().collect::<Vec<_>>(), vec![item]);
         let expected =
