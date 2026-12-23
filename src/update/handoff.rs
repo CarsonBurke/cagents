@@ -231,7 +231,7 @@ fn empty_inventory(cli: &Path, timeout: Duration) -> Result<bool, UpdateError> {
         timeout,
         &CancellationToken::new(),
     )?;
-    let reply: serde_json::Value = serde_json::from_reader(output)?;
+    let reply: serde_json::Value = read_json(output)?;
     if reply["ok"] != true || reply["command"] != "daemon.preflight" {
         return Err(invalid(
             "The other service did not provide its session inventory",
@@ -259,7 +259,7 @@ fn stop_empty_service(cli: &Path, timeout: Duration) -> Result<(), UpdateError> 
         eprintln!("Contender empty-service shutdown failed: {error}");
         invalid(SERVICE_BUSY)
     })?;
-    let reply: serde_json::Value = serde_json::from_reader(output).map_err(|error| {
+    let reply: serde_json::Value = read_json(output).map_err(|error| {
         eprintln!("Contender shutdown reply invalid: {error}");
         invalid(ANOTHER_SERVICE)
     })?;

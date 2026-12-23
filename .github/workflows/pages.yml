@@ -1,5 +1,8 @@
 name: Deploy website to GitHub Pages
 
+# scripts/land-pr reads the base from a run that replaced a cancelled one.
+run-name: ${{ github.base_ref && format('{0} (into {1})', github.event.pull_request.title, github.base_ref) }}
+
 on:
   push:
     branches:

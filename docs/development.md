@@ -1122,12 +1122,14 @@ Once the newest checked commit compiles, the sentinel starts its release
 prebuild. The watcher starts another automatic test run at least an hour
 after its last reported run finished. During that hour it still checks the
 newest tips, reports failures, and bisects breakages. When the window opens,
-it uses the newest checked commit. Once a main fetch is due, the test pass
+it uses the newest checked commit. If main has moved by the time a check ends,
+the next tick checks the new tip before any evidence build or test lane runs.
+Once a main fetch is due, a running pass likewise
 yields after its current lane and saves completed results for that revision.
-The next tick checks main before resuming that pass. Two hours after its first
-attempt to run a lane, the pass stops giving way: it joins the ordinary build
-queue and runs its remaining lanes in one tick, and an evidence build of a
-newer tip waits for it. Main is then checked again when the pass ends, so on a
+The next tick checks main before resuming that pass. Two hours after it could
+first run a lane, the pass stops giving way: it joins the ordinary build
+queue and runs its remaining lanes in one tick, and an evidence build
+waits for it. Main is then checked again when the pass ends, so on a
 busy host a steady run of merges can't put off a test verdict all day, and a
 compile break waits at most one pass to be reported. A release that asks for
 another commit's tests meanwhile also waits for the pass to end. A release can request an
@@ -1176,7 +1178,9 @@ Once the checks are done, the sentinel bisects any check failures and reports
 a test verdict still waiting to be sent. If the tip compiled, it then builds
 the three executables [native evidence](#native-evidence) uses, before that
 tip's tests: a test pass runs a lane per tick over hours, and Before sides
-near main's tip would otherwise compile main themselves meanwhile. While a
+near main's tip would otherwise compile main themselves meanwhile. It gives
+way to newer tips for at most two hours, counted until a build finishes, and
+then builds the newest checked commit. While a
 pass of another commit is running, it builds at most one tip each half hour.
 It keeps the executables under `builds/` for the six newest built commits,
 about 0.6 GiB each. This build joins the ordinary queue and uses the shared
@@ -2523,6 +2527,11 @@ scripts/test-lib shared-ui --prefix settings::
 scripts/test-lib ui --prefix browser::
 ```
 
+A name or prefix that selects no test fails the command. When the source shows
+that there is none, `test-lib` says so before it asks for a build. When only the
+built tests can show it, as for a module a macro writes or a feature leaves out,
+the rest of the selection runs first.
+
 On glibc Linux (x86-64 or ARM64), run the provider-update contract from a
 login shell or a hosted session using this command.
 
@@ -2632,6 +2641,17 @@ A lane the change can't affect builds nothing: its job passes seconds after it
 starts, and its log says `needed=false`. A newer push cancels the older run.
 `scripts/land-pr` also waits for a run that has listed no check yet, as one does
 while the run it supersedes is ending.
+
+GitHub keeps a cancelled run's checks beside those of the run that replaced it,
+and its overall state for the pull request stays `FAILURE`, which is what
+`scripts/gh-pr-status` shows. `scripts/land-pr` looks further when nothing worse
+than a cancelled check is listed: it ignores a cancelled run once another run of
+the same workflow, for the same head and branch and into `main`, has passed as a
+whole and began all its jobs after the cancelled one ended. The base is in the
+run's title, so a new workflow for pull requests needs the same `run-name`. A job of the cancelled run that the
+newer one skipped or renamed needs nothing more. It waits for a newer run that is
+still going, and refuses when there is none, when any check or job failed, and when a
+list is longer than one page or can't be read.
 
 The `ui` and `host` lanes hold a runner for much longer, so they run only when
 asked for: once for the head that goes to review, or for a merge train's union.
