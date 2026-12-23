@@ -1191,7 +1191,8 @@ impl Runtime {
                     }
                     self.taken_back.push(recall.message.id);
                 }
-                Some(removal) if removal.unsupported && listed => {
+                // The same answer withdrew the offer to remove any.
+                Some(_) if listed && !snapshot.capabilities.queue_remove => {
                     kept = Some(recall.unsupported(label));
                 }
                 Some(_) => kept = Some(recall.refused(label, listed, None)),

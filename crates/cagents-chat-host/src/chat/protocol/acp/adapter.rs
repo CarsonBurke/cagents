@@ -356,7 +356,6 @@ impl Acp {
                 step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                     id,
                     removed: position.is_some(),
-                    unsupported: false,
                 }));
                 self.queue_changed(&mut step);
                 Ok(step)

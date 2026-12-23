@@ -591,7 +591,6 @@ impl Adapter for Claude {
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                         id,
                         removed: true,
-                        unsupported: false,
                     }));
                     self.publish_held(&mut step);
                     return Ok(step);
