@@ -1710,7 +1710,7 @@ fn a_reveal_that_fails_after_its_handover_keeps_the_action() {
 /// Retry that couldn't reconnect it.
 #[test]
 fn a_disconnected_console_says_its_agent_still_runs_and_why() {
-    use crate::chat::unfinished::{CONSOLE_DISCONNECTED as KIND, Chat, Fact};
+    use crate::chat::unfinished::{CONSOLE_DISCONNECTED as KIND, Chat, Fact, Reply};
     let (mut app, card, session) = app_and_session();
     let CardKind::Terminal(saved) = &mut app.card_state_mut(card).unwrap().kind else {
         unreachable!()
@@ -1722,7 +1722,7 @@ fn a_disconnected_console_says_its_agent_still_runs_and_why() {
         host_incarnation: crate::model::HostIncarnation::new("old"),
     };
     let told = |reason: &str| {
-        Message::NotificationUi(notification_ui::Action::Unfinished(vec![Chat {
+        let chat = Chat {
             session: session.id,
             provider: crate::agent::Provider::Claude,
             conversation: None,
@@ -1735,7 +1735,11 @@ fn a_disconnected_console_says_its_agent_still_runs_and_why() {
                 detail: Some(reason.into()),
                 pull_request: None,
             },
-        }]))
+        };
+        Message::NotificationUi(notification_ui::Action::Unfinished(Reply {
+            chats: vec![chat],
+            ..Reply::default()
+        }))
     };
     let labels = |app: &Cagents| {
         rendered_nodes(app, card)
