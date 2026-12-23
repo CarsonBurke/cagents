@@ -11,10 +11,9 @@ fixed or shows it can't happen, and this file goes away with the last one.
 3. With runs held by a usage limit, `runs/progress.rs` around 58 reports work
    going on, and stopping one that already edited files may report that it
    never started.
-4. The runs now use the comment store that landed on main (`Comment::given`).
-   That merge has not been compiled or tested, and the wire recording
-   `candidate.run.v1.json` still has to be made
-   (`CAGENTS_RECORD_WIRE_FORMAT=1`).
+4. The runs now use the comment store that landed on main (`Comment::given`),
+   and `candidate.run.v1.json` was framed by a script that reproduces the
+   recording of `candidate.items.v1`. Neither has been compiled or tested.
 
 Two that another reader confirmed in the code:
 
@@ -22,5 +21,3 @@ Two that another reader confirmed in the code:
    `a_part_names_the_account_its_conversation_moved_to` shows. It has not run.
 6. A run held for a usage limit shows as Working.
    `Registry::agent_run_is_held` (#8921) tells it apart for OutOfUsage.
-
-#8921 conflicts with this branch in `agent_execution.rs` and `model.rs`.
