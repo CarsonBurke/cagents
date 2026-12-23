@@ -131,6 +131,16 @@ export const DOC_GROUPS = [
           description: "Add several Claude Code, Codex and Antigravity logins, see the usage left on each, choose which one new conversations use, and remove an account.",
         },
       },
+      usage: {
+        title: "What agents used",
+        file: "user-guide.md",
+        sections: ["What agents used"],
+        summary: "Add up tokens and cost across every conversation on a computer, by project or by model, with cagents usage.",
+        search: {
+          title: "See what your coding agents used",
+          description: "Add up the tokens and cost of every Claude Code, Codex and Oh My Pi conversation on your computer, by project or by model, with cagents usage.",
+        },
+      },
       "account-isolation": {
         title: "How sign-ins stay separate",
         file: "user-guide.md",
