@@ -305,6 +305,11 @@ pub(super) fn prepare(
             context.as_ref(),
         )
         .map_err(RunError::InvalidRequest)?;
+    if request.agent.is_none() && request.account.is_none() {
+        let ceiling =
+            agent_execution::caller_ceiling(host, authority).map_err(RunError::PermissionDenied)?;
+        accounts::refresh(host, &definition, &launch_target(project), ceiling.as_ref())?;
+    }
     let remembered = (target.remember && matches!(origin, Origin::User))
         .then(|| target.repository.clone())
         .flatten();
@@ -315,6 +320,15 @@ pub(super) fn prepare(
         prompt,
         remembered,
     })))
+}
+
+/// Where a new agent for a command starts.
+fn launch_target(project: &std::path::Path) -> execution::Target {
+    execution::Target {
+        repository: project.to_path_buf(),
+        directory: crate::workspace_model::primary_checkout(project).to_path_buf(),
+        placement: None,
+    }
 }
 
 fn existing(
@@ -370,7 +384,7 @@ pub(super) fn accept(
     let ceiling =
         agent_execution::caller_ceiling(host, authority).map_err(RunError::PermissionDenied)?;
     let mut existing_ceilings = Vec::new();
-    let mut reservation = None;
+    let mut launch = None;
     let (destination, routing) = if let Some(id) = request.agent {
         let agent = existing(
             &registry
@@ -384,20 +398,23 @@ pub(super) fn accept(
         existing_ceilings = constraints;
         (Destination::Existing(id), route)
     } else {
-        let directory = crate::workspace_model::primary_checkout(project).to_path_buf();
         let (spec, route, reserved) = accounts::select(
             host,
             &definition,
-            &execution::Target {
-                repository: project.clone(),
-                directory,
-                placement: None,
-            },
+            &launch_target(project),
             ceiling.as_ref(),
             request.account.as_ref(),
         )?;
-        reservation = Some(reserved);
-        (Destination::New(spec), Some(route))
+        // The agent's request keeps what was asked for. An account nobody
+        // named is one its work may leave.
+        let named = request.account.is_some()
+            || matches!(definition.accounts, crate::commands::Accounts::Pinned(_));
+        let asked = execution::Spec {
+            account: spec.account.clone().filter(|_| named),
+            ..spec.clone()
+        };
+        launch = Some((spec, reserved));
+        (Destination::New(asked), Some(route))
     };
     let foreground = host
         .lock()
@@ -424,7 +441,7 @@ pub(super) fn accept(
             idempotency_key: request.idempotency_key.to_string(),
         },
         &run,
-        reservation,
+        launch,
     )?;
     if matches!(
         outcome,

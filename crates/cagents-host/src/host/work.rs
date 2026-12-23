@@ -28,6 +28,7 @@ mod scan;
 mod sizes;
 mod store;
 mod tickets;
+mod ties;
 mod transcript;
 
 use std::{
@@ -2229,6 +2230,7 @@ impl Handle {
                 };
             let recovered = listing_recovered(&previous_forge, &tracked.forge);
             drop(shared);
+            self.tie_items(&target.repository);
             self.changed();
             if recovered {
                 self.listing_recovered();

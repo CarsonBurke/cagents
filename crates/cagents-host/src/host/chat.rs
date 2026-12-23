@@ -1,10 +1,12 @@
 use super::{
-    control_gate::Shared,
+    control_gate::{self, ControlGate, Shared},
     lock::HostGuard,
     state::{ClientId, HostLock, HostState, SharedHost},
 };
 #[cfg(test)]
 mod account_isolation_tests;
+#[cfg(test)]
+mod account_move_tests;
 #[cfg(test)]
 mod account_recovery_target_tests;
 pub(super) mod background_close;
@@ -19,8 +21,8 @@ mod account_recovery;
 pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
 use account_recovery::*;
 pub(in crate::host) use account_recovery::{
-    DirectResume, can_resume_parked_direct, can_resume_stopped_login, reopened_unnamed_login,
-    resume_direct,
+    AutomaticSwitch, DirectResume, can_resume_parked_direct, can_resume_stopped_login,
+    recover_account, reopened_unnamed_login, resume_direct,
 };
 mod lost_execution;
 pub(in crate::host) use lost_execution::lost_processes;

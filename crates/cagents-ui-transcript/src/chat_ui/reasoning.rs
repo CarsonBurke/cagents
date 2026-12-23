@@ -1,6 +1,6 @@
 //! Plain one-line summaries, prepared with the message rather than per frame.
 
-use crate::chat::ItemContent;
+use crate::chat::{ItemContent, cut_markdown};
 use pulldown_cmark::{Event, Options, Parser, TagEnd};
 use std::borrow::Cow;
 
@@ -76,9 +76,9 @@ const PREVIEW_CHARS: usize = 1024;
 /// tooltip that shows one line of a prompt has room for.
 const ONE_LINE_CHARS: usize = 512;
 
-/// How much of a line [`one_line`] reads for its markdown. A code span or a
-/// link cut before it closes would show its markers as words, so it reads
-/// well past what it says, to where a long command or address ends.
+/// How much of a line [`one_line`] reads for its markdown: well past what it
+/// says, to where most long commands and addresses end, so the words after
+/// one are said too.
 const ONE_LINE_SOURCE_CHARS: usize = 4096;
 
 /// `line`, one line of a prompt or a name, as the words it says, for a place
@@ -107,9 +107,9 @@ pub fn one_line(line: &str) -> Cow<'_, str> {
         .char_indices()
         .nth(ONE_LINE_SOURCE_CHARS)
         .map_or(line.len(), |(end, _)| end);
-    let source = &line[..end];
-    let parsed = plain_line(source, ONE_LINE_SOURCE_CHARS);
-    let words = parsed.as_deref().unwrap_or(source);
+    let source = cut_markdown::cut(line, end);
+    let parsed = plain_line(&source, ONE_LINE_SOURCE_CHARS);
+    let words = parsed.as_deref().unwrap_or(&source);
     let mut cut = end < line.len();
     if !cut && words.chars().nth(ONE_LINE_CHARS).is_none() && !words.contains(line_break) {
         return parsed.map_or(Cow::Borrowed(line), Cow::Owned);
@@ -280,6 +280,27 @@ mod tests {
             one_line(&format!("Read [the guide]({address}) and report")),
             "Read the guide and report"
         );
+    }
+
+    /// #8816: one longer still, whose end isn't read, gives them up too.
+    #[test]
+    fn one_line_keeps_the_marker_of_a_span_or_link_it_cuts_out() {
+        let long = "a".repeat(ONE_LINE_SOURCE_CHARS);
+        for (task, start) in [
+            (
+                format!("Run `cargo test {long}` and report"),
+                "Run cargo test aa",
+            ),
+            (
+                format!("Read [the guide](https://example.test/{long}) and report"),
+                "Read the guide",
+            ),
+        ] {
+            let shown = one_line(&task);
+            assert!(shown.starts_with(start), "{shown}");
+            assert!(!shown.contains(['`', '[', ']']), "{shown}");
+            assert!(shown.ends_with('…'), "{shown}");
+        }
     }
 
     #[test]

@@ -35,6 +35,11 @@
 #   require-tests COMMIT
 #                 Require that passing commit status on GitHub. Exits 3
 #                 when GitHub reports no passing status and 1 on errors.
+#   require-qualifiable COMMIT
+#                 In a run of the release workflow on main, require that a
+#                 release could use bundles of COMMIT built there: it is on
+#                 main, after the newest release tag, and its release workflow
+#                 is the one running, so its tag would build it the same way.
 #   prepared-bundle COMMIT [linux|macos]
 #                 Find a live bundle for COMMIT (default: linux) from a manual
 #                 release run on main in this repository whose job for that
@@ -340,6 +345,27 @@ require_tests() {
     fi
 }
 
+require_qualifiable() {
+    local commit=$1 running=${GITHUB_SHA:-} path=.github/workflows/release.yml newest
+    [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'require-qualifiable needs a full commit SHA'
+    [[ $running =~ ^[0-9a-f]{40}$ && ${GITHUB_REF:-} == refs/heads/main ]] \
+        || fail 'only a run on main qualifies a named commit'
+    repository_git merge-base --is-ancestor "$commit" "$running" 2>/dev/null || fail "$commit is not on main"
+    newest=$(repository_git tag --list 'v*' | grep -E "^v${VERSION_PATTERN#^}" | sort -V | tail -n1) || newest=
+    if [[ -n $newest ]] && repository_git merge-base --is-ancestor "$commit" "refs/tags/$newest"; then
+        fail "$commit is in $newest already"
+    fi
+    repository_git diff --quiet "$commit" "$running" -- "$path" \
+        || fail "$path at $commit is not the workflow running ($running); qualify a newer commit"
+}
+
+# The commit a qualification run on main built, for jq: a run named for a commit
+# (release.yml's run-name) counts for that one alone, and one named for none for
+# the commit it ran at. Any other name counts for nothing.
+QUALIFIED_COMMIT='def qualified_commit:
+    if .display_title == "Release" then .head_sha
+    else (.display_title // "" | capture("^Qualify (?<sha>[0-9a-f]{40})$").sha) // null end;'
+
 # Bounds on how much of the qualification history prepared-bundle and
 # qualified-commits read: the newest few matching runs, and bounded API calls.
 PREPARED_RUNS=5
@@ -347,12 +373,12 @@ PREPARED_JOB_LISTS=10
 QUALIFIED_ARTIFACT_LISTS=25
 QUALIFIED_READY_LIMIT=3
 
-# When JOB (or optional FALLBACK job) ran and finished in RUN's ATTEMPT at
-# COMMIT, if it succeeded there, as a tab-separated pair.
+# When JOB (or optional FALLBACK job) ran and finished in RUN's ATTEMPT, itself
+# started at HEAD, if it succeeded there, as a tab-separated pair.
 qualified_job_span() {
-    local run=$1 attempt=$2 job=$3 commit=$4 fallback=${5:-}
+    local run=$1 attempt=$2 job=$3 head=$4 fallback=${5:-}
     gh api --method GET "repos/$REPOSITORY/actions/runs/$run/attempts/$attempt/jobs" -F per_page=100 \
-        | jq -r --arg job "$job" --arg fallback "$fallback" --arg sha "$commit" \
+        | jq -r --arg job "$job" --arg fallback "$fallback" --arg sha "$head" \
             --argjson run "$run" --argjson attempt "$attempt" '
             [.jobs[] | select((.name == $job or ($fallback != "" and .name == $fallback))
                 and .run_id == $run and .run_attempt == $attempt
@@ -362,14 +388,14 @@ qualified_job_span() {
         '
 }
 
-# Reuse the one unexpired qualified-PLATFORM-ATTEMPT artifact of RUN made at
-# COMMIT on main in this repository, if there is one: write its run and
-# artifact IDs and succeed.
+# Reuse the one unexpired qualified-PLATFORM-ATTEMPT artifact of COMMIT that RUN,
+# started at HEAD on main in this repository, made, if there is one: write its
+# run and artifact IDs and succeed.
 reuse_qualified_artifact() {
-    local run=$1 attempt=$2 platform=$3 label=$4 commit=$5 repository_id=$6 name artifact
+    local run=$1 attempt=$2 platform=$3 label=$4 commit=$5 repository_id=$6 head=$7 name artifact
     name=qualified-$platform-$attempt
     artifact=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -f "name=$name" \
-        | jq -r --arg name "$name" --arg sha "$commit" --argjson run "$run" --argjson repo "$repository_id" '
+        | jq -r --arg name "$name" --arg sha "$head" --argjson run "$run" --argjson repo "$repository_id" '
             [.artifacts[] | select(.name == $name and .expired == false and (.workflow_run as $source
                 | $source.id == $run and $source.repository_id == $repo and $source.head_repository_id == $repo
                 and $source.head_sha == $sha and $source.head_branch == "main"))]
@@ -381,7 +407,7 @@ reuse_qualified_artifact() {
 }
 
 prepared_bundle() {
-    local commit=$1 platform=${2:-linux} repository_id=${GITHUB_REPOSITORY_ID:-} runs run attempts attempt
+    local commit=$1 platform=${2:-linux} repository_id=${GITHUB_REPOSITORY_ID:-} runs run attempts attempt head
     local job fallback='' label span pending origin lists=0
     [[ $commit =~ ^[0-9a-f]{40}$ && $repository_id =~ ^[1-9][0-9]*$ ]] \
         || fail 'prepared-bundle needs a full commit SHA and GITHUB_REPOSITORY_ID'
@@ -394,17 +420,18 @@ prepared_bundle() {
     # A run qualifies a platform when that platform's job succeeded, whatever
     # became of the other job or the run as a whole: runner capacity can cancel
     # one platform, and rerunning it starts another attempt of the same run.
+    # It may have run at a later commit of main, so GitHub cannot filter by one.
     runs=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
-        -f branch=main -f event=workflow_dispatch -f "head_sha=$commit" -F per_page=100 \
-        | jq -r --arg sha "$commit" --argjson repo "$repository_id" --argjson limit "$PREPARED_RUNS" '
+        -f branch=main -f event=workflow_dispatch -F per_page=100 \
+        | jq -r --arg sha "$commit" --argjson repo "$repository_id" --argjson limit "$PREPARED_RUNS" "$QUALIFIED_COMMIT"'
             [.workflow_runs[]
                 | select(.path == ".github/workflows/release.yml" and .head_branch == "main"
-                    and .event == "workflow_dispatch" and .head_sha == $sha
+                    and .event == "workflow_dispatch" and qualified_commit == $sha
                     and .repository.id == $repo and .head_repository.id == $repo)]
-            | sort_by(.id) | reverse | .[:$limit][] | [.id, .run_attempt] | @tsv
+            | sort_by(.id) | reverse | .[:$limit][] | [.id, .run_attempt, .head_sha] | @tsv
         ') || fail 'cannot list prepared release builds'
-    while IFS=$'\t' read -r run attempts; do
-        [[ $run =~ ^[1-9][0-9]*$ && $attempts =~ ^[1-9][0-9]*$ ]] || continue
+    while IFS=$'\t' read -r run attempts head; do
+        [[ $run =~ ^[1-9][0-9]*$ && $attempts =~ ^[1-9][0-9]*$ && $head =~ ^[0-9a-f]{40}$ ]] || continue
         # Each attempt lists every job of the run under its own number, those
         # it did not rerun included, with their original start and end. A
         # success belongs to the earliest of the consecutive attempts listing
@@ -412,14 +439,14 @@ prepared_bundle() {
         pending= origin=
         for ((attempt = attempts; attempt >= 1 && lists < PREPARED_JOB_LISTS; attempt--)); do
             lists=$((lists + 1))
-            span=$(qualified_job_span "$run" "$attempt" "$job" "$commit" "$fallback") \
+            span=$(qualified_job_span "$run" "$attempt" "$job" "$head" "$fallback") \
                 || fail "cannot list the jobs of prepared release run $run attempt $attempt"
             if [[ -n $pending && $span == "$pending" ]]; then
                 origin=$attempt
                 continue
             fi
             if [[ -n $pending ]] \
-                && reuse_qualified_artifact "$run" "$origin" "$platform" "$label" "$commit" "$repository_id"; then
+                && reuse_qualified_artifact "$run" "$origin" "$platform" "$label" "$commit" "$repository_id" "$head"; then
                 return
             fi
             pending=$span origin=$attempt
@@ -427,7 +454,7 @@ prepared_bundle() {
         # Out of attempts or of the listing budget, the earliest attempt read
         # is the best known origin; its artifact's name settles it.
         if [[ -n $pending ]] \
-            && reuse_qualified_artifact "$run" "$origin" "$platform" "$label" "$commit" "$repository_id"; then
+            && reuse_qualified_artifact "$run" "$origin" "$platform" "$label" "$commit" "$repository_id" "$head"; then
             return
         fi
     done <<< "$runs"
@@ -435,7 +462,7 @@ prepared_bundle() {
 }
 
 qualified_commits() {
-    local repository_id=${GITHUB_REPOSITORY_ID:-} runs run sha status conclusion lists=0
+    local repository_id=${GITHUB_REPOSITORY_ID:-} runs run sha head status conclusion lists=0
     local artifacts linux_attempts macos_attempts attempt span both_ready=0 candidate
     local -a order=()
     local linux_ready=$'\n' macos_ready=$'\n' seen=$'\n'
@@ -448,24 +475,24 @@ qualified_commits() {
     # enough history to look past bursts of superseded cancelled dispatches.
     runs=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
         -f branch=main -f event=workflow_dispatch -F per_page=100 \
-        | jq -r --argjson repo "$repository_id" --argjson limit "$QUALIFIED_ARTIFACT_LISTS" '
+        | jq -r --argjson repo "$repository_id" --argjson limit "$QUALIFIED_ARTIFACT_LISTS" "$QUALIFIED_COMMIT"'
             [.workflow_runs[]
                 | select(.path == ".github/workflows/release.yml" and .head_branch == "main"
                     and .event == "workflow_dispatch"
                     and (.status == "completed" or .status == "in_progress")
                     and .repository.id == $repo and .head_repository.id == $repo
-                    and (.head_sha | type) == "string")]
+                    and (.head_sha | type) == "string" and qualified_commit != null)]
             | sort_by(.id) | reverse | .[:$limit][]
-            | [.id, .head_sha, .status, (.conclusion // "-")] | @tsv
+            | [.id, qualified_commit, .head_sha, .status, (.conclusion // "-")] | @tsv
         ') || fail 'cannot list qualified release runs'
-    while IFS=$'\t' read -r run sha status conclusion; do
-        [[ $run =~ ^[1-9][0-9]*$ && $sha =~ ^[0-9a-f]{40}$ ]] || continue
+    while IFS=$'\t' read -r run sha head status conclusion; do
+        [[ $run =~ ^[1-9][0-9]*$ && $sha =~ ^[0-9a-f]{40}$ && $head =~ ^[0-9a-f]{40}$ ]] || continue
         lists=$((lists + 1))
         ((lists <= QUALIFIED_ARTIFACT_LISTS)) || break
         # Match reuse_qualified_artifact uniqueness: ignore duplicate artifact
         # names within a run and extract exact attempt numbers for each platform.
         artifacts=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -F per_page=100 \
-            | jq -r --arg sha "$sha" --argjson run "$run" --argjson repo "$repository_id" '
+            | jq -r --arg sha "$head" --argjson run "$run" --argjson repo "$repository_id" '
                 [.artifacts[] | select(.expired == false and (.workflow_run as $source
                     | $source.id == $run and $source.repository_id == $repo and $source.head_repository_id == $repo
                     and $source.head_sha == $sha and $source.head_branch == "main"))]
@@ -490,7 +517,7 @@ qualified_commits() {
                 linux_ready+="$sha"$'\n'
             else
                 for attempt in ${linux_attempts//,/ }; do
-                    span=$(qualified_job_span "$run" "$attempt" 'Qualify the Linux bundle' "$sha") \
+                    span=$(qualified_job_span "$run" "$attempt" 'Qualify the Linux bundle' "$head") \
                         || fail "cannot list the jobs of prepared release run $run attempt $attempt"
                     if [[ -n $span ]]; then
                         linux_ready+="$sha"$'\n'
@@ -504,7 +531,7 @@ qualified_commits() {
                 macos_ready+="$sha"$'\n'
             else
                 for attempt in ${macos_attempts//,/ }; do
-                    span=$(qualified_job_span "$run" "$attempt" 'Qualify the Apple Silicon bundle' "$sha" \
+                    span=$(qualified_job_span "$run" "$attempt" 'Qualify the Apple Silicon bundle' "$head" \
                         'Qualify the Apple Silicon bundle (fallback)') \
                         || fail "cannot list the jobs of prepared release run $run attempt $attempt"
                     if [[ -n $span ]]; then
@@ -593,6 +620,7 @@ case ${1:-} in
     require-live-sources) (($# == 2)) || fail 'usage: require-live-sources COMMIT'; require_live_sources "$2" ;;
     record-tests) (($# == 2)) || fail 'usage: record-tests COMMIT'; record_tests "$2" ;;
     require-tests) (($# == 2)) || fail 'usage: require-tests COMMIT'; require_tests "$2" ;;
+    require-qualifiable) (($# == 2)) || fail 'usage: require-qualifiable COMMIT'; require_qualifiable "$2" ;;
     prepared-bundle) (($# == 2 || $# == 3)) || fail 'usage: prepared-bundle COMMIT [linux|macos]'; prepared_bundle "$2" "${3:-linux}" ;;
     qualified-commits) (($# == 1)) || fail 'usage: qualified-commits'; qualified_commits ;;
     sign) (($# == 4)) || fail 'usage: sign DIR VERSION COMMIT'; sign "$2" "$3" "$4" ;;
