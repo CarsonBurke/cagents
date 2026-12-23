@@ -6240,8 +6240,8 @@ impl PanelKeys {
                 &viewport,
             );
         };
-        let frame = || Event::Window(window::Event::RedrawRequested(Instant::now()));
-        send(&mut element, &mut tree, frame());
+        let frame = Event::Window(window::Event::RedrawRequested(Instant::now()));
+        send(&mut element, &mut tree, frame);
         if let Some(operation) = operation {
             element.as_widget_mut().operate(
                 &mut tree,

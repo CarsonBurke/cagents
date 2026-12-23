@@ -79,9 +79,10 @@ struct State {
     rows: Vec<RowMark>,
     /// The content was rebuilt since, so another row may have the keyboard.
     rebuilt: bool,
-    /// The keyboard has been used since the pointer last was. The list never
-    /// scrolls under a pointer that is working through it.
+    /// The keyboard has been used since the pointer last pressed or scrolled.
+    /// The list never scrolls by itself under a pointer at work in it.
     keyed: bool,
+    /// The row may have left the view, to be seen to once events are handled.
     reveal: bool,
 }
 
@@ -458,8 +459,11 @@ impl<Message> Widget<Message, Theme, Renderer> for RetainRowFocus<'_, Message> {
                 state.keyed = false;
                 true
             }
-            // The list may have been scrolled, or the keyboard taken by a
-            // press this never saw.
+            Event::Mouse(mouse::Event::WheelScrolled { .. }) => {
+                state.keyed = false;
+                false
+            }
+            // The keyboard may have been taken by a press this never saw.
             Event::Window(window::Event::RedrawRequested(_)) => state.held.is_some(),
             _ => false,
         };
