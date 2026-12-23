@@ -573,10 +573,7 @@ fn channel_directory_lists_members_with_activity_including_an_exited_chat() {
     );
     // The name a person gave its channel is its first chat's own, as its tab
     // shows it, whoever asks and however widely.
-    assert_eq!(
-        named.sessions[0].session.title.as_deref(),
-        Some("Login")
-    );
+    assert_eq!(named.sessions[0].session.title.as_deref(), Some("Login"));
     let wider = directory(&host, &authority, Scope::All).unwrap();
     assert_eq!(
         wider.caller.as_ref().unwrap().title.as_deref(),
