@@ -327,7 +327,13 @@ impl Cagents {
         // `SidebarAction`s that arrive right here, so refusing
         // everything while it is up would strand it with no way out - a
         // worse fault than the one this guard exists for.
-        if self.modal_is_open() && !action.answers_confirmation() && !action.is_report() {
+        // A dialog that opens during a drag of the edge still lets it end,
+        // which saves the width.
+        if self.modal_is_open()
+            && !action.answers_confirmation()
+            && !action.is_report()
+            && !matches!(action, SidebarAction::ResizeFinished)
+        {
             return ControlFlow::Break(Task::none());
         }
         // Nothing reaches the primary, or this computer's disk, for another
@@ -469,6 +475,11 @@ impl Cagents {
         self.sidebar_state.apply(&action);
         let task = match action {
             SidebarAction::ToggleProjects => self.update_chrome(chrome_ui::Action::ToggleProjects),
+            // A step of a drag, whose end saves it.
+            SidebarAction::SetProjectsCollapsed(collapsed) => {
+                self.set_projects_collapsed(collapsed);
+                Task::none()
+            }
             SidebarAction::RenameChannel(id) => self.update_chrome(chrome_ui::Action::RenameChannel(id)),
             SidebarAction::MarkChannelRead(id) => {
                 let cards = self.durable.channels.iter().find(|channel| channel.id == id)

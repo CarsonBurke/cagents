@@ -2536,6 +2536,7 @@ impl SidebarState {
             | SidebarAction::FocusFirstSearchResult
             | SidebarAction::ScrollProjects(_)
             | SidebarAction::ToggleProjects
+            | SidebarAction::SetProjectsCollapsed(_)
             | SidebarAction::RenameChannel(_)
             | SidebarAction::MarkChannelRead(_)
             | SidebarAction::MarkDone(_)

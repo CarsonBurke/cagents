@@ -1456,6 +1456,11 @@ impl Application for Cagents {
             } else {
                 AppSettings::default().inspector_width
             };
+            settings.inspector_fit = if view.inspector_fit.is_valid() {
+                view.inspector_fit
+            } else {
+                settings::InspectorFit::default()
+            };
         }
         let sidebar_projects = projects
             .iter()
