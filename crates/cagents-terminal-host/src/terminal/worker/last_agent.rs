@@ -23,6 +23,8 @@ pub(super) struct LastAgent {
     /// The first agent seen here, the only one that can have run before this
     /// worker started.
     first: Option<AgentProcessIdentity>,
+    /// None ran here before that one was seen, so it started later too.
+    first_is_new: bool,
     kept: Option<Kept>,
 }
 
@@ -50,6 +52,11 @@ enum Evidence {
 }
 
 impl LastAgent {
+    /// A look read all that runs here, and none of it is an agent.
+    pub(super) fn none_runs(&mut self) {
+        self.first_is_new |= self.first.is_none();
+    }
+
     /// Remembers the agent a look saw and what it recognized, if anything.
     ///
     /// An agent on its way out lets go of its conversation before it is gone:
@@ -97,7 +104,9 @@ impl LastAgent {
             (_, Some(kept)) if running.is_none_or(|agent| kept.is_of(agent)) => {
                 LastAgentHint::Seen(kept.hint.clone())
             }
-            (_, None) if running == self.first || running.is_none() => LastAgentHint::Unseen,
+            (_, None) if running.is_none() || running == self.first && !self.first_is_new => {
+                LastAgentHint::Unseen
+            }
             _ => LastAgentHint::Unidentified,
         }
     }
@@ -207,6 +216,32 @@ mod tests {
         last.look(Some(first.process), None);
         last.look(Some(second.process), None);
         assert_eq!(last.hint(false), LastAgentHint::Unidentified);
+    }
+
+    /// The agent a hint was recorded for exited before this worker's first
+    /// look, and another is started later.
+    #[test]
+    fn an_agent_started_later_is_not_in_a_conversation_recorded_before() {
+        let agent = source(8, 9, true).process;
+        let mut last = LastAgent::default();
+        last.none_runs();
+        last.look(None, None);
+        assert_eq!(last.hint(false), LastAgentHint::Unseen);
+        last.look(Some(agent), None);
+        assert_eq!(last.hint(false), LastAgentHint::Unidentified);
+        // It left without showing one.
+        assert_eq!(last.hint(true), LastAgentHint::Unseen);
+
+        // A look that could not read everything says nothing.
+        let mut last = LastAgent::default();
+        last.look(None, None);
+        last.look(Some(agent), None);
+        assert_eq!(last.hint(false), LastAgentHint::Unseen);
+        // Nor does its absence once it was seen.
+        last.none_runs();
+        last.look(None, None);
+        last.look(Some(agent), None);
+        assert_eq!(last.hint(false), LastAgentHint::Unseen);
     }
 
     /// A hint can come from the launcher that waits for the agent.

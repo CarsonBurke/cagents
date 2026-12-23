@@ -3409,7 +3409,7 @@ impl Worker {
                 // A group that moved mid-walk invalidates what the walk saw.
                 .filter(|_| self.foreground_group() == foreground)
         };
-        let (observation, source) = observation.unwrap_or_default();
+        let (observation, source, no_agent) = observation.unwrap_or_default();
         let ForegroundObservation {
             hint,
             agent,
@@ -3418,14 +3418,20 @@ impl Worker {
         self.reported_session = reported_session;
         self.adopt_agent_process(agent);
         self.agent_provider = self.agent_process.as_ref().map(|process| process.provider);
-        self.published
-            .last_agent
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .look(
+        {
+            let mut last_agent = self
+                .published
+                .last_agent
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if no_agent {
+                last_agent.none_runs();
+            }
+            last_agent.look(
                 self.agent_process.as_ref().map(AgentProcess::identity),
                 hint.as_deref().zip(source),
             );
+        }
         // An exiting root stops being recognizable before its exit is
         // reported. Finding no agent then is the end of the conversation last
         // observed, not the agent leaving it for another, so it stays the one
