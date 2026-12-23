@@ -611,6 +611,23 @@ const partText = (tokens) => tokens.flatMap((token) => {
   return token.type === "inline" ? [token.children.map((child) => (child.type === "softbreak" ? " " : child.content)).join("")] : [];
 }).join(" ").replace(/\s+/g, " ").trim();
 
+// Finds where a guide says what's under the heading `id`: that heading, or when
+// it has no text of its own, the next one with the same words. Undefined when
+// the guide has neither.
+function headingFinder({ title, intro, sections }) {
+  const tokens = [...intro, ...sections.flatMap((section) => section.tokens)];
+  const starts = tokens.flatMap((token, index) => (token.type === "heading_open" ? [index] : []));
+  const says = (from, to) => partBlocks(tokens.slice(from, to)).length > 0;
+  const headings = [
+    { id: title.id, text: title.text, says: says(0, starts[0]) },
+    ...starts.map((start, at) => ({ id: tokens[start].attrGet("id"), text: headingText(tokens[start + 1]), says: says(start + 3, starts[at + 1]) })),
+  ];
+  return (id) => {
+    const from = headings.findIndex((heading) => heading.id === id);
+    return from < 0 ? undefined : headings.slice(from).find(({ text, says: said }) => said && text === headings[from].text)?.id;
+  };
+}
+
 // Marks the parts of a page whose text the latest release's guides don't have.
 // `released` is { version, tag, guides }, its guides by file, null for a guide
 // the release doesn't have. Text that only moved is not new. Returns what is
@@ -631,13 +648,13 @@ function markNewer(page, tokens, opening, released) {
   }
   const guide = released.guides[page.file];
   if (!guide) return "page";
-  const releasedIds = guideIds(guide);
+  const headingThen = headingFinder(guide);
   const newer = pageParts(tokens).filter((part) => partBlocks(part.tokens).some((text) => !known.has(text)));
   for (const { at, id, tokens: part } of newer.reverse()) {
     // The same heading (for the page's opening, the one it's under in the
     // guide), or the one that had some of this text then.
-    const heading = id || opening;
-    const then = releasedIds.has(heading) ? { file: page.file, id: heading } : known.get(partBlocks(part).find((text) => known.has(text)));
+    const same = headingThen(id || opening);
+    const then = same ? { file: page.file, id: same } : known.get(partBlocks(part).find((text) => known.has(text)));
     tokens.splice(at, 0, note(then
       ? `Updated since ${version}. If your copy looks different, <a href="${escapeHtml(`${REPOSITORY}/blob/${released.tag}/docs/${then.file}${then.id ? `#${then.id}` : ""}`)}">read this part as of ${version}</a>.`
       : `Written since ${version}. If your copy doesn't have this, it comes with the next release.`));

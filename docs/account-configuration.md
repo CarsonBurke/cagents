@@ -11,7 +11,8 @@ each new conversation.
    To add a login that already has its own folder, choose **Existing Claude
    home** or the one for your agent.
 
-With more than one account, a new chat has an account menu under its message box.
+With more than one account for an agent, its new chats have an account menu under
+the message box.
 To sign in to an agent that **Add account** doesn't list, use its own command in a
 terminal.
 

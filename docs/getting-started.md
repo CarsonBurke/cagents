@@ -85,9 +85,9 @@ steps below.
 
 1. Select your project on the left, then press `Ctrl+T`, or `Cmd+T` on a Mac, for
    a new conversation.
-2. Look under the message box. It shows the account the agent will use, its model,
-   and what it may do without asking. Click the model or the permission mode to
-   change it. For a first try, choose a permission mode that asks before it edits.
+2. Look under the message box. It shows the agent's model and what it may do
+   without asking. Click either to change it. For a first try, choose a permission
+   mode that asks before it edits.
 3. Type something small that you can check, such as:
 
    ```text

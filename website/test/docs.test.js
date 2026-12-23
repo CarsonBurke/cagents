@@ -174,6 +174,10 @@ test("a section or guide written after the release says so, and one that only mo
   // A page's opening that was rewritten was there before, in other words.
   const opened = (text) => text.replace(/(\n## Worktrees\n\n)[\s\S]*?(?=\n### )/, "$1Older words.\n");
   assert.match(notes(renderDocs(root, undefined, released("user-guide.md", opened)).pages.worktrees.html)[0], /^Updated since 9\.9\.9.*docs\/user-guide\.md#worktrees">/);
+  // As 0.2.19 has it: the heading with nothing under it, and a later one with
+  // the same words over the text.
+  const twice = (text) => text.replace(/(\n## Worktrees\n\n)[\s\S]*?(?=\n### )/, "$1### First\n\nOther words.\n\n### Worktrees\n\nOlder words.\n");
+  assert.match(notes(renderDocs(root, undefined, released("user-guide.md", twice)).pages.worktrees.html)[0], /^Updated since 9\.9\.9.*docs\/user-guide\.md#worktrees-1">/);
   assert.match(notes(renderDocs(root, undefined, released("notifications.md", (text) => text.replace(/^(# .+\n\n)[\s\S]*?(?=\n## )/, "$1Older words.\n"))).pages.notifications.html)[0], /^Updated since 9\.9\.9.*docs\/notifications\.md#notifications">/);
   // A new heading over text the release had under another one leads to that one.
   const renamed = (text) => text.replace("## Updating a device\n\n", "## Keeping a device current\n\nOlder words.\n\n");
@@ -209,5 +213,5 @@ test("the release's guides are read from its tag, and a failure leaves the build
 test("in a table a short shortcut stays whole, and a long one breaks between its keys", () => {
   const { html } = renderDocs(root).pages.shortcuts;
   assert.match(html, /<code class="chord">Ctrl\+Shift\+O<\/code>/);
-  assert.match(html, /<code class="chord">Cmd\+<wbr>Option\+<wbr>Shift\+<wbr>I<\/code>/);
+  assert.match(html, /<code class="chord">Cmd\+<wbr>Option\+<wbr>Left<\/code>/);
 });
