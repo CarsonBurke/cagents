@@ -219,10 +219,47 @@ fn a_search_of_one_project_looks_only_there_and_only_while_it_is_open() {
     let [search] = searches(&asked).try_into().unwrap();
     assert_eq!(search.places.len(), 1);
     assert_eq!(search.places[0].root, computer.folder.path());
+    // What the other projects hold isn't this one's, wherever they are.
+    assert_eq!(
+        search.elsewhere,
+        [
+            Path::new("/closed/project"),
+            computer.checkout.main.as_path(),
+            computer.checkout.linked.as_path(),
+        ]
+    );
 
     let (refused, asked) = code(computer.ask("history.search", json!({ "project": CLOSED })));
     assert_eq!(refused, api::ErrorCode::NotFound);
     assert!(searches(&asked).is_empty());
+}
+
+#[test]
+fn searching_and_going_on_leave_closed_projects_out_of_the_open_ones_around_them() {
+    let mut computer = Computer::new();
+    let folder = computer.folder.path().join("notes");
+    // The registry forgets a closed project but for its repository.
+    computer
+        .model
+        .projects
+        .retain(|project| project.kind == ProjectKind::Folder);
+    computer.model.closed_projects = vec![computer.checkout.repository.clone(), folder.clone()];
+    let elsewhere = [
+        computer.checkout.main.clone(),
+        computer.checkout.linked.clone(),
+        folder,
+    ];
+    for (op, params) in [
+        ("history.search", json!({})),
+        ("history.resume", resume_params()),
+    ] {
+        computer.histories = vec![found(Vec::new())];
+        let (_, asked) = computer.ask(op, params);
+        let [search] = searches(&asked).try_into().unwrap();
+        assert_eq!(search.places.len(), 1, "{op}");
+        assert_eq!(search.elsewhere, elsewhere, "{op}");
+        assert!(submitted(&asked).is_none(), "{op}");
+    }
 }
 
 #[test]

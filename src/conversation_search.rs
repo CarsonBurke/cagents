@@ -49,6 +49,10 @@ pub struct Search {
     /// The projects and worktrees the client knows, which name where a
     /// conversation ran. One that ran in none of them has no place.
     pub places: Vec<Place>,
+    /// Directories of projects that aren't among `places`. A conversation
+    /// that ran in one of them has no place, even where a place surrounds it.
+    #[serde(default)]
+    pub elsewhere: Vec<PathBuf>,
     /// Only conversations that ran in one of `places`.
     pub placed_only: bool,
     /// Only this conversation, by its account and the provider's ID.
