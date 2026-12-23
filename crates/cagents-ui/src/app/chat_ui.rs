@@ -138,8 +138,8 @@ pub(super) use cagents_ui_transcript::chat_ui::patch_view;
 use cagents_ui_transcript::chat_ui::{
     artifacts, attachment_draft, attachment_tile, clipboard_image, draft_choice, draft_images,
     edit_card, find, fold, hover, layout, markdown, markdown_source, math, prose_document,
-    pull_request_links, reader_source, reasoning, retained, revised, row_owners, syntax_fences,
-    table_layout, tool_title, unloaded, virtualized,
+    pull_request_links, quotes, reader_source, reasoning, retained, revised, row_owners,
+    syntax_fences, table_layout, tool_title, unloaded, virtualized,
 };
 use draft_images::TrayPlace;
 mod ask_about_lines;
@@ -4483,7 +4483,9 @@ pub(super) struct Runtime {
     /// asked to see all of rather than the first few.
     edits_unfolded: Revised<HashSet<String>>,
     pub(super) tool_groups_expanded: bool,
-    composer: text_editor::Content<cosmic::Renderer>,
+    composer: quotes::Composer,
+    /// The message still on its way whose quotes are shown, by its source.
+    open_local_prompt: Option<u64>,
     revision: u64,
     attachments: Vec<Attachment>,
     /// Images whose `[Image N]` reference an edit took out of the draft,
@@ -4492,7 +4494,7 @@ pub(super) struct Runtime {
     /// Occurrences of inline image tokens in the current draft.
     reference_counts: Option<draft_images::ReferenceCounts>,
     /// Undo and redo for the composer's text, and with it the images its
-    /// references hold and the tiles taken off the draft.
+    /// references hold and the tiles put on or taken off the draft.
     composer_undo: draft_images::History,
     /// The tile whose image the composer's caret is on, which the tray shows
     /// as it shows a hovered one.

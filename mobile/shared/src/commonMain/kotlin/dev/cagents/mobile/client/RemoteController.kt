@@ -1103,7 +1103,7 @@ class RemoteController(
                         // An earlier watch may still stand if a replacement
                         // failed. Leave it eligible for an explicit unwatch.
                         locked { resyncing -= session }
-                        markEnded(session, e.message ?: "This conversation can't be followed.")
+                        markEnded(session, e.message ?: "This chat can't be followed.")
                     }
                 } catch (_: ConnectionLost) {
                     // Every held conversation is watched again after reconnect.
@@ -1296,7 +1296,7 @@ class RemoteController(
                     state.copy(conversations = state.conversations + (session to applied.conversation))
                 }
                 when {
-                    desynced -> resync(session, "This conversation keeps falling out of step.")
+                    desynced -> resync(session, "This chat keeps falling out of step.")
                     update.reset -> locked { resyncing -= session }
                     // Back in step: a later slip starts the count over.
                     else -> locked { recoveries -= session }
@@ -1361,7 +1361,7 @@ class RemoteController(
 
         /** How often a check that has gone unanswered looks for the computer being heard again. */
         val UNRESPONSIVE_POLL = 500.milliseconds
-        const val UNREADABLE = "This app can't read part of this conversation. Update the app."
+        const val UNREADABLE = "This app can't read part of this chat. Update the app."
     }
 
     private fun backoff(attempt: Int): Duration {
