@@ -786,8 +786,15 @@ impl Claude {
         let (description, subject) = if question {
             (crate::chat::CLAUDE_QUESTION_WAITING.to_owned(), None)
         } else {
+            let place = unnamed_path(request)
+                .map(|path| format!("Needs access to: {path}"))
+                .unwrap_or_default();
             (
-                permission_description(name, &request["input"], &sentences),
+                permission_description(
+                    name,
+                    &request["input"],
+                    &[&sentences[..], &[place.as_str()]].concat(),
+                ),
                 Some(Box::new(permission_subject(name, request, &sentences))),
             )
         };

@@ -17,7 +17,9 @@ impl Adapter for Claude {
         if string(asked, "subtype") != "can_use_tool" {
             return None;
         }
-        approval_line(string(asked, "tool_name"), &asked["input"])
+        let mut line = approval_line(string(asked, "tool_name"), &asked["input"])?;
+        line.whole &= unnamed_path(asked).is_none();
+        Some(line)
     }
 
     fn command_for_run(

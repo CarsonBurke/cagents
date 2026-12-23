@@ -2220,7 +2220,7 @@ fn a_permission_request_shows_what_it_asks_to_do_as_a_block() {
             json!({"file_path":"notes.md","content":"# Notes\n"}),
             ""
         ),
-        "Claude wants to use a tool\nnotes.md\n\n```diff\n@@ -0,0 +1,1 @@\n+# Notes\n```"
+        "Claude wants to use a tool\nIf the file already exists, this replaces all of it.\nnotes.md\n\n```diff\n@@ -0,0 +1,1 @@\n+# Notes\n```"
     );
     // Any other tool, and a command or an edit that is not whole.
     assert_eq!(
@@ -2286,6 +2286,57 @@ fn an_approval_states_what_it_asks_in_parts() {
     let (unsaid, main) = asked("Bash", json!({}));
     assert!(!unsaid.is_whole());
     assert_eq!(main, None);
+}
+
+/// What a patch can't show of an edit, an argument this version doesn't
+/// know and a path only Claude Code names are on the card and in the
+/// description alike.
+#[test]
+fn an_approval_states_what_its_patch_or_command_does_not() {
+    let asked = |tool: &str, input: Value, blocked: Option<&str>| {
+        let mut claude = Claude::default();
+        let mut raw = approval("p", tool, input);
+        raw["request"]["blocked_path"] = json!(blocked);
+        let request = requested(&claude.receive(raw).unwrap()).clone();
+        let quick = stated_summary(&claude, &request).quick.len();
+        (*request.subject.unwrap(), request.description, quick)
+    };
+    let (edit, description, _) = asked(
+        "Edit",
+        json!({"file_path":"/w/a.rs","old_string":"a\n","new_string":"b","replace_all":true,
+            "content":"other","dry_run":false}),
+        None,
+    );
+    assert_eq!(edit.notes.len(), 2, "{edit:?}");
+    assert!(edit.notes[1].contains("line breaks"));
+    assert_eq!(edit.details[0].value, "content: other\ndry_run: false");
+    for said in edit.notes.iter().chain([&edit.details[0].value]) {
+        assert!(description.contains(said.as_str()), "{description}");
+    }
+    let (edits, description, _) = asked(
+        "MultiEdit",
+        json!({"file_path":"/w/a.rs","edits":[
+            {"old_string":"a","new_string":"b"},
+            {"old_string":"c","new_string":"d","scope":"project"}]}),
+        None,
+    );
+    assert!(edits.notes.is_empty());
+    assert!(edits.details[0].value.contains("scope: project"));
+    assert!(description.contains("scope: project"), "{description}");
+    // One tap answers only a command that names all it reaches.
+    let (command, description, quick) =
+        asked("Bash", json!({"command":"cat $F"}), Some("/etc/shadow"));
+    assert_eq!(command.details[0].label, "Needs access to");
+    assert_eq!(command.details[0].value, "/etc/shadow");
+    assert!(description.starts_with("Needs access to: /etc/shadow\n"));
+    assert_eq!(quick, 0);
+    let (command, _, quick) = asked(
+        "Bash",
+        json!({"command":"cat /etc/shadow"}),
+        Some("/etc/shadow"),
+    );
+    assert!(command.details.is_empty());
+    assert_eq!(quick, 2);
 }
 
 /// The summary of a Claude approval as the conversation keeps it: the line

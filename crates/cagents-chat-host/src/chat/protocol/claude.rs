@@ -1794,13 +1794,21 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
         .filter(|sentence| !sentence.is_empty())
         .collect();
     let changes = super::claude_edits::changes(name, input);
-    let bash_notes = if name == "Bash" {
+    let notes = if changes.is_some() {
+        let mut notes = edit_notes(name, input);
+        let others = edit_others(name, input);
+        if !others.is_empty() {
+            notes.push(format!("Also asks for:\n{others}"));
+        }
+        notes
+    } else if name == "Bash" {
         bash_notes(input)
     } else {
         Vec::new()
     };
     let (language, payload) = match (&changes, name) {
         (Some(changes), _) => {
+            question.extend(notes.iter().map(String::as_str));
             // A patch does not say which file it is for.
             question.extend(changes.iter().map(|change| change.path.as_str()));
             (
@@ -1815,7 +1823,7 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
             // Claude's own account of the command, where it gave one, then
             // what else the command is asked with.
             question.push(string(input, "description").trim());
-            question.extend(bash_notes.iter().map(String::as_str));
+            question.extend(notes.iter().map(String::as_str));
             question.retain(|sentence| !sentence.is_empty());
             ("sh", string(input, "command").to_owned())
         }
@@ -1859,52 +1867,11 @@ fn permission_subject(name: &str, request: &Value, sentences: &[&str]) -> chat::
     if let Some(changes) = super::claude_edits::changes(name, input) {
         subject.heading = chat::Subject::wants_changes(agent, &changes);
         subject.changes = changes;
-        // The patch is made from the call alone, which doesn't say what the
-        // file holds now.
         if name == "Write" {
             subject.heading = format!("{agent} wants to write a file");
-            subject
-                .notes
-                .push("If the file already exists, this replaces all of it.".into());
         }
-        let everywhere = |edit: &Value| edit["replace_all"].as_bool() == Some(true);
-        if everywhere(input)
-            || input["edits"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(everywhere)
-        {
-            subject.notes.push(
-                "A change marked \u{201c}every occurrence\u{201d} is made everywhere its text \
-                 appears in the file."
-                    .into(),
-            );
-        }
-        let others: serde_json::Map<String, Value> = input
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(key, value)| {
-                !absent(value)
-                    && ![
-                        "file_path",
-                        "old_string",
-                        "new_string",
-                        "replace_all",
-                        "edits",
-                        "content",
-                    ]
-                    .contains(&key.as_str())
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        if !others.is_empty() {
-            subject.detail(
-                "Also asks for",
-                crate::chat::readable::value(&Value::Object(others)),
-            );
-        }
+        subject.notes = edit_notes(name, input);
+        subject.detail("Also asks for", edit_others(name, input));
     } else if name == "Bash" && !string(input, "command").trim().is_empty() {
         subject.heading = format!("{agent} wants to run a command");
         subject.literal = string(input, "command").to_owned();
@@ -1921,7 +1888,110 @@ fn permission_subject(name: &str, request: &Value, sentences: &[&str]) -> chat::
         }
     }
     subject.reason = reason.join("\n");
+    subject.detail("Needs access to", unnamed_path(request).unwrap_or_default());
     subject
+}
+
+/// The path outside the project that Claude Code asks about, when the call
+/// itself doesn't name it: a command can reach a file through a link or a
+/// variable, and only Claude Code says where that leads.
+fn unnamed_path(request: &Value) -> Option<&str> {
+    fn names(value: &Value, path: &str) -> bool {
+        match value {
+            Value::String(text) => {
+                text == path
+                    || text
+                        .split(|character: char| {
+                            character.is_whitespace() || "'\"=;|&<>()".contains(character)
+                        })
+                        .any(|word| word == path)
+            }
+            Value::Array(values) => values.iter().any(|value| names(value, path)),
+            Value::Object(values) => values
+                .iter()
+                // Claude's own account of a call is not what it would do.
+                .any(|(key, value)| key != "description" && names(value, path)),
+            _ => false,
+        }
+    }
+    let path = string(request, "blocked_path");
+    (!path.trim().is_empty() && !names(&request["input"], path)).then_some(path)
+}
+
+/// Each edit of a call that makes changes: the call itself, or every entry
+/// of its `edits`.
+fn each_edit<'a>(name: &str, input: &'a Value) -> impl Iterator<Item = &'a Value> {
+    let listed = (name == "MultiEdit").then(|| input["edits"].as_array().into_iter().flatten());
+    let alone = (name == "Edit").then_some(input);
+    listed.into_iter().flatten().chain(alone)
+}
+
+/// What a call that changes a file does beyond what its patch shows, a
+/// sentence each. The patch is made from the call alone, which doesn't say
+/// what the file holds now.
+fn edit_notes(name: &str, input: &Value) -> Vec<String> {
+    let mut notes = Vec::new();
+    if name == "Write" {
+        notes.push("If the file already exists, this replaces all of it.".to_owned());
+    }
+    if each_edit(name, input).any(|edit| edit["replace_all"].as_bool() == Some(true)) {
+        notes.push(
+            "A change marked \u{201c}every occurrence\u{201d} is made everywhere its text \
+             appears in the file."
+                .into(),
+        );
+    }
+    // A patch is made of lines, so it can't show how the last one ends.
+    let unseen = |edit: &Value| {
+        let (old, new) = (string(edit, "old_string"), string(edit, "new_string"));
+        !old.is_empty()
+            && !new.is_empty()
+            && (old.ends_with('\n') != new.ends_with('\n')
+                || old.contains('\r') != new.contains('\r'))
+    };
+    if each_edit(name, input).any(unseen) {
+        notes.push("This also changes line breaks, which the patch doesn\u{2019}t show.".into());
+    }
+    notes
+}
+
+/// The arguments of a call that changes a file which neither its patch nor
+/// [`edit_notes`] states, one to a line: any this version doesn't know.
+fn edit_others(name: &str, input: &Value) -> String {
+    let left = |value: &Value, stated: &[&str]| -> serde_json::Map<String, Value> {
+        value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, value)| {
+                let stated =
+                    stated.contains(&key.as_str()) && (*key != "replace_all" || value.is_boolean());
+                !stated && !value.is_null()
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+    const EDIT: [&str; 3] = ["old_string", "new_string", "replace_all"];
+    let mut others = match name {
+        "Edit" => left(input, &[&EDIT[..], &["file_path"]].concat()),
+        "MultiEdit" => left(input, &["file_path", "edits"]),
+        _ => left(input, &["file_path", "content"]),
+    };
+    if name == "MultiEdit" {
+        let edits: Vec<Value> = each_edit(name, input)
+            .map(|edit| left(edit, &EDIT))
+            .filter(|others| !others.is_empty())
+            .map(Value::Object)
+            .collect();
+        if !edits.is_empty() {
+            others.insert("edits".into(), Value::Array(edits));
+        }
+    }
+    if others.is_empty() {
+        String::new()
+    } else {
+        crate::chat::readable::value(&Value::Object(others))
+    }
 }
 
 /// What a rule Claude Code would add allows, in words where its form is one
