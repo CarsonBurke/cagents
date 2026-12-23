@@ -348,7 +348,9 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{entry, finish_load, loaded, remote_file, state, target};
+    use super::super::test_support::{
+        entry, finish_load, loaded, remote_file, state, target, viewed_answer,
+    };
     use super::*;
     use crate::repository::ChangeKind;
 
@@ -1015,11 +1017,8 @@ mod tests {
             drop(state.update(Action::ToggleViewed(path.clone())));
             assert!(!state.pages.revalidate.contains_key(&path));
             if let Some(outcome) = outcome {
-                drop(state.update(Action::ViewedApplied {
-                    generation: state.generation,
-                    authority_revision: state.authority_revision,
-                    results: vec![(path.clone(), false, outcome)],
-                }));
+                let answer = viewed_answer(&state, vec![(path.clone(), false, outcome)]);
+                drop(state.update(answer));
             }
             let expected = (state.files[105].viewed, state.files[105].sync);
             answer(
@@ -1084,11 +1083,11 @@ mod tests {
             // receipt, even though its optimistic value differs from GitHub.
             drop(state.update(Action::Refresh));
             drop(state.update(Action::ToggleViewed(path.clone())));
-            drop(state.update(Action::ViewedApplied {
-                generation: state.generation,
-                authority_revision: state.authority_revision,
-                results: vec![(path, false, ViewedOutcome::Unknown("lost receipt".into()))],
-            }));
+            let outcome = viewed_answer(
+                &state,
+                vec![(path, false, ViewedOutcome::Unknown("lost receipt".into()))],
+            );
+            drop(state.update(outcome));
             finish_load(&mut state, snapshot.clone());
             assert!(!state.files[105].viewed);
             assert_eq!(state.files[105].sync, ViewedSync::Unverified);
