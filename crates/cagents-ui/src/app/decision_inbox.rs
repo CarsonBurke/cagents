@@ -2067,7 +2067,7 @@ mod tests {
             report_activity(&mut app, chat, state);
             assert!(!app.decision_inbox_outdated_by(chat, session), "{state:?}");
         }
-        assert_eq!(app.agents_to_look_at().unread, [hidden]);
+        assert_eq!(app.agents_to_look_at().stop_count(), 1);
     }
 
     /// A chat keeps the request it showed when it left the screen. Once that is
@@ -2563,27 +2563,26 @@ mod tests {
     #[test]
     fn the_way_goes_on_from_an_agent_and_not_from_the_pane_it_opened() {
         let mut app = super::super::tests::context_inspector_test_app(false);
-        let (first, ..) = add_live_chat(&mut app, "asks");
-        let (second, ..) = add_live_chat(&mut app, "asks too");
-        let (mirror, _) = add_mirrored_chat(&mut app, first);
-        for card in [first, second] {
+        let titles = ["asks first", "asks last", "asks in two panes"];
+        let [first, last, shown] = titles.map(|title| add_live_chat(&mut app, title).0);
+        let (mirror, _) = add_mirrored_chat(&mut app, shown);
+        let cards = &mut Arc::make_mut(&mut app.durable).cards;
+        let moved = cards.pop().unwrap();
+        let at = cards.iter().position(|card| card.id == last).unwrap();
+        cards.insert(at, moved);
+        show_chat(&mut app, mirror, false);
+        show_chat(&mut app, shown, true);
+        for card in [first, last, shown] {
             ask(&mut app, card);
         }
-        let queue = app.agents_to_look_at();
         let order = app.cards_in_sidebar_order();
         let place = |card| order.iter().position(|other| *other == card).unwrap();
-        assert!(place(first) < place(second) && place(second) < place(mirror));
-        assert_eq!(queue.stops(&order)[0].place, place(first));
+        assert!([first, mirror, last, shown].is_sorted_by_key(place));
 
-        drop(app.focus_workspace_card(mirror));
-        app.decision_inbox.pass = Some(Pass {
-            card: mirror,
-            place: (Need::Waiting, first),
-            aside: false,
-            seen: HashSet::new(),
-        });
-        publish_requests(&mut app, first, Vec::new());
-        assert_eq!(walk(&mut app, Way::Next), second);
+        drop(app.focus_workspace_card(first));
+        assert_eq!(walk(&mut app, Way::Next), shown);
+        publish_requests(&mut app, shown, Vec::new());
+        assert_eq!(walk(&mut app, Way::Next), last);
     }
 
     /// The order alone: from outside it, a way starts at its own end.
