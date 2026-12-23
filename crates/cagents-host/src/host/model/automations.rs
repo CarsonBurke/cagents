@@ -3111,23 +3111,6 @@ fn occurrence_key(revision: u64, trigger: &crate::automations::Trigger) -> Strin
     }
 }
 
-#[cfg(test)]
-impl Registry {
-    pub(super) fn prune_automation_history(
-        &mut self,
-        automation: Option<Uuid>,
-        now_ms: u64,
-        limit: usize,
-    ) -> Result<(), String> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
-        history::prune(&tx, automation, now_ms, limit)?;
-        tx.commit().map_err(|error| error.to_string())
-    }
-}
-
 fn read_target_identity(
     db: &Connection,
     id: Uuid,
