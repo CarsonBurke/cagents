@@ -1081,6 +1081,7 @@ impl Runtime {
             Some(chat::SendNow::Declined) if send_now > 0 => queued("couldn't send early"),
             _ if self.update_holds && !self.followups.is_empty() => queued("held for the update"),
             _ if self.queue_held() => queued("waiting for you"),
+            _ if self.followups_wait_for_usage(&self.snapshot) => queued("waiting for usage"),
             // Everything listed has gone to the agent, which has yet to read it.
             _ if self
                 .snapshot

@@ -7303,6 +7303,67 @@ fn codex_limit() -> crate::agent_execution::directory::UsageLimit {
     }
 }
 
+/// What waits for the next turn isn't sent to an account that has just run
+/// out: not while the daemon has yet to judge the turn, nor while the limit
+/// stands. It goes once, when the limit is gone.
+#[test]
+fn a_followup_waits_while_its_account_is_out_of_usage() {
+    for judged in [false, true] {
+        let (mut app, card, target) = live_app(Some("followup"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = true;
+            snapshot.capabilities.queue = false;
+        });
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text("next task"));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+        if judged {
+            app.chat_runtime_mut(target).unwrap().usage_limit = Some(codex_limit());
+        }
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = false;
+            snapshot.finished_at = chat::now_ms();
+            snapshot.error = Some("You've hit your usage limit.".into());
+        });
+        drop(app.dispatch_queued(target));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "nothing is sent");
+        assert_eq!(runtime.followups.len(), 1);
+        assert_eq!(runtime.queue_title(1), "Queued · 1 · waiting for usage");
+
+        app.chat_runtime_mut(target).unwrap().usage_limit = None;
+        publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+        // The fixture's connection reports no limit.
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Limit))));
+        let sent = chat_runtime(&app, card).commands.in_flight().unwrap();
+        assert_eq!(sent.sent.as_deref().unwrap().trim(), "next task");
+        settle(&mut app, card, Ok(()));
+        assert!(chat_runtime(&app, card).followups.is_empty());
+    }
+}
+
+/// A turn that failed for something else, or whose limit the daemon never
+/// judged, keeps nothing back for long.
+#[test]
+fn a_followup_goes_when_no_limit_was_judged() {
+    let (mut app, card, target) = live_app(Some("followup"));
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .hold_followup("next task".into());
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.usage_rechecking = true;
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.finished_at = chat::now_ms().map(|now| now - 6_000);
+        snapshot.error = Some("You've hit your usage limit.".into());
+    });
+    drop(app.handle_chat_ui(Action::DispatchQueued(target)));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.usage_rechecking);
+    assert!(runtime.commands.in_flight().is_some());
+}
+
 /// A draft whose Send was refused before the account ran out isn't a message
 /// that came after it, so it doesn't keep the conversation from going on.
 #[test]

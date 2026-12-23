@@ -4258,6 +4258,9 @@ pub(super) struct Runtime {
     send_refused: bool,
     /// Whether a Send waits for the usage of other accounts to be read.
     send_waits: bool,
+    /// Whether a look at messages waiting for usage is already scheduled:
+    /// see [`Self::followups_wait_for_usage`].
+    usage_rechecking: bool,
     /// Whether a confirmed update holds this conversation's new turns, as
     /// the update's latest state said, so its queue says why it waits.
     pub(super) update_holds: bool,
