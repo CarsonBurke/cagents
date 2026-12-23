@@ -9,8 +9,9 @@ use cosmic::iced::advanced::{
 };
 use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, mouse};
 
-/// The least room a landscape picture needs to be judged beside another.
-const LANDSCAPE: f32 = 440.0;
+/// The least room a landscape picture needs to be judged beside another: two
+/// fit an answer at its full measure, and none narrower.
+const LANDSCAPE: f32 = 350.0;
 /// The least room any picture gets, so its name reads beneath it.
 const NARROWEST: f32 = 160.0;
 
@@ -267,10 +268,10 @@ mod tests {
     #[test]
     fn pictures_go_beside_each_other_only_while_each_stays_large_enough() {
         let landscape = least_width(Some((1440, 900)));
-        assert_eq!(landscape, 440.0);
-        assert_eq!(least_width(None), 440.0);
-        assert_eq!(columns(2, 892.0, 12.0, landscape), 2);
-        assert_eq!(columns(2, 891.0, 12.0, landscape), 1);
+        assert_eq!(landscape, 350.0);
+        assert_eq!(least_width(None), 350.0);
+        assert_eq!(columns(2, 712.0, 12.0, landscape), 2);
+        assert_eq!(columns(2, 711.0, 12.0, landscape), 1);
         assert_eq!(columns(2, 2000.0, 12.0, landscape), 2);
         assert_eq!(columns(2, 100.0, 12.0, landscape), 1);
         assert_eq!(columns(2, f32::INFINITY, 12.0, landscape), 1);

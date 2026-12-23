@@ -2628,8 +2628,9 @@ mod tests {
                 720.0,
                 true,
             ),
-            (format!("Done.\n\n{pair}"), Some((1440, 900)), 720.0, false),
-            (format!("{long}{pair}"), None, 720.0, false),
+            (format!("Done.\n\n{pair}"), Some((1440, 900)), 720.0, true),
+            (format!("Done.\n\n{pair}"), Some((1440, 900)), 700.0, false),
+            (format!("{long}{pair}"), None, 700.0, false),
             (
                 "![Before](/b.png)\n\nThen:\n\n![After](/a.png)".to_owned(),
                 None,
