@@ -802,8 +802,8 @@ impl From<EditorSyntaxTheme> for SyntaxTheme {
 }
 
 /// A routine question the person may choose not to be asked again: its
-/// action is common and what it ends can be reopened. Questions about
-/// something that can't be undone are not listed, so they always ask.
+/// action is common, and it touches no files. Questions about losing work or
+/// files are not listed, so they always ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Confirmation {
     /// Closing a chat that may still be working; its conversation stays in
@@ -811,10 +811,22 @@ pub enum Confirmation {
     StopWorkingChat,
     /// Closing a terminal whose processes are still running.
     CloseActiveTerminal,
+    /// Deleting a channel, which closes its conversations and terminals.
+    DeleteChannel,
+    /// Removing a project from cagents; its files stay.
+    RemoveProject,
+    /// Deleting several channels, or removing several projects, at once.
+    DeleteSidebarSelection,
 }
 
 impl Confirmation {
-    pub const ALL: [Self; 2] = [Self::StopWorkingChat, Self::CloseActiveTerminal];
+    pub const ALL: [Self; 5] = [
+        Self::StopWorkingChat,
+        Self::CloseActiveTerminal,
+        Self::DeleteChannel,
+        Self::RemoveProject,
+        Self::DeleteSidebarSelection,
+    ];
 
     /// The question's stable name: its key under `[confirmations]`, and in
     /// widget ids. The terminal question is stored in the older top-level
@@ -824,6 +836,9 @@ impl Confirmation {
         match self {
             Self::StopWorkingChat => "stop_working_chat",
             Self::CloseActiveTerminal => "close_active_terminal",
+            Self::DeleteChannel => "delete_channel",
+            Self::RemoveProject => "remove_project",
+            Self::DeleteSidebarSelection => "delete_sidebar_selection",
         }
     }
 }
@@ -1243,6 +1258,16 @@ pub struct AppSettings {
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default)]
     pub providers: BTreeMap<String, bool>,
+    /// Whether the Accounts pane shows each provider's usage history, by
+    /// [`Provider::executable`] key, where the person chose; an absent
+    /// provider shows it once there is some. Read through
+    /// [`AppSettings::usage_history_shown`]. A table, like `providers`, so
+    /// windows that each choose for a different provider merge by key, and a
+    /// newer build's providers survive an older one.
+    ///
+    /// [`Provider::executable`]: crate::agent::Provider::executable
+    #[serde(default)]
+    pub usage_history: BTreeMap<String, bool>,
     /// Experiments turned on, by [`Experiment::key`]; an absent experiment
     /// is off. Read through [`AppSettings::experiment`]. A table, like
     /// `confirmations`, so windows that each turn on a different experiment
@@ -1324,6 +1349,7 @@ impl Default for AppSettings {
             notifications: crate::notifications::Preferences::default(),
             confirmations: BTreeMap::new(),
             providers: BTreeMap::new(),
+            usage_history: BTreeMap::new(),
             experiments: BTreeMap::new(),
             chat_permission_modes: BTreeMap::new(),
             chat_model_preferences: BTreeMap::new(),
@@ -2381,6 +2407,26 @@ impl AppSettings {
         } else {
             self.providers
                 .insert(provider.executable().to_owned(), false);
+        }
+    }
+
+    /// Whether the person chose to show or hide `provider`'s usage history
+    /// in the Accounts pane; `None` where they never chose.
+    pub fn usage_history_shown(&self, provider: crate::agent::Provider) -> Option<bool> {
+        self.usage_history.get(provider.executable()).copied()
+    }
+
+    /// `None` leaves whether it shows to whether there is any.
+    pub fn set_usage_history_shown(
+        &mut self,
+        provider: crate::agent::Provider,
+        shown: Option<bool>,
+    ) {
+        if let Some(shown) = shown {
+            self.usage_history
+                .insert(provider.executable().to_owned(), shown);
+        } else {
+            self.usage_history.remove(provider.executable());
         }
     }
 

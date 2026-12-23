@@ -1795,6 +1795,43 @@ fn unloaded_catalog_rows_do_not_take_followed_history_slots() {
     assert!(state.subagents.last().unwrap().last_seen_running());
 }
 
+/// An older subagent of a fleet keeps only the start of its task. A code
+/// span that start ends within stays one, rather than opening with a
+/// backtick nothing closes (#8816).
+#[test]
+fn the_start_of_a_trimmed_task_leaves_no_marker_open() {
+    let events = (0..40)
+        .flat_map(|index| {
+            let id = format!("child-{index}");
+            [
+                Event::Subagent {
+                    id: id.clone(),
+                    kind: String::new(),
+                    description: format!("Run `cargo test {}` now", "--quiet ".repeat(100)),
+                    model: None,
+                    status: Some(ToolStatus::Succeeded),
+                    waiting: None,
+                    detail: None,
+                    background: None,
+                },
+                Event::SubagentItem {
+                    id,
+                    item: text(&format!("step-{index}"), "Checked the diff"),
+                },
+            ]
+        })
+        .collect();
+    let mut state = Snapshot::default();
+    project_events_for_test(&mut state, events);
+    let (oldest, newest) = (&state.subagents[0], &state.subagents[39]);
+    assert!(oldest.items.is_empty());
+    // The 512 bytes kept of it, and the backtick that closes them.
+    assert_eq!(oldest.description.len(), 513);
+    assert!(oldest.description.starts_with("Run `cargo test --quiet"));
+    assert!(oldest.description.ends_with('`'), "{}", oldest.description);
+    assert!(newest.description.starts_with("Run `cargo test"));
+}
+
 /// A fleet's finished subagents stay listed, and counted, though only the
 /// newest keep their transcripts. Past that, a provider can still say more
 /// of one it trimmed: a late step, its final status, a late merge. Each
@@ -6450,18 +6487,21 @@ fn claude_pipe_with_updates(
     (directory, handle)
 }
 
-/// The real-pipe deadline tests' initialization deadline: short enough to
-/// finish in seconds, and long enough for a busy host to start the fixture
-/// well within it. The arithmetic of the production budget is pinned by
-/// `startup_frames_extend_the_deadline_only_within_the_overall_limit`.
+/// The real-pipe deadline tests' initialization deadlines. Only the quiet
+/// time after the fixture's first frame is short, because a busy host can
+/// take seconds to start the fixture's interpreter. The first frame's
+/// deadline outlasts [`finish_initialization_pipe`], so a fixture whose
+/// frames stopped renewing the short one fails there instead of timing out
+/// later with the same error. The arithmetic of the production budget is
+/// pinned by `startup_frames_extend_the_deadline_only_within_the_overall_limit`.
 const QUICK_STARTUP: StartupBudget = StartupBudget {
+    first_frame: STARTUP_LIMIT,
     renewal: Duration::from_secs(4),
     limit: STARTUP_LIMIT,
 };
 
 /// Wait for the fixture's initialization to end, however it ends. The
-/// error says which deadline or failure ended it, so how long it took is
-/// not part of any assertion.
+/// error says which deadline or failure ended it.
 fn finish_initialization_pipe(handle: &LocalHandle) -> Snapshot {
     let deadline = Instant::now() + IO_TIMEOUT + crate::test_timing::EVENTUALLY;
     while !handle.is_completed() && Instant::now() < deadline {
@@ -8697,24 +8737,35 @@ fn a_backlog_beyond_the_frame_budget_drains_after_eof() {
 fn startup_frames_extend_the_deadline_only_within_the_overall_limit() {
     let started = Instant::now();
     let at = |seconds| started + Duration::from_secs(seconds);
-    let expired = |progress, now| StartupBudget::PRODUCTION.expired(started, progress, now);
-    // No progress: the original 30 seconds.
-    assert!(!expired(started, at(30)));
-    assert!(expired(started, at(31)));
+    let expired = |last_frame, now| StartupBudget::PRODUCTION.expired(started, last_frame, now);
+    // No frame: the original 30 seconds.
+    assert!(!expired(None, at(30)));
+    assert!(expired(None, at(31)));
     // A frame earns another 30 seconds from when it arrived.
-    assert!(!expired(at(29), at(59)));
-    assert!(expired(at(29), at(60)));
+    assert!(!expired(Some(at(29)), at(59)));
+    assert!(expired(Some(at(29)), at(60)));
     // Frames forever cannot outlast the overall limit.
-    assert!(!expired(at(299), at(300)));
-    assert!(expired(at(300), at(301)));
+    assert!(!expired(Some(at(299)), at(300)));
+    assert!(expired(Some(at(300)), at(301)));
+    // The first frame has its own deadline, which a shorter renewal leaves
+    // alone and which no longer applies once a frame arrives.
+    let budget = StartupBudget {
+        renewal: Duration::from_secs(4),
+        ..StartupBudget::PRODUCTION
+    };
+    let quick = |last_frame, now| budget.expired(started, last_frame, now);
+    assert!(!quick(None, at(30)));
+    assert!(quick(None, at(31)));
+    assert!(!quick(Some(at(20)), at(24)));
+    assert!(quick(Some(at(20)), at(25)));
 }
 
 #[test]
 fn claude_frames_keep_a_slow_startup_alive_through_the_real_pipe() {
     let _budget = QUICK_STARTUP.scope();
     // Each gap between frames fits within one renewal; both together do
-    // not. The first frame arrives before either gap, so the time the
-    // fixture takes to start is not part of them.
+    // not. The first frame arrives before either gap and has its own, longer
+    // deadline, so the time the fixture takes to start is not part of them.
     let gap = QUICK_STARTUP.renewal * 5 / 8;
     assert!(gap < QUICK_STARTUP.renewal && gap * 2 > QUICK_STARTUP.renewal);
     let (_directory, handle) = claude_initialization_pipe(&format!(
@@ -8743,13 +8794,20 @@ fn claude_frames_keep_a_slow_startup_alive_through_the_real_pipe() {
 
 #[test]
 fn claude_garbage_only_startup_still_fails_at_the_first_deadline_with_its_preview() {
-    let _budget = QUICK_STARTUP.scope();
-    // Wrapper output never stops and arrives several times per renewal, so
-    // a deadline that it renewed would never expire. It stays well under the
-    // eight consecutive ignored lines that end startup on their own.
+    // Without a frame the deadline runs from the launch, so starting the
+    // fixture is part of it here: leave a busy host most of it.
+    let _budget = StartupBudget {
+        first_frame: Duration::from_secs(10),
+        ..QUICK_STARTUP
+    }
+    .scope();
+    // Wrapper output never stops and arrives several times per deadline, so
+    // one that it renewed would never expire. At most six lines fit within
+    // it, under the eight consecutive ignored lines that end startup on
+    // their own.
     let (_directory, handle) = claude_initialization_pipe(
         "import time\n\
-             while True:\n    print('wrapper diagnostic', flush=True)\n    time.sleep(1)\n",
+             while True:\n    print('wrapper diagnostic', flush=True)\n    time.sleep(2)\n",
     );
     let snapshot = finish_initialization_pipe(&handle);
     let error = snapshot.error.as_deref().unwrap();

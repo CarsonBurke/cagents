@@ -26,6 +26,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import textwrap
 import time
 import tomllib
@@ -1007,8 +1008,10 @@ class StandInHost(unittest.TestCase):
         """))
         (self.crate / "src/main.rs").write_text('fn main() { println!("probe"); }\n')
         (self.crate / ".gitignore").write_text("/target\n")
-        # A host's default toolchain may predate CARGO_BUILD_BUILD_DIR.
-        shutil.copy2(ROOT / "rust-toolchain.toml", self.crate)
+        # A host's default toolchain may predate CARGO_BUILD_BUILD_DIR. Only
+        # its channel: the stand-in host's rustup would download a component
+        # that is missing into the toolchain other tests are using.
+        (self.crate / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel = "{TOOLCHAIN}"\n')
         self.scope.run(["git", "init", "-q"], cwd=self.crate, check=True)
         home = Path.home()
         # rustup's proxies, which find the toolchains through RUSTUP_HOME.
@@ -1758,49 +1761,125 @@ fn bounded_allocation() {
         self.assertEqual(self.leases(log), 1)
         self.assertFalse((slots / "slot-1").exists())
 
-    def test_a_build_leases_its_own_slot_once_a_hold_has_ended_or_is_not_its_checkouts(self):
-        log = self.root / "requests"
-        lock = self.root / "runtime" / "cagents-hold-ended" / "lock"
-        lock.parent.mkdir(parents=True)
-        lock.touch()
-        base = "~/.cache/cagents-offload/crate"
-        for top in (str(self.crate.resolve()), str(self.root / "elsewhere")):
-            with self.subTest(top=top):
-                holder = open(lock)
-                if top != str(self.crate.resolve()):
-                    # Held, but for another checkout.
-                    fcntl.flock(holder, fcntl.LOCK_EX)
-                held = json.dumps({"host": "stand-in", "base": base, "top": top,
-                                   "slot": f"{base}/slot-1", "marker": None, "lock": str(lock)})
-                env = self.remote_env() | {"STAND_IN_LOG": str(log),
-                                           "CAGENTS_BUILD_OFFLOAD_HELD": held}
-                result = self.gate_run("build", "--bin", "probe", env=env)
-                holder.close()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.leases(log), 1)
-                self.assertFalse((self.host_home / ".cache/cagents-offload/crate/slot-1").exists())
-                log.unlink()
+    def test_a_hold_frees_its_slot_once_its_limit_is_up_while_its_command_goes_on(self):
+        lock = self.host_home / ".cache/cagents-offload/crate/slot-0/lock"
+        env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS": "3"}
+        result = self.gate_run("exec", "--hold", "sh", "-c",
+                               'flock "$1" true && echo freed', "sh", str(lock), env=env)
+        self.assertEqual((result.returncode, result.stdout), (0, "freed\n"), result.stderr)
 
-    def test_a_build_leases_its_own_slot_when_a_hold_names_no_slot(self):
+    def test_a_waiting_build_shows_it_is_there_and_lines_up_again_if_it_could_not(self):
+        script = self.gate.parent / "cargo-offload"
+        source = script.read_text()
+        slot = self.host_home / ".cache/cagents-offload/crate/slot-0"
+        slot.mkdir(parents=True)
+        env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_SLOTS": "1",
+                                   "CAGENTS_BUILD_REMOTE_RETRY_SECONDS": "1"}
+        for sign, outcome in ((0.5, "waiting for a build slot"), (60, "had not heard from this build")):
+            with self.subTest(sign=sign), open(slot / "lock", "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                script.write_text(source.replace("CALLER_SILENCE = 180\nCALLER_SIGN = 30\n",
+                                                 f"CALLER_SILENCE = 4\nCALLER_SIGN = {sign}\n"))
+                self.assertNotEqual(script.read_text(), source)
+                build = self.scope.popen([str(self.gate), "check"], cwd=self.crate, env=env,
+                                         stderr=subprocess.PIPE, text=True)
+                waiting = offload.Lines(build.stderr)
+                said = []
+                while outcome not in "\n".join(said):
+                    said.append(waiting.next(HANG_GUARD))
+                if sign < 4:
+                    # Long enough to have been taken for gone.
+                    with self.assertRaises(TimeoutError):
+                        waiting.next(7)
+                    self.assertIsNone(build.poll())
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                self.assertEqual(build.wait(timeout=120), 0, said)
+                grants = (slot.parent / "leases.log").read_text().splitlines()
+                self.assertEqual(json.loads(grants[-1])["returned"], sign > 4)
+
+    def build_under_hold(self, held, *changed):
+        """A gated build inside a hold whose lock is `held` and whose record
+        has `changed` applied; returns its result and how many leases it took."""
         log = self.root / "requests"
+        log.unlink(missing_ok=True)
         lock = self.root / "runtime" / "cagents-hold-held" / "lock"
-        lock.parent.mkdir(parents=True)
-        holder = open(lock, "w")
-        self.addCleanup(holder.close)
-        fcntl.flock(holder, fcntl.LOCK_EX)
+        lock.parent.mkdir(parents=True, exist_ok=True)
         base = "~/.cache/cagents-offload/crate"
-        for slot in ("/home/someone/slot-1/../other", "/home/someone/../slot-1",
-                     "/home/someone/slot-1/src", f"{base}/slot-1", "slot-1"):
-            with self.subTest(slot=slot):
-                held = json.dumps({"host": "stand-in", "base": base,
-                                   "top": str(self.crate.resolve()), "slot": slot,
-                                   "marker": None, "lock": str(lock)})
-                env = self.remote_env() | {"STAND_IN_LOG": str(log),
-                                           "CAGENTS_BUILD_OFFLOAD_HELD": held}
-                result = self.gate_run("build", "--bin", "probe", env=env)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.leases(log), 1)
-                log.unlink()
+        record = {"host": "stand-in", "base": base, "top": str(self.crate.resolve()),
+                  "slot": f"{self.host_home}/.cache/cagents-offload/crate/slot-1", "marker": None,
+                  "generation": "1", "lock": str(lock)} | dict(changed)
+        env = self.remote_env() | {"STAND_IN_LOG": str(log),
+                                   "CAGENTS_BUILD_OFFLOAD_HELD": json.dumps(record)}
+        with open(lock, "w") as holder:
+            if held:
+                fcntl.flock(holder, fcntl.LOCK_EX)
+            result = self.gate_run("build", "--bin", "probe", env=env)
+        return result, self.leases(log) if log.exists() else 0
+
+    def test_a_build_leases_its_own_slot_once_a_hold_has_ended(self):
+        result, leases = self.build_under_hold(False)
+        self.assertEqual((result.returncode, leases), (0, 1), result.stderr)
+        self.assertFalse((self.host_home / ".cache/cagents-offload/crate/slot-1").exists())
+
+    def test_a_build_its_hold_cannot_serve_is_refused_and_never_waits(self):
+        for changed, reason in (
+                (("base", "~/.cache/cagents-offload/other"), "for the repository other"),
+                (("host", "elsewhere"), "holds a build slot on elsewhere"),
+                (("generation", None), "predates lease fencing"),
+                *((("slot", slot), "does not name it") for slot in (
+                    "/home/someone/slot-1/../other", "/home/someone/../slot-1",
+                    "/home/someone/slot-1/src", "~/.cache/cagents-offload/crate/slot-1", "slot-1"))):
+            with self.subTest(changed=changed):
+                result, leases = self.build_under_hold(True, changed)
+                self.assertEqual((result.returncode, leases), (78, 0), result.stderr)
+                self.assertIn(reason, result.stderr)
+                if "fencing" not in reason:
+                    self.assertIn("`cargo-gate exec` without --hold", result.stderr)
+        self.assertFalse((self.root / "local-build").exists())
+
+    def test_a_build_that_cannot_take_its_turn_in_a_hold_is_refused(self):
+        directory = self.root / "runtime" / "cagents-hold-held"
+        (directory / "lock.builds").mkdir(parents=True)
+        result, leases = self.build_under_hold(True)
+        self.assertEqual((result.returncode, leases), (78, 0), result.stderr)
+        self.assertIn("could not take a turn in the build slot", result.stderr)
+        self.assertIn("`cargo-gate exec` without --hold", result.stderr)
+
+    def test_a_lease_asks_for_the_workspaces_the_host_is_to_keep(self):
+        log = self.root / "requests"
+        env = self.remote_env() | {"STAND_IN_LOG": str(log), "CAGENTS_BUILD_REMOTE_WORKSPACES": "7"}
+        result = self.gate_run("check", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requests = [offload.remote_payload(shlex.split(line)[-1])[1]
+                    for line in log.read_text().splitlines() if "cargo-offload" in line]
+        # The agent reads it as its fifteenth argument.
+        self.assertEqual([request[14] for request in requests if request[:1] == ["lease"]], ["7"])
+
+    def test_a_hold_builds_another_checkout_in_its_slot(self):
+        # On a host of one slot, a lease for the other checkout would wait
+        # for the hold around it.
+        other = self.root / "elsewhere" / "crate"
+        (other / "src").mkdir(parents=True)
+        for name in ("Cargo.toml", ".gitignore"):
+            (other / name).write_text((self.crate / name).read_text())
+        (other / "src/main.rs").write_text('fn main() { println!("other"); }\n')
+        self.scope.run(["git", "init", "-q"], cwd=other, check=True)
+        log = self.root / "requests"
+        env = self.remote_env() | {"STAND_IN_LOG": str(log), "CAGENTS_BUILD_REMOTE_SLOTS": "1",
+                                   "CAGENTS_BUILD_REMOTE_RETRY_SECONDS": "1"}
+        result = self.gate_run(
+            "exec", "--hold", "sh", "-ec",
+            'cargo build; cd "$1"; cargo build; "$2" exec --hold cargo test; cargo run --quiet; '
+            'cd "$3"; cargo run --quiet', "sh", str(other), str(self.gate), str(self.crate),
+            env=env, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-2:], ["other", "probe"])
+        self.assertEqual(self.leases(log), 1, log.read_text())
+        self.assertNotIn("waiting", result.stderr)
+        # Each checkout has its own executable.
+        for checkout, said in ((self.crate, "probe\n"), (other, "other\n")):
+            executable = checkout / "target/debug/probe"
+            self.assertEqual(self.scope.run([executable], capture_output=True, text=True).stdout, said)
 
     def test_tests_in_a_hold_run_in_its_slot(self):
         # On a host of one slot, tests leasing a slot of their own would wait
@@ -2247,6 +2326,21 @@ fn bounded_allocation() {
         self.assertEqual(self.gate_run("check", env=env).returncode, 0)
         self.assertTrue((slots / "slot-1/src/src/main.rs").exists())
 
+    def test_a_build_of_a_running_train_says_so_to_the_build_host(self):
+        merge_train = script_loader.load_repo_script(ROOT, "scripts/merge-train", name="merge_train",
+                                                     register=False)
+        for command in (["add", "--all"],
+                        ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "crate"],
+                        ["worktree", "add", "-q", "--detach", ".worktrees/merge-train"]):
+            self.scope.run(["git", *command], cwd=self.crate, check=True)
+        with merge_train.only_train(self.crate / ".git/merge-train"):
+            for checkout in (self.crate / ".worktrees/merge-train", self.crate):
+                result = self.scope.run([str(self.gate), "check"], cwd=checkout, env=self.remote_env(),
+                                        capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        leases = (self.host_home / ".cache/cagents-offload/crate/leases.log").read_text().splitlines()
+        self.assertEqual([json.loads(lease)["train"] for lease in leases], [True, False])
+
     def test_the_admission_budget_bounds_the_wait_for_a_build_host_slot(self):
         slots = self.host_home / ".cache/cagents-offload/crate"
         held = []
@@ -2258,7 +2352,9 @@ fn bounded_allocation() {
             held.append(lock)
         # The budget also covers the gate's setup, so it leaves a slow start room
         # to reach the wait it bounds.
-        env = self.remote_env() | {"CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS": "10"}
+        # The limit on what runs in a slot does not count the wait for one.
+        env = self.remote_env() | {"CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS": "10",
+                                   "CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS": "1"}
         # The slots stay held and without a budget the gate waits for ever, so
         # returning at all, timed out, shows the budget ended the wait.
         result = self.gate_run("check", env=env)
@@ -2662,6 +2758,9 @@ class RemoteRun(unittest.TestCase):
             cargo.write_text(f"#!/bin/sh\ntest \"$1\" = metadata\necho >>'{described}'\n"
                              f"printf '%s\\n' '{json.dumps(metadata)}'\n")
             cargo.chmod(0o755)
+            # The description depends on these homes, which others change.
+            homes = {"HOME": scope.name, "CARGO_HOME": str(Path(scope.name, "cargo-home")),
+                     "RUSTUP_HOME": str(Path(scope.name, "rustup-home"))}
             host = ("import json, os\n"
                     f"assert os.environ['CAGENTS_BUILD_OFFLOAD_BUILD_DIR'] == {str(target)!r}\n"
                     "assert json.loads(os.environ['CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS']) == "
@@ -2670,7 +2769,7 @@ class RemoteRun(unittest.TestCase):
             def run(manifests, environment=None):
                 agent = self.agent(scope, "run", str(slot), ".", str(cargo), "check",
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                request = {"environment": environment or {}, "tools": {"build-host": host},
+                request = {"environment": homes | (environment or {}), "tools": {"build-host": host},
                            "metadata": [[], []], "manifests": manifests, "report_directories": True}
                 agent.stdin.write(json.dumps(request).encode() + b"\n")
                 agent.stdin.flush()
@@ -2911,11 +3010,12 @@ class RemoteRun(unittest.TestCase):
             yield scope.name
 
     def lease(self, base, *, slots=2, build="", slot_disk=0, floor=0, budget="", compiles="",
-              tree=None, kind="", alongside=None, prelude=""):
+              tree=None, kind="", alongside=None, prelude="", place="key", limit=3600, train=False,
+              workspaces=0):
         encoded = "" if tree is None else base64.b64encode(zlib.compress(json.dumps(tree).encode())).decode()
         lease = self.agent(
             self.scope, "lease", base, str(slots), "key", str(floor), "", build, str(budget), kind,
-            compiles, encoded,
+            compiles, encoded, place, str(limit), "train" if train else "", str(workspaces),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, prelude=prelude,
             env={"CAGENTS_OFFLOAD_SLOT_DISK_BYTES": str(slot_disk)}
             | ({} if alongside is None else {"CAGENTS_OFFLOAD_TRIM_ALONGSIDE_BYTES": str(alongside)}))
@@ -2959,6 +3059,7 @@ class RemoteRun(unittest.TestCase):
     def test_test_lease_records_the_build_and_run_phases_on_release(self):
         for kind, subcommand, expected in (("test:2:run", "test", True),
                                            ("clippy:2", "clippy", True),
+                                           ("hold:lanes.sh", "clippy", True),
                                            ("doc:2", "doc", False)):
             with self.subTest(kind=kind), self.slots() as base:
                 lease, lines = self.lease(base, slots=1, kind=kind)
@@ -2984,6 +3085,7 @@ class RemoteRun(unittest.TestCase):
                 if expected:
                     phases = row["phases"]
                     self.assertEqual((phases["version"], phases["sync_ms"], phases["status"]), (1, 123, 0))
+                    self.assertEqual(phases["lanes"], ["cli"])
                     fields = ["prepare_ms", "share_wait_ms", "build_ms"]
                     if subcommand == "test":
                         fields.append("run_ms")
@@ -3095,8 +3197,8 @@ class RemoteRun(unittest.TestCase):
         leased = time.time() - age
         os.utime(slot / "owner", (leased, leased))
 
-    def leased_slot(self, base, slots):
-        lease, lines = self.lease(base, slots=slots)
+    def leased_slot(self, base, slots, **options):
+        lease, lines = self.lease(base, slots=slots, **options)
         index = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"]
         lease.stdin.close()
         self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
@@ -3232,6 +3334,176 @@ class RemoteRun(unittest.TestCase):
             self.slot_leased(base, 1, "checkout-1", 10, built=False)
             self.assertEqual(self.leased_slot(base, 3), 1)
             self.assertFalse(Path(base, "slot-2").exists())
+            # It fills from now on, so its room is reserved.
+            self.assertTrue(Path(base, "slot-1/made").exists())
+
+    def test_a_checkout_without_a_slot_gets_a_further_one_rather_than_anothers(self):
+        with self.slots() as base:
+            for index in range(2):
+                self.slot_leased(base, index, f"checkout-{index}", 60 - index)
+            # One build at a time, and still each checkout keeps its slot.
+            self.assertEqual(self.leased_slot(base, 1, workspaces=3), 2)
+            (Path(base, "slot-2") / "src/target").mkdir()
+            self.assertEqual(self.leased_slot(base, 1, workspaces=4), 2)
+            # A slot left empty comes before a new one.
+            Path(base, "slot-0/src/target").rmdir()
+            Path(base, "slot-2/owner").write_text("checkout-2\n")
+            self.assertEqual(self.leased_slot(base, 1, workspaces=4), 0)
+
+    def test_no_slot_is_added_beyond_the_workspaces_or_when_the_disk_is_short(self):
+        for workspaces, slot_disk in ((2, 0), (3, 2**62)):
+            with self.subTest(workspaces=workspaces), self.slots() as base:
+                for index in range(2):
+                    self.slot_leased(base, index, f"checkout-{index}", 60 - index)
+                self.assertEqual(self.leased_slot(base, 1, workspaces=workspaces, slot_disk=slot_disk), 0)
+                self.assertFalse(Path(base, "slot-2").exists())
+
+    def test_a_slot_is_added_only_beyond_twice_the_floor_and_what_new_ones_will_take(self):
+        with self.slots() as base:
+            free = shutil.disk_usage(base).free
+            above = free - agent_scope()["pressure_floor"](base, 0)
+            if above < 2**32:
+                self.skipTest("too little free space to place a floor below it")
+            for floor, share, filling, added in (
+                    (0, 0.6, False, True), (0, 0.6, True, False), (free * 2 // 3 // 2**30, 0, False, False)):
+                with self.subTest(floor=floor, filling=filling), self.slots() as base:
+                    for index in range(2):
+                        self.slot_leased(base, index, f"checkout-{index}", 60 - index)
+                    if filling:
+                        Path(base, "slot-1/made").touch()
+                    self.leased_slot(base, 1, workspaces=3, slot_disk=int(above * share), floor=floor)
+                    self.assertEqual(Path(base, "slot-2").exists(), added)
+
+    def test_more_workspaces_do_not_let_more_builds_run_at_once(self):
+        with self.slots() as base:
+            lock = self.hold(base, 0)
+            lease, lines = self.lease(base, slots=1, workspaces=8)
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            with self.assertRaises(TimeoutError):
+                lines.next(1.5)
+            self.assertFalse(Path(base, "slot-1").exists())
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+
+    def test_a_short_disk_empties_the_slot_away_longest_and_never_a_held_one(self):
+        agent = agent_scope()
+        with self.slots() as base:
+            for index in range(4):
+                self.slot_leased(base, index, f"checkout-{index}", 60 - index)
+                Path(base, f"slot-{index}/made").touch()
+            slots = [os.path.join(base, f"slot-{index}") for index in range(4)]
+            for index, name in ((0, "lock"), (1, "running")):
+                held = open(os.path.join(slots[index], name), "a")
+                self.addCleanup(held.close)
+                fcntl.flock(held, fcntl.LOCK_EX)
+            output = lambda: [os.path.isdir(os.path.join(slot, "src/target")) for slot in slots]
+            self.assertIsNone(agent["retire"](base, 4, None))
+            self.assertEqual(agent["retire"](base, 2, None), slots[2])
+            self.assertEqual(output(), [True, True, False, True])
+            # It is no checkout's now, and no longer counts as filling.
+            self.assertFalse(Path(slots[2], "owner").exists())
+            self.assertFalse(Path(slots[2], "made").exists())
+            # Until its space is back, no other is emptied for the same need.
+            self.assertEqual(agent["retire"](base, 2, None), slots[2])
+            self.assertEqual(output(), [True, True, False, True])
+            shutil.rmtree(os.path.join(slots[2], "evicted"))
+            # Nor is the slot of the lease that asks.
+            self.assertIsNone(agent["retire"](base, 2, slots[3]))
+            self.assertEqual(agent["retire"](base, 2, None), slots[3])
+            self.assertEqual(output(), [True, True, False, False])
+
+    def test_what_cannot_be_deleted_stops_neither_other_removals_nor_emptying_for_good(self):
+        agent = agent_scope()
+        with self.slots() as base:
+            for index in range(3):
+                self.slot_leased(base, index, f"checkout-{index}", 60 - index)
+            slots = [os.path.join(base, f"slot-{index}") for index in range(3)]
+            Path(slots[0], "src/target/kept").mkdir()
+            Path(slots[0], "src/target/kept/file").touch()
+            Path(slots[0], "src/target/kept").chmod(0o500)
+            self.assertEqual(agent["retire"](base, 1, None), slots[0])
+            stuck, = Path(slots[0], "evicted").iterdir()
+            self.addCleanup(lambda: [path.chmod(0o700) for path in Path(base).glob("slot-0/evicted/*/kept")])
+            for wait in (True, False):
+                Path(slots[1], "evicted/1-1-target").mkdir(parents=True)
+                agent["remove_evicted"](slots, wait=wait)
+                wait_until(lambda: not list(Path(slots[1], "evicted").iterdir()))
+                self.assertTrue(stuck.exists())
+            self.assertEqual(agent["retire"](base, 1, None), slots[0])
+            # Moved out longer ago than any removal takes.
+            stuck = stuck.rename(stuck.with_name(
+                f"{time.time_ns() - 2 * agent['SLOT_EMPTIES'] * 10**9}-1-target"))
+            self.assertEqual(agent["retire"](base, 1, None), slots[1])
+            (stuck / "kept").chmod(0o700)
+
+    def test_a_remover_ends_past_an_entry_it_cannot_even_examine(self):
+        # As a damaged file system answers for it.
+        damaged = textwrap.dedent("""
+            import errno, os
+            def failing(call):
+                def called(path, *arguments, **options):
+                    if os.path.basename(os.fspath(path)) == "1-1-damaged":
+                        raise OSError(errno.EIO, "damaged")
+                    return call(path, *arguments, **options)
+                return called
+            os.stat, os.lstat, os.unlink = map(failing, (os.stat, os.lstat, os.unlink))
+        """)
+        for turn in ("wait", "idle"):
+            with self.subTest(turn=turn), self.slots() as base:
+                slots = [Path(base, f"slot-{index}") for index in range(2)]
+                for slot, name in zip(slots, ("1-1-damaged", "1-1-target")):
+                    (slot / "evicted" / name).mkdir(parents=True)
+                subprocess.run([sys.executable, "-c", damaged + agent_scope()["REMOVER"], turn, *map(str, slots)],
+                               check=True, timeout=HANG_GUARD)
+                self.assertEqual([len(list((slot / "evicted").iterdir())) for slot in slots], [1, 0])
+
+    def test_a_checkout_whose_slot_was_emptied_takes_a_warm_one_on_a_short_disk(self):
+        with self.slots() as base:
+            for index, owner in enumerate(("key", "checkout-1", "checkout-2")):
+                self.slot_leased(base, index, owner, 60 - index)
+            emptied = agent_scope()["retire"](base, 2, None)
+            self.assertEqual(emptied, os.path.join(base, "slot-0"))
+            self.assertEqual(self.leased_slot(base, 1, workspaces=3, slot_disk=2**62), 1)
+
+    def test_a_short_disk_empties_no_slot_down_to_half_more_than_build_at_once(self):
+        free = shutil.disk_usage(tempfile.gettempdir()).free // 2**30
+        if free < 4:
+            self.skipTest("too little free space to place a floor below it")
+        for filled, emptied in ((3, 0), (4, 1)):
+            with self.subTest(filled=filled), self.slots() as base:
+                for index in range(filled):
+                    self.slot_leased(base, index, "key" if index == filled - 1 else f"checkout-{index}", 60 - index)
+                self.leased_slot(base, 2, floor=free * 2 // 3, alongside=0)
+                self.assertEqual(len(list(Path(base).glob("slot-*/src/target"))), filled - emptied)
+                # What it emptied is removed after.
+                wait_until(lambda: not list(Path(base).glob("slot-*/evicted/*")))
+
+    def test_a_lease_on_a_short_disk_trims_others_only_when_emptying_one_is_too_little(self):
+        free = shutil.disk_usage(tempfile.gettempdir()).free // 2**30
+        if free < 4:
+            self.skipTest("too little free space to place a floor below it")
+        # What a lease starts in a session of its own is done before it goes on.
+        prelude = textwrap.dedent("""
+            import subprocess
+            class Popen(subprocess.Popen):
+                def __init__(self, *arguments, **options):
+                    super().__init__(*arguments, **options)
+                    if options.get("start_new_session") and options.get("stdout") == subprocess.DEVNULL:
+                        self.wait()
+            subprocess.Popen = Popen
+        """)
+        for alongside, enough in ((0, True), (2**62, False)):
+            with self.subTest(enough=enough), self.slots() as base:
+                sessions = []
+                for index in range(3):
+                    sessions.append(incremental_session(Path(base, f"slot-{index}"), "one-1", age=60))
+                    self.slot_leased(base, index, "key" if index == 2 else f"checkout-{index}", 60 - index)
+                self.assertEqual(self.leased_slot(
+                    base, 1, floor=free * 2 // 3, budget=0, alongside=alongside, prelude=prelude), 2)
+                self.assertFalse(Path(base, "slot-0/src/target").exists())
+                self.assertEqual(sessions[1].exists(), enough)
 
     def test_a_further_slot_is_made_while_the_disk_holds_one(self):
         with self.slots() as base:
@@ -3355,6 +3627,257 @@ class RemoteRun(unittest.TestCase):
                 waits.next(1.5)
             line.close()
             self.assertEqual(json.loads(waits.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+
+    def in_line(self, base, *checkouts):
+        """A held slot, and the line of builds that wait for it."""
+        lock = self.hold(base, 0)
+        waiting = []
+        for ahead, checkout in enumerate(checkouts):
+            lease, lines = self.lease(base, slots=1, place=checkout)
+            self.assertEqual(lines.next(HANG_GUARD), f"wait line {ahead}" if ahead else "wait")
+            waiting.append((lease, lines))
+        return lock, waiting
+
+    def leave(self, lease):
+        lease.stdin.close()
+        self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+
+    def assert_granted(self, lines):
+        self.assertTrue(lines.next(HANG_GUARD).startswith("slot "))
+
+    def test_a_checkout_that_comes_back_takes_its_place_in_line_again(self):
+        with self.slots() as base:
+            lock, [first, second, third] = self.in_line(base, "first", "second", "third")
+            self.leave(second[0])
+            again, lines = self.lease(base, slots=1, place="second")
+            self.assertEqual(lines.next(HANG_GUARD), "wait line 1")
+            lock.close()
+            self.assert_granted(first[1])
+            self.leave(first[0])
+            self.assert_granted(lines)
+            with self.assertRaises(TimeoutError):
+                third[1].next(1)
+            self.leave(again)
+            self.assert_granted(third[1])
+            self.leave(third[0])
+            grants = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
+            self.assertEqual([grant["returned"] for grant in grants], [False, True, False])
+            # Each place ends with the lease it waited for.
+            self.assertEqual(os.listdir(Path(base, "waiting")), [".lock"])
+
+    def test_a_place_in_line_is_not_kept_for_long_or_for_a_build_that_gives_way(self):
+        for checkout, away in (("second", offload.PLACE_KEPT + 1), ("", 0)):
+            with self.subTest(checkout=checkout), self.slots() as base:
+                lock, [first, second, third] = self.in_line(base, "first", checkout, "third")
+                self.leave(second[0])
+                left = time.time() - away
+                for place in Path(base, "waiting").iterdir():
+                    if place.name != ".lock":
+                        os.utime(place, (left, left))
+                again, lines = self.lease(base, slots=1, place=checkout)
+                self.assertEqual(lines.next(HANG_GUARD), "wait line 2")
+                for lease, _ in (first, third):
+                    self.leave(lease)
+                self.leave(again)
+                lock.close()
+
+    def test_two_builds_of_a_checkout_each_have_their_place(self):
+        with self.slots() as base:
+            lock, waiting = self.in_line(base, "same", "same", "other")
+            for lease, _ in waiting[:2]:
+                self.leave(lease)
+            for ahead in (0, 1):
+                lease, lines = self.lease(base, slots=1, place="same")
+                self.assertEqual(lines.next(HANG_GUARD), f"wait line {ahead}" if ahead else "wait")
+            lock.close()
+
+    def test_a_place_is_kept_after_the_checkouts_earlier_build_was_granted(self):
+        with self.slots() as base:
+            lock, [first, other, second, last] = self.in_line(base, "same", "other", "same", "last")
+            lock.close()
+            self.assert_granted(first[1])
+            self.leave(second[0])
+            again, lines = self.lease(base, slots=1, place="same")
+            self.assertEqual(lines.next(HANG_GUARD), "wait line 1")
+            self.leave(first[0])
+            self.assert_granted(other[1])
+            self.leave(other[0])
+            self.assert_granted(lines)
+            self.leave(again)
+            self.assert_granted(last[1])
+
+    def test_a_trains_build_goes_ahead_of_those_that_wait(self):
+        with self.slots() as base:
+            lock, [first, second] = self.in_line(base, "first", "second")
+            train, lines = self.lease(base, slots=1, place="train", train=True)
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            lock.close()
+            # The head of the line keeps the slot it is already waiting for.
+            self.assert_granted(first[1])
+            self.leave(first[0])
+            self.assert_granted(lines)
+            with self.assertRaises(TimeoutError):
+                second[1].next(1)
+            self.leave(train)
+            self.assert_granted(second[1])
+            self.leave(second[0])
+            grants = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
+            self.assertEqual([grant["train"] for grant in grants], [False, True, False])
+
+    def test_a_trains_build_passes_only_those_that_came_within_its_lead(self):
+        place = self.places()
+        with self.slots() as base:
+            long, short = place(base, "long"), place(base, "short")
+            long.since = time.time_ns() - (offload.TRAIN_LEAD + 60) * 10**9
+            short.since = time.time_ns() - (offload.TRAIN_LEAD - 60) * 10**9
+            train = place(base, "train", offload.TRAIN_LEAD)
+            for one in (long, short, train):
+                one.enter()
+            line = [path for since, path, _ in sorted((since, path, waiting) for path, since, waiting
+                                                      in train.places())]
+            self.assertEqual(line, [long.path, train.path, short.path])
+            # Coming back to a place it left, it gains nothing more.
+            train.leave()
+            again = place(base, "train", offload.TRAIN_LEAD)
+            again.enter()
+            self.assertEqual((again.returned, again.since), (True, train.since))
+            again.step_out()
+            # An ordinary build of its checkout left a later one.
+            ordinary = place(base, "train")
+            ordinary.enter()
+            ordinary.leave()
+            train = place(base, "train", offload.TRAIN_LEAD)
+            train.enter()
+            self.assertLess(train.since, short.since)
+            for one in (long, short, train):
+                one.step_out()
+
+    def test_only_a_build_of_a_running_train_is_one(self):
+        merge_train = script_loader.load_repo_script(ROOT, "scripts/merge-train", name="merge_train",
+                                                     register=False)
+        with tempfile.TemporaryDirectory() as root:
+            root = os.path.realpath(root)
+            common, own = Path(root, ".git"), os.path.join(root, ".worktrees/merge-train")
+            common.mkdir()
+            os.makedirs(own)
+            build = offload.Offload("stand-in", None, {})
+            self.assertFalse(build.in_train(own))
+            build.common_directory = str(common)
+            self.assertFalse(build.in_train(own))
+            with merge_train.only_train(common / "merge-train"):
+                self.assertTrue(build.in_train(own))
+                self.assertFalse(build.in_train(root))
+            self.assertFalse(build.in_train(own))
+
+    def places(self):
+        """The agent's Place."""
+        agent = {"__name__": "agent"}
+        source = offload.REMOTE_AGENT
+        source = source[source.index("class Place:"):source.index("def repair_incremental(")]
+        exec("import contextlib, fcntl, hashlib, os, time\n"
+             f"PLACE_KEPT = {offload.PLACE_KEPT}\n" + source, agent)
+        return agent["Place"]
+
+    def test_a_place_outlasts_a_wait_outside_the_line(self):
+        place = self.places()
+        with self.slots() as base:
+            aside, other = place(base, "aside"), place(base, "other")
+            aside.enter()
+            other.enter()
+            aside.step_out()
+            # A build of the same checkout meanwhile has a place of its own.
+            sibling = place(base, "aside")
+            sibling.enter()
+            self.assertFalse(sibling.returned)
+            self.assertGreater(sibling.since, other.since)
+            sibling.step_out()
+            aside.leave()
+            again = place(base, "aside")
+            again.enter()
+            self.assertEqual((again.returned, again.since), (True, aside.since))
+            again.step_out()
+            other.step_out()
+
+    def test_a_wait_for_a_build_that_was_granted_does_not_become_one_for_its_checkouts_next(self):
+        """Between reading the line and waiting for the build ahead, that one
+        may get its slot and its checkout's next build line up."""
+        with self.slots() as base:
+            lock, [first] = self.in_line(base, "first")
+            paused = Path(base, "paused")
+            go = Path(base, "go")
+            waiter, lines = self.lease(base, slots=1, place="second", prelude=textwrap.dedent(f"""
+                import builtins, os, time
+                def open(path, *arguments, _open=builtins.open, **options):
+                    # It looks at the build ahead as it gets in line, to
+                    # count who is ahead, and then to wait for it.
+                    if "/waiting/" in str(path) and not os.path.basename(path).startswith("."):
+                        open.looks[path] = open.looks.get(path, 0) + 1
+                        if open.looks[path] == 3:
+                            _open({str(paused)!r}, "w").close()
+                            while not os.path.exists({str(go)!r}):
+                                time.sleep(0.05)
+                    return _open(path, *arguments, **options)
+                open.looks = dict()
+                """))
+            self.assertEqual(lines.next(HANG_GUARD), "wait line 1")
+            wait_until(paused.exists)
+            lock.close()
+            self.assert_granted(first[1])
+            after, after_lines = self.lease(base, slots=1, place="first")
+            self.assertEqual(after_lines.next(HANG_GUARD), "wait line 1")
+            go.touch()
+            self.leave(first[0])
+            while (line := lines.next(HANG_GUARD)).startswith("wait"):
+                pass
+            self.assertTrue(line.startswith("slot "))
+            self.leave(waiter)
+            self.assert_granted(after_lines)
+
+    def test_a_lease_ends_at_its_limit_however_its_caller_does(self):
+        with self.slots() as base:
+            lock = self.hold(base, 0)
+            lease, lines = self.lease(base, slots=1, limit=3)
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            # The wait for the slot does not count.
+            with self.assertRaises(subprocess.TimeoutExpired):
+                lease.wait(timeout=5)
+            lock.close()
+            self.assert_granted(lines)
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), offload.EXPIRED)
+
+    def test_a_build_whose_caller_is_gone_leaves_the_line(self):
+        silent = offload.REMOTE_AGENT.replace(f", {offload.PLACE_KEPT}, {offload.CALLER_SILENCE}\n",
+                                              f", {offload.PLACE_KEPT}, 5\n")
+        with self.slots() as base:
+            lock, [first] = self.in_line(base, "first")
+            with patch.object(offload, "REMOTE_AGENT", silent), patch.object(offload, "CALLER_SIGN", 0.5):
+                # Its connection stays open, as when its host lost power.
+                gone, line = self.lease(base, slots=1, place="gone")
+                self.assertEqual(line.next(HANG_GUARD), "wait line 1")
+                calling, lines = self.lease(base, slots=1, place="calling")
+                threading.Thread(target=offload.Offload.show_signs, args=(calling,), daemon=True).start()
+                self.assertEqual(gone.wait(timeout=HANG_GUARD), 0)
+                self.leave(first[0])
+                lock.close()
+                # It may find the first one's end of the line still closing.
+                while (line := lines.next(HANG_GUARD)).startswith("wait"):
+                    pass
+                self.assertTrue(line.startswith("slot "))
+            # A lease is not a wait: it lasts while its connection does.
+            with self.assertRaises(subprocess.TimeoutExpired):
+                calling.wait(timeout=7)
+            self.leave(calling)
+
+    def test_without_places_builds_wait_in_the_order_they_arrive(self):
+        with self.slots() as base:
+            Path(base, "waiting").write_text("not a directory")
+            lock = self.hold(base, 0)
+            waiting = [self.lease(base, slots=1) for _ in range(2)]
+            for _, lines in waiting:
+                self.assertEqual(lines.next(HANG_GUARD), "wait")
+            lock.close()
+            for lease, lines in waiting:
+                self.leave(lease)
 
     def recorded_holds(self, base, moved, stayed, count=20):
         """A record of leases held for `moved` seconds in another checkout's

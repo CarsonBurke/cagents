@@ -527,7 +527,7 @@ impl Installation {
         }
         if !cfg!(feature = "full") {
             return Err(invalid(
-                "browserless builds must be updated with their package manager or installer",
+                "this build cannot update itself; update it with its package manager or installer",
             ));
         }
         Self::from_executable(&crate::process::current_executable()?)

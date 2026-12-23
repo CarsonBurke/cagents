@@ -273,3 +273,7 @@ fun sessionTitle(session: Session): String = sessionName(session).text
 private fun sessionFolder(session: Session): String? =
     session.project?.takeIf { it.isNotBlank() }
         ?: session.directory?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\')?.takeIf { it.isNotBlank() }
+
+/** Where a session works, down to its worktree, by branch, outside the main checkout. */
+internal fun sessionPlace(session: Session): String? =
+    listOfNotNull(sessionFolder(session), session.worktree?.takeIf { it.isNotBlank() }).joinToString(" \u00b7 ").ifBlank { null }

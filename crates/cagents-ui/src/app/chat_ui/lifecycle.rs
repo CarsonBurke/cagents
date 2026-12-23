@@ -271,8 +271,8 @@ impl Cagents {
         let id = runtime.session.id;
         let directory = runtime.session.launch.recipe.working_directory.clone();
         let account = self.default_account_for_directory(provider, &directory);
-        let automatic = self.automatic_accounts_for_directory(provider, &directory);
-        let mut session = match fresh_chat_session(provider, id, directory, &account, automatic) {
+        let movable = self.project_leaves_account(provider, &directory);
+        let mut session = match fresh_chat_session(provider, id, directory, &account, movable) {
             Ok(session) => session,
             Err(error) => {
                 tracing::debug!(%card, %error, "kept a draft on a missing provider");
@@ -280,7 +280,8 @@ impl Cagents {
             }
         };
         self.start_in_remembered_permission_mode(&mut session);
-        let snapshot = self.chat_draft_snapshot(provider);
+        let snapshot = self.chat_draft_snapshot(provider, &session.launch.recipe);
+        let unlisted = self.unlisted_preference(provider, &snapshot);
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
@@ -292,6 +293,7 @@ impl Cagents {
             "moved an untouched draft off a provider that isn't installed"
         );
         runtime.snapshot = Arc::new(snapshot);
+        runtime.unlisted_preference = unlisted;
         runtime.set_session(session.clone());
         runtime.model_picker = None;
         runtime.close_account_picker();
@@ -1056,13 +1058,13 @@ impl Cagents {
         working_directory: PathBuf,
     ) -> Result<chat::Session, String> {
         let account = self.default_account_for_directory(provider, &working_directory);
-        let automatic = self.automatic_accounts_for_directory(provider, &working_directory);
+        let movable = self.project_leaves_account(provider, &working_directory);
         let mut session = fresh_chat_session(
             provider,
             TerminalId::new(),
             working_directory,
             &account,
-            automatic,
+            movable,
         )?;
         self.start_in_remembered_permission_mode(&mut session);
         Ok(session)
@@ -1161,7 +1163,9 @@ impl Cagents {
                 beside
                     .and_then(|(source, _)| self.card_state(source))
                     .map_or(self.settings.default_column_fraction, |source| {
-                        if matches!(source.kind, CardKind::Chat(_)) {
+                        // A started conversation placed at a terminal is the
+                        // one it ran, and takes its place.
+                        if matches!(source.kind, CardKind::Chat(_)) || !session.is_unstarted() {
                             source.width_fraction
                         } else {
                             self.settings.default_column_fraction
@@ -1360,7 +1364,9 @@ impl Cagents {
         self.chat_ui.capacity_offers.remove(&card);
         self.chat_ui.blocked_starts.remove(&card);
         self.chat_ui.blocked_details.remove(&card);
-        let mut snapshot = self.chat_draft_snapshot(session.launch.provider);
+        let mut snapshot =
+            self.chat_draft_snapshot(session.launch.provider, &session.launch.recipe);
+        let unlisted = self.unlisted_preference(provider, &snapshot);
         // A reservation can arrive before the peer's started descriptor.
         // Hold the previous choice through that gap without applying it to
         // an unstarted descriptor with a different identity.
@@ -1395,6 +1401,7 @@ impl Cagents {
         );
         runtime.draft_model_chosen = model_chosen;
         runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
+        runtime.unlisted_preference = unlisted;
         self.restore_saved_draft(card, &mut runtime);
         // Nothing runs, so there is nothing for the lifecycle to hydrate or
         // hibernate: the card is whole as it stands.
@@ -1415,8 +1422,9 @@ impl Cagents {
         Task::batch([self.load_draft_details(target), moved])
     }
 
-    /// Keep the warm hidden chats within [`warm`]'s budget, releasing the
-    /// least recently hidden. Cheap unless a chat went warm since last time.
+    /// Keep the warm hidden chats, and those held until the person answers
+    /// them, within [`warm`]'s budget, releasing the oldest. Cheap unless
+    /// there is another since last time.
     pub(in crate::app) fn trim_warm_chats(&mut self) {
         if !warm::take_dirty() {
             return;
@@ -1437,6 +1445,19 @@ impl Cagents {
             .collect();
         for index in warm::over_budget(&warm) {
             runtimes[index].cool();
+        }
+        // One that just cooled may still be held for its answer.
+        let mut waiting: Vec<_> = self
+            .cards
+            .values_mut()
+            .filter_map(|card| match card {
+                CardRuntime::Chat(runtime) => Some((runtime.waiting_stamp()?, runtime)),
+                _ => None,
+            })
+            .collect();
+        waiting.sort_unstable_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
+        for (_, runtime) in waiting.into_iter().skip(warm::WAITING) {
+            runtime.stop_waiting();
         }
     }
 
@@ -2792,9 +2813,10 @@ impl Cagents {
                     Ok(session) => session,
                     Err(reason) => return Some(Cow::Owned(reason)),
                 };
-                // A stopped Codex terminal reattaches the listener it owns or
-                // opens a new conversation beside it; neither needs a view of
-                // a served thread.
+                // A stopped Codex terminal reattaches the listener it owns,
+                // continues its conversation in a new chat or, where it names
+                // none, opens an empty one beside it; none of these needs a
+                // view of a served thread.
                 if session.launch.provider == Provider::Codex
                     && terminal.continuity.live_proof().is_some()
                     && !codex_cli_view(terminal, &session)
@@ -3685,8 +3707,11 @@ impl Cagents {
                             // Background restorations must not queue full bodies
                             // in Ready messages while the UI processes other panes.
                             // Ready rechecks actual visibility before rendering.
+                            // One waiting on the person keeps its body, as it
+                            // is likely to be opened next.
                             if !initially_visible {
-                                let _ = handle.set_visible(false);
+                                let awaits = handle.activity().waits_on_user();
+                                let _ = handle.set_interest(false, awaits);
                             }
                             Arc::new(handle)
                         })

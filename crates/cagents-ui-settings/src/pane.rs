@@ -227,6 +227,21 @@ fn confirmation_setting<'a>(kind: settings::Confirmation, asks: bool) -> Setting
             "Ask before closing a terminal with a foreground program or background jobs. Idle shells close immediately.",
             "active_processes terminal",
         ),
+        settings::Confirmation::DeleteChannel => (
+            "Confirm deleting a channel",
+            "Ask before deleting a channel and closing its conversations and terminals. Unsaved editors are always asked about.",
+            "delete_channel",
+        ),
+        settings::Confirmation::RemoveProject => (
+            "Confirm removing a project",
+            "Ask before removing a project and closing its channels. Its files stay where they are.",
+            "remove_project",
+        ),
+        settings::Confirmation::DeleteSidebarSelection => (
+            "Confirm deleting several at once",
+            "Ask before deleting several selected channels or removing several projects. Deleting worktrees always asks.",
+            "delete_selection channels projects",
+        ),
     };
     settings_widgets::toggle(label, detail, asks, move |ask| Action::SettingsChanged {
         field: SettingsField::Confirm(kind),
@@ -319,16 +334,10 @@ fn default_account_choice<'a>(
         Provider::Codex => "ChatGPT (Codex)",
         _ => provider.label(),
     };
-    let (detail, automatic) = if provider == Provider::Antigravity {
-        (
-            "Automatic can choose another signed-in account when the default cannot start a new conversation. Existing conversations stay with their account. Project choices take precedence.",
-            "Automatic — choose an account for new conversations",
-        )
+    let detail = if provider == Provider::Antigravity {
+        "Automatic picks the account for each new conversation by what every account has left. An account chosen here comes first, and others stand in only while it is out. Existing conversations stay with their account."
     } else {
-        (
-            "Automatic uses a signed-in plan and switches when its allowance runs out. Choosing an account pins new conversations and terminals; project choices take precedence.",
-            "Automatic — use another signed-in plan when exhausted",
-        )
+        "Automatic picks the account for each new conversation by what every account has left; terminals start on the command line's own sign-in until that runs out. An account chosen here comes first for both, and others stand in only while it is out. Projects with their own account stay on it."
     };
     let selected = Some(
         choices
@@ -336,7 +345,7 @@ fn default_account_choice<'a>(
             .position(|choice| choice.selected)
             .map_or(0, |index| index + 1),
     );
-    let labels = std::iter::once(automatic.to_owned())
+    let labels = std::iter::once("Automatic — by what each account has left".to_owned())
         .chain(choices.iter().map(|choice| choice.label.clone()))
         .collect::<Vec<_>>();
     let ids = std::iter::once(None)
@@ -823,7 +832,7 @@ fn settings_category_controls<'a>(
                 ),
                 settings_group(
                     "Confirmations",
-                    "Questions asked before routine closes. Turn one back on here after choosing Don't ask again.",
+                    "Questions asked before closing or deleting. Turn one back on here after choosing Don't ask again.",
                     settings::Confirmation::ALL
                         .into_iter()
                         .map(|kind| {

@@ -49,7 +49,10 @@ binaries were built without debug assertions or the development feature, the
 setting their whole production identity follows) and safe shutdown, live-daemon removal guards, and
 preservation of unrelated files and saved app data. The compiler environment
 remains Ubuntu 22.04; runtime smoke does not replace the glibc baseline checks.
-The smoke also checks Ceditor's version and verifies that the full archive,
+The smoke has each installed browser host draw a page
+(`cagents-browser --self-test`), which shows its Chromium data, subprocesses
+and sandbox work as packaged, where the system allows user namespaces; a host
+without `--self-test` skips it. It also checks Ceditor's version and verifies that the full archive,
 Debian package, and editor-only archive carry identical Ceditor executables.
 Before compiling, the builder validates the runtime cache or provisions it with
 network access using `scripts/prepare-release-smoke-rootfs`. Every artifact
@@ -758,7 +761,7 @@ because the workflow only admits commits in main's history.
 1. Once a `main` tip passes every check and test lane on fw16, the sentinel
    automatically dispatches `gh workflow run release.yml --ref main -f verify_macos=true`
    so GitHub Actions qualifies Linux and Apple Silicon ahead of time and keeps
-   the bundles for seven days. A newer `main` dispatch cancels any superseded
+   the bundles for three days. A newer `main` dispatch cancels any superseded
    in-progress `main` qualification run (tag pushes are never cancelled). You
    can also dispatch it by hand while fw16 tests a candidate.
 

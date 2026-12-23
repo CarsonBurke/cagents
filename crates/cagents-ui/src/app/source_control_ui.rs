@@ -448,7 +448,7 @@ impl Cagents {
         let Some(mutation) = self
             .source_control_mutations
             .get(&key.canonical_path)
-            .copied()
+            .cloned()
             .filter(|mutation| mutation.id == operation)
         else {
             return ControlFlow::Break(Task::none());
@@ -467,7 +467,7 @@ impl Cagents {
                 refreshes.push(repository_task(runtime.refresh_after_mutation(card)));
             }
         }
-        let inline_error = report.as_ref().map(|report| report.headline_for(None));
+        let inline_error = report.as_ref().map(MutationReport::problem);
         let bound = self
             .sidebar_model
             .source_control
@@ -489,7 +489,9 @@ impl Cagents {
                 entry.model.key.clone()
             })
             .collect();
-        if let Some(report) = report {
+        if let Some(report) =
+            report.filter(|report| report.outcome != sidebar::MutationReportOutcome::Cancelled)
+        {
             let location = display_path(&key.canonical_path);
             let headline = report.headline_for(Some(&location));
             let cause = report.cause.trim();
@@ -612,11 +614,7 @@ impl Cagents {
                     } else {
                         SourceControlModel::loading(key.clone())
                     };
-                    source.set_mutation(
-                        self.source_control_mutations
-                            .get(&key.canonical_path)
-                            .map(|mutation| mutation.kind),
-                    );
+                    source.resume_mutation(self.running_mutation(&key.canonical_path));
                     self.inspector_sources.entries.insert(
                         key.clone(),
                         SecondarySource {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::claude::queued_prompt;
 
 /// A peer delivery as parsed, before its harness framing is removed.
 #[derive(Default)]
@@ -682,8 +683,9 @@ pub(super) fn peer_delivery(origin: &Value, content: Option<&str>) -> Option<Ite
     }
 }
 
-/// The queue entry UUID on a peer `queued_command` attachment, if present.
-/// Used to avoid duplicating a delivery that also has a matching `user` frame.
+/// The queue entry UUID on a `queued_command` attachment carrying a peer
+/// delivery, if present. Used to avoid duplicating a delivery that also has a
+/// matching `user` frame.
 pub(super) fn queued_peer_source(record: &Value) -> Option<&str> {
     let attachment = &record["attachment"];
     (string(attachment, "type") == "queued_command"
@@ -735,8 +737,35 @@ pub(super) fn promote_queued_peer_attachment(frame: &mut Value) -> bool {
     true
 }
 
-/// Rewrites a `queued_command` attachment carrying a task notification or peer
-/// delivery into the user-role frame it reached the model as.
+/// The UUID the reader's queued message was sent with, which names it live;
+/// its attachment has another.
+pub(super) fn queued_reader_source(record: &Value) -> Option<&str> {
+    queued_prompt(record)
+        .and_then(|_| record["attachment"]["source_uuid"].as_str())
+        .filter(|id| !id.is_empty())
+}
+
+/// Rewrites a `queued_command` attachment holding the reader's message into
+/// the `user` frame it was sent as, under the UUID it was sent with, so that
+/// it is the same item live and reopened.
+fn promote_queued_reader_message(frame: &mut Value) -> bool {
+    if queued_prompt(frame).is_none() {
+        return false;
+    }
+    if let Some(source) = queued_reader_source(frame).map(str::to_owned) {
+        frame["uuid"] = json!(source);
+    }
+    let attachment = frame["attachment"].take();
+    frame["type"] = json!("user");
+    frame["isMeta"] = Value::Null;
+    frame["origin"] = attachment["origin"].clone();
+    frame["message"] = json!({"role": "user", "content": attachment["prompt"]});
+    true
+}
+
+/// Rewrites a `queued_command` attachment carrying a task notification, a peer
+/// delivery or the reader's message into the user-role frame it reached the
+/// model as.
 pub(super) fn promote_queued_attachment(frame: &mut Value) -> bool {
     if string(frame, "type") != "attachment" {
         return false;
@@ -748,7 +777,7 @@ pub(super) fn promote_queued_attachment(frame: &mut Value) -> bool {
         frame["message"] = json!({"role": "user", "content": prompt});
         return true;
     }
-    promote_queued_peer_attachment(frame)
+    promote_queued_peer_attachment(frame) || promote_queued_reader_message(frame)
 }
 
 /// The task notification text a transcript record holds, if any. Claude Code

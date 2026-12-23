@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -1072,6 +1073,109 @@ if Path('warning-' + lane).exists():
         self.assertIsNone(sentinel.read_verdict(self.state, tips[-1]))
         self.assertNotIn("background_tests", state)
 
+    def test_a_pass_that_has_given_way_too_long_finishes_in_one_tick(self):
+        tested = self.with_evidence_tool()
+        first, *rest = sentinel.TEST_LANES
+        with self.slow_test_lanes():
+            self.tick()
+            self.assertEqual(self.recorded_tests(), [[tested, first]])
+            self.now += sentinel.TEST_PASS_YIELD_LIMIT
+            tip = self.commit("merge while the pass is overdue")
+            self.tick()
+        # The newer tip is still checked first; its evidence waits for the pass.
+        self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], tip)
+        self.assertEqual(self.recorded_tests(), [[tested, lane] for lane in [first, *rest]])
+        self.assertTrue(sentinel.read_verdict(self.state, tested)["passed"])
+        self.assertEqual(self.evidence_builds(), [tested])
+        self.now += 120
+        self.tick()
+        self.assertEqual(self.evidence_builds(), [tested, tip])
+
+    def test_a_pass_that_becomes_overdue_between_lanes_stops_yielding(self):
+        with (self.slow_test_lanes(),
+              patch.object(sentinel, "TEST_PASS_YIELD_LIMIT", 2 * sentinel.MAIN_FETCH_INTERVAL)):
+            self.tick()
+            self.assertEqual(len(self.recorded_tests()), 1)
+            self.tick()
+        self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
+
+    def test_a_pass_that_becomes_overdue_during_a_lane_queues_for_the_next_one(self):
+        _, second, *_ = sentinel.TEST_LANES
+        with (self.slow_test_lanes(), patch.dict(os.environ, SENTINEL_YIELD_TEST=second),
+              patch.object(sentinel, "TEST_PASS_YIELD_LIMIT", sentinel.MAIN_FETCH_INTERVAL)):
+            self.tick()
+        self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
+        self.assertTrue(sentinel.read_verdict(self.state, self.first)["passed"])
+
+    def stopping_at(self, lane, status=None):
+        run = subprocess.run
+
+        def stop(args, *parameters, **options):
+            log = getattr(options.get("stdout"), "name", None)
+            if str(log).endswith(f"-test-{lane}.log"):
+                if status is None:
+                    raise KeyboardInterrupt
+                return subprocess.CompletedProcess(args, status)
+            return run(args, *parameters, **options)
+
+        return patch.object(sentinel.subprocess, "run", side_effect=stop)
+
+    def test_an_overdue_pass_interrupted_in_its_tick_keeps_the_lanes_it_finished(self):
+        interrupted = list(sentinel.TEST_LANES)[3]
+        with self.slow_test_lanes():
+            self.tick()
+        self.now += sentinel.TEST_PASS_YIELD_LIMIT
+        with self.stopping_at(interrupted), self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.now += 120
+        self.tick()
+        # The interrupted lane never started, so each lane ran exactly once.
+        self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
+        self.assertTrue(sentinel.read_verdict(self.state, self.first)["passed"])
+
+    def test_a_lane_that_a_restart_stopped_is_not_saved_as_finished(self):
+        first, second, *_ = sentinel.TEST_LANES
+        with self.stopping_at(first, status=128 + signal.SIGTERM):
+            with self.stopping_at(second), self.assertRaises(KeyboardInterrupt):
+                self.tick()
+        progress = json.loads((self.state / "state.json").read_text())["background_tests"]
+        self.assertEqual(progress["lanes"], {})
+
+    def test_a_pass_interrupted_in_its_first_lane_keeps_its_age(self):
+        first = next(iter(sentinel.TEST_LANES))
+        started = self.now
+        with self.stopping_at(first), self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.now += 120
+        self.commit("merge while the host restarts")
+        with self.stopping_at(first), self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        progress = json.loads((self.state / "state.json").read_text())["background_tests"]
+        self.assertEqual(progress["since"], started)
+
+    def test_a_deferred_pass_that_an_exact_request_overtakes_leaves_no_age(self):
+        with patch.dict(os.environ, SENTINEL_YIELD_TEST="cli"):
+            self.tick()
+        tip = self.commit("release")
+        with patch.object(sentinel.time, "time", side_effect=lambda: self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, tip)["passed"])
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertIn("background_tests", state)
+        (self.state / "state.json").write_text(json.dumps({**state, "tested": tip}))
+        self.now += 120
+        self.tick()
+        self.assertNotIn("background_tests", json.loads((self.state / "state.json").read_text()))
+
+    def test_a_pass_deferred_onto_newer_tips_keeps_its_age_and_joins_the_queue(self):
+        with patch.dict(os.environ, SENTINEL_YIELD_TEST="cli"):
+            self.tick()
+            self.assertIsNone(sentinel.read_verdict(self.state, self.first))
+            self.now += sentinel.TEST_PASS_YIELD_LIMIT
+            tip = self.commit("merge during the deferral")
+            # One deferral is below the limit that ends yielding on its own.
+            self.tick()
+        self.assertTrue(sentinel.read_verdict(self.state, tip)["passed"])
+
     def test_a_tip_is_kept_built_while_its_tests_wait_for_admission(self):
         tested = self.with_evidence_tool()
         with self.slow_test_lanes(), patch.dict(os.environ, SENTINEL_YIELD_TEST="cli"):
@@ -1168,6 +1272,7 @@ if Path('warning-' + lane).exists():
         self.assertIn("--apply", arguments)
         # A lock of its own: the host's pruner runs, which builds wait for, go on.
         self.assertEqual(arguments[arguments.index("--lock") + 1], str(self.state / "build-trim.lock"))
+        self.assertEqual(arguments[arguments.index("--units") + 1], sentinel.BUILD_TRIM_UNITS)
         # After the commit's lanes, which a trim at their start would find
         # holding every lock.
         self.assertTrue(self.recorded_tests())
@@ -1803,8 +1908,43 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], merged)
-        self.assertTrue(any(entry[:3] == ["issue", "comment", "42"] and "recovered" in entry[4]
-                            for entry in self.recorded()))
+        notifications = [entry for entry in self.recorded() if entry[0] == "issue"]
+        self.assertEqual([entry[1] for entry in notifications], ["list", "create", "comment", "close"])
+        self.assertIn("recovered", notifications[2][4])
+        self.assertEqual(notifications[3][2], "42")
+
+    def test_watcher_recovery_closes_the_issue_once_across_a_failed_call(self):
+        self.state.mkdir()
+        calls = []
+        failing = {"close"}
+
+        def github(path, state, *args):
+            calls.append(args[1])
+            if args[1] in failing:
+                raise sentinel.GitHubNotificationError("fixture outage")
+            return "[]" if args[1] == "list" else "https://github.com/fixture/repository/issues/42"
+
+        def status(error=None):
+            self.now += 120
+            with patch.object(sentinel.time, "time", side_effect=lambda: self.now):
+                sentinel.report_watcher_status(self.state, "fixture/repository", error)
+
+        with patch.object(sentinel, "github", side_effect=github):
+            status(RuntimeError("first"))
+            status()
+            self.assertEqual(calls, ["list", "create", "comment", "close"])
+            # The same error returning before the close succeeded is reported again.
+            calls.clear()
+            status(RuntimeError("first"))
+            self.assertEqual(calls, ["edit", "reopen"])
+            calls.clear()
+            status()
+            failing.clear()
+            status()
+            status()
+        self.assertEqual(calls, ["comment", "close", "close"])
+        self.assertEqual(json.loads((self.state / "watcher-issue.json").read_text()),
+                         {"github_repository": "fixture/repository", "issue": 42})
 
     def test_checkout_cannot_overwrite_an_ignored_file_that_the_new_tip_tracks(self):
         filename = "ignored-build-output"
@@ -1858,6 +1998,7 @@ if Path('warning-' + lane).exists():
         body = issue[issue.index("--body") + 1]
         self.assertIn("JSONDecodeError", body)
         self.assertIn("recovered", body)
+        self.assertEqual([entry[1] for entry in self.recorded() if entry[0] == "issue"][-2:], ["create", "close"])
 
     def test_an_ordinary_directory_cannot_redirect_checkout_cleanup_to_the_parent(self):
         checkout = self.repo / ".worktrees/main-build-sentinel"
@@ -2045,6 +2186,205 @@ for name in BINS:
         self.tick()
         self.assertEqual(self.evidence_builds(), [sha])
 
+    def merging_during_checks(self, *commits):
+        """Merges a commit as each of the next ticks' checks end, by when a
+        fetch is due again. Returns the merged commits as they land."""
+        messages = list(commits)
+        merged = []
+        check = sentinel.check_commit
+
+        def check_then_merge(*args, **kwargs):
+            result = check(*args, **kwargs)
+            if messages:
+                merged.append(self.commit(messages.pop(0)))
+                self.now += sentinel.MAIN_FETCH_INTERVAL
+            return result
+
+        return merged, patch.object(sentinel, "check_commit", side_effect=check_then_merge)
+
+    def saved(self):
+        return json.loads((self.state / "state.json").read_text())
+
+    def test_a_commit_merged_during_a_check_is_checked_before_evidence_and_tests(self):
+        checked = self.with_evidence_tool()
+        merged, merging = self.merging_during_checks("lands during the check")
+        with merging:
+            self.tick()
+            self.assertEqual(self.saved()["checked"], checked)
+            self.assertEqual((self.evidence_builds(), self.recorded_tests()), ([], []))
+            # The next tick checks it even though main was only just fetched.
+            self.tick()
+        self.assertEqual(self.saved()["checked"], merged[0])
+        self.assertEqual(self.evidence_builds(), merged)
+        self.assertEqual(self.recorded_tests(), [[merged[0], lane] for lane in sentinel.TEST_LANES])
+
+    def test_a_commit_merged_during_the_evidence_build_is_checked_before_the_tests(self):
+        built = self.with_evidence_tool()
+        keep_build = sentinel.keep_main_build
+        merged = []
+
+        def keep_then_merge(*args):
+            keep_build(*args)
+            if not merged:
+                merged.append(self.commit("lands during the evidence build"))
+                self.now += sentinel.MAIN_FETCH_INTERVAL
+
+        with patch.object(sentinel, "keep_main_build", side_effect=keep_then_merge):
+            self.tick()
+            self.assertEqual((self.evidence_builds(), self.recorded_tests()), ([built], []))
+            self.tick()
+        self.assertEqual(self.saved()["checked"], merged[0])
+        self.assertEqual(self.recorded_tests(), [[merged[0], lane] for lane in sentinel.TEST_LANES])
+
+    def test_a_commit_merged_during_a_check_is_checked_before_a_started_pass_goes_on(self):
+        with self.slow_test_lanes():
+            self.tick()
+        first = next(iter(sentinel.TEST_LANES))
+        self.assertEqual(self.recorded_tests(), [[self.first, first]])
+        self.commit("merge between two lanes")
+        merged, merging = self.merging_during_checks("lands during its check")
+        with merging:
+            self.tick()
+            self.assertEqual(self.recorded_tests(), [[self.first, first]])
+            self.tick()
+        self.assertEqual(self.saved()["checked"], merged[0])
+        # The pass keeps its commit and the lane it finished.
+        self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
+
+    def test_merges_during_every_check_delay_tests_then_evidence_only_to_their_limits(self):
+        self.with_evidence_tool()
+        started = self.now
+        merged, merging = self.merging_during_checks(*(f"merge {number}" for number in range(6)))
+        with merging:
+            self.tick()
+            self.tick()
+            state = self.saved()
+            self.assertEqual((self.evidence_builds(), self.recorded_tests()), ([], []))
+            # Both ages count from the first time they gave way, not from each tip.
+            since = started + sentinel.MAIN_FETCH_INTERVAL
+            self.assertEqual((state["evidence_since"], state["background_tests"]["since"]), (since, since))
+            self.now = since + max(sentinel.EVIDENCE_YIELD_LIMIT, sentinel.TEST_PASS_YIELD_LIMIT)
+            self.tick()
+            tested = self.saved()["checked"]
+            self.assertEqual(tested, merged[1])
+            self.assertEqual(self.recorded_tests(), [[tested, lane] for lane in sentinel.TEST_LANES])
+            self.assertTrue(self.saved()["tested"] == self.saved()["tests_last_good"] == tested)
+            # Main is checked again between the two.
+            self.assertEqual(self.evidence_builds(), [])
+            self.now += sentinel.MAIN_FETCH_INTERVAL
+            self.tick()
+            self.assertEqual(self.saved()["checked"], merged[2])
+            self.assertEqual(self.evidence_builds(), [merged[2]])
+            self.assertNotIn("evidence_since", self.saved())
+            # The next one gives way afresh.
+            self.now += sentinel.MAIN_FETCH_INTERVAL
+            self.tick()
+        self.assertEqual(self.evidence_builds(), [merged[2]])
+
+    def test_main_is_checked_between_an_evidence_build_and_a_pass_that_turns_overdue_during_it(self):
+        built = self.with_evidence_tool()
+        keep_build = sentinel.keep_main_build
+        merged = []
+
+        def keep_slowly(*args):
+            keep_build(*args)
+            if not merged:
+                merged.append(self.commit("lands during the evidence build"))
+                self.now += sentinel.MAIN_FETCH_INTERVAL
+
+        self.state.mkdir()
+        (self.state / "state.json").write_text(json.dumps(
+            {"background_tests": {"since": self.now - sentinel.TEST_PASS_YIELD_LIMIT + 60}}))
+        with patch.object(sentinel, "keep_main_build", side_effect=keep_slowly):
+            self.tick()
+            self.assertEqual((self.evidence_builds(), self.recorded_tests()), ([built], []))
+            self.tick()
+        # Overdue from the start of this tick, the pass goes before evidence.
+        self.assertEqual(self.recorded_tests(), [[merged[0], lane] for lane in sentinel.TEST_LANES])
+        self.assertEqual(self.evidence_builds(), [built])
+
+    def test_a_failed_fetch_after_a_check_leaves_the_tests_running(self):
+        self.with_evidence_tool()
+        check = sentinel.check_commit
+        moved = self.root / "unreachable"
+
+        def check_then_lose_the_remote(*args, **kwargs):
+            result = check(*args, **kwargs)
+            self.origin.rename(moved)
+            self.now += sentinel.MAIN_FETCH_INTERVAL
+            return result
+
+        with patch.object(sentinel, "check_commit", side_effect=check_then_lose_the_remote):
+            self.tick()
+        self.assertEqual(self.evidence_builds(), [self.saved()["checked"]])
+        self.assertEqual([lane for _, lane in self.recorded_tests()], list(sentinel.TEST_LANES))
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.tick()
+
+    def test_main_is_not_fetched_again_before_a_verdict_is_reported(self):
+        self.with_evidence_tool()
+        with patch.object(sentinel, "keep_main_build"), \
+                patch.object(sentinel, "report_tests", side_effect=RuntimeError("API rate limit exceeded")), \
+                self.assertRaisesRegex(RuntimeError, "rate limit"):
+            self.tick()
+        tested = self.saved()["tests_pending"]
+        self.commit("lands before the verdict is reported")
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        with patch.object(sentinel, "report_tests", side_effect=RuntimeError("API rate limit exceeded")), \
+                self.assertRaisesRegex(RuntimeError, "rate limit"):
+            self.tick()
+        self.assertEqual(self.evidence_builds(), [tested])
+        self.assertFalse(self.saved()["queue"])
+
+    def test_an_evidence_build_that_got_no_slot_keeps_its_age_for_the_next_tip(self):
+        self.with_evidence_tool()
+        (self.origin / "busy-evidence").touch()
+        self.commit("no slot for evidence")
+        merged, merging = self.merging_during_checks(*(f"merge {number}" for number in range(3)))
+        with merging, patch.object(sentinel, "test_main"):
+            self.tick()
+            since = self.saved()["evidence_since"]
+            self.now = since + sentinel.EVIDENCE_YIELD_LIMIT
+            self.tick()
+            self.now += sentinel.MAIN_FETCH_INTERVAL
+            self.tick()
+        self.assertEqual(self.evidence_builds(), merged[:2])
+        self.assertEqual(self.saved()["evidence_since"], since)
+
+    def test_main_is_not_fetched_again_before_a_break_is_bisected(self):
+        self.with_evidence_tool()
+        self.tick()
+        self.commit("break a check", warning="host")
+        tip = self.commit("still broken")
+        merged, merging = self.merging_during_checks("lands during the check")
+        with merging, patch.object(sentinel, "bisect"), patch.object(sentinel, "test_main"):
+            self.now += sentinel.EVIDENCE_INTERVAL
+            self.tick()
+        self.assertEqual(self.saved()["queue"], [])
+        self.assertIn("bisect", self.saved())
+        self.assertEqual(self.evidence_builds()[-1], tip)
+        self.assertEqual(self.command("git", "-C", str(self.repo), "rev-parse", "origin/main"), tip)
+
+    def test_a_force_push_found_after_a_check_drops_the_pass_of_the_replaced_history(self):
+        with self.slow_test_lanes():
+            self.tick()
+        self.assertIn("lanes", self.saved()["background_tests"])
+        self.commit("merge between two lanes")
+        check = sentinel.check_commit
+
+        def check_then_replace(*args, **kwargs):
+            result = check(*args, **kwargs)
+            self.command("git", "-C", str(self.origin), "commit", "-q", "--amend", "--allow-empty", "-m", "replaced")
+            self.now += sentinel.MAIN_FETCH_INTERVAL
+            return result
+
+        self.command("git", "-C", str(self.repo), "config", "remote.origin.fetch",
+                     "+refs/heads/*:refs/remotes/origin/*")
+        with patch.object(sentinel, "check_commit", side_effect=check_then_replace):
+            self.tick()
+        self.assertEqual(self.saved()["background_tests"], {"since": self.now})
+
     def test_a_failing_commit_is_not_built_and_a_failed_build_is_not_retried(self):
         good = self.with_evidence_tool()
         self.tick()
@@ -2123,11 +2463,11 @@ for name in BINS:
                 seen_worktrees[lane] = Path(cwd).name
                 if lane == "ui":
                     ui_started.set()
-                    self.assertTrue(core_started.wait(timeout=5),
+                    self.assertTrue(core_started.wait(timeout=30),
                                     "core track did not start concurrently with ui track")
                 elif lane == "cli":
                     core_started.set()
-                    self.assertTrue(ui_started.wait(timeout=5),
+                    self.assertTrue(ui_started.wait(timeout=30),
                                     "ui track did not start concurrently with core track")
             return real_run(command, *args, **kwargs)
 

@@ -33,7 +33,7 @@ fi
 # checkout whose gate is older than the installed one runs the installed one,
 # so a worktree that has fallen behind main does not keep main's fixes from its
 # builds.
-gate_version=76
+gate_version=83
 installed=${CAGENTS_BUILD_INSTALLED_GATE-/var/tmp/cagents-cargo-gate}
 # The helpers this gate runs are the ones beside the file it is, so an
 # installed gate keeps its own while a newer installation takes its name.
@@ -139,10 +139,15 @@ Environment:
                          can use spare workspaces while disk allows.
                          Cargo jobs per build (default: its jobserver limit).
                          Free space below which it builds nothing (40 GiB).
+  CAGENTS_BUILD_REMOTE_WORKSPACES
+                         Checkouts whose build output that host keeps while
+                         its disk is not short (default 24), however few
+                         build at once
   CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB
                          Most incremental compilation state each slot there
                          keeps, its builds' latest first (default 20; a
-                         quarter of it below twice the floor)
+                         quarter of it when the disk is short and
+                         emptying another slot is not enough)
   CAGENTS_BUILD_REMOTE_LOOPBACK=1
                          On the build host itself, build in its shared
                          slots, as another host would, rather than here
@@ -152,7 +157,8 @@ Environment:
   CAGENTS_BUILD_TRANSPORT_TIMEOUT_SECONDS
                          Time for one transfer attempt (default 180)
   CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS
-                         Time for a remote command connection (default 7200)
+                         Time for a command in its build slot, or for a hold,
+                         without the wait for the slot (default 7200)
   CAGENTS_BUILD_TRACE=1  Say when each phase of an offloaded command ends
   CAGENTS_BUILD_INSTALLED_GATE
                          The installed gate a checkout's older gate defers

@@ -52,6 +52,8 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -120,7 +122,7 @@ import kotlinx.coroutines.delay
 import kotlin.time.Duration.Companion.milliseconds
 
 /** How long a decision waits before taking a tap, so one meant for what was there before can't answer it. */
-private val ARM_DELAY = 500.milliseconds
+internal val ARM_DELAY = 500.milliseconds
 
 /** The widest a decision reads at, on a tablet or a phone on its side. */
 private val SHEET_MEASURE = 720.dp
@@ -253,8 +255,12 @@ fun DecisionSheet(
     onAnswer: DecisionAnswer,
     onReply: (() -> Unit)?,
     onStop: (() -> Unit)?,
+    /** Shows again over the whole request, which covers the screen's own. */
+    snackbar: SnackbarHostState,
     modifier: Modifier = Modifier,
     above: () -> Dp = { Dp.Unspecified },
+    /** What the sheet starts with, above the request, such as which agent asks. */
+    leading: @Composable () -> Unit = {},
     trailing: @Composable () -> Unit = {},
 ) {
     LaunchedEffect(requests) { state.keepOnly(requests) }
@@ -277,6 +283,7 @@ fun DecisionSheet(
                             room = null,
                         )
                     }
+                    SnackbarHost(snackbar)
                 }
             }
         }
@@ -302,6 +309,7 @@ fun DecisionSheet(
                 screen = screen,
             )
             Column(Modifier.widthIn(max = if (room.fit == Fit.Beside) maxWidth else SHEET_MEASURE)) {
+                leading()
                 DecisionPanel(
                     requests, request, decision, state, features, enabled, onAnswer,
                     onReply = onReply,
@@ -759,7 +767,7 @@ private fun Header(
             IconButton(onClick = it) { Icon(Icons.Outlined.OpenInFull, "Show the whole request") }
         }
         onClose?.let {
-            IconButton(onClick = it) { Icon(Icons.Outlined.Close, "Back to the conversation") }
+            IconButton(onClick = it) { Icon(Icons.Outlined.Close, "Show less") }
         }
     }
     if (!enabled) {

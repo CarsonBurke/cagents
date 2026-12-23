@@ -10,20 +10,20 @@ use super::*;
 /// starts the CLI on the same home, never on whatever the default has become
 /// since. Even the system home is recorded explicitly, because the daemon
 /// may have inherited a different environment from the interface.
+///
+/// Where nobody chose `account`, for this conversation or for its project, it
+/// is `movable`: it may go on under another one while that account is out,
+/// until its composer's picker says otherwise.
 pub(super) fn fresh_chat_session(
     provider: Provider,
     id: TerminalId,
     working_directory: PathBuf,
     account: &Account,
-    automatic: bool,
+    movable: bool,
 ) -> Result<chat::Session, String> {
     let mut session = chat::fresh_draft_session(provider, id, working_directory, account)?;
-    if automatic {
-        session
-            .launch
-            .recipe
-            .environment
-            .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+    if movable {
+        account::routing::Hold::Preferred.record(&mut session.launch.recipe);
     }
     Ok(session)
 }

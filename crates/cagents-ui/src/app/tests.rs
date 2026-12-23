@@ -6257,7 +6257,7 @@ fn initial_native_window_size_replaces_the_estimated_geometry() {
 }
 
 #[test]
-fn reset_settings_dialog_starts_on_cancel_cycles_within_and_escape_restores_origin() {
+fn reset_settings_dialog_starts_on_reset_cycles_within_and_escape_restores_origin() {
     let mut app = context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     app.cards.insert(card, CardRuntime::Settings);
@@ -6267,7 +6267,7 @@ fn reset_settings_dialog_starts_on_cancel_cycles_within_and_escape_restores_orig
     let task = app.update(Message::ResetSettings);
     assert_eq!(
         focused_element(cosmic::Application::dialog(&app).unwrap(), task),
-        Some(widget::Id::new("dialog.reset-settings.cancel"))
+        Some(widget::Id::new("dialog.reset-settings.confirm"))
     );
     assert!(!app.core.keyboard_nav());
     let press = |key, backwards| {
@@ -6280,8 +6280,8 @@ fn reset_settings_dialog_starts_on_cancel_cycles_within_and_escape_restores_orig
             .shift(backwards)
             .event()
     };
-    // Resetting can't be undone, so Enter on the opening focus cancels,
-    // and the reset is one Tab, Shift+Tab or arrow away. Either way focus
+    // Resetting is what was asked for, so Enter on the opening focus does
+    // it, and Cancel is one Tab, Shift+Tab or arrow away. Either way focus
     // wraps within the two actions rather than reaching the window.
     let cancel = widget::Id::new("dialog.reset-settings.cancel");
     let reset = widget::Id::new("dialog.reset-settings.confirm");
@@ -13051,7 +13051,7 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
                     .collect(),
             })),
         );
-        let first = app.source_control_mutations[&key.canonical_path];
+        let first = app.source_control_mutations[&key.canonical_path].clone();
         assert_eq!(first.kind, MutationKind::Stage);
         let report = mutation_report(MutationOperation::Stage, Ok(outcome));
         assert!(report.is_some());
@@ -13068,7 +13068,7 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
                 old_path: None,
             }],
         })));
-        let second = app.source_control_mutations[&key.canonical_path];
+        let second = app.source_control_mutations[&key.canonical_path].clone();
         assert_eq!(second.kind, MutationKind::Stage);
         assert_ne!(second.id, first.id);
         let report = mutation_report(
@@ -13139,6 +13139,167 @@ fn git_mutation_ownership_survives_navigation_and_fences_old_completions() {
     assert!(source_control(&app).busy());
     assert_eq!(app.source_control_mutations[&key.canonical_path].id, newer);
     assert!(source_control(&app).error.is_none());
+}
+
+#[test]
+fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let cancel = |app: &mut Cagents, key: &ActiveWorktreeKey| {
+        drop(app.update(Message::Sidebar(SidebarAction::CancelMutation {
+            key: key.clone(),
+        })));
+    };
+
+    let push = app.begin_mutation(&key, MutationKind::Push, None).unwrap();
+    let token = app.source_control_mutations[&key.canonical_path]
+        .cancellation
+        .clone();
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Brief
+    );
+    // A tick for an earlier command says nothing about this one.
+    drop(app.update(Message::SourceControlMutationSlow {
+        key: key.clone(),
+        operation: uuid::Uuid::new_v4(),
+    }));
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Brief
+    );
+    drop(app.update(Message::SourceControlMutationSlow {
+        key: key.clone(),
+        operation: push,
+    }));
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Long { cancellable: true }
+    );
+
+    // Leaving for another worktree and coming back still offers it.
+    let sibling = app
+        .sidebar_model
+        .worktree_at(Path::new("/repo/fix-sidebar"))
+        .unwrap();
+    app.active_workspace = Some(sibling.canonical_path.clone());
+    drop(app.rebind_source_control());
+    app.active_workspace = Some(key.canonical_path.clone());
+    drop(app.rebind_source_control());
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Long { cancellable: true }
+    );
+
+    assert!(!token.is_cancelled());
+    cancel(&mut app, &key);
+    assert!(token.is_cancelled());
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Cancelling
+    );
+    assert!(source_control(&app).busy(), "Git has not stopped yet");
+
+    let report = MutationReport::worker_failed(MutationOperation::Push, "stopped").cancelled();
+    source_control_mutated(&mut app, &key, push, Some(report), false);
+    assert!(!source_control(&app).busy());
+    assert_eq!(
+        source_control(&app)
+            .error
+            .as_ref()
+            .map(|problem| problem.headline.as_str()),
+        Some("Push cancelled.")
+    );
+    assert_eq!(app.notices.len(), 0, "the user knows: they cancelled it");
+}
+
+/// Cancel reaches the hook that is running, not only the panel's state.
+#[tokio::test]
+async fn cancelling_from_the_panel_stops_the_running_hook() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_path_buf();
+    let git = |arguments: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    std::fs::write(root.join("file"), "one\n").unwrap();
+    git(&["add", "file"]);
+    git(&["commit", "-qm", "first"]);
+    std::fs::write(root.join("file"), "two\n").unwrap();
+    git(&["add", "file"]);
+    let hook = root.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ntouch .git/hook-ran\nexec sleep 600\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let head = git(&["rev-parse", "HEAD"]);
+
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let operation = app
+        .begin_mutation(&key, MutationKind::Commit, None)
+        .unwrap();
+    let task = app.mutation_task(
+        key.clone(),
+        operation,
+        MutationOperation::Commit,
+        RepositoryRequest::Commit {
+            request: CommitRequest {
+                worktree: root.clone(),
+                message: "second".into(),
+            },
+            amend: false,
+        },
+        |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
+    );
+    let mut messages = iced::runtime::task::into_stream(task).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
+                messages.next().await
+            else {
+                continue;
+            };
+            match message {
+                Message::SourceControlMutationSlow { .. } => {
+                    drop(app.update(message));
+                    while !root.join(".git/hook-ran").exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    drop(app.update(Message::Sidebar(SidebarAction::CancelMutation {
+                        key: key.clone(),
+                    })));
+                }
+                Message::SourceControlMutated { report, .. } => break report,
+                other => panic!("{other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("cancelling ends the commit");
+    assert_eq!(
+        report.unwrap().outcome,
+        sidebar::MutationReportOutcome::Cancelled
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert!(!root.join(".git/index.lock").exists());
 }
 
 #[test]
@@ -14425,6 +14586,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         account_ui: account_ui::Accounts::default(),
         sign_ins: account_ui::SignIns::default(),
         automation_ui: crate::automation_ui::State::default(),
+        automation_reads_ahead: Default::default(),
         prompt_answering: crate::prompt_answering_ui::State::default(),
         work_ui: crate::work_ui::State::default(),
         worktrees_ui: crate::worktrees_ui::State::default(),
@@ -17745,18 +17907,18 @@ fn only_the_discard_confirmations_own_answers_survive_the_modal_guard() {
 }
 
 #[test]
-fn discard_confirmation_starts_on_cancel_and_enter_does_not_admit_a_mutation() {
+fn discard_confirmation_starts_on_discard_and_cancel_does_not_admit_a_mutation() {
     let mut app = context_inspector_test_app(false);
     let opening = app.update(Message::Sidebar(SidebarAction::RequestDiscard {
         key: discard_key(),
         request: discard_request(false),
     }));
-    let cancel = sidebar::discard_cancel_id();
     assert_eq!(
         focused_element(app.dialog().unwrap(), opening),
-        Some(cancel.clone())
+        Some(sidebar::discard_confirm_id())
     );
-    let message = dialog_ui::tests::enter_control(app.dialog().unwrap(), cancel);
+    let message =
+        dialog_ui::tests::enter_control(app.dialog().unwrap(), sidebar::discard_cancel_id());
     assert!(matches!(
         message,
         Message::Sidebar(SidebarAction::CancelDiscard)
@@ -17767,14 +17929,14 @@ fn discard_confirmation_starts_on_cancel_and_enter_does_not_admit_a_mutation() {
 }
 
 #[test]
-fn discard_reexposed_after_transient_close_still_focuses_cancel() {
+fn discard_reexposed_after_transient_close_still_focuses_discard() {
     let mut app = context_inspector_test_app(false);
     drop(app.update(Message::Sidebar(SidebarAction::RequestDiscard {
         key: discard_key(),
         request: discard_request(false),
     })));
     // The transient close owner is drawn above discard. Its actual Cancel
-    // reducer must restore the lower confirmation's safe focus target.
+    // reducer must restore the lower confirmation's own focus target.
     app.dialogs.transient_work_close = Some(window::Id::unique());
     let cancel_upper = dialog_ui::tests::enter_control(
         app.dialog().unwrap(),
@@ -17786,7 +17948,7 @@ fn discard_reexposed_after_transient_close_still_focuses_cancel() {
     let cancel = sidebar::discard_cancel_id();
     assert_eq!(
         focused_element(app.dialog().unwrap(), restoring),
-        Some(cancel.clone())
+        Some(sidebar::discard_confirm_id())
     );
     let enter = dialog_ui::tests::enter_control(app.dialog().unwrap(), cancel);
     assert!(matches!(
@@ -18304,8 +18466,12 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         Some("pre-commit hook failed: exit status 1")
     );
     assert_eq!(
-        source_control(&app).error.as_deref(),
-        Some("Couldn't commit.")
+        source_control(&app).error,
+        Some(sidebar::MutationProblem {
+            headline: "Couldn't commit.".into(),
+            cause: "pre-commit hook failed: exit status 1".into(),
+            output: None,
+        })
     );
 
     // Partial discard -> Warning with exact counts, raw per-path failure in details.
@@ -18340,7 +18506,10 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
             .is_some_and(|details| details.contains("d.rs") && details.contains("os error 13"))
     );
     assert_eq!(
-        source_control(&app).error.as_deref(),
+        source_control(&app)
+            .error
+            .as_ref()
+            .map(|problem| problem.headline.as_str()),
         Some("Discarded 3 of 4 files.")
     );
 }
@@ -18917,6 +19086,9 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                             review: Some(Review::Approved),
                             updated_at: github_pr.updated_at.clone(),
                             read: Some(read),
+                            size: None,
+                            created_at: None,
+                            mergeable: None,
                         }),
                         linear: None,
                         sessions: Vec::new(),
@@ -18926,6 +19098,10 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                         derived: Column::InReview,
                         pinned: false,
                         head_comparison: None,
+                        subject: None,
+                        summary: None,
+                        size: None,
+                        record: Default::default(),
                     }],
                     linear_unavailable: None,
                 }),

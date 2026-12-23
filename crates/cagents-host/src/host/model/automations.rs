@@ -871,6 +871,20 @@ impl Registry {
     pub(crate) fn active_automation_directories(
         &self,
     ) -> Result<Vec<(std::path::PathBuf, bool)>, String> {
+        Ok(self
+            .active_firings()?
+            .into_iter()
+            .map(|(directory, firing)| {
+                let waiting = firing.is_some_and(|firing| firing.awaits_agent_slot());
+                (directory, waiting)
+            })
+            .collect())
+    }
+
+    /// The firings [`Self::active_automation_directories`] is about.
+    pub(crate) fn active_firings(
+        &self,
+    ) -> Result<Vec<(std::path::PathBuf, Option<Firing>)>, String> {
         let mut query = self
             .db
             .prepare(
@@ -894,12 +908,8 @@ impl Registry {
                     .agent
                     .target
                     .directory;
-                let waiting = firing
-                    .as_deref()
-                    .map(decode::<Firing>)
-                    .transpose()?
-                    .is_some_and(|firing| firing.awaits_agent_slot());
-                Ok((directory, waiting))
+                let firing = firing.as_deref().map(decode::<Firing>).transpose()?;
+                Ok((directory, firing))
             })
             .collect()
     }

@@ -3031,6 +3031,22 @@ fn unnamed_actor_adopts_without_forging_pane_writer_authority_before_first_provi
         || handle.attachment_snapshot().ready,
         "actor never initialized",
     );
+    // Only the provider runs with cagents' subagent cache default. The
+    // conversation does not report it, so no later start takes it for a choice.
+    let started = fs::read(format!("/proc/{}/environ", identity.record.root.pid)).unwrap();
+    let reported = handle.execution_environment();
+    for name in [
+        "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL",
+        "CAGENTS_SUBAGENT_CACHE_DEFAULT",
+    ] {
+        assert!(
+            started
+                .split(|byte| *byte == 0)
+                .any(|entry| entry == format!("{name}=1h").as_bytes()),
+            "{name}"
+        );
+        assert!(!reported.0.contains_key(name), "{name}");
+    }
     assert!(
         matches!(
             host.lock().unwrap().chats[&id].session().native_continuity,
@@ -6203,6 +6219,19 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
     wait_until(
         || first_handle.background_tasks() == Some(1),
         "the background shell was never reported",
+    );
+    // Deleting its worktree would end the shell too, so the review says it works.
+    let directory = host.lock().unwrap().chats[&first]
+        .session()
+        .launch
+        .recipe
+        .working_directory
+        .clone();
+    let reviewed = crate::host::client::worktree_sessions(&host, 1, &directory).unwrap();
+    assert!(
+        reviewed
+            .iter()
+            .any(|session| session.id == first && session.working)
     );
     let refused = start(1).unwrap_err();
     assert_eq!(refused.code, ProtocolErrorCode::ChatCapacity, "{refused:?}");

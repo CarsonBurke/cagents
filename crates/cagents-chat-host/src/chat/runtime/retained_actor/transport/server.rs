@@ -408,19 +408,6 @@ impl Server {
         let compact = state.capabilities.compact;
         let prompt_eligible =
             super::super::super::accepts_prompt(&state) && self.actor.can_admit_work();
-        use crate::notifications::Kind;
-        let notification_content = [
-            Kind::Succeeded,
-            Kind::Failed,
-            Kind::Cancelled,
-            Kind::Waiting,
-            Kind::ReviewRequested,
-            Kind::Interrupted,
-            Kind::MessageReceived,
-        ]
-        .into_iter()
-        .map(|kind| (kind, chat::notification::notification_content(&state, kind)))
-        .collect();
         drop(state);
         after_copy();
         let completed = self.actor.is_completed();
@@ -478,7 +465,7 @@ impl Server {
             usage,
             requests,
             request_readings,
-            notification_content,
+            notification_content: Vec::new(),
             prompt_revision,
             native_continuity: continuity,
             close,

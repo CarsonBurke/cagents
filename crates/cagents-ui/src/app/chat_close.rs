@@ -38,6 +38,17 @@ pub(super) struct ChatCloseConfirm {
 }
 
 impl Cagents {
+    /// Where the open question takes the keyboard back.
+    pub(super) fn chat_close_focus(&self) -> widget::Id {
+        self.dialogs
+            .chat_close_confirm
+            .as_ref()
+            .map_or(dialog_ui::Question::StopWorkingChat, |intent| {
+                intent.question
+            })
+            .initial_focus(widget::Id::new(CANCEL), widget::Id::new(CONFIRM))
+    }
+
     /// A close the reader asked for, from anywhere a chat pane can be closed.
     pub(super) fn request_chat_close(&mut self, card: CardId) -> Task<Message> {
         self.reset_shared_removal_for_new_close(card);

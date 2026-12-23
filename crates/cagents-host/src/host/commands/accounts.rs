@@ -1,6 +1,6 @@
 //! Command launch selection uses ordinary account defaults and local evidence.
 use super::super::agent_execution::account_selection::{
-    AccountSelection, ReservationGuard, Routing,
+    AccountSelection, ReservationGuard, Routing, RoutingRefresh,
 };
 use crate::{
     account::{
@@ -14,6 +14,53 @@ use crate::{
         RefusedCandidate, RoutingDecision, RoutingReason, RunError, Variant,
     },
 };
+
+/// Reads again the usage that could change which account [`select`] chooses.
+/// The command starts on what an old reading says otherwise: on a default that
+/// is still out, or nowhere because the others were last read too long ago.
+/// Takes as long as the providers do, so run it outside control admission. Each
+/// provider's accounts are read once, so many variants wait no longer than one.
+pub(super) fn refresh(
+    host: &crate::host::state::SharedHost,
+    definition: &Definition,
+    target: &Target,
+    ceiling: Option<&Ceiling>,
+) -> Result<(), RunError> {
+    if definition.accounts != Accounts::Auto {
+        return Ok(());
+    }
+    let mut read = Vec::new();
+    for variant in &definition.variants {
+        let Ok(spec) = spec_for(variant, target, ceiling) else {
+            continue;
+        };
+        let look = || -> Result<(Option<RoutingRefresh>, bool), RunError> {
+            let reservations = std::sync::Arc::clone(host.account_reservations());
+            let accounts = AccountSelection::installation().map_err(RunError::Unavailable)?;
+            let accounts = accounts.with_load(host, &mut Routing::lock(&reservations));
+            let Ok(account) = accounts.select(&spec) else {
+                return Ok((None, false));
+            };
+            Ok((
+                accounts.prepare_routing_refresh(host, &spec, &account),
+                accounts.block(&spec, &account).is_none(),
+            ))
+        };
+        let (refresh, mut admitted) = look()?;
+        if let Some(refresh) = refresh.filter(|_| !read.contains(&variant.provider)) {
+            read.push(variant.provider);
+            refresh
+                .run(host)
+                .map_err(|error| RunError::Unavailable(error.message))?;
+            admitted = look()?.1;
+        }
+        // The variants after it are only for when this one can't start.
+        if admitted {
+            break;
+        }
+    }
+    Ok(())
+}
 
 /// Chooses the command's account and reserves it for the launch, which the
 /// caller hands to the accepted run.

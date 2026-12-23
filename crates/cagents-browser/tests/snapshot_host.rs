@@ -310,6 +310,31 @@ fn pages_are_drawn_at_their_height_in_the_scheme_asked_for_and_sandboxed() {
     );
 }
 
+#[test]
+fn the_self_test_draws_a_page_and_cleans_up() {
+    let temporary = tempfile::tempdir().unwrap();
+    let run = |runtime: Option<&std::path::Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cagents-browser"));
+        command.arg("--self-test").env("TMPDIR", temporary.path());
+        if let Some(runtime) = runtime {
+            command.env("CAGENTS_CEF_RUNTIME", runtime);
+        }
+        let output = command.output().unwrap();
+        let left: Vec<_> = std::fs::read_dir(temporary.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "it left {left:?} behind: {output:?}");
+        output
+    };
+    let output = run(None);
+    assert!(output.status.success(), "{output:?}");
+    // libcef still loads, but Chromium's data files aren't where the host
+    // looks, as in a package that left them out.
+    let empty = tempfile::tempdir().unwrap();
+    assert!(!run(Some(empty.path())).status.success());
+}
+
 /// A Wayland compositor for the pane host, which needs one even for panes
 /// it draws offscreen: the session's, or else a headless KWin of the
 /// test's own.

@@ -172,7 +172,7 @@ impl Reopen {
     /// the daemon last said about its update restore.
     pub(super) fn guidance(self, fresh: bool, draft: bool, wait: UpdateWait) -> String {
         match (self, fresh) {
-            (Self::UpdateRecovery, _) => wait.guidance(draft).to_owned(),
+            (Self::UpdateRecovery, _) => wait.guidance(draft),
             (Self::UnnamedAgent, _) => UNNAMED_AGENT_BODY.to_owned(),
             _ if draft => DRAFT_GUIDANCE.to_owned(),
             (Self::UpdateStopped, _) => STOPPED_GUIDANCE.to_owned(),

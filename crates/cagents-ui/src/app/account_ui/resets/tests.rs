@@ -1945,7 +1945,7 @@ fn limit_card_pending_and_feedback_only_describe_the_reset_that_covers_it() {
     }
 }
 #[test]
-fn enter_starting_a_narrowed_limit_card_focuses_its_rendered_cancel_control() {
+fn enter_starting_a_narrowed_limit_card_focuses_its_rendered_confirmation() {
     use iced::advanced::{
         Layout, Shell, clipboard, layout,
         widget::{Operation, Tree, operation, operation::Focusable},
@@ -2088,7 +2088,7 @@ fn enter_starting_a_narrowed_limit_card_focuses_its_rendered_cancel_control() {
         .operate(&mut tree, Layout::new(&node), &renderer, &mut focused);
     assert_eq!(
         focused.0,
-        Some(reset_control_id(&id, surface, "cancel")),
+        Some(reset_control_id(&id, surface, "confirm")),
         "a single-scope card cannot focus the account's unmounted scope selector"
     );
     confirmation.as_widget_mut().update(
@@ -2102,11 +2102,11 @@ fn enter_starting_a_narrowed_limit_card_focuses_its_rendered_cancel_control() {
         &bounds,
     );
     assert!(
-        matches!(messages.as_slice(), [Message::AccountUi(Action::ResetCancel(account))] if account == &id)
+        matches!(messages.as_slice(), [Message::AccountUi(Action::ResetConfirm(account))] if account == &id)
     );
     assert!(
         app.account_ui.account(&id).unwrap().reset.pending.is_none(),
-        "neither Enter started a consume"
+        "the first Enter only asked"
     );
 }
 #[test]

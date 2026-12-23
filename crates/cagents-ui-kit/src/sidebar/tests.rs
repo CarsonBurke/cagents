@@ -4199,6 +4199,14 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
         vec![SidebarAction::DeleteRow(row)],
         "a focused row outside the selection is its own target"
     );
+    let mut held = key();
+    if let Event::Keyboard(keyboard::Event::KeyPressed { repeat, .. }) = &mut held {
+        *repeat = true;
+    }
+    assert!(
+        dispatch(&mut element, &mut tree, held, target).is_empty(),
+        "one press deletes once, however long it is held"
+    );
     assert!(
         dispatch(
             &mut element,
@@ -6101,6 +6109,65 @@ fn group_mutations_cover_folded_files_and_preserve_rename_halves() {
         stage
             .iter()
             .any(|selection| selection.path == repo_path("src/hidden.rs"))
+    );
+}
+
+#[test]
+fn the_panel_offers_cancel_and_the_whole_of_gits_output() {
+    let renderer = headless_renderer();
+    let mut source = SourceControlModel::ready(main_key(), &snapshot());
+    let mut state = panel_state(&panel_model());
+    let shows = |source: &SourceControlModel, state: &SidebarState| {
+        let mut model = panel_model();
+        model.source_control = Some(source.clone());
+        (
+            accessible_names(&renderer, git_panel(&model, state, 380.0, false)),
+            frame_enter_presses(&renderer, git_panel(&model, state, 380.0, false)),
+        )
+    };
+    let cancels = |actions: &[SidebarAction]| {
+        actions
+            .iter()
+            .any(|action| matches!(action, SidebarAction::CancelMutation { .. }))
+    };
+
+    source.set_mutation(Some(MutationKind::Commit));
+    assert!(!cancels(&shows(&source, &state).1), "most end at once");
+    source.set_mutation_wait(MutationWait::Long { cancellable: true });
+    let (names, actions) = shows(&source, &state);
+    assert!(
+        names.iter().any(|name| name == "Cancel the commit"),
+        "{names:?}"
+    );
+    assert!(cancels(&actions));
+    source.set_mutation_wait(MutationWait::Cancelling);
+    assert!(!cancels(&shows(&source, &state).1), "once is enough");
+    source.set_mutation_wait(MutationWait::Long { cancellable: false });
+    assert!(!cancels(&shows(&source, &state).1));
+
+    source.set_mutation(None);
+    source.set_error(Some(MutationProblem {
+        headline: "Commit could not be created.".into(),
+        cause: "format failed".into(),
+        output: Some("license passed\nformat failed".into()),
+    }));
+    let (_, actions) = shows(&source, &state);
+    let toggle = actions
+        .iter()
+        .find(|action| matches!(action, SidebarAction::ToggleGitOutput { .. }))
+        .expect("the rest of the output is one press away");
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, SidebarAction::CopyGitOutput { .. }))
+    );
+    assert!(!state.git_output_shown);
+    state.apply(toggle);
+    assert!(state.git_output_shown);
+    let (names, _) = shows(&source, &state);
+    assert!(
+        names.iter().any(|name| name == "Hide Git output"),
+        "{names:?}"
     );
 }
 
@@ -17447,7 +17514,11 @@ fn inspector_panels_split_out_their_title_and_controls() {
 fn a_folded_inspector_panel_builds_no_rows_but_keeps_its_header_and_notices() {
     let renderer = headless_renderer();
     let mut model = panel_model();
-    model.source_control.as_mut().unwrap().error = Some("Push was rejected".into());
+    model.source_control.as_mut().unwrap().error = Some(MutationProblem {
+        headline: "Push was rejected".into(),
+        cause: String::new(),
+        output: None,
+    });
     let state = panel_state(&model);
     let names = |panel: InspectorPanel<'_>| {
         let header = panel
