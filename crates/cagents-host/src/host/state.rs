@@ -2343,6 +2343,14 @@ impl HostState {
         self.mail_posted.notify();
         self.model = Some(workspace.model);
         self.services.set_workspace_registry(workspace.workspace);
+        if let Some(execution) = &workspace.execution
+            && let Err(error) = self
+                .services
+                .owed_modes()
+                .load(&execution.lock().unwrap_or_else(|p| p.into_inner()))
+        {
+            tracing::warn!(%error, "cannot read which conversations are to get a permission mode back");
+        }
         self.services.set_execution_registry(workspace.execution);
         self.services.set_mailbox_seal(workspace.mailbox_seal);
         self.services

@@ -10,8 +10,9 @@ use crate::{
     account::AccountId, agent_execution::Lineage, chat::Session, model::TerminalId,
     terminal_ipc::named::LimitScope, update::in_flight::ResumePoint,
 };
-use rusqlite::{OptionalExtension, Row, Transaction, params};
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
@@ -19,6 +20,16 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
              lineage TEXT PRIMARY KEY,
              revision INTEGER NOT NULL,
              record TEXT NOT NULL
+         ) STRICT;
+         CREATE TABLE chat_owed_modes (
+             conversation TEXT PRIMARY KEY,
+             mode TEXT NOT NULL
+         ) STRICT;
+         CREATE TABLE chat_accounts_left (
+             lineage TEXT NOT NULL,
+             account TEXT NOT NULL,
+             back_ms INTEGER NOT NULL,
+             PRIMARY KEY(lineage, account)
          ) STRICT;",
     )
     .map_err(|error| error.to_string())
@@ -26,7 +37,11 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
 
 /// An older daemon carries nothing on by itself, so the waits end.
 pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
-    tx.execute_batch("DROP TABLE chat_limit_waits;")
+    tx.execute_batch(
+        "DROP TABLE chat_limit_waits;
+         DROP TABLE chat_owed_modes;
+         DROP TABLE chat_accounts_left;",
+    )
         .map_err(|error| error.to_string())
 }
 
@@ -235,6 +250,81 @@ impl Registry {
             wait.revision += 1;
         }
         Ok(changed)
+    }
+
+    /// The permission mode each conversation is still to get back, by the ID it
+    /// has with its provider.
+    pub(in crate::host) fn owed_modes(&self) -> Result<BTreeMap<String, String>, String> {
+        self.db
+            .prepare_cached("SELECT conversation, mode FROM chat_owed_modes")
+            .map_err(sql)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .and_then(Iterator::collect)
+            .map_err(sql)
+    }
+
+    /// Saves `modes` in place of those that were owed before.
+    pub(in crate::host) fn save_owed_modes(
+        &mut self,
+        modes: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        tx.execute("DELETE FROM chat_owed_modes", []).map_err(sql)?;
+        for (conversation, mode) in modes {
+            tx.execute(
+                "INSERT INTO chat_owed_modes(conversation, mode) VALUES (?1, ?2)",
+                [conversation, mode],
+            )
+            .map_err(sql)?;
+        }
+        tx.commit().map_err(sql)
+    }
+
+    /// The accounts the conversation left that are not back at `now_ms`.
+    pub(in crate::host) fn accounts_left(
+        &self,
+        lineage: Lineage,
+        now_ms: u64,
+    ) -> Result<BTreeSet<AccountId>, String> {
+        let accounts = self
+            .db
+            .prepare_cached(
+                "SELECT account FROM chat_accounts_left WHERE lineage = ?1 AND back_ms > ?2",
+            )
+            .map_err(sql)?
+            .query_map(params![lineage.to_string(), now_ms], |row| {
+                row.get::<_, String>(0)
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(sql)?;
+        accounts.iter().map(|account| account.parse()).collect()
+    }
+
+    /// The conversation leaves `account`, which is back at `back_ms`.
+    pub(in crate::host) fn leave_account(
+        &mut self,
+        lineage: Lineage,
+        account: &AccountId,
+        back_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        self.db
+            .execute(
+                "DELETE FROM chat_accounts_left WHERE back_ms <= ?1",
+                [now_ms],
+            )
+            .and_then(|_| {
+                self.db.execute(
+                    "INSERT OR REPLACE INTO chat_accounts_left(lineage, account, back_ms)
+                     VALUES (?1, ?2, ?3)",
+                    params![lineage.to_string(), account.as_str(), back_ms],
+                )
+            })
+            .map(drop)
+            .map_err(sql)
     }
 
     /// Forgets `wait`, unless someone changed it since it was read.

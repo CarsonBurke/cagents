@@ -369,6 +369,8 @@ mod tests {
             "agent_run_update_forgone",
             "agent_run_limits",
             "chat_limit_waits",
+            "chat_owed_modes",
+            "chat_accounts_left",
             "automation_auto_panes",
             "automation_detached_agents",
             "device_peer_lineages",

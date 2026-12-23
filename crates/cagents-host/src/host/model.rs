@@ -104,7 +104,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 67;
+const SCHEMA_VERSION: u32 = 68;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -2253,9 +2253,9 @@ fn migrate_through(
         execution::limits::migrate(tx)?;
         schema::migration_checkpoint(66)?;
     }
-    if version < 67 && target >= 67 {
+    if version < 68 && target >= 68 {
         limit_waits::migrate(tx)?;
-        schema::migration_checkpoint(67)?;
+        schema::migration_checkpoint(68)?;
     }
     Ok(())
 }

@@ -33,6 +33,7 @@ mod directory;
 pub(super) use directory::{live_session, live_sessions, named, tally};
 pub(super) mod mailbox;
 pub(super) mod observations;
+pub(super) mod owed_modes;
 mod ownership;
 pub(super) mod presenter;
 pub(super) use observations::{flush_observations, observed};
