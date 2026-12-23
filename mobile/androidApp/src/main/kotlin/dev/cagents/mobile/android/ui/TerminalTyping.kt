@@ -12,6 +12,7 @@ import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.TerminalKey
+import dev.cagents.mobile.protocol.TerminalScreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.time.Duration.Companion.seconds
@@ -19,7 +20,8 @@ import kotlin.time.Duration.Companion.seconds
 /**
  * What the person types into one terminal agent: its draft, kept as a
  * conversation's is, the Ctrl key held for the next one, and what the
- * computer last refused.
+ * computer last refused. What is typed names the `screen` it was typed on, by
+ * [TerminalScreen.number].
  */
 internal class TerminalTyping(private val vm: MainViewModel, private val session: String) : ViewModel() {
     var input by mutableStateOf(TextFieldValue())
@@ -60,7 +62,7 @@ internal class TerminalTyping(private val vm: MainViewModel, private val session
     }
 
     /** The field changed to [value]. With Ctrl held, a character typed goes to the terminal as its key instead. */
-    fun edit(value: TextFieldValue) {
+    fun edit(screen: Long, value: TextFieldValue) {
         val typed = if (ctrl) insertedCharacter(input.text, value.text, value.selection.end) else null
         if (typed == null) {
             input = value
@@ -68,20 +70,20 @@ internal class TerminalTyping(private val vm: MainViewModel, private val session
         }
         // The field as it was, letting go of what the keyboard was composing.
         input = TextFieldValue(input.text, input.selection)
-        press(if (typed == '\n') TerminalKey.Named.Enter else TerminalKey.Character(typed.lowercaseChar()))
+        press(screen, if (typed == '\n') TerminalKey.Named.Enter else TerminalKey.Character(typed.lowercaseChar()))
     }
 
-    fun press(key: TerminalKey, ctrl: Boolean = false, shift: Boolean = false) {
+    fun press(screen: Long, key: TerminalKey, ctrl: Boolean = false, shift: Boolean = false) {
         val held = ctrl || this.ctrl
         this.ctrl = false
-        type(Call.PressTerminalKey(session, key, ctrl = held, shift = shift)) {}
+        type(Call.PressTerminalKey(session, screen, key, ctrl = held, shift = shift)) {}
     }
 
     /** Pastes the draft and presses Enter; refused, it stays to be changed or sent again. */
-    fun send() {
+    fun send(screen: Long) {
         val draft = Draft(input.text)
         sending = true
-        type(Call.PasteTerminal(session, draft.text, submit = true)) { taken ->
+        type(Call.PasteTerminal(session, screen, draft.text, submit = true)) { taken ->
             sending = false
             if (taken) {
                 // Also once this screen has gone: the draft kept as it went is forgotten.

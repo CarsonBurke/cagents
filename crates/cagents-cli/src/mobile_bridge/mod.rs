@@ -894,6 +894,7 @@ impl Bridge {
                 ctrl,
                 alt,
                 shift,
+                screen,
             } => {
                 let modifiers = KeyModifiers {
                     control: ctrl,
@@ -901,15 +902,18 @@ impl Bridge {
                     shift,
                     ..KeyModifiers::default()
                 };
-                let input = terminal::Input::key(key, modifiers).map_err(Failure::Refused)?;
+                let input =
+                    terminal::Input::key(key, modifiers, screen).map_err(Failure::Refused)?;
                 self.type_into(id, &session, input)
             }
             api::Call::PasteTerminal {
                 session,
                 text,
                 submit,
+                screen,
             } => {
-                let input = terminal::Input::paste(text, submit).map_err(Failure::Refused)?;
+                let input =
+                    terminal::Input::paste(text, submit, screen).map_err(Failure::Refused)?;
                 self.type_into(id, &session, input)
             }
             api::Call::ChooseInTerminal {

@@ -538,14 +538,77 @@ fn a_question_is_the_same_as_its_answers_change_and_unlike_a_list_someone_typed(
     assert!(!asked.is(&question(&rows(&["❯ 1. Yes", "  2. No"]))));
 
     let list = question(&rows(&["❯ 1. Fix the export", "  2. Run the tests"]));
-    assert!(list.is_in("1. Fix the export\n2. Run the tests\n"));
-    assert!(!asked.is_in("Yes, and No"));
+    assert!(list.is_in("Then:\n1. Fix the export\n 2. Run  the tests\n"));
+    for text in [
+        "1. Fix the export",
+        "1. Fix the export\n2. Run the tests\n3. Commit",
+        "1. Fix the export of 2024\n2. Run the tests",
+        "Either 1. Fix the export or 2. Run the tests",
+    ] {
+        assert!(!list.is_in(text), "{text}");
+    }
+}
+
+#[test]
+fn enter_goes_to_a_list_someone_typed_but_not_to_an_agent_waiting_on_the_same_one() {
+    let enter = Enter {
+        text: "1. Yes\n2. No".into(),
+        screen: 1,
+    };
+    let list = frame(2, &["❯ 1. Yes", "  2. No"]);
+    let another = |activity| enter.would_answer_another(&list, &Shown::default(), activity);
+    assert!(!another(api::Activity::Idle));
+    assert!(another(api::Activity::Waiting));
+}
+
+#[test]
+fn a_question_is_answered_only_from_a_screen_that_showed_it() {
+    let question = |rows: &[&str]| Question::on(&frame(1, rows));
+    let mut shown = Shown::default();
+    let before = shown.next(None);
+    let first = shown.next(question(PERMISSION));
+    assert!(before > 1_600_000_000_000 && first > before);
+    let asked = question(PERMISSION).unwrap();
+    assert!(shown.asked(&asked, first));
+    // Neither what showed before it nor a screen this watch didn't send.
+    for screen in [0, before, first + 1] {
+        assert!(!shown.asked(&asked, screen));
+    }
+    // The same question drawn again was there all along.
+    let again = shown.next(question(&PERMISSION[1..]));
+    assert!(shown.asked(&asked, first) && shown.asked(&asked, again));
+    // Once it went away, a screen from before that doesn't answer it.
+    shown.next(None);
+    assert!(!shown.asked(&asked, again));
+    let back = shown.next(question(PERMISSION));
+    assert!(!shown.asked(&asked, again) && shown.asked(&asked, back));
+}
+
+#[test]
+fn only_escape_and_ctrl_c_answer_nothing() {
+    let ctrl = KeyModifiers {
+        control: true,
+        ..KeyModifiers::default()
+    };
+    let typed_on = |key, modifiers| Input::key(key, modifiers, 7).unwrap().may_answer_on();
+    assert_eq!(typed_on(api::TerminalKey::Escape, ctrl), None);
+    assert_eq!(typed_on(api::TerminalKey::Character('c'), ctrl), None);
+    // Ctrl+M is Enter to a terminal.
+    for (key, modifiers) in [
+        (api::TerminalKey::Character('m'), ctrl),
+        (api::TerminalKey::Character('c'), KeyModifiers::default()),
+        (api::TerminalKey::Enter, ctrl),
+    ] {
+        assert_eq!(typed_on(key, modifiers), Some(7), "{key:?}");
+    }
+    let paste = Input::paste("1".into(), false, 7).unwrap();
+    assert_eq!(paste.may_answer_on(), Some(7));
 }
 
 #[test]
 fn keys_name_what_a_keyboard_would_press() {
-    let key = |key, modifiers| match Input::key(key, modifiers) {
-        Ok(Input::Key(key)) => key,
+    let key = |key, modifiers| match Input::key(key, modifiers, 1) {
+        Ok(Input::Key { key, screen: 1 }) => key,
         other => panic!("{other:?}"),
     };
     let none = KeyModifiers::default();
@@ -567,15 +630,16 @@ fn keys_name_what_a_keyboard_would_press() {
         named(TerminalKey::ArrowUp, none)
     );
     // An escape sequence can't be spelled a key at a time.
-    assert!(Input::key(api::TerminalKey::Character('\u{1b}'), none).is_err());
-    assert!(Input::paste(String::new(), true).is_err());
-    assert!(Input::paste("\r\n".into(), false).is_err());
+    assert!(Input::key(api::TerminalKey::Character('\u{1b}'), none, 1).is_err());
+    assert!(Input::paste(String::new(), true, 1).is_err());
+    assert!(Input::paste("\r\n".into(), false, 1).is_err());
     let line = Input::Paste {
         text: "run it".into(),
         submit: false,
+        screen: 1,
     };
-    assert_eq!(Input::paste("run it\n".into(), false).unwrap(), line);
-    assert!(Input::paste("x".repeat(MAX_INPUT_BYTES + 1), false).is_err());
+    assert_eq!(Input::paste("run it\n".into(), false, 1).unwrap(), line);
+    assert!(Input::paste("x".repeat(MAX_INPUT_BYTES + 1), false, 1).is_err());
 }
 
 fn ok_id(line: api::ServerLine) -> u64 {
@@ -688,13 +752,41 @@ impl Watched {
         sent.request_id
     }
 
+    /// The terminal goes on to `rows`, and the phone shows them.
+    fn shows(&mut self, generation: u64, rows: &[&str]) {
+        let mut next = frame(generation, rows);
+        next.columns = 60;
+        self.daemon.send(
+            None,
+            ServerMessage::Snapshot {
+                terminal_id: self.session,
+                snapshot: TerminalSnapshot::full(&next),
+            },
+        );
+        self.screen = next_screen(&self.lines);
+    }
+
+    /// The person sends `text` from the screen the phone shows.
+    fn types(&self, id: u64, text: &str) {
+        let screen = self.screen.number.unwrap();
+        self.watch
+            .input(id, Input::paste(text.into(), true, screen).unwrap());
+    }
+
+    /// The person presses Enter on the screen the phone shows.
+    fn enters(&self, id: u64) {
+        let screen = self.screen.number.unwrap();
+        let enter = Input::key(api::TerminalKey::Enter, KeyModifiers::default(), screen);
+        self.watch.input(id, enter.unwrap());
+    }
+
     fn refusal(&self) -> (Option<u64>, api::ErrorCode) {
         refusal(next_line(&self.lines))
     }
 }
 
 fn escape() -> Input {
-    Input::key(api::TerminalKey::Escape, KeyModifiers::default()).unwrap()
+    Input::key(api::TerminalKey::Escape, KeyModifiers::default(), 0).unwrap()
 }
 
 #[test]
@@ -717,8 +809,7 @@ fn types_into_the_watched_terminal_and_answers_only_the_question_it_shows() {
 
     // This terminal didn't ask for pastes to be marked, so each line of one
     // would be entered on its own.
-    let paste = |text: &str| Input::paste(text.into(), true).unwrap();
-    phone.watch.input(5, paste("one\ntwo"));
+    phone.types(5, "one\ntwo");
     assert_eq!(phone.refusal(), (Some(5), api::ErrorCode::BadRequest));
 
     // Once the agent leaves, what it leaves behind takes nothing.
@@ -741,10 +832,9 @@ fn types_into_the_watched_terminal_and_answers_only_the_question_it_shows() {
 #[test]
 fn what_is_typed_is_taken_only_once_the_daemon_says_so() {
     let mut phone = Watched::showing(&["❯"], ActivityState::Idle);
-    let paste = |text: &str| Input::paste(text.into(), true).unwrap();
 
     // Enter follows only a text the terminal took.
-    phone.watch.input(2, paste("not taken"));
+    phone.types(2, "not taken");
     let given = phone.is_given("not taken");
     let refused = ProtocolError::new(
         ProtocolErrorCode::PermissionDenied,
@@ -761,7 +851,7 @@ fn what_is_typed_is_taken_only_once_the_daemon_says_so() {
     assert!(error.message.contains("isn't allowed to type"));
 
     // What is typed next waits for the text and its Enter.
-    phone.watch.input(3, paste("run it"));
+    phone.types(3, "run it");
     phone.watch.input(4, escape());
     let given = phone.is_given("run it");
     phone.daemon.reply(given, ServerResponse::Accepted);
@@ -774,41 +864,32 @@ fn what_is_typed_is_taken_only_once_the_daemon_says_so() {
 #[test]
 fn nothing_typed_answers_a_question_the_phone_was_not_shown() {
     let mut phone = Watched::showing(&["❯"], ActivityState::Working);
-    phone
-        .watch
-        .input(2, Input::paste("and then?".into(), true).unwrap());
+    phone.types(2, "and then?");
+    // It waits for the text and its Enter.
+    phone.enters(3);
     let given = phone.is_given("and then?");
     // The question comes up as the text goes in.
-    let mut asks = frame(2, PERMISSION);
-    asks.columns = 60;
-    phone.daemon.send(
-        None,
-        ServerMessage::Snapshot {
-            terminal_id: phone.session,
-            snapshot: TerminalSnapshot::full(&asks),
-        },
-    );
-    next_screen(&phone.lines);
+    phone.shows(2, PERMISSION);
     phone.daemon.reply(given, ServerResponse::Accepted);
     let api::ServerLine::Error { id, error } = next_line(&phone.lines) else {
         panic!("expected a refusal");
     };
     assert_eq!((id, error.code), (Some(2), api::ErrorCode::Unavailable));
     assert!(error.message.contains("isn't entered"), "{}", error.message);
+    // The phone shows the question by now, but not when this was pressed.
+    assert_eq!(phone.refusal(), (Some(3), api::ErrorCode::BadRequest));
 
-    // Enter wasn't pressed: the next key is the one the person chose, now
-    // that they were shown the question.
-    phone.watch.input(3, escape());
-    phone.takes_key(TerminalKey::Escape);
-    assert_eq!(ok_id(next_line(&phone.lines)), 3);
+    // Nothing was pressed for either: the next key is the one the person
+    // chose, now that they see the question.
+    phone.enters(4);
+    phone.takes_key(TerminalKey::Enter);
+    assert_eq!(ok_id(next_line(&phone.lines)), 4);
 }
 
 #[test]
 fn typing_a_lost_connection_leaves_unanswered_is_unknown_and_the_rest_not_typed() {
     let mut phone = Watched::showing(&["❯"], ActivityState::Idle);
-    phone
-        .watch
-        .input(2, Input::paste("run it".into(), true).unwrap());
+    phone.types(2, "run it");
     phone.is_given("run it");
 
     // The daemon says nothing for so long that no more may wait behind it.
@@ -849,7 +930,7 @@ fn typing_before_the_first_screen_goes_nowhere() {
     let (outbox, lines) = Outbox::new();
     let watch = Watch::start(1, TerminalId::new(), socket, proof.clone(), claim(), outbox).unwrap();
     let (_lookup, _) = accept_directory_lookup(&listener, &proof);
-    watch.input(2, Input::paste("too soon".into(), true).unwrap());
+    watch.input(2, Input::paste("too soon".into(), true, 0).unwrap());
     drop(watch);
     let mut refused = [refusal(next_line(&lines)), refusal(next_line(&lines))];
     refused.sort_by_key(|(id, _)| *id);

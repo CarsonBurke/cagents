@@ -193,6 +193,7 @@ class RecordedMessagesTest {
 
         val asking = event<Event.TerminalScreenUpdated>("event terminal_screen with a question").screen
         assertEquals(Activity.Waiting, asking.activity)
+        assertEquals(1_700_000_000_417, asking.number)
         assertEquals("5e0f3a9c1d7b2846", asking.prompt?.id)
         assertEquals(listOf(TerminalChoice(1, "Yes"), TerminalChoice(2, "No")), asking.prompt?.choices)
 
@@ -514,9 +515,9 @@ class RecordedMessagesTest {
             "terminal.unwatch" to Call.UnwatchTerminal(session),
             "terminal.history" to Call.ReadTerminalHistory(session),
             "terminal.history above" to Call.ReadTerminalHistory(session, above = "412-80-8-9f86d081884c7d65"),
-            "terminal.key" to Call.PressTerminalKey(session, TerminalKey.Named.Escape),
-            "terminal.key with a modifier" to Call.PressTerminalKey(session, TerminalKey.Character('c'), ctrl = true),
-            "terminal.paste" to Call.PasteTerminal(session, "Run the tests again.\nThen commit.", submit = true),
+            "terminal.key" to Call.PressTerminalKey(session, 1_700_000_000_417, TerminalKey.Named.Escape),
+            "terminal.key with a modifier" to Call.PressTerminalKey(session, 1_700_000_000_417, TerminalKey.Character('c'), ctrl = true),
+            "terminal.paste" to Call.PasteTerminal(session, 1_700_000_000_417, "Run the tests again.\nThen commit.", submit = true),
             "terminal.choose" to Call.ChooseInTerminal(session, "5e0f3a9c1d7b2846", 2),
             "conversation.read_checkpoint" to Call.RefreshReadCheckpoint(session),
             "conversation.read" to Call.ReadConversation(session, "1d79da8a-cd02-454c-a74e-411012875f33"),

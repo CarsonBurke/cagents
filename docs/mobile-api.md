@@ -247,7 +247,7 @@ Decide by features, never by comparing `server_version`.
 | `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. Only for a phone paired to allow it; see [Starting work](#starting-work). |
 | `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
-| `terminal_input` | `terminal.key`, `terminal.paste` and `terminal.choose`, and a `terminal_screen`'s `prompt`: typing into a watched terminal agent and answering what it asks. Only for a phone allowed to; see [Typing into a terminal](#typing-into-a-terminal). |
+| `terminal_input` | `terminal.key`, `terminal.paste` and `terminal.choose`, and a `terminal_screen`'s `number` and `prompt`: typing into a watched terminal agent and answering what it asks. Only for a phone allowed to; see [Typing into a terminal](#typing-into-a-terminal). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -327,8 +327,8 @@ Detail requests return one page in the request's `ok` reply.
 | `terminal.watch` | `session` | Follows a listed terminal agent's live screen. Starting a watch replaces the previous terminal watch on this connection. |
 | `terminal.unwatch` | `session` | Stops following that terminal if it is the current watch. |
 | `terminal.history` | `session`, `above` | Reads the watched terminal's newest rows or, with `above`, those above a page read before. See [What is above the screen](#what-is-above-the-screen). |
-| `terminal.key` | `session`, `key`, `ctrl`, `alt`, `shift` | Presses a key in the watched terminal. See [Typing into a terminal](#typing-into-a-terminal). |
-| `terminal.paste` | `session`, `text`, `submit` | Pastes text into the watched terminal, and presses Enter after it with `submit`. |
+| `terminal.key` | `session`, `screen`, `key`, `ctrl`, `alt`, `shift` | Presses a key in the watched terminal. See [Typing into a terminal](#typing-into-a-terminal). |
+| `terminal.paste` | `session`, `screen`, `text`, `submit` | Pastes text into the watched terminal, and presses Enter after it with `submit`. |
 | `terminal.choose` | `session`, `prompt`, `number` | Answers the question the watched terminal's `prompt` describes. |
 | `conversation.read_checkpoint` | `session` | Captures attention for the current watch and sends a fresh `conversation` reset with its checkpoint. Commands on the watch can continue. |
 | `conversation.read` | `session`, `checkpoint` | Acknowledges attention after the phone displays the conversation. The checkpoint comes from its reset or a refresh on that watch. Older presentations and background watches leave attention unread. |
@@ -923,9 +923,12 @@ connection it was typed on: what the terminal didn't take before the connection
 was lost isn't sent again. If it was lost with an input on its way, the request
 fails with `outcome_unknown`; look at the terminal before typing it again.
 
-Nothing typed answers a question the terminal began to ask after the screen the
-phone was last sent. Such an input is refused with `bad_request`, except for
-Escape and keys held with Ctrl.
+Nothing typed answers a question the person hadn't seen. Each `terminal_screen`
+has a `number`, higher than the one before it, and `terminal.key` and
+`terminal.paste` take as `screen` the `number` of the one the phone showed as
+the person pressed the key or sent the text. If the terminal asks something
+that wasn't yet on that screen, the input is refused with `bad_request`. Only
+Escape and Ctrl+C, which turn a question down, go through anyway.
 
 - `terminal.key` presses one key: `enter`, `escape`, `tab`, `backspace`,
   `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `page_up`,
@@ -935,11 +938,11 @@ Escape and keys held with Ctrl.
 - `terminal.paste` pastes `text`, up to 1 MiB of UTF-8, as the desktop does.
   With `submit`, Enter follows once the terminal took the text and showed what
   came of it, or a moment later if it shows nothing new. If it asks something
-  new by then, Enter isn't pressed and the request fails, saying that the text
-  isn't entered. Line ends at the end of the text are left out, since only
-  `submit` enters it. A program that doesn't mark pastes would enter each line
-  on its own, so text of several lines is refused there with `bad_request`;
-  Claude Code and Codex mark them.
+  by then that wasn't on `screen`, Enter isn't pressed and the request fails,
+  saying that the text isn't entered. Line ends at the end of the text are left
+  out, since only `submit` enters it. A program that doesn't mark pastes would
+  enter each line on its own, so text of several lines is refused there with
+  `bad_request`; Claude Code and Codex mark them.
 - While the agent waits and the screen shows a numbered list of answers with a
   pointer at one, `terminal_screen` has a `prompt`: its `id` and `choices`,
   each with its `number` and `label`. `terminal.choose` answers it by that `id`
@@ -951,7 +954,7 @@ Escape and keys held with Ctrl.
   keys still work.
 
 ```json
-{"type":"event","event":"terminal_screen","data":{"session":"0b5f…","activity":"waiting","columns":80,"rows":4,"lines":[" Do you want to proceed?"," ❯ 1. Yes","   2. No",""],"prompt":{"id":"5e0f3a9c1d7b2846","choices":[{"number":1,"label":"Yes"},{"number":2,"label":"No"}]}}}
+{"type":"event","event":"terminal_screen","data":{"session":"0b5f…","activity":"waiting","columns":80,"rows":4,"lines":[" Do you want to proceed?"," ❯ 1. Yes","   2. No",""],"number":1700000000417,"prompt":{"id":"5e0f3a9c1d7b2846","choices":[{"number":1,"label":"Yes"},{"number":2,"label":"No"}]}}}
 {"type":"request","id":64,"op":"terminal.choose","params":{"session":"0b5f…","prompt":"5e0f3a9c1d7b2846","number":2}}
 ```
 

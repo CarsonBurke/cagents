@@ -186,7 +186,10 @@ pub enum Call {
         above: Option<String>,
     },
     /// Press a key in the terminal agent this connection watches, held with
-    /// the modifiers given. Under [`Feature::TerminalInput`].
+    /// the modifiers given. `screen` is the [`TerminalScreen::number`] of the
+    /// screen the person saw as they pressed it: the computer refuses a key
+    /// that would answer a question which came up after that. Under
+    /// [`Feature::TerminalInput`].
     #[serde(rename = "terminal.key")]
     PressTerminalKey {
         session: String,
@@ -197,18 +200,21 @@ pub enum Call {
         alt: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shift: bool,
+        screen: u64,
     },
     /// Paste `text` into the terminal agent this connection watches, as the
     /// desktop pastes it: a program that asked for pastes to be marked gets
     /// it whole, line breaks and all, and any other is refused more than one
     /// line, as each would be entered on its own. `submit` presses Enter after
-    /// it. Under [`Feature::TerminalInput`].
+    /// it. `screen` is as for [`Call::PressTerminalKey`]. Under
+    /// [`Feature::TerminalInput`].
     #[serde(rename = "terminal.paste")]
     PasteTerminal {
         session: String,
         text: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         submit: bool,
+        screen: u64,
     },
     /// Choose an entry of the [`TerminalScreen::prompt`] whose `id` is
     /// `prompt`. The computer refuses it once the terminal shows another, so
@@ -1207,6 +1213,10 @@ pub struct TerminalScreen {
     /// the whole screen itself keeps none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub earlier: bool,
+    /// Names this screen to what is typed on it. A later one has a higher
+    /// number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
     /// The question the agent waits on, when the computer recognises its list
     /// of answers on screen.
     #[serde(default, skip_serializing_if = "Option::is_none")]

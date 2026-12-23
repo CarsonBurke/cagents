@@ -267,6 +267,10 @@ sealed class Call(val op: String) {
      * What the person types into the terminal the phone watches, under
      * [Feature.TerminalInput]. It may be a password, so what was typed stays
      * out of logs.
+     *
+     * A key and a text name the `screen` they were typed on by its
+     * [TerminalScreen.number]. The computer refuses one that would answer a
+     * question which wasn't on that screen.
      */
     sealed class TypeInTerminal(op: String) : OnSession(op) {
         override fun toString() = "$op($session)"
@@ -275,6 +279,7 @@ sealed class Call(val op: String) {
     /** Presses [key], held with the modifiers given. */
     class PressTerminalKey(
         override val session: String,
+        val screen: Long,
         val key: TerminalKey,
         val ctrl: Boolean = false,
         val alt: Boolean = false,
@@ -282,6 +287,7 @@ sealed class Call(val op: String) {
     ) : TypeInTerminal("terminal.key") {
         override fun params() = buildJsonObject {
             put("session", session)
+            put("screen", screen)
             put("key", key.json)
             if (ctrl) put("ctrl", true)
             if (alt) put("alt", true)
@@ -290,10 +296,11 @@ sealed class Call(val op: String) {
     }
 
     /** Pastes [text] as the desktop does; [submit] presses Enter after it, unless the paste is refused. */
-    class PasteTerminal(override val session: String, val text: String, val submit: Boolean = false) :
+    class PasteTerminal(override val session: String, val screen: Long, val text: String, val submit: Boolean = false) :
         TypeInTerminal("terminal.paste") {
         override fun params() = buildJsonObject {
             put("session", session)
+            put("screen", screen)
             put("text", text)
             if (submit) put("submit", true)
         }

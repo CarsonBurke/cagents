@@ -218,6 +218,8 @@ private fun ScreenNote(screen: TerminalScreen?, readOnly: String?, failure: Stri
 @Composable
 private fun TerminalInput(typing: TerminalTyping, screen: TerminalScreen?, connected: Boolean) {
     val focus = remember { FocusRequester() }
+    // No screen has this number, so what is typed on one without answers nothing.
+    val number = screen?.number ?: 0
     Column(Modifier.padding(bottom = 6.dp)) {
         screen?.prompt?.takeIf { it.choices.isNotEmpty() }?.let { prompt ->
             Choices(prompt, enabled = connected && typing.answered != prompt.id) { typing.choose(prompt.id, it) }
@@ -230,12 +232,12 @@ private fun TerminalInput(typing: TerminalTyping, screen: TerminalScreen?, conne
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
             )
         }
-        Keys(typing, connected) { runCatching { focus.requestFocus() } }
+        Keys(typing, number, connected) { runCatching { focus.requestFocus() } }
         Row(Modifier.padding(start = 12.dp, end = 8.dp), verticalAlignment = Alignment.Bottom) {
             val focusManager = LocalFocusManager.current
             TextField(
                 value = typing.input,
-                onValueChange = typing::edit,
+                onValueChange = { typing.edit(number, it) },
                 readOnly = !typing.restored,
                 placeholder = {
                     Text(
@@ -263,7 +265,7 @@ private fun TerminalInput(typing: TerminalTyping, screen: TerminalScreen?, conne
             )
             Spacer(Modifier.width(6.dp))
             FilledIconButton(
-                onClick = typing::send,
+                onClick = { typing.send(number) },
                 enabled = connected && typing.restored && !typing.sending && typing.input.text.isNotBlank(),
                 modifier = Modifier.size(48.dp),
             ) { Icon(Icons.AutoMirrored.Outlined.Send, "Send and press Enter") }
@@ -297,18 +299,19 @@ private fun Choices(prompt: TerminalPrompt, enabled: Boolean, onChoose: (Int) ->
 
 /** The keys a phone's keyboard lacks, most used first; Ctrl holds for the next key, typed or pressed. */
 @Composable
-private fun Keys(typing: TerminalTyping, enabled: Boolean, onCtrl: () -> Unit) {
+private fun Keys(typing: TerminalTyping, screen: Long, enabled: Boolean, onCtrl: () -> Unit) {
+    fun press(key: TerminalKey, ctrl: Boolean = false, shift: Boolean = false) = typing.press(screen, key, ctrl, shift)
     Row(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Key("Esc", "Escape", enabled) { typing.press(TerminalKey.Named.Escape) }
-        Key("↑", "Up", enabled) { typing.press(TerminalKey.Named.Up) }
-        Key("↓", "Down", enabled) { typing.press(TerminalKey.Named.Down) }
-        Key("⏎", "Enter", enabled) { typing.press(TerminalKey.Named.Enter) }
-        Key("Tab", "Tab", enabled) { typing.press(TerminalKey.Named.Tab) }
-        Key("⇧Tab", "Shift Tab", enabled) { typing.press(TerminalKey.Named.Tab, shift = true) }
+        Key("Esc", "Escape", enabled) { press(TerminalKey.Named.Escape) }
+        Key("↑", "Up", enabled) { press(TerminalKey.Named.Up) }
+        Key("↓", "Down", enabled) { press(TerminalKey.Named.Down) }
+        Key("⏎", "Enter", enabled) { press(TerminalKey.Named.Enter) }
+        Key("Tab", "Tab", enabled) { press(TerminalKey.Named.Tab) }
+        Key("⇧Tab", "Shift Tab", enabled) { press(TerminalKey.Named.Tab, shift = true) }
         Surface(
             checked = typing.ctrl,
             onCheckedChange = {
@@ -320,12 +323,12 @@ private fun Keys(typing: TerminalTyping, enabled: Boolean, onCtrl: () -> Unit) {
             color = if (typing.ctrl) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
             modifier = Modifier.semantics { contentDescription = "Control, held for the next key" },
         ) { KeyLabel("Ctrl", enabled) }
-        Key("^C", "Control C", enabled) { typing.press(TerminalKey.Character('c'), ctrl = true) }
-        Key("←", "Left", enabled) { typing.press(TerminalKey.Named.Left) }
-        Key("→", "Right", enabled) { typing.press(TerminalKey.Named.Right) }
-        Key("⌫", "Backspace", enabled) { typing.press(TerminalKey.Named.Backspace) }
-        Key("PgUp", "Page up", enabled) { typing.press(TerminalKey.Named.PageUp) }
-        Key("PgDn", "Page down", enabled) { typing.press(TerminalKey.Named.PageDown) }
+        Key("^C", "Control C", enabled) { press(TerminalKey.Character('c'), ctrl = true) }
+        Key("←", "Left", enabled) { press(TerminalKey.Named.Left) }
+        Key("→", "Right", enabled) { press(TerminalKey.Named.Right) }
+        Key("⌫", "Backspace", enabled) { press(TerminalKey.Named.Backspace) }
+        Key("PgUp", "Page up", enabled) { press(TerminalKey.Named.PageUp) }
+        Key("PgDn", "Page down", enabled) { press(TerminalKey.Named.PageDown) }
     }
 }
 

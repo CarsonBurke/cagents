@@ -182,16 +182,16 @@ class RemoteTerminalTest {
         connection.expectTerminal("terminal.watch", T)
 
         val typing = listOf(
-            Call.PressTerminalKey(T, TerminalKey.Named.Down),
-            Call.PressTerminalKey(T, TerminalKey.Named.Tab, shift = true),
-            Call.PressTerminalKey(T, TerminalKey.Character('c'), ctrl = true),
+            Call.PressTerminalKey(T, 7, TerminalKey.Named.Down),
+            Call.PressTerminalKey(T, 7, TerminalKey.Named.Tab, shift = true),
+            Call.PressTerminalKey(T, 7, TerminalKey.Character('c'), ctrl = true),
         ).map { launch { controller.typeInTerminal(it) } }
         val pressed = List(3) { connection.expect("terminal.key") }
         assertEquals(
             listOf(
-                """{"session":"$T","key":"down"}""",
-                """{"session":"$T","key":"tab","shift":true}""",
-                """{"session":"$T","key":{"character":"c"},"ctrl":true}""",
+                """{"session":"$T","screen":7,"key":"down"}""",
+                """{"session":"$T","screen":7,"key":"tab","shift":true}""",
+                """{"session":"$T","screen":7,"key":{"character":"c"},"ctrl":true}""",
             ),
             pressed.map { it.params.toString() },
         )
@@ -214,7 +214,7 @@ class RemoteTerminalTest {
 
     @Test
     fun whatIsTypedStaysOutOfLogs() {
-        assertEquals("terminal.paste($T)", Call.PasteTerminal(T, "hunter2", submit = true).toString())
-        assertEquals("terminal.key($T)", Call.PressTerminalKey(T, TerminalKey.Character('h')).toString())
+        assertEquals("terminal.paste($T)", Call.PasteTerminal(T, 7, "hunter2", submit = true).toString())
+        assertEquals("terminal.key($T)", Call.PressTerminalKey(T, 7, TerminalKey.Character('h')).toString())
     }
 }

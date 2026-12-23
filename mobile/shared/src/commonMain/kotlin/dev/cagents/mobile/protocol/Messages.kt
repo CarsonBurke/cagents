@@ -188,6 +188,8 @@ data class TerminalScreen(
     val clipped: Boolean = false,
     /** Whether [Call.ReadTerminalHistory] has rows above these. */
     val earlier: Boolean = false,
+    /** Names this screen to what is typed on it. */
+    val number: Long? = null,
     /** The question the agent waits on, when the computer recognises its list of answers on screen. */
     val prompt: TerminalPrompt? = null,
 )

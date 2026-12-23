@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use cagents_mobile_api as api;
@@ -173,13 +173,19 @@ pub(super) fn not_followed() -> api::Error {
     }
 }
 
-/// What a phone types, checked as far as it can be without the terminal.
+/// What a phone types, checked as far as it can be without the terminal. Its
+/// `screen` is the [`api::TerminalScreen::number`] of the one the phone showed
+/// then.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Input {
-    Key(KeyInput),
+    Key {
+        key: KeyInput,
+        screen: u64,
+    },
     Paste {
         text: String,
         submit: bool,
+        screen: u64,
     },
     /// An answer to the question the phone shows, by [`api::TerminalPrompt`].
     Choose {
@@ -189,7 +195,11 @@ pub(super) enum Input {
 }
 
 impl Input {
-    pub fn key(key: api::TerminalKey, modifiers: KeyModifiers) -> Result<Self, api::Error> {
+    pub fn key(
+        key: api::TerminalKey,
+        modifiers: KeyModifiers,
+        screen: u64,
+    ) -> Result<Self, api::Error> {
         let key = match key {
             api::TerminalKey::Enter => TerminalKey::Enter,
             api::TerminalKey::Escape => TerminalKey::Escape,
@@ -210,13 +220,19 @@ impl Input {
                 ));
             }
             api::TerminalKey::Character(typed) => {
-                return Ok(Self::Key(character(typed, modifiers)));
+                return Ok(Self::Key {
+                    key: character(typed, modifiers),
+                    screen,
+                });
             }
         };
-        Ok(Self::Key(named(key, modifiers)))
+        Ok(Self::Key {
+            key: named(key, modifiers),
+            screen,
+        })
     }
 
-    pub fn paste(mut text: String, submit: bool) -> Result<Self, api::Error> {
+    pub fn paste(mut text: String, submit: bool, screen: u64) -> Result<Self, api::Error> {
         // A program that doesn't mark pastes enters the line these end, which
         // is `submit`'s to ask for.
         text.truncate(text.trim_end_matches(['\n', '\r']).len());
@@ -228,42 +244,55 @@ impl Input {
                 &TerminalSendError::PasteTooLarge(text.len()).to_string(),
             ));
         }
-        Ok(Self::Paste { text, submit })
+        Ok(Self::Paste {
+            text,
+            submit,
+            screen,
+        })
     }
 
-    /// Whether it could answer a question. Escape, and what Ctrl is held with,
-    /// only stop things.
-    fn can_answer(&self) -> bool {
+    /// The screen it was typed on, if it could answer a question there. Escape
+    /// and Ctrl+C only turn one down.
+    fn may_answer_on(&self) -> Option<u64> {
+        let ctrl = KeyModifiers {
+            control: true,
+            ..KeyModifiers::default()
+        };
         match self {
-            Self::Key(key) => key.key != TerminalKey::Escape && !key.modifiers.control,
-            Self::Paste { .. } => true,
+            Self::Key { key, screen } => match key.key {
+                TerminalKey::Escape => None,
+                TerminalKey::Character('c') if key.modifiers == ctrl => None,
+                _ => Some(*screen),
+            },
+            Self::Paste { screen, .. } => Some(*screen),
             // It names the question.
-            Self::Choose { .. } => false,
+            Self::Choose { .. } => None,
         }
     }
 
     /// Gives it to `terminal`, whose agent is doing `activity` on `frame`. The
-    /// phone was last shown `shown`.
+    /// phone was sent `shown`.
     fn give(
         self,
         terminal: &HostedTerminalHandle,
         frame: &RenderSnapshot,
-        shown: Option<&RenderSnapshot>,
+        shown: &Shown,
         activity: api::Activity,
     ) -> Result<Typing, api::Error> {
-        let asked = self.can_answer().then(|| Question::on(frame)).flatten();
-        if let Some(asked) = &asked
-            && !shown
-                .and_then(Question::on)
-                .is_some_and(|shown| shown.is(asked))
+        if let Some(screen) = self.may_answer_on()
+            && Question::on(frame).is_some_and(|asked| !shown.asked(&asked, screen))
         {
             return Err(super::bad_request(
                 "The terminal asks something new. Look at it before you type this.",
             ));
         }
         let (outcome, enter) = match self {
-            Self::Key(key) => (press(terminal, key)?, None),
-            Self::Paste { text, submit } => {
+            Self::Key { key, .. } => (press(terminal, key)?, None),
+            Self::Paste {
+                text,
+                submit,
+                screen,
+            } => {
                 if !frame.scroll.bracketed_paste && text.contains(['\n', '\r']) {
                     return Err(super::bad_request(
                         "This program enters each line on its own. Send one line at a time.",
@@ -271,8 +300,7 @@ impl Input {
                 }
                 let enter = submit.then(|| Enter {
                     text: text.clone(),
-                    asked,
-                    generation: frame.generation,
+                    screen,
                 });
                 let outcome = terminal
                     .paste_once(text, PasteOrigin::Clipboard)
@@ -415,21 +443,25 @@ impl Drop for Answer {
     }
 }
 
-/// Enter, to press once the terminal took `text`.
+/// Enter, to press once the terminal took `text`, which was typed on `screen`.
 struct Enter {
     text: String,
-    /// What the terminal asked as the text was given to it.
-    asked: Option<Question>,
-    generation: u64,
+    screen: u64,
 }
 
 impl Enter {
-    /// Whether `frame` asks something that didn't show when the text was
-    /// typed, which Enter would answer. The text may look like a question
-    /// itself, once it shows.
-    fn would_answer_another(&self, frame: &RenderSnapshot) -> bool {
+    /// Whether `frame` asks something that wasn't on the screen the text was
+    /// typed on, which Enter would answer. Unless the agent waits, that may be
+    /// the text itself, which can look like a question once it shows.
+    fn would_answer_another(
+        &self,
+        frame: &RenderSnapshot,
+        shown: &Shown,
+        activity: api::Activity,
+    ) -> bool {
         Question::on(frame).is_some_and(|now| {
-            !self.asked.as_ref().is_some_and(|asked| asked.is(&now)) && !now.is_in(&self.text)
+            !shown.asked(&now, self.screen)
+                && (activity == api::Activity::Waiting || !now.is_in(&self.text))
         })
     }
 }
@@ -441,8 +473,13 @@ enum Step {
     /// It has the text, and not yet Enter.
     Text(Enter),
     /// It took the text, whose Enter waits until `by` for the terminal to show
-    /// what came of it.
-    Pasted { enter: Enter, by: Instant },
+    /// what came of it: a frame later than the one it showed `then`, once
+    /// that is known.
+    Pasted {
+        enter: Enter,
+        then: Option<u64>,
+        by: Instant,
+    },
     /// It took the text, and has Enter.
     Entered,
 }
@@ -473,7 +510,11 @@ impl Typing {
             (Ok(InputOutcome::Taken), Step::Text(enter)) => {
                 let by = Instant::now() + TEXT_SHOWS;
                 return Ok(Some(Self {
-                    step: Step::Pasted { enter, by },
+                    step: Step::Pasted {
+                        enter,
+                        then: None,
+                        by,
+                    },
                     outcome: never(),
                     due: at(by),
                 }));
@@ -499,17 +540,19 @@ impl Typing {
     /// Presses the Enter that waits, once `frame` shows what came of its text
     /// or it has waited long enough.
     fn go_on(
-        self,
+        mut self,
         terminal: &HostedTerminalHandle,
         frame: &RenderSnapshot,
+        shown: &Shown,
+        activity: api::Activity,
     ) -> Result<Self, api::Error> {
-        let Step::Pasted { enter, by } = &self.step else {
+        let Step::Pasted { enter, then, by } = &mut self.step else {
             return Ok(self);
         };
-        if frame.generation <= enter.generation && Instant::now() < *by {
+        if frame.generation <= *then.get_or_insert(frame.generation) && Instant::now() < *by {
             return Ok(self);
         }
-        if enter.would_answer_another(frame) {
+        if enter.would_answer_another(frame, shown, activity) {
             return Err(not_entered(unavailable(
                 "The terminal asks something new, which Enter would answer.",
             )));
@@ -702,8 +745,7 @@ fn follow(
     let mut previous = None;
     let mut last_generation = None;
     let mut acknowledgement = Acknowledgement::default();
-    // What the phone was last shown.
-    let mut shown: Option<Arc<RenderSnapshot>> = None;
+    let mut shown = Shown::default();
     let mut typing: Option<(Typing, Answer)> = None;
     let (no_outcome, no_more, not_due) = (never(), never(), never());
     loop {
@@ -787,13 +829,13 @@ fn follow(
         let activity = translate::activity(activity.state);
         // The phone has seen this agent's screen, so what it types is for it.
         if let Some(Typed { input, answer }) = input.filter(|_| previous.is_some()) {
-            match input.give(&handle, &frame, shown.as_deref(), activity) {
+            match input.give(&handle, &frame, &shown, activity) {
                 Ok(given) => typing = Some((given, answer.given())),
                 Err(error) => answer.refuse(error),
             }
         }
         if let Some((given, answer)) = typing.take() {
-            match given.go_on(&handle, &frame) {
+            match given.go_on(&handle, &frame, &shown, activity) {
                 Ok(given) => typing = Some((given, answer)),
                 Err(error) => answer.refuse(error),
             }
@@ -813,14 +855,47 @@ fn follow(
         {
             continue;
         }
-        let screen = screen(publisher.session, &frame, activity, last_output_at);
+        let mut screen = screen(publisher.session, &frame, activity, last_output_at);
+        screen.number = Some(shown.number);
         last_generation = Some(frame.generation);
         if previous.as_ref() != Some(&screen) {
+            screen.number = Some(shown.next(Question::on(&frame)));
             publisher.screen(screen.clone());
-            shown = Some(frame);
             previous = Some(screen);
             deadline = never();
         }
+    }
+}
+
+/// What this watch sent the phone, for telling what it could show when
+/// something was typed on it.
+#[derive(Default)]
+struct Shown {
+    /// The latest screen's.
+    number: u64,
+    /// What it asks, as the first screen to ask it did, and that one's number.
+    question: Option<(Question, u64)>,
+}
+
+impl Shown {
+    /// The number of the next screen, which asks `question`. It is the time,
+    /// so that a screen an earlier watch sent isn't taken for one of this.
+    fn next(&mut self, question: Option<Question>) -> u64 {
+        let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis();
+        self.number = u64::try_from(now).unwrap_or_default().max(self.number + 1);
+        self.question = question.map(|now| match self.question.take() {
+            Some((asked, since)) if asked.is(&now) => (asked, since),
+            _ => (now, self.number),
+        });
+        self.number
+    }
+
+    /// Whether `question` is what the phone's `screen` asked, and every one
+    /// since.
+    fn asked(&self, question: &Question, screen: u64) -> bool {
+        self.question.as_ref().is_some_and(|(asked, since)| {
+            asked.is(question) && (*since..=self.number).contains(&screen)
+        })
     }
 }
 
@@ -931,6 +1006,7 @@ fn screen(
         lines,
         clipped,
         earlier: frame.scroll.scrollable(),
+        number: None,
         prompt,
     }
 }
@@ -958,17 +1034,21 @@ impl Question {
                 && (above.ends_with(below) || below.ends_with(above))
     }
 
-    /// Whether `text` lists these answers itself, so that this is only the
-    /// text as the terminal shows it.
+    /// Whether `text` lists these answers itself, and no others, so that this
+    /// is only the text as the terminal shows it.
     fn is_in(&self, text: &str) -> bool {
-        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let text = words(text);
-        self.prompt.choices.iter().all(|choice| {
-            let label = words(&choice.label);
-            ['.', ')']
-                .iter()
-                .any(|mark| text.contains(&format!("{}{mark} {label}", choice.number)))
-        })
+        // The terminal breaks a long line where it likes.
+        let bare = |label: &str| label.split_whitespace().collect::<String>();
+        let listed = text
+            .lines()
+            .filter_map(|line| numbered(line.trim_start()))
+            .map(|(number, label)| (number, bare(label)));
+        let offered = self
+            .prompt
+            .choices
+            .iter()
+            .map(|choice| (usize::from(choice.number), bare(&choice.label)));
+        listed.eq(offered)
     }
 
     fn on(frame: &RenderSnapshot) -> Option<Self> {

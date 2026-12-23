@@ -1279,12 +1279,12 @@ fn a_phone_paired_to_follow_is_refused_more_before_the_daemon_is_asked() {
         (
             6,
             "terminal.key",
-            json!({"session": TerminalId::new().to_string(), "key": "enter"}),
+            json!({"session": TerminalId::new().to_string(), "key": "enter", "screen": 1}),
         ),
         (
             7,
             "terminal.paste",
-            json!({"session": TerminalId::new().to_string(), "text": "ls", "submit": true}),
+            json!({"session": TerminalId::new().to_string(), "text": "ls", "submit": true, "screen": 1}),
         ),
         (
             8,
