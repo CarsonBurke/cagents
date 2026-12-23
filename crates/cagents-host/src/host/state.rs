@@ -50,7 +50,7 @@ pub(super) use presentation::snapshot as client_snapshot;
 #[cfg(test)]
 use std::fs;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, Weak,
@@ -503,7 +503,52 @@ pub(super) struct StartupCustody {
     /// waits for none of them, and each is held until it is closed or its
     /// publication succeeds on a retry.
     held: BTreeMap<TerminalId, String>,
+    /// Retained agents whose console could not reconnect, by the ID the
+    /// console and its conversation share. Each is held until it is adopted
+    /// again or proved closed.
+    agents: BTreeMap<TerminalId, HeldAgent>,
     lifecycle: SharedLifecycle,
+}
+
+/// A retained agent whose provider still runs, but whose console could not
+/// reconnect to it. Its accepted work is the provider's to finish, so the
+/// evidence of what it owns outlives the failed attachment.
+#[derive(Debug, Clone)]
+pub(super) struct HeldAgent {
+    pub agent: Option<crate::model::AgentId>,
+    pub reason: String,
+    /// Every descriptor the helper authenticated for its conversation.
+    pub sources: Vec<crate::chat::Session>,
+    /// The runs its helper says it owns, or `None` when it could not be asked.
+    pub runs: Option<Vec<crate::model::RunId>>,
+}
+
+impl HeldAgent {
+    /// Takes the newer failure, keeping what an earlier one established.
+    fn supersede(&mut self, newer: Self) {
+        self.reason = newer.reason;
+        self.agent = newer.agent.or(self.agent);
+        for source in newer.sources {
+            if !self.sources.contains(&source) {
+                self.sources.push(source);
+            }
+        }
+        if let Some(newer) = newer.runs {
+            let runs = self.runs.get_or_insert_default();
+            for run in newer {
+                if !runs.contains(&run) {
+                    runs.push(run);
+                }
+            }
+        }
+    }
+}
+
+/// One original held by itself, and what ends its hold.
+#[derive(Clone, Copy)]
+pub(super) enum Hold<'a> {
+    Terminal { id: TerminalId, reason: &'a str },
+    Agent(&'a HeldAgent),
 }
 
 impl StartupCustody {
@@ -511,6 +556,7 @@ impl StartupCustody {
         Self {
             ids: BTreeSet::new(),
             held: BTreeMap::new(),
+            agents: BTreeMap::new(),
             lifecycle,
         }
     }
@@ -537,9 +583,29 @@ impl StartupCustody {
         self.publish_counts();
     }
 
+    fn hold_agent(&mut self, id: TerminalId, held: HeldAgent) {
+        match self.agents.entry(id) {
+            Entry::Occupied(mut entry) => entry.get_mut().supersede(held),
+            Entry::Vacant(entry) => {
+                entry.insert(held);
+            }
+        }
+        self.publish_counts();
+    }
+
+    fn release_agent(&mut self, id: TerminalId) -> bool {
+        let released = self.agents.remove(&id).is_some();
+        if released {
+            self.publish_counts();
+        }
+        released
+    }
+
     fn publish_counts(&self) {
-        self.lifecycle
-            .set_startup_custody_count(self.awaiting() as u64, self.held.len() as u64);
+        self.lifecycle.set_startup_custody_count(
+            self.awaiting() as u64,
+            (self.held.len() + self.agents.len()) as u64,
+        );
     }
 
     /// Ends the hold on `id` as its record leaves. One whose outcome is still
@@ -1974,6 +2040,7 @@ impl HostState {
         if let (Some(work), Some(record)) = (self.services.work(), self.chats.get(&id)) {
             work.chat_added(id, record.session().launch.provider);
         }
+        super::unfinished::hosted(self, id);
         if let Some(titles) = self.services.channel_titles() {
             titles.offer(super::workspace::titles::Target::Chat(id));
         }
@@ -2295,34 +2362,6 @@ impl HostState {
         self.model.as_ref().map(super::model::Registry::path)
     }
 
-    /// How many hosted agents are working, and how many are waiting on the
-    /// user, across running terminals and native conversations.
-    pub(super) fn agent_tally(&self) -> crate::tray::AgentTally {
-        use crate::agent::ActivityState;
-        let terminals = self
-            .terminals
-            .values()
-            .filter(|record| record.running)
-            .filter_map(|record| record.handle.agent_activity())
-            .map(|activity| activity.state);
-        let chats = self.chats.values().map(|record| record.handle().activity());
-        terminals
-            .chain(chats)
-            .fold(crate::tray::AgentTally::default(), |mut tally, state| {
-                match state {
-                    ActivityState::Working => tally.working += 1,
-                    ActivityState::Waiting
-                    | ActivityState::Approval
-                    | ActivityState::Question
-                    | ActivityState::Plan => {
-                        tally.waiting += 1;
-                    }
-                    ActivityState::Idle | ActivityState::Unknown => {}
-                }
-                tally
-            })
-    }
-
     pub(super) fn inventory_changed(&mut self) {
         self.inventory_generation += 1;
         self.tally_updates.notify_one();
@@ -2436,6 +2475,13 @@ impl HostState {
         self.exited_queue_archive
             .get()
             .forget_resident(record.execution_instance());
+        if self
+            .services
+            .unfinished()
+            .is_some_and(|unfinished| unfinished.removed(id))
+        {
+            self.watchers_state.notifications_changed();
+        }
         self.mobile_chat_ended(id);
         // Its lineage may have no live conversation left for its messages.
         if let Some(courier) = self.services.mailbox() {
@@ -2811,6 +2857,13 @@ impl HostState {
         terminal_id: TerminalId,
     ) -> Result<TerminalDescriptor, ProtocolError> {
         self.ensure_retention_available(&[terminal_id])?;
+        // What is left of its console would show as one that merely exited.
+        if let Some(held) = self.awaiting_console(terminal_id) {
+            return Err(super::recovery_admission::still_held(
+                held,
+                held.reason.clone(),
+            ));
+        }
         let handle = self
             .terminals
             .get(&terminal_id)
@@ -2882,6 +2935,7 @@ impl HostState {
         let mut resident: BTreeSet<TerminalId> = self.terminals.keys().copied().collect();
         resident.extend(self.spawning.iter().copied());
         resident.extend(self.startup_custody.iter().copied());
+        resident.extend(self.held_agents().map(|(id, _)| id));
         resident.extend(self.terminal_retirements.keys().copied());
         resident.extend(self.publication_pending.keys().copied());
         resident.extend(self.chats.keys().copied());
@@ -3010,17 +3064,30 @@ impl HostState {
         &self,
         id: TerminalId,
     ) -> Result<TerminalSession, String> {
+        if self
+            .terminals
+            .get(&id)
+            .is_some_and(|terminal| terminal.handle.is_completed())
+        {
+            return Err("The native console worker completed".into());
+        }
+        self.cleanup_terminal_projection(id)
+    }
+
+    /// [`Self::native_terminal_projection`] for a cleanup, whose worker may
+    /// have completed. The caller proves by its holder's receipt that it did.
+    pub(super) fn cleanup_terminal_projection(
+        &self,
+        id: TerminalId,
+    ) -> Result<TerminalSession, String> {
         let terminal = self
             .terminals
             .get(&id)
             .ok_or("The native console worker is unavailable")?;
-        if terminal.handle.is_completed() || !self.proof().is_complete() {
-            return Err(
-                "The native console worker completed or its current ownership is unavailable"
-                    .into(),
-            );
-        }
         let proof = self.proof();
+        if !proof.is_complete() {
+            return Err("The native console worker's current ownership is unavailable".into());
+        }
         let mut current = terminal.session.clone();
         current.continuity = TerminalContinuity::Live {
             host_session_id: proof.host_session_id.clone(),
@@ -3941,6 +4008,7 @@ impl HostState {
                 }
             };
         }
+        let mut confirmed = false;
         let (require_empty, expected_generation) = match operation {
             ShutdownOperation::Stop {
                 require_empty,
@@ -3972,6 +4040,7 @@ impl HostState {
                         current_count: count,
                     };
                 }
+                confirmed = true;
                 (false, Some(capability.inventory_generation))
             }
             ShutdownOperation::Preflight => return ShutdownOutcome::InvalidCapability,
@@ -3991,6 +4060,9 @@ impl HostState {
         }
         if retry {
             self.retry_failed_ordinary_exit_cleanup();
+        }
+        if confirmed && let Some(unfinished) = self.services.unfinished() {
+            unfinished.exit_confirmed();
         }
         self.begin_shutdown();
         ShutdownOutcome::Accepted {
@@ -4015,6 +4087,9 @@ impl HostState {
 
     fn begin_shutdown(&mut self) {
         self.lifecycle.set_shutting_down(true);
+        if let Some(unfinished) = self.services.unfinished() {
+            unfinished.exiting();
+        }
         self.claude_settings.clear();
         self.shutdown_signal.send_replace(());
         self.mail_posted.notify();
@@ -4172,10 +4247,18 @@ impl HostState {
         self.startup_custody.contains(&id)
     }
 
-    /// Why `id` is held by itself, when only its own restore failed.
+    /// Why the terminal `id` is held by itself, when only its own restore
+    /// failed.
     pub(super) fn original_hold(&self, id: TerminalId) -> Option<&str> {
         let reason = self.startup_custody.held.get(&id)?;
         self.needs_close(id).then_some(reason.as_str())
+    }
+
+    /// The hold on `id` alone, whether as a terminal or as an agent.
+    pub(super) fn hold_on(&self, id: TerminalId) -> Option<Hold<'_>> {
+        self.original_hold(id)
+            .map(|reason| Hold::Terminal { id, reason })
+            .or_else(|| self.held_agent(id).map(Hold::Agent))
     }
 
     /// Whether a held original still owes its Close: one that exited with its
@@ -4197,10 +4280,65 @@ impl HostState {
             .map(|(id, reason)| (*id, reason.as_str()))
     }
 
+    /// The agents held by themselves until their console reconnects.
+    pub(super) fn held_agents(&self) -> impl Iterator<Item = (TerminalId, &HeldAgent)> {
+        self.startup_custody
+            .agents
+            .iter()
+            .map(|(id, held)| (*id, held))
+    }
+
+    pub(super) fn held_agent(&self, id: TerminalId) -> Option<&HeldAgent> {
+        self.startup_custody.agents.get(&id)
+    }
+
+    /// The agent held under `id` whose console has yet to reconnect. One
+    /// attached to be closed no longer waits for it: it is recovered as any
+    /// unfinished close is.
+    pub(super) fn awaiting_console(&self, id: TerminalId) -> Option<&HeldAgent> {
+        self.held_agent(id)
+            .filter(|_| !self.chats.contains_key(&id))
+    }
+
     /// Holds one original whose own restore failed, and nothing else: what
     /// became of it is unknown, but every other restore is unaffected.
     pub(super) fn hold_original(&mut self, id: TerminalId, reason: String) {
         self.startup_custody.hold(id, reason);
+        self.held_by_itself();
+    }
+
+    /// Holds one agent whose console could not reconnect, and nothing else:
+    /// its provider and accepted work stay owned by its helper.
+    pub(super) fn hold_agent(&mut self, id: TerminalId, held: HeldAgent) {
+        self.startup_custody.hold_agent(id, held);
+        // Its console leaves the list until it reconnects.
+        self.inventory_changed();
+        self.held_by_itself();
+    }
+
+    /// The retained conversation `id` was adopted again or proved closed, so
+    /// nothing is left to hold for it or to explain.
+    pub(super) fn settle_native_adoption(&mut self, id: TerminalId) {
+        self.native_adoption_failures.clear(id);
+        if self.startup_custody.release_agent(id) {
+            self.inventory_changed();
+            crate::daemon::wake();
+            // One closed without being adopted again never joins `chats`, whose
+            // removal would forget what it was doing.
+            if !self.chats.contains_key(&id)
+                && let Some(unfinished) = self.services.unfinished()
+                && unfinished.removed(id)
+            {
+                self.watchers_state.notifications_changed();
+            }
+            // What was sent to it meanwhile is still queued.
+            if let Some(courier) = self.services.mailbox() {
+                courier.wake();
+            }
+        }
+    }
+
+    fn held_by_itself(&mut self) {
         if self.startup_state() == StartupState::Ready {
             self.recheck_history_readers();
         }

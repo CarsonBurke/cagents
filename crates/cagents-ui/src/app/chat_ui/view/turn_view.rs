@@ -1731,6 +1731,8 @@ impl Runtime {
                 key: queue_row_key("followup", &followup.id.to_le_bytes()),
                 timing: if sending {
                     QueueTiming::Leaving
+                } else if self.followups_wait_for_reader() {
+                    QueueTiming::Held
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
                 } else {

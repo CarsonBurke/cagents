@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "npm test && vite build && pagefind --site dist",
+    "build": "npm test && vite build && node scripts/docs-search-index.mjs",
     "test": "node --test",
     "preview": "vite preview",
     "og-images": "node scripts/og-images.mjs",

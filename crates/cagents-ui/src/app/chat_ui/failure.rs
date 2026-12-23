@@ -248,6 +248,8 @@ pub(super) struct Incident {
     pub child_scope: Option<String>,
     live_limit_children: std::collections::BTreeSet<String>,
     pub active_recovery: bool,
+    /// How many prompts in a row failed this way (see [`Exchanges`]).
+    pub attempts: usize,
 }
 
 impl Incident {
@@ -258,11 +260,175 @@ impl Incident {
             .iter()
             .any(|source| matches!(source, Source::Snapshot | Source::Local(_)))
     }
+
+    /// This failure as of its latest attempt, each of which is a reason to
+    /// read the account again.
+    fn occurrence(&self) -> (String, Option<String>) {
+        (format!("{}\0{}", self.key, self.attempts), None)
+    }
+
+    /// What happened, and that it has happened to each message sent since.
+    pub(super) fn headline(&self) -> String {
+        if self.attempts > 1 {
+            format!("{} · {} attempts", self.summary, self.attempts)
+        } else {
+            self.summary.clone()
+        }
+    }
+}
+
+/// What each prompt the reader typed came to, in order.
+///
+/// Sending a message again after it failed is one attempt more at the same
+/// thing. Attempts that failed the same way with nothing done in between
+/// share the first one's scope, so they read as one failure that still holds
+/// rather than as a copy for each. Any work, or a different failure, starts
+/// afresh. So does each refusal for a usage limit: whether a reset lifted one
+/// is told from the refusals that came after it.
+#[derive(Default)]
+struct Exchanges {
+    list: Vec<Exchange>,
+    /// Where a scope is in `list`.
+    places: HashMap<String, usize>,
+}
+
+struct Exchange {
+    /// The scope of its own prompt.
+    scope: String,
+    /// The place of the attempt whose scope its failures are kept under.
+    first: usize,
+    failures: std::collections::BTreeSet<String>,
+    /// What reported them.
+    sources: Vec<Source>,
+    /// Whether it can't be one attempt more at the same thing: the agent did
+    /// something for it, or it met a usage limit.
+    apart: bool,
+}
+
+impl Exchange {
+    fn fail(&mut self, meta: Metadata) {
+        self.apart |= meta.kind == Some(FailureKind::AccountLimit);
+        self.failures.insert(meta.identity);
+    }
+}
+
+impl Exchanges {
+    fn collect(runtime: &Runtime, contexts: &HashMap<&str, String>) -> Self {
+        let provider = runtime.session.launch.provider;
+        let mut exchanges = Self::default();
+        let mut failed = 0;
+        for item in &runtime.snapshot.items {
+            let Some(scope) = contexts.get(item.id.as_str()) else {
+                continue;
+            };
+            let place = match exchanges.places.get(scope) {
+                Some(place) => *place,
+                None => {
+                    exchanges.places.insert(scope.clone(), exchanges.list.len());
+                    exchanges.list.push(Exchange {
+                        scope: scope.clone(),
+                        first: exchanges.list.len(),
+                        failures: Default::default(),
+                        sources: Vec::new(),
+                        apart: false,
+                    });
+                    exchanges.list.len() - 1
+                }
+            };
+            let exchange = &mut exchanges.list[place];
+            if chat::failure::provider_error_text(provider, item).is_some() {
+                let source = Source::Item(item.id.clone());
+                if let Some(meta) = State::metadata_for_item(runtime, item, &source, scope) {
+                    failed += usize::from(exchange.failures.is_empty());
+                    exchange.fail(meta);
+                    exchange.sources.push(source);
+                }
+            } else if (item.role != chat::Role::User
+                || matches!(item.content, ItemContent::Delivery { .. }))
+                && turn::renders(&item.content)
+            {
+                exchange.apart = true;
+            }
+        }
+        let mut report = |scope: Option<&str>, text: &str, source: Option<Source>| {
+            let place = match scope {
+                Some(scope) => exchanges.places.get(scope).copied(),
+                None => exchanges.list.len().checked_sub(1),
+            };
+            if let Some(exchange) = place.map(|place| &mut exchanges.list[place])
+                && !runtime.expected_remote_close_error(text)
+                && let Some(meta) = State::metadata(provider, text, false, "")
+            {
+                failed += usize::from(exchange.failures.is_empty());
+                exchange.fail(meta);
+                exchange.sources.extend(source);
+            }
+        };
+        for (index, note) in runtime.failures.iter().enumerate() {
+            if let Some(message) = note.message.as_deref() {
+                let scope = contexts
+                    .get(message)
+                    .cloned()
+                    .unwrap_or_else(|| prompt_scope(provider, message));
+                report(Some(&scope), &note.text, Some(Source::Note(index)));
+            }
+        }
+        if !runtime.snapshot.has_later {
+            for error in [runtime.snapshot.error.as_deref(), runtime.own_error()]
+                .into_iter()
+                .flatten()
+            {
+                report(None, error, None);
+            }
+        }
+        if failed > 1 {
+            for place in 1..exchanges.list.len() {
+                let [previous, exchange] = &mut exchanges.list[place - 1..=place] else {
+                    unreachable!("a window of two")
+                };
+                if !previous.apart
+                    && !exchange.apart
+                    && !exchange.failures.is_empty()
+                    && previous.failures == exchange.failures
+                {
+                    exchange.first = previous.first;
+                }
+            }
+        }
+        exchanges
+    }
+
+    /// The scope failures in `scope` are kept under.
+    fn shared<'a>(&'a self, scope: &'a str) -> &'a str {
+        self.places
+            .get(scope)
+            .map_or(scope, |place| &self.list[self.list[*place].first].scope)
+    }
+
+    /// How many attempts `incident` gathered, and the item that reported the
+    /// latest, when there was more than one.
+    fn repeated(&self, incident: &Incident) -> Option<(usize, Option<String>)> {
+        let mut attempts = self.list.iter().filter(|exchange| {
+            exchange
+                .sources
+                .iter()
+                .any(|source| incident.sources.contains(source))
+        });
+        let count = attempts.clone().count();
+        let latest = attempts.next_back().filter(|_| count > 1)?;
+        let item = latest.sources.iter().find_map(|source| match source {
+            Source::Item(id) if incident.sources.contains(source) => Some(id.clone()),
+            _ => None,
+        });
+        Some((count, item))
+    }
 }
 
 #[derive(Clone)]
 struct Metadata {
     key: String,
+    /// The failure itself, whichever prompt it answered.
+    identity: String,
     summary: String,
     guidance: &'static str,
     kind: Option<FailureKind>,
@@ -598,6 +764,7 @@ impl State {
             };
         let meta = Metadata {
             key: diagnostic_key(&format!("{context}\0{key}")),
+            identity: key,
             summary,
             guidance,
             kind,
@@ -647,8 +814,13 @@ impl State {
             }
             // One failure reported twice, as an item and as its adapter's
             // report, reads as whichever says what it was: only the report
-            // may carry the code that does.
-            if incident.kind.is_none() && meta.kind.is_some() {
+            // may carry the code that does. Where both say, as of refused
+            // credentials, the code tells whose they were, and the latest
+            // attempt how the login stands.
+            let reported = incident.kind == meta.kind
+                && (meta.kind == Some(FailureKind::Authentication)
+                    || !matches!(incident.sources.last(), Some(Source::Item(_))));
+            if meta.kind.is_some() && (incident.kind.is_none() || reported) {
                 incident.summary = meta.summary;
                 incident.guidance = meta.guidance;
                 incident.kind = meta.kind;
@@ -675,6 +847,7 @@ impl State {
                 child_scope: None,
                 live_limit_children: Default::default(),
                 active_recovery: false,
+                attempts: 1,
             });
         }
     }
@@ -687,9 +860,12 @@ impl State {
     ) -> Option<Metadata> {
         if let Some((previous, old_context, meta)) = runtime.failure_ui.item_metadata.get(source)
             && Arc::ptr_eq(previous, item)
-            && old_context == context
         {
-            return Some(meta.clone());
+            let mut meta = meta.clone();
+            if old_context != context {
+                meta.key = diagnostic_key(&format!("{context}\0{}", meta.identity));
+            }
+            return Some(meta);
         }
         Self::metadata(
             runtime.session.launch.provider,
@@ -787,8 +963,21 @@ impl State {
                     Some(FailureKind::Authentication | FailureKind::NoAllowance)
                 ) && incident.current()
             })
-            .map(|incident| (incident.key.clone(), None))
+            .map(Incident::occurrence)
             .collect::<Vec<_>>();
+        (!episode.is_empty()).then_some(episode)
+    }
+
+    /// The current failure signing in again would mend.
+    fn active_sign_in(&self) -> Option<LimitEpisode> {
+        let episode: LimitEpisode = self
+            .incidents
+            .iter()
+            .filter(|incident| {
+                incident.kind == Some(FailureKind::Authentication) && incident.current()
+            })
+            .map(Incident::occurrence)
+            .collect();
         (!episode.is_empty()).then_some(episode)
     }
 
@@ -815,6 +1004,7 @@ impl State {
         let mut contexts = HashMap::new();
         let mut context = String::new();
         let mut user_carriers = HashMap::new();
+        let mut exchanges = Exchanges::default();
         // Ordinary streamed text needs no prompt scopes. Build the carrier
         // index only when a source could use it, but still reconcile the
         // previous incidents below so their disappearance updates the view.
@@ -846,6 +1036,13 @@ impl State {
                     }
                 }
                 contexts.insert(item.id.as_str(), context.clone());
+            }
+            exchanges = Exchanges::collect(runtime, &contexts);
+            for scope in contexts.values_mut().chain([&mut context]) {
+                let shared = exchanges.shared(scope);
+                if shared != scope {
+                    *scope = shared.to_owned();
+                }
             }
             let causes = Self::carrier_causes(
                 runtime,
@@ -1029,10 +1226,10 @@ impl State {
             .failures
             .iter()
             .map(|note| match note.message.as_deref() {
-                Some(id) => contexts
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| prompt_scope(provider, id)),
+                Some(id) => contexts.get(id).cloned().unwrap_or_else(|| {
+                    let scope = prompt_scope(provider, id);
+                    exchanges.shared(&scope).to_owned()
+                }),
                 None => String::new(),
             })
             .collect();
@@ -1105,6 +1302,11 @@ impl State {
         }
         let recovering = runtime.auth_error().is_some();
         for incident in &mut state.incidents {
+            // Drawn where the latest attempt failed.
+            if let Some((attempts, first_item)) = exchanges.repeated(incident) {
+                incident.attempts = attempts;
+                incident.first_item = first_item;
+            }
             incident.live_limit_children =
                 live_child_limits.remove(&incident.key).unwrap_or_default();
             incident.active_recovery = recovering
@@ -1296,6 +1498,7 @@ impl State {
                 &incident.active_recovery,
                 &incident.child_scope,
                 &incident.live_limit_children,
+                &incident.attempts,
             )
                 .hash(&mut hash);
             for source in &incident.sources {
@@ -1503,15 +1706,24 @@ impl Runtime {
     }
 
     /// Asks for the account to be read again when the conversation newly
-    /// reports something the account's chip should show: a usage limit, or
-    /// for an ACP provider, a sign-in it needs or an allowance it lacks.
+    /// reports something the account's chip should show: a usage limit, a
+    /// sign-in it needs or, for an ACP provider, an allowance it lacks.
     pub(super) fn observe_visible_limit(&mut self) {
         if !self.visible.load(Ordering::Relaxed) {
             return;
         }
         let provider = self.session.launch.provider;
         let episode = if matches!(provider, Provider::Claude | Provider::Codex) {
-            self.failure_ui.active_limit_episode()
+            // A failed sign-in is read again too: the account's row says so,
+            // and the conversation recovers by itself if it already works.
+            let episode: LimitEpisode = self
+                .failure_ui
+                .active_limit_episode()
+                .into_iter()
+                .chain(self.auth_error().and(self.failure_ui.active_sign_in()))
+                .flatten()
+                .collect();
+            (!episode.is_empty()).then_some(episode)
         } else if provider.speaks_acp() {
             let attention = self.failure_ui.active_account_attention();
             // Antigravity's chip reads its quota too, which a reached limit
@@ -1781,7 +1993,7 @@ impl Runtime {
                 .map_or("usage", |(label, _)| label);
             format!("Earlier {label} limit · cleared")
         } else {
-            incident.summary.clone()
+            incident.headline()
         };
         let current_local_error = incident.sources.iter().any(|source| {
             matches!(source, Source::Local(text) if Some(text.as_ref()) == self.error.as_deref())
@@ -1809,33 +2021,26 @@ impl Runtime {
                 false,
             );
         }
-        let mut rows = vec![
-            widget::row::with_children(vec![
-                heading_mark(
-                    incident.kind,
-                    incident.current() && !cleared,
-                    blocked_start.is_some(),
-                )
-                .view(),
-                design::transcript(if let Some(reopen) = blocked_start {
-                    if self.is_draft() {
-                        reopen.draft_headline()
-                    } else {
-                        reopen.headline()
-                    }
-                    .to_owned()
-                } else {
-                    summary
-                })
-                .width(Length::Fill)
-                .into(),
-            ])
-            .spacing(space::S)
-            .align_y(Alignment::Start)
-            .into(),
-        ];
+        let mark = heading_mark(
+            incident.kind,
+            incident.current() && !cleared,
+            blocked_start.is_some(),
+        )
+        .view();
+        let heading = if let Some(reopen) = blocked_start {
+            if self.is_draft() {
+                reopen.draft_headline()
+            } else {
+                reopen.headline()
+            }
+            .to_owned()
+        } else {
+            summary
+        };
+        let mut body = Vec::new();
+        let mut controls = Vec::new();
         if let Some(reason) = incident.reason.as_ref().filter(|_| blocked_start.is_none()) {
-            rows.push(design::caption(reason.clone()).width(Length::Fill).into());
+            body.push(card_text(reason.clone()));
         }
         if !cleared && blocked_start.is_none() {
             let guidance = reset_controls.as_ref().map_or_else(
@@ -1843,11 +2048,11 @@ impl Runtime {
                 |controls| controls.limit_guidance(&incident.summary, incident.guidance),
             );
             if !guidance.is_empty() {
-                rows.push(design::caption(guidance).width(Length::Fill).into());
+                body.push(card_text(guidance));
             }
         }
         if incident.kind == Some(FailureKind::NoAllowance) && blocked_start.is_none() {
-            rows.push(
+            controls.push(
                 crate::ui_controls::button::secondary("Open accounts")
                     .on_press(Message::AccountUi(crate::app::account_ui::Action::OpenPane))
                     .into(),
@@ -1858,30 +2063,63 @@ impl Runtime {
                 .as_ref()
                 .and_then(|controls| controls.for_limit(&incident.summary))
         {
-            rows.push(
+            body.push(
                 controls
                     .on_surface(format!("chat/{}/{}", self.target.card, incident.key))
                     .view(),
             );
         }
-        if !incident.explained {
-            rows.push(self.failure_diagnostics(incident, design::sunken));
-        }
-        let card = widget::container(
-            widget::column::with_children(rows)
-                .spacing(space::S)
-                .width(Length::Fill),
+        (
+            self.failure_card(
+                mark,
+                heading,
+                body,
+                controls,
+                (!incident.explained).then_some(incident),
+            ),
+            true,
         )
-        .class(design::surface(
-            Some(design::sunken),
-            [design::RADIUS_M; 4],
-            false,
-        ))
-        .padding([space::S, space::M])
-        .width(Length::Fill)
-        .max_width(design::READABLE_MEASURE)
-        .into();
-        (card, true)
+    }
+
+    /// The one card for a failure that needs the reader: what happened beside
+    /// its `mark`, then `body`, what is kept and what to do, then a row with
+    /// the card's own `controls`, the main one first, and the Details of
+    /// `incident`, which open beneath it.
+    pub(super) fn failure_card(
+        &self,
+        mark: Element<'static, Message>,
+        heading: String,
+        body: Vec<Element<'static, Message>>,
+        mut controls: Vec<Element<'static, Message>>,
+        incident: Option<&Incident>,
+    ) -> Element<'static, Message> {
+        let mut rows = vec![
+            widget::row::with_children(vec![
+                mark,
+                design::transcript(heading).width(Length::Fill).into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Start)
+            .into(),
+        ];
+        rows.extend(body);
+        controls.extend(incident.map(|incident| self.diagnostics_toggle(incident)));
+        if !controls.is_empty() {
+            let controls: Element<'static, Message> = widget::flex_row(controls)
+                .spacing(step::GAP_S as u16)
+                .into();
+            rows.push(match incident {
+                Some(incident) => crate::interaction::keyed_list_rows(vec![(
+                    self.failure_controls_owner(incident),
+                    controls,
+                )]),
+                None => controls,
+            });
+        }
+        rows.extend(
+            incident.and_then(|incident| self.opened_diagnostics(incident, design::sunken)),
+        );
+        notice_card(rows)
     }
 
     fn timeline_notice_mark(&self, incident: &Incident, cleared: bool) -> HeadingMark {
@@ -2063,6 +2301,7 @@ impl Runtime {
     /// An incident's Copy details action, with what its last copy said.
     fn details_copy(&self, incident: &Incident) -> Element<'static, Message> {
         let copy = crate::ui_controls::button::quiet("Copy details")
+            .outdent()
             .name(format!(
                 "Copy original diagnostics for {}",
                 incident.summary
@@ -2135,42 +2374,69 @@ impl Runtime {
         Some(rows)
     }
 
-    /// An incident's disclosure, copy action and, when expanded, its
-    /// diagnostic preview. `surface` is the fill it is drawn on, which the
-    /// scrolling preview fades into.
-    pub(super) fn failure_diagnostics(
-        &self,
-        incident: &Incident,
-        surface: fn(&cosmic::Theme) -> iced::Color,
-    ) -> Element<'static, Message> {
-        let target = self.target;
+    /// A button that opens and closes an incident's
+    /// [`Self::opened_diagnostics`], for a card with a row of its own.
+    pub(super) fn diagnostics_toggle(&self, incident: &Incident) -> Element<'static, Message> {
         let open = self.failure_ui.expanded.contains(&incident.key);
-        let mut rows = Vec::new();
-        // The notice's heading already marks the failure; a second failure
-        // glyph here would read as another problem.
-        rows.push(disclosure::row(
-            if open { "Hide details" } else { "Details" }.to_owned(),
-            format!(
+        crate::ui_controls::button::quiet(if open { "Hide details" } else { "Details" })
+            .name(format!(
                 "{} technical details for {}",
                 if open { "Hide" } else { "Show" },
                 incident.summary
-            ),
-            Icon::Info,
-            None,
-            None,
-            Some(open),
-            Some(Action::ToggleFailure(target, incident.key.clone())),
-        ));
-        rows.push(self.details_copy(incident));
-        if open && let Some(preview) = self.diagnostic_preview(incident, surface) {
-            rows.extend(preview);
+            ))
+            .keep_room_for(["Details", "Hide details"])
+            .on_press(action(Action::ToggleFailure(
+                self.target,
+                incident.key.clone(),
+            )))
+            .into()
+    }
+
+    /// An incident's diagnostic preview and copy action, once opened.
+    pub(super) fn opened_diagnostics(
+        &self,
+        incident: &Incident,
+        surface: fn(&cosmic::Theme) -> iced::Color,
+    ) -> Option<Element<'static, Message>> {
+        if !self.failure_ui.expanded.contains(&incident.key) {
+            return None;
         }
+        let mut rows = self
+            .diagnostic_preview(incident, surface)
+            .unwrap_or_default();
+        rows.push(self.details_copy(incident));
         let body: Element<'static, Message> = widget::column::with_children(rows)
             .spacing(space::S)
             .width(Length::Fill)
             .into();
-        crate::interaction::keyed_list_rows(vec![(self.failure_controls_owner(incident), body)])
+        Some(crate::interaction::keyed_list_rows(vec![(
+            self.failure_controls_owner(incident),
+            body,
+        )]))
     }
+}
+
+/// A line of a [`Runtime::failure_card`]'s body.
+pub(super) fn card_text(text: String) -> Element<'static, Message> {
+    design::caption(text).width(Length::Fill).into()
+}
+
+/// A notice set apart from the timeline, holding `rows`.
+pub(super) fn notice_card(rows: Vec<Element<'static, Message>>) -> Element<'static, Message> {
+    widget::container(
+        widget::column::with_children(rows)
+            .spacing(space::S)
+            .width(Length::Fill),
+    )
+    .class(design::surface(
+        Some(design::sunken),
+        [design::RADIUS_M; 4],
+        false,
+    ))
+    .padding([space::S, space::M])
+    .width(Length::Fill)
+    .max_width(design::READABLE_MEASURE)
+    .into()
 }
 
 /// What a notice drawn as a line of the timeline speaks for.

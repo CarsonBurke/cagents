@@ -2005,6 +2005,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         cache: None,
         context: None,
         request: None,
+        background: None,
     };
     let members = [member];
     assert!(member_of(&members, AgentId::new()).is_none());

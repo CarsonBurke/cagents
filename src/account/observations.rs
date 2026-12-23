@@ -71,6 +71,29 @@ impl CatalogObservation {
             && !other.probed
             && other.observed_at.saturating_sub(self.observed_at) < PROBED_HOLDS
     }
+
+    /// Whether the account this list was read from offers `model`, as far as
+    /// the list can tell at `now`: only a probe's list, renewed as recently
+    /// as a working probe would have, says anything about an account.
+    pub fn offers(&self, model: &str, now: u64) -> Option<bool> {
+        (self.probed
+            && !self.models.is_empty()
+            && now.saturating_sub(self.observed_at) < PROBED_HOLDS)
+            .then(|| self.models.iter().any(|listed| listed.id == model))
+    }
+}
+
+/// Whether each account is passed over for a conversation on a chosen model,
+/// from what [`CatalogObservation::offers`] says of each: one known not to
+/// offer the model is, where another is known to. A model nobody lists can
+/// still run, such as one named by its full identifier, so then no list
+/// decides.
+pub fn passed_over(offers: &[Option<bool>]) -> Vec<bool> {
+    let offered = offers.contains(&Some(true));
+    offers
+        .iter()
+        .map(|offers| offered && *offers == Some(false))
+        .collect()
 }
 
 impl From<Catalog> for CatalogObservation {

@@ -43,9 +43,15 @@ pub use list_navigation::{
     track_scroll_y_changes_with_user_scroll,
 };
 mod reveal_focus;
-pub use reveal_focus::{focus_group, reveal_focus};
+pub(crate) use reveal_focus::revealing_focused;
+pub use reveal_focus::{focus_group, holds_place, reveal_focus, reveal_focused};
+mod row_focus;
+pub use row_focus::retain_row_focus;
+pub(crate) use row_focus::{RowKind, RowMark, focus_row};
 mod focus_fallback;
 pub use focus_fallback::{Watch, focus_fallbacks, region_focus_fallback};
+mod attended;
+pub use attended::{Announcement, attended};
 mod focus_report;
 pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
@@ -167,7 +173,22 @@ pub fn unclaimed_key<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::UnclaimedKey,
+        kind: Kind::UnclaimedKey { focused: false },
+        tip: None,
+        on_focused_key: Some(Box::new(on_key)),
+    }
+    .into()
+}
+
+/// As [`unclaimed_key`], but only while a control inside `content` has the
+/// keyboard: for a surface that shares the window with others being typed in.
+pub fn focused_unclaimed_key<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    on_key: impl Fn(&cosmic::iced::keyboard::Event) -> Option<Message> + 'a,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::UnclaimedKey { focused: true },
         tip: None,
         on_focused_key: Some(Box::new(on_key)),
     }
@@ -318,7 +339,6 @@ struct MoveListFocus {
     target: usize,
     index: usize,
     active: Option<usize>,
-    bounds: Rectangle,
     /// When the key moved focus to another row, if it did. The list takes
     /// the key, so the tooltips in it are told: they never see it, and the
     /// row it reached would not count the focus as a key's.
@@ -351,29 +371,6 @@ impl Operation for MoveListFocus {
             } else {
                 state.unfocus();
             }
-        }
-    }
-    fn scrollable(
-        &mut self,
-        _id: Option<&Id>,
-        bounds: Rectangle,
-        content: Rectangle,
-        _translation: Vector,
-        state: &mut dyn operation::Scrollable,
-    ) {
-        let delta = if self.bounds.y < bounds.y {
-            self.bounds.y - bounds.y
-        } else if self.bounds.y + self.bounds.height > bounds.y + bounds.height {
-            self.bounds.y + self.bounds.height - bounds.y - bounds.height
-        } else {
-            0.0
-        };
-        if delta != 0.0 {
-            state.scroll_by(
-                operation::scrollable::AbsoluteOffset { x: 0.0, y: delta },
-                bounds,
-                content,
-            );
         }
     }
 }
@@ -2667,7 +2664,10 @@ enum Kind {
         radio: bool,
     },
     KeyboardModal,
-    UnclaimedKey,
+    /// Answers only while a control inside has the keyboard if `focused`.
+    UnclaimedKey {
+        focused: bool,
+    },
     /// Keeps focus among its controls; a `form` only for Tab: see
     /// [`form_focus_scope`].
     FocusScope {
@@ -3199,7 +3199,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::A11yTarget => tree::Tag::of::<A11yTargetTag>(),
             Kind::KeyboardList(_) => tree::Tag::of::<KeyboardListTag>(),
             Kind::FocusedKey => tree::Tag::of::<FocusedKeyTag>(),
-            Kind::UnclaimedKey => tree::Tag::of::<UnclaimedKeyTag>(),
+            Kind::UnclaimedKey { .. } => tree::Tag::of::<UnclaimedKeyTag>(),
             Kind::ListRow | Kind::ListEntry => tree::Tag::of::<ListRowTag>(),
             Kind::TabHistory(_) => tree::Tag::of::<TabHistoryTag>(),
             Kind::Hover => tree::Tag::of::<HoverTag>(),
@@ -3422,7 +3422,6 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     target,
                     index: 0,
                     active: None,
-                    bounds: focus.rows[target],
                     keyed: (target != current).then(Instant::now),
                 };
                 self.content.as_widget_mut().operate(
@@ -3431,6 +3430,14 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     renderer,
                     &mut movement,
                 );
+                if reveal_focus::reveal_focused_in(
+                    &mut self.content,
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                ) {
+                    shell.invalidate_layout();
+                }
                 shell.capture_event();
                 shell.request_redraw();
                 return;
@@ -3669,7 +3676,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             }
             return;
         }
-        if matches!(self.kind, Kind::UnclaimedKey)
+        if let Kind::UnclaimedKey { focused } = self.kind
             && !shell.is_event_captured()
             && let Event::Keyboard(event) = event
             && let Some(message) = self
@@ -3677,9 +3684,20 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 .as_ref()
                 .and_then(|on_key| on_key(event))
         {
-            shell.publish(message);
-            shell.capture_event();
-            return;
+            let mut focus = ChildFocus::default();
+            if focused {
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    &mut focus,
+                );
+            }
+            if !focused || focus.0 {
+                shell.publish(message);
+                shell.capture_event();
+                return;
+            }
         }
         // A popover overlay sees Tab before the window. Leave the opener
         // available unless the overlay claims the key or already has focus.
@@ -3728,6 +3746,14 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     renderer,
                     &mut FocusStop { target, index: 0 },
                 );
+                if reveal_focus::reveal_focused_in(
+                    &mut self.content,
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                ) {
+                    shell.invalidate_layout();
+                }
                 shell.request_redraw();
                 shell.capture_event();
             }

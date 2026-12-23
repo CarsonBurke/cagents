@@ -1001,10 +1001,7 @@ impl Actor {
                 &command,
                 ActorCommand::Provider {
                     run: None,
-                    command: Command::Prompt {
-                        mode: super::super::PromptMode::Send,
-                        ..
-                    },
+                    command: Command::Prompt { .. },
                     ..
                 }
             );
@@ -1019,6 +1016,14 @@ impl Actor {
             );
             let interrupted_run = match &command {
                 ActorCommand::Interrupt { run, .. } => *run,
+                _ => None,
+            };
+            let owner_interrupt = match command {
+                ActorCommand::Interrupt {
+                    by_owner: true,
+                    including_subagents,
+                    ..
+                } => Some(including_subagents),
                 _ => None,
             };
             // A steer the agent refuses, such as one that reaches a turn
@@ -1273,6 +1278,7 @@ impl Actor {
                         ActorCommand::Interrupt {
                             run,
                             including_subagents,
+                            by_owner: _,
                         } => {
                             if run.is_some_and(|run| self.execution.active() != Some(run)) {
                                 let _ = refuse(RUN_NO_LONGER_ACTIVE.into());
@@ -1458,6 +1464,8 @@ impl Actor {
             let was_selecting_first_model = self.adapter.first_model_pending();
             let prepared = if scoped_interrupt {
                 self.adapter.interrupt_interactive_turn()
+            } else if let Some(subagents) = owner_interrupt {
+                self.adapter.interrupt_by_owner(interrupted_run, subagents)
             } else if let Some(run) = interrupted_run {
                 self.adapter.interrupt_run(run)
             } else if reader_interrupt {
@@ -1536,9 +1544,13 @@ impl Actor {
                     {
                         self.first_model_reply = Some(reply);
                     } else if let Some(request) = prompt_request.filter(|_| result.is_ok()) {
-                        // A session change can retire the previous request
-                        // without certifying its outcome.
-                        drop(self.prompt_reply.replace((request, reply)));
+                        // A provider need not answer every request, such as
+                        // one a session change retired. The oldest goes
+                        // first, its outcome unknown.
+                        if self.prompt_replies.len() == MAX_PROMPT_REPLIES {
+                            self.prompt_replies.pop_front();
+                        }
+                        self.prompt_replies.push_back((request, reply));
                     } else if result.is_ok()
                         && courier_steer
                         && self.adapter.courier_steer_pending()
@@ -2586,9 +2598,11 @@ impl Actor {
         }
         if let Some(PromptAcknowledgement::Settled { request, result }) =
             step.prompt_acknowledgement
-            && let Some((_, reply)) = self
-                .prompt_reply
-                .take_if(|(pending, _)| *pending == request)
+            && let Some(index) = self
+                .prompt_replies
+                .iter()
+                .position(|(pending, _)| *pending == request)
+            && let Some((_, reply)) = self.prompt_replies.remove(index)
         {
             let _ = reply.send(result.map_err(Rejection::Refused));
         }
@@ -2942,7 +2956,8 @@ impl Actor {
             self.dirty = true;
         }
         let activity = state.activity();
-        let unknown = (activity == ActivityState::Idle
+        let background = state.background();
+        let unknown = (state.has_finished()
             && state.turn_outcome == Some(crate::notifications::Kind::Interrupted))
         .then_some(
             state
@@ -2988,6 +3003,11 @@ impl Actor {
             self.published_schedule = state.schedule.clone();
             state.schedule.outline()
         });
+        let commands = (state.background_commands != self.published_commands).then(|| {
+            self.published_commands
+                .clone_from(&state.background_commands);
+            state.background_commands.clone()
+        });
         drop(state);
         self.adapter.maintain_turn_outcome(unknown);
         let baselined = std::mem::replace(&mut self.attention_baselined, true);
@@ -3004,10 +3024,12 @@ impl Actor {
                 kind: crate::notifications::Kind::Waiting,
             });
         }
-        if activity_changed {
+        if activity_changed || background != self.background {
+            self.background.clone_from(&background);
             (self.notify)(Update::Activity {
                 state: activity,
                 generation,
+                background,
             });
         }
         if let Some(schedule) = schedule {
@@ -3015,6 +3037,9 @@ impl Actor {
                 generation,
                 schedule,
             });
+        }
+        if let Some(commands) = commands {
+            (self.notify)(Update::BackgroundCommands(commands));
         }
         if became_ready {
             (self.notify)(Update::Ready);

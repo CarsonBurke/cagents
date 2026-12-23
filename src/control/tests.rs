@@ -1818,6 +1818,7 @@ fn closing_a_chat_survives_its_own_notifications_but_no_one_elses() {
             chat_id,
             state,
             generation: 1,
+            background: None,
         };
         let _: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
         write_frame(
@@ -2657,7 +2658,7 @@ fn terminal_snapshot_shares_one_deadline_from_attachment_through_detach() {
                 assert_eq!(
                     error.to_string(),
                     format!(
-                        "timed out {expected_phase} within the 1 s total budget for a terminal snapshot. Retrying may help."
+                        "This terminal couldn't be read within 1 s. Try again. (timed out {expected_phase})"
                     )
                 );
             }

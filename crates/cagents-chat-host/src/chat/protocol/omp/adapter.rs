@@ -376,7 +376,7 @@ impl Adapter for Omp {
         match text(&frame, "type") {
             "ready" => {
                 let mut request = self.request("negotiate_protocol");
-                request["protocolVersion"] = 2.into();
+                request["protocolVersion"] = omp_rpc::PROTOCOL_VERSION.into();
                 step.writes.push(request);
             }
             "response" => {
@@ -886,39 +886,9 @@ impl Adapter for Omp {
                         }
                     }
                     "get_available_models" => {
-                        let models = data["models"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|model| {
-                                Some(Model {
-                                    id: model_id(model)?,
-                                    label: model["name"]
-                                        .as_str()
-                                        .unwrap_or_else(|| text(model, "id"))
-                                        .into(),
-                                    reasoning: if model["reasoning"].as_bool() == Some(true) {
-                                        ["off", "auto"]
-                                            .into_iter()
-                                            .map(str::to_owned)
-                                            .chain(
-                                                model["thinking"]["efforts"]
-                                                    .as_array()
-                                                    .into_iter()
-                                                    .flatten()
-                                                    .filter_map(Value::as_str)
-                                                    .map(str::to_owned),
-                                            )
-                                            .collect()
-                                    } else {
-                                        Vec::new()
-                                    },
-                                })
-                            })
-                            .collect();
                         step.events.push(Event::Models {
                             acp_reasoning_observed: None,
-                            models,
+                            models: omp_rpc::models(data),
                             selected: None,
                             reasoning: None,
                         });

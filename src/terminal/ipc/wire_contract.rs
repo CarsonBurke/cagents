@@ -4,17 +4,17 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 use super::{
     ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, AUTOMATION_MERGES,
-    AUTOMATION_STEWARD, AUTOMATION_TRIGGERS, BROWSER_AGENTS, CHANNEL_CHECKOUT, CHOICES_ONLY,
-    COMPACTION_STATUS, CONVERSATION_ISSUES, CONVERSATION_PULL_REQUEST_FILES, CONVERSATION_TAKING,
-    DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, FILE_OPENS, HISTORY_EXTENTS, IMAGE_REFUSAL,
-    IMAGE_STEERS, INTERNAL_CHANNELS, KEPT_SCHEDULES, MERGED_WORKTREE_NOTICES, NOT_RESUMED_NOTICES,
-    OWNED_SCHEDULES, PATCH_LINE_ORIGIN, PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS,
-    PLAN_TURN, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS,
-    QUEUE_WITH_AGENT, READER_STEERS, READER_STOP_ATTRIBUTION, REQUEST_SUBJECTS, RESUMED_PANE_MOVES,
-    SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_COPY_ERRORS, TERMINAL_HOOKS,
-    TERMINAL_LINEAGE_PROTOCOL, TERMINAL_MINIMUM_CONTRAST, TERMINAL_SCHEDULED_RUNS,
-    UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
-    WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON,
+    AUTOMATION_STEWARD, AUTOMATION_TRIGGERS, BACKGROUND_WORK, BROWSER_AGENTS, CHANNEL_CHECKOUT,
+    CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES, CONVERSATION_PULL_REQUEST_FILES,
+    CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, FILE_OPENS, HISTORY_EXTENTS,
+    IMAGE_REFUSAL, IMAGE_STEERS, INTERNAL_CHANNELS, KEPT_SCHEDULES, MERGED_WORKTREE_NOTICES,
+    NOT_RESUMED_NOTICES, OWNED_SCHEDULES, PATCH_LINE_ORIGIN, PATCH_TOO_LARGE,
+    PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_TURN, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING,
+    PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, READER_STEERS, READER_STOP_ATTRIBUTION,
+    REQUEST_SUBJECTS, RESUMED_PANE_MOVES, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
+    TERMINAL_COPY_ERRORS, TERMINAL_HOOKS, TERMINAL_LINEAGE_PROTOCOL, TERMINAL_MINIMUM_CONTRAST,
+    TERMINAL_SCHEDULED_RUNS, UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS,
+    WAITING_TOOL_STATUS, WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON,
     failure::{
         ACCOUNT_SWITCH_SOURCE_CLOSED, MANAGED_ACCOUNT_REMOVED, TERMINAL_HANDOFF_SOURCE_CLOSED,
         TYPED_REFUSALS,
@@ -143,6 +143,22 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         "cagents::chat::ItemContent::Image",
         &["steered"],
         IMAGE_STEERS,
+    ),
+    (
+        "cagents::chat::Snapshot",
+        &["left_running"],
+        BACKGROUND_WORK,
+    ),
+    (
+        "cagents::agent_execution::directory::Member",
+        &["background"],
+        BACKGROUND_WORK,
+    ),
+    ("cagents::work::Session", &["background"], BACKGROUND_WORK),
+    (
+        "cagents::terminal::ipc::ServerMessage::chat_activity",
+        &["background"],
+        BACKGROUND_WORK,
     ),
     (
         "cagents::chat::Capabilities",
@@ -379,6 +395,22 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
         IMAGE_STEERS,
     ),
     (
+        "cagents::chat::Snapshot",
+        &["left_running"],
+        BACKGROUND_WORK,
+    ),
+    (
+        "cagents::agent_execution::directory::Member",
+        &["background"],
+        BACKGROUND_WORK,
+    ),
+    ("cagents::work::Session", &["background"], BACKGROUND_WORK),
+    (
+        "cagents::terminal::ipc::ServerMessage::chat_activity",
+        &["background"],
+        BACKGROUND_WORK,
+    ),
+    (
         "cagents::chat::Capabilities",
         &["send_queued_now"],
         SEND_QUEUED_NOW,
@@ -480,6 +512,21 @@ const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
     ("cagents::agent::ActivityState", "Question", WAIT_KINDS),
     ("cagents::chat::RequestKind", "Plan", PLAN_REQUESTS),
     ("cagents::agent::ActivityState", "Plan", PLAN_WAITS),
+    (
+        "cagents::agent::ActivityState",
+        "Background",
+        BACKGROUND_WORK,
+    ),
+    (
+        "cagents::agent::ActivityState",
+        "LeftRunning",
+        BACKGROUND_WORK,
+    ),
+    (
+        "cagents::agent::ActivityState",
+        "Scheduled",
+        BACKGROUND_WORK,
+    ),
     ("cagents::notifications::RequestType", "Plan", PLAN_WAITS),
     (
         "cagents::terminal::ipc::ProtocolErrorCode",

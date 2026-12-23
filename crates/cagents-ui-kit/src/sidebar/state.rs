@@ -185,16 +185,13 @@ impl SidebarState {
         } else if !self.nav.list_hold.is_held() && !model.projects.is_empty() {
             // A list still loading holds nothing worth keeping; the pointer's
             // next move over the loaded list takes the hold.
-            self.held_decision_bar = Some(HeldDecisionBar {
-                shown: self.decisions.pending > 0 || self.decisions.needs_refresh > 0,
-                has_caption: self.decisions.needs_refresh > 0,
-            });
+            self.held_decision_bar = Some(self.decisions.bar());
             let hold = ListHold::capture(model, self, compact);
             self.nav.list_hold.take(hold);
         }
     }
 
-    /// Grows the hold with the In progress rows that arrived since it was
+    /// Grows the hold with the Working rows that arrived since it was
     /// taken, in the order they arrived, so each keeps its slot as later
     /// ones come and go. The application runs this at the tail of every
     /// update.
@@ -244,7 +241,8 @@ impl SidebarState {
         model: &'a SidebarModel,
         compact: bool,
     ) -> impl Iterator<Item = InProgressRow<'a>> {
-        (!self.nav.in_progress_collapsed)
+        self.nav
+            .in_progress_open
             .then(|| in_progress_rows(&model.projects, &self.nav, compact))
             .into_iter()
             .flatten()
@@ -268,7 +266,7 @@ impl SidebarState {
                 .iter()
                 .map(|(scope, paths)| (*scope, paths.iter().cloned().collect()))
                 .collect(),
-            in_progress_collapsed: self.nav.in_progress_collapsed,
+            in_progress_open: self.nav.in_progress_open,
             filter: self.nav.filter,
             toggled_sections: self.toggled_sections.clone(),
             panel_open: self.panel_open,
@@ -310,7 +308,7 @@ impl SidebarState {
             nav.collapsed_projects = view.collapsed_projects;
             nav.expanded_worktree_groups = view.expanded_worktree_groups;
             nav.selection = view.selection;
-            nav.in_progress_collapsed = view.in_progress_collapsed;
+            nav.in_progress_open = view.in_progress_open;
         }
         self.toggled_sections = view.toggled_sections;
         self.panel_open = view.panel_open;
@@ -410,12 +408,14 @@ impl SidebarState {
             return;
         }
         let row = self.listed_attention_card(card);
+        // News alone lists no row, so reading it leaves none behind.
+        let listed = self.card_attention(card).needs_attention();
         let mut removed_unread = false;
         self.change_attention(card, |state| {
             removed_unread = state.agent_updates.remove(&card).is_some();
             state.update_concerns.remove(&card);
         });
-        if removed_unread && self.nav.filter == SidebarFilter::Attention {
+        if removed_unread && listed && self.nav.filter == SidebarFilter::Attention {
             self.nav
                 .retain_attention_rows(row, placement, Listing::Read);
         }
@@ -438,6 +438,17 @@ impl SidebarState {
                 self.nav
                     .retain_attention_rows(row, placement, Listing::Handled);
             }
+        }
+    }
+
+    /// Call before recording that `card`'s failure was dealt with: tried
+    /// again, carried on, or marked as done, here or elsewhere. As with an
+    /// answered wait, the Attention filter keeps its rows listed, dimmed.
+    pub fn settle_failed_agent(&mut self, card: CardId, placement: &AttentionPlacement<'_>) {
+        if self.failures.contains_key(&card) && self.nav.filter == SidebarFilter::Attention {
+            let row = self.listed_attention_card(card);
+            self.nav
+                .retain_attention_rows(row, placement, Listing::Handled);
         }
     }
 
@@ -517,18 +528,21 @@ impl SidebarState {
     pub fn forget_card_attention(&mut self, card: CardId) {
         if self.agent_updates.contains_key(&card)
             || self.update_concerns.contains_key(&card)
+            || self.failures.contains_key(&card)
             || self.approval_requests.contains(&card)
             || self.agent_activity.contains_key(&card)
         {
             self.change_attention(card, |state| {
                 state.agent_updates.remove(&card);
                 state.update_concerns.remove(&card);
+                state.failures.remove(&card);
                 state.approval_requests.remove(&card);
                 state.agent_activity.remove(&card);
             });
         }
+        self.card_backgrounds.remove(&card);
         if self.card_schedules.remove(&card).is_some() {
-            self.schedules_revision += 1;
+            self.resting_revision += 1;
         }
     }
 
@@ -704,6 +718,7 @@ impl SidebarState {
             self.has_card_update(card),
             self.update_concerns.get(&card).copied(),
         )
+        .failing(self.failures.get(&card).copied())
         .limited(activity.is_some_and(|entry| entry.limited))
         .requesting(self.approval_requests.contains(&card))
     }
@@ -713,6 +728,56 @@ impl SidebarState {
             .get(&card)
             .and_then(|entry| entry.owner)
             .or_else(|| self.agent_updates.get(&card).copied().flatten())
+    }
+
+    /// Where `card`'s attention shows when no channel holds it and it
+    /// records no checkout of its own. A chat that failed before this window
+    /// opened has reported nothing here, so the workspace's filing of its
+    /// pane places it.
+    fn attention_place(&self, card: CardId) -> Option<(ProjectId, WorktreeId)> {
+        self.attention_owner(card).or_else(|| {
+            self.failures
+                .contains_key(&card)
+                .then(|| self.pane_checkouts.get(&card).copied())
+                .flatten()
+        })
+    }
+
+    /// Replaces the chats whose last run went wrong and was not dealt with
+    /// since, by their panes. Reading one changes nothing here. Returns
+    /// whether any card's attention changed.
+    pub fn set_failures(&mut self, failures: BTreeMap<CardId, Failure>) -> bool {
+        if self.failures == failures {
+            return false;
+        }
+        let changed: BTreeSet<_> = self
+            .failures
+            .keys()
+            .chain(failures.keys())
+            .copied()
+            .filter(|card| self.failures.get(card) != failures.get(card))
+            .collect();
+        for card in changed {
+            self.change_attention(card, |state| match failures.get(&card) {
+                Some(&failure) => {
+                    state.failures.insert(card, failure);
+                }
+                None => {
+                    state.failures.remove(&card);
+                }
+            });
+        }
+        true
+    }
+
+    /// Whether `card`'s chat went wrong and was not dealt with since.
+    pub fn has_failed(&self, card: CardId) -> bool {
+        self.failures.contains_key(&card)
+    }
+
+    /// The panes of the chats [`Self::set_failures`] was last given.
+    pub fn failed_cards(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.failures.keys().copied()
     }
 
     /// Replaces the cards whose agent waits on the user to review a request
@@ -768,44 +833,117 @@ impl SidebarState {
             self.card_schedules.insert(card, schedule);
             true
         };
-        self.schedules_revision += u64::from(changed);
+        self.resting_revision += u64::from(changed);
         changed
     }
 
-    /// Changes each time any pane's schedule does.
-    pub fn schedules_revision(&self) -> u64 {
-        self.schedules_revision
+    /// Replaces what `card`'s agent left going while it does nothing itself.
+    /// It comes with the pane's activity and is set just before it, so a row
+    /// that reads [`Self::card_background`] sees both or neither.
+    pub fn set_card_background(
+        &mut self,
+        card: CardId,
+        background: Option<crate::agent::background::Background>,
+    ) {
+        if self.card_backgrounds.get(&card) == background.as_ref() {
+            return;
+        }
+        match background {
+            Some(background) => self.card_backgrounds.insert(card, background),
+            None => self.card_backgrounds.remove(&card),
+        };
+        self.resting_revision += 1;
     }
 
-    /// What `card`'s idle agent will run by itself, if anything: an agent at
+    /// What `card`'s agent left running, and its state, if that is all that
+    /// goes on: an agent at work or waiting on the user shows that instead.
+    pub fn card_background(
+        &self,
+        card: CardId,
+    ) -> Option<(
+        crate::agent::ActivityState,
+        &crate::agent::background::Background,
+    )> {
+        let state = self.agent_activity.get(&card)?.activity.state;
+        state
+            .runs_in_background()
+            .then(|| self.card_backgrounds.get(&card))
+            .flatten()
+            .map(|background| (state, background))
+    }
+
+    /// What the resting chats each row outside the channels speaks for left
+    /// running; see [`Self::chat_rows`].
+    pub fn background_rows(
+        &self,
+        durable: &crate::model::WorkspaceState,
+        projects: &[SidebarProject],
+    ) -> BTreeMap<
+        ChatRow,
+        Vec<(
+            crate::agent::ActivityState,
+            &crate::agent::background::Background,
+        )>,
+    > {
+        self.chat_rows(
+            durable,
+            projects,
+            self.card_backgrounds
+                .keys()
+                .filter_map(|&card| Some((card, self.card_background(card)?))),
+        )
+    }
+
+    /// Changes each time any pane's schedule, or what its agent left
+    /// running, does.
+    pub fn resting_revision(&self) -> u64 {
+        self.resting_revision
+    }
+
+    /// What `card`'s resting agent will run by itself, if anything: an agent at
     /// work or waiting on the user shows that instead, and one whose
     /// provider has gone runs nothing.
     pub fn card_schedule(&self, card: CardId) -> Option<&crate::chat::Schedule> {
         self.agent_activity
             .get(&card)
-            .is_some_and(|entry| entry.activity.state == crate::agent::ActivityState::Idle)
+            .is_some_and(|entry| entry.activity.state.at_rest())
             .then(|| self.card_schedules.get(&card))
             .flatten()
     }
 
     /// The schedules of the idle chats each row outside the channels speaks
-    /// for: a chat's worktree or checkout row, the folded Worktrees row over
-    /// a linked worktree's, its pane's own row, and its project's header,
-    /// which also speaks for its channels' chats. A chat is placed where its
-    /// activity shows: its recorded checkout, or else the one its agent
-    /// reported from, or else the one the workspace files its pane under.
+    /// for; see [`Self::chat_rows`].
     pub fn scheduled_rows(
         &self,
         durable: &crate::model::WorkspaceState,
         projects: &[SidebarProject],
-    ) -> BTreeMap<ScheduledRow, Vec<&crate::chat::Schedule>> {
+    ) -> BTreeMap<ChatRow, Vec<&crate::chat::Schedule>> {
+        self.chat_rows(
+            durable,
+            projects,
+            self.card_schedules
+                .keys()
+                .filter_map(|&card| Some((card, self.card_schedule(card)?))),
+        )
+    }
+
+    /// What is told of `chats` by each row outside the channels that speaks
+    /// for them: a chat's worktree or checkout row, the folded Worktrees row
+    /// over a linked worktree's, its pane's own row, and its project's
+    /// header, which also speaks for its channels' chats. A chat is placed
+    /// where its activity shows: its recorded checkout, or else the one its
+    /// agent reported from, or else the one the workspace files its pane
+    /// under.
+    pub fn chat_rows<T: Copy>(
+        &self,
+        durable: &crate::model::WorkspaceState,
+        projects: &[SidebarProject],
+        chats: impl IntoIterator<Item = (CardId, T)>,
+    ) -> BTreeMap<ChatRow, Vec<T>> {
         let mut rows = BTreeMap::<_, Vec<_>>::new();
-        for &card in self.card_schedules.keys() {
-            let Some(schedule) = self.card_schedule(card) else {
-                continue;
-            };
-            // Only a chat's connection reports a schedule, so one left from
-            // a chat since handed to a terminal is stale.
+        for (card, told) in chats {
+            // Only a chat is told of here, so a card since handed to a
+            // terminal is stale.
             if !durable.cards.iter().any(|open| {
                 open.id == card
                     && open.existence.is_open()
@@ -815,8 +953,8 @@ impl SidebarState {
             }
             // As the attention fold counts a conversation once, a chat whose
             // conversation any channel holds, through this card or another,
-            // shows on that channel's row, which words its own schedule; no
-            // worktree row shows it. Channels of two projects place it
+            // shows on that channel's row, which words its own; no worktree
+            // row shows it. Channels of two projects place it
             // nowhere, as the fold refuses to.
             let session = durable
                 .cards
@@ -853,9 +991,9 @@ impl SidebarState {
             match channels.len() {
                 0 => {}
                 1 => {
-                    rows.entry(ScheduledRow::Project(*channels.first().unwrap()))
+                    rows.entry(ChatRow::Project(*channels.first().unwrap()))
                         .or_default()
-                        .push(schedule);
+                        .push(told);
                     continue;
                 }
                 _ => continue,
@@ -885,21 +1023,19 @@ impl SidebarState {
             let Some((_, root)) = attention_roots(entity).find(|(id, _)| *id == worktree) else {
                 continue;
             };
-            rows.entry(ScheduledRow::Worktree(project, worktree))
+            rows.entry(ChatRow::Worktree(project, worktree))
                 .or_default()
-                .push(schedule);
+                .push(told);
             if entity.kind == ProjectKind::Git && !entity.is_primary_worktree(root) {
-                rows.entry(ScheduledRow::Worktrees(project))
+                rows.entry(ChatRow::Worktrees(project))
                     .or_default()
-                    .push(schedule);
+                    .push(told);
             }
-            rows.entry(ScheduledRow::Project(project))
+            rows.entry(ChatRow::Project(project))
                 .or_default()
-                .push(schedule);
+                .push(told);
             if let Some(row) = self.attention_card_row(card) {
-                rows.entry(ScheduledRow::Card(row))
-                    .or_default()
-                    .push(schedule);
+                rows.entry(ChatRow::Card(row)).or_default().push(told);
             }
         }
         rows
@@ -907,7 +1043,7 @@ impl SidebarState {
 
     /// Replaces what each row says of its scheduled chats, worded from
     /// [`Self::scheduled_rows`]. Returns whether any row's changed.
-    pub fn set_row_schedules(&mut self, schedules: BTreeMap<ScheduledRow, Arc<str>>) -> bool {
+    pub fn set_row_schedules(&mut self, schedules: BTreeMap<ChatRow, Arc<str>>) -> bool {
         if self.nav.row_schedules == schedules {
             return false;
         }
@@ -915,9 +1051,36 @@ impl SidebarState {
         true
     }
 
+    /// Replaces what each row outside the channels says its chats left
+    /// unfinished, from [`Self::chat_rows`].
+    pub fn set_row_unfinished(&mut self, unfinished: BTreeMap<ChatRow, Unfinished>) {
+        if self.nav.row_unfinished != unfinished {
+            self.nav.row_unfinished = unfinished;
+        }
+    }
+
+    /// Replaces what each row outside the channels says its resting chats
+    /// left running, worded from [`Self::background_rows`].
+    pub fn set_row_backgrounds(&mut self, backgrounds: BTreeMap<ChatRow, Arc<str>>) {
+        if self.nav.row_backgrounds != backgrounds {
+            self.nav.row_backgrounds = backgrounds;
+        }
+    }
+
+    /// What `row`'s resting chats left running, if anything, as its tooltip
+    /// says it.
+    pub fn row_background(&self, row: ChatRow) -> Option<&str> {
+        self.nav.row_background(row)
+    }
+
+    /// What `row`'s stopped chats left unfinished, if anything.
+    pub fn row_unfinished(&self, row: ChatRow) -> Option<&Unfinished> {
+        self.nav.row_unfinished(row)
+    }
+
     /// What `row`'s idle chats will run by themselves, if anything, as its
     /// tooltip names it after "Scheduled: ".
-    pub fn row_schedule(&self, row: ScheduledRow) -> Option<&str> {
+    pub fn row_schedule(&self, row: ChatRow) -> Option<&str> {
         self.nav.row_schedule(row)
     }
 
@@ -945,18 +1108,26 @@ impl SidebarState {
         self.decisions
     }
 
-    pub(super) fn shows_decision_bar(&self) -> bool {
-        if self.nav.filter != SidebarFilter::Attention {
-            return false;
-        }
-        match self.held_decision_bar {
-            Some(held) => held.shown,
-            None => self.decisions.pending > 0 || self.decisions.needs_refresh > 0,
-        }
+    /// What the strip above the list lays out: what is there to act on now,
+    /// or, while the pointer is over the list, what was when it came. The
+    /// strip coming, going or changing height would move the row about to be
+    /// pressed.
+    pub(super) fn decision_bar(&self) -> HeldDecisionBar {
+        self.held_decision_bar
+            .unwrap_or_else(|| self.decisions.bar())
     }
 
-    pub(super) fn held_decision_bar(&self) -> Option<HeldDecisionBar> {
-        self.held_decision_bar
+    /// How many chats need something the strip does not show, because the
+    /// pointer over the list keeps it from appearing. The header's attention
+    /// control counts them meanwhile.
+    pub(super) fn decisions_held_back(&self) -> usize {
+        let bar = self.decision_bar();
+        let decisions = if bar.decisions {
+            0
+        } else {
+            self.decisions.pending + self.decisions.needs_refresh
+        };
+        decisions + if bar.failed { 0 } else { self.decisions.failed }
     }
 
     pub fn set_update_concerns(&mut self, concerns: BTreeMap<CardId, UpdateConcern>) -> bool {
@@ -1300,7 +1471,7 @@ impl SidebarState {
                     .flatten()
                     .map(|owner| owner.0)
             } else {
-                self.attention_owner(card.id)
+                self.attention_place(card.id)
                     .map(|owner| owner.0)
                     .or_else(|| kept.get(&card.id).map(|(project, _)| *project))
             };
@@ -1317,7 +1488,7 @@ impl SidebarState {
             } else if let Some(scope) = &card.scope {
                 roots.get(scope.as_path()).copied().flatten()
             } else {
-                self.attention_owner(card.id).or_else(|| {
+                self.attention_place(card.id).or_else(|| {
                     kept.get(&card.id)
                         .and_then(|(project, worktree)| Some((*project, (*worktree)?)))
                 })
@@ -1517,10 +1688,10 @@ impl SidebarState {
     }
 
     pub fn in_progress_collapsed(&self) -> bool {
-        self.nav.in_progress_collapsed
+        !self.nav.in_progress_open
     }
 
-    /// Toggles In progress for a press the application handles, and says
+    /// Toggles Working for a press the application handles, and says
     /// whether that press asks to fold it.
     ///
     /// Folding takes the rows out of the tree, so the fold waits until a
@@ -1530,7 +1701,7 @@ impl SidebarState {
     /// waiting included, so two quick presses leave it as it was however
     /// their probes interleave.
     pub fn toggle_in_progress(&mut self) -> bool {
-        if self.nav.in_progress_collapsed {
+        if !self.nav.in_progress_open {
             self.unfold_in_progress();
         } else {
             self.in_progress_fold_pending = !self.in_progress_fold_pending;
@@ -1544,7 +1715,7 @@ impl SidebarState {
         let pending = std::mem::take(&mut self.in_progress_fold_pending);
         if pending {
             let nav = &mut *self.nav;
-            nav.in_progress_collapsed = true;
+            nav.in_progress_open = false;
             if let Some(hold) = nav.list_hold.get_mut() {
                 hold.in_progress = Default::default();
             }
@@ -1552,11 +1723,11 @@ impl SidebarState {
         pending
     }
 
-    /// Unfolds In progress, so a row in it can be shown, and drops any fold
+    /// Unfolds Working, so a row in it can be shown, and drops any fold
     /// still waiting on its probe.
     pub fn unfold_in_progress(&mut self) {
-        if self.nav.in_progress_collapsed {
-            self.nav.in_progress_collapsed = false;
+        if !self.nav.in_progress_open {
+            self.nav.in_progress_open = true;
         }
         self.in_progress_fold_pending = false;
     }
@@ -1639,6 +1810,45 @@ impl SidebarState {
         self.discard.as_ref()
     }
 
+    /// The latest discard in this worktree that can still be undone.
+    pub fn discard_undo(&self, key: &ActiveWorktreeKey) -> Option<&SavedDiscard> {
+        self.discard_undos.get(key)?.last()
+    }
+
+    /// Offers to undo a finished discard. An earlier one is offered again
+    /// once this one is undone or dismissed.
+    pub fn offer_discard_undo(&mut self, key: &ActiveWorktreeKey, undo: SavedDiscard) {
+        let undos = self.discard_undos.entry(key.clone()).or_default();
+        undos.retain(|offered| offered.recovery != undo.recovery);
+        undos.push(undo);
+    }
+
+    /// Records what undoing the discard `recovery` names put back. What it
+    /// refused stays on offer while its copies are kept.
+    pub fn settle_discard_undo(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        recovery: &str,
+        undone: &Discarded,
+    ) {
+        let Some(undos) = self.discard_undos.get_mut(key) else {
+            return;
+        };
+        if undone.recovery.is_none() {
+            undos.retain(|undo| undo.recovery != recovery);
+        } else if let Some(undo) = undos.iter_mut().find(|undo| undo.recovery == recovery) {
+            let restored = undone
+                .outcome
+                .applied_paths()
+                .iter()
+                .collect::<HashSet<_>>();
+            undo.paths.retain(|path| !restored.contains(path));
+        }
+        if undos.is_empty() {
+            self.discard_undos.remove(key);
+        }
+    }
+
     /// The Git command awaiting confirmation, which the application mounts
     /// with [`git_confirmation_dialog`].
     pub fn pending_git_confirmation(&self) -> Option<&GitConfirmation> {
@@ -1675,6 +1885,11 @@ impl SidebarState {
 
     pub fn publish_draft(&self) -> Option<&PublishDraft> {
         self.publish.as_ref()
+    }
+
+    /// Whether `key`'s panel is asking how to pull.
+    pub fn asks_how_to_pull(&self, key: &ActiveWorktreeKey) -> bool {
+        self.pull_choice.as_ref() == Some(key)
     }
 
     /// Clears the commit input. A successful commit calls this; a failed one
@@ -1750,6 +1965,11 @@ impl SidebarState {
         {
             return;
         }
+        if source.operation.is_some() {
+            // Read for an amend, which isn't on offer now. The next commit is
+            // the operation's.
+            self.release_amended_message(&source.key);
+        }
         let prepared = source
             .operation
             .as_ref()
@@ -1772,6 +1992,81 @@ impl SidebarState {
             self.fill_commit_draft(prepared);
             self.commit_draft.adopted = Some((prepared.to_owned(), self.commit_draft.revision));
         }
+    }
+
+    /// The commit whose message the draft for `source` now needs, once per
+    /// commit: Amend is ticked and nothing was typed. A message taken from an
+    /// earlier commit, and not edited since, makes way for the new one's. One
+    /// the user wrote stays that earlier commit's; see
+    /// [`Self::amends_another_commit`].
+    pub fn wants_amended_message(&mut self, source: &SourceControlModel) -> Option<String> {
+        if source.operation.is_some() {
+            self.release_amended_message(&source.key);
+            return None;
+        }
+        // The draft being committed is settled first. A read that sees the
+        // new commit before then must not touch it.
+        let head = source.head_oid.as_deref()?;
+        let draft = self.commit_draft_for(&source.key);
+        if !draft.amend || source.mutation == Some(MutationKind::Commit) {
+            return None;
+        }
+        if let Some(amended) = &draft.amended {
+            let written = !draft.message.is_empty() && amended.revision != Some(draft.revision);
+            if written || amended.head == head && !amended.unread {
+                return None;
+            }
+        }
+        self.drop_amended_message(&source.key);
+        let draft = self.commit_draft_mut_for(&source.key);
+        draft.amended = Some(AmendedCommit {
+            head: head.to_owned(),
+            revision: None,
+            unread: false,
+        });
+        draft.message.is_empty().then(|| head.to_owned())
+    }
+
+    /// The commit the draft for `key` was written to amend.
+    pub fn amended_commit(&self, key: &ActiveWorktreeKey) -> Option<&str> {
+        let draft = self.commit_draft_for(key);
+        let amended = draft.amended.as_ref().filter(|_| draft.amend)?;
+        Some(&amended.head)
+    }
+
+    /// Whether the message in the box was written to amend a commit that is
+    /// no longer the last one.
+    pub(super) fn amends_another_commit(&self, source: &SourceControlModel) -> bool {
+        source.operation.is_none()
+            && source.head_oid.is_some()
+            && source.mutation != Some(MutationKind::Commit)
+            && self
+                .amended_commit(&source.key)
+                .is_some_and(|amended| source.head_oid.as_deref() != Some(amended))
+    }
+
+    /// Lets go of the last commit when its message isn't the user's own, for
+    /// the message of the operation in progress.
+    fn release_amended_message(&mut self, key: &ActiveWorktreeKey) {
+        let draft = self.commit_draft_for(key);
+        if draft.amended.as_ref().is_some_and(|amended| {
+            draft.message.is_empty() || amended.revision == Some(draft.revision)
+        }) {
+            self.drop_amended_message(key);
+        }
+    }
+
+    /// Clears a message that was read from the last commit and is still as
+    /// it was read. One the user edited is theirs, and stays.
+    fn drop_amended_message(&mut self, key: &ActiveWorktreeKey) {
+        let draft = self.commit_draft_for(key);
+        let Some(amended) = &draft.amended else {
+            return;
+        };
+        if amended.revision == Some(draft.revision) {
+            self.fill_commit_draft_for(key, "");
+        }
+        self.commit_draft_mut_for(key).amended = None;
     }
 
     /// Rebinds the source-control panel after a focus or model change.
@@ -1868,6 +2163,7 @@ impl SidebarState {
         self.changes_tab_settled = false;
         self.changes_tab_chosen = false;
         self.publish = None;
+        self.pull_choice = None;
         self.discard = None;
         // A confirmation names the worktree it was raised for, so it never
         // carries to another one, where it would act on what is not shown.
@@ -1963,7 +2259,7 @@ impl SidebarState {
                 }
             }
             SidebarAction::ToggleInProgress => {
-                if self.nav.in_progress_collapsed {
+                if !self.nav.in_progress_open {
                     self.unfold_in_progress();
                 } else {
                     self.in_progress_fold_pending = true;
@@ -2156,8 +2452,38 @@ impl SidebarState {
             }
             SidebarAction::AmendChanged { key, amend } => {
                 if self.commit_draft_for(key).amend != *amend {
+                    if !*amend {
+                        self.drop_amended_message(key);
+                    }
                     self.revise_commit_draft_for(key);
                     self.commit_draft_mut_for(key).amend = *amend;
+                }
+            }
+            SidebarAction::AmendedMessageRead { key, head, message } => {
+                let draft = self.commit_draft_for(key);
+                let wanted = draft.amend
+                    && draft.message.is_empty()
+                    && draft
+                        .amended
+                        .as_ref()
+                        .is_some_and(|amended| amended.head == *head && amended.revision.is_none());
+                match message {
+                    Some(message) if wanted => {
+                        self.fill_commit_draft_for(key, message);
+                        let draft = self.commit_draft_mut_for(key);
+                        draft.amended = Some(AmendedCommit {
+                            head: head.clone(),
+                            revision: Some(draft.revision),
+                            unread: false,
+                        });
+                    }
+                    // The next read of the worktree asks for it again.
+                    None if wanted => {
+                        if let Some(amended) = &mut self.commit_draft_mut_for(key).amended {
+                            amended.unread = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
             SidebarAction::ChangePage { scope, page, .. } => {
@@ -2171,6 +2497,11 @@ impl SidebarState {
             }
             SidebarAction::ConfirmDiscard { .. } | SidebarAction::CancelDiscard => {
                 self.discard = None;
+            }
+            SidebarAction::DismissDiscardUndo { key } => {
+                if let Some(undos) = self.discard_undos.get_mut(key) {
+                    undos.pop();
+                }
             }
             SidebarAction::RequestStageConflictMarkers {
                 key,
@@ -2224,8 +2555,16 @@ impl SidebarState {
                 self.git_output_shown = !self.git_output_shown;
             }
             SidebarAction::CancelPublish | SidebarAction::Push { .. } => self.publish = None,
+            SidebarAction::TogglePullChoice { key } => {
+                self.pull_choice = match self.pull_choice.take() {
+                    Some(shown) if shown == *key => None,
+                    _ => Some(key.clone()),
+                };
+            }
+            SidebarAction::Pull { .. } => self.pull_choice = None,
             SidebarAction::ToggleCheckouts
             | SidebarAction::CancelMutation { .. }
+            | SidebarAction::Fetch { .. }
             | SidebarAction::CopyGitOutput { .. }
             | SidebarAction::OpenRepositoryPicker
             | SidebarAction::ActivateRow(_)
@@ -2264,9 +2603,11 @@ impl SidebarState {
             | SidebarAction::OpenAutomations
             | SidebarAction::OpenWork
             | SidebarAction::NextDecision
+            | SidebarAction::NextFailed
             | SidebarAction::Stage { .. }
             | SidebarAction::ContinueOperation { .. }
             | SidebarAction::SkipOperation { .. }
+            | SidebarAction::UndoDiscard { .. }
             | SidebarAction::ChangeGroup { .. }
             | SidebarAction::Unstage { .. }
             | SidebarAction::Commit { .. }
@@ -2282,8 +2623,10 @@ impl SidebarState {
             | SidebarAction::FocusFirstSearchResult
             | SidebarAction::ScrollProjects(_)
             | SidebarAction::ToggleProjects
+            | SidebarAction::SetProjectsCollapsed(_)
             | SidebarAction::RenameChannel(_)
             | SidebarAction::MarkChannelRead(_)
+            | SidebarAction::MarkDone(_)
             | SidebarAction::DeleteRow(_)
             | SidebarAction::DeleteSelectedRows
             | SidebarAction::ClearRowSelection => {}

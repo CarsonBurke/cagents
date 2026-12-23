@@ -94,7 +94,11 @@ impl Runtime {
     /// after anything that could read the same before it was held, unless
     /// that cannot be told now, or an earlier window may have sent it: one
     /// this window has yet to look for keeps the anchor it came with.
+    ///
+    /// Those a stop left to the reader don't send on their own then either:
+    /// they are saved as the draft.
     pub(super) fn update_held_prompts(&self, holds: bool) -> Vec<UpdateHeldPrompt> {
+        let holds = holds && !self.followups_stopped;
         let mut now = None;
         let mut held = Vec::new();
         for followup in &self.followups {
@@ -124,6 +128,7 @@ impl Runtime {
         &self,
         holds: bool,
     ) -> (String, Vec<Attachment>) {
+        let holds = holds && !self.followups_stopped;
         self.unsent_with(self.queued.as_ref(), |followup| {
             !holds && followup.restored.is_none()
         })

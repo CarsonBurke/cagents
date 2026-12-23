@@ -949,6 +949,22 @@ pub trait Adapter: Send {
         self.command(Command::Interrupt)
     }
 
+    /// A Stop someone asked for from outside the conversation, such as with
+    /// `cagents agent interrupt`. As with the reader's, what was queued
+    /// before it is not to start by itself. With `subagents`, they asked for
+    /// the background subagents to end with the turn, where the provider's
+    /// interrupt can take them along.
+    fn interrupt_by_owner(
+        &mut self,
+        run: Option<crate::model::RunId>,
+        _subagents: bool,
+    ) -> Result<Step, String> {
+        match run {
+            Some(run) => self.interrupt_run(run),
+            None => self.command(Command::Interrupt),
+        }
+    }
+
     fn tracked_compaction(&mut self) -> Result<Step, String> {
         let mut step = self.command(Command::Compact)?;
         step.compaction = Some(crate::agent_execution::CompactionOutcome::Unconfirmed(

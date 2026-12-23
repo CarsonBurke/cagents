@@ -54,11 +54,11 @@ pub(super) fn prepare(
     let name = cli_name(account.provider);
     let program = find_executable(account.provider.executable(), search_path)
         .ok_or_else(|| format!("{name} is not installed"))?;
-    if !account.resolved_home().is_some_and(|home| home.is_dir()) {
+    if !account.models_home().is_some_and(|home| home.is_dir()) {
         return Err(format!("{name} has not been set up"));
     }
     let ran = program_fingerprint(&program);
-    let key = account.cache_key();
+    let key = account.models_key();
     let mut lock = None;
     if let Some(cache) = cache {
         let current = || cache.current_models(key.as_deref()?, ran.as_deref()?, now, STALE_AFTER);
@@ -149,7 +149,7 @@ async fn list(
         }
         Provider::Antigravity => acp::list_antigravity(account, program, search_path).await,
         Provider::Muse => muse::installed_catalog().await,
-        Provider::Omp => Err("Omp lists its models only to a conversation".into()),
+        Provider::Omp => omp(account, program, search_path).await,
     }
 }
 
@@ -185,4 +185,81 @@ async fn codex(session: &mut Session) -> Result<Option<CatalogObservation>, Stri
         .models
         .as_ref()
         .and_then(|models| codex_catalog(models, answers.config.as_ref())))
+}
+
+/// The models Omp offers through every provider it is signed in to, which it
+/// lists without a session or a turn.
+pub(super) async fn omp(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+) -> Result<Option<CatalogObservation>, String> {
+    let mut command = command_with_path(account, program, search_path);
+    // Extensions stay on: one can add a provider of its own.
+    command.args([
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--no-title",
+        "--no-lsp",
+        "--no-tools",
+        "--no-skills",
+        "--no-rules",
+    ]);
+    let mut session = Session::spawn(command).await?;
+    let listed = omp_models(&mut session).await;
+    after_close(listed, session.close()).await
+}
+
+async fn omp_models(session: &mut Session) -> Result<Option<CatalogObservation>, String> {
+    use crate::chat::omp_rpc;
+
+    let mut chunks = omp_rpc::chunks::Reader::default();
+    let mut default_model = None;
+    loop {
+        let frame = session.next().await?;
+        let omp_rpc::chunks::Read::Frame(frame) = chunks.read(frame, |_| None)? else {
+            continue;
+        };
+        if frame["type"] == "ready" {
+            session
+                .send(&json!({
+                    "id": "protocol",
+                    "type": "negotiate_protocol",
+                    "protocolVersion": omp_rpc::PROTOCOL_VERSION,
+                }))
+                .await?;
+            continue;
+        }
+        if frame["type"] != "response" {
+            continue;
+        }
+        let answered = frame["success"] == true;
+        match frame["command"].as_str() {
+            Some("negotiate_protocol") => {
+                // An Omp too old for it can still have a list short enough
+                // to send whole. The state answers first, naming the model
+                // a new session starts on.
+                for request in ["get_state", "get_available_models"] {
+                    session
+                        .send(&json!({"id": request, "type": request}))
+                        .await?;
+                }
+            }
+            Some("get_state") if answered => {
+                default_model = omp_rpc::model_id(&frame["data"]["model"]);
+            }
+            Some("get_available_models") => {
+                if !answered {
+                    return Err("Omp refused to list its models".into());
+                }
+                let mut listed = observed_catalog(omp_rpc::models(&frame["data"]), now_ms());
+                if let Some(listed) = &mut listed {
+                    listed.catalog.default_model = default_model;
+                }
+                return Ok(listed);
+            }
+            _ => {}
+        }
+    }
 }

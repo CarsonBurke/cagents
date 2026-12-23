@@ -116,8 +116,12 @@ impl Cagents {
     /// empty string, and a title of nothing but formatting normalises to one.
     /// Storing it would blank the card header, the card's accessible name and
     /// the window title all at once, so the card keeps the name it already had.
+    ///
+    /// A sign-in keeps the name it was opened with, which says what it is for;
+    /// its program would only name itself and where it runs.
     pub(super) fn apply_reported_title(&mut self, id: CardId, title: String) -> bool {
-        if self.shared_views.reopening.is_some()
+        if self.card_signs_in_to(id).is_some()
+            || self.shared_views.reopening.is_some()
             || self
                 .card_state(id)
                 .is_some_and(|card| self.managed_agent_title(card).is_some())
@@ -988,6 +992,9 @@ impl Cagents {
     /// The header bar shows only what is being shown, because the application
     /// name is already the window's identity everywhere the header is visible;
     /// the window title appends it, because a task switcher shows nothing else.
+    /// The window title leads with how many agents wait for the user, so a
+    /// window behind others still says it. The header bar leaves that out:
+    /// the sidebar beside it says it already.
     /// `header_title` doubles as the record of what was last applied, so an
     /// unchanged title costs one string comparison and no allocation.
     pub(super) fn sync_window_title(&mut self) -> Task<Message> {
@@ -1005,23 +1012,34 @@ impl Cagents {
                 showing
             };
             if self.core.window.header_title == showing {
-                return Task::none();
+                return self.sync_waiting_in_title().unwrap_or_else(Task::none);
             }
             showing.to_owned()
         };
-        let mut window_title = if header == APPLICATION_NAME {
-            header.clone()
-        } else {
-            format!("{header}{WINDOW_TITLE_SEPARATOR}{APPLICATION_NAME}")
-        };
-        if let Some(device) = crate::device::selected() {
-            window_title = format!("{} · {}", device.name, window_title);
-        }
         self.set_header_title(header);
-        match self.core.main_window_id() {
-            Some(id) => self.set_window_title(window_title, id),
-            None => Task::none(),
-        }
+        self.apply_window_title()
+    }
+
+    /// Follows the number of agents waiting, which changes between
+    /// projections, in the window title.
+    pub(super) fn sync_waiting_in_title(&mut self) -> Option<Task<Message>> {
+        let current = self.decision_inbox.titled == self.sidebar_state.decisions().pending;
+        (!current && !self.core.window.header_title.is_empty()).then(|| self.apply_window_title())
+    }
+
+    fn apply_window_title(&mut self) -> Task<Message> {
+        let waiting = self.sidebar_state.decisions().pending;
+        self.decision_inbox.titled = waiting;
+        let Some(window) = self.core.main_window_id() else {
+            return Task::none();
+        };
+        let device = crate::device::selected();
+        let title = window_title(
+            &self.core.window.header_title,
+            device.as_ref().map(|device| device.name.as_str()),
+            waiting,
+        );
+        self.set_window_title(title, window)
     }
 
     pub(super) fn finish_initial_hydration(
@@ -1087,12 +1105,12 @@ impl Cagents {
         self.mark_runtime_failed(card, failure.message().to_owned());
         self.cards.insert(card, CardRuntime::Failed(failure));
         self.status = Some(
-            TransientNotice::error(terminal_failure::creation_title(
-                self.notice_pane_name(card).as_deref(),
-            ))
+            TransientNotice::error(
+                Raised::asked_if(requested),
+                terminal_failure::creation_title(self.notice_pane_name(card).as_deref()),
+            )
             .with_details(reason.to_owned())
-            .with_key(NoticeKey::TerminalStart(card))
-            .answering_request_if(requested),
+            .with_key(NoticeKey::TerminalStart(card)),
         );
     }
 
@@ -1202,6 +1220,7 @@ impl Cagents {
     /// and otherwise `headline` naming the pane. `cause` stays beneath.
     pub(super) fn fail_runtime_notice(
         &mut self,
+        raised: Raised,
         card: CardId,
         cause: String,
         headline: PaneFailure,
@@ -1210,7 +1229,7 @@ impl Cagents {
         let message = self.missing_terminal_notice(card).unwrap_or_else(|| {
             headline.message(&self.pane_notice_name(card), self.failed_pane_advice(card))
         });
-        self.keyed_for_pane_failure(card, TransientNotice::failure(message, cause))
+        self.keyed_for_pane_failure(card, TransientNotice::failure(raised, message, cause))
     }
 
     /// What a failed pane's controls lead with. The pane draws them from
@@ -1255,10 +1274,13 @@ impl Cagents {
     /// apart from what the pane's terminal reports, and showing the pane
     /// again, a later unload, or the pane failing or closing withdraws it.
     pub(super) fn unload_failed_notice(&self, card: CardId, cause: String) -> TransientNotice {
-        TransientNotice::warning(format!(
-            "Couldn't unload {} while it's out of view, so it keeps using memory.",
-            self.pane_notice_name(card)
-        ))
+        TransientNotice::warning(
+            Raised::Background,
+            format!(
+                "Couldn't unload {} while it's out of view, so it keeps using memory.",
+                self.pane_notice_name(card)
+            ),
+        )
         .with_cause(cause)
         .with_key(NoticeKey::PaneUnload(card))
     }
@@ -1380,10 +1402,19 @@ impl Cagents {
         self.sidebar_state.clear_agent_activity(card);
         self.set_residency(card, Residency::Hibernated);
         if !already_ended && !intentional && (exit_code != 0 || signal.is_some()) {
-            let pane = self.terminal_notice_pane(card);
-            self.status = Some(terminal_notices::exit_notice(
-                card, &pane, exit_code, signal,
-            ));
+            match self.card_signs_in_to(card) {
+                // In view, it says so itself, with the way to start it over.
+                Some(_) if self.workspace.visibility(card) == Some(VisibilityClass::Visible) => {}
+                Some(provider) => {
+                    self.status = Some(terminal_notices::sign_in_notice(card, provider));
+                }
+                None => {
+                    let pane = self.terminal_notice_pane(card);
+                    self.status = Some(terminal_notices::exit_notice(
+                        card, &pane, exit_code, signal,
+                    ));
+                }
+            }
         }
     }
 
@@ -1460,7 +1491,10 @@ impl Cagents {
             return Task::none();
         }
         if self.failed_card_retry_waits_for_workspace(card) {
-            self.status = Some(TransientNotice::warning(chat_ui::WAITING_FOR_WORKSPACE));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                chat_ui::WAITING_FOR_WORKSPACE,
+            ));
             return Task::none();
         }
         // Nothing has started in a pane whose reopen failed: it asks the
@@ -1532,6 +1566,7 @@ impl Cagents {
             && self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
         {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Cagents needs to reach this pane's shared workspace before it can retry the terminal. Reconnect, then try again.",
             ));
             return Task::none();
@@ -1641,8 +1676,12 @@ impl Cagents {
                             .insert(card, CardRuntime::Browser(Box::new(runtime)));
                     }
                     Err(error) => {
-                        self.status =
-                            Some(self.fail_runtime_notice(card, error, PaneFailure::Open));
+                        self.status = Some(self.fail_runtime_notice(
+                            Raised::Asked,
+                            card,
+                            error,
+                            PaneFailure::Open,
+                        ));
                     }
                 }
                 Task::none()
@@ -1705,6 +1744,7 @@ impl Cagents {
                             .and_then(|state| self.notice_pane_name(state.id))
                             .unwrap_or_else(|| "a closed terminal".to_owned());
                         self.status = Some(TransientNotice::failure(
+                            Raised::Background,
                             format!(
                                 "Couldn't stop the program in {pane}, so it may still be running. Check for it and end it from a terminal if you need to."
                             ),
@@ -1780,6 +1820,39 @@ pub(super) enum FailedPaneLead {
 
 /// Where a browser pane's Retry goes when there is no embedded browser.
 const SYSTEM_BROWSER_RETRY: &str = "Open in system browser";
+
+/// The window's name outside the application: how many agents wait for the
+/// user, the device shown when it is not this one, what the window shows, and
+/// the application.
+fn window_title(header: &str, device: Option<&str>, waiting: usize) -> String {
+    let mut title = String::new();
+    if waiting > 0 {
+        title.push_str(&format!("({waiting}) "));
+    }
+    if let Some(device) = device {
+        title.push_str(&format!("{device} · "));
+    }
+    title.push_str(header);
+    if header != APPLICATION_NAME {
+        title.push_str(WINDOW_TITLE_SEPARATOR);
+        title.push_str(APPLICATION_NAME);
+    }
+    title
+}
+
+#[cfg(test)]
+#[test]
+fn the_window_title_leads_with_how_many_agents_wait() {
+    assert_eq!(window_title(APPLICATION_NAME, None, 0), APPLICATION_NAME);
+    assert_eq!(
+        window_title("Fix login", None, 0),
+        format!("Fix login{WINDOW_TITLE_SEPARATOR}{APPLICATION_NAME}")
+    );
+    assert_eq!(
+        window_title("Fix login", Some("Laptop"), 2),
+        format!("(2) Laptop · Fix login{WINDOW_TITLE_SEPARATOR}{APPLICATION_NAME}")
+    );
+}
 
 /// The label of a failed pane's Retry: a browser pane without the embedded
 /// browser opens the page in the system browser instead.

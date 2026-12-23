@@ -498,7 +498,8 @@ impl Cagents {
         // explains why it fell back to the system browser.
         if reason != BrowserUnavailable::HostUnavailable || any_settled {
             self.status = Some(
-                TransientNotice::error(reason.to_string()).with_key(NoticeKey::BrowserUnavailable),
+                TransientNotice::error(Raised::Background, reason.to_string())
+                    .with_key(NoticeKey::BrowserUnavailable),
             );
         }
         Task::none()

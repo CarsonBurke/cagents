@@ -4,7 +4,10 @@
 //! Pending requests are replayed to joining connections with the original ID;
 //! the first answer wins (app-server/src/outgoing_message.rs). Never auto-answer.
 use super::change_description::file_change_description;
-use super::{Adapter, EmbeddedFrame, HeldStop, ProcessSpec, ServerIdentity, Step, TransportSpec};
+use super::{
+    Adapter, EmbeddedFrame, HeldStop, ProcessSpec, PromptAcknowledgement, ServerIdentity, Step,
+    TransportSpec,
+};
 use crate::account::{self, LiveReport};
 use crate::chat::activity::{NamedTurnBoundary, ParentActivity, RunActivity, TurnBoundary};
 use crate::chat::json_size::encoded_len;
@@ -26,6 +29,7 @@ mod images;
 mod reports;
 pub mod rollout;
 mod session;
+mod terminals;
 mod terms;
 
 /// The Codex configuration key for a thread's reasoning effort. A launch
@@ -628,6 +632,7 @@ fn create_inner(
         spec.arguments.push("app-server".into());
         spec.stdout_noise = Some(embedded_protocol_frame);
     }
+    let joined_server = matches!(spec.transport, TransportSpec::UnixWebSocket { .. });
     Ok((
         spec,
         Box::new(Codex {
@@ -647,6 +652,7 @@ fn create_inner(
             pending: BTreeMap::new(),
             requests: BTreeMap::new(),
             request_limit_notified: false,
+            terminals: terminals::Terminals::new(joined_server),
             active_items: BTreeMap::new(),
             output_streams: BTreeMap::new(),
             output_windows: BTreeMap::new(),
@@ -888,6 +894,9 @@ enum Pending {
     Other,
     /// A `thread/settings/update` for permissions, until Codex answers.
     PermissionMode,
+    /// The person's steer of the turn, whose answer says whether Codex took
+    /// the message.
+    Steer,
     /// The courier's steer of the turn, whose answer says whether Codex took
     /// it into that turn.
     CourierSteer {
@@ -908,13 +917,19 @@ enum Pending {
         model: Option<String>,
         reasoning: Option<String>,
     },
+    /// The person's message for Codex's queue, whose answer says whether the
+    /// queue took it.
     QueueAdd,
+    /// Starting the turn of a message the queue already holds.
+    QueueStart,
     /// The effective configuration, for where the conversation compacts.
     Config,
     /// Removing the named entry, whose answer says whether it left the queue
     /// undelivered.
     QueueDelete(String),
     QueueList,
+    /// The commands still running past their turns.
+    Terminals,
     ChildResume(String),
     ChildUnsubscribe(String),
     ChildRpc {
@@ -1139,6 +1154,7 @@ struct Codex {
     pending: BTreeMap<String, Pending>,
     requests: BTreeMap<String, PendingRequest>,
     request_limit_notified: bool,
+    terminals: terminals::Terminals,
     active_items: BTreeMap<String, Item>,
     /// What is held of each running command's output between deltas: the
     /// start of an escape sequence the next delta finishes. An entry exists
@@ -1494,6 +1510,7 @@ impl Codex {
                 }
                 self.stop_active_items(step);
             }
+            self.terminals_lost(step);
             // Thread loss ends activity. An unanswered local start and an
             // exact managed outcome retain their own receipt lifetimes.
             self.activity.end_turn();
@@ -1506,7 +1523,7 @@ impl Codex {
                 self.activity.end_turn();
                 self.model_turn_settled = true;
                 TurnBoundary::Settled.publish(&mut step.events);
-                self.stop_active_items(step);
+                self.end_turn_items(true, step);
             }
         } else {
             self.observe_scalar_busy(active);
@@ -1705,6 +1722,15 @@ fn plan_steps(value: &Value) -> Vec<PlanStep> {
             })
         })
         .collect()
+}
+/// The ID of the request for `method` that `step` sends.
+fn sent_request(step: &Step, method: &str) -> Result<String, String> {
+    step.writes
+        .iter()
+        .find(|frame| frame["method"] == method)
+        .and_then(|frame| frame["id"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("Codex did not create the {method} request"))
 }
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value[key]

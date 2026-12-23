@@ -47,7 +47,7 @@ pub(super) fn works_on_plan(snapshot: &chat::Snapshot) -> bool {
     snapshot.busy
         && !snapshot.waiting
         && snapshot.requests.is_empty()
-        && snapshot.detail != chat::WAITING_ON_BACKGROUND_WORK
+        && !snapshot.waits_on_background_work()
 }
 
 /// What stands before a plan step's text.

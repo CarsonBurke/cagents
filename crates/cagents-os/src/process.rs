@@ -266,35 +266,29 @@ fn validate_inherited_fd(fd: i32) -> io::Result<()> {
     Ok(())
 }
 /// Input exposed through a FIFO that Git opens after entering its worktree.
-#[cfg(any(feature = "host", feature = "ui"))]
 #[derive(Clone)]
 pub struct CheckoutInput(Arc<CheckoutInputState>);
 
-#[cfg(any(feature = "host", feature = "ui"))]
 struct CheckoutInputState {
     fifo: PathBuf,
     working_directory: (u64, u64),
     verify: Box<dyn Fn() -> io::Result<()> + Send + Sync>,
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 impl fmt::Debug for CheckoutInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("CheckoutInput").field(&self.0.fifo).finish()
     }
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 impl PartialEq for CheckoutInput {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 impl Eq for CheckoutInput {}
 
-#[cfg(any(feature = "host", feature = "ui"))]
 impl CheckoutInput {
     pub fn new(
         fifo: PathBuf,
@@ -355,7 +349,6 @@ pub struct CommandSpec {
     pub inherited_lease: Option<i32>,
     inherited_files: Vec<InheritedFile>,
     held_directory: Option<InheritedFile>,
-    #[cfg(any(feature = "host", feature = "ui"))]
     checkout_input: Option<CheckoutInput>,
 }
 
@@ -375,7 +368,6 @@ impl CommandSpec {
             inherited_lease: None,
             inherited_files: Vec::new(),
             held_directory: None,
-            #[cfg(any(feature = "host", feature = "ui"))]
             checkout_input: None,
         }
     }
@@ -415,14 +407,12 @@ impl CommandSpec {
         self
     }
 
-    #[cfg(any(feature = "host", feature = "ui"))]
     pub fn checkout_input(mut self, input: CheckoutInput, bytes: Vec<u8>) -> Self {
         self.checkout_input = Some(input);
         self.stdin(bytes)
     }
 
     fn pipes_stdin(&self) -> bool {
-        #[cfg(any(feature = "host", feature = "ui"))]
         if self.checkout_input.is_some() {
             return false;
         }
@@ -870,7 +860,6 @@ struct CancellationState {
 enum CancellationNotifier {
     #[cfg(all(any(test, feature = "test-support"), feature = "ui"))]
     Process(mpsc::Sender<WaitEvent>),
-    #[cfg(any(feature = "host", feature = "ui", test))]
     Signal(mpsc::SyncSender<()>),
     Descriptor(Arc<OwnedFd>),
 }
@@ -882,7 +871,6 @@ impl CancellationNotifier {
             Self::Process(sender) => {
                 let _ = sender.send(WaitEvent::Cancelled);
             }
-            #[cfg(any(feature = "host", feature = "ui", test))]
             Self::Signal(sender) => {
                 let _ = sender.try_send(());
             }
@@ -939,7 +927,6 @@ impl CancellationToken {
     /// Registers a bounded wake signal for a blocking resource gate. Register
     /// before checking cancellation, then recheck the flag after every wake.
     /// A full channel already contains a wake, so cancelling never blocks.
-    #[cfg(any(feature = "host", feature = "ui", test))]
     pub fn register_signal(&self, waker: mpsc::SyncSender<()>) -> CancellationWaker<'_> {
         self.register_notifier(CancellationNotifier::Signal(waker))
     }

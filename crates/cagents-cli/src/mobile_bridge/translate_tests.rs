@@ -137,6 +137,48 @@ fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
 }
 
 #[test]
+fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
+    let report = chat::failure::claude_error_report(
+        "authentication_failed",
+        "Failed to authenticate: this login reached its time limit and cannot be renewed. Run \
+         `claude auth login` to sign in again.",
+    );
+    let shown = |provider, error: &str| {
+        let mut failed = snapshot(Vec::new());
+        failed.error = Some(error.into());
+        Mirror::new(provider, place())
+            .update("s", &failed, true)
+            .unwrap()
+            .state
+            .error
+            .unwrap()
+    };
+    assert_eq!(
+        shown(cagents::agent::Provider::Claude, &report),
+        "Claude sign-in expired. Sign in to the account on your computer to continue."
+    );
+    assert_eq!(
+        shown(cagents::agent::Provider::Claude, "The model is overloaded"),
+        "The model is overloaded"
+    );
+    assert_eq!(shown(cagents::agent::Provider::Codex, &report), report);
+
+    // The transcript has the same report, in the terminal's words.
+    let mut said = text("refused", chat::failure::reported_text(&report));
+    assert!(chat::failure::mark_provider_error(
+        cagents::agent::Provider::Claude,
+        &mut said
+    ));
+    let update = Mirror::new(cagents::agent::Provider::Claude, place())
+        .update("s", &snapshot(vec![said]), true)
+        .unwrap();
+    let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
+        panic!("a report")
+    };
+    assert_eq!(body, "Claude sign-in expired.");
+}
+
+#[test]
 fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
     let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
     let held = snapshot(vec![text("a", "Hello")]);
@@ -475,6 +517,7 @@ fn delegated_sessions_show_their_owners_and_own_task_titles() {
         cache: None,
         context: None,
         request: None,
+        background: None,
     };
     let translated = session(&member, &HashMap::new(), &mut unnamed);
     assert_eq!(translated.id, id.to_string());
@@ -516,6 +559,46 @@ fn delegated_sessions_show_their_owners_and_own_task_titles() {
     );
 }
 
+/// The phone's few states stand, so an older app reads them: an agent whose
+/// work waits for its build works, one that finished and left a server up is
+/// idle. What goes on is said beside them.
+#[test]
+fn what_an_agent_left_running_is_said_beside_a_state_every_phone_knows() {
+    use cagents::agent::background::{Task, Tasks};
+    let mut snapshot = chat::Snapshot {
+        ready: true,
+        left_running: Tasks::new([Task::new(None, "npm run dev", true)]),
+        ..Default::default()
+    };
+    let says = |snapshot: &chat::Snapshot| {
+        let state = conversation_state(snapshot);
+        (state.activity, state.background)
+    };
+    assert_eq!(
+        says(&snapshot),
+        (
+            api::Activity::Idle,
+            Some("A background command is still running: npm run dev".into())
+        )
+    );
+    snapshot.busy = true;
+    snapshot.detail = chat::WAITING_ON_BACKGROUND_WORK.into();
+    assert_eq!(
+        says(&snapshot),
+        (
+            api::Activity::Working,
+            Some("Waiting for a background command: npm run dev".into())
+        )
+    );
+    snapshot.detail = "Working".into();
+    assert_eq!(says(&snapshot), (api::Activity::Working, None));
+    snapshot = chat::Snapshot {
+        ready: true,
+        ..Default::default()
+    };
+    assert_eq!(says(&snapshot), (api::Activity::Idle, None));
+}
+
 #[test]
 fn a_session_names_its_place_and_what_it_waits_for() {
     let channel = ChannelId::new();
@@ -547,6 +630,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         cache: None,
         context: None,
         request: None,
+        background: None,
     };
     let translated = session(&member, &HashMap::new(), &mut by_directory);
     assert_eq!(

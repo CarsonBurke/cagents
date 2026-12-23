@@ -641,6 +641,7 @@ impl Adapter for Acp {
             // The last subagent at work may have finished, leaving the turn
             // waiting only on background commands.
             self.awaits_background(&mut events);
+            self.publish_background(&mut events);
         }
         (!events.is_empty()).then(|| Step {
             events,
@@ -882,6 +883,7 @@ impl Adapter for Acp {
         if scoped && let Some(run) = run {
             RunActivity::Scope.publish(run, &mut step.events);
         }
+        self.publish_background(&mut step.events);
         self.annotate_restart(&mut step);
         Ok(step)
     }

@@ -115,6 +115,17 @@ pub fn return_focus<T>(opener: widget::Id) -> iced::Task<T> {
     iced::widget::operation::focus(opener)
 }
 
+/// Puts the keyboard on the first control of the popover just opened, whose
+/// content is the container `scope`, unless the reader opened it with the
+/// pointer: focus given after a click would ring that control for a reader
+/// who isn't on the keyboard. The other half of [`return_focus`].
+pub fn enter_popover<T: Send + 'static>(scope: widget::Id) -> iced::Task<T> {
+    if crate::interaction::pointer_pressed_last() {
+        return iced::Task::none();
+    }
+    focus_within(scope, FocusStep::First)
+}
+
 /// `content` answering Escape with `dismiss`, as a popover's surface does:
 /// first when the keyboard is inside it, before a focused field can take
 /// the key to blur itself, and otherwise when nothing in it claims the key.
@@ -458,14 +469,20 @@ pub enum InWindow {
     Opening,
     /// The surface is up: the dialog is laid out but not drawn.
     Hidden,
+    /// The surface is up and has the keyboard: as [`Self::Hidden`], and no
+    /// control in the window's copy takes the focus, or keeps it. The
+    /// surface has a control of the same identity for each, and a text field
+    /// gives up the focus once another takes it.
+    HandedOver,
 }
 
 /// A dialog drawn as a surface of its own, as wide and as tall as the
 /// window, for the window to keep in its place. While it isn't
-/// [`InWindow::Shown`], it takes the window's keys and the focus its opening
-/// gives one of its controls, and none of its presses or reading. The
-/// widget tree is the same whichever way it is kept, so a control focused
-/// while hidden keeps its focus once shown.
+/// [`InWindow::Shown`], it takes the window's keys and, until it is
+/// [`InWindow::HandedOver`], the focus its opening gives one of its controls,
+/// and none of its presses or reading. The widget tree is the same whichever
+/// way it is kept, so a control focused while hidden keeps its focus once
+/// shown.
 pub fn dialog_in_window<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     kept: InWindow,
@@ -474,6 +491,7 @@ pub fn dialog_in_window<'a, Message: 'a>(
         content: content.into(),
         hidden: kept != InWindow::Shown,
         scrim: kept == InWindow::Opening,
+        handed_over: kept == InWindow::HandedOver,
     })
 }
 
@@ -522,7 +540,8 @@ pub enum FocusStep {
 /// application's surfaces: for a popover drawn as a surface of its own,
 /// whose controls the window's own traversal would run on from.
 ///
-/// With no stop inside `scope`, the focus stays where it is; from outside
+/// The stop comes into view, as [`crate::interaction::reveal_focused`] has
+/// it. With no stop inside `scope`, the focus stays where it is; from outside
 /// it, `Next` goes to its first stop and `Previous` to its last.
 pub fn focus_within<T: Send + 'static>(scope: widget::Id, step: FocusStep) -> iced::Task<T> {
     use iced::advanced::widget::{Operation, operation};
@@ -641,6 +660,10 @@ pub fn focus_within<T: Send + 'static>(scope: widget::Id, step: FocusStep) -> ic
                 state.unfocus();
             }
         }
+        // The stop may be in a list that is scrolled away from it.
+        fn finish(&self) -> operation::Outcome<T> {
+            operation::Outcome::Chain(Box::new(crate::interaction::revealing_focused::<T>()))
+        }
     }
 
     iced::advanced::widget::operate(Count {
@@ -655,6 +678,58 @@ struct WindowDialog<'a, Message> {
     content: Element<'a, Message>,
     hidden: bool,
     scrim: bool,
+    handed_over: bool,
+}
+
+/// An operation over controls that are out of the keyboard's reach: it passes
+/// them by, and what had the focus among them no longer does.
+struct Unfocusable<'a, 'b>(&'a mut (dyn iced::advanced::widget::Operation + 'b));
+
+impl iced::advanced::widget::Operation for Unfocusable<'_, '_> {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        self.0
+            .traverse(&mut |operation| visit(&mut Unfocusable(operation)));
+    }
+
+    fn container(&mut self, id: Option<&widget::Id>, bounds: iced::Rectangle) {
+        self.0.container(id, bounds);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&widget::Id>,
+        bounds: iced::Rectangle,
+        content_bounds: iced::Rectangle,
+        translation: iced::Vector,
+        state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        self.0
+            .scrollable(id, bounds, content_bounds, translation, state);
+    }
+
+    fn focusable(
+        &mut self,
+        _id: Option<&widget::Id>,
+        _bounds: iced::Rectangle,
+        state: &mut dyn iced::advanced::widget::operation::Focusable,
+    ) {
+        if state.is_focused() {
+            state.unfocus();
+        }
+    }
+
+    fn text(&mut self, id: Option<&widget::Id>, bounds: iced::Rectangle, text: &str) {
+        self.0.text(id, bounds, text);
+    }
+
+    fn custom(
+        &mut self,
+        id: Option<&widget::Id>,
+        bounds: iced::Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        self.0.custom(id, bounds, state);
+    }
 }
 
 impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
@@ -694,9 +769,13 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         renderer: &cosmic::Renderer,
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
+        let content = self.content.as_widget_mut();
+        let tree = &mut tree.children[0];
+        if self.handed_over {
+            content.operate(tree, layout, renderer, &mut Unfocusable(operation));
+        } else {
+            content.operate(tree, layout, renderer, operation);
+        }
     }
 
     fn update(

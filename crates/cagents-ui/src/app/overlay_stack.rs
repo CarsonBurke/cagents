@@ -260,10 +260,7 @@ impl Cagents {
                     if let Some(dialog) = self.dialogs.worktree.take() {
                         dialog.cancel();
                     }
-                    if let Some(target) = self.nested_modal_focus_target() {
-                        return iced::widget::operation::focus(target).map(cosmic::Action::App);
-                    }
-                    return Task::none();
+                    return self.focus_after_dialog();
                 }
                 ModalLayer::Resume => return self.update_resume(resume_ui::Action::Close),
                 ModalLayer::PullRequest => {
@@ -272,10 +269,7 @@ impl Cagents {
                         self.dialogs.pull_request_generation =
                             self.dialogs.pull_request_generation.wrapping_add(1);
                     }
-                    if let Some(target) = self.nested_modal_focus_target() {
-                        return iced::widget::operation::focus(target).map(cosmic::Action::App);
-                    }
-                    return Task::none();
+                    return self.focus_after_dialog();
                 }
                 ModalLayer::ChatImageGallery
                 | ModalLayer::TerminalPaste
@@ -470,17 +464,45 @@ impl Cagents {
         self.modal_focus_target(top)
     }
 
+    /// Gives the keyboard back once a dialog has closed: to the dialog it
+    /// covered, or else to the focused pane's own control, or to the toolbar
+    /// with no pane open. Call it after the dialog's state is gone.
+    pub(super) fn focus_after_dialog(&mut self) -> Task<Message> {
+        let target = match self.top_modal() {
+            Some(ModalLayer::DaemonHealth) => return self.focus_daemon_health_after_cover(),
+            Some(covered) => self.modal_focus_target(covered),
+            None => Some(self.workspace.focused().map_or_else(
+                || widget::Id::new(TOOLBAR_FOCUS_ID),
+                |card| self.card_keyboard_focus(card),
+            )),
+        };
+        target.map_or_else(Task::none, |target| {
+            iced::widget::operation::focus(target).map(cosmic::Action::App)
+        })
+    }
+
     fn modal_focus_target(&self, layer: ModalLayer) -> Option<widget::Id> {
         match layer {
-            ModalLayer::AutomationApproval
-            | ModalLayer::TransientWorkClose
-            | ModalLayer::Device
-            | ModalLayer::ChatImageGallery
-            | ModalLayer::TerminalPaste
-            | ModalLayer::SessionRecovery
-            | ModalLayer::DaemonHealth
-            | ModalLayer::UpdateConfirmation
-            | ModalLayer::DirtyRepositoryClose => None,
+            // The restart question moves its own focus: see
+            // `focus_daemon_health_after_cover`.
+            ModalLayer::DaemonHealth => None,
+            ModalLayer::AutomationApproval => self.automation_approval_focus(),
+            ModalLayer::TransientWorkClose => {
+                Some(dialog_ui::Question::CloseWithUnsavedWork.initial_focus(
+                    widget::Id::new(TRANSIENT_CLOSE_CANCEL),
+                    widget::Id::new(TRANSIENT_CLOSE_DISCARD),
+                ))
+            }
+            ModalLayer::Device => Some(self.device_dialog_focus()),
+            ModalLayer::ChatImageGallery => Some(chat_ui::images::dialog_focus()),
+            ModalLayer::TerminalPaste => Some(terminal_ui::paste_focus()),
+            ModalLayer::SessionRecovery => Some(self.session_recovery_focus()),
+            ModalLayer::UpdateConfirmation => Some(update_ui::confirmation_focus()),
+            ModalLayer::DirtyRepositoryClose => self
+                .dialogs
+                .dirty_repository_close
+                .as_ref()
+                .map(|close| dirty_close_control_id(close.card, close.focused)),
             ModalLayer::AutomationDraft => Some(crate::automation_ui::draft_dialog_focus_id()),
             #[cfg(target_os = "linux")]
             ModalLayer::BrowserImport => Some(widget::Id::new("dialog.browser-import.cancel")),
@@ -687,6 +709,29 @@ impl Cagents {
                 );
             }
         }
+        if self.feedback_close_blocker().is_some() {
+            controls.push(
+                crate::ui_controls::button::primary("Return to feedback")
+                    .on_press(Message::ReturnToFeedbackBeforeClose)
+                    .into(),
+            );
+            if self.candidates_ui.can_discard_draft() {
+                controls.push(
+                    crate::ui_controls::button::destructive(
+                        if self.candidates_ui.unsent_candidates().nth(1).is_some() {
+                            "Discard all feedback"
+                        } else {
+                            "Discard feedback"
+                        },
+                    )
+                    .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                    .on_press(Message::DiscardFeedbackAndClose(
+                        self.dialogs.automation_close_generation,
+                    ))
+                    .into(),
+                );
+            }
+        }
         Some(dialog_ui::overlay(
             dialog_ui::confirmation_surface(
                 dialog_ui::Question::CloseWithUnsavedWork,
@@ -759,13 +804,13 @@ impl Cagents {
             .unwrap_or_else(|| "Repository".into());
         let mut rows: Vec<Element<'_, Message>> = vec![
             design::title(if runtime.has_durability_warning() {
-                format!("Confirm the save to {title} before closing")
+                format!("{title} is saved, but not confirmed")
             } else {
                 format!("Save changes to {title}?")
             })
             .into(),
             design::body(if runtime.has_durability_warning() {
-                "The file was replaced on disk, but its durability is still unconfirmed. Retry the save, or cancel and reload from disk before closing; discarding editor changes cannot resolve this warning."
+                "Retry the save to close it. To keep the file as it is instead, choose Cancel, then Reload in the editor."
             } else if matches!(close.intent, DirtyCloseIntent::Channel(_)) {
                 "This editor has unsaved changes. Save them before the channel is deleted, discard them, or cancel to keep the channel."
             } else {
@@ -778,6 +823,14 @@ impl Cagents {
             rows.push(
                 design::body(error.to_owned())
                     .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                    .into(),
+            );
+        }
+        if let Some(cause) = runtime.unconfirmed_save_cause() {
+            rows.push(
+                design::caption(cause.to_owned())
+                    .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             );
         }
@@ -1107,5 +1160,159 @@ mod tests {
         );
         app.resume_ui.open = false;
         assert!(app.nested_modal_focus_target().is_none());
+    }
+
+    /// What `task` gives the keyboard, among a control for each of
+    /// `candidates`.
+    fn keyboard_after(task: Task<Message>, candidates: &[widget::Id]) -> Option<widget::Id> {
+        let controls = candidates
+            .iter()
+            .map(|id| widget::text_input("", "").id(id.clone()).into());
+        crate::app::tests::focused_element(
+            widget::column::with_children(controls.collect::<Vec<Element<'_, Message>>>()).into(),
+            task,
+        )
+    }
+
+    fn worktree_dialog() -> WorktreeDialog {
+        WorktreeDialog::new(
+            ProjectId::new(),
+            PathBuf::from("/repo"),
+            WorktreeDraft {
+                base: "main".into(),
+                destination: "/worktrees".into(),
+                ..WorktreeDraft::default()
+            },
+        )
+    }
+
+    fn pull_request_dialog() -> PullRequestDialog {
+        PullRequestDialog {
+            repository: crate::github::GitHubRepoKey {
+                host: "github.com".into(),
+                port: None,
+                owner: "owner".into(),
+                name: "repository".into(),
+            },
+            project_id: ProjectId::new(),
+            worktree: None,
+            base: "main".into(),
+            head: "topic".into(),
+            title: "Title".into(),
+            body: PullRequestDescription(cosmic::widget::text_editor::Content::new()),
+            draft: false,
+            retry_confirmation: None,
+            candidate: None,
+        }
+    }
+
+    #[test]
+    fn a_dismissed_dialog_gives_the_keyboard_back() {
+        let opens: [(&str, fn(&mut Cagents)); 3] = [
+            ("worktree", |app| {
+                app.dialogs.worktree = Some(worktree_dialog());
+            }),
+            ("pull request", |app| {
+                app.dialogs.pull_request = Some(pull_request_dialog());
+            }),
+            ("device", |app| app.device_ui.open = true),
+        ];
+        for (name, open) in opens {
+            // To the pane that was in use, or with none to the toolbar.
+            for with_pane in [true, false] {
+                let mut app = crate::app::tests::context_inspector_test_app(with_pane);
+                let toolbar = widget::Id::new(TOOLBAR_FOCUS_ID);
+                let expected = app
+                    .workspace
+                    .focused()
+                    .map_or_else(|| toolbar.clone(), |card| app.card_keyboard_focus(card));
+                open(&mut app);
+                let task = app.cancel_form_dialog();
+                assert!(!app.modal_is_open(), "{name}");
+                assert_eq!(
+                    keyboard_after(task, &[toolbar, expected.clone()]),
+                    Some(expected),
+                    "{name}, with a pane: {with_pane}"
+                );
+            }
+
+            // To the dialog it covered, never to a pane beneath that.
+            let mut app = crate::app::tests::context_inspector_test_app(true);
+            let pane = app.card_keyboard_focus(app.workspace.focused().unwrap());
+            open(&mut app);
+            let covered = app.nested_modal_focus_target().expect(name);
+            app.dialogs.transient_work_close = Some(window::Id::unique());
+            let task = app.cancel_form_dialog();
+            assert_eq!(
+                keyboard_after(task, &[pane, covered.clone()]),
+                Some(covered),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_device_dialog_opens_with_the_keyboard_in_it() {
+        use iced::futures::{FutureExt, StreamExt};
+
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let pane = app.card_keyboard_focus(app.workspace.focused().unwrap());
+
+        let task = app.update_device(device_ui::Action::Configure);
+        let name = app.device_dialog_focus();
+        assert_eq!(
+            keyboard_after(task, &[pane, name.clone()]),
+            Some(name.clone())
+        );
+        // The dialog draws the control the keyboard was sent to.
+        assert_eq!(
+            crate::app::tests::focused_element(
+                app.device_dialog(),
+                iced::widget::operation::focus(name.clone()).map(cosmic::Action::App),
+            ),
+            Some(name)
+        );
+
+        // So it does for a file a link names, whose contents come later.
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let pane = app.card_keyboard_focus(app.workspace.focused().unwrap());
+        let task = app.update_device(device_ui::Action::OpenFile {
+            path: "/notes/guide.md".into(),
+            fragment: None,
+        });
+        let folder = app.device_dialog_focus();
+        // What follows asks the device's daemon for the folder.
+        let first = iced::runtime::task::into_stream(task)
+            .expect("opening moves the keyboard")
+            .next()
+            .now_or_never();
+        let Some(Some(iced::runtime::Action::Widget(focus))) = first else {
+            panic!("the keyboard moves first");
+        };
+        let focus = iced::advanced::widget::operate(focus).map(|()| unreachable!());
+        assert_eq!(keyboard_after(focus, &[pane, folder.clone()]), Some(folder));
+    }
+
+    /// An image over the window leaves the keyboard with what it covered,
+    /// be that a question asked meanwhile.
+    #[test]
+    fn a_closed_device_image_gives_the_keyboard_back() {
+        for asked in [false, true] {
+            let mut app = crate::app::tests::context_inspector_test_app(true);
+            let pane = app.card_keyboard_focus(app.workspace.focused().unwrap());
+            if asked {
+                app.dialogs.transient_work_close = Some(window::Id::unique());
+            }
+            let question = widget::Id::new(TRANSIENT_CLOSE_CANCEL);
+            let expected = app
+                .nested_modal_focus_target()
+                .unwrap_or_else(|| pane.clone());
+            let task = app.close_device_image();
+            assert_eq!(
+                keyboard_after(task, &[pane, question, expected.clone()]),
+                Some(expected),
+                "a question asked: {asked}"
+            );
+        }
     }
 }

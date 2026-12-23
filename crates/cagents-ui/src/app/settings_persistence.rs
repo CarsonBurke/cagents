@@ -281,6 +281,7 @@ impl Cagents {
             projects_sidebar_collapsed: self.chrome_ui.projects_collapsed,
             sidebar_width: self.settings.sidebar_width,
             inspector_width: self.settings.inspector_width,
+            inspector_fit: self.settings.inspector_fit,
             context_inspector_open: self
                 .workspace
                 .focused()
@@ -515,6 +516,7 @@ impl Cagents {
                 }
             };
             self.status = Some(terminal_theme_failure(
+                Raised::Background,
                 pane.as_ref().map(|(card, pane)| (*card, pane.as_str())),
                 error,
             ));
@@ -922,6 +924,9 @@ impl Cagents {
                 ));
             }
         }
+        if previous.expand_description_sections != self.settings.expand_description_sections {
+            self.synchronize_descriptions();
+        }
         if previous.editor_auto_save != self.settings.editor_auto_save {
             let auto_save = self.settings.editor_auto_save;
             tasks.extend(self.cards.iter_mut().filter_map(|(&card, runtime)| {
@@ -1035,6 +1040,7 @@ impl Cagents {
 /// [`NoticeKey::TerminalThemes`], which the next theme applied replaces and
 /// which withdraws once each refusing terminal starts or closes.
 pub(super) fn terminal_theme_failure(
+    raised: Raised,
     pane: Option<(CardId, &str)>,
     cause: impl std::fmt::Display,
 ) -> TransientNotice {
@@ -1043,6 +1049,7 @@ pub(super) fn terminal_theme_failure(
         None => ("some terminals", "they keep their previous colors"),
     };
     let notice = TransientNotice::failure(
+        raised,
         format!("Couldn't apply the terminal theme to {subject}, so {outcome}."),
         cause,
     );
@@ -1061,8 +1068,11 @@ mod tests {
     #[test]
     fn a_refused_terminal_theme_names_the_pane_and_how_to_retry() {
         let card = CardId::new();
-        let notice =
-            terminal_theme_failure(Some((card, "“Terminal 2”")), "terminal worker has closed");
+        let notice = terminal_theme_failure(
+            Raised::Background,
+            Some((card, "“Terminal 2”")),
+            "terminal worker has closed",
+        );
         assert_eq!(
             notice.message,
             "Couldn't apply the terminal theme to “Terminal 2”, so it keeps its previous colors."
@@ -1075,7 +1085,7 @@ mod tests {
             notice.details.as_deref(),
             Some("terminal worker has closed")
         );
-        let several = terminal_theme_failure(None, "x");
+        let several = terminal_theme_failure(Raised::Background, None, "x");
         assert!(
             several
                 .message
@@ -1242,7 +1252,11 @@ mod tests {
         let pane = app.terminal_notice_pane(card);
 
         // Raised earlier in the same update and not yet drained into the log.
-        app.status = Some(terminal_theme_failure(Some((card, &pane)), "stale failure"));
+        app.status = Some(terminal_theme_failure(
+            Raised::Background,
+            Some((card, &pane)),
+            "stale failure",
+        ));
         app.synchronize_terminal_theme();
         assert!(
             app.status.is_none(),

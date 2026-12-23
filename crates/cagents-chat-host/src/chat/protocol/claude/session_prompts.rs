@@ -256,11 +256,13 @@ impl Claude {
             Some(fired.new_id()),
         )
     }
-    /// Bytes of queued messages Claude Code has yet to take.
+    /// Bytes of queued messages Claude Code has yet to take, or that a Stop
+    /// took back out of its queue.
     pub(super) fn retained_bytes(&self) -> usize {
         self.submissions
             .values()
             .map(|submission| submission.deferred_bytes)
+            .chain(self.held.iter().map(|held| held.bytes))
             .sum()
     }
 
@@ -285,7 +287,12 @@ impl Claude {
                 "This Claude version does not advertise verified async message delivery".into(),
             );
         }
-        if self.submissions.len() >= chat::QueuedMessage::LIMIT {
+        let held = if mode == PromptMode::Send {
+            0
+        } else {
+            self.held.len()
+        };
+        if self.submissions.len() + held >= chat::QueuedMessage::LIMIT {
             return Err("Too many pending Claude messages".into());
         }
         if text.len() > MAX_TEXT {
@@ -443,7 +450,7 @@ impl Claude {
                 };
                 if !courier {
                     self.queued.insert(position, input.preview.clone());
-                    step.events.push(Event::QueueChanged(self.queued.clone()));
+                    step.events.push(self.queue_listing());
                 }
                 Some(items)
             } else {
@@ -459,6 +466,7 @@ impl Claude {
                     admitted: false,
                     courier,
                     released: false,
+                    hold: None,
                 },
             );
         }

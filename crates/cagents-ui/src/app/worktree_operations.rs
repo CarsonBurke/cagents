@@ -191,13 +191,15 @@ impl Cagents {
             .is_some_and(|origin| !self.pr_creation_origin_is_current(origin))
         {
             self.status = Some(TransientNotice::warning(
-                "The owning PR changed. Prepare checkout again.",
+                Raised::Asked,
+                "The pull request changed, so nothing was checked out. Start the checkout again.",
             ));
             return Task::none();
         }
         let Some(session) = self.session.as_ref() else {
             self.status = Some(TransientNotice::error(
-                "Worktree creation requires an available durable journal. No Git mutation was started.",
+                Raised::Asked,
+                "This window can't save what it does right now, so no worktree was made. Restart Cagents, then try again.",
             ));
             return Task::none();
         };
@@ -430,8 +432,10 @@ impl Cagents {
                         })
                         .map(|project| project.id);
                     let Some(project) = project else {
-                        self.status =
-                            Some(TransientNotice::warning(unowned_operation_notice(&report)));
+                        self.status = Some(TransientNotice::warning(
+                            Raised::Background,
+                            unowned_operation_notice(&report),
+                        ));
                         continue;
                     };
                     self.worktree_operations.insert(
@@ -464,6 +468,7 @@ impl Cagents {
             }
             Err(error) => {
                 self.status = Some(TransientNotice::failure(
+                    Raised::Background,
                     "Couldn't check on worktree changes that were under way when cagents last closed, so they aren't listed.",
                     error,
                 ))
@@ -544,10 +549,10 @@ pub(super) fn created_worktree_notice(
             None => warning.message.clone(),
         });
     let Some(first) = lines.next() else {
-        return TransientNotice::success(created);
+        return TransientNotice::success(Raised::Asked, created);
     };
     let rest: Vec<_> = lines.collect();
-    let notice = TransientNotice::warning(format!("{created}. {first}"));
+    let notice = TransientNotice::warning(Raised::Asked, format!("{created}. {first}"));
     if rest.is_empty() {
         notice
     } else {

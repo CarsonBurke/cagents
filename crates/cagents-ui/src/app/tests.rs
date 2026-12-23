@@ -574,7 +574,8 @@ fn acknowledging_the_last_recovery_notice_releases_workspace_input() {
             Some(1),
         ));
         app.save_health = Some(health);
-        app.status = other_notice.then(|| TransientNotice::error("another failure"));
+        app.status =
+            other_notice.then(|| TransientNotice::error(Raised::Background, "another failure"));
         let _ = app.update(Message::ChromeUi(chrome_ui::Action::ToggleNotices));
         assert!(app.chrome_ui.is_open());
         let _ = app.update(Message::AcknowledgeSessionRecovery);
@@ -1500,6 +1501,7 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
         let preparation = crate::model::OperationId::new();
         app.preparing_pr_checkouts.insert(card, preparation);
         app.report_notice(TransientNotice::progress(
+            Raised::Background,
             NoticeKey::PrCheckout(card),
             "Preparing PR checkout…",
         ));
@@ -1551,7 +1553,7 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
         assert!(
             app.notices
                 .recent()
-                .any(|entry| entry.notice.message.contains("checkout reconciliation"))
+                .any(|entry| entry.notice.message.contains("still being checked out"))
         );
     }
     app.workspace.request_close(card).unwrap();
@@ -1566,7 +1568,7 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
     assert!(
         app.window_update_blocker()
             .unwrap()
-            .contains("checkout reconciliation")
+            .contains("still being checked out")
     );
     drop(app.update_update_ui(update_ui::Action::StartApply));
     assert!(
@@ -1574,7 +1576,7 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
             .as_ref()
             .unwrap()
             .message
-            .contains("checkout reconciliation")
+            .contains("still being checked out")
     );
     drop(app.update(Message::WindowCloseRequested(window)));
     assert!(app.window_exit.exit.is_none());
@@ -1653,6 +1655,42 @@ async fn automation_draft_window_close_keeps_work_and_restarts_close_after_disca
         window_close::close_save_reply(app.update(Message::WindowCloseRequested(window))).await;
     drop(app.update(reply));
     assert!(app.window_exit.exit.is_some());
+}
+/// An update restarts every window, so it waits for what is written only in
+/// one, wherever it was started.
+#[test]
+fn an_update_waits_for_automation_and_command_drafts() {
+    use crate::automation_ui;
+    let mut app = context_inspector_test_app(false);
+    let prepare = |app: &mut Cagents| {
+        let (response, answer) = std::sync::mpsc::sync_channel(1);
+        drop(app.update(Message::UiUpdate(instance::UiUpdateRequest {
+            action: instance::UiUpdateAction::Prepare,
+            response,
+        })));
+        answer.try_recv().ok()
+    };
+    app.automation_ui.update(automation_ui::Action::New);
+    assert!(app.window_update_blocker().is_none(), "nothing typed yet");
+    app.automation_ui.update(automation_ui::Action::Field(
+        automation_ui::Field::Name,
+        "Unsaved automation".into(),
+    ));
+    let answer = prepare(&mut app).expect("the update hears why it waits");
+    assert!(
+        answer.contains("automation has unsaved changes"),
+        "{answer}"
+    );
+    assert!(app.automation_ui.discard_draft_before_close());
+
+    let pane = |action| Message::Commands(command_ui::Action::Pane(action));
+    drop(app.update(pane(crate::command_ui::Action::New)));
+    drop(app.update(pane(crate::command_ui::Action::Field(
+        crate::command_ui::Field::Name,
+        "Unsaved command".into(),
+    ))));
+    let answer = prepare(&mut app).expect("the update hears why it waits");
+    assert!(answer.contains("command has unsaved changes"), "{answer}");
 }
 #[test]
 fn automation_draft_window_close_rejects_discard_from_an_older_prompt() {
@@ -1883,7 +1921,7 @@ pub(super) fn install_workspace(
 }
 
 /// Shows the sidebar's panel fixture and returns its active worktree.
-fn install_panel(app: &mut Cagents) -> ActiveWorktreeKey {
+pub(super) fn install_panel(app: &mut Cagents) -> ActiveWorktreeKey {
     app.sidebar_model = sidebar::test_support::panel_model();
     app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
     app.sidebar_state.active_worktree().unwrap().clone()
@@ -2339,6 +2377,21 @@ pub(super) fn app_showing_a_page() -> (Cagents, CardId) {
     (app, card)
 }
 
+/// Gives the sidebar a project, which its search needs to be drawn.
+#[cfg(target_os = "linux")]
+pub(super) fn with_a_project(app: &mut Cagents) {
+    app.sidebar_model
+        .projects
+        .push(sidebar::SidebarProject::new(
+            crate::model::ProjectId::new(),
+            crate::repository::RepositoryId(uuid::Uuid::new_v4()),
+            "Project".into(),
+            "/repo".into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+}
+
 /// Draws the window's frame with the keyboard in `control`, as a focus
 /// operation leaves it, and applies what the frame's widgets report.
 #[cfg(target_os = "linux")]
@@ -2363,7 +2416,11 @@ pub(super) fn draw_focused(app: &mut Cagents, control: Option<&widget::Id>) {
     );
     drop(ui);
     for message in published {
-        if let cosmic::Action::App(message @ Message::BrowserTyping { .. }) = message {
+        if let cosmic::Action::App(
+            message @ (Message::BrowserTyping { .. }
+            | Message::BrowserDialog(_, browser_dialog::Action::Focused(_))),
+        ) = message
+        {
             drop(app.update(message));
         }
     }
@@ -3516,9 +3573,13 @@ fn work_in_progress_waits_for_its_outcome_and_is_not_shown_as_done() {
     let now = Instant::now();
     let key = NoticeKey::DeviceFileOpen(uuid::Uuid::new_v4());
     let mut log = NoticeLog::default();
-    log.record_at(TransientNotice::success("Copied."), now);
+    log.record_at(TransientNotice::success(Raised::Background, "Copied."), now);
     log.record_at(
-        TransientNotice::progress(key.clone(), "Opening report.pdf from fw16… 10%"),
+        TransientNotice::progress(
+            Raised::Background,
+            key.clone(),
+            "Opening report.pdf from fw16… 10%",
+        ),
         now,
     );
     assert_eq!(log.severity(), Some(NoticeSeverity::Progress));
@@ -3536,7 +3597,11 @@ fn work_in_progress_waits_for_its_outcome_and_is_not_shown_as_done() {
     assert_eq!(remaining, ["Opening report.pdf from fw16… 10%"]);
 
     log.record_at(
-        TransientNotice::progress(key.clone(), "Opening report.pdf from fw16… 10%"),
+        TransientNotice::progress(
+            Raised::Background,
+            key.clone(),
+            "Opening report.pdf from fw16… 10%",
+        ),
         now,
     );
     assert_eq!(
@@ -3547,11 +3612,17 @@ fn work_in_progress_waits_for_its_outcome_and_is_not_shown_as_done() {
 
     // A flood of failures pushes out older failures before the work.
     for n in 0..NOTICE_LOG_CAPACITY {
-        log.record_at(TransientNotice::error(format!("Failure {n}")), now);
+        log.record_at(
+            TransientNotice::error(Raised::Background, format!("Failure {n}")),
+            now,
+        );
     }
     assert!(log.has(key.clone()), "work under way outlasts a flood");
 
-    log.record_at(TransientNotice::warning("Saving is behind."), now);
+    log.record_at(
+        TransientNotice::warning(Raised::Background, "Saving is behind."),
+        now,
+    );
     assert_eq!(log.severity(), Some(NoticeSeverity::Error));
 
     let before = log.len();
@@ -3572,15 +3643,15 @@ fn keyed_notices_replace_and_resolve_their_own_report() {
     let card = CardId::new();
     let key = NoticeKey::ChatAttach(card);
     let mut log = NoticeLog::default();
-    log.record(TransientNotice::warning("unrelated"));
+    log.record(TransientNotice::warning(Raised::Background, "unrelated"));
     log.record(
-        TransientNotice::error("Could not reopen “Fix parser”.")
+        TransientNotice::error(Raised::Background, "Could not reopen “Fix parser”.")
             .with_details("Exact native chat not found")
             .with_key(key.clone()),
     );
     let first = log.recent().next().unwrap().id;
     log.record(
-        TransientNotice::error("Could not reopen “Fix parser”.")
+        TransientNotice::error(Raised::Background, "Could not reopen “Fix parser”.")
             .with_details("daemon refused")
             .with_key(key.clone()),
     );
@@ -3590,7 +3661,7 @@ fn keyed_notices_replace_and_resolve_their_own_report() {
     assert_ne!(replaced.id, first, "a Dismiss for the old report is stale");
     // An identical report under the same key is a repeat, as unkeyed.
     log.record(
-        TransientNotice::error("Could not reopen “Fix parser”.")
+        TransientNotice::error(Raised::Background, "Could not reopen “Fix parser”.")
             .with_details("daemon refused")
             .with_key(key.clone()),
     );
@@ -3598,10 +3669,13 @@ fn keyed_notices_replace_and_resolve_their_own_report() {
 
     // Another object's report under the same operation is its own.
     let other = NoticeKey::ChatAttach(CardId::new());
-    log.record(TransientNotice::error("Could not reopen “Other”.").with_key(other.clone()));
+    log.record(
+        TransientNotice::error(Raised::Background, "Could not reopen “Other”.")
+            .with_key(other.clone()),
+    );
     assert_eq!(log.len(), 3);
 
-    log.record(TransientNotice::success("Reopened.").with_key(key.clone()));
+    log.record(TransientNotice::success(Raised::Background, "Reopened.").with_key(key.clone()));
     assert_eq!(log.len(), 3, "the success takes the failure's place");
     assert!(
         log.recent()
@@ -3625,12 +3699,24 @@ fn successes_expire_and_failures_remain() {
     let now = Instant::now();
     let mut log = NoticeLog::default();
     assert_eq!(log.next_expiry(), None);
-    log.record_at(TransientNotice::error("Could not reopen"), now);
-    log.record_at(TransientNotice::warning("May be stale"), now);
+    log.record_at(
+        TransientNotice::error(Raised::Background, "Could not reopen"),
+        now,
+    );
+    log.record_at(
+        TransientNotice::warning(Raised::Background, "May be stale"),
+        now,
+    );
     assert_eq!(log.next_expiry(), None, "nothing here retires on a timer");
-    log.record_at(TransientNotice::success("Account added."), now);
+    log.record_at(
+        TransientNotice::success(Raised::Background, "Account added."),
+        now,
+    );
     let later = now + Duration::from_secs(2);
-    log.record_at(TransientNotice::success("Copied."), later);
+    log.record_at(
+        TransientNotice::success(Raised::Background, "Copied."),
+        later,
+    );
     assert_eq!(log.next_expiry(), Some(now + NOTICE_SUCCESS_LIFETIME));
 
     log.expire(now + NOTICE_SUCCESS_LIFETIME - Duration::from_millis(1));
@@ -3641,7 +3727,7 @@ fn successes_expire_and_failures_remain() {
 
     // A repeat of a confirmation is a fresh one, and waits afresh.
     log.record_at(
-        TransientNotice::success("Copied."),
+        TransientNotice::success(Raised::Background, "Copied."),
         later + Duration::from_secs(5),
     );
     log.expire(later + NOTICE_SUCCESS_LIFETIME);
@@ -3658,6 +3744,7 @@ fn successes_expire_and_failures_remain() {
 #[test]
 fn a_failure_keeps_the_raw_cause_out_of_its_headline() {
     let notice = TransientNotice::failure(
+        Raised::Background,
         "Couldn't save settings. Try again.",
         "Permission denied (os error 13)",
     );
@@ -3668,7 +3755,11 @@ fn a_failure_keeps_the_raw_cause_out_of_its_headline() {
         Some("Permission denied (os error 13)")
     );
 
-    let notice = TransientNotice::failure("Couldn't load Work.", DAEMON_OUTAGE_ERROR);
+    let notice = TransientNotice::failure(
+        Raised::Background,
+        "Couldn't load Work.",
+        DAEMON_OUTAGE_ERROR,
+    );
     assert_eq!(notice.message, "Couldn't load Work.");
     assert_eq!(
         notice.details.as_deref(),
@@ -3677,12 +3768,19 @@ fn a_failure_keeps_the_raw_cause_out_of_its_headline() {
     // The daemon banner still speaks for a transport failure nobody asked for.
     assert!(notice.replaced_by(&DAEMON_OUTAGE));
     // A message that already asks for a retry doesn't say it twice.
-    let notice = TransientNotice::failure("Couldn't load Work. Try again.", DAEMON_OUTAGE_ERROR);
+    let notice = TransientNotice::failure(
+        Raised::Background,
+        "Couldn't load Work. Try again.",
+        DAEMON_OUTAGE_ERROR,
+    );
     assert_eq!(notice.details.as_deref(), Some(DAEMON_OUTAGE_ERROR));
     assert!(notice.replaced_by(&DAEMON_OUTAGE));
 
-    let notice = TransientNotice::warning("Local Git changes are checked once a minute.")
-        .with_cause("inotify watch limit reached");
+    let notice = TransientNotice::warning(
+        Raised::Background,
+        "Local Git changes are checked once a minute.",
+    )
+    .with_cause("inotify watch limit reached");
     assert_eq!(notice.severity, NoticeSeverity::Warning);
     assert_eq!(
         notice.details.as_deref(),
@@ -3795,10 +3893,19 @@ fn a_worktree_that_cannot_be_held_open_says_why_in_plain_words() {
 fn a_success_flood_preserves_unresolved_failures() {
     let now = Instant::now();
     let mut log = NoticeLog::default();
-    log.record_at(TransientNotice::error("Still disconnected"), now);
-    log.record_at(TransientNotice::warning("May be stale"), now);
+    log.record_at(
+        TransientNotice::error(Raised::Background, "Still disconnected"),
+        now,
+    );
+    log.record_at(
+        TransientNotice::warning(Raised::Background, "May be stale"),
+        now,
+    );
     for index in 0..NOTICE_LOG_CAPACITY * 2 {
-        log.record_at(TransientNotice::success(format!("Copied {index}.")), now);
+        log.record_at(
+            TransientNotice::success(Raised::Background, format!("Copied {index}.")),
+            now,
+        );
         assert!(log.len() <= NOTICE_LOG_CAPACITY);
     }
     log.expire(now + NOTICE_SUCCESS_LIFETIME);
@@ -3815,9 +3922,12 @@ fn a_success_flood_preserves_unresolved_failures() {
 fn the_newest_notice_survives_a_full_log_of_worse_ones() {
     let mut log = NoticeLog::default();
     for index in 0..NOTICE_LOG_CAPACITY {
-        log.record(TransientNotice::error(format!("error {index}")));
+        log.record(TransientNotice::error(
+            Raised::Background,
+            format!("error {index}"),
+        ));
     }
-    log.record(TransientNotice::warning("May be stale"));
+    log.record(TransientNotice::warning(Raised::Background, "May be stale"));
     assert_eq!(log.len(), NOTICE_LOG_CAPACITY);
     let messages = log
         .recent()
@@ -3827,7 +3937,7 @@ fn the_newest_notice_survives_a_full_log_of_worse_ones() {
     assert!(!messages.contains(&"error 0"), "the oldest error made room");
     assert!(messages.contains(&"error 1"));
 
-    log.record(TransientNotice::success("Copied."));
+    log.record(TransientNotice::success(Raised::Background, "Copied."));
     let messages = log
         .recent()
         .map(|entry| entry.notice.message.as_str())
@@ -3846,13 +3956,19 @@ fn a_paused_countdown_resumes_where_it_stopped() {
     let start = Instant::now();
     let at = |seconds| start + Duration::from_secs(seconds);
     let mut log = NoticeLog::default();
-    log.record_at(TransientNotice::success("Account added."), start);
+    log.record_at(
+        TransientNotice::success(Raised::Background, "Account added."),
+        start,
+    );
     assert_eq!(log.next_expiry(), Some(at(6)));
 
     log.pause(at(2));
     log.pause(at(3));
     assert_eq!(log.next_expiry(), None, "no timer runs while paused");
-    log.record_at(TransientNotice::success("Copied."), at(4));
+    log.record_at(
+        TransientNotice::success(Raised::Background, "Copied."),
+        at(4),
+    );
     log.expire(at(100));
     assert_eq!(log.len(), 2, "nothing retires while paused");
 
@@ -3873,15 +3989,18 @@ fn a_paused_countdown_resumes_where_it_stopped() {
 fn the_notice_log_collapses_repeats_and_bounds_itself() {
     let mut log = NoticeLog::default();
     for message in ["first failure", "second failure"] {
-        log.record(TransientNotice::error(message.to_owned()));
+        log.record(TransientNotice::error(
+            Raised::Background,
+            message.to_owned(),
+        ));
     }
     // An identical message collapses onto the entry it repeats rather than
     // adding a second one, and it does so wherever that entry already sits:
     // a poll raising two failures in turn alternates them, which is exactly
     // the case a tail-only comparison got wrong.
     for _ in 0..5 {
-        log.record(TransientNotice::error("first failure"));
-        log.record(TransientNotice::error("second failure"));
+        log.record(TransientNotice::error(Raised::Background, "first failure"));
+        log.record(TransientNotice::error(Raised::Background, "second failure"));
     }
     assert_eq!(log.len(), 2);
     let mut recent = log.recent();
@@ -3903,7 +4022,10 @@ fn the_notice_log_collapses_repeats_and_bounds_itself() {
     // Distinct messages past capacity drop the oldest of the lowest
     // severity, never grow, and never push out the unresolved error.
     for index in 0..NOTICE_LOG_CAPACITY * 2 {
-        log.record(TransientNotice::warning(format!("failure {index}")));
+        log.record(TransientNotice::warning(
+            Raised::Background,
+            format!("failure {index}"),
+        ));
     }
     assert_eq!(log.len(), NOTICE_LOG_CAPACITY);
     assert_eq!(log.severity(), Some(NoticeSeverity::Error));
@@ -3980,9 +4102,9 @@ fn review_file_panel_control_remains_accessible_across_pane_widths() {
     };
     let mut pane = app.pull_request_pane(&view);
     let renderer = headless_renderer();
-    // Until a file is chosen the panel holds what to choose from, the pull
-    // requests or the review's files, so only a file's diff folds it away on
-    // a narrow card unasked.
+    // The panel holds the pull requests to choose from until one is chosen,
+    // so only a review folds it away on a narrow card unasked: its
+    // description, and then a file's diff, needs the room.
     #[derive(Clone, Copy)]
     enum Review {
         Browsing,
@@ -3994,9 +4116,11 @@ fn review_file_panel_control_remains_accessible_across_pane_widths() {
         (260.0, None, Review::Browsing, "Hide pull requests"),
         (260.0, Some(true), Review::Browsing, "Show pull requests"),
         (500.0, None, Review::Browsing, "Hide pull requests"),
-        (260.0, None, Review::Opened, "Hide review files"),
-        (500.0, None, Review::Opened, "Hide review files"),
-        (500.0, Some(true), Review::Opened, "Show review files"),
+        (260.0, None, Review::Opened, "Show review files"),
+        (260.0, Some(false), Review::Opened, "Hide review files"),
+        (500.0, None, Review::Opened, "Show review files"),
+        (900.0, None, Review::Opened, "Hide review files"),
+        (900.0, Some(true), Review::Opened, "Show review files"),
         (260.0, None, Review::FileChosen, "Show review files"),
         (260.0, Some(false), Review::FileChosen, "Hide review files"),
         (500.0, None, Review::FileChosen, "Show review files"),
@@ -4005,7 +4129,7 @@ fn review_file_panel_control_remains_accessible_across_pane_widths() {
         pane.file_panel_collapsed = collapsed;
         pane.review = match review {
             Review::Browsing => app.pull_request_pane(&view).review,
-            Review::Opened => ready_unselected(),
+            Review::Opened => ready_unselected().with_descriptions(false),
             Review::FileChosen => ready(),
         };
         drop(app.workspace.resize_viewport(width));
@@ -4304,7 +4428,7 @@ impl CloseSaveFixture {
             if !runtime.is_saving() && runtime.is_dirty() && runtime.blocks_navigation()
                 && runtime.editor_text().as_deref() == Some("A\n")
                 && runtime.save_error().is_some_and(|message|
-                    message.contains(&error) && message.contains("replaced on disk")))
+                    message.contains(&error) && message.contains("might not survive a power cut")))
         );
         let mut target = std::fs::OpenOptions::new()
             .write(true)
@@ -4424,7 +4548,8 @@ fn editor_input_projects_only_when_it_changes_what_the_projection_reads() {
         }),
         Message::Palette(palette_ui::Action::Query("note".into())),
         Message::ContextInspector(InspectorAction::Resize {
-            width: app.settings.inspector_width + 0.2,
+            card,
+            width: app.pane_inspector_width(card) + 0.2,
         }),
     ] {
         drop(app.update(message));
@@ -4823,7 +4948,7 @@ fn application_close_advances_only_after_current_durability_fence_resolves() {
     assert!(
         matches!(app.cards.get(&first), Some(CardRuntime::Repository(runtime))
         if runtime.is_dirty() && !runtime.is_saving() && runtime.blocks_navigation()
-            && runtime.save_error().is_some_and(|warning| warning.contains("replaced on disk")))
+            && runtime.save_error().is_some_and(|warning| warning.contains("might not survive a power cut")))
     );
     app.cards.insert(
         second,
@@ -4901,7 +5026,7 @@ fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
         assert!(
             runtime
                 .save_error()
-                .is_some_and(|warning| warning.contains("replaced on disk")),
+                .is_some_and(|warning| warning.contains("might not survive a power cut")),
             "window close: {window_close}"
         );
 
@@ -4918,7 +5043,7 @@ fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
             "window close: {window_close}"
         );
         assert!(
-            message.contains("replaced on disk"),
+            message.contains("might not survive a power cut"),
             "window close: {window_close}"
         );
         assert!(runtime.blocks_navigation(), "window close: {window_close}");
@@ -4964,6 +5089,7 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
             repository: GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
             number: 1,
             url: Url::parse("https://github.com/o/r/pull/1").unwrap(),
+            changes: false,
         }),
         Message::PullRequestUi(pull_request_ui::Action::OpenChanges {
             card: focused,
@@ -5726,7 +5852,10 @@ fn pull_request_failure_closes_chrome_popup_and_focuses_the_visible_form() {
         for result in pull_request_failures() {
             let mut app = context_inspector_test_app(false);
             let dialog = submitted_pull_request(&mut app);
-            app.status = Some(TransientNotice::error("another failure"));
+            app.status = Some(TransientNotice::error(
+                Raised::Background,
+                "another failure",
+            ));
             let mut frames = AppFrames::new();
             let open = app.update(Message::ChromeUi(action.clone()));
             frames.settle(&mut app, open);
@@ -7433,7 +7562,10 @@ fn context_inspector_resize_persists_only_when_the_gesture_finishes() {
     let mut app = context_inspector_test_app(true);
     let path = writable_settings(&mut app, directory.path());
 
+    let card = app.workspace.focused().unwrap();
+    drop(app.workspace.resize_viewport(1600.0));
     let _live_resize = app.update(Message::ContextInspector(InspectorAction::Resize {
+        card,
         width: 384.0,
     }));
     assert_eq!(app.settings.inspector_width, 384.0);
@@ -10090,6 +10222,267 @@ mod repository_clone_navigation {
         );
     }
 
+    /// The file whose row in `card`'s inspector has the keyboard once `task`
+    /// has run, and its group, as Enter there says. Drawing the pane blocks on
+    /// an executor of its own, so the test's has to have another thread.
+    fn focused_file(
+        app: &Cagents,
+        card: CardId,
+        size: iced::Size,
+        cache: &mut cosmic::iced::runtime::user_interface::Cache,
+        task: Task<Message>,
+    ) -> Option<(String, ChangeArea)> {
+        use cosmic::iced::futures::FutureExt;
+        use cosmic::iced::runtime::user_interface::UserInterface;
+
+        tokio::task::block_in_place(|| {
+            let mut renderer = headless_renderer();
+            let mut ui = UserInterface::build(
+                app.card_view(card, true, false),
+                size,
+                std::mem::take(cache),
+                &mut renderer,
+            );
+            let mut actions = iced::runtime::task::into_stream(task).expect("a task");
+            // What is left is timers that outlive the test.
+            while let Some(Some(action)) = actions.next().now_or_never() {
+                let iced::runtime::Action::Widget(mut walk) = action else {
+                    continue;
+                };
+                loop {
+                    ui.operate(&renderer, walk.as_mut());
+                    match walk.finish() {
+                        iced::advanced::widget::operation::Outcome::Chain(next) => walk = next,
+                        _ => break,
+                    }
+                }
+            }
+            *cache = ui.into_cache();
+            let enter = KeyPress::named(keyboard::key::Named::Enter).event();
+            let (messages, _) = super::super::pane_inspector::tests::pane_keyboard(
+                app,
+                card,
+                size,
+                cache,
+                Task::none(),
+                &[iced::Event::Keyboard(enter)],
+            );
+            messages.into_iter().find_map(|message| match message {
+                Message::InspectorSidebar(_, SidebarAction::OpenChange { path, area, .. }) => {
+                    Some((path.display().into_owned(), area))
+                }
+                _ => None,
+            })
+        })
+    }
+
+    /// Escape in a comparison opened from the keyboard goes back to its
+    /// file's row in the panel. Once that file is staged, that is its row
+    /// under Staged, or until the pane knows, the row after where it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn escape_in_a_comparison_returns_to_its_files_row() {
+        use cosmic::iced::runtime::user_interface::Cache;
+
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        let size = iced::Size::new(1200.0, 900.0);
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(size.width),
+        }));
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let key = bind_sidebar(&mut app, &fixture, card);
+        app.open_pane_inspector_now(card);
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key));
+        let read = |app: &mut Cagents| {
+            let snapshot = RepositoryService::system("git")
+                .snapshot_with_options(
+                    &fixture.root,
+                    crate::repository::SnapshotOptions::default(),
+                    &CancellationToken::default(),
+                )
+                .unwrap();
+            app.sidebar_model.source_control =
+                Some(SourceControlModel::ready(key.clone(), &snapshot));
+        };
+        read(&mut app);
+        let mut cache = Cache::new();
+        let mut focused_file =
+            |app: &Cagents, task: Task<Message>| focused_file(app, card, size, &mut cache, task);
+        let open = |path: &str| {
+            Message::InspectorSidebar(
+                card,
+                SidebarAction::OpenChange {
+                    key: key.clone(),
+                    path: RepoPath::parse(path).unwrap(),
+                    area: ChangeArea::Unstaged,
+                },
+            )
+        };
+        let escape = || KeyPress::named(keyboard::key::Named::Escape).message(false);
+        let row = |path: &str, area| Some((path.to_owned(), area));
+        let unstaged = ChangeArea::Unstaged;
+        let stage = |path: &str| {
+            let staged = std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(&fixture.root)
+                .args(["add", path])
+                .status()
+                .unwrap();
+            assert!(staged.success());
+        };
+
+        let task = app.update(open("current.txt"));
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.focused(), Some(card));
+        assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
+        let task = app.update(escape());
+        assert_eq!(focused_file(&app, task), row("current.txt", unstaged));
+        assert!(app.input_focus.reviewed.is_none(), "it returns once");
+
+        let task = app.update(open("current.txt"));
+        settle(&mut app, task).await;
+        stage("current.txt");
+        read(&mut app);
+        let task = app.update(escape());
+        assert_eq!(focused_file(&app, task), row("other.txt", unstaged));
+
+        // Once the pane has read the staging too, it compares what was
+        // staged, whose row is under Staged.
+        let task = app.update(open("other.txt"));
+        settle(&mut app, task).await;
+        stage("other.txt");
+        read(&mut app);
+        let refresh = repository_runtime_mut(&mut app, card).refresh_after_mutation(card);
+        settle(&mut app, repository_task(refresh)).await;
+        assert_shows(&app, card, "other.txt", &DiffBasis::HeadToIndex);
+        let task = app.update(escape());
+        assert_eq!(
+            focused_file(&app, task),
+            row("other.txt", ChangeArea::Staged)
+        );
+    }
+
+    /// Escape goes back to the pane a comparison was opened from, but not
+    /// into an inspector closed since.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn escape_in_a_comparison_returns_to_the_pane_it_came_from() {
+        for closed in [false, true] {
+            let fixture = Fixture::new().await;
+            let (mut app, ids, key) = four_panes_first_focused(&fixture);
+            let CardKind::Terminal(session) = &mut app.card_state_mut(ids[0]).unwrap().kind else {
+                unreachable!("the fixture's panes are terminals")
+            };
+            session.launch.working_directory = fixture.root.clone();
+            let source = app.sidebar_model.source_control.clone();
+            app.open_pane_inspector_now(ids[0]);
+            assert_eq!(app.sidebar_state.active_worktree(), Some(&key));
+            app.sidebar_model.source_control = source;
+
+            let task = app.update(Message::InspectorSidebar(
+                ids[0],
+                SidebarAction::OpenChange {
+                    key: key.clone(),
+                    path: RepoPath::parse("other.txt").unwrap(),
+                    area: ChangeArea::Unstaged,
+                },
+            ));
+            let diff = app.workspace.focused().unwrap();
+            assert!(!ids.contains(&diff), "it opened beside the pane");
+            settle(&mut app, task).await;
+            if closed {
+                drop(app.set_pane_inspector_open(ids[0], false));
+                app.settle_pane_inspectors();
+            }
+            let task = app.update(KeyPress::named(keyboard::key::Named::Escape).message(false));
+            assert_eq!(
+                app.workspace.focused(),
+                Some(if closed { diff } else { ids[0] })
+            );
+            if !closed {
+                let row = focused_file(
+                    &app,
+                    ids[0],
+                    iced::Size::new(1200.0, 900.0),
+                    &mut cosmic::iced::runtime::user_interface::Cache::new(),
+                    task,
+                );
+                assert_eq!(row, Some(("other.txt".to_owned(), ChangeArea::Unstaged)));
+            }
+        }
+    }
+
+    /// Escape goes back only from the comparison that was opened with the
+    /// keyboard and those stepped to from it: not from a file opened in the
+    /// same pane since, nor from a comparison something else opened there.
+    #[tokio::test]
+    async fn only_the_comparison_opened_from_the_panel_returns_to_it() {
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let key = bind_sidebar(&mut app, &fixture, card);
+        app.open_pane_inspector_now(card);
+        let snapshot = RepositoryService::system("git")
+            .snapshot_with_options(
+                &fixture.root,
+                crate::repository::SnapshotOptions::default(),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key.clone(), &snapshot));
+        let path = |name: &str| RepoPath::parse(name).unwrap();
+        let area = ChangeArea::Unstaged;
+        let open = |name: &str| {
+            Message::InspectorSidebar(
+                card,
+                SidebarAction::OpenChange {
+                    key: key.clone(),
+                    path: path(name),
+                    area,
+                },
+            )
+        };
+
+        let task = app.update(open("current.txt"));
+        settle(&mut app, task).await;
+        assert_eq!(app.review_opener(card), Some(card));
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(app.review_opener(card), Some(card), "stepped to");
+        // Two presses before the pane shows what the first one opened.
+        drop(app.step_review_file(card, false));
+        let task = app.step_review_file(card, false);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(app.review_opener(card), Some(card), "stepped to twice");
+
+        for name in ["other.txt", "current.txt"] {
+            let task = app.update(open("other.txt"));
+            settle(&mut app, task).await;
+            assert_eq!(app.review_opener(card), Some(card));
+            let task = app.update(Message::Sidebar(SidebarAction::OpenFile {
+                key: key.clone(),
+                path: path(name),
+            }));
+            settle(&mut app, task).await;
+            assert!(app.return_to_review_row().is_none(), "{name} to edit");
+        }
+
+        let task = app.update(open("other.txt"));
+        settle(&mut app, task).await;
+        let task = app.open_working_change(key.clone(), path("other.txt"), area, Some(card));
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
+        assert!(app.return_to_review_row().is_none(), "opened from a chat");
+    }
+
     /// Four panes, none of them a repository browser, with the first focused
     /// and Source control bound to the fixture worktree showing other.txt
     /// modified.
@@ -10321,8 +10714,16 @@ mod repository_clone_navigation {
         assert_eq!(app.workspace.focused(), Some(first));
         assert!(!runtime(&app, first).shows_diff());
         assert!(runtime(&app, first).is_dirty());
+        // Told where the person looks for an answer to the click, not in
+        // Notices alone (#9024).
+        let refusal = app.status.take().unwrap();
         assert_eq!(
-            app.status.as_ref().map(|notice| notice.message.as_str()),
+            refusal.message,
+            "Save or discard your changes to current.txt to open this comparison"
+        );
+        app.notices.record(refusal);
+        assert_eq!(
+            app.notice_row_says().map(|(words, ..)| words).as_deref(),
             Some("Save or discard your changes to current.txt to open this comparison")
         );
         assert_eq!(app.repository_browsers(&fixture.root).count(), 2);
@@ -11167,7 +11568,10 @@ fn notice(app: &Cagents) -> Option<&str> {
 #[test]
 fn dismissing_open_project_folder_keeps_the_notice_and_opens_nothing() {
     let mut app = context_inspector_test_app(false);
-    app.report_notice(TransientNotice::error("An earlier load failed"));
+    app.report_notice(TransientNotice::error(
+        Raised::Background,
+        "An earlier load failed",
+    ));
     let notices = app.notices.entries.len();
     let projects = app.sidebar_model.projects.clone();
 
@@ -11180,7 +11584,9 @@ fn dismissing_open_project_folder_keeps_the_notice_and_opens_nothing() {
         "open dialog failed".into(),
     ))));
     assert_eq!(app.notices.entries.len(), notices + 1);
-    assert_eq!(latest_notice(&app).message, "open dialog failed");
+    let notice = latest_notice(&app);
+    assert_eq!(notice.message, "Couldn't open that folder as a project.");
+    assert_eq!(notice.details.as_deref(), Some("open dialog failed"));
 }
 
 /// A card is closed far more often than a file is. Leaving its document
@@ -11724,7 +12130,7 @@ fn a_jump_into_stale_diagnostics_is_refused() {
     });
     assert_eq!(
         notice(&app),
-        Some("these diagnostics describe an earlier version of the file")
+        Some("These problems are from an earlier version of the file. They update in a moment.")
     );
 }
 
@@ -12305,7 +12711,7 @@ fn a_completion_whose_label_moved_is_not_applied() {
         choose_completion(&mut app, card, held);
         assert_eq!(
             notice(&app),
-            Some("the completion list changed; nothing was applied")
+            Some("The suggestions changed, so nothing was inserted.")
         );
         assert_eq!(shown_completions(&app, card).len(), 1);
         let runtime = repository_runtime(&app, card);
@@ -12865,7 +13271,7 @@ fn a_jump_outside_the_worktree_opens_nothing() {
 
     assert_eq!(
         notice(&app),
-        Some("that definition is outside this worktree")
+        Some("That definition is outside this worktree.")
     );
     assert!(!app.lsp_ui.pending_jumps.contains_key(&card));
 }
@@ -12911,8 +13317,10 @@ fn a_confirmed_git_retry_resolves_its_failed_commit_notice() {
     let key = install_panel(&mut app);
     app.active_workspace = Some(key.canonical_path.clone());
     let notice_key = NoticeKey::GitCommit(key.clone());
-    app.notices
-        .record(TransientNotice::warning("Unrelated report"));
+    app.notices.record(TransientNotice::warning(
+        Raised::Background,
+        "Unrelated report",
+    ));
     let first = app
         .begin_mutation(&key, MutationKind::Commit, None)
         .unwrap();
@@ -12947,6 +13355,89 @@ fn a_confirmed_git_retry_resolves_its_failed_commit_notice() {
         app.notices.recent().next().unwrap().notice.message,
         "Unrelated report"
     );
+}
+
+#[test]
+fn a_push_fetch_or_pull_that_works_clears_only_its_own_earlier_refusal() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let kinds = [
+        (
+            MutationKind::Push,
+            MutationOperation::Push,
+            NoticeKey::GitPush(key.clone()),
+        ),
+        (
+            MutationKind::Fetch,
+            MutationOperation::Fetch,
+            NoticeKey::GitFetch(key.clone()),
+        ),
+        (
+            MutationKind::Pull,
+            MutationOperation::Pull,
+            NoticeKey::GitPull(key.clone()),
+        ),
+    ];
+    for (kind, operation, _) in &kinds {
+        for _ in 0..2 {
+            let id = app.begin_mutation(&key, *kind, None).unwrap();
+            let report = MutationReport::worker_failed(*operation, "fixture refusal");
+            source_control_mutated(&mut app, &key, id, Some(report), false);
+        }
+    }
+    assert_eq!(app.notices.len(), 3, "a second refusal replaces the first");
+    for (position, (kind, _, notice)) in kinds.iter().enumerate() {
+        assert!(app.notices.has(notice.clone()));
+        let id = app.begin_mutation(&key, *kind, None).unwrap();
+        source_control_mutated(&mut app, &key, id, None, false);
+        assert!(!app.notices.has(notice.clone()));
+        for (_, _, later) in &kinds[position + 1..] {
+            assert!(app.notices.has(later.clone()), "another action's stays");
+        }
+    }
+}
+
+/// Both write the worktree's files, and an undo changes the rows a click
+/// would be waiting for.
+#[test]
+fn undoing_a_discard_waits_for_a_fetch_or_pull_and_nothing_waits_behind_it() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    app.sidebar_state.offer_discard_undo(
+        &key,
+        crate::repository::SavedDiscard {
+            recovery: "discard-1".into(),
+            paths: vec![RepoPath::parse("a.rs").unwrap()],
+        },
+    );
+    let press = |app: &mut Cagents, action| drop(app.update(Message::Sidebar(action)));
+    let running = |app: &Cagents| {
+        let mutation = &app.source_control_mutations[&key.canonical_path];
+        (mutation.kind, mutation.queue.behind)
+    };
+    let undo = SidebarAction::UndoDiscard { key: key.clone() };
+    for kind in [MutationKind::Fetch, MutationKind::Pull] {
+        let id = app.begin_mutation(&key, kind, None).unwrap();
+        press(&mut app, undo.clone());
+        assert_eq!(running(&app), (kind, None));
+        source_control_mutated(&mut app, &key, id, None, false);
+    }
+    press(&mut app, undo);
+    for action in [
+        SidebarAction::Fetch {
+            key: key.clone(),
+            remote: "origin".into(),
+        },
+        SidebarAction::Stage {
+            key: key.clone(),
+            selection: vec![PathSelection::new(RepoPath::parse("b.rs").unwrap())],
+        },
+    ] {
+        press(&mut app, action);
+        assert_eq!(running(&app), (MutationKind::RestoreDiscarded, None));
+    }
 }
 
 #[test]
@@ -13270,6 +13761,27 @@ fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
         Some("Push cancelled.")
     );
     assert_eq!(app.notices.len(), 0, "the user knows: they cancelled it");
+
+    // One that Git had already finished says so where it can be read, not only
+    // among the notices.
+    let pull = app.begin_mutation(&key, MutationKind::Pull, None).unwrap();
+    drop(app.update(Message::SourceControlMutationSlow {
+        key: key.clone(),
+        operation: pull,
+    }));
+    cancel(&mut app, &key);
+    source_control_mutated(&mut app, &key, pull, None, false);
+    let notice = &app.notices.recent().next().unwrap().notice;
+    assert_eq!(notice.message, "The pull was too far along to cancel");
+    assert_eq!(notice.raised, Raised::Asked);
+    assert_eq!(notice.severity, NoticeSeverity::Warning);
+
+    // So does a fetch, which may have found nothing to show for it.
+    let fetch = app.begin_mutation(&key, MutationKind::Fetch, None).unwrap();
+    source_control_mutated(&mut app, &key, fetch, None, false);
+    let notice = &app.notices.recent().next().unwrap().notice;
+    assert_eq!(notice.message, "Fetched the remote’s commits");
+    assert_eq!(notice.raised, Raised::Asked);
 }
 
 /// Cancel reaches the hook that is running, not only the panel's state.
@@ -13324,6 +13836,7 @@ async fn cancelling_from_the_panel_stops_the_running_hook() {
                 message: "second".into(),
             },
             amend: false,
+            amends: None,
         },
         |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
     );
@@ -13952,7 +14465,7 @@ fn a_jump_into_a_file_the_card_cannot_open_says_so() {
 
     assert_eq!(
         notice(&app),
-        Some("target/generated.rs is not in this worktree's file list")
+        Some("target/generated.rs isn't in this worktree's file list.")
     );
     assert!(!app.lsp_ui.pending_jumps.contains_key(&card));
 }
@@ -14229,6 +14742,14 @@ fn sidebar_checkouts_wait_for_their_experiment() {
     let mut app = context_inspector_test_app(false);
     let path = writable_settings(&mut app, directory.path());
     let project = ProjectId::new();
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "Fixture".into(),
+        "/fixture".into(),
+        Vec::new(),
+        Vec::new(),
+    ));
     let offers_toggle = |app: &Cagents| {
         app.palette_entries().iter().any(|(_, _, message)| {
             matches!(
@@ -14615,6 +15136,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         terminal_recovery: super::terminal_rejoin::RecoveryState::default(),
         settings_write_blocked: true,
         notices: NoticeLog::default(),
+        notice_row: Default::default(),
         sidebar_model: SidebarModel::ready(SidebarMode::Expanded, Vec::new()),
         sidebar_state: SidebarState::default(),
         project_ui: project_ui::State::default(),
@@ -14634,6 +15156,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         history_ui: history_ui::State::default(),
         refresh_ui: refresh_ui::State::default(),
         source_control_mutations: HashMap::new(),
+        lost_discards: HashMap::new(),
         inspector_sources: source_control_ui::InspectorSources::default(),
         inspector_action_card: None,
         operation_recovery: Default::default(),
@@ -15089,6 +15612,17 @@ fn attention_lists(app: &Cagents, row: sidebar::SelectionRow) -> bool {
     sidebar::visible_selection_rows(&app.sidebar_model, &app.sidebar_state, false).contains(&row)
 }
 
+/// The unread updates of `cards` say nothing of how their runs ended, so they
+/// need the user. The Attention list has no row for a finished chat that is
+/// only unread.
+fn end_without_outcome(app: &mut Cagents, cards: &[CardId]) {
+    let concerns = cards
+        .iter()
+        .map(|card| (*card, sidebar::UpdateConcern::Unconfirmed))
+        .collect();
+    app.sidebar_state.set_update_concerns(concerns);
+}
+
 /// Moves `card` out of `channel` onto a new worktree of the channel's
 /// project, as an unchanneled pane scoped to it, which the Attention list
 /// names on a pane row of its own. A channel's own panes never get one.
@@ -15155,6 +15689,7 @@ fn attention_forgets_kept_rows_once_their_surface_is_gone() {
     let (mut app, card, channel) = attention_channel_test_app();
     let channel_row = sidebar::SelectionRow::Channel(channel);
     app.sidebar_state.observe_card_update(card);
+    end_without_outcome(&mut app, &[card]);
     app.refresh_sidebar_channels();
     assert!(attention_lists(&app, channel_row));
     drop(app.update(Message::Sidebar(SidebarAction::MarkChannelRead(channel))));
@@ -15189,6 +15724,7 @@ fn attention_forgets_kept_rows_once_their_surface_is_gone() {
     let (project, worktree) = add_attention_worktree(&mut app, card, channel);
     app.sidebar_state
         .observe_agent_update(card, project, worktree);
+    end_without_outcome(&mut app, &[card]);
     app.refresh_sidebar_channels();
     assert!(attention_lists(&app, card_row));
     app.read_card_update(card);
@@ -15230,6 +15766,7 @@ fn attention_does_not_keep_the_row_of_a_closed_unread_pane() {
     let (project, worktree) = add_attention_worktree(&mut app, card, channel);
     app.sidebar_state
         .observe_agent_update(card, project, worktree);
+    end_without_outcome(&mut app, &[card]);
     app.refresh_sidebar_channels();
     assert!(attention_lists(&app, card_row));
     app.workspace.request_close(card).unwrap();
@@ -15253,6 +15790,9 @@ fn attention_lists_unchanneled_panes_without_checkout_rows() {
         .card_state(card)
         .map(|state| app.card_display_title(state).to_owned())
         .unwrap();
+    let news =
+        sidebar::AttentionSummary::card(None, true, Some(sidebar::UpdateConcern::Unconfirmed))
+            .description();
     offer_sidebar_checkouts(&mut app);
     for display in [
         settings::SidebarWorktrees::Grouped,
@@ -15261,6 +15801,7 @@ fn attention_lists_unchanneled_panes_without_checkout_rows() {
         app.sidebar_state.set_sidebar_worktrees(display);
         app.sidebar_state
             .observe_agent_update(card, project, worktree);
+        end_without_outcome(&mut app, &[card]);
         app.refresh_sidebar_channels();
         let rows = sidebar::visible_selection_rows(&app.sidebar_model, &app.sidebar_state, false);
         assert_eq!(
@@ -15275,8 +15816,7 @@ fn attention_lists_unchanneled_panes_without_checkout_rows() {
         assert!(
             names
                 .iter()
-                .any(|name| name
-                    == &format!("Open pane {title} in feature, 1 unread conversation")),
+                .any(|name| name == &format!("Open pane {title} in feature, {news}")),
             "{display:?}: {names:?}"
         );
         assert!(
@@ -15299,6 +15839,7 @@ fn opening_a_pane_row_focuses_and_reads_the_pane() {
     let (project, worktree) = add_attention_worktree(&mut app, card, channel);
     app.sidebar_state
         .observe_agent_update(card, project, worktree);
+    end_without_outcome(&mut app, &[card]);
     app.refresh_sidebar_channels();
     assert!(attention_lists(&app, card_row));
     drop(app.update(Message::Sidebar(SidebarAction::NavigateRow {
@@ -15342,6 +15883,7 @@ fn opening_a_pane_row_reads_every_card_of_its_conversation() {
         app.sidebar_state
             .observe_agent_update(id, project, worktree);
     }
+    end_without_outcome(&mut app, &[card, alias_id]);
     drop(app.update(Message::Sidebar(
         SidebarAction::SearchChanged(String::new()),
     )));
@@ -15373,6 +15915,7 @@ fn revealing_a_pane_under_attention_targets_its_row() {
     let (project, worktree) = add_attention_worktree(&mut app, card, channel);
     app.sidebar_state
         .observe_agent_update(card, project, worktree);
+    end_without_outcome(&mut app, &[card]);
     app.refresh_sidebar_channels();
     app.sidebar_state
         .apply(&SidebarAction::ToggleProject(project));
@@ -15408,8 +15951,7 @@ fn revealing_a_pane_under_attention_targets_its_row() {
         app.sidebar_state
             .apply(&SidebarAction::ToggleProject(project));
     }
-    app.sidebar_state.apply(&SidebarAction::ToggleInProgress);
-    assert!(!attention_lists(&app, card_row), "In progress is folded");
+    assert!(!attention_lists(&app, card_row), "Working starts folded");
     assert_eq!(app.reveal_card_row(card), Some(card_row));
     assert!(!app.sidebar_state.in_progress_collapsed());
     assert!(!app.sidebar_state.project_expanded(project));
@@ -15556,6 +16098,7 @@ fn renaming_a_pane_retitles_its_attention_row() {
     let (project, worktree) = add_attention_worktree(&mut app, card, channel);
     app.sidebar_state
         .observe_agent_update(card, project, worktree);
+    end_without_outcome(&mut app, &[card]);
     app.refresh_sidebar_channels();
     let _ = app.update_chrome(chrome_ui::Action::Rename(card));
     let _ = app.update_chrome(chrome_ui::Action::RenameChanged("Release review".into()));
@@ -15636,7 +16179,7 @@ fn folding_in_progress_moves_focus_from_its_rows_to_its_header() {
     add_attention_worktree(&mut app, card, channel);
     app.observe_agent_activity_for_card(card, agent_activity(crate::agent::ActivityState::Working));
     app.refresh_sidebar_channels();
-    assert!(!app.sidebar_state.in_progress_collapsed());
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleInProgress)));
     assert!(
         attention_lists(&app, card_row),
         "the working pane is in progress"
@@ -15704,6 +16247,7 @@ fn attention_keeps_channels_the_user_dealt_with_until_hidden() {
     let (mut app, card, channel) = attention_channel_test_app();
     let hide = || Message::Sidebar(SidebarAction::HideReadAttention);
     app.observe_agent_update_for_card(card);
+    end_without_outcome(&mut app, &[card]);
     app.refresh_sidebar_channels();
     assert!(attention_lists_channel(&app, channel));
     drop(app.update(Message::Sidebar(SidebarAction::MarkChannelRead(channel))));
@@ -15741,6 +16285,7 @@ fn attention_keeps_channels_the_user_dealt_with_until_hidden() {
         "answering a waiting agent keeps its channel"
     );
     drop(app.update(hide()));
+    app.sidebar_state.unfold_in_progress();
     assert_eq!(
         sidebar::visible_selection_rows(&app.sidebar_model, &app.sidebar_state, false),
         vec![sidebar::SelectionRow::Channel(channel)],
@@ -18542,6 +19087,7 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
             headline: "Couldn't commit.".into(),
             cause: "pre-commit hook failed: exit status 1".into(),
             output: None,
+            behind: false,
         })
     );
 
@@ -18583,6 +19129,49 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
             .map(|problem| problem.headline.as_str()),
         Some("Discarded 3 of 4 files.")
     );
+
+    // A finished discard offers its undo, and the undo's outcome retires it.
+    let op = app
+        .begin_mutation(&key, MutationKind::Discard, None)
+        .unwrap();
+    drop(app.update(Message::SourceControlDiscarded {
+        key: key.clone(),
+        operation: op,
+        report: None,
+        undo: Ok(Some(crate::repository::SavedDiscard {
+            recovery: "discard-1".into(),
+            paths: vec![RepoPath::parse("a.rs").unwrap()],
+        })),
+    }));
+    assert!(app.sidebar_state.discard_undo(&key).is_some());
+    for (outcome, offered) in [
+        (Err("the device is unreachable".to_owned()), true),
+        (
+            Ok(Box::new(crate::repository::Discarded::nothing_saved(
+                MutationOutcome::Applied { paths: Vec::new() },
+            ))),
+            false,
+        ),
+    ] {
+        let failed = outcome.is_err();
+        drop(app.update(Message::Sidebar(SidebarAction::UndoDiscard {
+            key: key.clone(),
+        })));
+        let op = app.source_control_mutations[&key.canonical_path].id;
+        drop(app.update(Message::SourceControlDiscardUndone {
+            key: key.clone(),
+            operation: op,
+            recovery: "discard-1".into(),
+            outcome,
+        }));
+        assert_eq!(app.sidebar_state.discard_undo(&key).is_some(), offered);
+        if failed {
+            assert_eq!(
+                latest_notice(&app).message,
+                format!("Couldn't restore the discarded files in {shown}.")
+            );
+        }
+    }
 }
 
 #[test]
