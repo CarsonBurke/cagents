@@ -3422,7 +3422,10 @@ impl Worker {
             .last_agent
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .look(hint.as_deref().zip(source));
+            .look(
+                self.agent_process.as_ref().map(AgentProcess::identity),
+                hint.as_deref().zip(source),
+            );
         // An exiting root stops being recognizable before its exit is
         // reported. Finding no agent then is the end of the conversation last
         // observed, not the agent leaving it for another, so it stays the one
