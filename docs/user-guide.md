@@ -118,9 +118,9 @@ window to a first finished piece of work.
   or name.
 - Worktree labels prefer the matching pull request title and fall back to a
   readable branch basename; tooltips and search keep the full branch name.
-  Rows show matching pull requests and their CI status. Unread updates stay
-  emphasized until acknowledged. **Waiting for input** stays visible until the
-  agent resumes or finishes. The All and Attention views keep separate scroll
+  Rows show matching pull requests and their CI status. See
+  [what needs you](#sidebar-marks) for how a row says what its agents are doing.
+  The All and Attention views keep separate scroll
   positions.
 - Right-click project or worktree rows for their actions. Icon tooltips appear
   after 300 milliseconds.
@@ -357,8 +357,8 @@ The Source control and Files views:
 - **Files** browses the selected worktree and can list untracked, nonignored
   file names. Files with uncommitted changes carry their Git status, and a
   folder has a dot when something in it changed; hover either to read it.
-- **Source control** provides diffs, staging, commits, push/publish, and history. Its
-  views are **Uncommitted** (staged, unstaged, and untracked files), **Branch**
+- **Source control** provides diffs, staging, commits, push/publish, fetch/pull, and
+  history. Its views are **Uncommitted** (staged, unstaged, and untracked files), **Branch**
   (everything changed since the merge base with the default branch), and
   **History** (commits, their changed files, and diffs against the first
   parent, or the empty tree for an initial commit). Uncommitted and Branch show
@@ -369,11 +369,33 @@ The Source control and Files views:
   **Amend** fills an empty message with the last commit's. If the last commit
   changes after you edit that message, untick **Amend** and tick it again to
   amend the new one.
+  Beside push is **Fetch**, which asks the remote for new commits, or **Pull**
+  once there are some. If the branch has commits of its own too, Pull asks
+  whether to rebase or merge. When a push is refused because the remote has
+  commits you don't, the same choice appears under the error. Files both sides
+  changed show as conflicts, with **Continue** and **Abort**. Pulling never
+  stashes: Git won't rebase until your changes are committed, and won't merge
+  over a file you have changed. Pull also stops before replacing a file Git
+  ignores here with one the remote has started tracking. If you amended or
+  rebased commits that were already pushed, pulling would bring the old ones
+  back, so it isn't offered.
   A running Git command keeps its progress and blocks another command in that
   worktree until it finishes, including after leaving and returning. Files you
-  stage or unstage during a push, or while others are being staged, wait their
-  turn instead.
+  stage or unstage during a push or fetch, or while others are being staged,
+  wait their turn instead. **Cancel** stops a commit, push or fetch, though not
+  yet in a worktree on another device. Cancelling a pull stops its fetch; once
+  the commits have arrived, Git has ten seconds to finish joining them. After
+  that it is stopped, and a rebase or merge left half done is undone, unless
+  tracked files changed during a rebase, which undoing would reset. If only a
+  hook that runs after a merge was left, the commits stay.
   `Ctrl+Enter` commits when either field is focused and staged changes are ready.
+  With a changed file focused, `Space` stages or unstages it and `Delete` asks
+  whether to discard its changes. The focus stays on that file while others come
+  and go, and moves to the next one when it leaves the list, from **Unstaged** on
+  to **Untracked**. At the end it moves to the one before, and once no file is
+  left to a heading. After a discard, **Undo** in the panel puts the files back,
+  except any changed since. It stays until you use it, dismiss it or close the
+  window.
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for
@@ -1374,11 +1396,19 @@ every key are documented in [Configuration](configuration.md).
 
 ### Account usage in the window
 
+The bar at the bottom of the window names the account that the agent in front
+runs on, with what is left of the limit that will stop it first and when that
+resets. Any other account you are using that is nearly out, out of usage or
+signed out follows it in the warning colour. While a file or a page is in
+front, the bar goes on naming the account of the last agent that was. Press it
+for every account, those running low first; pressing one shows each of its
+limits and offers **Use for new chats**.
+
 Account usage keeps itself current, so the Accounts pane and the status bar's
-account menus have no refresh button. While one of them is on screen in the
+accounts menu have no refresh button. While one of them is on screen in the
 focused window, each account's usage is read again once it is ten minutes old
 (two minutes for a Claude account close to a limit), and as soon as you return
-to the window, open an account menu or bring the pane back into view once it is
+to the window, open the accounts menu or bring the pane back into view once it is
 five minutes old. A conversation that hits a limit has its account read at
 once. A running conversation's own usage reports, and other windows' reads,
 count as reads, and a window in the background reads nothing. Each row and
@@ -1917,8 +1947,8 @@ credentials, history, or files. Saved conversations keep their original home;
 global and project defaults move to the retained login (preferably the provider's
 own login). To restore an archived account, link its existing home again.
 New managed sign-ins cannot duplicate a listed system, managed, or linked login.
-The account picker compares weekly allowances consistently; the status bar still
-highlights the limit currently constraining the selected account.
+The account picker compares weekly allowances consistently; the status bar
+shows whichever limit will stop the account first.
 
 A Claude account's **Weekly · Fable** row is Fable's own weekly allowance.
 Reaching it stops only Fable: the account's other models keep working, so a
@@ -2235,9 +2265,29 @@ preserving the original line wrapping and column coordinates.
 
 ### See which agents are working or waiting
 
-- Worktree rows distinguish unread updates from **working** and **waiting**
-  agents. Attention is tracked per pane: activating a pane acknowledges only
-  that pane, not every session in the worktree.
+- <a id="sidebar-marks"></a>A row's mark says the most pressing thing about the
+  agents in it, and tabs, the workspace switcher and the narrow sidebar use the
+  same marks:
+  - A **filled yellow box**: an agent waits for you, with a question, an
+    approval or a plan.
+  - A **red mark** with **failed**, **crashed** or **cut off**: a chat's last
+    turn went wrong. A row with both shows both. A turn you stopped yourself is
+    never marked.
+  - A **bold name** and a small dot: something finished, and you haven't looked
+    at it. The row's tooltip says how much is new. Unread work isn't listed
+    under **Show projects needing attention**, which is for the first two.
+- A failed mark outlasts looking at the chat, closing the window and restarting,
+  and every window shows it. It goes once you retry or continue the chat, or
+  choose **Mark as done** in the row's menu.
+- **Next decision**, above the list, opens the next agent waiting for you, in a
+  chat or a terminal; the red button beside it opens the next chat that failed.
+  Both are in the command palette too. While the pointer is over the list they
+  hold still, so no row moves as you press it, and the bell counts what arrived
+  meanwhile.
+- **Show projects needing attention** also lists agents at work, folded under
+  **Working** at the end of the list until you open it.
+- Attention is tracked per pane: activating a pane reads only that pane, not
+  every session in the worktree.
 - An agent that ended its turn with something still running says so wherever
   it is shown, and names it: **Waiting for a background command: cargo build**
   while its answer waits for that, and **A background command is still
@@ -2246,16 +2296,16 @@ preserving the original line wrapping and column coordinates.
   Codex report their running commands, so one that ends or is lost is
   no longer shown. A Claude Code agent in a terminal says only that something
   runs in the background.
-- A channel, worktree or pane row says **cut off** when a chat in it lost work
-  nobody asked to stop: its daemon crashed, was ended by the system or lost
-  power while the agent, or a command it had started, was running. It says
+- A chat is marked **failed** when its turn ended in an error, and **cut off**
+  when it lost work nobody asked to stop: its daemon crashed, was ended by the system or lost
+  power while the agent, or a command it had started, was running. It is
   **crashed** when the agent's own program ended in the middle of its work.
   The row's tooltip names the commands that were running, which only Claude
-  Code reports. A folded project or **Worktrees** row says it for the rows it
-  hides, and a folder project's header for the chats outside its channels.
+  Code reports. A folded project or **Worktrees** row shows the mark for the
+  rows it hides, and a folder project's header for the chats outside its
+  channels.
   Stopping or closing the chat, or confirming an update or a stop of the
-  daemon, leaves no mark. Reading the chat doesn't clear the mark: its next
-  turn does, or **Mark as done** in the row's menu. A command meant to run
+  daemon, leaves no mark. A command meant to run
   until stopped, such as a development server, is marked too, since cagents
   can't tell it from one that would have finished.
 - OMP status comes from its terminal-title lifecycle, Codex from its local

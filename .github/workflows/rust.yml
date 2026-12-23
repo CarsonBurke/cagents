@@ -178,12 +178,16 @@ jobs:
         if: steps.plan.outputs.needed == 'true'
         run: python3 -I -B scripts/rust-ci hide-scripts ${{ matrix.lane }}
 
+      # A job that reaches its own limit ends cancelled, which reads as a run
+      # nobody needed. A step that does fails the job, and main's issue says so.
       - name: Build and lint
         if: steps.plan.outputs.needed == 'true'
+        timeout-minutes: 24
         run: python3 -I -B scripts/rust-ci build ${{ matrix.lane }}
 
       - name: Test
         if: steps.plan.outputs.needed == 'true'
+        timeout-minutes: 14
         run: python3 -I -B scripts/rust-ci test ${{ matrix.lane }}
 
       - name: Record the verdict

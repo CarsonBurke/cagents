@@ -11453,10 +11453,11 @@ fn ctrl_e_opens_the_account_picker_and_ctrl_a_only_selects() {
 }
 
 /// A sole signed-in account has nothing to choose: its conversation shows
-/// its usage where the account would, but neither the account shortcut nor
-/// its command opens a picker.
+/// its usage where the account would, and the account shortcut shows the
+/// account in the status bar's popup rather than a picker of one, or a
+/// complaint that there is no other. With the bar hidden it says so.
 #[test]
-fn a_sole_account_shows_its_usage_and_its_shortcut_opens_nothing() {
+fn a_sole_account_shows_its_usage_and_its_shortcut_shows_it_in_the_bar() {
     use crate::workspace_widget::GlobalShortcut;
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let system = crate::account::Account::system(Provider::Codex).id();
@@ -11471,11 +11472,24 @@ fn a_sole_account_shows_its_usage_and_its_shortcut_opens_nothing() {
         accounts.gauge.map(|gauge| gauge.label.as_str()),
         Some("Session usage: 60% left")
     );
-    drop(app.open_chat_control(GlobalShortcut::ChatAccount));
-    assert!(!chat_runtime(&app, card).account_picker);
     drop(app.update(Message::RunCommand(GlobalShortcut::ChatAccount)));
     assert!(!chat_runtime(&app, card).account_picker);
     assert!(!app.chat_picker_owns_keyboard());
+    assert!(app.accounts_popup_is_open());
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        None,
+        "nothing went wrong"
+    );
+
+    drop(app.update(Message::ChromeUi(super::super::chrome_ui::Action::Close)));
+    app.settings.show_status_bar = false;
+    drop(app.update(Message::RunCommand(GlobalShortcut::ChatAccount)));
+    assert!(!app.accounts_popup_is_open());
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("This is your only Codex account. Accounts adds another.")
+    );
 }
 
 /// The account clock ticks for a footer's ring only while a conversation
@@ -30803,13 +30817,13 @@ fn failed_resume_retains_history_and_refusal_when_a_stale_connected_handle_canno
         let labels = recovery_labels(runtime.failure_view(incident));
         if recovery == chat::Recovery::Blocked {
             // A start that can't be repeated blocks the pane: its card
-            // offers its details at once.
+            // offers its details, and copying them once they are open.
             assert!(
                 labels.iter().any(|label| label.contains("Details")),
                 "{labels:?}"
             );
             assert!(
-                labels.iter().any(|label| label.contains("Copy")),
+                !labels.iter().any(|label| label.contains("Copy")),
                 "{labels:?}"
             );
         } else {

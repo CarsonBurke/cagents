@@ -734,7 +734,10 @@ fn refused_initial_prompt(
     {
         return Ok(None);
     }
-    if !matches!(&original.destination, Destination::New(spec) if spec.provider == agent.spec.provider)
+    if original
+        .destination
+        .launch()
+        .is_none_or(|spec| spec.provider != agent.spec.provider)
     {
         return Ok(None);
     }

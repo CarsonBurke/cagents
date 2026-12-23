@@ -71,6 +71,8 @@ struct RetainedTurn {
     through: u64,
     predecessors: BTreeSet<TerminalId>,
     before_retirement: bool,
+    /// Called once the journal has the turn, unless it had it already.
+    started: Box<dyn FnOnce() + Send>,
     receipt: CommitReceipt,
     _slot: OwnedSemaphorePermit,
 }
@@ -247,6 +249,7 @@ impl Pending {
                 .expect("checked retained turn");
             if let Some(rows) = rows {
                 self.supersede(&turn.predecessors);
+                (turn.started)();
                 withdraw(rows);
             }
             turn.receipt.finish(Ok(()));
@@ -502,6 +505,7 @@ impl Handle {
         generation: u64,
         through: u64,
         predecessors: BTreeSet<TerminalId>,
+        started: impl FnOnce() + Send + 'static,
     ) -> Result<CommitAcknowledgement, String> {
         let (reply, result) = std::sync::mpsc::channel();
         let mut pending = self.0.pending.lock().unwrap_or_else(|p| p.into_inner());
@@ -521,6 +525,7 @@ impl Handle {
             through,
             predecessors,
             before_retirement: false,
+            started: Box::new(started),
             receipt: CommitReceipt::new(reply),
             _slot: slot,
         });

@@ -343,7 +343,7 @@ fn a_stop_that_was_refused_was_none() {
         chat.works();
         let id = Some(chat.source.id);
         assert_eq!(
-            crate::host::unfinished::stopping(&chat.host, id, || outcome.clone()),
+            crate::host::unfinished::stopping(&chat.host, id, &chat.handle, || outcome.clone()),
             outcome
         );
         chat.reports(|script| script.exited = true);

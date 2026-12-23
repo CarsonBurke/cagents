@@ -16,6 +16,7 @@ pub mod device;
 #[cfg(feature = "ui")]
 pub mod remote;
 pub mod scan;
+pub mod search;
 pub mod wire;
 
 pub use catalog::{Cache, Found};

@@ -20,7 +20,7 @@ fn proof() -> HostSessionProof {
     }
 }
 
-fn session() -> chat::Session {
+pub(in crate::mobile_bridge) fn session() -> chat::Session {
     chat::Session {
         id: TerminalId::new(),
         proof: None,

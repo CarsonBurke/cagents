@@ -10,12 +10,13 @@ use super::super::{
 use super::{
     Registry, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND, active_run,
     advance_agent_run_in, channel_open, decode, encode, is_live_agent, pin_agent_directory_in,
-    read_agent, require_checkout, require_placement,
+    read_agent, require_checkout, require_placement, saved_conversation,
 };
 use crate::{
     agent_execution::{
         AcceptanceError, Accepted, Agent, Destination, DirectoryIdentity, MAX_CHILDREN,
-        MAX_PARENT_DEPTH, Origin, Placement, ResultSummary, Run, Spec, State, Submit, Update,
+        MAX_PARENT_DEPTH, Origin, Placement, ResultSummary, Run, Spec, State, Submit, Submitted,
+        Update,
         concurrency::{self, Holder, LimitReached, Limits},
     },
     commands::RunError,
@@ -264,7 +265,7 @@ impl Registry {
                 }
                 agent
             }
-            Destination::New(spec) => {
+            Destination::New(spec) | Destination::Saved(spec, _) => {
                 if acknowledge_interrupted.is_some() {
                     return Err("Only an existing agent can continue an interrupted run".into());
                 }
@@ -308,13 +309,28 @@ impl Registry {
                 if !exists {
                     return Err("The target project is not open".into());
                 }
+                if let Destination::Saved(_, saved) = &request.destination {
+                    saved_conversation::require_unopened(
+                        tx,
+                        spec.provider,
+                        &saved.conversation,
+                        None,
+                    )?;
+                }
                 // Work placed in a worktree goes to its checkout's channel, made
                 // in this transaction so a refused submission leaves none.
                 let creator = match origin {
                     Origin::Child { parent } => Some(*parent),
                     _ => None,
                 };
-                let placement = place_new_agent(tx, spec, &request.prompt, creator)?;
+                // A saved conversation's channel is named after it rather
+                // than after the prompt that goes on with it.
+                let named = match &request.destination {
+                    Destination::Saved(_, saved) => saved.title.as_deref(),
+                    _ => None,
+                };
+                let placement =
+                    place_new_agent(tx, spec, named.unwrap_or(&request.prompt), creator)?;
                 let mut spec = spec.clone();
                 if matches!(spec.target.placement, Some(Placement::Worktree { .. })) {
                     spec.target.placement = Some(placement.clone());
@@ -378,7 +394,7 @@ impl Registry {
         )
         .map_err(|error| error.to_string())?;
         if let Some(directory) = selection.directory
-            && matches!(request.destination, Destination::New(_))
+            && request.destination.launch().is_some()
         {
             pin_agent_directory_in(tx, agent.id, directory)?;
         }
@@ -409,6 +425,20 @@ impl Registry {
         request: &Submit,
     ) -> Result<Option<Accepted>, String> {
         previous_acceptance(&self.db, origin, request, None)
+    }
+
+    /// What `origin` submitted under `key`, and what was accepted for it.
+    pub(crate) fn submitted(
+        &self,
+        origin: &Origin,
+        key: &str,
+    ) -> Result<Option<Submitted>, String> {
+        let Some(request) = self.submitted_request(origin, key)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .previous_agent_acceptance(origin, &request)?
+            .map(|accepted| Submitted { request, accepted }))
     }
 
     pub(crate) fn submitted_request(

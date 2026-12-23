@@ -1499,6 +1499,19 @@
           {
             "Newtype": "Bytes"
           }
+        ],
+        [
+          "Saved",
+          {
+            "Tuple": [
+              {
+                "Container": "cagents::agent_execution::Spec"
+              },
+              {
+                "Container": "cagents::agent_execution::Saved"
+              }
+            ]
+          }
         ]
       ]
     },
@@ -1806,6 +1819,12 @@
               "Container": "cagents::agent_execution::mailbox::Hook"
             }
           }
+        ],
+        [
+          "Submitted",
+          {
+            "Newtype": "Str"
+          }
         ]
       ]
     },
@@ -2062,6 +2081,16 @@
               "Option": "Str"
             }
           }
+        ],
+        [
+          "Submitted",
+          {
+            "Newtype": {
+              "Option": {
+                "Container": "cagents::agent_execution::Submitted"
+              }
+            }
+          }
         ]
       ]
     },
@@ -2135,6 +2164,24 @@
           "result",
           {
             "Container": "cagents::agent_execution::ResultSummary"
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::Saved": {
+      "Struct": [
+        [
+          "conversation",
+          "Str"
+        ],
+        [
+          "transcript",
+          "Str"
+        ],
+        [
+          "title",
+          {
+            "Option": "Str"
           }
         ]
       ]
@@ -2268,6 +2315,22 @@
         [
           "idempotency_key",
           "Str"
+        ]
+      ]
+    },
+    "cagents::agent_execution::Submitted": {
+      "Struct": [
+        [
+          "request",
+          {
+            "Container": "cagents::agent_execution::Submit"
+          }
+        ],
+        [
+          "accepted",
+          {
+            "Container": "cagents::agent_execution::Accepted"
+          }
         ]
       ]
     },

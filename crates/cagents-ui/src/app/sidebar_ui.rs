@@ -487,8 +487,7 @@ impl Cagents {
                 self.mark_cards_read(cards)
             }
             SidebarAction::MarkDone(row) => {
-                self.mark_row_done(row);
-                Task::none()
+                self.mark_row_done(row)
             }
             SidebarAction::ScrollProjects(y) => iced::widget::operation::scroll_by(
                 widget::Id::new("sidebar.projects.scroll"),
@@ -738,6 +737,7 @@ impl Cagents {
             SidebarAction::OpenAutomations => self.open_automations(),
             SidebarAction::OpenWork => self.open_work(false),
             SidebarAction::NextDecision => self.open_next_decision(),
+            SidebarAction::NextFailed => self.open_next_failed(),
             // The handle clamps to its own rendered bounds, and the
             // settings file accepts a narrower range, so the width is
             // clamped again before it can reach a rejected save.
@@ -993,6 +993,48 @@ impl Cagents {
                     RepositoryRequest::Push(request),
                     |reply| (push_report(reply.and_then(RepositoryReply::into_push)), false),
                 )
+            }
+            SidebarAction::Fetch { key, remote } => {
+                let Some(operation) = self.begin_mutation(&key, MutationKind::Fetch, None) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let request = RepositoryRequest::Fetch {
+                    worktree: key.canonical_path.clone(),
+                    remote,
+                };
+                let action = MutationOperation::Fetch;
+                self.mutation_task(key, operation, action, request, move |reply| {
+                    (mutation_report(action, reply.and_then(RepositoryReply::into_mutation)), false)
+                })
+            }
+            SidebarAction::Pull {
+                key,
+                branch,
+                remote,
+                how,
+            } => {
+                let Some(operation) = self.begin_mutation(&key, MutationKind::Pull, None) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let request = RepositoryRequest::Pull {
+                    worktree: key.canonical_path.clone(),
+                    remote,
+                    branch,
+                    how,
+                };
+                let action = MutationOperation::Pull;
+                self.mutation_task(key, operation, action, request, move |reply| {
+                    (mutation_report(action, reply.and_then(RepositoryReply::into_mutation)), false)
+                })
+            }
+            SidebarAction::TogglePullChoice { key } => {
+                let scope = self.inspector_panel_scope();
+                widget::text_input::focus(match self.source_control_model(&key) {
+                    Some(source) if self.sidebar_state.asks_how_to_pull(&key) => {
+                        sidebar::pull_choice_focus_id(scope, source)
+                    }
+                    _ => sidebar::pull_focus_id(scope, &key),
+                })
             }
             SidebarAction::AmendChanged { key, .. } => self.load_amended_message(&key),
             SidebarAction::CancelMutation { key } => {
