@@ -50,6 +50,7 @@ mod tests {
             profiles: 1,
             skipped,
             undecryptable,
+            unread: false,
         };
         let one = summary(report(1, 1, 0, 0));
         assert_eq!(one.title, "Browser logins imported");
@@ -58,7 +59,7 @@ mod tests {
             "Cookies for 1 site from 1 profile are now in the in-app browser. Reload any open tabs to use them."
         );
         assert_eq!(one.details, ["1 cookie imported."]);
-        assert!(one.imported && !one.incomplete);
+        assert!(one.imported && !one.again);
 
         // Skipped cookies are routine; ones that couldn't be read are not.
         let skipped = summary(report(12, 3, 4, 0));
@@ -66,13 +67,19 @@ mod tests {
             skipped.details,
             [
                 "12 cookies imported.",
-                "4 cookies skipped: expired, partitioned or unsupported."
+                "4 cookies skipped because they had expired or can't be used here."
             ]
         );
-        assert!(!skipped.incomplete);
+        assert!(!skipped.again);
         let undecryptable = summary(report(12, 3, 0, 2));
         assert!(undecryptable.details[1].starts_with("2 cookies couldn't be decrypted."));
-        assert!(undecryptable.imported && undecryptable.incomplete);
+        assert!(undecryptable.imported && undecryptable.again);
+        let partial = summary(Summary {
+            unread: true,
+            ..report(12, 3, 0, 0)
+        });
+        assert_eq!(partial.title, "Some browser logins imported");
+        assert!(partial.imported && partial.again);
 
         let none = summary(report(0, 0, 0, 0));
         assert_eq!(none.title, "No browser logins imported");
@@ -83,7 +90,7 @@ mod tests {
             ..report(0, 0, 1, 0)
         });
         assert_eq!(stopped.title, "Import stopped");
-        assert_eq!(stopped.body, "No cookies were imported.");
+        assert!(stopped.body.contains("hadn't confirmed any cookies"));
         assert!(!stopped.imported);
     }
 
@@ -130,6 +137,7 @@ mod tests {
                 profiles: 9,
                 skipped: 936,
                 undecryptable,
+                unread: false,
             })
         };
         app.browser_import.phase = Phase::Finished(report(0));
@@ -140,6 +148,63 @@ mod tests {
         assert!(present(&app, scan));
         app.browser_import.phase = Phase::Finished(Outcome::failed(IMPORT_FAILED, "Gone"));
         ends(&app, scan);
+        app.browser_import.phase = Phase::Finished(Outcome::blocked("No tab"));
+        ends(&app, cancel);
+        assert!(!present(&app, scan));
+        app.browser_import.phase = Phase::Scanning;
+        app.browser_import.confirm_cancel = true;
+        ends(&app, "dialog.browser-import.stop");
+        app.browser_import.confirm_cancel = false;
+        let generation = app.browser_import.generation;
+        drop(app.update_browser_import(Action::Scanned(generation, Ok(vec![profile(1)]))));
+        ends(&app, "dialog.browser-import.import");
+    }
+
+    /// Profiles that hold no site leave nothing to choose, so the scan ends
+    /// with what went wrong instead.
+    #[test]
+    fn a_scan_without_a_site_says_why_instead_of_asking_for_one() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_browser_import(Action::Open));
+        let mut scan = |found| {
+            app.browser_import.phase = Phase::Scanning;
+            app.browser_import.errors.clear();
+            let generation = app.browser_import.generation;
+            drop(app.update_browser_import(Action::Scanned(generation, Ok(found))));
+            let Phase::Finished(outcome) = &app.browser_import.phase else {
+                panic!("the scan ends the import");
+            };
+            (outcome.title, app.browser_import.errors.clone())
+        };
+        let unreadable = Found {
+            error: Some("Locked.".into()),
+            ..profile(0)
+        };
+        let title = unreadable.profile.title();
+        assert_eq!(
+            scan(vec![unreadable, profile(0)]),
+            (IMPORT_FAILED, vec![format!("{title}: Locked.")])
+        );
+        assert_eq!(
+            scan(vec![profile(0)]),
+            ("No browser logins found", Vec::new())
+        );
+        assert_eq!(scan(Vec::new()).0, "No browser profiles found");
+    }
+
+    /// A stop the browser never confirmed is still a stop, not a failure.
+    #[test]
+    fn a_stopped_import_is_not_called_a_failure() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_browser_import(Action::Open));
+        app.browser_import.phase = Phase::Importing;
+        app.browser_import.cancel.store(true, Ordering::Relaxed);
+        let generation = app.browser_import.generation;
+        drop(app.update_browser_import(Action::Finished(generation, Err("Unconfirmed".into()))));
+        let Phase::Finished(outcome) = &app.browser_import.phase else {
+            panic!("the import ended");
+        };
+        assert_eq!(outcome.title, IMPORT_STOPPED);
     }
 
     /// At the minimum 900x600 window with 150% interface scale, a long site
@@ -248,6 +313,7 @@ mod tests {
             profiles: 1,
             skipped: 0,
             undecryptable: 0,
+            unread: true,
         }));
         assert_only_the_list_scrolls(&app);
         reachable(
@@ -599,8 +665,8 @@ struct Outcome {
     /// Counts and causes nobody has to act on to use what was imported.
     details: Vec<String>,
     imported: bool,
-    /// Something selected was left out that another import may bring.
-    incomplete: bool,
+    /// Trying again from here may import more.
+    again: bool,
 }
 
 impl Outcome {
@@ -611,7 +677,30 @@ impl Outcome {
             body: body.into(),
             details: Vec::new(),
             imported: false,
-            incomplete: true,
+            again: true,
+        }
+    }
+
+    /// As [`Self::failed`], where a new scan from the dialog can't help.
+    fn blocked(body: &str) -> Self {
+        Self {
+            again: false,
+            ..Self::failed(IMPORT_FAILED, body)
+        }
+    }
+
+    /// A scan that found profiles but no site in any of them.
+    fn no_sites(found: &[Found]) -> Self {
+        if found.iter().any(|found| found.error.is_some()) {
+            Self::failed(
+                IMPORT_FAILED,
+                "None of your browser profiles could be read.",
+            )
+        } else {
+            Self::failed(
+                "No browser logins found",
+                "The browser profiles on this computer have no cookies to import.",
+            )
         }
     }
 }
@@ -686,6 +775,8 @@ struct Summary {
     profiles: usize,
     skipped: usize,
     undecryptable: usize,
+    /// A selected profile couldn't be read.
+    unread: bool,
 }
 
 /// The finished import's result: what was imported and what to do next, with
@@ -698,21 +789,25 @@ fn summary(report: Summary) -> Outcome {
     }
     if report.skipped > 0 {
         details.push(format!(
-            "{} skipped: expired, partitioned or unsupported.",
+            "{} skipped because they had expired or can't be used here.",
             count(report.skipped, "cookie")
         ));
     }
     if report.undecryptable > 0 {
         details.push(format!(
-            "{} couldn't be decrypted. Signing in again in the source browser, then importing again, usually fixes this.",
+            "{} couldn't be decrypted. Unlocking your desktop keyring, or signing in again in the source browser, usually fixes this.",
             count(report.undecryptable, "cookie")
         ));
     }
     Outcome {
-        title: match (report.cancelled, imported) {
-            (true, _) => IMPORT_STOPPED,
-            (false, true) => "Browser logins imported",
-            (false, false) => "No browser logins imported",
+        title: if report.cancelled {
+            IMPORT_STOPPED
+        } else if !imported {
+            "No browser logins imported"
+        } else if report.unread {
+            "Some browser logins imported"
+        } else {
+            "Browser logins imported"
         },
         body: if imported {
             format!(
@@ -721,13 +816,14 @@ fn summary(report: Summary) -> Outcome {
                 count(report.profiles, "profile"),
             )
         } else if report.cancelled {
-            "No cookies were imported.".into()
+            // Chromium may still set the ones it was handed.
+            "The browser hadn't confirmed any cookies when the import stopped. A few may still have been imported.".into()
         } else {
             "None of the selected cookies could be imported.".into()
         },
         details,
         imported,
-        incomplete: report.cancelled || !imported || report.undecryptable > 0,
+        again: report.cancelled || !imported || report.unread || report.undecryptable > 0,
     }
 }
 
@@ -857,6 +953,16 @@ impl Cagents {
                                 "No browser profiles found",
                                 SUPPORTED_NONE_FOUND,
                             ));
+                        }
+                        Ok(found) if found.iter().all(|found| found.sites.is_empty()) => {
+                            self.browser_import.errors = found
+                                .iter()
+                                .filter_map(|found| {
+                                    let error = found.error.as_ref()?;
+                                    Some(format!("{}: {error}", found.profile.title()))
+                                })
+                                .collect();
+                            self.browser_import.phase = Phase::Finished(Outcome::no_sites(&found));
                         }
                         Ok(found) => {
                             self.browser_import.rows = selection_rows(&found, "");
@@ -997,6 +1103,7 @@ impl Cagents {
                 self.browser_import.skipped = transfer.skipped;
                 self.browser_import.undecryptable = transfer.undecryptable;
                 self.browser_import.errors = transfer.errors.clone();
+                let asking = std::mem::take(&mut self.browser_import.confirm_cancel);
                 let cookies = transfer
                     .cookies
                     .lock()
@@ -1004,7 +1111,6 @@ impl Cagents {
                     .and_then(|mut cookies| cookies.take())
                     .unwrap_or_default();
                 if self.browser_import.cancel.load(Ordering::Relaxed) {
-                    self.browser_import.confirm_cancel = false;
                     self.browser_import.phase = Phase::Finished(Outcome::failed(
                         IMPORT_STOPPED,
                         "No cookies were imported.",
@@ -1022,20 +1128,19 @@ impl Cagents {
                     .values()
                     .find(|card| matches!(card, CardRuntime::Browser(_)))
                 else {
-                    self.browser_import.phase = Phase::Finished(Outcome::failed(
-                        IMPORT_FAILED,
-                        "No in-app browser tab is open. Open one, then try again.",
+                    self.browser_import.phase = Phase::Finished(Outcome::blocked(
+                        "No in-app browser tab is open. Close this, open one, then import again.",
                     ));
                     return Task::none();
                 };
                 if browser.handle.import_cookies(request).is_err() {
-                    self.browser_import.phase = Phase::Finished(Outcome::failed(
-                        IMPORT_FAILED,
-                        "The in-app browser isn't responding. Reopen its tab, then try again.",
+                    self.browser_import.phase = Phase::Finished(Outcome::blocked(
+                        "The in-app browser isn't responding. Close this, reopen its tab, then import again.",
                     ));
                     return Task::none();
                 }
                 self.browser_import.phase = Phase::Importing;
+                self.browser_import.confirm_cancel = asking;
                 return cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         result.recv().unwrap_or_else(|_| {
@@ -1060,7 +1165,11 @@ impl Cagents {
                         profiles: self.browser_import.profiles,
                         skipped: report.skipped + self.browser_import.skipped,
                         undecryptable: self.browser_import.undecryptable,
+                        unread: !self.browser_import.errors.is_empty(),
                     }),
+                    Err(error) if self.browser_import.cancel.load(Ordering::Relaxed) => {
+                        Outcome::failed(IMPORT_STOPPED, error)
+                    }
                     Err(error) => Outcome::failed(IMPORT_FAILED, error),
                 });
             }
@@ -1141,12 +1250,16 @@ impl Cagents {
         };
         let mut content: Vec<Element<'_, Message>> = vec![crate::design::title(title).into()];
         let actions: Element<'_, Message> = if state.confirm_cancel {
-            content.push(notice_body(
-                "Cookies already imported stay in the in-app browser.",
-            ));
+            content.push(notice_body(if matches!(state.phase, Phase::Importing) {
+                "Cookies already imported stay in the in-app browser."
+            } else {
+                "Nothing has been imported yet."
+            }));
             dialog_ui::confirmation_actions(
                 back("Keep going", Action::KeepWorking),
-                button::destructive("Stop import").on_press(message(Action::ConfirmCancel)),
+                button::destructive("Stop import")
+                    .id(widget::Id::new("dialog.browser-import.stop"))
+                    .on_press(message(Action::ConfirmCancel)),
             )
         } else {
             match &state.phase {
@@ -1156,7 +1269,7 @@ impl Cagents {
                     }
                     content.push(notice_body("Stay signed in to your sites by copying cookies from the other browsers on this computer. You choose the sites before anything is imported."));
                     content.push(notice_detail("Works with Chrome, Edge, Brave, Vivaldi, Opera, Helium and other Chromium-based browsers, and with Firefox, LibreWolf, Floorp, Waterfox and Zen. Chromium-based browsers may ask to unlock your desktop keyring."));
-                    content.push(notice_detail("Your other browsers aren't changed. Imported logins are saved in the in-app browser for your tabs, not agents' pages. Some sites may still ask you to sign in."));
+                    content.push(notice_detail("Your other browsers aren't changed. Cookies are saved in the in-app browser and nowhere else, for your tabs and not agents' pages. Some sites may still ask you to sign in."));
                     dialog_ui::confirmation_actions(
                         // Offered unasked, it is skipped; opened by hand, cancelled.
                         back(
@@ -1341,18 +1454,25 @@ impl Cagents {
                             360.0,
                         ));
                     }
-                    if !outcome.imported {
+                    if !outcome.imported && outcome.again {
                         dialog_ui::confirmation_actions(
                             back("Close", Action::Cancel),
                             scan(button::primary("Try again")),
                         )
                     } else {
                         // A whole import leaves nothing to do again.
-                        let again = (outcome.incomplete || !state.errors.is_empty())
+                        let again = outcome
+                            .again
                             .then(|| scan(button::secondary("Import again")).into());
                         dialog_ui::closing_actions(
                             None,
-                            again.into_iter().chain([button::primary("Done")
+                            again
+                                .into_iter()
+                                .chain([button::primary(if outcome.imported {
+                                    "Done"
+                                } else {
+                                    "Close"
+                                })
                                 .id(widget::Id::new("dialog.browser-import.cancel"))
                                 .on_press(message(Action::Cancel))
                                 .into()]),

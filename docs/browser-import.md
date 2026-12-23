@@ -126,10 +126,10 @@ retries.
 A value that does not decrypt is skipped and counted, and the rest of the
 profile still imports. The count appears in the result, which then offers
 **Import again**, so one cookie left over from an earlier keyring key doesn't
-block the profile. If no selected value decrypts, the profile reports that the keyring's key doesn't match. Unsupported
-encryption never falls back to treating ciphertext as a cookie. One example is
-`v12`, which Chromium writes only when the experimental XDG portal key provider
-encrypts.
+block the profile. If no selected value decrypts, the profile reports that the
+keyring's key doesn't match. Unsupported encryption never falls back to
+treating ciphertext as a cookie. One example is `v12`, which Chromium writes
+only when the experimental XDG portal key provider encrypts.
 
 Firefox schema versions through 17 are supported. Versions 16 and 17 store
 expiration in milliseconds; older schemas store seconds. Newer schemas are
