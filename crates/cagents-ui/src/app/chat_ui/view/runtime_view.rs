@@ -771,7 +771,6 @@ impl Runtime {
         if selected.is_none()
             && let Some(rest) = self
                 .wait_on_newest_row()
-                .filter(|wait| wait.glyph() == Some(glyph))
                 .and_then(|wait| beyond(wait.look().label))
         {
             if rest.is_empty() && !failure {

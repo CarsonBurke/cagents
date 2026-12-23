@@ -448,12 +448,13 @@ mod tests {
     #[test]
     fn walking_the_history_keeps_what_the_draft_was_about() {
         let mut chat = Chat::new();
+        chat.asks(vec![plan("plan", "# One")]);
+        // The snapshot shown fills the history from its own conversation.
         chat.app
             .chat_runtime_mut(chat.target)
             .unwrap()
             .history
             .seed_texts(&["An earlier prompt"]);
-        chat.asks(vec![plan("plan", "# One")]);
         chat.types("Smaller steps");
         chat.does(Action::HistoryOlder(chat.target));
         let (text, changes, message) = chat.draft();

@@ -126,6 +126,11 @@ pub struct Selectable {
 }
 
 impl Selectable {
+    /// All of its text, as it is drawn.
+    pub fn plain(&self) -> &str {
+        &self.plain
+    }
+
     /// The byte of `plain` nearest `position`, in the text's own frame.
     fn hit(&self, position: Point) -> usize {
         hit(&self.paragraph, &self.plain, position)
