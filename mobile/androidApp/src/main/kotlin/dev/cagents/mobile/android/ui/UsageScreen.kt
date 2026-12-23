@@ -16,10 +16,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.DataUsage
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -38,7 +41,9 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -53,8 +58,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.ConnectionState
+import dev.cagents.mobile.client.DefaultChoice
 import dev.cagents.mobile.client.LocalClock
 import dev.cagents.mobile.client.accountStatus
+import dev.cagents.mobile.client.defaultChoices
+import dev.cagents.mobile.client.defaultQuestion
+import dev.cagents.mobile.client.defaultWarning
 import dev.cagents.mobile.client.pairAgainToSeeUsage
 import dev.cagents.mobile.client.refilled
 import dev.cagents.mobile.client.usageHint
@@ -95,6 +104,27 @@ internal fun UsageScreen(vm: MainViewModel, snackbar: SnackbarHostState, onBack:
     // The computer keeps its readings current, so they are looked at again while they show.
     LaunchedEffect(reading, readable, link.live, clock) { if (readable && link.live) reading.read() }
     val accounts = shown.accounts.takeIf { readable || !link.live }
+    val choosable = accounts.takeIf { link.accountDefault }
+    var asked by remember(reading) { mutableStateOf<DefaultChoice?>(null) }
+    val choosing = shown.choosing
+    val choosesNow = link.live && choosing == null
+    asked?.let { choice ->
+        AlertDialog(
+            onDismissRequest = { asked = null },
+            title = { Text(defaultQuestion(choice)) },
+            text = { Text(defaultWarning(choice, computer, clock), Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        asked = null
+                        vm.chooseDefault(choice)
+                    },
+                    enabled = choosesNow,
+                ) { Text(if (choice.account == null) "Choose automatically" else "Use for new chats") }
+            },
+            dismissButton = { TextButton(onClick = { asked = null }) { Text("Cancel") } },
+        )
+    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
@@ -137,7 +167,14 @@ internal fun UsageScreen(vm: MainViewModel, snackbar: SnackbarHostState, onBack:
                 shown.failure?.let { failure ->
                     item(key = "failure") { UsageProblem(vm.explainReading(failure), reading::read) }
                 }
-                accounts.providers.forEach { providerAccounts(it, computer, clock) }
+                accounts.providers.forEach { provider ->
+                    val choices = choosable?.defaultChoices(provider).orEmpty()
+                    providerAccounts(provider, computer, clock) { account ->
+                        choices.firstOrNull { it.account == account }?.let { choice ->
+                            ChooseDefault(choice, choosing, enabled = choosesNow) { asked = choice }
+                        }
+                    }
+                }
             }
             accounts != null -> EmptyState(
                 Icons.Outlined.DataUsage,
@@ -173,7 +210,13 @@ internal fun UsageScreen(vm: MainViewModel, snackbar: SnackbarHostState, onBack:
     }
 }
 
-private fun LazyListScope.providerAccounts(provider: AccountProvider, computer: String, clock: LocalClock) {
+/** [choose] offers to start new agents on an account, or, for null, where the computer picks. */
+private fun LazyListScope.providerAccounts(
+    provider: AccountProvider,
+    computer: String,
+    clock: LocalClock,
+    choose: @Composable (AccountUsage?) -> Unit,
+) {
     item(key = "provider/${provider.id}", contentType = "provider") {
         Column(Modifier.widthIn(max = MEASURE).fillMaxWidth().clearOfSides().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp)) {
             Row(
@@ -191,16 +234,37 @@ private fun LazyListScope.providerAccounts(provider: AccountProvider, computer: 
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            choose(null)
         }
     }
     // Two accounts may have one name, so a name is no key.
     itemsIndexed(provider.accounts, key = { index, _ -> "account/${provider.id}/$index" }, contentType = { _, _ -> "account" }) { _, account ->
-        AccountCard(account, provider, computer, clock)
+        AccountCard(account, provider, computer, clock) { choose(account) }
     }
 }
 
+/** Offers [choice]; what it does is said before it is made. */
 @Composable
-private fun AccountCard(account: AccountUsage, provider: AccountProvider, computer: String, clock: LocalClock) {
+private fun ChooseDefault(choice: DefaultChoice, choosing: DefaultChoice?, enabled: Boolean, onChoose: () -> Unit) {
+    val account = choice.account
+    val under = choosing != null && choosing.provider.id == choice.provider.id && choosing.account?.id == account?.id
+    val label = when {
+        under -> "Saving…"
+        account == null -> "Choose automatically"
+        else -> "Use for new chats"
+    }
+    TextButton(
+        onClick = onChoose,
+        enabled = enabled,
+        // Each account has the same button, so it says whose it is.
+        modifier = Modifier.heightIn(min = 48.dp).semantics {
+            contentDescription = if (account == null) "$label for ${choice.provider.label}" else "$label: ${account.name}"
+        },
+    ) { Text(label) }
+}
+
+@Composable
+private fun AccountCard(account: AccountUsage, provider: AccountProvider, computer: String, clock: LocalClock, choose: @Composable () -> Unit) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     OutlinedCard(Modifier.widthIn(max = MEASURE).fillMaxWidth().clearOfSides().padding(horizontal = 12.dp, vertical = 4.dp)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -241,6 +305,7 @@ private fun AccountCard(account: AccountUsage, provider: AccountProvider, comput
                     color = muted,
                 )
             }
+            choose()
         }
     }
 }

@@ -13,9 +13,13 @@
 use cagents_mobile_api as api;
 
 use cagents::{
-    account::{self, Account, UsageStatus, WindowKind, observations::Entry, routing, schedule},
+    account::{
+        self, Account, UsageStatus, WindowKind, observations::Entry, preferences::DefaultSelection,
+        routing, schedule,
+    },
     agent::Provider,
     control::{ControlClient, ControlError},
+    device_service,
     model::TerminalId,
     terminal::ipc::named::{LimitWaitChange, LimitWaitState, LimitWaitView, LimitWaits},
 };
@@ -43,6 +47,70 @@ pub(super) fn read(control: &mut ControlClient) -> Result<api::Reply, api::Error
     })
 }
 
+/// Which account new agents of a provider start on, as the person chose it
+/// from the accounts they saw.
+pub(super) struct DefaultChoice {
+    provider: Provider,
+    selection: DefaultSelection,
+    revision: u64,
+}
+
+impl DefaultChoice {
+    pub(super) fn of(
+        provider: &str,
+        account: Option<&str>,
+        revision: u64,
+    ) -> Result<Self, api::Error> {
+        let provider = Account::REPORTED
+            .into_iter()
+            .find(|known| provider_id(*known) == provider)
+            .ok_or_else(|| bad_request("This computer's cagents doesn't know that provider."))?;
+        let selection = match account {
+            None => DefaultSelection::Automatic,
+            Some(id) => DefaultSelection::Account(id.parse().map_err(|_| bad_request(CHANGED))?),
+        };
+        Ok(Self {
+            provider,
+            selection,
+            revision,
+        })
+    }
+}
+
+/// Why a choice made from accounts that aren't as they were isn't carried out.
+const CHANGED: &str =
+    "The computer's accounts changed since you looked, so nothing was changed. Choose again.";
+
+/// Has new agents of a provider start on the account the person chose, as the
+/// desktop's Accounts does: the daemon checks the choice and keeps it.
+pub(super) fn set_default(
+    control: &mut ControlClient,
+    choice: DefaultChoice,
+) -> Result<api::Reply, api::Error> {
+    let known = Accounts::answered(control)
+        .and_then(|accounts| Some(accounts.registry.as_ref()?.0.revision()));
+    if known.is_some_and(|revision| revision != choice.revision) {
+        return Err(bad_request(CHANGED));
+    }
+    // The daemon checks the revision again, with its account list held.
+    control
+        .device_operation(device_service::Operation::AccountDefault {
+            expected_revision: choice.revision,
+            provider: choice.provider,
+            selection: choice.selection,
+        })
+        .map_err(|error| {
+            unanswered(error, |lost| {
+                format!(
+                    "The computer didn't say whether it changed that ({lost}). Look at which \
+                     account is the default before you choose again."
+                )
+            })
+        })?;
+    // It is done, whether or not the accounts can be read again.
+    Ok(read(control).unwrap_or_default())
+}
+
 /// `None` while the daemon can't say which accounts there are.
 fn listed(accounts: &Accounts, now: u64) -> Option<api::Accounts> {
     let (registry, _) = accounts.registry.as_ref()?;
@@ -65,6 +133,7 @@ fn listed(accounts: &Accounts, now: u64) -> Option<api::Accounts> {
                 .into_iter()
                 .zip(&present)
                 .map(|(name, account)| api::AccountUsage {
+                    id: Some(account.id().to_string()),
                     name,
                     plan: view.plan(account),
                     default: !automatic && registry.is_default(account),
@@ -76,12 +145,14 @@ fn listed(accounts: &Accounts, now: u64) -> Option<api::Accounts> {
                 label: provider.label().into(),
                 automatic,
                 unreported: !account::reports_usage_limits(provider),
+                shells: account::home_variable(provider).is_some(),
                 accounts: usage,
             })
         })
         .collect();
     Some(api::Accounts {
         read_at: now,
+        revision: Some(registry.revision()),
         providers,
     })
 }
@@ -104,6 +175,7 @@ fn present(accounts: &Accounts, provider: Provider) -> Vec<Account> {
 /// and place are the caller's to say.
 fn usage(provider: Provider, entry: Option<&Entry>, now: u64) -> api::AccountUsage {
     let unread = api::AccountUsage {
+        id: None,
         name: String::new(),
         plan: None,
         default: false,
@@ -207,19 +279,23 @@ pub(super) fn change_wait(
     Ok(reply(waits, true))
 }
 
-/// Why a change the daemon was asked for has no answer. One it refused, or
-/// never read, wasn't made; any other may have been, and the agent asked to go
-/// on.
+/// Why a conversation's change has no answer: its agent may have been asked to
+/// go on.
 fn unconfirmed(error: ControlError) -> api::Error {
+    unanswered(error, |lost| {
+        format!(
+            "The computer didn't say whether it did that ({lost}). Look at the \
+             conversation's last messages before you ask again."
+        )
+    })
+}
+
+/// Why a change the daemon was asked for has no answer. One it refused, or
+/// never read, wasn't made; any other may have been, which `unsure` says.
+fn unanswered(error: ControlError, unsure: impl FnOnce(ControlError) -> String) -> api::Error {
     match error {
         error @ (ControlError::NotSent(_) | ControlError::Remote { .. }) => not_done(error),
-        lost => self::error(
-            api::ErrorCode::OutcomeUnknown,
-            &format!(
-                "The computer didn't say whether it did that ({lost}). Look at the \
-                 conversation's last messages before you ask again."
-            ),
-        ),
+        lost => self::error(api::ErrorCode::OutcomeUnknown, &unsure(lost)),
     }
 }
 

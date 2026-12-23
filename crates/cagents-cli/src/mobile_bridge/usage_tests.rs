@@ -82,6 +82,11 @@ fn the_accounts_are_those_the_desktop_lists_with_every_limit() {
         panic!("{listed:?}");
     };
     assert_eq!((claude.id.as_str(), claude.automatic), ("claude", false));
+    // What the phone chooses a default from, and what following it means.
+    assert_eq!(listed.revision, Some(registry.revision()));
+    assert!(claude.shells);
+    let system = Account::system(Provider::Claude).id().to_string();
+    assert_eq!(claude.accounts[0].id.as_deref(), Some(system.as_str()));
     let [own, side] = &claude.accounts[..] else {
         panic!("{claude:?}");
     };
@@ -153,6 +158,23 @@ fn a_phone_that_cant_start_work_isnt_told_whose_account_a_conversation_waits_for
     let told = limit_wait(wait, false);
     assert_eq!(told.account, None);
     assert_eq!(told.until, Some(NOW + HOUR));
+}
+
+#[test]
+fn a_default_is_chosen_by_the_accounts_own_id_or_left_to_the_computer() {
+    let chosen = DefaultChoice::of("claude", Some("claude/system"), 7).unwrap();
+    assert_eq!(chosen.provider, Provider::Claude);
+    assert_eq!(chosen.revision, 7);
+    assert_eq!(
+        chosen.selection,
+        DefaultSelection::Account(Account::system(Provider::Claude).id())
+    );
+    let automatic = DefaultChoice::of("codex", None, 7).unwrap();
+    assert_eq!(automatic.selection, DefaultSelection::Automatic);
+    for (provider, account) in [("telepathy", None), ("claude", Some("Work"))] {
+        let refused = DefaultChoice::of(provider, account, 7).err().unwrap();
+        assert_eq!(refused.code, api::ErrorCode::BadRequest);
+    }
 }
 
 #[test]

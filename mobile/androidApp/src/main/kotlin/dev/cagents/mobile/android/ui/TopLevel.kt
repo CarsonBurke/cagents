@@ -223,6 +223,8 @@ data class Link(
     val history: Boolean,
     /** Whether the computer tells what its accounts have left, to a phone that may start work. */
     val usage: Boolean,
+    /** Whether the person can choose the account new agents start on. */
+    val accountDefault: Boolean,
 ) {
     constructor(remote: RemoteState) : this(
         remote.connection,
@@ -239,6 +241,7 @@ data class Link(
         remote.withholds(Feature.Publish),
         remote.supports(Feature.History) && remote.projects != null,
         remote.supports(Feature.Usage),
+        remote.supports(Feature.AccountDefault) && remote.supports(Feature.StartWork),
     )
 }
 

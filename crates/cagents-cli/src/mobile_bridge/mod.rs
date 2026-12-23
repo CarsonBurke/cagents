@@ -372,6 +372,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::Work,
     api::Feature::Publish,
     api::Feature::Usage,
+    api::Feature::AccountDefault,
 ];
 
 /// How long the computer waits to take an answer given outside its
@@ -1299,6 +1300,17 @@ impl Bridge {
             api::Call::ReadAccounts {} => {
                 self.apart(id, "mobile-usage", self.usage_slot()?, |control, _| {
                     usage::read(control)
+                })
+            }
+            api::Call::SetDefaultAccount {
+                provider,
+                account,
+                revision,
+            } => {
+                let choice = usage::DefaultChoice::of(&provider, account.as_deref(), revision)
+                    .map_err(Failure::Refused)?;
+                self.apart(id, "mobile-usage", self.usage_slot()?, move |control, _| {
+                    usage::set_default(control, choice)
                 })
             }
             api::Call::ReadLimitWait { session } => {

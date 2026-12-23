@@ -110,6 +110,9 @@ enum class Feature(override val wire: String) : WireEnum {
     /** Reading the computer's accounts and what each has left, with [Call.ReadAccounts]. */
     Usage("usage"),
 
+    /** Choosing the account a provider's new agents start on, with [Call.SetDefaultAccount]. */
+    AccountDefault("account_default"),
+
     /** Reading how a conversation a usage limit stopped goes on, and changing it, with [Call.ReadLimitWait]. */
     LimitWaits("limit_waits"),
 }
@@ -1366,6 +1369,8 @@ data class SavedConversation(
 @Serializable
 data class Accounts(
     @SerialName("read_at") val readAt: Long,
+    /** Which version of the account list this is, for [Call.SetDefaultAccount]; null where a default can't be chosen from here. */
+    val revision: Long? = null,
     /** The providers with an account, in the desktop's order. */
     val providers: List<AccountProvider> = emptyList(),
 )
@@ -1379,6 +1384,8 @@ data class AccountProvider(
     val automatic: Boolean = false,
     /** The provider doesn't say what its accounts have left. */
     val unreported: Boolean = false,
+    /** New shell terminals run as the default account too, not only new agents. */
+    val shells: Boolean = false,
     val accounts: List<AccountUsage> = emptyList(),
 )
 
@@ -1401,6 +1408,8 @@ data class AccountUsage(
     val windows: List<UsageWindow> = emptyList(),
     /** Paid use beyond the plan's limits, such as `$4.20 of $50 used`. */
     val extra: String? = null,
+    /** Names it to [Call.SetDefaultAccount]; null when it can't be the default. */
+    val id: String? = null,
 )
 
 @Serializable(with = AccountState.Serializer::class)

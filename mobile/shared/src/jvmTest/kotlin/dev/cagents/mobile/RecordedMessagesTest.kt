@@ -259,6 +259,16 @@ class RecordedMessagesTest {
         assertEquals(AccountState.SignedOut, other.state)
         assertTrue(muse.automatic && muse.unreported)
         assertEquals("Muse didn't answer in time", muse.accounts.single().detail)
+        // From a computer that doesn't take a choice of the default.
+        assertNull(accounts.revision)
+        assertNull(work.id)
+
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome account default")).welcome.supports(Feature.AccountDefault))
+        val chosen = assertNotNull(assertIs<ServerLine.Ok>(server("ok accounts with a default chosen")).accounts)
+        assertEquals(13L, chosen.revision)
+        val codex = chosen.providers.single()
+        assertTrue(codex.shells && codex.accounts.single().default)
+        assertEquals("codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46", codex.accounts.single().id)
 
         assertEquals(
             LimitWait(LimitWaitState.Ended, until = 1_700_009_000_000, account = "Work"),
@@ -745,6 +755,8 @@ class RecordedMessagesTest {
                 "claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea", "Now round the shipping too.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95",
             ),
             "accounts.read" to Call.ReadAccounts,
+            "accounts.set_default" to Call.SetDefaultAccount("codex", "codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46", 12),
+            "accounts.set_default to automatic" to Call.SetDefaultAccount("codex", null, 12),
             "limit.read" to Call.ReadLimitWait(session),
             "limit.change" to Call.ChangeLimitWait(session, LimitWaitChange.Start),
             "conversation.read_checkpoint" to Call.RefreshReadCheckpoint(session),

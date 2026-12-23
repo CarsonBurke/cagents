@@ -772,6 +772,10 @@ class RemoteController(
     /** The computer's accounts and what each has left; see docs/mobile-api.md#accounts-and-usage-limits. */
     suspend fun readAccounts(): Accounts = answer(Call.ReadAccounts).accounts ?: throw unexpected("its accounts")
 
+    /** Has new agents start as [choice] says, and says how the accounts then are; null when the computer couldn't read them again. */
+    suspend fun setDefaultAccount(choice: DefaultChoice): Accounts? =
+        answer(Call.SetDefaultAccount(choice.provider.id, choice.account?.id, choice.revision)).accounts
+
     /** How [session]'s conversation goes on after a usage limit; null when none stops it. */
     suspend fun readLimitWait(session: String): LimitWait? = answer(Call.ReadLimitWait(session)).limit
 

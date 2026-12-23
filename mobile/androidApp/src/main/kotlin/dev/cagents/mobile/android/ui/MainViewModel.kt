@@ -27,6 +27,7 @@ import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.HistorySearch
+import dev.cagents.mobile.client.DefaultChoice
 import dev.cagents.mobile.client.LimitWaits
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
@@ -768,8 +769,16 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         get() {
             val changes = remote.value.computerChanges
             return accounts?.takeIf { it.first == changes }?.second
-                ?: AccountsReading(viewModelScope, controller::readAccounts).also { accounts = changes to it }
+                ?: AccountsReading(viewModelScope, controller::setDefaultAccount, controller::readAccounts).also { accounts = changes to it }
         }
+
+    /** Has new agents start as [choice] says. */
+    internal fun chooseDefault(choice: DefaultChoice) {
+        val reading = accountsReading
+        act(explain = { e ->
+            if (mayHaveBeenDone(e)) "The answer was lost, so the default account may have changed. Look at which one it is before you choose again." else explain(e)
+        }) { reading.choose(choice) }
+    }
 
     /** Follows how [session]'s conversation goes on once it ran out of usage. A change asked for is seen through, whatever shows meanwhile. */
     internal fun limitWaits(session: String): LimitWaits = LimitWaits(

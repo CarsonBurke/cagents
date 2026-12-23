@@ -2880,14 +2880,17 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 reply: Reply {
                     accounts: Some(Box::new(Accounts {
                         read_at: 1_700_000_000_000,
+                        revision: None,
                         providers: vec![
                             AccountProvider {
                                 id: "claude".into(),
                                 label: "Claude Code".into(),
                                 automatic: false,
                                 unreported: false,
+                                shells: false,
                                 accounts: vec![
                                     AccountUsage {
+                                        id: None,
                                         name: "Work".into(),
                                         plan: Some("Max 20x".into()),
                                         default: true,
@@ -2913,6 +2916,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                         extra: Some("$4.20 of $50 used".into()),
                                     },
                                     AccountUsage {
+                                        id: None,
                                         name: "person@example.com".into(),
                                         plan: None,
                                         default: false,
@@ -2931,7 +2935,9 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 label: "Muse".into(),
                                 automatic: true,
                                 unreported: true,
+                                shells: false,
                                 accounts: vec![AccountUsage {
+                                    id: None,
                                     name: "Muse's own login".into(),
                                     plan: None,
                                     default: false,
@@ -2945,6 +2951,78 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 }],
                             },
                         ],
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "welcome account default",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.4.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::Usage,
+                    Feature::AccountDefault,
+                ],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "accounts.set_default",
+            request(
+                96,
+                Call::SetDefaultAccount {
+                    provider: "codex".into(),
+                    account: Some("codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46".into()),
+                    revision: 12,
+                },
+            ),
+        ),
+        (
+            "accounts.set_default to automatic",
+            request(
+                96,
+                Call::SetDefaultAccount {
+                    provider: "codex".into(),
+                    account: None,
+                    revision: 12,
+                },
+            ),
+        ),
+        (
+            "ok accounts with a default chosen",
+            server(ServerLine::Ok {
+                id: 96,
+                reply: Reply {
+                    accounts: Some(Box::new(Accounts {
+                        read_at: 1_700_000_000_000,
+                        revision: Some(13),
+                        providers: vec![AccountProvider {
+                            id: "codex".into(),
+                            label: "Codex".into(),
+                            automatic: false,
+                            unreported: false,
+                            shells: true,
+                            accounts: vec![AccountUsage {
+                                id: Some("codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46".into()),
+                                name: "Work".into(),
+                                plan: None,
+                                default: true,
+                                state: AccountState::Unread,
+                                detail: None,
+                                back_at: None,
+                                observed_at: None,
+                                stale: false,
+                                windows: Vec::new(),
+                                extra: None,
+                            }],
+                        }],
                     })),
                     ..Reply::default()
                 },

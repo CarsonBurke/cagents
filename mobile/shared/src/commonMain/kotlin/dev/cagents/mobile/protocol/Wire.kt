@@ -636,6 +636,19 @@ sealed class Call(val op: String) {
         override fun params() = JsonObject(emptyMap())
     }
 
+    /**
+     * Has [provider]'s new agents start on [account], or, without one, on
+     * whichever the computer picks. The person chose from the accounts of
+     * [revision]; the computer refuses it when they have changed since.
+     */
+    data class SetDefaultAccount(val provider: String, val account: String?, val revision: Long) : Call("accounts.set_default") {
+        override fun params() = buildJsonObject {
+            put("provider", provider)
+            account?.let { put("account", it) }
+            put("revision", revision)
+        }
+    }
+
     /** Reads how the conversation [session] has goes on after a usage limit; answered without one when none stops it. */
     data class ReadLimitWait(val session: String) : Call("limit.read") {
         override fun params() = buildJsonObject { put("session", session) }

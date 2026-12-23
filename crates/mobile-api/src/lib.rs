@@ -615,6 +615,19 @@ pub enum Call {
     /// [`Feature::Usage`].
     #[serde(rename = "accounts.read")]
     ReadAccounts {},
+    /// Have new agents of `provider` start on `account`, by its
+    /// [`AccountUsage::id`], or, without one, on whichever the computer picks.
+    /// `revision` is the [`Accounts::revision`] the person chose from: the
+    /// computer refuses the change when its accounts have changed since.
+    /// Answered with `accounts` as they then are, where they can be read.
+    /// Under [`Feature::AccountDefault`] and [`Feature::StartWork`].
+    #[serde(rename = "accounts.set_default")]
+    SetDefaultAccount {
+        provider: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        revision: u64,
+    },
     /// Read how a conversation that ran out of usage goes on, in the reply's
     /// `limit`, which is absent when it doesn't wait for usage. Under
     /// [`Feature::LimitWaits`].
@@ -692,6 +705,7 @@ impl Call {
         "history.reopen",
         "history.resume",
         "accounts.read",
+        "accounts.set_default",
         "limit.read",
         "limit.change",
     ];
@@ -756,6 +770,8 @@ impl Call {
             // Whose accounts the computer has is shown only to a phone that
             // may choose among them.
             | Self::ReadAccounts {}
+            // It decides whose usage new work spends.
+            | Self::SetDefaultAccount { .. }
             // Going on with a conversation its limit stopped spends another
             // account's usage.
             | Self::ChangeLimitWait { .. } => Access::StartWork,
@@ -936,7 +952,7 @@ pub struct Reply {
     /// The `history.search` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<Box<SavedConversations>>,
-    /// The `accounts.read` result.
+    /// The `accounts.read` or `accounts.set_default` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounts: Option<Box<Accounts>>,
     /// The `limit.read` or `limit.change` result.
@@ -1093,6 +1109,11 @@ pub enum Feature {
     /// out of usage goes on. The last is for a phone paired to allow
     /// [`Feature::StartWork`].
     LimitWaits,
+    /// The `accounts.set_default` op, for a phone paired to allow
+    /// [`Feature::StartWork`], with [`Accounts::revision`],
+    /// [`AccountProvider::shells`] and each [`AccountUsage::id`]: choosing the
+    /// account new agents start on.
+    AccountDefault,
     /// The `file.stage`, `file.discard` and `conversation.send_files` ops: a
     /// message with files that aren't images, such as a log or a PDF.
     AttachFiles,
