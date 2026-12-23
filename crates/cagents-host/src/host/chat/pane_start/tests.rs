@@ -1409,7 +1409,7 @@ fn a_prepared_resume_cannot_start_after_another_window_replaces_its_source() {
             crate::host::workspace::edit(&fixture.host, 1, edit.clone())
                 .unwrap_err()
                 .message,
-            "A conversation is starting or running in this pane. Stop it before starting a new one, or close this pane."
+            "This pane's chat is already starting or running, perhaps from another window. Nothing was changed. Try again if it doesn't open here."
         );
         drop(admission);
         crate::host::workspace::edit(&fixture.host, 1, edit).unwrap();

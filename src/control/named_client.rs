@@ -118,6 +118,18 @@ impl ControlClient {
             .and_then(|reply| reply.0))
     }
 
+    /// The commands agents run in the background, which stopping the daemon
+    /// would end; see [`crate::chat::running_commands`]. Empty from a daemon
+    /// that predates it.
+    pub fn chat_running_commands(
+        &mut self,
+    ) -> Result<Vec<crate::chat::running_commands::Running>, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::ChatRunningCommands)?
+            .map(|reply| reply.0)
+            .unwrap_or_default())
+    }
+
     /// Arranges a pane, channel or project in every window; see
     /// [`crate::workspace_model::arrange`]. `Ok(None)` from a daemon that
     /// predates it.

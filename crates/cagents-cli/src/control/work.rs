@@ -912,15 +912,21 @@ fn list(
     let Response::Board(mut board) = daemon.send(request, timeout)? else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
-    // The board is worth listing without its holders.
-    let (holders, holders_unavailable) = match daemon.client.work_holders(scope.clone()) {
-        Ok(Some(holders)) => (holders, None),
-        Ok(None) => (Holders::default(), Some(HOLDERS_NEED_UPDATE.to_owned())),
-        Err(error) => (Holders::default(), Some(error.to_string())),
-    };
     if let Some(column) = arguments.column {
         board.items.retain(|item| item.column == column);
     }
+    let holders_shown = !board.items.is_empty()
+        && (arguments.fields.is_empty() || arguments.fields.iter().any(|field| field == "holder"));
+    // The board is worth listing without its holders.
+    let (holders, holders_unavailable) = if holders_shown {
+        match daemon.client.work_holders(scope.clone()) {
+            Ok(Some(holders)) => (holders, None),
+            Ok(None) => (Holders::default(), Some(HOLDERS_NEED_UPDATE.to_owned())),
+            Err(error) => (Holders::default(), Some(error.to_string())),
+        }
+    } else {
+        (Holders::default(), None)
+    };
     // The card of the worktree this shell is in is always listed.
     let current =
         local_directory().and_then(|directory| current_worktree(&board.items, &directory));

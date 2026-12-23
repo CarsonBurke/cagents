@@ -193,6 +193,7 @@ impl ModelSelection {
                         .map_or(ModelChoice::Custom, ModelChoice::Listed),
                 })
             })
+            .name("Model")
             .into(),
         ])
         .spacing(space::XS);
@@ -242,6 +243,7 @@ impl ModelSelection {
                         .and_then(|index| efforts.get(index).cloned()),
                 )
             })
+            .name("Reasoning effort")
             .into(),
         ])
         .spacing(space::XS)

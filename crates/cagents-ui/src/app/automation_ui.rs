@@ -323,7 +323,7 @@ impl Cagents {
         receipt_source: Option<(CardId, HostSessionProof)>,
         open_from: Option<(CardId, u64)>,
     ) -> Task<Message> {
-        let starts_work = matches!(action, Action::RunNow | Action::CancelRun)
+        let starts_work = matches!(action, Action::RunNow | Action::CancelRun { .. })
             || matches!(action, Action::Confirm(token)
                 if self.automation_ui.question() == Some((token, crate::question::Question::RunAutomationNow)));
         if starts_work && self.refuse_workspace_write() {

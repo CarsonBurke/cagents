@@ -376,6 +376,22 @@ impl Operation for ChatLatest {
     type Reply = ChatLatestReply;
 }
 
+/// Reads the commands agents run in the background, for a confirmation that
+/// would stop them; see [`crate::chat::running_commands`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRunningCommands;
+
+/// The chats that run any. As JSON, so a command can gain fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRunningCommandsReply(
+    #[serde(with = "automation_reply_json")] pub Vec<crate::chat::running_commands::Running>,
+);
+
+impl Operation for ChatRunningCommands {
+    const CAPABILITY: Capability = Capability::ChatRunningCommands;
+    type Reply = ChatRunningCommandsReply;
+}
+
 /// Lists the agents a conversation started through cagents: those whose
 /// origin is its lineage, open or closed, newest first. The person's window
 /// may read any conversation's; an agent session only its own lineage's.
@@ -1397,6 +1413,62 @@ mod tests {
         assert_eq!(request.decode_payload::<ChatLatest>().unwrap(), since);
         let response = NamedEnvelope::new(319, 46, proof, ChatLatest::CAPABILITY, &reply).unwrap();
         assert_eq!(response.decode_payload::<ChatLatestReply>().unwrap(), reply);
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_running_commands_frames_match_the_recording() {
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The reply is JSON, so a
+        // command can gain fields without changing how these frames read.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/chat.running_commands.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let reply = ChatRunningCommandsReply(vec![crate::chat::running_commands::Running {
+            session: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            commands: vec!["Build".into(), String::new()],
+        }]);
+        let request = NamedEnvelope::new(
+            319,
+            46,
+            proof.clone(),
+            ChatRunningCommands::CAPABILITY,
+            &ChatRunningCommands,
+        )
+        .unwrap();
+        assert_eq!(
+            request.decode_payload::<ChatRunningCommands>().unwrap(),
+            ChatRunningCommands
+        );
+        let response =
+            NamedEnvelope::new(319, 46, proof, ChatRunningCommands::CAPABILITY, &reply).unwrap();
+        assert_eq!(
+            response
+                .decode_payload::<ChatRunningCommandsReply>()
+                .unwrap(),
+            reply
+        );
+        let mut frames = serde_json::Map::new();
+        frames.insert(
+            "feature".into(),
+            ChatRunningCommands::CAPABILITY.name().into(),
+        );
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();

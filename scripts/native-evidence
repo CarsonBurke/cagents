@@ -197,6 +197,11 @@ both use the same fixture data and selected providers.
                   the projects and Claude Code and Codex histories a device
                   window lists there. Replaces that device, keeps the rest of
                   the fixture, and saves it as the seed.
+  with-slot [--wait-lock SECONDS] CMD...
+                  Run CMD holding one of the host's native slots, which each
+                  start it runs then uses instead of waiting for its own. CMD
+                  runs its sessions one after another, and keeps them within
+                  the 1800 seconds a slot may be held.
   status          Report the session and the host's native slots.
 
 --task may also come from CAGENTS_EVIDENCE_TASK.
@@ -906,12 +911,14 @@ fixture_env() {
     if [ -f "$fixture/dictation-input.wav" ]; then
         passed+=("CAGENTS_DICTATION_INPUT=wav:$fixture/dictation-input.wav")
     fi
-    # The device's load the status bar shows, fixed in place of this
-    # machine's, such as `cpu=18,memory=42,disk=57` (src/device_stats.rs).
-    if [ -f "$fixture/device-stats" ]; then
-        passed+=("CAGENTS_DEVELOPMENT_DEVICE_STATS=$(<"$fixture/device-stats")")
-    fi
+    # The device's load the status bar shows, fixed in place of this machine's
+    # (src/device_stats.rs), so that only a change makes two pictures differ.
+    local stats=cpu=18,memory=42,disk=57
+    [ ! -f "$fixture/device-stats" ] || stats=$(<"$fixture/device-stats")
+    # And its name, which is no more anyone else's business.
+    [ ! -f "$state/neutral-host-name.so" ] || passed+=("LD_PRELOAD=$state/neutral-host-name.so")
     env -i "${passed[@]}" \
+        CAGENTS_DEVELOPMENT_DEVICE_STATS="$stats" \
         HOME="$fixture/home" XDG_RUNTIME_DIR="$runtime" \
         CLAUDE_CONFIG_DIR="$fixture/home/.claude" CODEX_HOME="$fixture/home/.codex" \
         XDG_DATA_HOME="$fixture/data" XDG_CONFIG_HOME="$fixture/config" \
@@ -1021,6 +1028,12 @@ prepare_fixture() {
     # Its own Claude home, as a computer someone signed in on has: without
     # one, a chat on the device can't start its provider.
     mkdir -p "$fixture/devices/fixture-device/home/.claude"
+    # The pictures would show this machine's name, so without it there is no session.
+    if ! cc -shared -fPIC -O1 -o "$state/neutral-host-name.so" "$tool_root/tests/fixtures/neutral-host-name.c" \
+        2>"$logs/neutral-host-name.log"; then
+        printf 'could not build what hides the host name; see %s\n' "$logs/neutral-host-name.log" >"$state/failed"
+        return 1
+    fi
     install_codex
     install_acp
     install_omp
@@ -1546,6 +1559,18 @@ native_slot_paths() {
 # nobody would drive or stop a session that began after that.
 wait_for_native_lock() {
     local wait_lock=$1 starter=$2 path descriptor queue_descriptor slot_descriptors=() arguments=() status=0 index
+    # `native_slots.py run` holds one slot for several sessions in turn. This
+    # one shares it, so the slot stays taken until both have let it go.
+    if [ -n "${CAGENTS_EVIDENCE_SLOT_FD:-}" ]; then
+        descriptor=$CAGENTS_EVIDENCE_SLOT_FD
+        unset CAGENTS_EVIDENCE_SLOT_FD
+        /usr/bin/python3 -I "$tool_root/scripts/native_slots.py" owns "$native_lock" "$descriptor" >"$state/slot" || {
+            printf 'the native slot this session was to share is not held\n' >"$state/failed"
+            return 1
+        }
+        exec 9>&"$descriptor" {descriptor}>&-
+        return
+    fi
     native_slot_paths >"$state/slot-paths" || {
         printf 'could not list the native slots; see %s\n' "$logs/session-$(cat "$state/side").log" >"$state/failed"
         return 1
@@ -1610,6 +1635,16 @@ wait_for_native_lock() {
     fi
 }
 
+# Whether the user may open what a small session needs: a few for its buses and
+# portals, one for its app and up to two for each agent. They count per user, so
+# another session can leave none.
+inotify_room() {
+    /usr/bin/python3 -I -c '
+import ctypes, os, sys
+libc = ctypes.CDLL(None)
+sys.exit(any(libc.inotify_init1(os.O_CLOEXEC) < 0 for _ in range(16)))'
+}
+
 # Holds the native lock for the life of the session. No child inherits its
 # descriptor, so nothing that outlives or wedges the session can keep the lock.
 # Over its limit a session goes all at once, so nothing inside it can say why.
@@ -1648,6 +1683,16 @@ run_session() {
         return 1
     fi
     trap 'finish_session "$?"' EXIT
+    # Others' sessions end, and theirs come back. The session's own limit holds.
+    local room_deadline=$((SECONDS + (limit < 300 ? limit : 300)))
+    if ! inotify_room; then
+        printf 'waiting for inotify instances, which other sessions hold\n'
+        while [ "$SECONDS" -lt "$room_deadline" ] && [ ! -e "$state/stop" ] && ! inotify_room; do sleep 5 9>&-; done
+    fi
+    if ! inotify_room; then
+        printf '%s\n' "this host's user has too few inotify instances left (fs.inotify.max_user_instances), so the session's accessibility bus would not start and no label could be found; another session's many agents, or a test's, may hold them" >"$state/failed"
+        return 1
+    fi
     # A document portal can leave a FUSE mount in the runtime directory.
     if [ -d "$runtime" ]; then
         {
@@ -2238,7 +2283,7 @@ cmd_start() {
     fi
     rm -f -- "$state/codex-executable-installed.json"
     rm -f -- "$state/ready" "$state/failed" "$state/stop" "$state/env" "$state/app-env" "$state/over-limit" "$state/notice" \
-        "$state/notifications-seen" "$state/app-exited" "$state/stop-at"
+        "$state/notifications-seen" "$state/app-exited" "$state/stop-at" "$state/failed-drive"
     # Readiness belongs to one live session and one additional-window command.
     # A previous side must not satisfy a caller waiting for this side to map.
     rm -f -- "$state"/window-* "$state/replaying"
@@ -2459,7 +2504,21 @@ cmd_drive() {
     current_side >/dev/null
     nested_session_env
     # Healing moves the pointer, which would disturb hover states between shots.
-    exec timeout -k 5 300 niri-harness --no-heal --session "$session_name" "$@"
+    local status=0
+    timeout -k 5 300 niri-harness --no-heal --session "$session_name" "$@" || status=$?
+    # What a steps file that stops here couldn't do. Looking is not a step.
+    case " $* " in
+        *' observe '*) ;;
+        *)
+            # One the steps went on from is not where they stop.
+            if [ "$status" -eq 0 ]; then
+                rm -f -- "$state/failed-drive"
+            else
+                printf '%s\n' "$*" >"$state/failed-drive"
+            fi
+            ;;
+    esac
+    return "$status"
 }
 
 cmd_nested() {
@@ -2598,6 +2657,19 @@ cmd_stop() {
     fi
 }
 
+# Runs a command that holds one native slot for the sessions it starts in
+# turn, which take the slot from CAGENTS_EVIDENCE_SLOT_FD instead of waiting.
+cmd_with_slot() {
+    local wait_lock=1800
+    if [ "${1:-}" = --wait-lock ]; then
+        [[ ${2:-} =~ ^[0-9]+$ ]] || die '--wait-lock needs whole seconds' 2
+        wait_lock=$2
+        shift 2
+    fi
+    [ "$#" -gt 0 ] || die 'with-slot needs a command' 2
+    exec /usr/bin/python3 -I "$tool_root/scripts/native_slots.py" run --wait "$wait_lock" "$native_lock" -- "$@"
+}
+
 cmd_status() {
     local remaining
     if live_session; then
@@ -2695,6 +2767,7 @@ case $command in
     seed) cmd_seed "$@" ;;
     seed-device) cmd_seed_device "$@" ;;
     status) cmd_status ;;
+    with-slot) cmd_with_slot "$@" ;;
     __build) run_build "$@" ;;
     __session) run_session "$@" ;;
     __inner) run_inner "$@" ;;

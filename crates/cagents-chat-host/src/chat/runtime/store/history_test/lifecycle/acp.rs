@@ -47,7 +47,12 @@ fn start_first_turn(live: &mut Replay, version: &str) -> (RunId, Value, String) 
     let run = RunId::new();
     let writes = live.start_run(run, FIRST_PROMPT);
     let first = request(&writes, "method", "session/prompt").clone();
-    let key = format!("acp-prompt:{SESSION}:{}", first["id"].as_u64().unwrap());
+    let [(_, ProviderEvent::Started { key })] = live.execution.as_slice() else {
+        panic!("one run starts: {:?}", live.execution);
+    };
+    let key = key.clone();
+    assert!(key.starts_with(&format!("acp-prompt:{SESSION}:")));
+    assert!(key.ends_with(&format!(":{}", first["id"])));
     assert!(live.stored.busy);
     (run, first, key)
 }
@@ -119,6 +124,37 @@ fn plain_tracked_and_resumed(provider: Provider, version: &str) {
 
     let mut saved = replay_history(provider, directory.path(), version, updates);
     live.assert_plain_success(run, &key, &mut saved);
+}
+
+/// A new process numbers its requests from the start again. Its turns must
+/// still be told from the last one's, or they end without a notification.
+#[test]
+fn a_reopened_acp_conversation_names_its_turns_apart_from_the_last_process() {
+    for (provider, version) in [
+        (Provider::Antigravity, ANTIGRAVITY_VERSION),
+        (Provider::Muse, MUSE_VERSION),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let turn = || {
+            let mut reopened =
+                replay_history(provider, directory.path(), version, answer_updates());
+            let writes = reopened.start_run(RunId::new(), FIRST_PROMPT);
+            let prompt = request(&writes, "method", "session/prompt").clone();
+            reopened.receive(reply(&prompt, json!({"stopReason": "end_turn"})));
+            let key = reopened
+                .stored
+                .completions
+                .iter()
+                .find_map(|event| match event {
+                    Event::TurnFinished { key, .. } => key.clone(),
+                    _ => None,
+                });
+            (prompt["id"].clone(), key.unwrap())
+        };
+        let (first, second) = (turn(), turn());
+        assert_eq!(first.0, second.0, "each process counts from the start");
+        assert_ne!(first.1, second.1);
+    }
 }
 
 #[test]
