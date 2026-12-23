@@ -6452,7 +6452,7 @@ fn a_device_file_menu_offers_neither_this_computers_editors_nor_its_file_manager
     let local = FileMenus::of(&model);
     assert_eq!(local.editors.len(), 1);
     assert!(
-        file_commands(false, local).any(|(label, _, command)| label == "Reveal in file manager"
+        file_commands(false, local).any(|(label, _, command)| label == "Show in file manager"
             && command == FileCommand::RevealInFileManager)
     );
 }

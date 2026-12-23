@@ -1425,7 +1425,7 @@ fn a_rows_menu_offers_what_the_row_has() {
     let expected: Vec<&str> = ["Review pull request", "Open in browser"]
         .into_iter()
         .chain(COPIES)
-        .chain(["—", "Show changes", "Copy path", "Open folder"])
+        .chain(["—", "Show changes", "Copy path", "Show in file manager"])
         .collect();
     assert_eq!(labels(&entries), expected, "its branch is copied with it");
     let action = |label: &str| {
@@ -1451,7 +1451,7 @@ fn a_rows_menu_offers_what_the_row_has() {
         Some(Action::Copy { text, .. }) if text == "/repo/fix-cache"
     ));
     assert!(matches!(
-        action("Open folder"),
+        action("Show in file manager"),
         Some(Action::OpenFolder(path)) if path == Path::new("/repo/fix-cache")
     ));
     assert!(matches!(
@@ -1465,7 +1465,7 @@ fn a_rows_menu_offers_what_the_row_has() {
     let expected: Vec<&str> = ["Review pull request", "Open in browser"]
         .into_iter()
         .chain(COPIES)
-        .chain(["—", "Copy path", "Open folder"])
+        .chain(["—", "Copy path", "Show in file manager"])
         .collect();
     assert_eq!(labels(&unlisted), expected);
 
@@ -1495,7 +1495,12 @@ fn a_rows_menu_offers_what_the_row_has() {
     let entries = menu_entries(card, Work::Worktree(&notes), true, false, false, None, None);
     assert_eq!(
         labels(&entries),
-        ["Show changes", "Copy branch", "Copy path", "Open folder"]
+        [
+            "Show changes",
+            "Copy branch",
+            "Copy path",
+            "Show in file manager"
+        ]
     );
     assert!(matches!(
         &entries[1].action,
@@ -1514,7 +1519,7 @@ fn a_rows_menu_offers_what_the_row_has() {
             None,
             None
         )),
-        ["Show changes", "Copy path", "Open folder"]
+        ["Show changes", "Copy path", "Show in file manager"]
     );
     // A candidate filed from the worktree is opened first.
     let candidate = uuid::Uuid::new_v4();
@@ -1534,7 +1539,7 @@ fn a_rows_menu_offers_what_the_row_has() {
             "—",
             "Show changes",
             "Copy path",
-            "Open folder"
+            "Show in file manager"
         ]
     );
     assert!(matches!(
