@@ -1490,7 +1490,7 @@ impl Gallery {
                 path: Url::from_file_path(&path)
                     .map(|url| url.to_string())
                     .unwrap_or_default(),
-                label: format!("{} · {}", device.unwrap_or("This device"), path.display()),
+                label: format!("{} · {}", device.unwrap_or("This computer"), path.display()),
                 preview: None,
                 full_tiled: tiled_if_large(&handle),
                 full: Some(handle),
@@ -2171,6 +2171,14 @@ impl Gallery {
                         }),
                 )
                 .into();
+        let mut close = crate::ui_controls::icon_button(
+            Icon::Close,
+            crate::interaction::RichTip::new("Close image").shortcut("Escape"),
+        )
+        .on_press(action(Action::CloseImage(host)));
+        if host == ViewerHost::Dialog {
+            close = close.id(dialog_focus());
+        }
         let toolbar = vec![
             navigation,
             iced::widget::Space::new().width(Length::Fill).into(),
@@ -2189,12 +2197,7 @@ impl Gallery {
                 open_externally,
             ]),
             self.zoom_controls(host),
-            icon(
-                Icon::Close,
-                crate::interaction::RichTip::new("Close image").shortcut("Escape"),
-                true,
-                Action::CloseImage(host),
-            ),
+            close.into(),
         ];
         // Tab reaches each command in turn, and Space presses the focused
         // one as Enter does; the arrows stay the viewer's.
@@ -2305,6 +2308,11 @@ pub enum ViewerHost {
     /// A dialog over the workspace, for an image no conversation shows: a
     /// file opened from the device browser, itself a dialog.
     Dialog,
+}
+
+/// Where the keyboard starts in the viewer shown as a dialog.
+pub(in crate::app) fn dialog_focus() -> iced::widget::Id {
+    iced::widget::Id::new("dialog.image-viewer.close")
 }
 
 /// The control that holds a pane's keyboard while its image viewer is open.

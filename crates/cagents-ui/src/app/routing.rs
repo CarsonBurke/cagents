@@ -343,6 +343,8 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::DiscardAutomationAndClose(_)
                 | Message::ReturnToCommandBeforeClose
                 | Message::DiscardCommandAndClose(_)
+                | Message::ReturnToFeedbackBeforeClose
+                | Message::DiscardFeedbackAndClose(_)
                 | Message::CommitClose(_)
                 | Message::ConfirmTerminalClose
                 | Message::CancelTerminalClose
@@ -482,6 +484,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::OpenAutomations
                     | SidebarAction::OpenWork
                     | SidebarAction::NextDecision
+                    | SidebarAction::NextFailed
             )
             | Message::AgentsUi(crate::agents_ui::Action::Open)
             | Message::DecisionInbox(decision_inbox::Action::Next | decision_inbox::Action::Return)

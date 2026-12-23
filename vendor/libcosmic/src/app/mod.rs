@@ -440,6 +440,12 @@ where
         Task::none()
     }
 
+    /// Called when Tab or Shift+Tab has moved the keyboard focus. The task
+    /// runs once it has, for what now has it to be brought into view.
+    fn on_focus_step(&mut self) -> Task<Self::Message> {
+        Task::none()
+    }
+
     /// Called when a navigation item is selected.
     fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Self::Message> {
         Task::none()

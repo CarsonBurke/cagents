@@ -639,6 +639,15 @@ impl Cagents {
             let placement = self.attention_placement(card, &listed);
             self.sidebar_state.settle_waiting_agent(card, &placement);
         }
+        // One at work again was tried again, which deals with its failure.
+        if next == Some(crate::agent::ActivityState::Working)
+            && previous != next
+            && self.sidebar_state.has_failed(card)
+        {
+            let listed = self.attention_listed_rows();
+            let placement = self.attention_placement(card, &listed);
+            self.sidebar_state.settle_failed_agent(card, &placement);
+        }
         // A wait that changes what it waits for is still the one wait.
         if (next.is_some_and(crate::agent::ActivityState::waits_on_user)
             && !previous.is_some_and(crate::agent::ActivityState::waits_on_user))

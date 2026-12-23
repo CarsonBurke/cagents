@@ -28,6 +28,8 @@ pub struct Script {
     /// Unacknowledged outcomes, in sequence order.
     pub outbox: Vec<OutboxEntry>,
     pub outbox_ack: u64,
+    /// The latest turn's count, and the outcome sequence it started after.
+    pub attention_turn: Option<(u64, u64)>,
     /// Every method the daemon called, in order.
     pub calls: Vec<String>,
     changed: u64,
@@ -190,6 +192,7 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
                 resident.close.owns_work = false;
             }
             resident.outbox_ack = script.outbox_ack;
+            resident.attention_turn = script.attention_turn;
             resident.outbox_latest = script
                 .outbox
                 .last()

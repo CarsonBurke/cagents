@@ -134,15 +134,18 @@ impl Cagents {
                 Action::PermissionPicker(target, !runtime.permission_picker)
             }
             GlobalShortcut::ChatAccount => {
-                let note = runtime
-                    .draft_choice_refusal("the account")
-                    .unwrap_or_else(|| {
-                        if runtime.is_draft() {
-                            format!("There is no other {provider} account to choose.")
-                        } else {
-                            "This conversation's account can't be changed from here.".into()
+                let note = match runtime.draft_choice_refusal("the account") {
+                    Some(refusal) => refusal,
+                    // One account leaves nothing to choose and nothing
+                    // wrong: the bar shows it, with what it has left.
+                    None if runtime.is_draft() => {
+                        if let Some(shown) = self.show_account_of(card) {
+                            return shown;
                         }
-                    });
+                        format!("This is your only {provider} account. Accounts adds another.")
+                    }
+                    None => "This conversation's account can't be changed from here.".into(),
+                };
                 self.say_in_chat(card, note);
                 return Task::none();
             }

@@ -1393,13 +1393,7 @@ impl Cagents {
                 {
                     self.refresh_sidebar_channels();
                 }
-                let focus = self.nested_modal_focus_target().unwrap_or_else(|| {
-                    self.workspace
-                        .focused()
-                        .map(|card| self.card_keyboard_focus(card))
-                        .unwrap_or_else(|| widget::Id::new(TOOLBAR_FOCUS_ID))
-                });
-                iced::widget::operation::focus(focus).map(cosmic::Action::App)
+                self.focus_after_dialog()
             }
         }
     }
@@ -3638,6 +3632,7 @@ impl Cagents {
         super::terminal_output_tests::record_sidebar_refresh();
         self.sidebar_state
             .set_channel_selected(self.durable.active_channel.is_some());
+        self.sync_failures();
         self.refresh_attention_projection();
         let registry = self.workspace_model.identity;
         let durable = &self.durable;

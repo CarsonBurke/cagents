@@ -605,7 +605,7 @@ impl Cagents {
         } else {
             None
         };
-        cosmic::task::future(async move {
+        let creation = cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || match device_request {
                 Some(device_request) => device_github::create_on_device(device_request),
                 // gh never ran: every failure after it starts is an outcome.
@@ -620,7 +620,8 @@ impl Cagents {
                 generation,
                 result,
             }
-        })
+        });
+        Task::batch([self.focus_after_dialog(), creation])
     }
 }
 

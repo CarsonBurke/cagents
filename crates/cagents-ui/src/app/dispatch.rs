@@ -1549,23 +1549,17 @@ impl Cagents {
             Message::CancelTransientWorkClose => {
                 self.dialogs.transient_work_close = None;
                 let target = if self.automation_ui.draft_dialog_open() {
-                    Some(crate::automation_ui::draft_dialog_focus_id())
+                    crate::automation_ui::draft_dialog_focus_id()
                 } else if self.automation_ui.draft_close_blocker().is_some() {
-                    Some(crate::automation_ui::draft_editor_focus_id())
+                    crate::automation_ui::draft_editor_focus_id()
                 } else if self.commands.pane.draft_close_blocker().is_some() {
-                    Some(crate::command_ui::name_id())
+                    crate::command_ui::name_id()
                 } else if self.device_ui.open && self.device_ui.dirty() {
-                    Some(device_ui::file_editor_id())
+                    device_ui::file_editor_id()
                 } else {
-                    self.nested_modal_focus_target().or_else(|| {
-                        self.workspace
-                            .focused()
-                            .map(|card| self.card_keyboard_focus(card))
-                    })
+                    return self.focus_after_dialog();
                 };
-                target.map_or_else(Task::none, |target| {
-                    iced::widget::operation::focus(target).map(cosmic::Action::App)
-                })
+                iced::widget::operation::focus(target).map(cosmic::Action::App)
             }
             Message::ReturnToAutomationBeforeClose => {
                 if self.dialogs.transient_work_close.is_none()
@@ -1620,6 +1614,30 @@ impl Cagents {
                 };
                 if self.commands.pane.draft_close_blocker().is_none()
                     || !self.commands.pane.discard_draft_before_close()
+                {
+                    return Task::none();
+                }
+                self.dialogs.transient_work_close = None;
+                cosmic::task::message(Message::WindowCloseRequested(window))
+            }
+            Message::ReturnToFeedbackBeforeClose => {
+                if self.dialogs.transient_work_close.is_none()
+                    || self.feedback_close_blocker().is_none()
+                {
+                    return Task::none();
+                }
+                self.dialogs.transient_work_close = None;
+                self.return_to_feedback()
+            }
+            Message::DiscardFeedbackAndClose(generation) => {
+                if generation != self.dialogs.automation_close_generation {
+                    return Task::none();
+                }
+                let Some(window) = self.dialogs.transient_work_close else {
+                    return Task::none();
+                };
+                if self.feedback_close_blocker().is_none()
+                    || !self.candidates_ui.discard_draft_before_close()
                 {
                     return Task::none();
                 }

@@ -1351,6 +1351,11 @@ impl Application for Cagents {
         Some(Message::WindowCloseRequested(id))
     }
 
+    /// Tab brings the control it reaches into view, whichever list holds it.
+    fn on_focus_step(&mut self) -> Task<Message> {
+        crate::interaction::reveal_focused()
+    }
+
     /// The shell's own theme changed under us.
     ///
     /// An open document page has the tone it was rendered with baked into its
@@ -2560,6 +2565,7 @@ impl Application for Cagents {
         self.reconcile_browser_dialogs();
         // Before the chrome popup's surface follows what is open.
         self.reconcile_account_popover();
+        self.note_agent_in_front();
         #[cfg(target_os = "linux")]
         let task = self.reconcile_browser_menu(task);
         #[cfg(target_os = "linux")]

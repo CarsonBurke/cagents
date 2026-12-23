@@ -107,6 +107,13 @@ pub fn caption<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
         .class(cosmic::theme::Text::Custom(muted_text))
 }
 
+/// About the most room one line of [`caption`] takes, for a layout that must
+/// clear it before it is drawn. An estimate from the usual interface fonts,
+/// whose lower case averages 0.5 to 0.6 em.
+pub fn caption_width_bound(text: &str) -> f32 {
+    (text.chars().count() as f32 * TEXT_CAPTION * 0.65).ceil()
+}
+
 /// A line of a conversation's transcript: a row's words or its state.
 pub fn transcript<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
     body(text)

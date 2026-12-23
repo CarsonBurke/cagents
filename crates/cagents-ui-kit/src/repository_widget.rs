@@ -41,7 +41,8 @@ use view::{
 pub use view::{
     editor_focus_id, find_focus_id, focus_restore_id, no_text_summary, preview_focus_id,
     replace_focus_id, selected_file_toolbar, selected_file_toolbar_mapped_with,
-    selected_file_toolbar_with, toolbar_overflow_id, view, view_with_review,
+    selected_file_toolbar_with, toolbar_overflow_content_id, toolbar_overflow_id, view,
+    view_with_review,
 };
 #[cfg(test)]
 mod live_tests;
