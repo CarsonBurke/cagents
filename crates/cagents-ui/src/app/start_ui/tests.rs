@@ -411,7 +411,7 @@ fn projects_with_none_chosen_are_offered_by_name() {
 fn a_channel_without_a_title_is_headed_by_its_folder() {
     let mut app = app_with(&[(Provider::Claude, UsageStatus::NeedsLogin)]);
     app.active_workspace = Some("/fixture/storefront".into());
-    let channel = ProjectChannel {
+    let channel = crate::model::ProjectChannel {
         id: crate::model::ChannelId::new(),
         project_id: crate::model::ProjectId::new(),
         title: String::new(),
