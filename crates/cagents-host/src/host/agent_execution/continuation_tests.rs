@@ -2708,6 +2708,8 @@ fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
         let run = registry.lock().unwrap().agent_run(run).unwrap();
         run.state == RunState::Running
     });
+    // What names the conversation once its process is gone.
+    agent.chat.save_pane(agent.chat.session(agent.chat.chat.id));
     agent.chat.keep_history(&[]);
     // Its mode is read from it too, as an approved plan changes that as well.
     with_registry(&agent.chat.host, |registry| {
