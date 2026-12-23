@@ -1345,9 +1345,10 @@ fn requests_say_what_each_action_does() {
             choices_only: false,
         }],
         actions: vec![
-            choice("approve:manual", "Approve and review edits", "Asks first."),
+            choice("approve:manual", "Approve", "Asks first."),
             choice("deny", "Deny", ""),
         ],
+        subject: None,
     };
     let agent = AgentId::new();
     let claude = Request {
@@ -1362,16 +1363,30 @@ fn requests_say_what_each_action_does() {
         }],
         ..request.clone()
     };
-    let text = requests_lines(agent, &[request], Handles::default());
+    let text = requests_lines(agent, std::slice::from_ref(&request), Handles::default());
     assert!(
         text.starts_with(
-            "request plan-1: Claude proposed a plan\n  # Plan\n\n  1. Edit\n  actions:\n    approve:manual  Approve and review edits: Asks first.\n    deny\n  --field feedback=…  What should change? Optional.\n"
+            "request plan-1: Claude proposed a plan\n  # Plan\n\n  1. Edit\n  actions:\n    approve:manual  Approve: Asks first.\n    deny\n  --field feedback=…  What should change? Optional.\n"
         ),
         "{text}"
     );
     let text = requests_lines(agent, &[claude], Handles::default());
     assert!(
         text.contains("  --field Which crash report?=…  Report\n"),
+        "{text}"
+    );
+
+    // A patch keeps its tabs and shows what would act on the terminal.
+    let patch = Request {
+        kind: RequestKind::Approval,
+        title: "File change approval".into(),
+        description: "/work/a.rs\n\n```diff\n+\tlet a = 1;\u{1b}[2K\u{202e}\n```".into(),
+        fields: vec![],
+        ..request
+    };
+    let text = requests_lines(agent, &[patch], Handles::default());
+    assert!(
+        text.contains("\n  +\tlet a = 1;\\u{1b}[2K\\u{202e}\n  ```\n"),
         "{text}"
     );
 }

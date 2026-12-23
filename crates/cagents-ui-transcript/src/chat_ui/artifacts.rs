@@ -138,6 +138,7 @@ mod tests {
             description: text.into(),
             fields: vec![],
             actions: vec![],
+            subject: None,
         }
     }
     #[test]

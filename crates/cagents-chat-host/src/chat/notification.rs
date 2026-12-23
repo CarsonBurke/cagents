@@ -343,6 +343,7 @@ mod tests {
                 description: "# Retry failed uploads\n\nThe worker gives up.".into(),
                 fields: vec![],
                 actions: vec![],
+                subject: None,
             }],
             ..Default::default()
         };
@@ -391,6 +392,7 @@ mod tests {
                     },
                 ],
                 actions: vec![],
+                subject: None,
             }],
             ..Default::default()
         };
@@ -431,6 +433,7 @@ mod tests {
             description: String::new(),
             fields: vec![],
             actions: vec![],
+            subject: None,
         };
         let approval = vec![request(RequestKind::Approval, "deploy")];
         let mut both = vec![

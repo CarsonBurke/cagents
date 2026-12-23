@@ -26,12 +26,12 @@ use std::sync::Arc;
 
 /// The rows a patch shows before the reader asks for more. A folded run is
 /// one row.
-pub(crate) const SHOWN_ROWS: usize = 14;
+pub const SHOWN_ROWS: usize = 14;
 /// The lines a patch shows for each time the reader asks for more. Every
 /// drawn line is a widget the window lays out and routes each event
 /// through, so a patch of thousands of lines grows by this much at a time
 /// rather than all at once.
-pub(crate) const MORE_LINES: usize = 200;
+pub const MORE_LINES: usize = 200;
 /// Below this width a patch keeps one line-number gutter and wraps its lines
 /// under their own text instead of scrolling sideways.
 pub(crate) const NARROW_WIDTH: f32 = 480.0;
@@ -481,6 +481,20 @@ impl PatchModel {
         self.rows.is_none()
     }
 
+    /// How many lines the patch carries, changed and unchanged.
+    pub fn lines(&self) -> usize {
+        self.rows.as_ref().map_or(0, |rows| rows.lines)
+    }
+
+    /// Whether the view still leaves lines out until the reader asks for
+    /// more. Folded runs of unchanged lines don't count: they are labelled
+    /// where they are.
+    pub fn capped(&self, state: &ViewState) -> bool {
+        self.rows
+            .as_ref()
+            .is_some_and(|rows| self.shown(rows, state).2)
+    }
+
     /// The lines the patch adds and removes, if it has all of them.
     pub fn counts(&self) -> Option<(u32, u32)> {
         self.rows
@@ -552,6 +566,9 @@ pub struct Options {
     /// The width the patch is drawn in, which decides whether it keeps two
     /// gutters and scrolls sideways or keeps one and wraps.
     pub width: f32,
+    /// Wrap long lines at any width, for a patch whose every character has to
+    /// be in sight.
+    pub wrap: bool,
     /// The syntax theme the view is drawn in. A model coloured in another
     /// is drawn in the text colour until it is built again.
     pub theme: crate::settings::SyntaxTheme,
@@ -746,7 +763,7 @@ impl PatchModel {
             Sides::Versions => DiffPalette::versions(&theme),
         };
         let syntax = self.theme == Some(options.theme);
-        let narrow = options.width < NARROW_WIDTH;
+        let narrow = options.wrap || options.width < NARROW_WIDTH;
         let gutters = Gutters::of(self.origin, narrow);
         let digits = rows.widest_number.max(1).ilog10() as f32 + 1.0;
         let gutter = digits.max(2.0) * design::TEXT_CAPTION * 2.0 / 3.0 + 2.0 * space::XS;

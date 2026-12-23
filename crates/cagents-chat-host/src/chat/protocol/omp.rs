@@ -2013,6 +2013,7 @@ impl Omp {
                             description: String::new(),
                         },
                     ],
+                    subject: None,
                 };
                 self.requests.insert(request.id.clone(), request.clone());
                 step.events.push(Event::Request(request));

@@ -136,6 +136,7 @@ impl Prepared {
                     view,
                     patch_view::Options {
                         width,
+                        wrap: false,
                         theme,
                         sides,
                     },

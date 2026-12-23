@@ -7247,6 +7247,7 @@ fn busy_chat_snapshot() -> crate::chat::Snapshot {
                     description: String::new(),
                 },
             ],
+            subject: None,
         }],
         ..Snapshot::default()
     }

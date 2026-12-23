@@ -924,7 +924,8 @@ impl Actor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .requests
-            .contains(expected);
+            .iter()
+            .any(|request| request.reads_as(expected));
         if !pending {
             return Err(crate::chat::REVIEW_SUPERSEDED);
         }
@@ -1459,6 +1460,8 @@ impl Actor {
                 Command::Answer {
                     request_id, action, ..
                 } => !self.adapter.answer_declines(request_id, action),
+                // The files that go with it are sent as a prompt.
+                Command::RevisePlan { attachments, .. } => !attachments.is_empty(),
                 _ => false,
             };
             if authorizes_work
@@ -2826,9 +2829,13 @@ impl Actor {
     pub(super) fn project_resident_event(
         &mut self,
         state: &mut Snapshot,
-        event: Event,
+        mut event: Event,
         preview_observed: bool,
     ) -> bool {
+        // Before anything reads the request, so all of it is one size.
+        if let Event::Request(request) = &mut event {
+            self.change_files.carry(request, &state.requests);
+        }
         recover_login_error(&mut state.error, &mut self.login_recovery, &event);
         if self.login_recovery.is_none()
             && let Some(probe) = self.login_probe.as_mut()

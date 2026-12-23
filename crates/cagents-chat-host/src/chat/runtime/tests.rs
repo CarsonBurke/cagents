@@ -426,6 +426,7 @@ fn parent_prompt_availability_tracks_whole_steps_independently_of_children() {
             description: String::new(),
             fields: vec![],
             actions: vec![],
+            subject: None,
         })
     };
     let child = || Event::Subagent {
@@ -3784,6 +3785,7 @@ fn outstanding_decisions_remain_waiting_after_streaming_stops() {
             description: String::new(),
             fields: Vec::new(),
             actions: Vec::new(),
+            subject: None,
         }),
     );
     assert_eq!(state.activity(), ActivityState::Approval);
@@ -5080,6 +5082,7 @@ fn notification_preview_uses_live_store_events_without_paging_or_tool_output() {
                         choices_only: false,
                     }],
                     actions: vec![],
+                    subject: None,
                 })],
                 4 => vec![
                     Event::RequestResolved {
@@ -5206,6 +5209,7 @@ fn notification_waiting_context_revises_without_an_activity_transition() {
                     description: description.into(),
                     fields: vec![],
                     actions: vec![],
+                    subject: None,
                 })
             };
             let events = match self.0 {
@@ -8492,6 +8496,7 @@ fn a_plan_answered_outside_its_conversation_is_approved_only_to_ask_first() {
                 choice("deny"),
                 choice("cancel"),
             ],
+            subject: None,
         }
     }
     let spec = json_lines_spec(Vec::new(), "/bin/cat");
