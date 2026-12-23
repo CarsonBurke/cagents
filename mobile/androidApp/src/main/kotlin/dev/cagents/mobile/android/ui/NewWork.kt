@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -18,7 +19,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
@@ -26,15 +26,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.CallSplit
-import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -83,6 +82,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -105,15 +105,17 @@ import dev.cagents.mobile.client.StartRequest
 import dev.cagents.mobile.client.StartStep
 import dev.cagents.mobile.client.Started
 import dev.cagents.mobile.client.WorkStarter
-import dev.cagents.mobile.client.branchProblem
-import dev.cagents.mobile.client.channelTitleInput
-import dev.cagents.mobile.client.choice
 import dev.cagents.mobile.client.automaticAccountDetail
 import dev.cagents.mobile.client.automaticAccountLabel
 import dev.cagents.mobile.client.automaticAccountProblem
+import dev.cagents.mobile.client.branchProblem
+import dev.cagents.mobile.client.changes
+import dev.cagents.mobile.client.channelTitleInput
+import dev.cagents.mobile.client.choice
 import dev.cagents.mobile.client.defaultReasoningLabel
 import dev.cagents.mobile.client.fixedTo
 import dev.cagents.mobile.client.kinds
+import dev.cagents.mobile.client.missing
 import dev.cagents.mobile.client.modelRows
 import dev.cagents.mobile.client.offersCheckouts
 import dev.cagents.mobile.client.promptProblem
@@ -581,20 +583,26 @@ internal val ChoicesSaver: Saver<StartChoices, Any> = listSaver(
     },
 )
 
-/** A choice of the sheet's whose list is open in its place. */
-internal enum class Picking { Attach, Computer, Project, Checkout, Agent, Account, Model, Effort, Permissions }
+/** What is open in the sheet's place: the list of one of its choices, or, as [More], the choices that aren't on the sheet itself. */
+internal enum class Picking {
+    Attach, Project, Agent, More, Computer, Checkout, Account, Model, Effort, Permissions;
 
-/** A field of the sheet's that shows only once it is asked for. */
-private enum class Revealed { Branch, Name }
+    /** Where Back goes from here; null for the sheet. */
+    val from: Picking? get() = when (this) {
+        Attach, Project, Agent, More -> null
+        Computer, Checkout, Account, Model, Effort, Permissions -> More
+    }
+}
 
 /** What a kind of agent is called in the sheet. */
 private fun kindLabel(kind: SessionSurface): String = if (kind == SessionSurface.Terminal) "Terminal agent" else "Chat"
 
 /**
- * Starting an agent, as the desktop's new chat does: where it works above
- * the composer, the first message in it, which Send starts the agent with,
- * and beneath it which agent, on which model, effort and account, and with
- * what permissions. The message is written in the same field as a
+ * Starting an agent, as the desktop's new chat does: its project and which
+ * agent, over the first message, which Send starts it with. Whatever else
+ * can be chosen starts as the computer has it, and is behind one button,
+ * which names what the person changed and what has to be chosen before
+ * anything starts. The message is written in the same field as a
  * conversation's, dictation included. What the computer offers loads as the
  * sheet opens, and again for each project and checkout chosen, since what
  * may run can differ between them; the message can be written meanwhile.
@@ -630,7 +638,6 @@ internal fun NewWorkSheet(
 
     var chosenProject by rememberSaveable(target.sheet) { mutableStateOf(target.project) }
     var title by rememberSaveable(target.sheet) { mutableStateOf("") }
-    var naming by rememberSaveable(target.sheet) { mutableStateOf(false) }
     var branch by rememberSaveable(target.sheet) { mutableStateOf("") }
     val prompt = run.prompt
     var choices by rememberSaveable(target.sheet, stateSaver = ChoicesSaver) { mutableStateOf(StartChoices(kind = target.kind)) }
@@ -664,8 +671,8 @@ internal fun NewWorkSheet(
     LaunchedEffect(run, live, project, worktree) { if (live && project != null) run.options.load(project, worktree) }
 
     val started = progress.started
-    // A field just asked for, which takes the keyboard as it shows, but not again after each list.
-    var revealed by remember { mutableStateOf<Revealed?>(null) }
+    // A new worktree was just asked for, whose branch takes the keyboard as its field shows, but not again after each list.
+    var namesBranch by remember { mutableStateOf(false) }
     val latestStarted by rememberUpdatedState(onStarted)
     val latestDismiss by rememberUpdatedState(onDismiss)
     LaunchedEffect(started) {
@@ -767,16 +774,26 @@ internal fun NewWorkSheet(
             .padding(bottom = 16.dp)
         // A list that no longer applies, as once a start is under way, gives way to the sheet.
         // Added after the sheet's own, this is asked first, so Back out of a list goes to the sheet.
-        BackHandler(enabled = run.picking != null) { run.picking = null }
+        BackHandler(enabled = run.picking != null) { run.picking = run.picking?.from }
+        val back = { run.picking = run.picking?.from }
         val open = run.picking?.takeIf { when (it) {
                 Picking.Attach -> writable
                 Picking.Computer -> computers.isNotEmpty() && !placeFixed && !agentFixed
                 Picking.Project, Picking.Checkout -> !placeFixed
+                Picking.More -> !placeFixed || !agentFixed
                 else -> !agentFixed
             } }
         LaunchedEffect(open) { run.picking = open }
         if (open == Picking.Computer) {
-            ComputerPicker(computers, target.computer, onComputer, onBack = { run.picking = null }, content)
+            ComputerPicker(
+                computers, target.computer,
+                onChoose = {
+                    // The sheet goes on with that computer's projects and agents, so it is the sheet that shows.
+                    run.picking = null
+                    onComputer(it)
+                },
+                onBack = back, content,
+            )
             return@ModalBottomSheet
         }
         if (open == Picking.Attach) {
@@ -802,13 +819,36 @@ internal fun NewWorkSheet(
             )
             return@ModalBottomSheet
         }
-        if (open != null && options != null && resolved != null) {
+        if (open != null && open != Picking.More && options != null && resolved != null) {
             CompositionLocalProvider(LocalClockAhead provides link.clockAhead) {
                 StartPicker(open, options, resolved, choices, where, onChoose = {
-                    if (it.checkout == CheckoutChoice.New && choices.checkout != it.checkout) revealed = Revealed.Branch
+                    if (it.checkout == CheckoutChoice.New && choices.checkout != it.checkout) namesBranch = true
                     choices = it
-                }, onBack = { run.picking = null }, content)
+                }, onBack = back, content)
             }
+            return@ModalBottomSheet
+        }
+        if (open == Picking.More) {
+            MoreChoices(
+                resolved, options, where,
+                computers = newChannel && computers.isNotEmpty(),
+                newChannel = newChannel,
+                channelWorktree = channelWorktree,
+                title = shownTitle,
+                onTitle = { title = channelTitleInput(it) },
+                branch = shownBranch,
+                onBranch = { branch = it.filterNot(Char::isISOControl) },
+                namesBranch = namesBranch,
+                onNamingBranch = { namesBranch = false },
+                placeFixed = placeFixed,
+                agentFixed = agentFixed,
+                loading = optionsState.loading,
+                choosesModel = !remote.lacks(Feature.StartChoices),
+                onKind = { kind -> options?.let { choices = choices.withKind(kind, it) } },
+                pick = pick,
+                onBack = back,
+                modifier = content,
+            )
             return@ModalBottomSheet
         }
         LaunchedEffect(run.restored) {
@@ -825,100 +865,32 @@ internal fun NewWorkSheet(
                     style = MaterialTheme.typography.titleLarge,
                     modifier = Modifier.semantics { heading() },
                 )
-                if (newChannel && computers.isNotEmpty()) return@Column
                 Text(
                     if (newChannel) "On $where" else "In ${channelTitle?.ifBlank { null } ?: "New channel"}, on $where",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (resolved != null && resolved.kinds.size > 1) {
-                Row(
-                    Modifier.padding(horizontal = 16.dp).selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    resolved.kinds.forEach { each ->
-                        FilterChip(
-                            selected = resolved.kind == each,
-                            onClick = { choices = choices.withKind(each, options) },
-                            enabled = !agentFixed,
-                            label = { Text(kindLabel(each)) },
-                            leadingIcon = {
-                                Icon(if (each == SessionSurface.Terminal) DesktopMark.Terminal else DesktopMark.Chat, null, Modifier.size(18.dp))
-                            },
-                        )
-                    }
-                }
-            }
-
-            // Where it works, above the composer, as on the desktop.
+            // What it works in and who does it, above the composer, as on the desktop.
             FlowRow(Modifier.padding(horizontal = 8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                val folder = @Composable { ScopeMark(DesktopMark.Folder) }
                 if (newChannel) {
-                    if (computers.isNotEmpty()) {
-                        Scope(Icons.Outlined.Computer, "Computer", where, !placeFixed && !agentFixed) { pick(Picking.Computer) }
-                    }
-                    Scope(DesktopMark.Folder, "Project", projectName ?: "Choose a project", !placeFixed) { pick(Picking.Project) }
-                    if (resolved != null && (options.offersCheckouts() || resolved.checkout != CheckoutChoice.Main)) {
-                        Scope(CheckoutMark, "Checkout", checkoutTitle(resolved.checkout), !placeFixed) { pick(Picking.Checkout) }
-                    }
-                    if (project != null && !naming && shownTitle.isBlank()) {
-                        Scope(DesktopMark.Channel, "Channel", "Name the channel", !placeFixed, opens = false) {
-                            naming = true
-                            revealed = Revealed.Name
-                        }
-                    }
+                    Scope("Project", projectName ?: "Choose a project", !placeFixed, folder) { pick(Picking.Project) }
                 } else {
-                    Scope(DesktopMark.Folder, "Project", projectName ?: "Untitled project", enabled = null) {}
-                    channelWorktree?.let { Scope(CheckoutMark, "Checkout", it, enabled = null) {} }
+                    Scope("Project", projectName ?: "Untitled project", enabled = null, folder) {}
                 }
-            }
-            if (newChannel && resolved?.checkout == CheckoutChoice.New) {
-                val problem = branchProblem(branch)
-                val name = remember { FocusRequester() }
-                LaunchedEffect(revealed) {
-                    if (revealed == Revealed.Branch) {
-                        revealed = null
-                        runCatching { name.requestFocus() }
-                    }
+                if (resolved != null && resolved.providers.isNotEmpty()) {
+                    val provider = resolved.provider
+                    Scope(
+                        "Agent", provider?.label ?: "Choose an agent", !agentFixed,
+                        mark = { if (provider != null && hasProviderMark(provider.id)) ProviderMark(provider.id, 18.dp) else ScopeMark(DesktopMark.Chat) },
+                    ) { pick(Picking.Agent) }
                 }
-                OutlinedTextField(
-                    value = shownBranch,
-                    onValueChange = { branch = it.filterNot(Char::isISOControl) },
-                    label = { Text("Branch") },
-                    placeholder = { Text("fix/totals") },
-                    isError = problem != null,
-                    supportingText = { Text(
-                            problem ?: "Name its branch to start.".takeIf { shownBranch.isEmpty() } ?: "Made in the project's .worktrees folder",
-                        ) },
-                    singleLine = true,
-                    enabled = !placeFixed,
-                    keyboardOptions = KeyboardOptions(
-                        capitalization = KeyboardCapitalization.None,
-                        autoCorrectEnabled = false,
-                        keyboardType = KeyboardType.Ascii,
-                        imeAction = ImeAction.Next,
-                    ),
-                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp).focusRequester(name).escapeLeavesField(focus),
-                )
-            }
-            if (newChannel && (naming || shownTitle.isNotBlank())) {
-                val name = remember { FocusRequester() }
-                LaunchedEffect(revealed) {
-                    if (revealed == Revealed.Name) {
-                        revealed = null
-                        runCatching { name.requestFocus() }
-                    }
-                }
-                OutlinedTextField(
-                    value = shownTitle,
-                    onValueChange = { title = channelTitleInput(it) },
-                    label = { Text("Channel name") },
-                    placeholder = { Text("Named by its first message") },
-                    singleLine = true,
-                    enabled = !placeFixed,
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Next),
-                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp).focusRequester(name).escapeLeavesField(focus),
-                )
+                MoreButton(
+                    changes = if (options != null && resolved != null) resolved.changes(options, shownTitle, shownBranch) else listOfNotNull(shownTitle.trim().ifEmpty { null }),
+                    missing = resolved?.missing(shownBranch),
+                    enabled = !placeFixed || !agentFixed,
+                ) { pick(Picking.More) }
             }
             if (newChannel && placeFixed && !busy) {
                 Hint(if (channelFixed) "The channel is made; the agent starts in it." else "Kept as it was, in case the computer made it.")
@@ -950,7 +922,7 @@ internal fun NewWorkSheet(
             }
             when {
                 attached.isEmpty -> Unit
-                terminal -> Hint("Photos and files go with a chat. Choose Chat, or remove them to start.")
+                terminal -> Hint("Photos and files go with a chat. Choose Chat under More, or remove them to start.")
                 !startsWithFiles -> Hint(startAttachmentsHint(where))
             }
             progress.filesSent?.let { SendingFiles(it, onCancel = run::stopFiles) }
@@ -1022,9 +994,8 @@ internal fun NewWorkSheet(
                 resolved == null || resolved.providers.isEmpty() ->
                     Hint("No agent can start here. Install one, or turn one on in cagents' settings on $where.")
                 else -> {
-                    // A computer that can't take a choice still says what would start.
                     CompositionLocalProvider(LocalClockAhead provides link.clockAhead) {
-                        AgentControls(resolved, where, enabled = !agentFixed, choosesModel = !remote.lacks(Feature.StartChoices), pick)
+                        AccountHints(resolved)
                     }
                     if (progress.memory.agentFixed && !busy) {
                         Hint("Kept as it was, in case it started. Trying again finds out without starting a second.")
@@ -1084,104 +1055,220 @@ internal fun NewWorkSheet(
     }
 }
 
-/** What stands before a place the agent works in. */
-private val CheckoutMark: ImageVector get() = Icons.AutoMirrored.Outlined.CallSplit
-
 /**
- * One part of where an agent works, as the desktop's row above its composer
- * has it: a mark, a name and an arrow, with nothing around them. [enabled]
- * is null for one that says where without being a choice; [opens] is false
- * for one that acts rather than lists.
+ * What an agent works in, or which it is, as the desktop's row above its
+ * composer has it: a mark, a name and an arrow, with nothing around them.
+ * [enabled] is null for one that says so without being a choice.
  */
 @Composable
-private fun Scope(mark: ImageVector, label: String, value: String, enabled: Boolean?, opens: Boolean = true, onClick: () -> Unit) {
+private fun Scope(label: String, value: String, enabled: Boolean?, mark: @Composable () -> Unit, onClick: () -> Unit) {
     val color = MaterialTheme.colorScheme.onSurfaceVariant.let { if (enabled == false) it.copy(alpha = 0.38f) else it }
     Row(
         Modifier
             .clip(RoundedCornerShape(8.dp))
-            .then(if (enabled == null) Modifier else Modifier.clickable(enabled = enabled, role = if (opens) Role.DropdownList else Role.Button, onClick = onClick))
+            .then(if (enabled == null) Modifier else Modifier.clickable(enabled = enabled, role = Role.DropdownList, onClick = onClick))
             .heightIn(min = 48.dp)
             .padding(horizontal = 8.dp)
-            .clearAndSetSemantics { contentDescription = "$label: $value".takeIf { opens } ?: value },
+            .clearAndSetSemantics { contentDescription = "$label: $value" },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(mark, null, Modifier.size(18.dp), tint = color)
+        CompositionLocalProvider(LocalContentColor provides color) {
+            mark()
+            Spacer(Modifier.width(6.dp))
+            Text(
+                value,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (enabled != null) ScopeMark(Icons.Outlined.KeyboardArrowDown)
+        }
+    }
+}
+
+@Composable
+private fun ScopeMark(icon: ImageVector) = Icon(icon, null, Modifier.size(18.dp))
+
+/** Opens every other choice. It says what was [changed][changes] there, or, before anything can start, what is [missing]. */
+@Composable
+private fun MoreButton(changes: List<String>, missing: String?, enabled: Boolean, onOpen: () -> Unit) {
+    val value = missing ?: changes.joinToString(" · ").ifEmpty { "More" }
+    TextButton(
+        onClick = onOpen,
+        enabled = enabled,
+        contentPadding = PaddingValues(horizontal = 8.dp),
+        colors = if (missing != null) ButtonDefaults.textButtonColors() else ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+        modifier = Modifier.heightIn(min = 48.dp).semantics {
+            contentDescription = when {
+                missing != null -> "More: $missing"
+                changes.isEmpty() -> "More choices"
+                else -> "More choices: ${changes.joinToString()}"
+            }
+        },
+    ) {
+        ScopeMark(Icons.Outlined.Tune)
         Spacer(Modifier.width(6.dp))
-        Text(
-            value,
-            style = MaterialTheme.typography.labelLarge,
-            color = color,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
-        )
-        if (enabled != null && opens) Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(18.dp), tint = color)
+        Text(value, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.clearAndSetSemantics {})
     }
 }
 
 /**
- * Who does it and how, under the message, each opening what else it can be
- * with [pick]. An account that can't run now says so, since the message
- * would wait on it.
+ * Everything about a start that isn't on the sheet: what it is now, each
+ * opening the list of what else it can be with [pick]. A computer that can't
+ * take a choice still says what would start.
  */
 @Composable
-internal fun AgentControls(shown: ResolvedStart, computer: String, enabled: Boolean, choosesModel: Boolean, pick: (Picking) -> Unit) {
-    val provider = shown.provider
-    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Control(
-            "Agent", provider?.label ?: "Choose an agent", enabled,
-            mark = provider?.id?.takeIf(::hasProviderMark)?.let { id -> { ProviderMark(id, 18.dp) } },
-        ) { pick(Picking.Agent) }
-        if (provider != null) {
-            Control("Model", shown.modelRow.label, choosesModel && enabled) { pick(Picking.Model) }
-            if (shown.modelRow.reasoning.isNotEmpty() || shown.reasoning != null) {
-                val effort = shown.reasoning?.let(::reasoningLabel) ?: shown.modelRow.defaultReasoningLabel
-                Control("Effort", effort, choosesModel && enabled, text = "Effort: $effort") { pick(Picking.Effort) }
-            }
-            if (provider.accounts.isNotEmpty() || shown.account != null) {
-                Control("Account", shown.account?.label ?: shown.automaticAccountLabel, enabled, mark = { ControlIcon(Icons.Outlined.AccountCircle) }) { pick(Picking.Account) }
-            }
-            if (shown.offer.permissionModes.isNotEmpty()) {
-                Control(
-                    "Permissions",
-                    shown.permissionMode?.label ?: if (shown.mustChoosePermissions) "Choose permissions" else "${provider.label}'s default",
-                    enabled,
-                    mark = { ControlIcon(DesktopMark.Permission) },
-                ) { pick(Picking.Permissions) }
+private fun MoreChoices(
+    /** Null, as [options] is, until the computer has said what can start. */
+    shown: ResolvedStart?,
+    options: WorkOptions?,
+    where: String,
+    /** Whether there is another to start on. */
+    computers: Boolean,
+    newChannel: Boolean,
+    channelWorktree: String?,
+    title: String,
+    onTitle: (String) -> Unit,
+    branch: String,
+    onBranch: (String) -> Unit,
+    /** Whether the branch is what to write now; [onNamingBranch] once its field has the keyboard. */
+    namesBranch: Boolean,
+    onNamingBranch: () -> Unit,
+    placeFixed: Boolean,
+    agentFixed: Boolean,
+    loading: Boolean,
+    choosesModel: Boolean,
+    onKind: (SessionSurface) -> Unit,
+    pick: (Picking) -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier,
+) {
+    val focus = LocalFocusManager.current
+    Column(modifier.verticalScroll(rememberScrollState())) {
+        PageTitle("More", onBack)
+        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+        if (shown != null && shown.kinds.size > 1) {
+            Row(
+                Modifier.padding(horizontal = 16.dp).selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                shown.kinds.forEach { each ->
+                    FilterChip(
+                        selected = shown.kind == each,
+                        onClick = { onKind(each) },
+                        enabled = !agentFixed,
+                        label = { Text(kindLabel(each)) },
+                        leadingIcon = { ScopeMark(if (each == SessionSurface.Terminal) DesktopMark.Terminal else DesktopMark.Chat) },
+                    )
+                }
             }
         }
+        val provider = shown?.provider
+        if (shown != null && provider != null) {
+            val chooses = choosesModel && !agentFixed
+            MoreChoice("Model", shown.modelRow.label, chooses) { pick(Picking.Model) }
+            if (shown.modelRow.reasoning.isNotEmpty() || shown.reasoning != null) {
+                MoreChoice("Effort", shown.reasoning?.let(::reasoningLabel) ?: shown.modelRow.defaultReasoningLabel, chooses) { pick(Picking.Effort) }
+            }
+            if (provider.accounts.isNotEmpty() || shown.account != null) {
+                MoreChoice("Account", shown.account?.label ?: shown.automaticAccountLabel, !agentFixed) { pick(Picking.Account) }
+            }
+            if (shown.offer.permissionModes.isNotEmpty()) {
+                MoreChoice(
+                    "Permissions",
+                    shown.permissionMode?.label ?: if (shown.mustChoosePermissions) "Choose permissions" else "${provider.label}'s default",
+                    !agentFixed,
+                ) { pick(Picking.Permissions) }
+            }
+            if (!choosesModel) Hint("Update cagents on ${where.ifBlank { "the computer" }} to choose the model and account from here.")
+        }
+        if (newChannel) {
+            if (computers) MoreChoice("Computer", where, !placeFixed && !agentFixed) { pick(Picking.Computer) }
+            if (shown != null && (options?.offersCheckouts() == true || shown.checkout != CheckoutChoice.Main)) {
+                MoreChoice("Checkout", checkoutTitle(shown.checkout), !placeFixed) { pick(Picking.Checkout) }
+            }
+            if (shown?.checkout == CheckoutChoice.New) {
+                val problem = branchProblem(branch)
+                val name = remember { FocusRequester() }
+                LaunchedEffect(namesBranch) {
+                    if (namesBranch) {
+                        runCatching { name.requestFocus() }
+                        onNamingBranch()
+                    }
+                }
+                OutlinedTextField(
+                    value = branch,
+                    onValueChange = onBranch,
+                    label = { Text("Branch") },
+                    placeholder = { Text("fix/totals") },
+                    isError = problem != null,
+                    supportingText = { Text(
+                            problem ?: "Name its branch to start.".takeIf { branch.isEmpty() } ?: "Made in the project's .worktrees folder",
+                        ) },
+                    singleLine = true,
+                    enabled = !placeFixed,
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.None,
+                        autoCorrectEnabled = false,
+                        keyboardType = KeyboardType.Ascii,
+                        imeAction = ImeAction.Next,
+                    ),
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp).focusRequester(name).escapeLeavesField(focus),
+                )
+            }
+            OutlinedTextField(
+                value = title,
+                onValueChange = onTitle,
+                label = { Text("Channel name") },
+                placeholder = { Text("Named by its first message") },
+                singleLine = true,
+                enabled = !placeFixed,
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).escapeLeavesField(focus),
+            )
+        } else {
+            channelWorktree?.let { MoreChoice("Checkout", it, enabled = null) {} }
+        }
     }
+}
+
+/** One of [MoreChoices]: what [label] is now, opening the list of what else it can be. [enabled] is null for one that is no choice. */
+@Composable
+private fun MoreChoice(label: String, value: String, enabled: Boolean?, onOpen: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val fade = if (enabled == false) 0.38f else 1f
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .then(if (enabled == null) Modifier else Modifier.clickable(enabled = enabled, role = Role.DropdownList, onClick = onOpen))
+            .heightIn(min = 56.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .semantics(mergeDescendants = true) {},
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyLarge, color = colors.onSurface.copy(alpha = fade))
+        Text(
+            value,
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.onSurfaceVariant.copy(alpha = fade),
+            textAlign = TextAlign.End,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (enabled != null) Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant.copy(alpha = fade))
+    }
+}
+
+/** Why the message would wait on the account it starts with, or go to another. */
+@Composable
+private fun AccountHints(shown: ResolvedStart) {
     shown.account?.takeIf { it.signedOut || it.limited }?.let { account ->
         Hint("${account.label}: ${account.standing(rememberNow() + LocalClockAhead.current).orEmpty()}")
     }
     shown.automaticAccountProblem?.let { Hint("$it.") }
-    if (provider != null && !choosesModel) Hint("Update cagents on ${computer.ifBlank { "the computer" }} to choose the model and account from here.")
-}
-
-@Composable
-private fun ControlIcon(icon: ImageVector) = Icon(icon, null, Modifier.size(18.dp))
-
-/** A choice under the message: what [label] is now, opening the list of what else it can be. */
-@Composable
-private fun Control(
-    label: String,
-    value: String,
-    enabled: Boolean,
-    mark: (@Composable () -> Unit)? = null,
-    text: String = value,
-    onOpen: () -> Unit,
-) {
-    AssistChip(
-        onClick = onOpen,
-        enabled = enabled,
-        label = { Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 220.dp).clearAndSetSemantics {}) },
-        leadingIcon = mark,
-        trailingIcon = if (enabled) ({ ControlIcon(Icons.Outlined.KeyboardArrowDown) }) else null,
-        modifier = Modifier.semantics {
-            contentDescription = "$label: $value"
-            role = Role.DropdownList
-        },
-    )
 }
 
 /**

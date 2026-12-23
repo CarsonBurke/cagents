@@ -6,8 +6,8 @@ import dev.cagents.mobile.client.DefaultChoice
 import dev.cagents.mobile.client.LocalClock
 import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.defaultChoices
-import dev.cagents.mobile.client.defaultQuestion
-import dev.cagents.mobile.client.defaultWarning
+import dev.cagents.mobile.client.defaultMade
+import dev.cagents.mobile.client.undone
 import dev.cagents.mobile.protocol.AccountProvider
 import dev.cagents.mobile.protocol.AccountState
 import dev.cagents.mobile.protocol.AccountUsage
@@ -57,25 +57,40 @@ class AccountsReadingTest {
     }
 
     @Test
-    fun whatAChoiceChangesIsSaidFirst() {
+    fun whatAChoiceChangedIsSaidOnceItIsMade() {
         val clock = LocalClock(NOW) { 0 }
         val choice = DefaultChoice(codex, side, 7)
-        assertEquals("Use Side for new chats?", defaultQuestion(choice))
-        assertEquals(
-            "New Codex chats, agents and shell terminals on desktop start with Side. While it is signed out or out of usage, " +
-                "they start with another account. Open chats stay with the account they have, and a project with its own account keeps to it.",
-            defaultWarning(choice, "desktop", clock),
-        )
+        assertEquals("New Codex chats, agents and shell terminals on desktop start with Side.", defaultMade(choice, "desktop", clock))
         val out = choice.copy(account = side.copy(state = AccountState.Limited, backAt = NOW + 60_000))
-        assertTrue("It is out of usage now, until ${clock.moment(NOW + 60_000)}." in defaultWarning(out, "desktop", clock))
+        assertTrue("It is out of usage now, until ${clock.moment(NOW + 60_000)}, so they start with another account meanwhile." in defaultMade(out, "desktop", clock))
         // An account can be back by now: no moment that has passed is named.
         val due = choice.copy(account = side.copy(state = AccountState.Limited, backAt = NOW - 1))
-        assertTrue("It is out of usage now." in defaultWarning(due, "desktop", clock))
+        assertTrue("It is out of usage now, so" in defaultMade(due, "desktop", clock))
         val gone = choice.copy(account = side.copy(state = AccountState.SignedOut))
-        assertTrue("It is signed out now: sign in again on desktop." in defaultWarning(gone, "desktop", clock))
+        assertTrue("until you sign in again on desktop." in defaultMade(gone, "desktop", clock))
         val automatic = DefaultChoice(codex.copy(shells = false), null, 7)
-        assertEquals("Let cagents choose the account?", defaultQuestion(automatic))
-        assertTrue(defaultWarning(automatic, "desktop", clock).startsWith("New Codex chats and agents on desktop each start with the account cagents picks"))
+        assertEquals("New Codex chats and agents on desktop each start with the account cagents picks.", defaultMade(automatic, "desktop", clock))
+    }
+
+    @Test
+    fun undoingPutsBackWhatWasThereAndNothingElse() {
+        val choice = DefaultChoice(codex, side, 7)
+        val chosen = codex.copy(accounts = listOf(work.copy(default = false), side.copy(default = true)))
+        // From the accounts as they are by then, which the computer checks.
+        val undo = choice.undone(accounts(chosen, revision = 9))
+        assertEquals("codex/work" to 9L, undo?.account?.id to undo?.revision)
+        // Back to the computer picking.
+        val picked = DefaultChoice(codex.copy(automatic = true, accounts = listOf(work.copy(default = false), side)), side, 7)
+        val automatic = picked.undone(accounts(chosen, revision = 8))
+        assertEquals(8L, automatic?.revision)
+        assertNull(automatic?.account)
+        // And from the computer picking to the account chosen before.
+        val left = DefaultChoice(codex, null, 7)
+        assertEquals("codex/work", left.undone(accounts(codex.copy(automatic = true), revision = 8))?.account?.id)
+        // Changed again since, or the account is gone: nothing to put back.
+        assertNull(choice.undone(accounts(codex, revision = 9)))
+        assertNull(choice.undone(accounts(chosen.copy(accounts = chosen.accounts.drop(1)), revision = 9)))
+        assertNull(choice.undone(accounts(chosen, revision = null)))
     }
 
     @Test
@@ -84,8 +99,9 @@ class AccountsReadingTest {
         reading.read()
         runCurrent()
         val choice = now.defaultChoices(codex).last()
-        launch { reading.choose(choice) }
-        launch { reading.choose(choice) }
+        val done = mutableListOf<Boolean>()
+        launch { done += reading.choose(choice) }
+        launch { done += reading.choose(choice) }
         runCurrent()
         assertEquals(choice, reading.shown.value.choosing)
         // Looking meanwhile doesn't take back that it was pressed.
@@ -99,6 +115,7 @@ class AccountsReadingTest {
         runCurrent()
         assertEquals(since, reading.shown.value.accounts)
         assertNull(reading.shown.value.choosing)
+        assertEquals(listOf(false, true), done)
         assertEquals(1, reads)
     }
 

@@ -681,6 +681,36 @@ data class StartChoices(
     }
 }
 
+/**
+ * What the person chose besides the project and agent, for the one button
+ * those choices are behind: whatever isn't as these choices would have it
+ * with none of them made. The [title] is the channel's and the [branch] a
+ * new worktree's.
+ */
+fun ResolvedStart.changes(options: WorkOptions, title: String, branch: String): List<String> {
+    val usual = StartChoices(kind = kind, provider = provider?.id).resolve(options)
+    return listOfNotNull(
+        when (checkout) {
+            CheckoutChoice.Main -> null
+            CheckoutChoice.New -> branch.ifBlank { "New worktree" }
+            is CheckoutChoice.Worktree -> checkout.name
+        },
+        title.trim().ifEmpty { null },
+        modelRow.label.takeIf { model != usual.model },
+        (reasoning?.let(::reasoningLabel) ?: modelRow.defaultReasoningLabel).takeIf { reasoning != usual.reasoning },
+        account?.label?.takeIf { account.id != usual.account?.id },
+        permissionMode?.label?.takeIf { permissionMode.id != usual.permissionMode?.id },
+    )
+}
+
+/** What has to be chosen behind that button before anything starts, if anything has. */
+fun ResolvedStart.missing(branch: String): String? = when {
+    mustChoosePermissions -> "Choose permissions"
+    checkout == CheckoutChoice.New && branchProblem(branch) != null -> "Fix the branch name"
+    checkout == CheckoutChoice.New && branch.isBlank() -> "Name the branch"
+    else -> null
+}
+
 /** What starts, once the computer's options fill in what the person left. */
 data class ResolvedStart(
     /** The providers that can start something here. */
