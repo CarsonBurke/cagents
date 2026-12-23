@@ -60,6 +60,7 @@ impl Draft {
             input("Name", &self.name, Field::Name),
             crate::design::caption("Project / working directory").into(),
             crate::ui_controls::field::select(self.targets.as_slice(), self.target, Action::Target)
+                .name("Project or working directory")
                 .into(),
             crate::design::caption("Provider").into(),
             crate::ui_controls::field::select(
@@ -70,6 +71,7 @@ impl Draft {
                 offered.iter().position(|index| *index == self.provider),
                 move |choice| Action::Provider(offered[choice]),
             )
+            .name("Provider")
             .into(),
             crate::design::caption("Account").into(),
             crate::ui_controls::field::select(
@@ -82,6 +84,7 @@ impl Draft {
                     .position(|(index, _)| Some(*index) == self.account),
                 Action::Account,
             )
+            .name("Account")
             .into(),
             self.model_picker(models),
             self.effort_picker(models),
@@ -103,7 +106,9 @@ impl Draft {
         };
         let mut schedule = widget::column::with_children(vec![
             crate::design::caption("Starts").into(),
-            crate::ui_controls::field::select(triggers, Some(self.trigger), Action::Trigger).into(),
+            crate::ui_controls::field::select(triggers, Some(self.trigger), Action::Trigger)
+                .name("Starts")
+                .into(),
         ])
         .spacing(space::S)
         .width(Length::Fill);
@@ -114,7 +119,8 @@ impl Draft {
                     SCOPES.iter().map(|scope| scope.label()).collect::<Vec<_>>(),
                     SCOPES.iter().position(|scope| *scope == self.scope),
                     Action::Scope,
-                ))
+                )
+                .name("Which merges"))
                 .push(crate::design::caption(
                     "Runs once for each pull request that merges while it's on. Only a worktree other than the main checkout counts, and only while its branch hasn't moved since the merge. Each run is told the pull request and worktree after its instructions. With no window open, a run can start up to about ten minutes after the merge.",
                 ));
@@ -125,7 +131,8 @@ impl Draft {
                     SCOPES.iter().map(|scope| scope.label()).collect::<Vec<_>>(),
                     SCOPES.iter().position(|scope| *scope == self.scope),
                     Action::Scope,
-                ))
+                )
+                .name("Stewards candidates from"))
                 .push(crate::design::caption(
                     "Runs one queued candidate at a time in each candidate's verified checkout with a fresh session, even with every window closed.",
                 ));
@@ -136,7 +143,8 @@ impl Draft {
                     SCOPES.iter().map(|scope| scope.label()).collect::<Vec<_>>(),
                     SCOPES.iter().position(|scope| *scope == self.scope),
                     Action::Scope,
-                ))
+                )
+                .name("Answers prompts from"))
                 .push(crate::design::caption(
                     "Each run is shown the prompts waiting, after its instructions, and answers each as you would or leaves it for you. One answering this project's prompts comes before one answering every project's. You can answer any prompt first.",
                 ));
@@ -146,7 +154,8 @@ impl Draft {
                     SCHEDULES.to_vec(),
                     Some(self.schedule),
                     Action::Schedule,
-                ),
+                )
+                .name("Repeat"),
             );
             if self.schedule == 4 {
                 schedule = schedule.push(input("Five-field cron", &self.cron, Field::Cron));
@@ -158,11 +167,14 @@ impl Draft {
                 time.push(input("Minute (0–59)", &self.minute, Field::Minute));
                 schedule = schedule.push(widget::row::with_children(time).spacing(space::S));
                 if self.schedule == 3 {
-                    schedule = schedule.push(crate::ui_controls::field::select(
-                        WEEKDAYS.to_vec(),
-                        Some(self.weekday),
-                        Action::Weekday,
-                    ));
+                    schedule = schedule.push(
+                        crate::ui_controls::field::select(
+                            WEEKDAYS.to_vec(),
+                            Some(self.weekday),
+                            Action::Weekday,
+                        )
+                        .name("Day of the week"),
+                    );
                 }
             }
             schedule = schedule.push(self.timezone_picker()).push(self.next_run());
@@ -188,11 +200,14 @@ impl Draft {
                 let chosen = times.iter().position(|time| *time == self.reuse_minutes);
                 schedule = schedule
                     .push(crate::design::caption("Start over when idle for"))
-                    .push(crate::ui_controls::field::select(
-                        times.into_iter().map(reuse_time_label).collect::<Vec<_>>(),
-                        chosen,
-                        Action::ReuseTime,
-                    ));
+                    .push(
+                        crate::ui_controls::field::select(
+                            times.into_iter().map(reuse_time_label).collect::<Vec<_>>(),
+                            chosen,
+                            Action::ReuseTime,
+                        )
+                        .name("Start over when idle for"),
+                    );
             }
         } else {
             schedule = schedule

@@ -4195,6 +4195,7 @@ impl State {
                 Some(self.browser_filter as usize),
                 Action::BrowserFilterIndex,
             )
+            .name("Filter pull requests")
             .into(),
             design::caption(if query.is_empty() {
                 format!(

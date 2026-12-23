@@ -1535,6 +1535,7 @@ impl State {
                 Some(draft.accepts),
                 Action::Accepts,
             )
+            .name("Runs on")
             .into(),
             crate::ui_controls::field::checkbox(draft.asks)
                 .label("Asks for a few words when run")
@@ -1573,19 +1574,22 @@ impl State {
             let choices = offered(variant.provider);
             let provider = variant.provider();
             let mut controls = vec![
-                widget::container(crate::ui_controls::field::select(
-                    choices
-                        .iter()
-                        .map(|choice| PROVIDERS[*choice].label())
-                        .collect::<Vec<_>>(),
-                    choices
-                        .iter()
-                        .position(|choice| *choice == variant.provider),
-                    {
-                        let choices = choices.clone();
-                        move |choice| Action::VariantProvider(index, choices[choice])
-                    },
-                ))
+                widget::container(
+                    crate::ui_controls::field::select(
+                        choices
+                            .iter()
+                            .map(|choice| PROVIDERS[*choice].label())
+                            .collect::<Vec<_>>(),
+                        choices
+                            .iter()
+                            .position(|choice| *choice == variant.provider),
+                        {
+                            let choices = choices.clone();
+                            move |choice| Action::VariantProvider(index, choices[choice])
+                        },
+                    )
+                    .name("Provider"),
+                )
                 .width(Length::Fill)
                 .into(),
             ];
@@ -1676,11 +1680,14 @@ impl State {
         providers = providers
             .push(crate::design::horizontal_rule())
             .push(crate::design::caption("Accounts"))
-            .push(crate::ui_controls::field::select(
-                vec!["Automatic", "Only the accounts I choose"],
-                Some(usize::from(!draft.automatic)),
-                |choice| Action::Automatic(choice == 0),
-            ));
+            .push(
+                crate::ui_controls::field::select(
+                    vec!["Automatic", "Only the accounts I choose"],
+                    Some(usize::from(!draft.automatic)),
+                    |choice| Action::Automatic(choice == 0),
+                )
+                .name("Accounts"),
+            );
         if draft.automatic {
             providers = providers.push(crate::design::caption(
                 "Each run uses whichever allowed account has the most usage to spare.",
@@ -1726,6 +1733,7 @@ impl State {
                 Some(usize::from(draft.background)),
                 |choice| Action::Background(choice == 1),
             )
+            .name("Where it runs")
             .into(),
             crate::design::caption(if draft.background {
                 "You're notified when it finishes; open it from the notification."
