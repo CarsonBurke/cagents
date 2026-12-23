@@ -1240,8 +1240,9 @@ themselves:
 
 A mode that lets the agent edit or run commands without asking is a
 `default_permission_mode` only where the person set it as their default for new
-chats. One they only used last on the computer is left out, with nothing said
-to stand in for it, and the agent then starts in the provider's own default.
+chats. One they only used last on the computer is left out, and so is one that
+skips approvals and was made the default in a chat there. Nothing is said to
+stand in for it, and the agent then starts in the provider's own default.
 
 With the `start_choices` feature, a provider also says what the person can
 choose for the agent, as the desktop's new conversation offers it:

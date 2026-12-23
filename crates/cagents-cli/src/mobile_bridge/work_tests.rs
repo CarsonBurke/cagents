@@ -601,19 +601,27 @@ fn options_say_when_a_stricter_mode_stands_in_and_when_one_must_be_chosen() {
         Some("manual")
     );
 
-    // Set as the default, one is.
-    computer.settings.new_agents.start_with = cagents::settings::StartWith::Fixed;
+    // Nor is one that skips approvals, made the default in a chat there.
     computer
         .settings
-        .set_chat_permission_mode(Provider::Claude, "acceptEdits");
+        .make_default_permission_mode(Provider::Claude, "bypassPermissions");
+    let left_out = claude(&computer);
+    assert_eq!(left_out.default_permission_mode, None);
+    assert_eq!(left_out.permission_mode_replaced, None);
+
+    // Another one is.
+    computer
+        .settings
+        .make_default_permission_mode(Provider::Claude, "acceptEdits");
     let kept = claude(&computer);
     assert_eq!(kept.default_permission_mode.as_deref(), Some("acceptEdits"));
     assert_eq!(kept.permission_mode_replaced, None);
     assert!(!kept.must_choose_permission_mode);
 
-    computer
-        .settings
-        .set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+    // Chosen in the settings of a build that had it hold everywhere, it is
+    // still held to what may start here.
+    let fixed = |mode: &str| [("claude".to_owned(), mode.to_owned())].into();
+    computer.settings.new_agents.permission_modes = Some(fixed("bypassPermissions"));
     let stricter = claude(&computer);
     let mode = stricter.default_permission_mode.as_deref().unwrap();
     assert_ne!(mode, "bypassPermissions");
@@ -623,9 +631,7 @@ fn options_say_when_a_stricter_mode_stands_in_and_when_one_must_be_chosen() {
     assert!(said.contains("which is stricter"), "{said}");
 
     // One this build can't place has nothing known to be stricter.
-    computer
-        .settings
-        .set_chat_permission_mode(Provider::Claude, "future");
+    computer.settings.new_agents.permission_modes = Some(fixed("future"));
     let unknown = claude(&computer);
     assert_eq!(unknown.default_permission_mode, None);
     assert!(unknown.must_choose_permission_mode);
@@ -990,12 +996,16 @@ fn a_start_that_never_showed_the_default_permission_mode_is_refused() {
     let (done, _) = computer.ask("session.start", start_params(channel, "claude"));
     assert!(done.is_ok(), "{done:?}");
 
+    // Nor made the default in a chat there.
     computer
         .settings
-        .set_new_agents_start_with(cagents::settings::StartWith::Fixed);
+        .make_default_permission_mode(Provider::Claude, "bypassPermissions");
+    let (done, _) = computer.ask("session.start", start_params(channel, "claude"));
+    assert!(done.is_ok(), "{done:?}");
+
     computer
         .settings
-        .set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+        .make_default_permission_mode(Provider::Claude, "acceptEdits");
     let (done, asked) = computer.ask("session.start", start_params(channel, "claude"));
     let refused = done.unwrap_err();
     assert_eq!(refused.code, api::ErrorCode::NotAllowed);

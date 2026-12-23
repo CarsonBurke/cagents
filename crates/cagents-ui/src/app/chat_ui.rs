@@ -196,7 +196,6 @@ mod logical_prose;
 mod make_default;
 pub use make_default::DefaultPart;
 mod new_chat_scope;
-mod new_chats_settings;
 mod new_defaults;
 use new_chat_scope::carry_project_unchosen;
 pub use new_chat_scope::{DeviceWindow, ScopeKind};
@@ -4195,8 +4194,6 @@ pub(super) struct Runtime {
     /// Whether the person picked this draft's permission mode, rather than
     /// new chats starting in it.
     draft_mode_chosen: bool,
-    /// What the open menu's "Make default" took the place of, for its Undo.
-    replaced_default: Option<make_default::Replaced>,
     /// The remembered model and effort this unchosen draft would start on, if
     /// its account listed the model. Kept so that a list that arrives later,
     /// or the account it came from, brings the choice back.

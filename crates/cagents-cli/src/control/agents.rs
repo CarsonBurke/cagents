@@ -27,27 +27,25 @@ const CHOOSE_PROVIDER: &str = "Choose --provider claude, codex, agy, muse or omp
 fn chosen_harness(
     snapshot: &serde_json::Value,
 ) -> Result<(cagents::agent::Provider, Option<String>), AppError> {
-    use cagents::new_agents::{Computer, Defaults, Subject};
+    use cagents::new_agents::{Computer, Defaults};
     let unnamed = || AppError::new("agent_request", CHOOSE_PROVIDER);
     let defaults: Defaults = snapshot
         .get("new_agents")
         .and_then(|defaults| serde::Deserialize::deserialize(defaults).ok())
-        .filter(Defaults::are_set)
+        .filter(Defaults::sets_start)
         .ok_or_else(unnamed)?;
     let computer = Computer::read(snapshot);
     let harness = defaults.harness(None, |provider| computer.standing(provider));
     let provider = harness.provider.ok_or_else(unnamed)?;
     Ok((
         provider,
-        harness
-            .stand_in()
-            .map(|replaced| replaced.sentence(Subject::ThisOne)),
+        harness.stand_in().map(|replaced| replaced.sentence()),
     ))
 }
 
-/// The permission mode the person fixed for `provider`'s new chats, as a
+/// The default permission mode the person set for `provider`'s new chats, as a
 /// launch names it, from `snapshot`, the daemon's Accounts. For a daemon that
-/// says what they fixed but doesn't start agents by it. Whether policy allows
+/// says what they set but doesn't start agents by it. Whether policy allows
 /// the mode is left to that computer, as for one they name themselves.
 fn fixed_permission_mode(
     snapshot: &serde_json::Value,
@@ -57,7 +55,7 @@ fn fixed_permission_mode(
     let defaults: Option<Defaults> = snapshot
         .get("new_agents")
         .and_then(|defaults| serde::Deserialize::deserialize(defaults).ok());
-    let Some(defaults) = defaults.filter(Defaults::are_set) else {
+    let Some(defaults) = defaults.filter(|defaults| defaults.sets_permission_mode(provider)) else {
         return Ok(None);
     };
     let Some(mode) = defaults.chosen_permission_mode(provider) else {

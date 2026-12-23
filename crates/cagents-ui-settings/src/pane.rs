@@ -28,12 +28,6 @@ use super::{
     shortcut_conflicts::{self, DraftShortcut},
 };
 
-mod new_chats;
-#[cfg(test)]
-mod new_chats_tests;
-
-pub use new_chats::{NewChats, NewChatsAction, NewChatsAgent, NewChatsChoice, NewChatsScope};
-
 #[derive(Debug, Clone)]
 pub enum Action {
     SelectSettingsCategory(SettingsCategory),
@@ -64,7 +58,6 @@ pub enum Action {
     InstallDictationModel(&'static str),
     FilterByKey,
     RecordShortcut(SettingsField),
-    NewChats(NewChatsAction),
 }
 
 /// One account the pane offers as a provider's default.
@@ -577,8 +570,6 @@ pub struct SettingsContext<'a> {
     /// How wide the workspace's panes are laid out, for saying how many fit
     /// side by side; zero before it is measured.
     pub workspace_width: f32,
-    /// What new chats start with.
-    pub new_chats: NewChats,
 }
 
 /// How the speech models stand, for the Dictation settings.
@@ -1078,12 +1069,8 @@ vec![settings_group("", "", fields),            settings_group(
             let composer_status_bar =
                 settings_group("Under the message box", "", status_bar_toggles)
                     .keywords("composer status bar");
-            [
-                new_chats::group(&context.new_chats),
-                messages,
-                composer_status_bar,
-            ]
-            .into_iter()
+            [messages, composer_status_bar]
+                .into_iter()
                 .chain(dictation_group(draft, &context.dictation))
                 .collect()
         }
@@ -3095,7 +3082,6 @@ mod keyboard_table_tests {
             testing_notification: false,
             dictation,
             workspace_width: 0.0,
-            new_chats: NewChats::default(),
         }
     }
 

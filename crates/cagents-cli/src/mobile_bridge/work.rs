@@ -32,7 +32,7 @@ use cagents::{
     device_service,
     model::{ChannelId, ChannelTitleSource, LaunchRecipe, ProjectKind, TerminalId},
     names::is_bidi_control,
-    new_agents::{self, Computer, Defaults, Harness, Replaced, Subject},
+    new_agents::{self, Computer, Defaults, Harness, Replaced},
     settings::AppSettings,
     workspace_model::{self, ModelEdit, ModelProject, WorkspaceModel},
 };
@@ -842,9 +842,9 @@ fn set_default_mode(
     provider: Provider,
     modes: &[String],
 ) -> Option<String> {
-    let defaults = Defaults::of(settings);
+    let defaults = Defaults::elsewhere(settings);
     defaults
-        .are_set()
+        .sets_permission_mode(provider)
         .then(|| defaults.permission_mode(provider, modes).mode)
         .flatten()
         .map(str::to_owned)
@@ -877,8 +877,8 @@ fn remembered_model(
 }
 
 /// What an agent of `provider` running as `runs_as` in `directory` can start
-/// with, and what the desktop would start it with, short of a loose permission
-/// mode it only used last ([`Defaults::permission_mode_elsewhere`]).
+/// with, and what the desktop would start it with, short of a permission mode
+/// that holds only there ([`Defaults::elsewhere`]).
 fn offer(
     settings: &AppSettings,
     accounts: &Accounts,
@@ -886,11 +886,11 @@ fn offer(
     directory: &std::path::Path,
     runs_as: &RunsAs,
 ) -> api::StartOffer {
-    let defaults = Defaults::of(settings);
+    let defaults = Defaults::elsewhere(settings);
     let modes = permission_modes(provider, directory, runs_as);
-    let permission = defaults.permission_mode_elsewhere(provider, &modes);
+    let permission = defaults.permission_mode(provider, &modes);
     let catalog = accounts.catalog(provider, runs_as);
-    let gone = |replaced: Replaced| replaced.sentence(Subject::ThisOne);
+    let gone = |replaced: Replaced| replaced.sentence();
     let permission_mode_replaced = permission.dropped.map(|chosen| {
         gone(Replaced::Permission {
             provider,
@@ -1040,9 +1040,7 @@ fn options(
                 }
             })
             .collect(),
-        default_provider_replaced: harness
-            .stand_in()
-            .map(|replaced| replaced.sentence(Subject::ThisOne)),
+        default_provider_replaced: harness.stand_in().map(|replaced| replaced.sentence()),
         default_provider: harness
             .provider
             .map(|provider| translate::provider_id(provider).into()),

@@ -1918,8 +1918,8 @@ impl Cagents {
                 }
             }
             Action::MakeDefault(target, part) => return self.make_default(target, part),
-            Action::UndoDefault(target) => return self.undo_default(target),
-            Action::OpenNewChatsSettings => return self.open_new_chats_settings(),
+            Action::RemoveDefault(target, part) => return self.remove_default(target, part),
+            Action::OpenAgentSettings => return self.open_agent_settings(),
             Action::PermissionRuleText(target, text) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.permissions_form.rule = text;
