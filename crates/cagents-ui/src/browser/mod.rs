@@ -20,6 +20,7 @@ mod subsurface;
 mod types;
 mod widget;
 
+pub use cef::PageWindow;
 pub use content::{UnrenderableDocument, is_pdf_type};
 pub use downloads::BrowserDownloadsHandle;
 pub use engine::ProcessShutdown;

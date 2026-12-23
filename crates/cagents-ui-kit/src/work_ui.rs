@@ -34,7 +34,7 @@ use crate::{
 const AGE_WIDTH: f32 = 56.0;
 
 /// A semantic color, read from the drawing theme.
-type Toned = fn(&Theme) -> iced::Color;
+pub(crate) type Toned = fn(&Theme) -> iced::Color;
 
 /// The narrowest a board column may be before the board scrolls sideways.
 const COLUMN_MIN_WIDTH: f32 = 248.0;
@@ -85,15 +85,20 @@ pub struct CardRef {
 }
 
 impl CardRef {
-    fn of(item: &Item) -> Self {
+    pub fn of(item: &Item) -> Self {
         Self {
             project: item.project.clone(),
             key: item.key.clone(),
         }
     }
 
-    fn names(&self, item: &Item) -> bool {
+    pub fn names(&self, item: &Item) -> bool {
         item.project == self.project && item.key == self.key
+    }
+
+    /// The key a culled column keeps this card's widget state by.
+    pub(crate) fn widget_key(&self) -> u64 {
+        card_key(&self.project, &self.key)
     }
 
     /// One of this card's controls, by `role`, for focus to return to.
@@ -129,8 +134,8 @@ pub enum Layout {
     /// which [`crate::worktrees_ui`] draws from the window's own project
     /// model rather than from the daemon's board.
     Worktrees,
-    /// The work agents filed for review, which [`crate::candidates_ui`]
-    /// draws from the daemon's candidates rather than from its board.
+    /// The board's work to read, change or land, which
+    /// [`crate::candidates_ui`] draws as one list across projects.
     Candidates,
     /// Every agent and whether it needs the person, which
     /// [`crate::agents_ui`] draws from the daemon's session directory.
@@ -141,6 +146,12 @@ impl Layout {
     /// Whether this is one of the daemon board's own layouts.
     pub fn is_board(self) -> bool {
         !matches!(self, Self::Worktrees | Self::Candidates | Self::Agents)
+    }
+
+    /// Whether this layout shows what is on the board, whoever draws it, so
+    /// the board is watched while it is on screen.
+    pub fn reads_board(self) -> bool {
+        self.is_board() || self == Self::Candidates
     }
 }
 
@@ -454,9 +465,8 @@ impl State {
     }
 
     /// The board shown.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn board(&self) -> Option<&Board> {
-        self.board.as_deref()
+    pub fn board(&self) -> Option<&Arc<Board>> {
+        self.board.as_ref()
     }
 
     pub fn layout(&self) -> Layout {
@@ -489,11 +499,6 @@ impl State {
         self.layout == Layout::Agents
     }
 
-    /// Whether the application draws this pane's body in its place.
-    pub fn shows_other(&self) -> bool {
-        !self.layout.is_board()
-    }
-
     /// Shows the checkouts, or the board in the layout it last had.
     pub fn show(&mut self, worktrees: bool) {
         self.layout = if worktrees {
@@ -504,16 +509,17 @@ impl State {
         self.menu = None;
         self.scope_menu = false;
         self.problems_open = false;
-        self.fold_filter_off_board();
+        self.left_board();
     }
 
-    /// An empty filter left open loses its field when the checkouts replace
+    /// An empty filter left open loses its field when another view replaces
     /// the board, and with it the blur that would fold it, so fold it here.
-    fn fold_filter_off_board(&mut self) {
+    fn left_board(&mut self) {
         if !self.layout.is_board() {
             self.filter.fold();
-            self.retrying = false;
-            self.watch_live = false;
+        }
+        if !self.layout.reads_board() {
+            self.watch_detached();
         }
     }
 
@@ -689,7 +695,7 @@ impl State {
                 self.menu = None;
                 self.scope_menu = false;
                 self.problems_open = false;
-                self.fold_filter_off_board();
+                self.left_board();
                 None
             }
             Action::Open(card, destination) => {
@@ -999,7 +1005,7 @@ impl State {
     }
 
     /// `(state_holds, evidence_holds)` for `item`'s pull request at `self.held_at`.
-    fn card_holds(&self, card: &CardRef, item: &Item) -> (Holds, Holds) {
+    pub(crate) fn card_holds(&self, card: &CardRef, item: &Item) -> (Holds, Holds) {
         let (state_at, evidence_at) = self.confirmation_times(card, item);
         (
             Holds::at(self.held_at, state_at),
@@ -1154,31 +1160,26 @@ impl State {
             .into()
     }
 
-    fn waiting<'a>(
+    /// What stands in for the work while the daemon hasn't sent it: that it
+    /// is being read, or why it can't be.
+    pub(crate) fn waiting<'a>(
         &'a self,
         modal_open: bool,
         daemon_health: &'a crate::daemon_health::State,
     ) -> Element<'a, Action> {
         match &self.lost {
             Some(error) => crate::live_read::failed(
-                "The Work board is unavailable",
+                if self.layout == Layout::Candidates {
+                    "Candidates are unavailable"
+                } else {
+                    "The Work board is unavailable"
+                },
                 error,
                 self.retry_control(modal_open),
                 daemon_health,
             )
             .into(),
-            None => widget::container(
-                widget::row::with_children(vec![
-                    crate::ui_controls::activity_spinner(14.0, design::muted_color),
-                    design::body("Reading your work…")
-                        .class(cosmic::theme::Text::Custom(design::muted_text))
-                        .into(),
-                ])
-                .spacing(space::S)
-                .align_y(Alignment::Center),
-            )
-            .center(Length::Fill)
-            .into(),
+            None => reading(),
         }
     }
 
@@ -1209,23 +1210,42 @@ impl State {
         if let Some(status) = self.status() {
             header = header.push(status);
         }
-        // A board that never loaded says why in its body instead.
-        if self.board.is_some()
-            && let Some(error) = &self.lost
-        {
-            header = header.push(crate::live_read::stale_notice(
-                "the Work board",
-                self.last_read_ms,
-                self.local_now_ms,
-                error,
-                self.retry_control(modal_open),
-                daemon_health,
-            ));
+        if let Some(notice) = self.stale(modal_open, daemon_health) {
+            header = header.push(notice);
         }
         widget::container(header)
             .padding(Padding::from([space::S, space::L]))
             .width(Length::Fill)
             .into()
+    }
+
+    /// Says that the work shown stopped following the daemon, and since
+    /// when. Work that never loaded says why in its place instead.
+    pub(crate) fn stale<'a>(
+        &'a self,
+        modal_open: bool,
+        daemon_health: &'a crate::daemon_health::State,
+    ) -> Option<Element<'a, Action>> {
+        self.board.as_ref()?;
+        let error = self.lost.as_ref()?;
+        Some(crate::live_read::stale_notice(
+            if self.layout == Layout::Candidates {
+                "the candidates"
+            } else {
+                "the Work board"
+            },
+            self.last_read_ms,
+            self.local_now_ms,
+            error,
+            self.retry_control(modal_open),
+            daemon_health,
+        ))
+    }
+
+    /// What the daemon could not read of `scope`, or of every project,
+    /// opening the details. `None` when it read everything.
+    pub(crate) fn unread(&self, scope: Option<&std::path::Path>) -> Option<Element<'_, Action>> {
+        self.problems_view(problems(self.board.as_ref()?, scope))
     }
 
     /// The scope's name, opening the list of projects with their card counts.
@@ -1311,7 +1331,7 @@ impl State {
     /// is the account's, so every project reports it at once. The projects
     /// and their exact reasons are a click away.
     fn status(&self) -> Option<Element<'_, Action>> {
-        let board = self.board.as_ref()?;
+        self.board.as_ref()?;
         // The daemon sends a board only when it changes, so its age says
         // nothing about how current it is; a live subscription is current.
         let mut parts: Vec<Element<'_, Action>> = vec![
@@ -1328,8 +1348,7 @@ impl State {
                     .into(),
             );
         }
-        let problems = problems(board, self.scope.as_deref());
-        if let Some(problems) = self.problems_view(problems) {
+        if let Some(problems) = self.unread(self.scope.as_deref()) {
             parts.push(
                 widget::container(problems)
                     .width(Length::FillPortion(2))
@@ -1927,8 +1946,28 @@ impl State {
             name_of(&names, first),
             session_state(first.state)
         );
-        // Every session is a hover away, the most urgent first, within what
-        // a tooltip can show.
+        let name = match urgent.len() {
+            1 => lead,
+            _ => format!("{lead}; {}", members.description()),
+        };
+        Some(crate::interaction::tooltip(
+            owned(
+                first.id,
+                widget::button::custom(mark)
+                    .name(name)
+                    .class(crate::ui_controls::control_style(false, None))
+                    .padding([space::XXS, space::XS])
+                    .on_press(Action::FocusSession(CardRef::of(item), first.id)),
+            ),
+            self.sessions_tip(item),
+        ))
+    }
+
+    /// Each session on a card and what it is doing, a line each: the most
+    /// urgent first, within what a tooltip can show.
+    pub(crate) fn sessions_tip(&self, item: &Item) -> String {
+        let urgent = urgent_sessions(item);
+        let names = self.untitled_session_names(item);
         let mut tip = urgent
             .iter()
             .take(MARK_SESSIONS)
@@ -1943,21 +1982,7 @@ impl State {
         if urgent.len() > MARK_SESSIONS {
             tip.push(format!("and {} more", urgent.len() - MARK_SESSIONS));
         }
-        let name = match urgent.len() {
-            1 => lead,
-            _ => format!("{lead}; {}", members.description()),
-        };
-        Some(crate::interaction::tooltip(
-            owned(
-                first.id,
-                widget::button::custom(mark)
-                    .name(name)
-                    .class(crate::ui_controls::control_style(false, None))
-                    .padding([space::XXS, space::XS])
-                    .on_press(Action::FocusSession(CardRef::of(item), first.id)),
-            ),
-            tip.join("\n"),
-        ))
+        tip.join("\n")
     }
 
     /// The card's actions: open what it names, and move it between columns.
@@ -2342,7 +2367,7 @@ fn title(item: &Item) -> &str {
 /// that it is detached; the glyph's tooltip and the card's accessible name
 /// say that. The primary checkout's folder is the project's own name, so a
 /// detached one there is said to be detached.
-fn name(item: &Item) -> &str {
+pub(crate) fn name(item: &Item) -> &str {
     if let Some(branch) = &item.branch {
         return branch;
     }
@@ -2375,10 +2400,26 @@ fn open_name(item: &Item, holds: Holds) -> String {
     )
 }
 
+/// Says that the work is being read, where there is nothing to show yet.
+pub(crate) fn reading<'a, Message: Clone + 'a>() -> Element<'a, Message> {
+    widget::container(
+        widget::row::with_children(vec![
+            crate::ui_controls::activity_spinner(14.0, design::muted_color),
+            design::body("Reading your work…")
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center),
+    )
+    .center(Length::Fill)
+    .into()
+}
+
 /// A card's sessions, the one most in need of the user first: waiting for
 /// permission, an answer or input, then working, then the rest, each kind in
 /// the board's order.
-fn urgent_sessions(item: &Item) -> Vec<&crate::work::Session> {
+pub(crate) fn urgent_sessions(item: &Item) -> Vec<&crate::work::Session> {
     let mut sessions = item.sessions.iter().collect::<Vec<_>>();
     sessions.sort_by_key(|session| {
         std::cmp::Reverse(crate::sidebar::AttentionState::of_activity(session.state))
@@ -2415,7 +2456,10 @@ fn status_glyph<'a>(item: &Item, holds: Holds) -> Element<'a, Action> {
 
 /// What a pull request's state glyph says: its state, or once no recent read
 /// confirms it, what it was and when GitHub last said so.
-fn pull_request_words(state: crate::sidebar::WorktreePullRequestState, holds: Holds) -> String {
+pub(crate) fn pull_request_words(
+    state: crate::sidebar::WorktreePullRequestState,
+    holds: Holds,
+) -> String {
     if holds.shows(state) {
         format!("{} pull request", state.label())
     } else {
@@ -2424,7 +2468,7 @@ fn pull_request_words(state: crate::sidebar::WorktreePullRequestState, holds: Ho
 }
 
 /// The same status phrased in lowercase for an accessible sentence.
-fn pull_request_words_in_sentence(
+pub(crate) fn pull_request_words_in_sentence(
     state: crate::sidebar::WorktreePullRequestState,
     holds: Holds,
 ) -> String {
@@ -2600,7 +2644,11 @@ fn glyph<'a, Message: 'a>(icon: Icon, tone: Toned) -> Element<'a, Message> {
     sized_glyph(icon, tone, design::ROW_ICON_SIZE)
 }
 
-fn sized_glyph<'a, Message: 'a>(icon: Icon, tone: Toned, size: u16) -> Element<'a, Message> {
+pub(crate) fn sized_glyph<'a, Message: 'a>(
+    icon: Icon,
+    tone: Toned,
+    size: u16,
+) -> Element<'a, Message> {
     widget::icon(icon.handle())
         .size(size)
         .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
@@ -2907,7 +2955,7 @@ fn activity_at(item: &Item) -> u64 {
     item.last_activity.map_or(0, |activity| activity.at_unix_ms)
 }
 
-fn activity_label(source: ActivitySource) -> &'static str {
+pub(crate) fn activity_label(source: ActivitySource) -> &'static str {
     match source {
         ActivitySource::Commit => "Committed",
         ActivitySource::Files => "Edited",

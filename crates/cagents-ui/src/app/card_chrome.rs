@@ -1625,6 +1625,7 @@ impl Cagents {
                     BrowserStart {
                         session: &session,
                         draft: draft.as_ref(),
+                        window: None,
                     },
                     profile,
                     self.browser_driven(card),

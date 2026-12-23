@@ -28,15 +28,27 @@ pub struct Staged {
     accept_extension: bool,
     /// The copy, until it is renamed into place or removed.
     temporary: Option<Temporary>,
+    /// What the provider keeps beside the transcript of a live conversation.
+    sidecar: Option<Sidecar>,
 }
 
 /// Stages `source`'s history for `replacement`'s account. It refuses an
 /// alternate account whose copy of the conversation has diverged.
 pub fn stage(source: &Session, replacement: &Session) -> Result<Staged, String> {
+    let provider = source.launch.provider;
     let (source, destination) = locate(source, replacement)?;
-    stage_transcript(source, destination, Staging::Active).map_err(|error| {
-        format!("The conversation history could not be prepared on the alternate account: {error}")
-    })
+    stage_transcript(source, destination, Staging::Active)
+        .and_then(|mut staged| {
+            if provider == Provider::Claude {
+                staged.sidecar = Some(Sidecar::stage(&staged.source, &staged.destination)?);
+            }
+            Ok(staged)
+        })
+        .map_err(|error| {
+            format!(
+                "The conversation history could not be prepared on the alternate account: {error}"
+            )
+        })
 }
 
 enum Publication {
@@ -76,6 +88,13 @@ impl Staged {
             tracing::warn!(%error, "Published account history could not be synced");
         }
         Ok(())
+    }
+
+    /// Publishes what is kept beside the transcript. This comes last before
+    /// the transcript itself: whoever finds that on the alternate account
+    /// finds its subagents too, and a transcript refused there leaves none.
+    fn publish_sidecar(&mut self) -> io::Result<()> {
+        self.sidecar.take().map_or(Ok(()), Sidecar::publish)
     }
 }
 
@@ -291,6 +310,7 @@ fn stage_transcript(source: PathBuf, destination: PathBuf, staging: Staging) -> 
         destination,
         accept_extension,
         temporary,
+        sidecar: None,
     })
 }
 
@@ -313,6 +333,7 @@ fn verify_existing_transcript(
         destination,
         accept_extension: true,
         temporary: None,
+        sidecar: None,
     })
 }
 
@@ -409,7 +430,9 @@ fn prepare_copy(
         .recursive(true)
         .mode(0o700)
         .create(path)?;
-    let parent = open_parent(destination)?;
+    let parent = open_read_parent(destination)?;
+    sweep::exclude_other_writers(&parent)?;
+    sweep::require_owned(&parent)?;
     if clean {
         let _ = sweep::copies_in(&parent, 0);
     }
@@ -438,6 +461,7 @@ fn commit_transcript(
         &bytes,
         staged.accept_extension,
     )? {
+        staged.publish_sidecar()?;
         let parent = open_read_parent(&staged.destination)?;
         return sync_existing(file, &parent, &staged.destination, sync_directory);
     }
@@ -483,6 +507,7 @@ fn commit_transcript(
     };
     file.write_all(&bytes[written..])?;
     file.sync_all()?;
+    staged.publish_sidecar()?;
     let publication = publish(
         staged.temporary.as_ref().unwrap(),
         &parent,
@@ -567,8 +592,10 @@ fn verify_publication(
     })
 }
 
+mod sidecar;
+use sidecar::Sidecar;
 mod sweep;
-pub use sweep::sweep_codex;
+pub use sweep::sweep_interrupted;
 
 #[cfg(feature = "host")]
 mod inventory;

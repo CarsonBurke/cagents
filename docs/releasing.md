@@ -758,15 +758,18 @@ rehearsed. The security key stays listed in `release-keys.pub` as the
 recovery key. Local signing is required for maintenance-branch releases
 because the workflow only admits commits in main's history.
 
-1. Once a `main` tip passes every check and test lane on fw16, the sentinel
-   automatically dispatches `gh workflow run release.yml --ref main -f verify_macos=true`
-   so GitHub Actions qualifies Linux and Apple Silicon ahead of time and keeps
-   the bundles for three days. A qualification run that has started finishes;
-   one still queued is replaced by a newer dispatch. You can also dispatch it
-   by hand while fw16 tests a candidate. Add `-f commit=SHA` to qualify a commit
-   that `main` has moved past; the run refuses one that is not on `main`, that
-   the newest release tag contains, or whose `release.yml` differs from the one
-   running.
+1. The sentinel automatically dispatches
+   `gh workflow run release.yml --ref main -f commit=SHA -f verify_macos=true`
+   for the newest `main` commit that passed every check and test lane on fw16,
+   even when `main` has moved past it, so GitHub Actions qualifies Linux and
+   Apple Silicon ahead of time and keeps the bundles for three days. It starts
+   at most one run every three hours. A qualification run that has started
+   finishes; one still queued is replaced by a newer dispatch. You can also
+   dispatch it by hand while fw16 tests a candidate; without `commit` it
+   qualifies the tip. The run refuses a commit that is not on `main`, that the
+   newest release tag contains, or whose `release.yml` differs from the one
+   running. The sentinel passes over these, and over commits from before `main`
+   took a version newer than the newest release's.
 
    `mise run release -- cut --actions` picks the newest `main` commit with both
    a passing fw16 verdict and qualified Actions bundles (preferring commits

@@ -74,7 +74,6 @@ pub(super) fn item() -> Item {
         subject: None,
         summary: None,
         size: None,
-        record: Default::default(),
     }
 }
 

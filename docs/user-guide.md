@@ -694,23 +694,47 @@ out first.
 
 ### Candidates
 
-The Work pane's fourth view lists the work agents filed for review with
-`cagents candidates create`. The **Candidates** button at the top right of the
-tab bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the command palette's
-**Open candidates** open the pane on it, and a worktree or pull request
-conversation with a candidate links to it.
+The Work pane's fourth view is one list of the work there is to go through:
+your open pull requests, drafts too, and every branch with commits of its own
+or uncommitted changes, in every open project. It opens on the pull requests.
+The two buttons at the right above the list, each with a count, show branches
+that have none yet or pull requests; press the one that is on for both. Your
+choice is remembered. The **Candidates** button at the top right of the tab
+bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the command palette's **Open
+candidates** open the pane on it.
 
-The view keeps itself current: while it is on screen in the focused window it
-reads the list again every 15 seconds and an open candidate every 5, and when
-the window regains focus or the pane comes back into view it reads a list
-older than that at once. When the list can't be read, the reason shows with
-**Try again**, beside the candidates read earlier if there are any.
+Each row names the work as its card on the board does and says when it last
+changed. Beneath are the first sentence of its description, the lines it adds
+and removes, how many files it changes and how its checks went. When an agent
+there waits for you, or something keeps the work from landing, such as a
+failing check or a merge conflict, that takes the description's place. A branch
+counts its commits since it left the default branch; hover its marks to see how
+much is not committed yet. Work nobody touched for as long as makes a card
+**Stale** waits behind one line at the end of the list.
+
+`↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
+its worktree when it has none. `Space` selects the row, holding `Shift` selects
+as you move, and `Ctrl+A` selects every row listed. With the mouse, press the
+mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows you select
+stay selected when a filter hides them, but are left alone until they are
+listed again. Rows keep their places while you go through them, and are put in
+order when you come back to the view.
+
+The filter finds rows that have every word you type in their title, description,
+project, branch, pull request number, Linear ticket or the agents working
+there. **Working** keeps only what an agent is on.
+
+An agent can file its branch for review with `cagents candidates create`, which
+gives the row a title and description of its own and a page to read them on.
+Until it has a pull request, press the branches button to list it. A worktree
+or conversation whose work was filed links to that page. A selection of filed
+work can be dismissed together.
 
 Candidates are on by default. To remove them, turn off **Show candidates**
 under **Settings → General → Work**. The view, its button, links, palette
 entry and shortcut then go away, and the window stops checking the daemon for
-candidates. Agents can still file them with the `cagents` CLI, and turning the
-setting back on lists them again.
+candidates. Agents can still file work with the `cagents` CLI, and it is there
+when you turn the setting back on.
 
 ### Preparing a worktree (`.cagents/worktree.toml`)
 
@@ -1953,6 +1977,18 @@ it, and provider session storage remains the source for resumed history.
 - Worktree rows distinguish unread updates from **working** and **waiting**
   agents. Attention is tracked per pane: activating a pane acknowledges only
   that pane, not every session in the worktree.
+- A channel, worktree or pane row says **cut off** when a chat in it lost work
+  nobody asked to stop: its daemon crashed, was ended by the system or lost
+  power while the agent, or a command it had started, was running. It says
+  **crashed** when the agent's own program ended in the middle of its work.
+  The row's tooltip names the commands that were running, which only Claude
+  Code reports. A folded project or **Worktrees** row says it for the rows it
+  hides, and a folder project's header for the chats outside its channels.
+  Stopping or closing the chat, or confirming an update or a stop of the
+  daemon, leaves no mark. Reading the chat doesn't clear the mark: its next
+  turn does, or **Mark as done** in the row's menu. A command meant to run
+  until stopped, such as a development server, is marked too, since cagents
+  can't tell it from one that would have finished.
 - OMP status comes from its terminal-title lifecycle, Codex from its local
   shared-daemon API, Claude from `agents --json` for the detected CLI and
   account, and native chats from provider protocol events. When evidence is

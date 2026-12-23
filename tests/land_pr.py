@@ -1221,6 +1221,20 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.run_land("--dry-run"), land.CI_FAILED)
         self.assertIsNone(self.merged())
 
+    def test_dry_run_of_a_reviewed_head_says_when_it_cannot_land_yet(self):
+        head = self.remote_head()
+        self.assertEqual(self.run_land("--dry-run", "--expect-head", head), 0, self.output)
+        self.status({"ci": "PENDING", "checks": [{"__typename": "CheckRun", "name": "contracts",
+                                                  "status": "IN_PROGRESS", "conclusion": None}]})
+        self.assertEqual(self.run_land("--dry-run", "--expect-head", head), land.TIMED_OUT, self.output)
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIsNone(self.merged())
+
+    def test_dry_run_of_a_reviewed_head_says_when_github_holds_the_answer_back(self):
+        self.runs({"Retry-After": 900}, [])
+        self.assertEqual(self.run_land("--dry-run", "--expect-head", self.remote_head()), land.TIMED_OUT, self.output)
+        self.assertIsNone(self.merged())
+
     def test_dry_run_of_an_update_github_needs_reports_the_push(self):
         self.advance_main("unrelated.txt", "x\n")
         self.pr(mergeable_state="dirty")

@@ -13,6 +13,16 @@ pub struct Script {
     pub confirmed_session: Option<String>,
     pub continuity_loss: Option<ContinuityLoss>,
     pub retained_runs: Vec<crate::model::RunId>,
+    /// What the provider names its conversation, once it does.
+    pub session_id: Option<String>,
+    /// What the provider does now; idle until the test says otherwise.
+    pub activity: Option<crate::agent::ActivityState>,
+    pub background_commands: Vec<String>,
+    /// The provider's process ended by itself.
+    pub exited: bool,
+    /// What a helper that records it says of that end, from when it begins
+    /// to take the provider down.
+    pub worked_at_exit: Option<bool>,
     /// Unacknowledged outcomes, in sequence order.
     pub outbox: Vec<OutboxEntry>,
     pub outbox_ack: u64,
@@ -42,11 +52,12 @@ impl ScriptedHelper {
     pub(crate) fn start(
         source: &chat::Session,
         scope: Result<crate::account::scope::LaunchAccountScope, String>,
+        notify: Arc<dyn Fn(Update) + Send + Sync>,
     ) -> (RemoteActor, Self) {
         let root = tempfile::tempdir_in("/var/tmp").unwrap();
         let socket = root.path().join("scripted-helper.sock");
         let listener = crate::descriptor::bind(&socket).unwrap();
-        let actor = RemoteActor::scripted_fixture(socket.clone(), source.clone(), scope);
+        let actor = RemoteActor::scripted_fixture(socket.clone(), source.clone(), scope, notify);
         let template = actor.state().as_ref().clone();
         let script = Arc::new(Mutex::new(Script {
             changed: template.changed,
@@ -159,6 +170,22 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
             resident.confirmed_session = script.confirmed_session.clone();
             resident.continuity_loss = script.continuity_loss.clone();
             resident.retained_runs = script.retained_runs.clone();
+            if script.session_id.is_some() {
+                resident.session_id.clone_from(&script.session_id);
+            }
+            if let Some(activity) = script.activity {
+                resident.activity = activity;
+            }
+            resident.background_commands = script.background_commands.clone();
+            resident.worked_at_exit = script.worked_at_exit;
+            if script.exited {
+                resident.activity = crate::agent::ActivityState::Unknown;
+                resident.completed = true;
+                resident.owns_work = false;
+                resident.close.exited = true;
+                resident.close.completed = true;
+                resident.close.owns_work = false;
+            }
             resident.outbox_ack = script.outbox_ack;
             resident.outbox_latest = script
                 .outbox

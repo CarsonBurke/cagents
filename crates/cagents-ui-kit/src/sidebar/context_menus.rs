@@ -1,5 +1,6 @@
 //! Project, worktree, and file context-menu command definitions and builders.
 
+use super::project_list::{MARK_DONE_LABEL, folder_root_of};
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub(super) enum ContextCommand<'a> {
     /// to the default, and a Hidden default is shown in every project, since
     /// it overrides each project's own mode.
     ShowCheckouts(ProjectId, crate::settings::SidebarWorktrees),
+    MarkDone(SelectionRow),
 }
 
 impl widget::menu::Action for ContextCommand<'_> {
@@ -46,6 +48,7 @@ impl widget::menu::Action for ContextCommand<'_> {
                 project_id: *project,
                 mode: *mode,
             },
+            Self::MarkDone(row) => SidebarAction::MarkDone(*row),
             Self::ShowCheckouts(_, global) if !global.shows_checkouts() => {
                 SidebarAction::ToggleCheckouts
             }
@@ -241,6 +244,7 @@ pub(super) fn context_controls<'a>(
     github_ready: bool,
     menus: ProjectMenus<'_>,
     selection_count: Option<usize>,
+    unfinished: bool,
 ) -> Element<'a, SidebarAction> {
     context_controls_with_display(
         content,
@@ -253,6 +257,7 @@ pub(super) fn context_controls<'a>(
         menus,
         selection_count,
         None,
+        unfinished,
     )
 }
 
@@ -270,6 +275,7 @@ pub(super) fn context_controls_with_display<'a>(
         crate::settings::SidebarWorktrees,
         Option<crate::settings::SidebarWorktrees>,
     )>,
+    unfinished: bool,
 ) -> Element<'a, SidebarAction> {
     use widget::menu::{Item, items};
     let editors = menus.editors.to_vec();
@@ -292,6 +298,16 @@ pub(super) fn context_controls_with_display<'a>(
         commands.sort_by_key(|(_, _, command)| project_menu_group(command));
         let mut previous_group = None;
         let mut entries = Vec::new();
+        if unfinished && selection_count == Some(1) {
+            // A header without a worktree settles its Folder's root.
+            let worktree = worktree_id.unwrap_or_else(|| folder_root_of(project_id));
+            entries.push(Item::Button(
+                MARK_DONE_LABEL.into(),
+                Some(Icon::CompletedIssue.handle()),
+                ContextCommand::MarkDone(SelectionRow::Worktree(project_id, worktree)),
+            ));
+            entries.push(Item::Divider);
+        }
         for (label, icon, command) in &commands {
             let group = project_menu_group(command);
             if previous_group.is_some_and(|previous| previous != group) {

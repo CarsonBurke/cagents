@@ -2349,7 +2349,9 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
         handle.check_update_readiness().unwrap(),
         UpdateReadiness::Busy
     );
-    let refused = handle.interrupt_owned(None, false).unwrap_err();
+    let Rejection::Refused(refused) = handle.interrupt_owned(None, false).unwrap_err() else {
+        panic!("nothing was stopped");
+    };
     assert!(
         refused.contains("8 running background subagents")
             && refused.contains("\u{201c}Started after the caller observed idle\u{201d}"),
@@ -6372,6 +6374,7 @@ fn real_unix_websocket_preserves_hidden_history_pongs_and_interrupts_before_clos
             | Update::TurnStarted { .. }
             | Update::SideAnswer(_)
             | Update::Schedule { .. }
+            | Update::BackgroundCommands(_)
             | Update::LoginVerificationFinished { .. }
             | Update::Execution { .. } => None,
         })
@@ -9664,7 +9667,7 @@ fn an_active_runs_stop_keeps_its_identity_at_adapter_dispatch() {
         handle
             .interrupt_owned(Some(RunId::new()), false)
             .unwrap_err(),
-        RUN_NO_LONGER_ACTIVE
+        Rejection::Refused(RUN_NO_LONGER_ACTIVE.into())
     );
     handle.interrupt_owned(Some(run), false).unwrap();
     assert_eq!(received.try_recv().unwrap(), run);

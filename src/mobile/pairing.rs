@@ -12,9 +12,11 @@
 //!    computer's addresses and its host key, as a QR code.
 //! 3. The phone connects with the one-time key; [`serve_pairing`] reads the
 //!    phone's own public key and records the request in `DIR`.
-//! 4. The person allows or declines it on the desktop: [`Pairing::allow`]
+//! 4. The person allows or declines it on the desktop, which has the daemon
+//!    record what they allowed ([`super::access`]). [`Pairing::allow`] then
 //!    authorizes the phone's key for the bridge alone and removes the
-//!    one-time line, and [`Pairing::finish`] ends it otherwise.
+//!    one-time line, and [`Pairing::finish`] ends it otherwise. Neither file
+//!    this module writes allows a phone anything by itself.
 //!
 //! The desktop is the only writer of `authorized_keys`; see
 //! [`AuthorizedKeys`] for how it changes that file.
@@ -33,6 +35,7 @@ use cagents_mobile_api::pairing as api;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::access::{Ability, Allowed, Claim};
 use crate::digest::hex;
 
 /// How long a pairing code works.
@@ -461,20 +464,28 @@ fn runs_bridge(words: &[String], mode: &[&str]) -> bool {
         && words[3..].iter().zip(mode).all(|(word, mode)| word == mode)
 }
 
-/// The forced command's flags after `--mobile` that a phone's line can
-/// carry, each a scope the person allowed when pairing it.
+/// What a phone's forced command carries after `--mobile`: the phone it is
+/// for, by its key's fingerprint, as pairing writes it.
+const PHONE: &str = "--phone";
+/// Or, in a line from before that or written by hand, the most it allows.
 const START_WORK: &str = "--start-work";
 
-fn is_phone_line(line: &Line<'_>) -> bool {
-    line.command().is_some_and(|words| {
-        runs_bridge(&words, &["--mobile"]) || runs_bridge(&words, &["--mobile", START_WORK])
-    })
+/// What the bridge a phone's line runs says of its phone, or `None` for a
+/// line that isn't a phone's.
+fn claim(line: &Line<'_>) -> Option<Claim> {
+    let words = line.command()?;
+    if runs_bridge(&words, &["--mobile"]) {
+        Some(Claim::Unnamed(Allowed::follow()))
+    } else if runs_bridge(&words, &["--mobile", START_WORK]) {
+        Some(Claim::Unnamed([Ability::StartWork].into_iter().collect()))
+    } else {
+        let phone = words.last()?;
+        runs_bridge(&words, &["--mobile", PHONE, phone]).then(|| Claim::Phone(phone.clone()))
+    }
 }
 
-/// Whether a phone's line lets it start work: see [`bridge_command`].
-fn starts_work(line: &Line<'_>) -> bool {
-    line.command()
-        .is_some_and(|words| runs_bridge(&words, &["--mobile", START_WORK]))
+fn is_phone_line(line: &Line<'_>) -> bool {
+    claim(line).is_some()
 }
 
 // This suffix cannot be produced by a device name. Keep it on the SSH key
@@ -498,9 +509,9 @@ pub struct Phone {
     pub restricted: bool,
     /// The `cagents` the line runs, when it no longer exists.
     pub missing_executable: Option<String>,
-    /// Whether the person allowed it to start work, which phones paired
-    /// before it could were not; pairing it again allows it.
-    pub starts_work: bool,
+    /// What its bridge says of it. What the person allowed it is the
+    /// daemon's to say: see [`super::access::standing`].
+    pub claim: Claim,
 }
 
 /// The phones `contents` authorizes, in file order.
@@ -508,11 +519,11 @@ pub fn phones(contents: &str) -> Vec<Phone> {
     contents
         .lines()
         .filter_map(parse_line)
-        .filter(is_phone_line)
-        .map(|line| {
+        .filter_map(|line| {
+            let claim = claim(&line)?;
             let executable = line.command().and_then(|words| words.into_iter().next());
             let (name, _) = line.phone_comment();
-            Phone {
+            Some(Phone {
                 name: if name.is_empty() {
                     "Phone".into()
                 } else {
@@ -520,9 +531,9 @@ pub fn phones(contents: &str) -> Vec<Phone> {
                 },
                 restricted: line.restricted(),
                 missing_executable: executable.filter(|path| !Path::new(path).exists()),
-                starts_work: starts_work(&line),
+                claim,
                 key: line.key,
-            }
+            })
         })
         .collect()
 }
@@ -545,13 +556,20 @@ fn appended(contents: &str, line: &str) -> String {
     next
 }
 
-/// The forced command a paired phone's key runs: the mobile bridge, with
-/// every scope the pairing prompt names. `--start-work` lets the phone start
-/// work, which a phone paired before the prompt named it can't; cagents from
-/// before it refuses the flag, so such a phone can't connect to it at all.
-pub fn bridge_command(executable: &Path) -> Result<String, String> {
+/// The forced command a paired phone's key runs: the mobile bridge, naming
+/// the phone by its key, for which the daemon has what the person allowed.
+/// Cagents from before `--phone` refuses it, so such a phone can't connect
+/// to one at all.
+pub fn bridge_command(executable: &Path, key: &PublicKey) -> Result<String, String> {
+    bridge_command_for(executable, &key.fingerprint())
+}
+
+/// [`bridge_command`] for a phone known only by its key's fingerprint
+/// ([`super::access::is_fingerprint`]).
+pub fn bridge_command_for(executable: &Path, phone: &str) -> Result<String, String> {
+    debug_assert!(super::access::is_fingerprint(phone));
     Ok(format!(
-        "{} daemon bridge --mobile {START_WORK}",
+        "{} daemon bridge --mobile {PHONE} {phone}",
         shell_word(executable)?
     ))
 }
@@ -597,8 +615,8 @@ pub enum Added {
     /// The key was already paired; nothing changed.
     AlreadyPaired,
     /// The key was paired to run another command, such as one from before
-    /// the pairing prompt named starting work; it now runs this one, under
-    /// its existing name and notification consent.
+    /// `--phone`; it now runs this one, under its existing name and
+    /// notification consent.
     Renewed,
 }
 
@@ -781,6 +799,38 @@ impl AuthorizedKeys {
         self.edit(|current| {
             let (next, added) = authorize_phone(current, key, name, command, true)?;
             Ok(((added != Added::AlreadyPaired).then_some(next), added))
+        })
+    }
+
+    /// Have the line of a phone already paired name it ([`bridge_command`]),
+    /// leaving the rest of the line as it is, and the `cagents` it runs too
+    /// unless that is gone, when it runs `cli`. A phone that is no longer
+    /// paired isn't paired by this. A line that needs none of it is left
+    /// alone, whatever manages the file.
+    pub fn renew_phone(&self, key: &PublicKey, cli: &Path) -> Result<(), String> {
+        let named = Claim::Phone(key.fingerprint());
+        let current = |phone: &Phone| {
+            phone.claim == named && phone.restricted && phone.missing_executable.is_none()
+        };
+        if self.phones().is_ok_and(|phones| {
+            let mut own = phones.iter().filter(|phone| phone.key == *key).peekable();
+            own.peek().is_some() && own.all(current)
+        }) {
+            return Ok(());
+        }
+        self.edit(|current| {
+            let own = current
+                .lines()
+                .filter_map(parse_line)
+                .find(|line| line.key == *key && is_phone_line(line))
+                .ok_or("That phone is no longer paired.")?
+                .command()
+                .and_then(|words| words.into_iter().next())
+                .map(PathBuf::from)
+                .filter(|own| own.exists());
+            let command = bridge_command(own.as_deref().unwrap_or(cli), key)?;
+            let (next, _) = authorize_phone(current, key, "", &command, true)?;
+            Ok((Some(next), ()))
         })
     }
 
@@ -1319,17 +1369,21 @@ impl Pairing {
         url.into()
     }
 
-    /// Where it stands at `now`.
-    pub fn progress(&self, now: SystemTime) -> Progress {
-        if let Ok(withdrawn) = fs::read_to_string(self.directory.join(WITHDRAWN)) {
-            return if withdrawn.trim() == UNANSWERED {
+    /// Where it stands at `now`, or why that can't be read just now.
+    pub fn progress(&self, now: SystemTime) -> io::Result<Progress> {
+        let read = |name| match fs::read(self.directory.join(name)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        if let Some(withdrawn) = read(WITHDRAWN)? {
+            return Ok(if withdrawn.trim_ascii() == UNANSWERED.as_bytes() {
                 Progress::Unanswered
             } else {
                 Progress::Withdrawn
-            };
+            });
         }
-        if let Some(request) = fs::read(self.directory.join(REQUEST))
-            .ok()
+        if let Some(request) = read(REQUEST)?
             .and_then(|bytes| serde_json::from_slice::<StoredRequest>(&bytes).ok())
             .and_then(|stored| {
                 Some(Request {
@@ -1338,13 +1392,13 @@ impl Pairing {
                 })
             })
         {
-            return Progress::Requested(request);
+            return Ok(Progress::Requested(request));
         }
-        if now >= self.expires {
+        Ok(if now >= self.expires {
             Progress::Expired
         } else {
             Progress::Waiting
-        }
+        })
     }
 
     /// Authorize the phone that asked, with `command`, remove the one-time
