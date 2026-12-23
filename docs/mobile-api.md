@@ -315,7 +315,7 @@ The error `message` is written for the person and can be shown as is. The
 | `not_allowed` | The daemon refused the action. |
 | `unavailable` | The daemon couldn't do it now; it may work later. |
 | `internal` | Something failed on the computer. |
-| `outcome_unknown` | The computer may or may not have done it. Read the state again instead of repeating the request. `request.answer` and the [Starting work](#starting-work) changes report it; those can be repeated as they were. |
+| `outcome_unknown` | The computer may or may not have done it. Read the state again instead of repeating the request. Changes to a watched conversation, `request.answer` and the [Starting work](#starting-work) changes report it; those can be repeated as they were. |
 | `start_failed` | `history.resume` had its agent accepted, but it couldn't start, for the reason in the message. The same `idempotency_key` answers this again, so start again with a new one. |
 
 An `error` without an `id` answers a line that couldn't be read as a request.
@@ -385,9 +385,12 @@ Several conversations can be watched at once.
 A watched conversation counts as being looked at, so the computer keeps its
 history current; unwatch it when the app goes to the background.
 
-A request that a watch was still carrying out when the watch ended, such as
-when it was unwatched or watched again, is answered with `unavailable`: the
-computer may or may not have acted on it.
+A change that the computer was still making when its watch ended, such as when
+the conversation was unwatched or watched again, is answered with
+`outcome_unknown`: it may still be made. So is one the provider took and never
+confirmed. A request the watch hadn't passed on yet is `unavailable`, and
+nothing came of it. Computers from before this answer `unavailable` to all of
+them.
 
 `conversation.answer` takes one of the request's `actions` by `id`, and for
 each field the person filled, `{"field":"…","values":["…"]}`. A field left out

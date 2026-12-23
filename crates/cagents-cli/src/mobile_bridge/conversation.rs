@@ -335,6 +335,9 @@ enum Pending {
     Chat {
         id: u64,
         attached: Option<Attached>,
+        /// Whether it changes something, so that losing its answer leaves
+        /// open whether it did.
+        changes: bool,
     },
     Detail {
         id: u64,
@@ -590,7 +593,8 @@ impl Connection {
     }
 
     /// Answer every phone request the watch is ending without finishing:
-    /// those sent to the daemon and those still waiting behind the end.
+    /// those sent to the daemon and those still waiting behind the end. Only
+    /// a change the daemon was given may have been made.
     fn abandon(&mut self, end: &End) {
         let message = match end {
             End::Phone => "The chat stopped being followed before the computer answered.",
@@ -600,8 +604,17 @@ impl Connection {
             }
         };
         let pending = std::mem::take(&mut self.pending);
-        let requests = pending
+        let (given, pending): (Vec<_>, Vec<_>) = pending
             .into_values()
+            .partition(|pending| matches!(pending, Pending::Chat { changes: true, .. }));
+        // The daemon has these, and may still carry them out.
+        for pending in given {
+            if let Pending::Chat { id, .. } = pending {
+                self.outbox.error(Some(id), outcome_unknown());
+            }
+        }
+        let requests = pending
+            .into_iter()
             .filter_map(|pending| match pending {
                 Pending::Chat { id, .. }
                 | Pending::ReadCheckpoint { id }
@@ -686,16 +699,24 @@ impl Connection {
                 return Ok(());
             }
         };
+        let changes = !matches!(command, chat::Command::LoadEarlier);
         match self.request(ClientRequest::ChatCommand {
             chat_id: self.chat_id,
             command,
         }) {
             Ok(request_id) => {
-                self.pending
-                    .insert(request_id, Pending::Chat { id, attached });
+                self.pending.insert(
+                    request_id,
+                    Pending::Chat {
+                        id,
+                        attached,
+                        changes,
+                    },
+                );
                 Ok(())
             }
             Err(error) => {
+                // The daemon never reads a frame that wasn't written whole.
                 self.outbox.error(Some(id), unavailable(&error));
                 Err(End::Daemon(lost(&error)))
             }
@@ -945,8 +966,14 @@ impl Connection {
                     if let Some(notice) = notice {
                         match self.request(ClientRequest::AcknowledgeNotification { id: notice }) {
                             Ok(request) => {
-                                self.pending
-                                    .insert(request, Pending::Chat { id, attached: None });
+                                self.pending.insert(
+                                    request,
+                                    Pending::Chat {
+                                        id,
+                                        attached: None,
+                                        changes: false,
+                                    },
+                                );
                             }
                             Err(error) => {
                                 self.outbox.error(Some(id), unavailable(&error));
@@ -963,7 +990,7 @@ impl Connection {
                     internal("The background service answered a read unexpectedly."),
                 ),
             },
-            Some(Pending::Chat { id, attached }) => match envelope.message {
+            Some(Pending::Chat { id, attached, .. }) => match envelope.message {
                 ServerMessage::Response { .. } => self.outbox.ok(id),
                 ServerMessage::Error(error) => {
                     // Staged again before the phone hears, so it can drop
@@ -977,7 +1004,7 @@ impl Connection {
                     {
                         attached.files.refused();
                     }
-                    self.outbox.error(Some(id), refused(&error));
+                    self.outbox.error(Some(id), not_done(&error));
                 }
                 _ => self.outbox.error(
                     Some(id),
@@ -1372,6 +1399,28 @@ pub fn refused(error: &ProtocolError) -> api::Error {
         | ProtocolErrorCode::StoreBusy => api::ErrorCode::Unavailable,
     };
     api_error(code, &error.message)
+}
+
+/// How a chat command the daemon didn't carry out reads on the phone: the
+/// provider may still have taken one it never confirmed, which read as a
+/// refusal would be asked for twice.
+fn not_done(error: &ProtocolError) -> api::Error {
+    let unknown = error.code == ProtocolErrorCode::TerminalUnavailable
+        && (error.message == chat::failure::COMMAND_UNACKNOWLEDGED
+            || chat::failure::DeliveryOutcome::parse(&error.message)
+                .is_some_and(|outcome| outcome.unknown));
+    if unknown {
+        outcome_unknown()
+    } else {
+        refused(error)
+    }
+}
+
+fn outcome_unknown() -> api::Error {
+    api_error(
+        api::ErrorCode::OutcomeUnknown,
+        "The computer didn't confirm it, so it may have gone through. Check the chat before trying again.",
+    )
 }
 
 fn unavailable(error: &dyn std::fmt::Display) -> api::Error {

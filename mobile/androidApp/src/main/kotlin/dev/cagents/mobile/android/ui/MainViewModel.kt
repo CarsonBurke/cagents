@@ -38,6 +38,7 @@ import dev.cagents.mobile.client.StartMemory
 import dev.cagents.mobile.client.Started
 import dev.cagents.mobile.client.StepProblem
 import dev.cagents.mobile.client.WorkStarter
+import dev.cagents.mobile.client.mayHaveBeenDone
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.answerFailure
 import dev.cagents.mobile.client.computerName
@@ -248,11 +249,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (notices.isEmpty()) return
         viewModelScope.launch {
             val acknowledging = Semaphore(ACKNOWLEDGING_AT_ONCE)
+            // Those the computer may have cleared are gone from its list once it is back, or still there to clear.
+            var unsure = 0
             val failures = notices
-                .map { notice -> async { acknowledging.withPermit { failureOf { controller.acknowledge(notice) } } } }
+                .map { notice ->
+                    async {
+                        acknowledging.withPermit {
+                            failureOf({ e -> if (mayHaveBeenDone(e)) "".also { unsure++ } else explain(e) }) { controller.acknowledge(notice) }
+                        }
+                    }
+                }
                 .awaitAll()
-                .filterNotNull()
-            if (failures.isEmpty()) return@launch
+                .mapNotNull { it?.ifEmpty { null } }
+            if (failures.isEmpty()) {
+                if (unsure > 0) _messages.send("The answer was lost. What wasn’t cleared shows here once the computer is back.")
+                return@launch
+            }
             val why = failures.first()
             _messages.send(if (notices.size == 1) why else "Couldn't clear ${failures.size} of ${notices.size}. $why")
         }
@@ -531,9 +543,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Why a step with a branch wasn't taken, or may not have been, for the person. */
     internal fun stepFailure(step: WorkStep, e: Exception): StepProblem {
-        val lost = e is ConnectionLost && !e.unsent || e is RequestFailed && e.code == ErrorCode.OutcomeUnknown
-        val unheard = e is ConnectionLost && !e.unsent
-        return StepProblem(step, if (unheard) "The answer was lost, so it may have been done." else explain(e), lost)
+        val lost = mayHaveBeenDone(e)
+        return StepProblem(step, if (lost && e is ConnectionLost) "The answer was lost, so it may have been done." else explain(e), lost)
     }
 
     private val workPrefs = app.getSharedPreferences("work", android.content.Context.MODE_PRIVATE)
@@ -584,8 +595,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Why a message is still a draft: one the connection was lost under may have arrived. */
     private fun explainUnsent(e: Exception): String =
-        if (e is ConnectionLost && !e.unsent) {
-            "The connection was lost before the computer answered. Your message may have arrived: check the conversation before sending it again."
+        if (mayHaveBeenDone(e)) {
+            "Your message may have been sent: the computer didn’t confirm it. Check the chat before sending it again."
         } else {
             explain(e)
         }
@@ -596,14 +607,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun readDetail(request: Call.ReadDetail) = controller.readDetail(request)
 
 
-    fun interrupt(session: String) = act { controller.interrupt(session) }
+    fun interrupt(session: String) = change { controller.interrupt(session) }
 
-    fun removeQueued(session: String, id: String) = act { controller.removeQueued(session, id) }
-    fun sendQueuedNow(session: String) = act { controller.sendQueuedNow(session) }
-    fun setModel(session: String, model: String, reasoning: String?) = act { controller.setModel(session, model, reasoning) }
-    fun setPermissionMode(session: String, mode: String) = act { controller.setPermissionMode(session, mode) }
-    fun setFastMode(session: String, enabled: Boolean) = act { controller.setFastMode(session, enabled) }
-    fun compact(session: String) = act { controller.compact(session) }
+    fun removeQueued(session: String, id: String) = change { controller.removeQueued(session, id) }
+    fun sendQueuedNow(session: String) = change { controller.sendQueuedNow(session) }
+    fun setModel(session: String, model: String, reasoning: String?) = change { controller.setModel(session, model, reasoning) }
+    fun setPermissionMode(session: String, mode: String) = change { controller.setPermissionMode(session, mode) }
+    fun setFastMode(session: String, enabled: Boolean) = change { controller.setFastMode(session, enabled) }
+    fun compact(session: String) = change { controller.compact(session) }
+
+    /** Changes a watched conversation, which shows how it stands as soon as the computer is back. */
+    private fun change(block: suspend () -> Unit) = act(explain = ::explainChange, block = block)
 
     fun loadEarlier(session: String) = act { controller.loadEarlier(session) }
 
@@ -866,7 +880,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun goOnFailure(e: Exception): String =
-        if (mayHaveStarted(e)) "The answer was lost, so it may have started. Try again to find out; it won't start twice." else explain(e)
+        if (mayHaveBeenDone(e)) "The answer was lost, so it may have started. Try again to find out; it won't start twice." else explain(e)
 
     private fun computer(): String = settings.value.let { computerName(it.name, remote.value.welcome?.host, it.host) }
 
@@ -908,6 +922,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         throw e
     } catch (e: Exception) {
         explain(e)
+    }
+
+    /** Why a change wasn't made, or may have been. */
+    private fun explainChange(e: Exception): String = when {
+        mayHaveBeenDone(e) && e is ConnectionLost ->
+            "The answer was lost, so it may have been done. The chat shows how it stands once the computer is back."
+        else -> explain(e)
     }
 
     private fun explain(e: Exception): String = when {

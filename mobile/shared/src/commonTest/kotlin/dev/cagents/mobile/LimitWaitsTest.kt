@@ -28,11 +28,12 @@ import kotlin.time.Duration.Companion.minutes
 class LimitWaitsTest {
     private var now: LimitWait? = LimitWait(LimitWaitState.Ended)
     private var reads = 0
+    private var offline = false
     private val decided = mutableListOf<Pair<LimitWaitChange, CompletableDeferred<LimitWait?>>>()
 
     private fun TestScope.waits() = LimitWaits(
         backgroundScope,
-        ask = { now.also { reads++ } },
+        ask = { if (offline) throw ConnectionLost("offline", unsent = true) else now.also { reads++ } },
         decide = { change -> CompletableDeferred<LimitWait?>().also { decided += change to it }.await() },
         time = testTimeSource,
     )
@@ -82,7 +83,7 @@ class LimitWaitsTest {
             runCurrent()
             decided.single().second.completeExceptionally(lost)
             runCurrent()
-            assertTrue(waits.state.value.unsure)
+            assertEquals(LimitWaitChange.Start, waits.state.value.unsure)
             assertNull(waits.state.value.changing)
             assertEquals(before + 1, reads, "it looks at what became of it")
             assertEquals(1, decided.size)
@@ -91,23 +92,69 @@ class LimitWaitsTest {
             now = null
             waits.read()
             runCurrent()
-            assertFalse(waits.state.value.unsure)
+            assertNull(waits.state.value.unsure)
             assertNull(waits.state.value.wait)
         }
+    }
+
+    /** Lost on the way back, a change was made as well as not: only looking again tells. */
+    @Test
+    fun aLostChangeIsUnknownUntilTheComputerSaysHowItStands() = runTest {
+        val waits = waits()
+        now = LimitWait(LimitWaitState.Waiting)
+        waits.read()
+        runCurrent()
+        waits.change(LimitWaitChange.Stop)
+        runCurrent()
+        // The computer took it, and the connection went with its answer.
+        now = LimitWait(LimitWaitState.Ended)
+        offline = true
+        decided.single().second.completeExceptionally(ConnectionLost("gone"))
+        runCurrent()
+        assertEquals(LimitWaitChange.Stop, waits.state.value.unsure)
+        assertNull(waits.state.value.refused, "it wasn't refused")
+        assertEquals(LimitWaitState.Waiting, waits.state.value.wait?.state)
+
+        offline = false
+        waits.read()
+        runCurrent()
+        assertNull(waits.state.value.unsure)
+        assertEquals(LimitWaitState.Ended, waits.state.value.wait?.state)
+        assertEquals(1, decided.size, "nor is it asked for again")
+    }
+
+    @Test
+    fun beingOfflineIsNoLongerSaidOnceTheComputerAnswers() = runTest {
+        val waits = waits()
+        waits.read()
+        runCurrent()
+        offline = true
+        waits.change(LimitWaitChange.Again)
+        runCurrent()
+        decided.single().second.completeExceptionally(ConnectionLost("offline", unsent = true))
+        runCurrent()
+        assertIs<ConnectionLost>(waits.state.value.refused)
+        assertNull(waits.state.value.unsure)
+        offline = false
+        waits.read()
+        runCurrent()
+        assertNull(waits.state.value.refused)
     }
 
     @Test
     fun aRefusalOrAnUnsentStartWasNotCarriedOut() = runTest {
         for (failure in listOf(ConnectionLost("offline", unsent = true), RequestFailed(RemoteError(ErrorCode.Unavailable, "Not now.")))) {
             decided.clear()
+            offline = false
             val waits = waits()
             waits.read()
             runCurrent()
             waits.change(LimitWaitChange.Start)
             runCurrent()
+            offline = failure is ConnectionLost
             decided.single().second.completeExceptionally(failure)
             runCurrent()
-            assertFalse(waits.state.value.unsure)
+            assertNull(waits.state.value.unsure)
             assertIs<Exception>(waits.state.value.refused)
             assertEquals(now, waits.state.value.wait)
         }
