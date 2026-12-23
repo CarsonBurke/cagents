@@ -271,8 +271,8 @@ MD
 # Decisions the phone's sheet reads differently, beside live's one approval
 # and one question: a long command with a session grant, a patch, a chat
 # holding several requests at once (a multi-select question, a form of two
-# questions and an approval), as Claude asks parallel tool calls, and a
-# command with flags that widen what it does.
+# questions and an approval), as Claude asks parallel tool calls, a command
+# with flags that widen what it does, and a script longer than the sheet.
 cmd_decisions() {
     cat >"$frames" <<'JSON'
 {"type":"assistant","uuid":"m-long-@TURN@-a","message":{"id":"m-long-@TURN@-a","role":"assistant","content":[{"type":"text","text":"The webhook signatures fail because the test keys rotated. I'll replay last night's failed deliveries against staging with the new secret."}]}}
@@ -305,6 +305,26 @@ JSON
 {"_sleep":3600}
 JSON
     chat billing-service "Stripe webhooks" "Soak-test the staging billing API"
+
+    # A script too long for the sheet, whose last line is the one to notice.
+    python3 - >"$frames" <<'PY'
+import json
+steps = "\n".join(f"copy_table invoices_2026_{month:02d} archive_2026_{month:02d}" for month in range(1, 13))
+command = f"""set -euo pipefail
+copy_table() {{
+    psql "$STAGING" -c "CREATE TABLE IF NOT EXISTS $2 (LIKE $1 INCLUDING ALL)"
+    psql "$STAGING" -c "INSERT INTO $2 SELECT * FROM $1 ON CONFLICT DO NOTHING"
+}}
+{steps}
+psql "$STAGING" -c "ANALYZE"
+psql "$STAGING" -c "SELECT count(*) FROM archive_2026_12"
+psql "$STAGING" -c "DROP TABLE invoices_2026_01"
+"""
+print(json.dumps({"type": "assistant", "uuid": "m-script-@TURN@-a", "message": {"id": "m-script-@TURN@-a", "role": "assistant", "content": [{"type": "text", "text": "I'll copy each month of invoices to its archive table on staging."}]}}))
+print(json.dumps({"type": "control_request", "request_id": "m-script-@TURN@", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "m-script-tool-@TURN@", "input": {"command": command, "description": "Archive the 2026 invoices on staging"}}}))
+print(json.dumps({"_sleep": 3600}))
+PY
+    chat billing-service "Invoice archive" "Archive last year's invoices on staging"
     rm -f -- "$frames"
 }
 

@@ -765,6 +765,41 @@ data class PendingRequest(
     val fields: List<RequestField> = emptyList(),
     /** There is no implicit default: an approval is given only by choosing one. */
     val actions: List<Choice> = emptyList(),
+    /** What an approval asks, taken apart; null from a computer that sends only [description]. */
+    val parts: RequestParts? = null,
+)
+
+/**
+ * What an approval asks, in parts to lay out. Every string is plain text. The
+ * patch is only in the request's description, as its fenced block.
+ */
+@Serializable
+data class RequestParts(
+    /** Who asks and what for, as `Codex wants to run a command`. */
+    val heading: String = "",
+    /** Why, in the agent's own words. */
+    val reason: String = "",
+    /** The command to run, or a tool's input, exactly as asked. */
+    val literal: String = "",
+    /** The path of each file it would change. */
+    val files: List<String> = emptyList(),
+    /** What else would happen that the command or the patch doesn't show, a sentence each. */
+    val notes: List<String> = emptyList(),
+    val details: List<RequestDetail> = emptyList(),
+    /** What of the request can't be shown, as a sentence. */
+    val unshown: String = "",
+    /** The action that allows the least, and the only one that may be the main answer. */
+    val main: String? = null,
+    /** The action that refuses this request and nothing more. */
+    val refuses: String? = null,
+)
+
+/** A fact about a request, with the name that sets it apart. */
+@Serializable
+data class RequestDetail(
+    val label: String,
+    /** One value to a line. */
+    val value: String,
 )
 
 @Serializable(with = RequestKind.Serializer::class)

@@ -7,13 +7,16 @@ import dev.cagents.mobile.client.Stake
 import dev.cagents.mobile.client.buttonRows
 import dev.cagents.mobile.client.choose
 import dev.cagents.mobile.client.initialAnswers
+import dev.cagents.mobile.client.saysMore
 import dev.cagents.mobile.client.stake
 import dev.cagents.mobile.client.type
 import dev.cagents.mobile.protocol.Choice
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.PendingRequest
+import dev.cagents.mobile.protocol.RequestDetail
 import dev.cagents.mobile.protocol.RequestField
 import dev.cagents.mobile.protocol.RequestKind
+import dev.cagents.mobile.protocol.RequestParts
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -319,5 +322,119 @@ class DecisionTest {
         val answers = initialAnswers(request)
         assertEquals(listOf("Newest"), answers[single.id]!!.chosen)
         assertEquals("free", answers[many.id]!!.typed)
+    }
+
+    // What the bridge sends for a Codex command approval, in parts.
+    private val codexParts = PendingRequest(
+        id = "c3",
+        kind = RequestKind.Approval,
+        title = "Child agent · Command approval",
+        description = "First line.\nSecond line.\nmake\nWorking directory: /fake\nWorking directory: /srv/app",
+        actions = listOf(
+            choice("decision-0", "Allow once"),
+            choice("decision-1", "Allow and remember make", "Remembers commands starting with: make"),
+            choice("decision-2", "Deny and remember crates.io", "Deny and remember crates.io."),
+            choice("decision-3", "Deny"),
+        ),
+        parts = RequestParts(
+            heading = "A Codex subagent wants to run a command",
+            reason = "First line.\nSecond line. [Read more](https://example.test)",
+            literal = "make\nWorking directory: /fake",
+            notes = listOf("This runs outside the sandbox."),
+            details = listOf(RequestDetail("Folder", "/srv/app"), RequestDetail("Network access", "crates.io")),
+            main = "decision-0",
+            refuses = "decision-3",
+        ),
+    )
+
+    @Test
+    fun partsAreShownAsSentRatherThanReadBackOutOfTheDescription() {
+        val decision = Decision(codexParts, directory = "/elsewhere")
+        assertEquals("A Codex subagent wants to run a command", decision.headline)
+        assertFalse(decision.fromChildAgent, "the headline says so itself")
+        assertEquals(codexParts.parts!!.reason, decision.prose)
+        assertFalse(decision.proseIsMarkdown)
+        assertEquals("make\nWorking directory: /fake", decision.literal?.text)
+        assertTrue(decision.literal!!.isCommand)
+        assertNull(decision.patch)
+        assertEquals(codexParts.parts!!.details, decision.details)
+        assertEquals(codexParts.parts!!.notes, decision.notes)
+        assertNull(decision.workingDirectory, "the folder is one of the details")
+    }
+
+    @Test
+    fun thePlainRefusalComesBesideTheNarrowestYesAndALineOnlyWhereItSaysMore() {
+        val decision = Decision(codexParts)
+        assertEquals("decision-0", decision.primary?.id)
+        assertEquals(listOf("decision-3", "decision-1", "decision-2"), decision.others.map { it.id })
+        assertEquals(listOf("decision-1"), decision.described.map { it.id })
+        assertTrue(decision.recommendsPrimary)
+        assertTrue(decision.readFirst)
+    }
+
+    @Test
+    fun aLineIsLeftOutOnlyWhereItsButtonSaysTheSame() {
+        assertFalse(choice("a", "Allow once", "Allow this time").saysMore)
+        assertFalse(choice("a", "Always allow", "Remembered after this request").saysMore)
+        assertTrue(choice("a", "Proceed", "Allow this time").saysMore)
+        assertTrue(choice("a", "Allow once", "Remembered after this request").saysMore)
+        assertFalse(choice("a", "Allow once").saysMore)
+    }
+
+    @Test
+    fun nothingIsRecommendedThatTheComputerDoesNotVouchForOrThatIsNotAllShown() {
+        val parts = codexParts.parts!!
+        val noMain = Decision(codexParts.copy(parts = parts.copy(main = null)))
+        assertNull(noMain.primary)
+        assertFalse(noMain.recommendsPrimary)
+        assertEquals(4, noMain.others.size, "every answer is still offered")
+        assertFalse(Decision(codexParts.copy(parts = parts.copy(unshown = "Codex sent more."))).recommendsPrimary)
+        // An older computer doesn't say whether its text is all of the request.
+        val older = Decision(codexParts.copy(parts = null))
+        assertEquals("decision-0", older.primary?.id)
+        assertFalse(older.recommendsPrimary)
+    }
+
+    @Test
+    fun aPatchIsReadFromTheDescriptionAndIsSaidToBeUnseenWithoutOne() {
+        val edit = PendingRequest(
+            id = "e1",
+            kind = RequestKind.Approval,
+            title = "Claude: Edit",
+            description = "Fix it\nsrc/a.rs\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```",
+            actions = listOf(choice("allow", "Allow once"), choice("deny", "Deny")),
+            parts = RequestParts(heading = "Claude wants to edit a file", reason = "Fix it", files = listOf("src/a.rs"), main = "allow", refuses = "deny"),
+        )
+        val decision = Decision(edit, directory = "/srv")
+        assertNull(decision.literal)
+        assertTrue(decision.patch!!.isDiff)
+        assertEquals("Fix it", decision.prose)
+        assertNull(decision.workingDirectory)
+        assertTrue(decision.recommendsPrimary)
+        val unseen = Decision(edit.copy(description = "Fix it\nsrc/a.rs"))
+        assertTrue(unseen.unshown.isNotEmpty())
+        assertFalse(unseen.recommendsPrimary)
+    }
+
+    @Test
+    fun aPlanThatWouldGoBackToNeverAskingIsNotRecommended() {
+        val plan = PendingRequest(
+            id = "p2",
+            kind = RequestKind.Approval,
+            title = "Plan",
+            description = "## Plan",
+            actions = listOf(
+                choice("approve:bypassPermissions", "Approve and bypass permissions", "Goes back to the setting from before the plan."),
+                choice("approve:acceptEdits", "Approve and accept edits automatically"),
+                choice("deny", "Keep planning"),
+            ),
+            parts = RequestParts(refuses = "deny"),
+        )
+        val decision = Decision(plan)
+        assertNull(decision.primary)
+        assertFalse(decision.recommendsPrimary)
+        assertEquals(listOf("deny", "approve:bypassPermissions", "approve:acceptEdits"), decision.others.map { it.id })
+        assertTrue(decision.proseIsMarkdown)
+        assertTrue(Decision(plan.copy(parts = RequestParts(main = "approve:acceptEdits", refuses = "deny"))).recommendsPrimary)
     }
 }

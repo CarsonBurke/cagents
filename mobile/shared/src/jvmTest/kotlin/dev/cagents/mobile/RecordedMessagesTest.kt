@@ -1,5 +1,6 @@
 package dev.cagents.mobile
 
+import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.AgentOwner
 import dev.cagents.mobile.protocol.Allowance
@@ -732,11 +733,19 @@ class RecordedMessagesTest {
     }
 }
 
-private val LenientJson = Json { ignoreUnknownKeys = true }
+private val LenientJson = Json { ignoreUnknownKeys = true 
+    @Test
+    fun aCommandApprovalInPartsKeepsItsReasonAndItsCommandApart() {
+        val request = event<Event.Conversation>("event conversation approval command parts").update.state.requests.single()
+        val decision = Decision(request)
+        assertEquals("Record where the build runs.\nIt has to be written by hand.", decision.prose)
+        assertEquals("printf 'Working directory: /tmp\\n' > NOTES.md\nWorking directory: /fake", decision.literal?.text)
+        assertEquals(listOf("Folder" to "/srv/app"), decision.details.map { it.label to it.value })
+        assertEquals("decision-0", decision.primary?.id)
 
-/** The welcome as the app read it before `features`. */
-@Serializable
-private data class InstalledWelcome(
-    val api: Int,
-    @SerialName("conversation_details") val conversationDetails: Boolean = false,
-)
+        val edit = Decision(event<Event.Conversation>("event conversation approval parts").update.state.requests.single())
+        assertEquals(listOf("src/__init__.py"), edit.files)
+        assertTrue(edit.patch!!.text.endsWith("+new"))
+        assertFalse(edit.recommendsPrimary, "part of it isn't shown")
+    }
+}

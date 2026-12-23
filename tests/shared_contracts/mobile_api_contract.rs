@@ -1020,6 +1020,56 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             }))),
         ),
         (
+            "event conversation approval command parts",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    requests: vec![PendingRequest {
+                        id: "r4".into(),
+                        kind: RequestKind::Approval,
+                        title: "Command approval".into(),
+                        description: "Record where the build runs.\nIt has to be written by hand.\n\
+                                      printf 'Working directory: /tmp\\n' > NOTES.md\n\
+                                      Working directory: /fake\nWorking directory: /srv/app"
+                            .into(),
+                        fields: Vec::new(),
+                        actions: vec![
+                            Choice {
+                                label: "Allow once".into(),
+                                ..choice("decision-0")
+                            },
+                            Choice {
+                                label: "Deny".into(),
+                                ..choice("decision-1")
+                            },
+                        ],
+                        parts: Some(RequestParts {
+                            heading: "Codex wants to run a command".into(),
+                            reason: "Record where the build runs.\nIt has to be written by hand."
+                                .into(),
+                            literal: "printf 'Working directory: /tmp\\n' > NOTES.md\n\
+                                      Working directory: /fake"
+                                .into(),
+                            details: vec![RequestDetail {
+                                label: "Folder".into(),
+                                value: "/srv/app".into(),
+                            }],
+                            main: Some("decision-0".into()),
+                            refuses: Some("decision-1".into()),
+                            ..RequestParts::default()
+                        }),
+                    }],
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+            }))),
+        ),
+        (
             "event conversation approval parts",
             event(Event::Conversation(Box::new(ConversationUpdate {
                 catalog: None,
@@ -1053,7 +1103,9 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                             },
                         ],
                         parts: Some(RequestParts {
+                            heading: "Codex wants to edit a file".into(),
                             reason: "Name the package".into(),
+                            literal: String::new(),
                             files: vec!["src/__init__.py".into()],
                             notes: vec!["This replaces the whole file.".into()],
                             details: vec![RequestDetail {

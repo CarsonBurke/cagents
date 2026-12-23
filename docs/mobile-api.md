@@ -717,13 +717,15 @@ update it sent.
 Each request has a `kind` (`approval`, `question` or `consent`), a `title` and
 `description`, its `fields` and its `actions`.
 
-An approval's `description` says all it asks in one text, with the command or
-the patch as a fenced block. A computer that can tell the rest of it apart also
+An approval's `description` says all it asks in one text, with the patch as a
+fenced block. A computer that can tell the rest of it apart also
 sends `parts`, each plain text:
 
 | Field | Meaning |
 | --- | --- |
+| `heading` | Who asks and what for, as `Codex wants to run a command`. |
 | `reason` | Why, in the agent's own words. |
+| `literal` | The command to run, or a tool's input, exactly as asked. |
 | `files` | The path of each file it would change, in the patch's order. |
 | `notes` | What else would happen that the command or the patch doesn't show, a sentence each. |
 | `details` | Facts with a `label` and a `value` of one line or more, such as where a command runs. |

@@ -2,6 +2,7 @@ package dev.cagents.mobile.android.ui
 
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.clickable
@@ -61,11 +64,13 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.ui.Alignment
@@ -114,6 +119,8 @@ import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.PendingRequest
 import dev.cagents.mobile.protocol.RequestField
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlin.math.ceil
 import kotlin.time.Duration.Companion.milliseconds
 
 /** How long a decision waits before taking a tap, so one meant for what was there before can't answer it. */
@@ -153,6 +160,16 @@ class DecisionSheetState internal constructor(selected: String?) {
 
     /** The action being sent for a request, while it is on its way. */
     private val sending = mutableStateMapOf<String, String>()
+
+    /** Each request whose end was in view, as it was then. */
+    private val read = mutableStateMapOf<String, PendingRequest>()
+
+    /**
+     * Whether the end of [request] has been in view, with none of it held
+     * back. One that has changed since starts over.
+     */
+    internal fun readToEnd(request: PendingRequest): Boolean = read[request.id] == request
+    internal fun noteEnd(request: PendingRequest) { read[request.id] = request }
 
     internal fun answersFor(request: PendingRequest): Answers = answers[request.id] ?: initialAnswers(request)
     internal fun setAnswers(request: String, value: Answers) { answers[request] = value }
@@ -210,7 +227,7 @@ class DecisionSheetState internal constructor(selected: String?) {
     /** Forgets what was answered of requests no longer pending. */
     internal fun keepOnly(requests: List<PendingRequest>) {
         val ids = requests.mapTo(HashSet()) { it.id }
-        listOf(answers, notes, noting, sending).forEach { map -> map.keys.retainAll(ids) }
+        listOf(answers, notes, noting, sending, read).forEach { map -> map.keys.retainAll(ids) }
     }
 }
 
@@ -522,25 +539,37 @@ private fun DecisionPanel(
             if (expanded) state.expandedFor = next.id
         }
     }
-    val lines = remember(decision) { decision.material?.text?.lines().orEmpty() }
-    val scroll = rememberScrollState()
+    val literal = remember(decision) { decision.literal?.text?.lines().orEmpty() }
+    val patch = remember(decision) { decision.patch?.text?.lines().orEmpty() }
+    // The lines the sheet leaves to the whole request.
+    val held = maxOf(literal.size + patch.size - INLINE_LINES, 0)
+    // Another request, or this one changed, is read from its start, and
+    // nothing measured of the last one counts for it.
+    val scroll = rememberSaveable(request, saver = ScrollState.Saver) { ScrollState(0) }
     val fit = room?.fit
     // Whether the sheet holds back any of the request, which the whole request shows.
-    val clipped = room != null && (scroll.maxValue > 0 || lines.size > INLINE_LINES)
+    val clipped = room != null && (scroll.maxValue > 0 || held > 0)
+    if (room != null && held == 0) {
+        LaunchedEffect(request, scroll) {
+            snapshotFlow { atEnd(scroll.value, scroll.maxValue) }.first { it }
+            state.noteEnd(request)
+        }
+    }
     val onExpand = { state.expandedFor = request.id }
     val inline: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Spacer(Modifier.size(0.dp))
             Lead(decision)
-            decision.material?.let { material ->
-                MaterialBlock(material, lines.take(INLINE_LINES))
-                if (lines.size > INLINE_LINES) {
-                    TextButton(onClick = onExpand, modifier = Modifier.heightIn(min = 48.dp)) {
-                        Text("Show all ${lines.size} lines")
-                    }
+            decision.literal?.let { MaterialBlock(it, literal.take(INLINE_LINES)) }
+            NotesAndFiles(decision)
+            val left = INLINE_LINES - literal.size
+            decision.patch?.takeIf { left > 0 }?.let { MaterialBlock(it, patch.take(left)) }
+            if (held > 0) {
+                TextButton(onClick = onExpand, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Show all ${literal.size + patch.size} lines")
                 }
             }
-            decision.workingDirectory?.let { WorkingDirectory(it, decision.directoryIsSessions) }
+            Facts(decision)
             Fields(decision, answers, features, live, state, request, send)
             Spacer(Modifier.size(0.dp))
         }
@@ -553,16 +582,23 @@ private fun DecisionPanel(
     val actions: @Composable (Modifier) -> Unit = { modifier ->
         // Scrolling only in what's left when even the answers don't fit.
         Column(modifier.verticalScroll(rememberScrollState())) {
-            Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop, compact = fit == Fit.Beside, short = fit != null && fit != Fit.Stacked)
+            Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop, read = !decision.readFirst || state.readToEnd(request), compact = fit == Fit.Beside, short = fit != null && fit != Fit.Stacked)
         }
     }
 
     if (room == null) {
         Column(Modifier.padding(top = 12.dp)) {
             header({ state.expandedFor = null })
-            WholeRequest(decision, lines, Modifier.weight(1f, fill = false)) {
+            val list = rememberSaveable(request, saver = LazyListState.Saver) { LazyListState() }
+            LaunchedEffect(request, list) {
+                snapshotFlow { list.layoutInfo.visibleItemsInfo.isNotEmpty() && !list.canScrollForward }.first { it }
+                state.noteEnd(request)
+            }
+            WholeRequest(decision, literal, patch, list, Modifier.weight(1f, fill = false)) {
                 Fields(decision, answers, features, live, state, request, send)
             }
+            val more by remember(list) { derivedStateOf { list.canScrollForward } }
+            if (decision.readFirst) BelowLine(if (more) "Scroll to read the rest." else "")
             HorizontalDivider(Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             actions(Modifier)
         }
@@ -573,9 +609,12 @@ private fun DecisionPanel(
     if (fit == Fit.Beside && !noting) {
         Row(Modifier.heightIn(max = room.limit).padding(top = 12.dp)) {
             // Read through in turn: the whole request, then its answers.
-            Column(Modifier.weight(1f).semantics { isTraversalGroup = true }.verticalScroll(scroll)) {
-                header(null)
-                inline(Modifier)
+            Column(Modifier.weight(1f).semantics { isTraversalGroup = true }) {
+                Column(Modifier.weight(1f, fill = false).verticalScroll(scroll)) {
+                    header(null)
+                    inline(Modifier)
+                }
+                if (decision.readFirst) MoreBelow(scroll, held, decision.files.size)
             }
             VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             actions(Modifier.width(room.answersWidth).semantics { isTraversalGroup = true })
@@ -604,6 +643,7 @@ private fun DecisionPanel(
         },
         answers = {
             Column {
+                if (decision.readFirst && !noting) MoreBelow(scroll, held, decision.files.size)
                 HorizontalDivider(Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 actions(Modifier)
             }
@@ -673,29 +713,96 @@ internal fun answersRoom(most: Int, header: Int, keep: Int): Int =
 /** The least share of the sheet the answers have, however much the request keeps. */
 private const val ANSWERS_FLOOR = 0.3f
 
+/** Whether a scroll that has been laid out shows the end of what it holds. */
+internal fun atEnd(value: Int, most: Int): Boolean = most != Int.MAX_VALUE && value >= most
+
+/**
+ * How much of a request is still to be read: [below] lines beneath what
+ * shows, and [held] that only the whole request has.
+ */
+internal fun moreBelow(below: Int, held: Int, files: Int): String {
+    val lines = below + held
+    val count = if (lines < 20) "$lines" else "About ${(lines + 5) / 10 * 10}"
+    return when {
+        lines == 0 -> ""
+        held > 0 -> "$count more ${if (lines == 1) "line" else "lines"}. Show all of them to read the rest."
+        files > 1 -> "Scroll to see all $files files."
+        lines == 1 -> "One more line. Scroll to read it."
+        else -> "$count more lines. Scroll to read the rest."
+    }
+}
+
+/**
+ * The line beneath a request that says how much of it is still out of view,
+ * so that part of it is never taken for all of it. It keeps its place at the
+ * end, so reaching that moves nothing.
+ */
+@Composable
+private fun MoreBelow(scroll: ScrollState, held: Int, files: Int) {
+    val line = with(LocalDensity.current) {
+        val height = MaterialTheme.typography.bodyMedium.lineHeight
+        if (height.isSp) height.toPx() else 20.dp.toPx()
+    }
+    val overflows by remember(scroll) { derivedStateOf { scroll.maxValue in 1 until Int.MAX_VALUE } }
+    val says by remember(scroll, held, files, line) {
+        derivedStateOf {
+            val below = if (scroll.maxValue == Int.MAX_VALUE) 0 else scroll.maxValue - scroll.value
+            moreBelow(ceil(below / line).toInt(), held, files)
+        }
+    }
+    if (overflows || held > 0) BelowLine(says)
+}
+
+@Composable
+private fun BelowLine(says: String) {
+    Text(
+        says,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 6.dp),
+    )
+}
+
 /**
  * The whole request, filling the screen: a command or patch of any length
  * scrolls, laid out a stretch at a time as it comes into view.
  */
 @Composable
-private fun WholeRequest(decision: Decision, lines: List<String>, modifier: Modifier, fields: @Composable () -> Unit) {
-    val material = decision.material
-    val chunks = remember(lines) { lines.chunked(LINES_AT_A_TIME) }
+private fun WholeRequest(
+    decision: Decision,
+    literal: List<String>,
+    patch: List<String>,
+    list: LazyListState,
+    modifier: Modifier,
+    fields: @Composable () -> Unit,
+) {
+    val literalChunks = remember(literal) { literal.chunked(LINES_AT_A_TIME) }
+    val patchChunks = remember(patch) { patch.chunked(LINES_AT_A_TIME) }
     SelectionContainer(modifier) {
-        LazyColumn {
+        LazyColumn(state = list) {
             item {
                 Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Lead(decision)
                 }
             }
-            if (material != null) {
-                itemsIndexed(chunks) { index, chunk ->
-                    MaterialChunk(material, chunk, first = index == 0, last = index == chunks.lastIndex, Modifier.padding(horizontal = 20.dp))
+            decision.literal?.let { material ->
+                itemsIndexed(literalChunks) { index, chunk ->
+                    MaterialChunk(material, chunk, first = index == 0, last = index == literalChunks.lastIndex, Modifier.padding(horizontal = 20.dp))
+                }
+            }
+            if (decision.notes.isNotEmpty() || decision.files.isNotEmpty()) {
+                item {
+                    Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) { NotesAndFiles(decision) }
+                }
+            }
+            decision.patch?.let { material ->
+                itemsIndexed(patchChunks) { index, chunk ->
+                    MaterialChunk(material, chunk, first = index == 0, last = index == patchChunks.lastIndex, Modifier.padding(horizontal = 20.dp))
                 }
             }
             item {
                 Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    decision.workingDirectory?.let { WorkingDirectory(it, decision.directoryIsSessions) }
+                    Facts(decision)
                     fields()
                 }
             }
@@ -774,7 +881,12 @@ private fun Lead(decision: Decision) {
         ) {
             Box(Modifier.padding(horizontal = 4.dp, vertical = 8.dp)) { Prose(decision.prose) }
         }
-        else -> if (decision.prose.isNotBlank()) Prose(decision.prose)
+        else -> when {
+            decision.prose.isBlank() -> Unit
+            decision.proseIsMarkdown -> Prose(decision.prose)
+            // Plain, so nothing the agent wrote is drawn as anything else.
+            else -> SelectionContainer { Text(decision.prose, style = MaterialTheme.typography.bodyLarge) }
+        }
     }
     if (!decision.answerable) {
         Text(
@@ -782,6 +894,31 @@ private fun Lead(decision: Decision) {
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
+
+/** What a command or a patch doesn't show by itself: what else would happen, and which files it is for. */
+@Composable
+private fun NotesAndFiles(decision: Decision) {
+    decision.notes.forEach { Text(it, style = MaterialTheme.typography.bodyLarge) }
+    if (decision.files.isNotEmpty()) {
+        Fact(if (decision.files.size == 1) "File" else "${decision.files.size} files", decision.files.joinToString("\n"))
+    }
+}
+
+/** The request's named facts, such as the folder a command runs in. */
+@Composable
+private fun Facts(decision: Decision) {
+    decision.details.forEach { Fact(it.label, it.value) }
+    decision.workingDirectory?.let { WorkingDirectory(it, decision.directoryIsSessions) }
+}
+
+/** A fact beneath its name, which is set apart from it. */
+@Composable
+private fun Fact(label: String, value: String) {
+    Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        SelectionContainer { Text(value, style = MaterialTheme.typography.bodyMedium) }
     }
 }
 
@@ -1072,6 +1209,8 @@ private fun Actions(
     send: (Choice, List<FieldAnswer>, String) -> Unit,
     onReply: (() -> Unit)?,
     onStop: (() -> Unit)?,
+    /** Whether the request was read as far as recommending an answer takes. */
+    read: Boolean,
     compact: Boolean,
     short: Boolean,
 ) {
@@ -1101,6 +1240,9 @@ private fun Actions(
         }
         val primary = decision.primary
         val answered = decision.answers(answers)
+        if (decision.unshown.isNotEmpty()) {
+            Text(decision.unshown, style = MaterialTheme.typography.bodyMedium, color = LocalStatusColors.current.attention)
+        }
         when (decision.kind) {
             DecisionKind.Question -> {
                 // One question answered on tap needs no button, but what was
@@ -1142,11 +1284,17 @@ private fun Actions(
                 // What sends the person's words is the one to tap.
                 val keep = decision.refusals.firstOrNull().takeIf { revised }
                 (keep ?: primary)?.let { action ->
-                    PrimaryButton(action.label.ifBlank { action.id }, enabled = live, sending = sending == action.id) {
+                    PrimaryButton(
+                        action.label.ifBlank { action.id },
+                        enabled = live,
+                        sending = sending == action.id,
+                        // In the same place either way, so reading to the end moves nothing.
+                        recommended = keep != null || (read && decision.recommendsPrimary),
+                    ) {
                         send(action, answered, "")
                     }
                 }
-                val secondary = (if (keep != null) listOfNotNull(primary) else emptyList()) + decision.alternatives + (decision.refusals - setOfNotNull(keep))
+                val secondary = (if (keep != null) listOfNotNull(primary) else emptyList()) + (decision.others - setOfNotNull(keep))
                 buttonRows(secondary).forEach { row ->
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1215,10 +1363,16 @@ private fun Progress(visible: Boolean) {
 }
 
 @Composable
-private fun PrimaryButton(label: String, enabled: Boolean, sending: Boolean, onClick: () -> Unit) {
-    Button(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+private fun PrimaryButton(label: String, enabled: Boolean, sending: Boolean, recommended: Boolean = true, onClick: () -> Unit) {
+    val modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+    val content: @Composable RowScope.() -> Unit = {
         Progress(sending)
         ButtonLabel(label)
+    }
+    if (recommended) {
+        Button(onClick = onClick, enabled = enabled, modifier = modifier, content = content)
+    } else {
+        OutlinedButton(onClick = onClick, enabled = enabled, modifier = modifier, content = content)
     }
 }
 

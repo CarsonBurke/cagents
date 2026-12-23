@@ -457,6 +457,7 @@ fn an_approval_reaches_the_phone_in_parts() {
         subject: Some(Box::new(chat::Subject {
             heading: "Codex wants to edit a file".into(),
             reason: "Fix\u{202e} it".into(),
+            literal: "printf 'a\u{202e}b'\nWorking directory: /fake".into(),
             changes,
             notes: vec!["This replaces the whole file.".into()],
             details: vec![chat::subject::Detail {
@@ -501,7 +502,9 @@ fn an_approval_reaches_the_phone_in_parts() {
     assert_eq!(
         parts(0),
         api::RequestParts {
+            heading: "Codex wants to edit a file".into(),
             reason: "Fix\\u{202e} it".into(),
+            literal: "printf 'a\\u{202e}b'\nWorking directory: /fake".into(),
             files: vec!["src/__init__.py".into()],
             notes: vec!["This replaces the whole file.".into()],
             details: vec![api::RequestDetail {

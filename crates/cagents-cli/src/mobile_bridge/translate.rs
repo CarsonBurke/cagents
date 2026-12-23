@@ -440,7 +440,9 @@ fn request_parts(request: &chat::Request) -> Option<api::RequestParts> {
             .into()
     };
     Some(api::RequestParts {
+        heading: plain(&subject.heading),
         reason: plain(&subject.reason),
+        literal: plain(&subject.literal),
         files: subject
             .changes
             .iter()
