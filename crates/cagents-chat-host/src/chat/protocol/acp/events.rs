@@ -954,6 +954,7 @@ impl Acp {
                         path,
                         description: "Image".into(),
                         reference: None,
+                        steered: false,
                     },
                     at: None,
                 }));

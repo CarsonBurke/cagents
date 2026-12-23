@@ -6,12 +6,12 @@ use super::{
     ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, AUTOMATION_MERGES,
     AUTOMATION_STEWARD, AUTOMATION_TRIGGERS, BROWSER_AGENTS, CHANNEL_CHECKOUT, CHOICES_ONLY,
     COMPACTION_STATUS, CONVERSATION_ISSUES, CONVERSATION_PULL_REQUEST_FILES, CONVERSATION_TAKING,
-    ClientEnvelope, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, FILE_OPENS, HISTORY_EXTENTS,
-    IMAGE_REFUSAL, INTERNAL_CHANNELS, KEPT_SCHEDULES, MERGED_WORKTREE_NOTICES, NOT_RESUMED_NOTICES,
+    DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, FILE_OPENS, HISTORY_EXTENTS, IMAGE_REFUSAL,
+    IMAGE_STEERS, INTERNAL_CHANNELS, KEPT_SCHEDULES, MERGED_WORKTREE_NOTICES, NOT_RESUMED_NOTICES,
     OWNED_SCHEDULES, PATCH_LINE_ORIGIN, PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS,
     PLAN_TURN, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS,
     QUEUE_WITH_AGENT, READER_STEERS, READER_STOP_ATTRIBUTION, RESUMED_PANE_MOVES, SCHEDULES,
-    SEND_QUEUED_NOW, SIDE_QUESTIONS, ServerEnvelope, TERMINAL_COPY_ERRORS, TERMINAL_HOOKS,
+    SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_COPY_ERRORS, TERMINAL_HOOKS,
     TERMINAL_LINEAGE_PROTOCOL, TERMINAL_MINIMUM_CONTRAST, TERMINAL_SCHEDULED_RUNS,
     UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
     WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON,
@@ -140,6 +140,11 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         FILE_OPENS,
     ),
     (
+        "cagents::chat::ItemContent::Image",
+        &["steered"],
+        IMAGE_STEERS,
+    ),
+    (
         "cagents::chat::Capabilities",
         &["send_queued_now"],
         SEND_QUEUED_NOW,
@@ -198,7 +203,7 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
     ),
     (
         "cagents::work::Item",
-        &["subject", "summary", "size", "record"],
+        &["subject", "summary", "size"],
         WORK_DESCRIPTIONS,
     ),
     (
@@ -366,6 +371,11 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
         "cagents::workspace_model::views::wire_kind::Kind::Repository",
         &["reveal"],
         FILE_OPENS,
+    ),
+    (
+        "cagents::chat::ItemContent::Image",
+        &["steered"],
+        IMAGE_STEERS,
     ),
     (
         "cagents::chat::Capabilities",
@@ -603,15 +613,13 @@ fn fixture(protocol: u16) -> PathBuf {
         .join(format!("{protocol}.json"))
 }
 
+/// The recorded layout of `protocol`. This crate's own tests prove the current
+/// protocol's recording equal to what its types decode, type names included.
 pub fn recorded(protocol: u16) -> Shapes {
     let path = fixture(protocol);
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
-}
-
-pub fn traced() -> Shapes {
-    Shapes::trace::<ClientEnvelope, ServerEnvelope>().unwrap_or_else(|error| panic!("{error}"))
 }
 
 /// Which side encodes a position.

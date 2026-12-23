@@ -8,9 +8,14 @@ mod branch_ui;
 #[cfg(target_os = "linux")]
 mod browser_clipboard;
 #[cfg(target_os = "linux")]
+mod browser_dialog;
+#[cfg(target_os = "linux")]
 mod browser_import_ui;
 #[cfg(target_os = "linux")]
 mod browser_menu;
+#[cfg(target_os = "linux")]
+mod browser_view;
+mod browser_window;
 mod candidates_pane;
 mod card_index;
 #[cfg(test)]
@@ -2436,7 +2441,7 @@ impl Application for Cagents {
         let surface = crate::file_drop::surface(surface, self.core.scale_factor());
         let surface = crate::reorder::channel_scope(
             surface,
-            widget::Id::new("workspace.tabs"),
+            chrome_ui::tabs_id(),
             self.workspace_view_generation,
             !self.workspace_inputs_blocked(),
             |card, channel| {
@@ -2671,6 +2676,8 @@ fn pull_request_dialog_focus_id() -> widget::Id {
 struct BrowserStart<'a> {
     session: &'a BrowserSession,
     draft: Option<&'a Url>,
+    /// The window a page opened that it shows.
+    window: Option<crate::browser::PageWindow>,
 }
 
 #[cfg(target_os = "linux")]
@@ -2682,7 +2689,11 @@ fn spawn_browser(
     scale_factor: f32,
     fallback: Option<Arc<dyn WaylandSubsurfaceFactory>>,
 ) -> Result<BrowserRuntime, String> {
-    let BrowserStart { session, draft } = start;
+    let BrowserStart {
+        session,
+        draft,
+        window,
+    } = start;
     let restore = BrowserRestoreState {
         url: session.current_url.clone(),
         history: session.history.clone(),
@@ -2698,12 +2709,13 @@ fn spawn_browser(
         browser: session.id,
         driven,
     });
-    BrowserHandle::spawn(restore, agent, visible, fallback)
+    BrowserHandle::spawn(restore, agent, window, visible, fallback)
         .map(|handle| BrowserRuntime {
             profile,
             driven,
             agent_connected: false,
-            address_focused: false,
+            opener: None,
+            typing: None,
             address_error: false,
             cursor: None,
             handle,
@@ -2719,6 +2731,9 @@ fn spawn_browser(
             ),
             load_state: None,
             document: None,
+            find: None,
+            zoom: cagents_browser::zoom::FULL,
+            dialog: None,
         })
         .map_err(|error| error.to_string())
 }

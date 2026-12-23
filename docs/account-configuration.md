@@ -237,6 +237,13 @@ Missing, divergent or unsupported history pauses the switch and preserves the
 unsent message and original saved conversation. Omp handles its own account
 rotation. Shell terminals retain their launch homes for their lifetime.
 
+A Claude conversation takes along the directory Claude keeps beside its
+transcript too, which holds its subagents, so you can still open them on the
+new account. If both accounts went on with the same subagent, the newer
+transcript is used, and the older one is kept beside it with `.replaced-` and
+the time it was written after its name. Codex saves each subagent as a thread of
+its own, and those stay in the original home.
+
 Device windows read quota and account configuration from their selected
 daemon, save account preferences there, and run sign-in on that device.
 Remote Codex sign-in uses its device-code flow, so browser consent can finish

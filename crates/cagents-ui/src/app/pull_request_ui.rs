@@ -429,6 +429,7 @@ impl Cagents {
                 _ => {}
             }
         }
+        self.show_candidates_board();
     }
 
     /// Shows the pull requests a poll just listed for `project` as the newest

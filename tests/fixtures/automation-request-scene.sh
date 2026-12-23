@@ -26,6 +26,7 @@ here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 . "$here/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
+. "$here/lib/palette.sh"
 : "${CAGENTS_EVIDENCE_TASK:?name a ready native-evidence task}"
 : "${SIDE:?set SIDE to before or after}"
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
@@ -102,10 +103,7 @@ show() {
     if [ "$tries" -lt 10 ]; then
         evidence drive click "$point" >/dev/null
     else
-        evidence drive key ctrl+shift+p >/dev/null
-        evidence drive wait 'Search commands' --timeout 5 >/dev/null
-        evidence drive type "# $1" >/dev/null
-        evidence drive key Return >/dev/null
+        palette "# $1"
     fi
     sleep 2
 }

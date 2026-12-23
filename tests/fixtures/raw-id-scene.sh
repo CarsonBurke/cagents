@@ -48,6 +48,7 @@ scene=${1:?usage: raw-id-scene.sh cli-send|terminal-send|terminal-hook|approval}
 case "$scene" in cli-send | terminal-send | terminal-hook | approval) ;; *) exit 2 ;; esac
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
+. "$here/lib/palette.sh"
 : "${CAGENTS_EVIDENCE_TASK:?name a ready native-evidence task}"
 . "$here/lib/fixture-home.sh"
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
@@ -123,19 +124,7 @@ converse() {
         sleep 2
     done
     if [ "$tries" -ge 15 ]; then
-        local opened=false
-        for _ in 1 2 3; do
-            evidence drive key ctrl+shift+p >/dev/null
-            if evidence drive wait 'Search commands' --timeout 5 >/dev/null 2>&1; then
-                opened=true
-                break
-            fi
-            evidence drive key Escape >/dev/null
-            sleep 1
-        done
-        [ "$opened" = true ] || { log "could not open $3"; exit 1; }
-        evidence drive type "# $3" >/dev/null
-        evidence drive key Return >/dev/null
+        palette "# $3" || { log "could not open $3"; exit 1; }
     fi
     sleep 2
 }

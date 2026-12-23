@@ -31,6 +31,7 @@ person.
 | A saved Claude conversation the reader steered, to resume | [`tests/fixtures/claude-steered-history.py`](../tests/fixtures/claude-steered-history.py)` PROJECT`, run in a session's fixture with `scripts/native-evidence env python3 ...`; the steer is saved as Claude Code saves one, as an attachment rather than a message |
 | A long saved chat for paging backward and forward | [`tests/fixtures/claude-long-history.py`](../tests/fixtures/claude-long-history.py)` PROJECT`, run through `scripts/native-evidence env python3 ...`; 260 numbered exchanges exceed the retained history window |
 | Many agents at once: eight Claude chats streaming for ten minutes, three side by side | [`tests/fixtures/streaming-chats-scene.sh`](performance.md#many-streaming-chats); its header lists its commands |
+| Answered Claude exchanges folding under their Worked for line, with a background helper that is still working, Find inside a fold, or a long conversation going on below a reader who has scrolled back: the helper finishing, and messages arriving after a turn they steered, with what moved on screen printed | [`tests/fixtures/worked-fold-scene.sh`](../tests/fixtures/worked-fold-scene.sh)` [reading]`; in a remote `pair`, a steps file containing `CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/worked-fold-scene.sh" reading`. Its header lists its shots |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
 | Real Codex app-server ownership, saved-history loading or socket behaviour | [An isolated real executable](#a-real-codex-in-the-fixture), selected by `native-evidence start SIDE --codex-executable /absolute/path/to/codex` |
 | The status bar's phone popover: paired phones, a connected phone, Tailscale up or down, no SSH server | [The phone host marker](#phone-connection-states), `home/.cagents-fixture-mobile-host`, and the fixture HOME's own `.ssh/authorized_keys` |
@@ -190,6 +191,12 @@ folds them.
 `host::work::transcript::tests` checks that the daemon reads from these frames
 the pull requests, branches and edited directories the table names, with
 their relations.
+
+Add `--survey` for a chat that names many of other people's pull requests at
+once: the turn answers with a table of 20, some among the fifty newest, which
+the window lists itself, and some older, which link by number alone until
+the inspector's list names them. Every one should become a link, with the
+inspector open or closed.
 
 An Antigravity or Muse chat can replay the same turn. Start the session with
 `--acp`, run the script, then send the chat a prompt that contains the word
@@ -439,9 +446,8 @@ before the limit keep their pull requests and say they may be out of date.
 tool_projects=$(evidence env python3 "$tool/tests/fixtures/work-board-projects.py" |
     python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin)["projects"]))')
 for project in $tool_projects; do evidence cli project open "$project" >/dev/null; done
-evidence drive key ctrl+shift+p >/dev/null
-evidence drive type 'Open Work board' >/dev/null
-evidence drive key Return >/dev/null
+. "$tool/tests/fixtures/lib/palette.sh"
+palette 'Open Work board'
 evidence drive wait 'In review' --timeout 30 >/dev/null
 sleep 10    # the first poll of every project
 evidence env python3 "$tool/tests/fixtures/work-board-projects.py" rate-limit >/dev/null
@@ -1051,7 +1057,7 @@ the separate option below.
 | `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn. `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases. `pending-approval` leaves the child Quinn waiting on its command approval, so its transcript's bar says it waits for your permission. `delete-with-pending-approval` deletes a child after it asks for command approval. `delete-with-late-approval` sends a second approval after deletion. `request-limit` leaves 130 approvals pending, two more than cagents holds. |
 | `terminal-escape` | `terminal-escape-codex.py` | streams terminal escapes; see the script for the file that completes the stream |
 | `usage-resets` | `codex-usage-resets.py` | reports invented usage and reset credits; consumes update only its private fixture state |
-| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, anything else to run the tests. A run answering permission prompts, such as the Permission reviewer's, gets its verdicts instead: approve the tests, deny the deletion, leave the deploy for the person. A prompt whose words include "take your time" keeps that run deciding for 25 seconds first |
+| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, anything else to run the tests. A run answering permission prompts, such as the Permission reviewer's, gets its verdicts instead: approve the tests, deny the deletion, leave the deploy for the person. A prompt whose words include "take your time" keeps that run deciding for 25 seconds first. One that includes "stop responding" hangs it, and "stop responding once" hangs only the first run, so cagents ends it after six minutes and the next one decides. "crash once" ends the first run's app server mid-turn |
 
 `start` copies the peers and their shared helpers into
 `TASK/fixture/libexec/codex`, since the peers load their transport from beside them, creates `home/.codex`, and
@@ -2191,7 +2197,8 @@ agy keeps (`brain/ID/.system_generated/logs/transcript.jsonl`), which
 delegates, each message also opens subagent conversations' databases
 (`FAKE_AGY_SUBAGENTS` of them, 3 unless set) that stay open without a
 presence lock. It refuses a `--conversation`, `--resume` or `-r` value that
-is not a UUID. Every other launch,
+is not a UUID. `/release` lets go of the lock while `agy` keeps running, as an
+agent on its way out briefly does. Every other launch,
 `agy acp` among them, goes on to `bin/agy-acp`. There is also a
 `bin/muse` that runs `muse-upstream` behind root options as a reader's own
 wrapper might. Each keeps its sessions in the fixture's `acp/agy` or
@@ -2337,7 +2344,11 @@ The phone popover reads this computer's network, SSH server and running
 mobile bridges. In a native-evidence task, a JSON file at
 `home/.cagents-fixture-mobile-host` stands in for all of them; paired phones
 still come from the fixture HOME's `.ssh/authorized_keys`, which pairing also
-writes:
+writes, and what each may do from the fixture's daemon. A line added while
+that daemon runs shows as not allowed until **Allow…** or
+`scripts/native-evidence cli mobile allow SHA256:...` allows it, by its key's
+fingerprint as `cli mobile phones` lists it; one already there when it first
+starts is allowed what it says:
 
 ```sh
 scripts/native-evidence env sh -c 'cat >"$CAGENTS_EVIDENCE_FIXTURE/home/.cagents-fixture-mobile-host" <<EOF

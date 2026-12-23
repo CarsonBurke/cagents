@@ -642,6 +642,7 @@ impl Cagents {
                             BrowserStart {
                                 session: &session,
                                 draft: draft.as_ref(),
+                                window: None,
                             },
                             profile,
                             self.browser_driven(card),
@@ -1166,6 +1167,18 @@ impl Cagents {
                     browser.cursor = Some(cursor);
                 }
             }
+            BrowserEvent::Found { current, total } => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id)
+                    && let Some(find) = &mut browser.find
+                {
+                    find.found(current, total);
+                }
+            }
+            BrowserEvent::Zoomed(percent) => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.zoom = percent;
+                }
+            }
             BrowserEvent::Delegate(delegate) => match delegate {
                 DelegateRequest::ClipboardRead { id: request } => {
                     let Some(CardRuntime::Browser(browser)) = self.cards.get(&id) else {
@@ -1198,7 +1211,7 @@ impl Cagents {
                     chat_ui::invalidate_copy_intent();
                     tasks.push(iced::clipboard::write(String::new()).map(cosmic::Action::App));
                 }
-                DelegateRequest::NewWindow { url } => {
+                DelegateRequest::NewWindow { url, window } => {
                     let url = url.unwrap_or_else(|| {
                         Url::parse("about:blank").expect("about:blank is a valid URL")
                     });
@@ -1207,7 +1220,14 @@ impl Cagents {
                     let popup = self
                         .browser_agent_popup(id, url.clone())
                         .unwrap_or_else(|| {
-                            cosmic::task::message(Message::OpenBrowserFromPage(url))
+                            cosmic::task::message(match window {
+                                Some(window) => Message::OpenPageWindow {
+                                    opener: id,
+                                    url,
+                                    window,
+                                },
+                                None => Message::OpenBrowserFromPage(url),
+                            })
                         });
                     tasks.push(popup);
                 }
@@ -1233,7 +1253,7 @@ impl Cagents {
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
             BrowserEvent::ClosedByContent => {
-                tasks.push(cosmic::task::message(Message::CloseCard(id)));
+                tasks.push(cosmic::task::message(Message::PageClosed(id)));
             }
             BrowserEvent::Unrenderable(document) => {
                 tasks.push(self.browser_document_found(id, document));
@@ -1274,7 +1294,11 @@ impl Cagents {
                 // The page that asked is gone.
                 self.refuse_browser_clipboard_read(id);
                 tasks.push(self.browser_menu_document_started(id));
+                tasks.push(self.update_browser_view(id, browser_view::Action::CloseFind));
                 self.browser_document_started(id, arrival);
+            }
+            BrowserEvent::Dialog(dialog) => {
+                tasks.push(self.browser_dialog_changed(id, dialog));
             }
             BrowserEvent::ContextMenu(menu) => tasks.push(self.open_browser_menu(id, menu)),
             BrowserEvent::ContextMenuGone(menu) => {
