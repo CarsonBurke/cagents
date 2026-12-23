@@ -89,7 +89,7 @@ impl Runtime {
     }
 
     /// Which match the reader is at, of how many in the whole conversation.
-    pub(super) fn find_count(&self) -> String {
+    pub(in crate::app::chat_ui) fn find_count(&self) -> String {
         let whole = &self.find_navigation.whole;
         if self.find.as_ref().is_none_or(|query| query.is_empty()) || self.find_error().is_some() {
             return String::new();
