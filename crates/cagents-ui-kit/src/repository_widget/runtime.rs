@@ -840,7 +840,7 @@ impl RepositoryRuntime {
         runtime.set_diff_state(
             DiffBasis::IndexToWorktree,
             DiffState::ready(RenderedDiff::Text {
-                model: crate::diff_view::build_diff("removed\nkept\n", "added\nkept\n"),
+                model: crate::diff_view::build_diff("removed\nkept\n", "added\nkept\n").into(),
                 old_label: "Index".into(),
                 new_label: "Working tree".into(),
             }),
@@ -4190,7 +4190,7 @@ impl RepositoryRuntime {
                     self.set_diff_state(
                         DiffBasis::IndexToWorktree,
                         DiffState::ready(RenderedDiff::Text {
-                            model,
+                            model: Arc::new(model),
                             old_label: "Index".into(),
                             new_label: "Working buffer".into(),
                         }),

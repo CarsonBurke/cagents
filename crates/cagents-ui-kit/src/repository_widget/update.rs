@@ -1477,7 +1477,7 @@ impl RepositoryRuntime {
                 }
                 comparison.state = DiffState::ready(match result {
                     Ok(Some(model)) => RenderedDiff::Text {
-                        model: *model,
+                        model: model.into(),
                         old_label: "On disk".into(),
                         new_label: "Your text".into(),
                     },
