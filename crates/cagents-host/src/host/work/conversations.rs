@@ -1218,6 +1218,7 @@ impl Handle {
     /// Claude writes it with the first prompt, and Codex after a resume.
     pub(in crate::host) fn activity_changed(&self, conversation: TerminalId) {
         self.0.holders.wake(conversation);
+        self.0.send_back.signal.notify();
         let unlocated = self
             .0
             .conversations

@@ -287,6 +287,11 @@ pub(super) fn progress_indicator(label: &'static str) -> Element<'static, Action
         label,
     )
 }
+/// Names Cancel run by its run, so a press held on it as another run
+/// replaces the one shown does not cancel the other.
+pub(super) fn cancel_run_id(firing: Uuid) -> widget::Id {
+    widget::Id::new(format!("automation.cancel-run-{firing}"))
+}
 pub fn open_run_agent_id(firing: Uuid) -> widget::Id {
     widget::Id::new(format!("automation.open-run-agent-{firing}"))
 }

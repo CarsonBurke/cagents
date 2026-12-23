@@ -142,6 +142,7 @@ pub enum SettingsField {
     RelaunchAgentsOnUpgrade,
     ResumeSessionsAfterReboot,
     CreditCagentsInCommits,
+    SendProblemsBack,
     CheckForUpdates,
     EditorSyntaxTheme,
     Confirm(settings::Confirmation),
@@ -419,6 +420,7 @@ impl SettingsField {
             Self::RelaunchAgentsOnUpgrade => "Update even if an agent has to be reopened by hand",
             Self::ResumeSessionsAfterReboot => "Reopen chats and agents",
             Self::CreditCagentsInCommits => "Credit cagents in agents’ commits",
+            Self::SendProblemsBack => "Send problems back to the agent",
             Self::CheckForUpdates => "Check for updates automatically",
             Self::EditorSyntaxTheme => "Code colors",
             Self::Confirm(settings::Confirmation::StopWorkingChat) => {
@@ -493,7 +495,8 @@ impl SettingsField {
             | Self::SidebarWorktrees
             | Self::DefaultWorktreePane
             | Self::DefaultChannelPane
-            | Self::CreditCagentsInCommits => SettingsCategory::Projects,
+            | Self::CreditCagentsInCommits
+            | Self::SendProblemsBack => SettingsCategory::Projects,
             Self::ChatEnterSends
             | Self::ChatExpandToolGroups
             | Self::ChatContentFraction
@@ -790,6 +793,7 @@ pub struct SettingsDraft {
     pub(crate) relaunch_agents_on_upgrade: bool,
     pub(crate) resume_sessions_after_reboot: bool,
     pub(crate) credit_cagents_in_commits: bool,
+    pub(crate) send_problems_back: bool,
     pub(crate) check_for_updates: bool,
     pub(crate) candidates_enabled: bool,
     pub(crate) focus_follows_mouse: bool,
@@ -944,6 +948,7 @@ impl SettingsDraft {
             relaunch_agents_on_upgrade: settings.relaunch_agents_on_upgrade,
             resume_sessions_after_reboot: settings.resume_sessions_after_reboot,
             credit_cagents_in_commits: settings.credit_cagents_in_commits,
+            send_problems_back: settings.send_problems_back,
             check_for_updates: settings.check_for_updates,
             candidates_enabled: settings.candidates_enabled,
             editor_syntax_theme: settings.editor_syntax_theme,
@@ -1054,6 +1059,7 @@ impl SettingsDraft {
             SettingsField::ResumeSessionsAfterReboot => {
                 self.resume_sessions_after_reboot = value == "true"
             }
+            SettingsField::SendProblemsBack => self.send_problems_back = value == "true",
             SettingsField::CreditCagentsInCommits => {
                 self.credit_cagents_in_commits = value == "true"
             }
@@ -1502,6 +1508,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.resume_sessions_after_reboot = enabled)
             .map_err(|_| "Choose whether sessions resume when this computer starts.".to_owned()),
+        SettingsField::SendProblemsBack => value
+            .parse::<bool>()
+            .map(|enabled| next.send_problems_back = enabled)
+            .map_err(|_| "Choose whether problems go back to the agent.".to_owned()),
         SettingsField::CreditCagentsInCommits => value
             .parse::<bool>()
             .map(|enabled| next.credit_cagents_in_commits = enabled)

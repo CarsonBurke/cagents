@@ -28,6 +28,24 @@ fn page(request: &Value, messages: &[Value], next: Option<&str>) -> Value {
     reply(request, json!({"messages": messages, "nextCursor": next}))
 }
 
+/// A new process numbers its requests from the start again. Its runs must
+/// still be told from the last one's, or they end without a notification.
+#[test]
+fn a_reopened_omp_conversation_names_its_runs_apart_from_the_last_process() {
+    let directory = tempfile::tempdir().unwrap();
+    let started = || {
+        let mut reopened = Replay::new(Provider::Omp, directory.path(), Some(SESSION));
+        let first_page = open(&mut reopened);
+        reopened.receive(page(&first_page, &[], None));
+        reopened.start_run(RunId::new(), FIRST_PROMPT);
+        match reopened.execution.as_slice() {
+            [(_, ProviderEvent::Started { key })] => key.clone(),
+            other => panic!("one run starts: {other:?}"),
+        }
+    };
+    assert_ne!(started(), started());
+}
+
 #[test]
 fn legacy_omp_independent_turn_does_not_finish_a_pending_extension_command() {
     independent_turn_does_not_finish_extension(false);

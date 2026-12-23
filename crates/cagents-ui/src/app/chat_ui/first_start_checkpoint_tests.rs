@@ -246,7 +246,7 @@ fn a_device_first_send_waits_for_the_current_permission_answer() {
             draft
                 .composer_note()
                 .unwrap()
-                .contains("couldn't confirm a fallback")
+                .contains("Choose this chat's permissions")
         );
         assert_eq!(draft.chosen_permission_mode(), None);
         assert_eq!(draft.session, source);
@@ -2667,6 +2667,14 @@ fn accepted_first_prompt_transport_disconnect_before(
                         Command::Prompt {
                             text, attachments, ..
                         },
+                }
+                | ClientRequest::ChatDeliver {
+                    chat_id,
+                    command:
+                        Command::Prompt {
+                            text, attachments, ..
+                        },
+                    ..
                 } => {
                     assert_eq!(chat_id, actor);
                     assert_eq!(text, peer_text);

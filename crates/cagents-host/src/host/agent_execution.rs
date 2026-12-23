@@ -40,7 +40,9 @@ pub(super) mod prompt_cache;
 mod resume;
 mod saved_conversation;
 pub(in crate::host) mod settings;
-pub(super) use resume::{resume_after_boot, stage_stopped_login_prompt};
+mod starting;
+pub(super) use resume::{reopen_ended, resume_after_boot, stage_stopped_login_prompt};
+pub(super) use starting::Unnamed;
 pub(super) mod terminals;
 mod transcript;
 pub(super) use transcript::{Conversation, Rollouts, conversation, conversation_id, sessions};
@@ -401,14 +403,51 @@ pub(super) fn submit(
     request: Submit,
 ) -> Result<Accepted, crate::agent_execution::AcceptanceError> {
     if let Some(spec) = request.destination.launch() {
-        return spawn(host, authority, &request, spec, |refresh| {
-            refresh
-                .run(host)
-                .map_err(|error| AcceptanceError::from(error.message))
-        });
+        return start_new(host, authority, &request, spec, Unnamed::Provider)
+            .map(|started| started.accepted);
     }
     // An older caller learns of a failed start from the run, as before.
     accept(host, authority, request, false).map(|(accepted, _)| accepted)
+}
+
+/// Remembers that the person gave a new agent its task: `request`, as
+/// `authority` made it, was `accepted`. Another agent's request
+/// is none, and neither is what an automation, a saved command or an attempt's
+/// feedback starts.
+pub(super) fn handed_over(
+    host: &SharedHost,
+    authority: &Authority,
+    request: &Submit,
+    accepted: &Accepted,
+) {
+    if !matches!(request.destination, Destination::New(_)) {
+        return;
+    }
+    let by_person = match accepted.agent.origin {
+        Origin::User => true,
+        // Typed in a shell they opened in cagents.
+        Origin::Child { .. } => matches!(caller(host, authority), Ok((_, Some(session)))
+            if presenter::person_in(authority, session)),
+        Origin::Automation { .. } | Origin::Browser => false,
+    };
+    if by_person && let Some(work) = host.services().work() {
+        work.handed_over(accepted.agent.id);
+    }
+}
+
+/// [`spawn`] for a caller that holds no control admission to release.
+fn start_new(
+    host: &SharedHost,
+    authority: &Authority,
+    request: &Submit,
+    spec: &Spec,
+    unnamed: Unnamed,
+) -> Result<Started, AcceptanceError> {
+    spawn(host, authority, request, spec, unnamed, |refresh| {
+        refresh
+            .run(host)
+            .map_err(|error| AcceptanceError::from(error.message))
+    })
 }
 
 fn ensure_spawn_open(host: &SharedHost) -> Result<(), AcceptanceError> {
@@ -418,12 +457,24 @@ fn ensure_spawn_open(host: &SharedHost) -> Result<(), AcceptanceError> {
     Ok(())
 }
 
+/// What a request for a new agent comes to for its caller, before an account
+/// is chosen for it.
+struct SpawnSpec {
+    spec: Spec,
+    /// Held from its check until the provider starts in it.
+    directory: Arc<std::fs::File>,
+    inherit_sandbox: bool,
+    /// Whether the person asked rather than an agent, whose own mode bounds
+    /// the new one's.
+    person: bool,
+}
+
 fn spawn_spec(
     host: &SharedHost,
     registry: &SharedRegistry,
     authority: &Authority,
     spec: &Spec,
-) -> Result<(Spec, Arc<std::fs::File>, bool), String> {
+) -> Result<SpawnSpec, String> {
     let mut selected = spec.clone();
     let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
     selected.target.repository =
@@ -441,7 +492,9 @@ fn spawn_spec(
         &model.projects,
     )?;
     let mut inherit_sandbox = false;
-    if let Some(ceiling) = caller_ceiling(host, authority)? {
+    let ceiling = caller_ceiling(host, authority)?;
+    let person = ceiling.is_none();
+    if let Some(ceiling) = ceiling {
         selected.permission_mode =
             Some(ceiling.child(spec.provider, spec.permission_mode.as_deref())?);
         inherit_sandbox = ceiling.requires_sandbox(spec.provider);
@@ -451,7 +504,12 @@ fn spawn_spec(
     {
         *repository = selected.target.repository.clone();
     }
-    Ok((selected, directory, inherit_sandbox))
+    Ok(SpawnSpec {
+        spec: selected,
+        directory,
+        inherit_sandbox,
+        person,
+    })
 }
 
 fn previous_spawn(
@@ -465,6 +523,27 @@ fn previous_spawn(
         .previous_agent_acceptance(origin, request)?)
 }
 
+/// A new agent, and what it started with in place of the person's choices, as
+/// sentences to say. Nothing is said again for a repeated request.
+pub(super) struct Started {
+    pub(super) accepted: Accepted,
+    pub(super) replaced: Vec<String>,
+}
+
+impl From<Accepted> for Started {
+    fn from(accepted: Accepted) -> Self {
+        Self {
+            accepted,
+            replaced: Vec::new(),
+        }
+    }
+}
+
+/// Starts the agent `request` asks for. What a person's new chat leaves out
+/// is the default they set for new chats, if they set one: always its
+/// permission mode, and its model and effort where `unnamed` says so. An
+/// agent's own request keeps to its caller's mode instead.
+///
 /// The supplied callback can release control admission for the provider read.
 /// It must return with admission held again before the request can commit.
 pub(super) fn spawn<E: From<AcceptanceError>>(
@@ -472,8 +551,9 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     authority: &Authority,
     request: &Submit,
     spec: &Spec,
+    unnamed: Unnamed,
     refresh_usage: impl FnOnce(account_selection::RoutingRefresh) -> Result<(), E>,
-) -> Result<Accepted, E> {
+) -> Result<Started, E> {
     let invalid = |message| E::from(AcceptanceError::Invalid(message));
     request.validate_client().map_err(invalid)?;
     let owner = origin(host, authority).map_err(invalid)?;
@@ -485,11 +565,24 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     ensure_spawn_open(host)?;
     let mut execution_registry = registry(host).map_err(invalid)?;
     if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
-        return Ok(previous);
+        return Ok(previous.into());
     }
 
-    let (mut selected, directory, inherit_sandbox) =
-        spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
+    let SpawnSpec {
+        spec: mut selected,
+        directory,
+        inherit_sandbox,
+        person,
+    } = spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
+    // A saved conversation goes on as its provider has it: it is no new chat.
+    let starting = if person && matches!(request.destination, Destination::New(_)) {
+        starting::Starting::of(&selected, unnamed).map_err(invalid)?
+    } else {
+        None
+    };
+    if let Some(starting) = &starting {
+        starting.name_model(&mut selected);
+    }
     let recorded = working_directory::identity(&directory).map_err(invalid)?;
     if let Destination::Saved(_, saved) = &request.destination {
         saved_conversation::require_transcript(saved).map_err(invalid)?;
@@ -518,19 +611,20 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         ensure_spawn_open(host)?;
         execution_registry = registry(host).map_err(invalid)?;
         if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
-            return Ok(previous);
+            return Ok(previous.into());
         }
-        let (current, current_directory, current_sandbox) =
-            spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
-        if current.target.repository != selected.target.repository
-            || current.target.directory != selected.target.directory
-            || working_directory::identity(&current_directory).map_err(invalid)? != recorded
+        let current = spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
+        if current.spec.target.repository != selected.target.repository
+            || current.spec.target.directory != selected.target.directory
+            || working_directory::identity(&current.directory).map_err(invalid)? != recorded
         {
             return Err(invalid(
                 "The agent working directory changed during the usage check".into(),
             ));
         }
-        if current.permission_mode != selected.permission_mode || current_sandbox != inherit_sandbox
+        if current.spec.permission_mode != selected.permission_mode
+            || current.inherit_sandbox != inherit_sandbox
+            || current.person != person
         {
             return Err(invalid("The issuing agent's permission mode changed during the usage check. Try starting the agent again.".into()));
         }
@@ -551,6 +645,17 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         accounts.now(),
         routed.decision,
     );
+    // The account decides which models and modes there are, so what the
+    // person chose is held to them only now. A refusal drops the reservation.
+    let replaced = match &starting {
+        Some(starting) => starting
+            .settle(&mut selected, &account, accounts.catalog(&account).as_ref())
+            .map_err(invalid)?
+            .iter()
+            .map(|replaced| replaced.sentence(crate::new_agents::Subject::ThisOne))
+            .collect(),
+        None => Vec::new(),
+    };
     selected.account = Some(account.id());
     let accepted = execution_registry
         .lock()
@@ -569,7 +674,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         dispatch_accepted_with_options(host, accepted.clone(), Some(directory), inherit_sandbox)
             .map_err(invalid)?;
     }
-    Ok(accepted)
+    Ok(Started { accepted, replaced })
 }
 
 /// Gives an existing agent `request` as its next run: now, when its provider
@@ -2071,6 +2176,11 @@ fn dispatch(
             .map_err(before)?;
         }
     }
+    if carry_on.is_none()
+        && mailbox::run_stays_unsaid(host, &registry, &request, session.id).map_err(before)?
+    {
+        return Err((State::Cancelled, UNDELIVERED_CANCELLATION.into()));
+    }
     // Once command submission begins an absent acknowledgement is ambiguous.
     // Only the adapter's exact correlated result may declare success.
     #[cfg(test)]
@@ -3360,7 +3470,9 @@ pub(super) fn process_request(
             console(host, &authority, agent, command)
         }
         crate::agent_execution::Operation::Submit(request) => {
-            submit(host, &authority, request).map(crate::agent_execution::Reply::Accepted)
+            let accepted = submit(host, &authority, request.clone())?;
+            handed_over(host, &authority, &request, &accepted);
+            Ok(crate::agent_execution::Reply::Accepted(accepted))
         }
         crate::agent_execution::Operation::Prompt { request, interrupt } => {
             prompt(host, &authority, request, interrupt).map(|(accepted, start)| {

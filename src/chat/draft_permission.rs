@@ -34,17 +34,24 @@ pub fn draft(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
     }
 }
 
-/// Resolves an observed fallback that a Device window may pin into a launch.
-/// A display default cannot stand in for a Claude checkout's own policy.
-#[cfg(feature = "host")]
-pub fn verified_draft_mode(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
-    match recipe_permission_mode(recipe, provider) {
-        PermissionPreview::Known(mode) => mode,
-        PermissionPreview::ReadConfig if provider == Provider::Claude => {
-            super::claude_configured_default_mode(recipe)
-        }
-        PermissionPreview::ReadConfig => configured(recipe, provider),
+/// The mode a draft launched as `recipe` starts in where `chosen` was asked
+/// for: `chosen`, or, where policy forbids it, the nearest stricter mode that
+/// policy allows. `None` when there is none, and the person has to choose;
+/// the provider's own default doesn't stand in, since it can allow more.
+pub fn chosen_or_stricter(
+    recipe: &LaunchRecipe,
+    provider: Provider,
+    chosen: &str,
+) -> Option<String> {
+    if !forbids_mode(recipe, provider, chosen) {
+        return Some(chosen.to_owned());
     }
+    let allowed: Vec<_> = super::permission_mode::draft_modes(provider)
+        .into_iter()
+        .filter(|mode| !forbids_mode(recipe, provider, mode))
+        .collect();
+    crate::agent_execution::permission::nearest_stricter(provider, chosen, &allowed)
+        .map(str::to_owned)
 }
 
 /// What a launch's own command line and environment say of the permission
@@ -319,6 +326,37 @@ fn allows(allowed: &[toml::Value], mode: &str) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// The account's settings stand for a policy that forbids what they
+    /// disable, whatever this computer's managed policy says.
+    #[test]
+    fn a_forbidden_mode_gives_way_to_a_stricter_one_never_the_configured_default() {
+        let fixture = tempfile::tempdir().unwrap();
+        let recipe = LaunchRecipe {
+            program: "claude".into(),
+            arguments: Vec::new(),
+            working_directory: fixture.path().into(),
+            environment: [(
+                "CLAUDE_CONFIG_DIR".into(),
+                fixture.path().display().to_string(),
+            )]
+            .into(),
+            unset_environment: Default::default(),
+        };
+        let starts_in = |settings: &str, chosen: &str| {
+            fs::write(fixture.path().join("settings.json"), settings).unwrap();
+            chosen_or_stricter(&recipe, Provider::Claude, chosen)
+        };
+        let no_bypass = r#"{"permissions":{"defaultMode":"plan","disableBypassPermissionsMode":"disable"},"disableAutoMode":"disable"}"#;
+        assert_eq!(
+            starts_in(no_bypass, "bypassPermissions").as_deref(),
+            Some("acceptEdits")
+        );
+        assert_eq!(starts_in(no_bypass, "manual").as_deref(), Some("manual"));
+        let no_auto =
+            r#"{"permissions":{"defaultMode":"bypassPermissions"},"disableAutoMode":"disable"}"#;
+        assert_eq!(starts_in(no_auto, "auto").as_deref(), Some("acceptEdits"));
+    }
 
     #[test]
     fn codex_previews_the_default_pair_required_by_policy() {

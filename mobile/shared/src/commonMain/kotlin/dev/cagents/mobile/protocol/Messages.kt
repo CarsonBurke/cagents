@@ -313,6 +313,8 @@ data class WorkOptions(
     val providers: List<StartProvider> = emptyList(),
     /** The provider the desktop would start on. */
     @SerialName("default_provider") val defaultProvider: String? = null,
+    /** Why [defaultProvider] isn't the one chosen for new chats; absent when it is. */
+    @SerialName("default_provider_replaced") val defaultProviderReplaced: String? = null,
     /** Whether `worktree.create` can make the project a worktree. */
     @SerialName("can_create_worktrees") val canCreateWorktrees: Boolean = false,
     /** The project's worktrees, by the names `channel.create` takes. */
@@ -331,10 +333,16 @@ data class StartProvider(
     @SerialName("permission_modes") val permissionModes: List<PermissionMode> = emptyList(),
     /** The mode the desktop would start in, when there is one. */
     @SerialName("default_permission_mode") val defaultPermissionMode: String? = null,
+    /** Why [defaultPermissionMode] isn't the one chosen for new chats; absent when it is. */
+    @SerialName("permission_mode_replaced") val permissionModeReplaced: String? = null,
+    /** Nothing it offers is as strict as the mode chosen, so a start has to name one. */
+    @SerialName("must_choose_permission_mode") val mustChoosePermissionMode: Boolean = false,
     /** The model the desktop would start a new conversation on, by its ID; absent leaves it to the provider. */
     val model: String? = null,
     /** The reasoning effort the desktop would start [model] at, such as `high`; absent leaves it to the provider. */
     val reasoning: String? = null,
+    /** Why [model] is absent though one was chosen for new chats; absent otherwise. */
+    @SerialName("model_replaced") val modelReplaced: String? = null,
     /** The models it can start on; empty while the computer hasn't seen its list. */
     val models: List<ModelChoice> = emptyList(),
     /** The one of [models] it runs on when a start names none, where the provider says. */
@@ -347,7 +355,11 @@ data class StartProvider(
     @SerialName("preferred_account") val preferredAccount: String? = null,
 ) {
     /** What it can start with when the start names no account. */
-    val offer: StartOffer get() = StartOffer(permissionModes, defaultPermissionMode, models, defaultModel, model, reasoning)
+    val offer: StartOffer
+        get() = StartOffer(
+            permissionModes, defaultPermissionMode, models, defaultModel, model, reasoning,
+            permissionModeReplaced, mustChoosePermissionMode, modelReplaced,
+        )
 }
 
 /** What an agent can start with, and what the desktop would start it with; each as in [StartProvider]. */
@@ -359,6 +371,9 @@ data class StartOffer(
     @SerialName("default_model") val defaultModel: String? = null,
     val model: String? = null,
     val reasoning: String? = null,
+    @SerialName("permission_mode_replaced") val permissionModeReplaced: String? = null,
+    @SerialName("must_choose_permission_mode") val mustChoosePermissionMode: Boolean = false,
+    @SerialName("model_replaced") val modelReplaced: String? = null,
 )
 
 /** An account an agent can start on. */

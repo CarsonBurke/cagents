@@ -18,7 +18,7 @@ use crate::{
     model::TerminalId,
     pull_request_signals::RepoKeyOrd,
     work::{
-        Forge, Item, ItemKey, Scope,
+        Forge, Item, ItemKey, Relation, Scope,
         holders::{Contributor, Held, Holders, Standing},
         show::Occupant,
     },
@@ -27,8 +27,8 @@ use crate::{
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap, hash_map::Entry},
-    path::PathBuf,
-    sync::{Arc, atomic::Ordering},
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
 impl Handle {
@@ -54,8 +54,84 @@ impl Handle {
         super::lock(&self.0.holders.named).extend(cards.iter().map(|held| held.holder.session));
         Ok(Holders {
             cards,
-            reading: self.0.holders.reading.load(Ordering::Acquire),
+            reading: self.0.holders.is_reading(),
+            sent_back: self.sent_back(host, scope)?,
         })
+    }
+
+    /// Who holds each of `pull_requests` of `project`, as it is `known`, where
+    /// that is beyond doubt: the holder itself opened it or pushed to its
+    /// branch, on GitHub and by its full name, and is still in the
+    /// conversation that did. One that only edited or committed there may be
+    /// a reviewer trying something, and a branch of the same name may be a
+    /// fork's.
+    pub(in super::super) fn surely_held(
+        &self,
+        host: &SharedHost,
+        project: &Path,
+        known: &Known,
+        pull_requests: &[&PullRequest],
+    ) -> Result<Vec<Option<Lineage>>, String> {
+        let Some(project) = project.to_str() else {
+            return Ok(vec![None; pull_requests.len()]);
+        };
+        let names = pull_requests
+            .iter()
+            .map(|pull_request| {
+                let Some(head) = pull_request.head_repository_key() else {
+                    return Names::default();
+                };
+                let branch = Some(pull_request.head_ref_name.as_str());
+                Names::of(
+                    project,
+                    known,
+                    Some(pull_request.number),
+                    branch,
+                    Some(&head),
+                )
+            })
+            .collect::<Vec<_>>();
+        let contributors = self.worked_on(host, names.iter())?;
+        let targets = names
+            .iter()
+            .flat_map(|names| names.pull_request.iter().chain(&names.branch).cloned())
+            .collect::<Vec<_>>();
+        let worked = self
+            .store(|store| store.work_on(&targets))
+            .ok_or("What sessions worked on could not be read")?;
+        names
+            .iter()
+            .zip(contributors)
+            .zip(pull_requests)
+            .map(|((names, contributors), pull_request)| {
+                let Some(holder) = contributors
+                    .first()
+                    .filter(|holder| holder.relation.holds() && !holder.moved_on)
+                else {
+                    return Ok(None);
+                };
+                let local = touches::branch(project, &pull_request.head_ref_name);
+                let (since, until) = names.window();
+                for one in worked.iter().filter(|one| {
+                    one.lineage == holder.lineage
+                        && !one.left
+                        && matches!(one.relation, Relation::Created | Relation::Pushed)
+                }) {
+                    if names.pull_request.contains(&one.target) {
+                        return Ok(Some(holder.lineage));
+                    }
+                    if one.target != local && names.branch.contains(&one.target) {
+                        let within = self
+                            .store(|store| store.span_between(one.id, since, until))
+                            .ok_or("What sessions worked on could not be read")?;
+                        if within.is_some() {
+                            return Ok(Some(holder.lineage));
+                        }
+                    }
+                }
+                Ok(None)
+            })
+            .collect()
     }
 
     /// Who worked on each card of `scope` that anyone did, those who made it
@@ -85,7 +161,7 @@ impl Handle {
 
     /// The open projects of `scope`, and what was last read of each, by its
     /// repository.
-    pub(super) fn known(
+    pub(in super::super) fn known(
         &self,
         host: &SharedHost,
         scope: &Scope,
@@ -160,15 +236,15 @@ impl Handle {
 }
 
 /// What was last read of a project.
-pub(super) struct Known {
+pub(in super::super) struct Known {
     local: Option<Arc<scan::Local>>,
     pub(super) forge: Forge,
-    pub(super) snapshot: Option<Arc<forge::Snapshot>>,
+    pub(in super::super) snapshot: Option<Arc<forge::Snapshot>>,
 }
 
 impl Known {
     /// The pull requests GitHub lists for it.
-    pub(super) fn listed(&self) -> impl Iterator<Item = &PullRequest> {
+    pub(in super::super) fn listed(&self) -> impl Iterator<Item = &PullRequest> {
         self.snapshot.iter().flat_map(|snapshot| {
             snapshot
                 .pull_requests
@@ -426,7 +502,7 @@ impl Share<'_> {
 }
 
 /// Sessions as they are now.
-pub(super) struct Sessions<'a> {
+pub(in super::super) struct Sessions<'a> {
     host: &'a SharedHost,
     /// One per lineage: a live one, if there is one.
     members: HashMap<Lineage, Member>,
@@ -435,7 +511,7 @@ pub(super) struct Sessions<'a> {
 }
 
 impl<'a> Sessions<'a> {
-    pub(super) fn read(host: &'a SharedHost) -> Result<Self, String> {
+    pub(in super::super) fn read(host: &'a SharedHost) -> Result<Self, String> {
         let (listed, saved) = agent_execution::sessions(host, true)?;
         let mut members = HashMap::new();
         for member in listed {
@@ -455,6 +531,13 @@ impl<'a> Sessions<'a> {
             members,
             saved,
         })
+    }
+
+    /// What the newest session of `lineage` is doing.
+    pub(in super::super) fn standing_of(&self, lineage: Lineage) -> Standing {
+        self.members
+            .get(&lineage)
+            .map_or(Standing::Closed, standing)
     }
 
     /// The agent in `session`, which is in a card's worktree.

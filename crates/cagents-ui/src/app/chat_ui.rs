@@ -189,7 +189,11 @@ mod held_first_send;
 mod history_resume;
 mod literal_content;
 mod logical_prose;
+mod make_default;
+pub use make_default::DefaultPart;
 mod new_chat_scope;
+mod new_chats_settings;
+mod new_defaults;
 use new_chat_scope::carry_project_unchosen;
 pub use new_chat_scope::{DeviceWindow, ScopeKind};
 mod opening_name;
@@ -909,9 +913,9 @@ pub struct LocalDraftStartPermission {
 
 #[derive(Clone, Debug)]
 pub struct LocalDraftPermissionResolution {
+    /// What the draft starts in, `None` where the person has to choose.
     mode: Option<String>,
     apply_remembered: bool,
-    claude_configured_default: Option<String>,
 }
 
 struct HeldChatTransition {
@@ -1225,6 +1229,9 @@ pub(super) struct State {
     /// Prompts a confirmed update held, saved by an earlier window, for each
     /// chat to send once it can: see [`crate::model::UpdateHeldPrompt`].
     held_for_update: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
+    /// Messages a chat without a runtime may already have, for the one it
+    /// opens with next: see [`crate::model::UnconfirmedMessage`].
+    unconfirmed: HashMap<CardId, Vec<crate::model::UnconfirmedMessage>>,
     /// Cards given a message to resume stopped work that are on their way
     /// to taking it, with how many more of their pane's ways back they may
     /// still take for it. Once attached, one whose provider is still stopped
@@ -1312,6 +1319,7 @@ impl Default for State {
             deferred_pane_resumes: HashMap::new(),
             held_for_start: HashMap::new(),
             held_for_update: HashMap::new(),
+            unconfirmed: HashMap::new(),
             resuming_on_attach: HashMap::new(),
             update_recovery: update_recovery::Watch::default(),
             reattach: reattach::Reattach::default(),
@@ -1338,6 +1346,7 @@ impl State {
         state
             .held_for_update
             .clone_from(&workspace.chat_update_held);
+        state.unconfirmed.clone_from(&workspace.chat_unconfirmed);
         state
             .draft_deliveries
             .clone_from(&workspace.chat_draft_deliveries);
@@ -1372,6 +1381,7 @@ impl State {
             draft_models,
             held_for_start,
             held_for_update,
+            unconfirmed,
             resuming_on_attach,
             waiting,
             restored_queues,
@@ -1445,6 +1455,7 @@ impl State {
         draft_models.remove(&card);
         held_for_start.remove(&card);
         held_for_update.remove(&card);
+        unconfirmed.remove(&card);
         resuming_on_attach.remove(&card);
         waiting.remove(&card);
         restored_queues.remove(&card);
@@ -3366,8 +3377,8 @@ fn commands_due(target: Target) -> Task<Message> {
 
 /// Sends `dispatch` to the conversation `handle` reaches, off the UI
 /// thread, and answers with its outcome. Without one, it is answered as not
-/// sent. A message goes under its key, so that sending it again delivers it
-/// at most once. Commands reach the conversation in the order this is called:
+/// sent. A message goes under its key, so that the daemon can be asked what
+/// became of it. Commands reach the conversation in the order this is called:
 /// Stop goes ahead of a message's answer, never of the message.
 fn run_chat_command(
     target: Target,
@@ -3393,8 +3404,15 @@ fn run_chat_command(
             Some((place, handle)) => {
                 tokio::task::spawn_blocking(move || handle.send_from(place, command, delivery))
                     .await
-                    .map_err(|error| chat::StartFailure::from(error.to_string()))
-                    .and_then(|result| result)
+                    .unwrap_or_else(|error| {
+                        // It may have gone before the thread sending it broke.
+                        Err(if delivery.is_some() {
+                            tracing::error!(%error, "sending a message broke off");
+                            chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()
+                        } else {
+                            error.to_string().into()
+                        })
+                    })
             }
             None => Err("The conversation disconnected before this was sent.".into()),
         };
@@ -3404,15 +3422,53 @@ fn run_chat_command(
                     && failure.message == chat::failure::PARKED_BEFORE_INPUT
             }) {
             Action::ProviderParkedBeforeSend(target, id)
-        } else if delivery.is_some()
-            && let Err(failure) = &result
-            && failure.recovery == chat::Recovery::NotAdmitted
-        {
-            Action::MessageRefused(target, id, failure.message.clone())
         } else {
             Action::CommandFinished(target, id, result.map_err(|failure| failure.message))
         };
         Message::ChatUi(action)
+    })
+}
+
+/// Asks the daemon at `endpoint` what became of messages it never answered
+/// for. One it cannot be asked about may have arrived.
+fn ask_what_became(
+    target: Target,
+    endpoint: super::device_keys::PaneEndpoint,
+    questions: Vec<chat::sent::Question>,
+) -> Task<Message> {
+    use chat::sent::Became;
+    let keys: Vec<_> = questions.iter().map(|question| question.key).collect();
+    cosmic::task::future(async move {
+        let answers = tokio::task::spawn_blocking(move || {
+            let mut client = endpoint
+                .map_err(|unavailable| unavailable.to_string())
+                .and_then(|endpoint| {
+                    endpoint
+                        .existing_socket_path()
+                        .map_err(|error| error.to_string())
+                })
+                .and_then(|socket| {
+                    crate::control::ControlClient::connect(&socket)
+                        .map_err(|error| error.to_string())
+                })?;
+            questions
+                .into_iter()
+                .map(|question| {
+                    let key = question.key;
+                    client
+                        .chat_sent(question)
+                        .map(|became| (key, became))
+                        .map_err(|error| error.to_string())
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()))
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot ask what became of a message");
+            keys.into_iter().map(|key| (key, Became::Unknown)).collect()
+        });
+        Message::ChatUi(Action::UnconfirmedBecame(target, answers))
     })
 }
 
@@ -4067,6 +4123,11 @@ pub(super) struct Runtime {
     draft_permission: DraftPermissionPreview,
     /// A chosen or restored model/effort makes even an empty draft worth keeping.
     draft_model_chosen: bool,
+    /// Whether the person picked this draft's permission mode, rather than
+    /// new chats starting in it.
+    draft_mode_chosen: bool,
+    /// What the open menu's "Make default" took the place of, for its Undo.
+    replaced_default: Option<make_default::Replaced>,
     /// The remembered model and effort this unchosen draft would start on, if
     /// its account listed the model. Kept so that a list that arrives later,
     /// or the account it came from, brings the choice back.
@@ -4860,10 +4921,9 @@ fn close_conversation(
         super::channel_ui::close_sessions_retiring_agents,
     )?;
     match session {
-        Some(session) if live => super::channel_ui::close_sessions_retiring_agents(
-            endpoint,
-            vec![CardKind::Chat(session)],
-        ),
+        Some(session) if live => {
+            super::channel_ui::retire_agents_of_stopped(endpoint, vec![CardKind::Chat(session)])
+        }
         _ => Ok(()),
     }
 }

@@ -392,6 +392,10 @@ const fn default_relaunch_agents_on_upgrade() -> bool {
     true
 }
 
+const fn default_send_problems_back() -> bool {
+    true
+}
+
 /// One boolean preference, `key`, from the settings file at `path`, or
 /// `default` when the file or the key is missing. Only that key is read, so
 /// the CLI and the daemon need none of the UI's settings model. A file that
@@ -416,6 +420,12 @@ pub fn boolean_preference(path: &Path, key: &str, default: bool) -> Result<bool,
 /// `path`, which is off unless the file says otherwise.
 pub fn resume_sessions_after_reboot(path: &Path) -> Result<bool, String> {
     boolean_preference(path, "resume_sessions_after_reboot", false)
+}
+
+/// The `send_problems_back` preference from the settings file at `path`, which
+/// is on unless the file says otherwise.
+pub fn send_problems_back(path: &Path) -> Result<bool, String> {
+    boolean_preference(path, "send_problems_back", default_send_problems_back())
 }
 
 /// Sets `resume_sessions_after_reboot` in the settings file at `path` and
@@ -1176,6 +1186,12 @@ pub struct AppSettings {
     /// starts an agent; see [`crate::agent::coauthor`].
     #[serde(default)]
     pub credit_cagents_in_commits: bool,
+    /// Whether an agent the person handed work to is told when its pull
+    /// request conflicts, fails a check or is refused. On by default. The
+    /// daemon, which tells it, reads this from the file; see
+    /// [`send_problems_back`].
+    #[serde(default = "default_send_problems_back")]
+    pub send_problems_back: bool,
     /// Whether windows look for a new release on their own, at startup and
     /// every few hours. A check the user asks for runs either way.
     #[serde(default = "default_check_for_updates")]
@@ -1464,6 +1480,7 @@ impl Default for AppSettings {
             relaunch_agents_on_upgrade: default_relaunch_agents_on_upgrade(),
             resume_sessions_after_reboot: false,
             credit_cagents_in_commits: false,
+            send_problems_back: default_send_problems_back(),
             check_for_updates: default_check_for_updates(),
             update_providers_automatically: default_check_for_updates(),
             provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),

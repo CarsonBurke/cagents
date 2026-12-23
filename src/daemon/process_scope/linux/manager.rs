@@ -8,6 +8,7 @@
 use std::{
     io::{self, Read},
     os::unix::process::CommandExt,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -15,15 +16,18 @@ use std::{
 
 use serde_json::Value;
 
-use super::{POLL, Refused, manager_runtime, wait_for_scope_call, workload::cgroup_path};
+use super::{
+    POLL, Refused, manager_runtime, wait_for_scope_call,
+    workload::{ROOT, cgroup_path},
+};
 
 /// Bounds each per-unit call of a collection, and settling a request given
 /// up on.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-/// Bounds a collection's listing of every session scope, which a manager
-/// with thousands loaded answers slowly.
-const LISTING_TIMEOUT: Duration = Duration::from_secs(30);
-pub(super) const SCOPES: &str = "cagents-session-*.scope";
+
+pub(super) fn is_session_scope(unit: &str) -> bool {
+    unit.starts_with("cagents-session-") && unit.ends_with(".scope")
+}
 
 /// One `busctl --user` call through the bus broker, the route a scope
 /// request takes, ended at `deadline`. A systemd error reply is [`Refused`].
@@ -46,7 +50,7 @@ fn busctl(arguments: &[&str], deadline: Instant) -> io::Result<Vec<Value>> {
     // this status to us.
     let (mut child, _registration) = crate::daemon::adopted_orphans::spawn_owned(&mut command)?;
     let mut stdout = child.stdout.take().expect("busctl stdout is piped");
-    // A unit listing can outgrow the pipe: read it while busctl runs.
+    // A reply can outgrow the pipe: read it while busctl runs.
     let reader = thread::spawn(move || {
         let mut output = String::new();
         stdout.read_to_string(&mut output).map(|_| output)
@@ -166,7 +170,11 @@ fn scope(path: &str, deadline: Instant) -> io::Result<Scope> {
 
 /// Whether a cgroup or any cgroup below it holds a process.
 fn populated(control_group: &str) -> io::Result<bool> {
-    let events = std::fs::read_to_string(cgroup_path(control_group)?.join("cgroup.events"))?;
+    holds_process(&cgroup_path(control_group)?)
+}
+
+fn holds_process(cgroup: &Path) -> io::Result<bool> {
+    let events = std::fs::read_to_string(cgroup.join("cgroup.events"))?;
     events
         .lines()
         .find_map(|line| line.strip_prefix("populated "))
@@ -301,30 +309,67 @@ pub(super) fn running_for(scope: &Scope, age: Duration, now: Duration) -> bool {
     now.saturating_sub(Duration::from_micros(scope.active_since)) >= age
 }
 
+/// The cgroup every unit of the user manager is below.
+fn units_root(deadline: Instant) -> io::Result<PathBuf> {
+    let reply = busctl(
+        &[
+            "get-property",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "ControlGroup",
+        ],
+        deadline,
+    )?;
+    reply
+        .first()
+        .and_then(|reply| reply["data"].as_str())
+        .ok_or_else(malformed)
+        .and_then(|root| match root {
+            // A manager at the root of its cgroup namespace.
+            "" | "/" => Ok(PathBuf::from(ROOT)),
+            below => cgroup_path(below),
+        })
+}
+
+/// The session scopes below `directory` whose cgroup holds no process. A
+/// cgroup below it that goes away or can't be read meanwhile is left for
+/// another pass.
+fn unpopulated(directory: &Path, found: &mut Vec<String>) -> io::Result<()> {
+    for entry in std::fs::read_dir(directory)?.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        match entry.file_name().to_str() {
+            // What a session scope holds counts as its own.
+            Some(name) if is_session_scope(name) => {
+                if holds_process(&path).is_ok_and(|holds| !holds) {
+                    found.push(name.to_owned());
+                }
+            }
+            _ => drop(unpopulated(&path, found)),
+        }
+    }
+    Ok(())
+}
+
 /// Stop the session scopes that have run for at least `age` and hold no
 /// process, such as those an enrollment couldn't withdraw. Returns how many
 /// were stopped. A scope with a process or a queued job is never stopped.
+///
+/// The kernel says which scopes are empty, so the manager is only asked about
+/// those: asking about each costs two processes, and nearly all are in use.
 pub(super) fn collect_empty_scopes(age: Duration) -> io::Result<usize> {
     let call = || Instant::now() + CALL_TIMEOUT;
-    // Thousands of leaked units make a long listing from a busy manager.
-    let listing = manager(
-        "ListUnitsByPatterns",
-        "asas",
-        &["1", "active", "1", SCOPES],
-        Instant::now() + LISTING_TIMEOUT,
-    )?;
-    let units = listing
-        .first()
-        .and_then(|reply| reply["data"][0].as_array())
-        .ok_or_else(malformed)?;
+    let mut names = Vec::new();
+    unpopulated(&units_root(call())?, &mut names)?;
     let mut stopped = 0;
-    for unit in units {
-        let (Some(name), Some(path), Some(0)) =
-            (unit[0].as_str(), unit[6].as_str(), unit[7].as_u64())
-        else {
+    for name in names {
+        let Ok(Some(path)) = unit_path(&name, call()) else {
             continue;
         };
-        let Ok(current) = scope(path, call()) else {
+        let Ok(current) = scope(&path, call()) else {
             continue;
         };
         if !running_for(&current, age, monotonic_now()) {
@@ -334,7 +379,7 @@ pub(super) fn collect_empty_scopes(age: Duration) -> io::Result<usize> {
         // as anything this pass can't judge.
         if settle(&current, || populated(&current.control_group))
             .is_ok_and(|settle| settle == Settle::Stop)
-            && stop(name, call()).is_ok()
+            && stop(&name, call()).is_ok()
         {
             stopped += 1;
         }
@@ -382,6 +427,44 @@ mod tests {
         assert_eq!(settle(&scope("failed", 0), empty).unwrap(), Settle::Leave);
         // An unreadable cgroup is not taken for an empty one.
         assert!(settle(&scope("active", 0), || Err(io::Error::other("gone"))).is_err());
+    }
+
+    #[test]
+    fn a_collection_asks_only_about_empty_session_scopes() {
+        let root = tempfile::tempdir().unwrap();
+        for (cgroup, events) in [
+            (
+                "app.slice/cagents-session-busy.scope",
+                "populated 1\nfrozen 0\n",
+            ),
+            (
+                "app.slice/cagents-session-empty.scope",
+                "populated 0\nfrozen 0\n",
+            ),
+            (
+                "app.slice/nested.slice/cagents-session-deep.scope",
+                "populated 0\n",
+            ),
+            ("app.slice/cagents-session-odd.scope", "frozen 0\n"),
+            ("app.slice/other.scope", "populated 0\n"),
+            // A command that ended inside a busy scope is not the scope.
+            (
+                "app.slice/cagents-session-busy.scope/cagents-session-inner.scope",
+                "populated 0\n",
+            ),
+        ] {
+            let cgroup = root.path().join(cgroup);
+            std::fs::create_dir_all(&cgroup).unwrap();
+            std::fs::write(cgroup.join("cgroup.events"), events).unwrap();
+        }
+        std::fs::create_dir(root.path().join("cagents-session-gone.scope")).unwrap();
+        let mut found = Vec::new();
+        unpopulated(root.path(), &mut found).unwrap();
+        found.sort();
+        assert_eq!(
+            found,
+            ["cagents-session-deep.scope", "cagents-session-empty.scope"]
+        );
     }
 
     #[test]
