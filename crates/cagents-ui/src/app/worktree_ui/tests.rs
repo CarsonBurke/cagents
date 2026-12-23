@@ -342,23 +342,27 @@ fn a_channels_row_goes_to_its_chat_from_a_pane_beside_it() {
     let shell = terminal("/repo");
     let agent = running("claude", &[]);
     let sign_in = running("claude", &["auth", "login"]);
-    let mut chat = terminal("/repo");
-    let CardKind::Terminal(source) = chat.kind else {
-        unreachable!()
+    let converse = || {
+        let mut chat = terminal("/repo");
+        let CardKind::Terminal(source) = chat.kind else {
+            unreachable!()
+        };
+        chat.kind = CardKind::Chat(crate::chat::Session {
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            id: source.id,
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Omp,
+                recipe: source.launch.clone(),
+                session_id: None,
+                draft_model: None,
+            },
+            proof: None,
+            terminal: Some(Box::new(source)),
+        });
+        chat
     };
-    chat.kind = CardKind::Chat(crate::chat::Session {
-        native_continuity: Default::default(),
-        owned_codex_listener: None,
-        id: source.id,
-        launch: crate::chat::Launch {
-            provider: crate::agent::Provider::Omp,
-            recipe: source.launch.clone(),
-            session_id: None,
-            draft_model: None,
-        },
-        proof: None,
-        terminal: Some(Box::new(source)),
-    });
+    let (chat, second) = (converse(), converse());
     let elsewhere = terminal("/repo");
     let (a, b) = (ChannelId::new(), ChannelId::new());
     let channel = |id, title: &str, cards: Vec<CardId>| ProjectChannel {
@@ -375,6 +379,7 @@ fn a_channels_row_goes_to_its_chat_from_a_pane_beside_it() {
     app.durable = Arc::new(WorkspaceState {
         cards: vec![
             chat.clone(),
+            second.clone(),
             shell.clone(),
             agent.clone(),
             sign_in.clone(),
@@ -383,13 +388,18 @@ fn a_channels_row_goes_to_its_chat_from_a_pane_beside_it() {
         .into(),
         active_channel: Some(a),
         channels: vec![
-            channel(a, "A", vec![chat.id, shell.id, agent.id, sign_in.id]),
+            channel(
+                a,
+                "A",
+                vec![chat.id, second.id, shell.id, agent.id, sign_in.id],
+            ),
             channel(b, "B", vec![elsewhere.id]),
         ],
         ..WorkspaceState::default()
     });
     app.workspace.resize_viewport(4_000.0);
     let _ = app.restore_worktree_scope();
+    drop(app.choose_workspace_card(chat.id));
     let open = |app: &mut Cagents, front, id| {
         drop(app.choose_workspace_card(front));
         assert_eq!(app.workspace.focused(), Some(front));
@@ -399,10 +409,20 @@ fn a_channels_row_goes_to_its_chat_from_a_pane_beside_it() {
     assert_eq!(open(&mut app, shell.id, a), Some(chat.id));
     assert_eq!(open(&mut app, sign_in.id, a), Some(chat.id));
     assert_eq!(open(&mut app, agent.id, a), Some(agent.id));
+    // The conversation they came from, not the channel's first.
+    drop(app.choose_workspace_card(second.id));
+    assert_eq!(open(&mut app, shell.id, a), Some(second.id));
 
     // From another channel, the pane last chosen comes back, unless it was
-    // only a sign-in.
-    for (front, back) in [(shell.id, shell.id), (sign_in.id, chat.id)] {
+    // only a sign-in that has ended.
+    for (front, back, ended) in [
+        (shell.id, shell.id, false),
+        (sign_in.id, sign_in.id, false),
+        (sign_in.id, chat.id, true),
+    ] {
+        if ended {
+            app.retire_ended_terminal(front, 0, None, false);
+        }
         assert_eq!(open(&mut app, front, b), Some(elsewhere.id));
         drop(app.handle_channel_ui(channel_ui::Action::Open(a)));
         assert_eq!(app.workspace.focused(), Some(back));

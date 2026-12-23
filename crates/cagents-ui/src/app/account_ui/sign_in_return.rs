@@ -91,9 +91,8 @@ impl Cagents {
     /// The pane `card`'s sign-in was started from, while it can be shown. In
     /// the workspace the sign-in may have taken its slot.
     fn sign_in_origin(&self, card: CardId) -> Option<CardId> {
-        self.sign_in_started_in(card).filter(|origin| {
-            self.slots_shown() || self.workspace.order().any(|id| id == *origin)
-        })
+        self.sign_in_started_in(card)
+            .filter(|origin| self.slots_shown() || self.workspace.order().any(|id| id == *origin))
     }
 
     /// The conversation `card`'s sign-in was started from.

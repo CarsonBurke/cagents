@@ -318,6 +318,23 @@ fn is_open(app: &Cagents, card: CardId) -> bool {
         && !app.closes_out_of_sight(card)
 }
 
+/// Answers the release that closing `sign_in`'s tab waits for.
+fn released(app: &mut Cagents, sign_in: CardId, result: Result<(), String>) {
+    assert_eq!(
+        app.terminal_close_state.completed_release,
+        Some(sign_in),
+        "the tab is closing"
+    );
+    let session = app.ended_terminal(sign_in).unwrap().clone();
+    drop(app.update(Message::CompletedTerminalClosed {
+        card: sign_in,
+        session: Box::new(session),
+        allow_active: false,
+        result:
+            result.map(|()| Box::new(crate::app::terminal_close::CompletedCloseOutcome::Closed)),
+    }));
+}
+
 fn offers_relaunch(app: &Cagents, card: CardId) -> &'static str {
     let session = app.ended_terminal(card).unwrap();
     app.terminal_relaunch(card, session).label()
@@ -339,7 +356,9 @@ fn a_finished_sign_in_goes_back_to_the_chat_it_was_started_from() {
 
     end_sign_in(&mut app, sign_in, 0);
     assert_eq!(app.workspace.focused(), Some(card));
+    released(&mut app, sign_in, Ok(()));
     assert!(!is_open(&app, sign_in));
+    assert_eq!(app.workspace.focused(), Some(card));
     assert_eq!(
         app.settle_sign_in_return().units(),
         0,
@@ -395,6 +414,7 @@ fn a_sign_in_that_finishes_out_of_view_leaves_the_focus_alone() {
 
     drop(app.update(Message::AccountUi(account_ui::Action::LeaveSignIn(sign_in))));
     assert_eq!(app.workspace.focused(), Some(card));
+    released(&mut app, sign_in, Ok(()));
     assert!(!is_open(&app, sign_in));
 }
 
@@ -415,4 +435,53 @@ fn a_sign_in_that_did_not_finish_stays_and_offers_to_start_over() {
         "Signing in to Claude didn't finish"
     );
     assert!(app.sign_in_origin_chat(sign_in) == Some(card));
+}
+
+/// Nobody pressed Close, so a tab that can't close yet stays without a
+/// question or a notice, and the reader stays in the chat.
+#[test]
+fn a_finished_sign_in_that_cannot_close_stays_quietly_behind_the_chat() {
+    let (mut app, card, target, _, id) = expired();
+    let sign_in = open_sign_in(&mut app, target, &id);
+    app.status = None;
+    end_sign_in(&mut app, sign_in, 0);
+    released(&mut app, sign_in, Err("the daemon went away".into()));
+    assert!(is_open(&app, sign_in));
+    assert!(app.status.is_none());
+    assert!(!app.terminal_close_dialog_visible());
+    assert_eq!(app.workspace.focused(), Some(card));
+    assert_eq!(offers_relaunch(&app, sign_in), "Back to chat");
+}
+
+/// Between a sign-in that worked and the account's next reading, the chat
+/// no longer says that it expired; a reading that disagrees says so again.
+#[test]
+fn a_chat_says_it_is_checking_until_the_new_sign_in_is_read() {
+    let (mut app, card, target, _, id) = expired();
+    let sign_in = open_sign_in(&mut app, target, &id);
+    end_sign_in(&mut app, sign_in, 0);
+    let said = visible_text(&app, card).join("\n");
+    assert!(said.contains("Signed in · "), "{said}");
+    assert!(!said.contains("expired"), "{said}");
+
+    read(&mut app, &id, UsageStatus::NeedsLogin);
+    let said = visible_text(&app, card).join("\n");
+    assert!(said.contains("Claude sign-in expired"), "{said}");
+}
+
+/// A reader who moves on while the account is read keeps their place.
+#[test]
+fn going_elsewhere_after_signing_in_ends_the_way_back() {
+    let (mut app, card, target, handle, id) = expired();
+    let sign_in = open_sign_in(&mut app, target, &id);
+    end_sign_in(&mut app, sign_in, 0);
+    assert_eq!(app.workspace.focused(), Some(card));
+    drop(app.open_utility_card(CardKind::Settings));
+    let elsewhere = app.workspace.focused();
+    assert_ne!(elsewhere, Some(card));
+    assert_eq!(app.settle_sign_in_return().units(), 0);
+    read(&mut app, &id, UsageStatus::Ok);
+    publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+    assert_eq!(app.settle_sign_in_return().units(), 0);
+    assert_eq!(app.workspace.focused(), elsewhere);
 }
