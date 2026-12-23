@@ -461,10 +461,7 @@ impl Cagents {
                 let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
                 let limited = runtime.usage_limit.is_some();
                 let reported_limit = limited && previous != runtime.usage_limit;
-                // A Send refused at a limit that is over holds nothing back.
-                if !limited && std::mem::take(&mut runtime.send_refused) {
-                    let _ = runtime.present();
-                }
+                runtime.release_refused_send();
                 self.sidebar_state.set_card_limited(target.card, limited);
                 if reported_limit {
                     self.refresh_alternates_for_limit(target)

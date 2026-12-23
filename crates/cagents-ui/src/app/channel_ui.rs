@@ -167,7 +167,7 @@ fn close_sessions_with(
     close_sessions_through(client, &socket, &sessions, open_agents)
 }
 
-/// Closes `session` on `client`, or the process its conversation runs in where
+/// Closes `session` on `client`, or the process its conversation went to where
 /// it changed accounts by itself since the caller listed it. Returns the one
 /// the result is about.
 pub(in crate::app) fn close_followed(
@@ -184,17 +184,35 @@ pub(in crate::app) fn close_followed(
     }
     // On a fresh connection: a failed request can leave this one out of step
     // with the daemon.
-    let next = connect(socket).ok().flatten().and_then(|fresh| {
+    let moved = connect(socket).ok().flatten().and_then(|fresh| {
         *client = fresh;
         let live = client.list_chats().ok()?;
-        crate::chat::moved_elsewhere(&session, &live).cloned()
+        close_where_it_moved(client, &session, &live)
     });
-    match next {
-        Some(next) => {
-            let closed = client.close_chat(next.clone());
-            (next, closed)
-        }
-        None => (session, closed),
+    moved.unwrap_or((session, closed))
+}
+
+/// Closes the process the conversation of `session` went to when it changed
+/// accounts by itself. None where it did not, so nothing was closed.
+///
+/// `live` only tells whether to ask. A process of the same conversation can
+/// also be one the reader opened elsewhere, or the original of a switch that
+/// failed, which nobody closed: the daemon knows the moves it made.
+fn close_where_it_moved(
+    client: &mut crate::control::ControlClient,
+    session: &crate::chat::Session,
+    live: &[crate::chat::Session],
+) -> Option<(
+    crate::chat::Session,
+    Result<(), crate::control::ControlError>,
+)> {
+    if live.iter().any(|live| live.id == session.id) {
+        return None;
+    }
+    let next = crate::chat::runs_elsewhere(session, live)?.clone();
+    match client.close_moved_chat(session.id) {
+        Err(error) if is_already_gone_close_error(&error.reason()) => None,
+        closed => Some((next, closed)),
     }
 }
 
@@ -215,11 +233,11 @@ fn close_sessions_through(
     let mut agents = None;
     for kind in sessions {
         if let CardKind::Chat(session) = kind {
-            let hosted = chats
-                .iter()
-                .find(|live| live.id == session.id)
-                .or_else(|| crate::chat::moved_elsewhere(session, &chats));
-            let Some(live) = hosted else {
+            let closing = match chats.iter().find(|live| live.id == session.id) {
+                Some(live) => Some(close_followed(&mut client, socket, live.clone())),
+                None => close_where_it_moved(&mut client, session, &chats),
+            };
+            let Some((live, closed)) = closing else {
                 if closes_unhosted(session, open_agents, &mut agents, &mut client)?
                     && let Err(error) = client.close_retained_chat(session.clone())
                 {
@@ -237,7 +255,6 @@ fn close_sessions_through(
                 }
                 continue;
             };
-            let (live, closed) = close_followed(&mut client, socket, live.clone());
             let live = &live;
             if closed.is_ok() && open_agents == OpenAgents::Retire {
                 // A reopened conversation that was given no work yet leaves

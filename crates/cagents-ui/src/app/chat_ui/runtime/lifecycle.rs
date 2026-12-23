@@ -483,6 +483,15 @@ impl Runtime {
         let _ = self.present();
     }
 
+    /// Forgets a Send refused while the provider could take none, once it can:
+    /// what is left of it is a draft like any other, which holds nothing back.
+    pub(in crate::app::chat_ui) fn release_refused_send(&mut self) {
+        if self.send_refused && !self.takes_no_send() {
+            self.send_refused = false;
+            let _ = self.present();
+        }
+    }
+
     /// The person wrote a message this window now holds, which the daemon is
     /// told of with the next [`Self::present`].
     pub(in crate::app::chat_ui) fn note_written(&self) {

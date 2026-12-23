@@ -7062,6 +7062,55 @@ fn a_draft_refused_before_the_limit_is_not_reported_as_held_at_it() {
     assert!(chat_runtime(&app, card).holds_messages());
 }
 
+/// So is one refused while the provider was still starting, which it can take
+/// by the time a later turn runs out.
+#[test]
+fn a_draft_refused_while_the_provider_started_is_not_reported_as_held_at_a_later_limit() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    publish(&mut app, target, &handle, |snapshot| snapshot.ready = false);
+    let _ = app.decline_send(target, SendRefusal::AccountUnavailable, "Starting.");
+    assert!(chat_runtime(&app, card).holds_messages());
+    publish(&mut app, target, &handle, |snapshot| snapshot.ready = true);
+    app.chat_runtime_mut(target).unwrap().usage_limit = Some(codex_limit());
+    assert!(!chat_runtime(&app, card).holds_messages());
+}
+
+/// A message whose switch the daemon refused stays in the composer, so the
+/// conversation isn't asked to go on ahead of it. That ends with the message
+/// or with the limit.
+#[test]
+fn a_message_whose_switch_was_refused_is_held_until_it_or_the_limit_is_gone() {
+    for limit_lifts in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+        app.chat_runtime_mut(target).unwrap().usage_limit = Some(codex_limit());
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let attempt = chat_runtime_attempt(&app, card);
+        fail_start(
+            &mut app,
+            attempt,
+            crate::terminal_ipc::DAEMON_BUSY,
+            chat::Recovery::Busy,
+        );
+        assert!(chat_runtime(&app, card).holds_messages());
+        if limit_lifts {
+            // The fixture's connection reports none.
+            drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Limit))));
+        } else {
+            for action in [
+                text_editor::Action::SelectAll,
+                text_editor::Action::Edit(text_editor::Edit::Backspace),
+            ] {
+                drop(app.update(Message::ChatUi(Action::Composer(target, action))));
+            }
+            write(&mut app, card, "Another thought");
+        }
+        assert!(!chat_runtime(&app, card).holds_messages());
+    }
+}
+
 /// The conversation can move by itself while the check runs. The message then
 /// stays, and the composer says to send it again.
 #[test]

@@ -17,10 +17,10 @@ impl Session {
     }
 }
 
-/// The process in `live` that runs `session`'s conversation now, where that is
-/// another one than `session` names: it can change accounts by itself between
-/// two looks.
-pub fn moved_elsewhere<'a>(session: &Session, live: &'a [Session]) -> Option<&'a Session> {
+/// Another process in `live` than `session` that runs the same conversation.
+/// It can be where the conversation went by itself, which only the daemon that
+/// moved it can say.
+pub fn runs_elsewhere<'a>(session: &Session, live: &'a [Session]) -> Option<&'a Session> {
     let conversation = session.launch.session_id.as_deref()?;
     live.iter().find(|other| {
         other.id != session.id

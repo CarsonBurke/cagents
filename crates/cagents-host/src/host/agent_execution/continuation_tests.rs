@@ -716,13 +716,17 @@ fn a_close_that_waits_for_no_move_also_finds_where_the_conversation_went() {
     chat.run_out();
     let successor = chat.assert_moved();
     assert_ne!(successor, chat.chat.id);
-    let _ = process_request(
-        &chat.host,
-        WINDOW,
-        ClientRequest::ChatClose {
-            chat_id: chat.chat.id,
-        },
-    );
+    let close = |chat_id| process_request(&chat.host, WINDOW, ClientRequest::ChatClose { chat_id });
+    // Another process of the same conversation is not where it went.
+    let candidate = chat.session(successor).account_successor();
+    let error = close(candidate.id).unwrap_err();
+    assert!(error.message.contains("not hosted"), "{}", error.message);
+    let running: Vec<_> = chat.running().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(running, [successor]);
+    assert!(matches!(
+        close(chat.chat.id),
+        Ok(ServerResponse::ChatClosed { chat_id, .. }) if chat_id == chat.chat.id
+    ));
     assert_eq!(chat.running(), []);
 }
 

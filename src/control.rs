@@ -2185,6 +2185,22 @@ impl ControlClient {
         closed.map_err(|error| ChatCloseError { error, sent })
     }
 
+    /// Closes the conversation that ran as `chat_id` where it went when it
+    /// changed accounts by itself. One the daemon moved nowhere is refused as
+    /// not hosted, and stays as it is.
+    pub fn close_moved_chat(
+        &mut self,
+        chat_id: crate::model::TerminalId,
+    ) -> Result<(), ControlError> {
+        match self.request_with_deadline(
+            ClientRequest::ChatClose { chat_id },
+            Instant::now() + CHAT_CLOSE_TIMEOUT,
+        )? {
+            ServerResponse::ChatClosed { .. } => Ok(()),
+            response => Err(unexpected_response("a native chat close", &response)),
+        }
+    }
+
     pub fn begin_chat_close(
         &mut self,
         receipt: uuid::Uuid,

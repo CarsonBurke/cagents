@@ -114,11 +114,30 @@ fn scripted_daemon(
 }
 
 fn answer_steps(
-    mut peer: std::os::unix::net::UnixStream,
+    peer: std::os::unix::net::UnixStream,
     captured: &crate::chat::Session,
     steps: Vec<(
         crate::terminal::ipc::ClientRequest,
         crate::terminal::ipc::ServerResponse,
+    )>,
+) {
+    let steps = steps
+        .into_iter()
+        .map(|(request, response)| {
+            let answer = crate::terminal::ipc::ServerMessage::Response { response };
+            (request, answer)
+        })
+        .collect();
+    answer_with(peer, captured, steps);
+}
+
+/// [`answer_steps`] where the daemon also refuses.
+fn answer_with(
+    mut peer: std::os::unix::net::UnixStream,
+    captured: &crate::chat::Session,
+    steps: Vec<(
+        crate::terminal::ipc::ClientRequest,
+        crate::terminal::ipc::ServerMessage,
     )>,
 ) {
     use crate::terminal::ipc::{
@@ -151,7 +170,7 @@ fn answer_steps(
         },
     );
     let mut terminal_inventory_read = false;
-    for (expected, response) in steps {
+    for (expected, message) in steps {
         let request = loop {
             let request: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
             assert_eq!(request.proof, Some(proof()));
@@ -191,7 +210,7 @@ fn answer_steps(
                 version: PROTOCOL_VERSION,
                 request_id: Some(request.request_id),
                 proof: proof(),
-                message: ServerMessage::Response { response },
+                message,
             },
         )
         .unwrap();
@@ -240,7 +259,7 @@ fn a_close_follows_a_conversation_that_changed_accounts() {
             ),
         ],
     );
-    let live = next.clone();
+    let (live, left) = (next, source.id);
     let fresh = std::thread::spawn(move || {
         let (peer, _) = listener.accept().unwrap();
         answer_steps(
@@ -249,18 +268,9 @@ fn a_close_follows_a_conversation_that_changed_accounts() {
             vec![
                 (ClientRequest::ChatList, listed(vec![live.clone()])),
                 (
-                    ClientRequest::ChatAttach {
-                        session: live.clone(),
-                    },
-                    ServerResponse::ChatAttached {
-                        session: live.clone(),
-                        snapshot: Default::default(),
-                    },
-                ),
-                (
-                    ClientRequest::ChatClose { chat_id: live.id },
+                    ClientRequest::ChatClose { chat_id: left },
                     ServerResponse::ChatClosed {
-                        chat_id: live.id,
+                        chat_id: left,
                         snapshot: Default::default(),
                     },
                 ),
@@ -276,6 +286,63 @@ fn a_close_follows_a_conversation_that_changed_accounts() {
     .unwrap();
     server.join().unwrap();
     fresh.join().unwrap();
+}
+
+/// A saved conversation that no process runs under its old ID is closed where
+/// the daemon moved it. Another process of the same conversation is one the
+/// reader opened, or the original of a switch the daemon refused: giving that
+/// switch's candidate up leaves it running.
+#[test]
+fn only_a_conversation_the_daemon_moved_is_closed_under_another_id() {
+    use crate::terminal::ipc::{
+        ClientRequest, ProtocolError, ProtocolErrorCode, ServerMessage, ServerResponse,
+    };
+    let original = captured_source();
+    let candidate = original.account_successor();
+    let close = |answer, open_agents| {
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let steps = vec![
+            (
+                ClientRequest::ChatList,
+                ServerMessage::Response {
+                    response: listed(vec![original.clone()]),
+                },
+            ),
+            (
+                ClientRequest::ChatClose {
+                    chat_id: candidate.id,
+                },
+                answer,
+            ),
+        ];
+        std::thread::scope(|scope| {
+            let daemon = scope.spawn(|| answer_with(peer, &original, steps));
+            let result = close_sessions_through(
+                crate::control::ControlClient::from_stream(stream).unwrap(),
+                std::path::Path::new("/nowhere/daemon.sock"),
+                &[CardKind::Chat(candidate.clone())],
+                open_agents,
+            );
+            daemon.join().unwrap();
+            result
+        })
+    };
+    for open_agents in [OpenAgents::Keep, OpenAgents::Spare] {
+        let refused = |message: &str| {
+            ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::TerminalUnavailable,
+                message,
+                false,
+            ))
+        };
+        let not_hosted = "Exact native chat is not hosted; explicit recovery is required";
+        close(refused(not_hosted), open_agents).unwrap();
+        let moved = ServerResponse::ChatClosed {
+            chat_id: candidate.id,
+            snapshot: Default::default(),
+        };
+        close(ServerMessage::Response { response: moved }, open_agents).unwrap();
+    }
 }
 
 /// #3095: giving up a conversation that failed to start must not retire
