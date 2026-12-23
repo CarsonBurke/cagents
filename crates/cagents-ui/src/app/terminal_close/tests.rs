@@ -849,6 +849,49 @@ fn a_kept_release_is_quiet_only_while_its_terminal_runs_or_the_daemon_is_away() 
     );
 }
 
+/// #8982: Close asks before it ends an agent that runs on without its
+/// console. Once the person agreed, a failure is told rather than asked again.
+#[test]
+fn a_pane_kept_for_its_running_agent_asks_as_a_working_agent_does() {
+    let agent = crate::agent_execution::Agent {
+        name: None,
+        id: crate::model::AgentId::new(),
+        origin: crate::agent_execution::Origin::User,
+        spec: crate::agent_execution::Spec {
+            provider: crate::agent::Provider::Claude,
+            account: None,
+            target: crate::agent_execution::Target {
+                repository: "/execution/.git".into(),
+                directory: "/execution/cwd".into(),
+                placement: None,
+            },
+            surface: crate::agent_execution::Surface::Terminal,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        },
+        placement: crate::agent_execution::Placement::Channel(crate::model::ChannelId::new()),
+        session: None,
+        console: None,
+        created_ms: 1,
+        closed: false,
+    };
+    let held = || KeptPane::from(crate::close_proof::held_agent_refusal(&agent));
+    assert!(matches!(
+        super::kept_or_active(held(), false),
+        CloseOutcome::Active
+    ));
+    assert!(matches!(
+        super::kept_or_active(held(), true),
+        CloseOutcome::Kept(_)
+    ));
+    let other = KeptPane::from(crate::close_proof::unadopted_refusal(4242));
+    assert!(matches!(
+        super::kept_or_active(other, false),
+        CloseOutcome::Kept(_)
+    ));
+}
+
 /// A release that couldn't be asked for is quiet only while the daemon
 /// is away; one that fails while the daemon answers is told of.
 #[test]
