@@ -617,6 +617,9 @@ pub(super) struct WithdrawnPrompts {
     pub(super) outgoing: Vec<Outgoing>,
     pub(super) unconfirmed: bool,
     pub(super) followups: bool,
+    /// Whether a request that the agent cancel something it scheduled went
+    /// with them, which leaves that scheduled.
+    pub(super) schedule_stop: bool,
 }
 
 /// A command to send now, and the key its message goes under.
@@ -825,8 +828,11 @@ impl Commands {
     /// requests to send what is queued or to compact.
     fn withdraw_overtaken(&mut self, index: usize) -> WithdrawnPrompts {
         let later = self.waiting.split_off(index);
-        let withdrawn = self.withdraw_blocked_prompts();
+        let mut withdrawn = self.withdraw_blocked_prompts();
         self.waiting.retain(|(_, command)| {
+            // With every message gone, a prompt still here is a request to
+            // cancel something scheduled.
+            withdrawn.schedule_stop |= matches!(command, Command::Prompt { .. });
             !matches!(
                 command,
                 Command::Prompt { .. }
@@ -999,6 +1005,7 @@ impl Commands {
             outgoing,
             unconfirmed,
             followups,
+            schedule_stop: false,
         }
     }
 
@@ -2824,6 +2831,103 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.is_idle(), "nothing starts the agent again");
         assert_eq!(runtime.composer.text().trim_end(), "And the docs");
+    }
+
+    /// The threads that send a message and the Stop right after it can run in
+    /// either order. Stop still reaches the daemon second, and as soon as the
+    /// message has: neither is ever answered here.
+    #[test]
+    fn stop_reaches_the_daemon_after_the_message_it_does_not_wait_for() {
+        use crate::terminal_ipc::{ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES};
+        use iced::futures::StreamExt as _;
+
+        for mode in [PromptMode::Steer, PromptMode::Queue] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat(&mut app, Some(KNOWN_THREAD));
+            let _ = app.workspace.resize_viewport(1200.0);
+            let target = chat_runtime(&app, card).target;
+            publish(&mut app, card, |snapshot| {
+                snapshot.busy = true;
+                snapshot.turn_generation += 1;
+                snapshot.capabilities.steer = true;
+                snapshot.capabilities.queue = true;
+            });
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.show(true);
+            let (handle, mut daemon) = ClientHandle::fixture_with_peer(
+                runtime.session.clone(),
+                runtime.snapshot.as_ref().clone(),
+            );
+            runtime.connection = Connection::Live(Arc::new(handle));
+            runtime.replace_draft(text_editor::Content::with_text("And the docs"));
+            let message = app.update(Message::ChatUi(Action::Submit(target, mode)));
+            let stop = app.update(Message::ChatUi(Action::Interrupt(target)));
+
+            let threads = tokio::runtime::Runtime::new().unwrap();
+            let run = |task: Task<Message>| {
+                let mut actions = iced::runtime::task::into_stream(task).expect("a task to send");
+                threads.block_on(async {
+                    let sent = async { while actions.next().await.is_some() {} };
+                    let _ = tokio::time::timeout(Duration::from_millis(200), sent).await;
+                });
+            };
+            let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
+            let mut read = |wait| {
+                daemon.set_read_timeout(Some(wait)).unwrap();
+                match codec.read::<ClientEnvelope>(&mut daemon) {
+                    Ok(Some(ClientEnvelope {
+                        request:
+                            ClientRequest::ChatCommand { command, .. }
+                            | ClientRequest::ChatDeliver { command, .. },
+                        ..
+                    })) => Some(command),
+                    _ => None,
+                }
+            };
+
+            run(stop);
+            assert_eq!(read(Duration::from_millis(1)), None, "{mode:?}");
+            run(message);
+            let given = read(Duration::from_secs(10));
+            assert!(
+                matches!(&given, Some(Command::Prompt { mode: sent, .. }) if *sent == mode),
+                "{given:?}"
+            );
+            assert_eq!(read(Duration::from_secs(10)), Some(Command::Interrupt));
+            // Neither thread is left to wait for its answer.
+            threads.shutdown_background();
+        }
+    }
+
+    /// A request that the agent cancel a run it scheduled is taken back with
+    /// everything else Stop goes ahead of. The run's row offers Stop again
+    /// rather than say it is stopping, and the composer says what happened.
+    #[test]
+    fn stop_says_a_scheduled_run_it_kept_from_being_cancelled_is_still_on() {
+        let (mut app, card, target) = sending_mid_turn(PromptMode::Steer, "And the docs");
+        publish(&mut app, card, |snapshot| {
+            snapshot.schedule.jobs = vec![chat::ScheduledJob {
+                id: "4cdd16d5".into(),
+                cron: "*/10 * * * *".into(),
+                recurring: true,
+                ..Default::default()
+            }];
+        });
+        drop(app.update(Message::ChatUi(Action::StopScheduled(
+            target,
+            view::ScheduleStop::All,
+        ))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.schedule_stops.len(), 1);
+        assert_eq!(runtime.commands.waiting(), 1);
+
+        drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.stopping());
+        assert_eq!(runtime.commands.waiting(), 0);
+        assert!(runtime.schedule_stops.is_empty());
+        let note = runtime.composer_note().expect("it says so");
+        assert!(note.ends_with("It's still scheduled."), "{note}");
     }
 
     /// Held follow-ups on their way to the provider are not the reader's to

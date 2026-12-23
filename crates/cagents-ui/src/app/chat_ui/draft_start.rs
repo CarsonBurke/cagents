@@ -3157,6 +3157,12 @@ impl Cagents {
         } else if withdrawn.unconfirmed {
             runtime.prepare_local_prompt();
         }
+        if withdrawn.schedule_stop {
+            runtime.schedule_stops.clear();
+            runtime.note_attempt(
+                "The agent was stopped before it could cancel what's scheduled. It's still scheduled.",
+            );
+        }
         let handle =
             provided_handle.or_else(|| runtime.handle().cloned().filter(|_| !runtime.disconnected));
         if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
