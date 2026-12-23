@@ -4445,7 +4445,8 @@ fn editor_input_projects_only_when_it_changes_what_the_projection_reads() {
         }),
         Message::Palette(palette_ui::Action::Query("note".into())),
         Message::ContextInspector(InspectorAction::Resize {
-            width: app.settings.inspector_width + 0.2,
+            card,
+            width: app.pane_inspector_width(card) + 0.2,
         }),
     ] {
         drop(app.update(message));
@@ -7454,7 +7455,10 @@ fn context_inspector_resize_persists_only_when_the_gesture_finishes() {
     let mut app = context_inspector_test_app(true);
     let path = writable_settings(&mut app, directory.path());
 
+    let card = app.workspace.focused().unwrap();
+    drop(app.workspace.resize_viewport(1600.0));
     let _live_resize = app.update(Message::ContextInspector(InspectorAction::Resize {
+        card,
         width: 384.0,
     }));
     assert_eq!(app.settings.inspector_width, 384.0);

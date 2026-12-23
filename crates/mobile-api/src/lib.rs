@@ -360,12 +360,17 @@ pub enum Call {
     /// What the person can start in an open project, by [`Project::id`]:
     /// answered with [`StartOptions`] in the reply's `start`. The permission
     /// modes are those allowed in its `worktree`, by [`Channel::worktree`]'s
-    /// name, or in its main checkout. Under [`Feature::StartWork`].
+    /// name, or in its main checkout. With `fresh`, the computer first asks
+    /// the providers' CLIs for the models that are out of date, which can
+    /// take a while; a bridge that predates it answers with what it has.
+    /// Under [`Feature::StartWork`].
     #[serde(rename = "work.options")]
     WorkOptions {
         project: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fresh: bool,
     },
     /// Make a linked worktree of an open Git project on a new `branch`, from
     /// the main checkout's current commit, in the project's managed worktree
@@ -1156,6 +1161,12 @@ pub struct Session {
     /// What a `waiting` session waits for, when its provider says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<WaitingFor>,
+    /// What the agent left running while it does nothing itself, in words
+    /// for a person: `Waiting for a background command: cargo build`.
+    /// `activity` is `working` while its own work waits for that, and `idle`
+    /// once it finished otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
     /// What a `waiting` session's request asks, when the computer can say
     /// in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1407,6 +1418,9 @@ pub struct ConversationState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub activity: Activity,
+    /// What the agent left running, as [`Session::background`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
     /// A turn is running.
     pub busy: bool,
     /// The provider takes messages now.

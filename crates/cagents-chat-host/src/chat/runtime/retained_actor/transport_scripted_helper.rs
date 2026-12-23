@@ -17,6 +17,8 @@ pub struct Script {
     pub session_id: Option<String>,
     /// What the provider does now; idle until the test says otherwise.
     pub activity: Option<crate::agent::ActivityState>,
+    /// What goes on for the agent while it does nothing itself.
+    pub background: Option<crate::agent::background::Background>,
     pub background_commands: Vec<String>,
     /// The provider's process ended by itself.
     pub exited: bool,
@@ -176,6 +178,7 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
             if let Some(activity) = script.activity {
                 resident.activity = activity;
             }
+            resident.background = script.background.clone();
             resident.background_commands = script.background_commands.clone();
             resident.worked_at_exit = script.worked_at_exit;
             if script.exited {

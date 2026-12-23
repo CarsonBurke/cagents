@@ -229,7 +229,7 @@ impl AdoptionFailures {
         self.remember(saved.source.id, sources, reason);
     }
 
-    pub(super) fn clear(&mut self, id: TerminalId) {
+    pub(in crate::host) fn clear(&mut self, id: TerminalId) {
         self.0.retain(|failure| failure.id != id);
     }
 }
@@ -284,6 +284,47 @@ pub(super) fn restore_with_admission_for_start(
     admission: Option<capacity::Reservation>,
 ) -> Result<ServerResponse, ProtocolError> {
     restore_with_policy_for_start(host, client, source, admission, false)
+}
+
+/// Tries the console of the held agent `id` once more, for whoever opens its
+/// pane or conversation. Does nothing for an ID no agent is held under.
+///
+/// Its helper was authenticated when the hold began, so an unavailable-history
+/// floor does not prevent authenticating it again. Nothing is launched but the
+/// console it is owed.
+pub(in crate::host) fn reconnect_held_agent(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Result<(), ProtocolError> {
+    if !host.lifecycle().holds_originals() {
+        return Ok(());
+    }
+    let source = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(source) = state
+            .awaiting_console(id)
+            .and_then(|held| held.sources.last().cloned())
+        else {
+            return Ok(());
+        };
+        source
+    };
+    let Err(failure) = restore_with_policy_for_start(host, 0, &source, None, true) else {
+        return Ok(());
+    };
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    // Another request is reconnecting or closing it, or already did.
+    if state.chat_spawning.contains_key(&id) || state.native_closing.contains_key(&id) {
+        return Err(failure);
+    }
+    if state.chats.contains_key(&id) {
+        return Ok(());
+    }
+    // Asking again at once would fail the same way, so this says how to end
+    // the hold as well as what failed.
+    Err(state.held_agent(id).map_or(failure.clone(), |held| {
+        super::super::recovery_admission::still_held(held, failure.message)
+    }))
 }
 
 fn restore_with_policy(
@@ -480,7 +521,7 @@ fn restore_reserved(
     });
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     match &result {
-        Ok(_) => state.native_adoption_failures.clear(source.id),
+        Ok(_) => state.settle_native_adoption(source.id),
         Err(reason) => state.native_adoption_failures.remember(
             source.id,
             failure_sources.unwrap_or_default(),

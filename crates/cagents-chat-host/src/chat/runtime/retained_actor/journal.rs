@@ -334,10 +334,8 @@ impl Journal {
         }
         if matches!(
             update,
-            Update::Activity {
-                state: crate::agent::ActivityState::Working | crate::agent::ActivityState::Idle,
-                ..
-            }
+            Update::Activity { state, .. }
+                if state.at_rest() || *state == crate::agent::ActivityState::Working
         ) {
             self.waiting_attention = Some(WaitingAttention::Resolved);
         }

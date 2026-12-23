@@ -43,6 +43,9 @@ struct State {
     draft: bool,
     ready: bool,
     children: Children,
+    /// Which commands go on in the background while the agent does nothing
+    /// itself.
+    background: Option<Arc<str>>,
 }
 
 /// Text is compared by value and copied only when the inputs change.
@@ -86,12 +89,23 @@ struct SnapshotFacts {
     wait: Option<ActivityState>,
     children: Children,
     first_failed: Option<usize>,
+    background: Option<Arc<str>>,
 }
 
 impl SnapshotFacts {
     fn read(snapshot: &Snapshot) -> Self {
         let mut facts = Self {
             wait: (snapshot.waiting || !snapshot.requests.is_empty()).then(|| snapshot.activity()),
+            // Without a task there is only a schedule or a subagent's own
+            // wait, which are said elsewhere.
+            background: snapshot
+                .background()
+                .filter(|background| !background.tasks.is_empty())
+                .map(|background| {
+                    background
+                        .sentence(snapshot.activity(), chat::now_ms().unwrap_or_default())
+                        .into()
+                }),
             ..Self::default()
         };
         // By the phase the Agents list groups them by, so the two never
@@ -123,21 +137,14 @@ pub(super) struct Memo {
 }
 
 impl Memo {
-    fn snapshot_facts(
-        &mut self,
-        snapshot: &Arc<Snapshot>,
-    ) -> (Option<ActivityState>, Children, Option<usize>) {
+    fn snapshot_facts(&mut self, snapshot: &Arc<Snapshot>) -> &SnapshotFacts {
         // A weak reference pins the identity without owning the transcript.
         // Arc::make_mut dissociates it even if the runtime is the sole owner.
         if self.source.as_ptr() != Arc::as_ptr(snapshot) {
             self.facts = SnapshotFacts::read(snapshot);
             self.source = Arc::downgrade(snapshot);
         }
-        (
-            self.facts.wait,
-            self.facts.children,
-            self.facts.first_failed,
-        )
+        &self.facts
     }
 
     fn label(
@@ -173,7 +180,20 @@ impl Memo {
 
 impl Runtime {
     pub(super) fn status_children(&self) -> Children {
-        self.status.borrow_mut().snapshot_facts(&self.snapshot).1
+        self.status
+            .borrow_mut()
+            .snapshot_facts(&self.snapshot)
+            .children
+    }
+
+    /// Which commands go on while the agent does nothing itself.
+    pub(super) fn status_background(&self) -> Option<String> {
+        self.status
+            .borrow_mut()
+            .snapshot_facts(&self.snapshot)
+            .background
+            .as_deref()
+            .map(str::to_owned)
     }
 
     pub(super) fn status_is_working(&self) -> bool {
@@ -221,19 +241,25 @@ impl Runtime {
     }
 
     #[cfg(test)]
-    pub(super) fn conversation_status_base(&self, transitioning: bool) -> (Option<Icon>, &str) {
+    pub(super) fn conversation_status_base(&self, transitioning: bool) -> (Option<Icon>, String) {
         let (state, text) = self.status_inputs(&mut self.status.borrow_mut());
-        state.base(
+        let (glyph, label) = state.base(
             text,
             transitioning,
             state.errs(text, state.failure(text).as_ref()),
             state.children,
-        )
+        );
+        (glyph, label.to_owned())
     }
 
     fn status_inputs(&self, memo: &mut Memo) -> (State, Text<&str>) {
         let snapshot = &self.snapshot;
-        let (wait, children, first_failed) = memo.snapshot_facts(snapshot);
+        let &SnapshotFacts {
+            wait,
+            children,
+            first_failed,
+            ref background,
+        } = memo.snapshot_facts(snapshot);
         let working = snapshot.busy || children.working + children.waiting > 0;
         let choosing_attachments = self.choosing_attachments();
         let silently_parked = self.silently_parked();
@@ -267,6 +293,7 @@ impl Runtime {
             draft: self.is_draft(),
             ready: snapshot.ready || silently_parked,
             children,
+            background: background.clone(),
         };
         let text = Text {
             error: diagnostic_key(self.own_error()),
@@ -323,7 +350,7 @@ impl State {
     }
 
     fn base<'a>(
-        &self,
+        &'a self,
         text: Text<&'a str>,
         transitioning: bool,
         errs: bool,
@@ -380,7 +407,9 @@ impl State {
         } else if self.busy && text.detail == chat::WAITING_ON_BACKGROUND_WORK {
             (
                 Some(Icon::AgentBackground),
-                chat::WAITING_ON_BACKGROUND_WORK,
+                self.background
+                    .as_deref()
+                    .unwrap_or(chat::WAITING_ON_BACKGROUND_WORK),
             )
         } else if self.busy {
             (
@@ -405,9 +434,11 @@ impl State {
                 Some(Icon::AgentWorking),
                 one_or_many(children.working, "Subagent working", "Subagents working"),
             )
+        } else if let Some(background) = self.background.as_deref() {
+            // At rest, but not done: neither ready nor finished.
+            (Some(Icon::AgentBackground), background)
         } else if children.on_background_work > 0 {
-            // The conversation is at rest, but its chat still spins on its
-            // tab, sidebar row and Work card: neither ready nor finished.
+            // As its tab, sidebar row and Work card say.
             (
                 Some(Icon::AgentBackground),
                 one_or_many(
@@ -458,6 +489,12 @@ impl State {
             failed,
         } = if matches!(scope, Scope::Own) {
             Children::default()
+        } else if self.background.is_some() {
+            // Naming the commands says what those subagents wait for.
+            Children {
+                on_background_work: 0,
+                ..children
+            }
         } else {
             children
         };
@@ -495,6 +532,12 @@ impl State {
             || (working == 0 && waiting == 0 && on_background_work == 0 && failed == 0)
         {
             parts.push(label.to_owned());
+        }
+        // Neither a failure nor a subagent's hides that commands go on.
+        if let Some(background) = self.background.as_deref()
+            && parts.iter().all(|part| part != background)
+        {
+            parts.push(background.to_owned());
         }
         let mut agent_parts = Vec::new();
         if working > 0 {

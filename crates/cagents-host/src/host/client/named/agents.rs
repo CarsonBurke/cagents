@@ -121,12 +121,31 @@ pub(super) fn list_sessions(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    use crate::agent_execution::{Operation, directory::Listed};
-    let SessionListing {
+    let listing = session_listing(host, client_id, payload::<SessionListing>(frame)?)?;
+    reply::<SessionListing>(frame, proof, Recorded(listing), Vec::new())
+}
+
+pub(super) fn list_sessions_v2(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let SessionListingV2(request) = payload(frame)?;
+    let listing = session_listing(host, client_id, request)?;
+    reply::<SessionListingV2>(frame, proof, Recorded(listing), Vec::new())
+}
+
+fn session_listing(
+    host: &SharedHost,
+    client_id: ClientId,
+    SessionListing {
         authority,
         listed,
         answerers,
-    } = payload::<SessionListing>(frame)?;
+    }: SessionListing,
+) -> Result<crate::agent_execution::directory::ListingWithAnswerers, ProtocolError> {
+    use crate::agent_execution::{Operation, directory::Listed};
     let gate = control_gate(host);
     let _shared = gate.shared();
     // Admitted as the baseline read of the same sessions is.
@@ -142,11 +161,9 @@ pub(super) fn list_sessions(
             operation,
         },
     )?;
-    let listing =
-        crate::host::agent_execution::session_listing(host, &authority, listed, answerers)
-            // Refused as the baseline read's sentence is.
-            .map_err(|error| super::super::agent_acceptance_refusal(error.into()))?;
-    reply::<SessionListing>(frame, proof, listing, Vec::new())
+    crate::host::agent_execution::session_listing(host, &authority, listed, answerers)
+        // Refused as the baseline read's sentence is.
+        .map_err(|error| super::super::agent_acceptance_refusal(error.into()))
 }
 
 pub(super) fn hook_activity(
@@ -195,20 +212,44 @@ pub(super) fn mobile_sessions(
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     payload::<MobileSessions>(frame)?;
     let members = mobile_members(host, client_id, stream, Default::default())?;
-    let sessions = Some(members.into_iter().map(Into::into).collect());
+    listed_in_one_frame::<MobileSessions, _>(frame, proof, members)
+}
+
+pub(super) fn mobile_sessions_v2(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    payload::<MobileSessionsV2>(frame)?;
+    let members = mobile_members(host, client_id, stream, Default::default())?;
+    listed_in_one_frame::<MobileSessionsV2, _>(frame, proof, members)
+}
+
+/// Lists `members` in one frame, or `None` when they don't fit in one.
+fn listed_in_one_frame<R, const PROTOCOL: u16>(
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+    members: Vec<crate::agent_execution::directory::Member>,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError>
+where
+    R: Operation<Reply = Recorded<Option<Vec<MobileSession>>, PROTOCOL>>,
+{
+    let sessions: R::Reply = Recorded(Some(members.into_iter().map(Into::into).collect()));
     // Check the body before the named envelope allocates its encoded
     // payload. Check the full frame again to include its headers.
     if !postcard::experimental::serialized_size(&sessions).is_ok_and(|size| size <= MAX_FRAME_BYTES)
     {
-        return reply::<MobileSessions>(frame, proof, None, Vec::new());
+        return reply::<R>(frame, proof, Recorded(None), Vec::new());
     }
-    let combined = reply::<MobileSessions>(frame, proof, sessions, Vec::new())?;
+    let combined = reply::<R>(frame, proof, sessions, Vec::new())?;
     if postcard::experimental::serialized_size(&combined.0.wire())
         .is_ok_and(|size| size <= MAX_FRAME_BYTES)
     {
         Ok(combined)
     } else {
-        reply::<MobileSessions>(frame, proof, None, Vec::new())
+        reply::<R>(frame, proof, Recorded(None), Vec::new())
     }
 }
 

@@ -1003,8 +1003,10 @@ fn a_wider_inspector_narrows_itself_to_its_pane_rather_than_closing() {
     assert!(app.pane_inspectors.is_open(card));
     assert_eq!(
         app.pane_inspector_width(card),
-        800.0 - PANE_CONTENT_MIN_WIDTH
+        240.0,
+        "a side's worth of a narrow pane"
     );
+
     assert_eq!(
         app.pane_inspector_layout(card),
         Some(InspectorLayout::Docked)
@@ -1018,7 +1020,232 @@ fn a_wider_inspector_narrows_itself_to_its_pane_rather_than_closing() {
     drop(app.workspace.resize_viewport(1200.0));
     app.sync_pane_inspectors();
     assert!(app.pane_inspectors.is_open(card));
+    assert_eq!(app.pane_inspector_width(card), 360.0);
+    drop(app.workspace.resize_viewport(1800.0));
+    app.sync_pane_inspectors();
     assert_eq!(app.pane_inspector_width(card), design::INSPECTOR_MAX_WIDTH);
+}
+
+/// Resizing a pane back and forth about the narrowest that docks an
+/// inspector gives the inspector up once and takes it back once.
+#[test]
+fn a_pane_resized_about_the_limit_keeps_what_it_did_with_its_inspector() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let docks = |app: &mut Cagents, width: f32| {
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(width),
+        }));
+        app.pane_inspector_layout(card) == Some(InspectorLayout::Docked)
+    };
+    assert!(!docks(&mut app, 1200.0), "closed until opened");
+    app.open_pane_inspector_now(card);
+    for (width, docked) in [
+        (1200.0, true),
+        (width::DOCK_WIDTH, true),
+        (width::DOCK_WIDTH - 1.0, false),
+        (width::DOCK_WIDTH, false),
+        (width::DOCK_WIDTH + 20.0, false),
+        (width::DOCK_WIDTH + 30.0, true),
+        (width::DOCK_WIDTH + 1.0, true),
+    ] {
+        assert_eq!(docks(&mut app, width), docked, "at {width}");
+        assert!(app.pane_inspectors.keeps_open(card));
+    }
+
+    // Asked for where it just fits, it docks at once.
+    assert!(!docks(&mut app, width::DOCK_WIDTH - 1.0));
+    assert!(!docks(&mut app, width::DOCK_WIDTH + 1.0));
+    drop(app.update(Message::TogglePaneInspector(card)));
+    app.settle_pane_inspectors();
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Docked)
+    );
+}
+
+/// A pointer dragging the handle of `card`'s inspector in a pane `size`
+/// large, through the pane's own view.
+struct EdgeDrag {
+    card: CardId,
+    size: iced::Size,
+    cache: cosmic::iced::runtime::user_interface::Cache,
+}
+
+impl EdgeDrag {
+    fn new(card: CardId, size: iced::Size) -> Self {
+        Self {
+            card,
+            size,
+            cache: cosmic::iced::runtime::user_interface::Cache::new(),
+        }
+    }
+
+    /// Delivers `event` with the pointer `inward` from the pane's trailing
+    /// edge, and updates the app with what the view published.
+    fn send(&mut self, app: &mut Cagents, event: iced::mouse::Event, inward: f32) {
+        let at = iced::Point::new(self.size.width - inward, self.size.height - 60.0);
+        let event = match event {
+            iced::mouse::Event::CursorMoved { .. } => {
+                iced::mouse::Event::CursorMoved { position: at }
+            }
+            event => event,
+        };
+        let (messages, _) = pane_input(
+            app,
+            self.card,
+            self.size,
+            &mut self.cache,
+            Task::none(),
+            &[iced::Event::Mouse(event)],
+            iced::mouse::Cursor::Available(at),
+        );
+        for message in messages {
+            drop(app.update(message));
+        }
+    }
+
+    fn press(&mut self, app: &mut Cagents) {
+        // The handle runs down the gap before the card, beside a short card
+        // too.
+        let inward = app.pane_inspector_width(self.card) - CARD_GAP / 2.0;
+        let press = iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left);
+        self.send(app, press, inward);
+    }
+
+    /// Moves the pointer to where it asks for an inspector `width` wide.
+    fn drag(&mut self, app: &mut Cagents, width: f32) {
+        let moved = iced::mouse::Event::CursorMoved {
+            position: iced::Point::ORIGIN,
+        };
+        self.send(app, moved, width - CARD_GAP / 2.0);
+    }
+
+    fn release(&mut self, app: &mut Cagents) {
+        let release = iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left);
+        self.send(app, release, 0.0);
+    }
+}
+
+#[test]
+fn dragging_a_split_panes_inspector_resizes_it_there_and_leaves_wide_panes_alone() {
+    let size = iced::Size::new(830.0, 800.0);
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    drop(app.workspace.resize_viewport(size.width));
+    app.open_pane_inspector_now(card);
+    assert_eq!(app.pane_inspector_width(card), 249.0);
+    let mut edge = EdgeDrag::new(card, size);
+    edge.press(&mut app);
+    for width in [260.0, 300.0, 340.0] {
+        edge.drag(&mut app, width);
+        assert_eq!(
+            app.pane_inspector_width(card),
+            width,
+            "it follows the pointer"
+        );
+    }
+    edge.release(&mut app);
+    assert!(!app.pane_inspectors.is_dragged(card));
+    drop(app.workspace.resize_viewport(1800.0));
+    assert_eq!(
+        app.pane_inspector_width(card),
+        design::INSPECTOR_DEFAULT_WIDTH
+    );
+}
+
+#[test]
+fn an_inspector_dragged_shut_closes_and_comes_back_in_the_same_movement() {
+    for (width, layout) in [
+        (1200.0, InspectorLayout::Docked),
+        (600.0, InspectorLayout::Overlay),
+    ] {
+        let size = iced::Size::new(width, 800.0);
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        drop(app.workspace.resize_viewport(size.width));
+        app.open_pane_inspector_now(card);
+        assert_eq!(app.pane_inspector_layout(card), Some(layout));
+        let chosen = app.pane_inspector_width(card);
+
+        let mut edge = EdgeDrag::new(card, size);
+        edge.press(&mut app);
+        edge.drag(&mut app, CLOSE_BELOW + 10.0);
+        assert_eq!(app.pane_inspector_width(card), design::INSPECTOR_MIN_WIDTH);
+        assert!(
+            app.pane_inspectors.is_open(card),
+            "it holds at its narrowest for a while"
+        );
+        edge.drag(&mut app, CLOSE_BELOW - 10.0);
+        assert!(!app.pane_inspectors.is_open(card), "then snaps shut");
+        app.settle_pane_inspectors();
+        assert_eq!(app.pane_inspector_layout(card), None);
+        assert!(app.pane_inspectors.is_dragged(card));
+
+        // Out again without letting go.
+        edge.drag(&mut app, 260.0);
+        app.settle_pane_inspectors();
+        assert_eq!(app.pane_inspector_layout(card), Some(layout));
+        assert_eq!(app.pane_inspector_width(card), 260.0);
+
+        // Let go while shut, its toggle opens it as wide as it was before.
+        edge.drag(&mut app, 60.0);
+        app.settle_pane_inspectors();
+        edge.release(&mut app);
+        assert!(!app.pane_inspectors.is_dragged(card));
+        assert!(!app.pane_inspectors.is_open(card));
+        drop(app.update(Message::TogglePaneInspector(card)));
+        app.settle_pane_inspectors();
+        assert_eq!(app.pane_inspector_layout(card), Some(layout));
+        assert_eq!(app.pane_inspector_width(card), chosen);
+    }
+}
+
+/// A dialog that opens during a drag refuses its steps, but the drag ends.
+#[test]
+fn a_dialog_ends_a_drag_rather_than_holding_it() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    drop(app.workspace.resize_viewport(1200.0));
+    app.open_pane_inspector_now(card);
+    let step = |width| Message::ContextInspector(InspectorAction::Resize { card, width });
+    drop(app.update(step(300.0)));
+    assert!(app.pane_inspectors.is_dragged(card));
+    app.device_ui.open = true;
+    drop(app.update(step(250.0)));
+    assert_eq!(app.pane_inspector_width(card), 300.0);
+    drop(app.update(Message::ContextInspector(InspectorAction::ResizeFinished)));
+    assert!(!app.pane_inspectors.is_dragged(card));
+}
+
+/// The handle runs the pane's whole height in the gap before the card,
+/// however short the card is.
+#[test]
+fn the_handle_runs_along_the_inspectors_whole_edge() {
+    for (width, layout) in [
+        (1200.0, InspectorLayout::Docked),
+        (600.0, InspectorLayout::Overlay),
+    ] {
+        let size = iced::Size::new(width, 800.0);
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        drop(app.workspace.resize_viewport(size.width));
+        app.open_pane_inspector_now(card);
+        assert_eq!(app.pane_inspector_layout(card), Some(layout));
+        let (panel, controls) = panel_and_controls(&app, card, size);
+        let handle = card_control_id(card, "inspector.resize");
+        let (_, handle) = controls
+            .iter()
+            .find(|(id, _)| id.as_ref() == Some(&handle))
+            .expect("the inspector has its handle");
+        assert_eq!((handle.y, handle.height), (0.0, size.height));
+        let middle = panel.x + CARD_GAP / 2.0;
+        assert!(
+            (handle.center_x() - middle).abs() <= 0.5,
+            "{handle:?} in the gap before {panel:?}"
+        );
+    }
 }
 
 /// Where the pane's view lays out its inspector toggle.
@@ -1209,12 +1436,13 @@ fn pressing_the_content_beneath_an_overlay_puts_it_back() {
     // The card is as tall as what it holds, so the pane's foot is the
     // dimmed content, which answers the press as Escape does, and
     // nothing of the content beneath it.
-    assert!(press(iced::Point::new(
-        narrow.width / 2.0,
-        narrow.height - 4.0
-    )));
+    assert!(press(iced::Point::new(20.0, narrow.height - 4.0)));
     // The card's own top edge, between its controls, does not.
-    assert!(!press(iced::Point::new(narrow.width / 2.0, CARD_GAP + 1.0)));
+    let panel = app.pane_inspector_width(card);
+    assert!(!press(iced::Point::new(
+        narrow.width - panel / 2.0,
+        CARD_GAP + 1.0
+    )));
 }
 
 #[test]

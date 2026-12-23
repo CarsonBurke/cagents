@@ -65,9 +65,9 @@ impl Cagents {
         if let Action::Watched(generation, Watch::Board { board, .. }) = &action
             && *generation == self.work_ui.watch_generation()
         {
-            self.observe_pull_requests(|seen| seen.take_board(board));
+            self.observe_pull_requests_beside_work(|seen| seen.take_board(board));
             self.work_ui
-                .show_pull_requests(&self.pull_request_observations);
+                .take_pull_requests(&self.pull_request_observations);
         }
         let shown = self.work_ui.layout();
         let effect = self.work_ui.update(action);

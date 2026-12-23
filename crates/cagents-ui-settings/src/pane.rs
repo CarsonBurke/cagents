@@ -935,7 +935,7 @@ fn settings_category_controls<'a>(
                     .keywords("inspector open default closed panel new panes hide all inspectors show inspectors open with each pane inspector_open_by_default"),
                     setting_stepper(
                         "Inspector width",
-                        "Every docked inspector shares this width. Drag an inspector's edge to change it too.",
+                        "How wide an inspector is in a wide pane. A narrower pane gives it less. Drag an inspector's edge to set its width in panes of that size.",
                         &draft.inspector_width,
                         SettingsField::InspectorWidth,
                         design::INSPECTOR_MIN_WIDTH,

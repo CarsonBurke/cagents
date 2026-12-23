@@ -430,6 +430,22 @@ pub(super) fn section_chevron_id(card: CardId, section: Section) -> widget::Id {
     card_control_id(card, &format!("inspector.chevron.{section:?}"))
 }
 
+/// The room a section header's title keeps from the header's controls, its
+/// button's inset included.
+const HEADER_TITLE_ROOM: f32 = 76.0;
+
+/// The narrowest inspector whose Environment header names the device beside
+/// the quick actions. A narrower one shows only its icon.
+const NAMED_DEVICE_WIDTH: f32 = 256.0;
+
+/// How many controls fit beside the title of a section's header in an
+/// inspector `width` wide, the disclosure chevron included.
+fn header_slots(width: f32) -> usize {
+    let row = width - 2.0 * (super::pane_inspector::CARD_GAP + design::list::GUTTER);
+    let slots = (row - HEADER_TITLE_ROOM) / (design::DENSE_ROW_HEIGHT + space::XXS);
+    slots.max(1.0) as usize
+}
+
 impl Cagents {
     /// Whether `card`'s workspace section folds in its pane alone: the pane
     /// follows no conversation's pull requests or worktrees, as a terminal
@@ -869,6 +885,20 @@ impl Cagents {
             .filter(|pane| pane.section != Section::Environment)
             .nth(1)
             .is_some();
+        // A header short of room does without its grip: the section moves
+        // again once the inspector is wider. The workspace's switch is one
+        // control that takes the place of two.
+        let slots = header_slots(self.pane_inspector_width(card));
+        let grips: Vec<Section> = panes
+            .iter()
+            .filter(|pane| {
+                let controls = pane.controls.len()
+                    + if pane.revealed.is_some() { 2 } else { 0 }
+                    + usize::from(pane.section == Section::Workspace);
+                movable && pane.section != Section::Environment && controls + 2 <= slots
+            })
+            .map(|pane| pane.section)
+            .collect();
         // Watch every section drawn beneath Environment, so focus transfers
         // to its chevron when its grip disappears without attempting to focus
         // a vanished section's chevron.
@@ -879,7 +909,9 @@ impl Cagents {
             })
             .map(|section| {
                 (
-                    movable.then(|| section_grip_id(card, section)),
+                    grips
+                        .contains(&section)
+                        .then(|| section_grip_id(card, section)),
                     section_chevron_id(card, section),
                 )
             })
@@ -915,7 +947,7 @@ impl Cagents {
                     controls,
                     revealed,
                     open,
-                    movable,
+                    grips.contains(&section),
                 )
             };
             let mut block = widget::column::with_capacity(2)
@@ -1025,14 +1057,21 @@ impl Cagents {
             "{device}, environment, {}",
             if open { "expanded" } else { "collapsed" }
         );
-        let label: Element<'a, Message> = widget::row::with_children(vec![
-            crate::ui_controls::passive_icon(Icon::Display.handle(), design::COMPACT_ICON_SIZE),
-            crate::ui_controls::FadeText::heading(device).into(),
+        let mut lead: Vec<Element<'a, Message>> = Vec::with_capacity(2);
+        lead.push(crate::ui_controls::passive_icon(
+            Icon::Display.handle(),
+            design::COMPACT_ICON_SIZE,
+        ));
+        if self.pane_inspector_width(card) >= NAMED_DEVICE_WIDTH {
+            lead.push(crate::ui_controls::FadeText::heading(device).into());
+        }
+        let label = crate::ui_controls::trailing(
+            widget::row::with_children(lead)
+                .spacing(space::XS)
+                .align_y(Alignment::Center),
             crate::ui_controls::passive_icon(chevron.handle(), design::COMPACT_ICON_SIZE),
-        ])
-        .spacing(space::XS)
-        .align_y(Alignment::Center)
-        .into();
+            space::XS,
+        );
         let disclosure = widget::button::custom(widget::container(label).center_y(Length::Fill))
             .name(name)
             .id(section_header_id(card, Section::Environment))
@@ -1130,16 +1169,23 @@ impl Cagents {
             if open { "expanded" } else { "collapsed" }
         );
         let mut label: Vec<Element<'a, Message>> = Vec::with_capacity(4);
-        let heading = design::section_heading(title).wrapping(iced::widget::text::Wrapping::None);
-        label.push(match tip {
+        let heading = crate::ui_controls::FadeText::section_heading(title);
+        let heading: Element<'a, Message> = match tip {
             Some(tip) => crate::interaction::tooltip(heading, tip),
             None => heading.into(),
+        };
+        label.push(match count {
+            Some((count, tone)) => {
+                name.push_str(", ");
+                name.push_str(description.as_deref().unwrap_or(&count));
+                crate::ui_controls::trailing(
+                    heading,
+                    crate::ui_controls::count_badge(count, tone),
+                    space::XS,
+                )
+            }
+            None => heading,
         });
-        if let Some((count, tone)) = count {
-            name.push_str(", ");
-            name.push_str(description.as_deref().unwrap_or(&count));
-            label.push(crate::ui_controls::count_badge(count, tone));
-        }
         let has_scope = scope.is_some();
         if let Some((icon, scope)) = scope {
             name.push_str(", for ");
@@ -1147,7 +1193,9 @@ impl Cagents {
             label.push(
                 widget::row::with_children(vec![
                     crate::ui_controls::passive_icon(icon, design::COMPACT_ICON_SIZE),
-                    crate::ui_controls::FadeText::caption(scope).into(),
+                    crate::ui_controls::FadeText::caption(scope)
+                        .least(24.0)
+                        .into(),
                 ])
                 .spacing(space::XXS)
                 .align_y(Alignment::Center)
@@ -1272,9 +1320,15 @@ impl Cagents {
     /// checkout is, the folder's path, and the branch with its upstream.
     fn environment_section(&self, card: CardId, elsewhere: bool) -> Element<'_, Message> {
         let place = self.pane_place(card);
+        // What ends a row is secondary to its name.
+        let trailing_room = (self.pane_inspector_width(card) * 0.4).min(160.0);
         let remote = elsewhere || crate::device::is_remote();
         let mut rows: Vec<Element<'_, Message>> = Vec::with_capacity(3);
+        // A tooltip says in full what a narrow inspector cuts short.
         let detail = |icon: Icon, text: String, trailing: Option<String>| -> Element<'_, Message> {
+            let whole = trailing
+                .as_ref()
+                .map_or_else(|| text.clone(), |trailing| format!("{text} · {trailing}"));
             let mut row: Vec<Element<'_, Message>> = vec![
                 widget::container(crate::ui_controls::passive_icon(
                     icon.handle(),
@@ -1292,15 +1346,15 @@ impl Cagents {
                         crate::ui_controls::FadeText::caption(trailing)
                             .class(cosmic::theme::Text::Custom(design::muted_text)),
                     )
-                    .max_width(160.0)
+                    .max_width(trailing_room)
                     .into(),
                 );
             }
-            widget::row::with_children(row)
+            let row = widget::row::with_children(row)
                 .spacing(design::list::GAP)
                 .align_y(Alignment::Center)
-                .height(design::DENSE_ROW_HEIGHT)
-                .into()
+                .height(design::DENSE_ROW_HEIGHT);
+            crate::interaction::tooltip(row, whole)
         };
         match place.project {
             Some(project) => {
@@ -1309,15 +1363,13 @@ impl Cagents {
                     project,
                     Some(if remote { "Remote" } else { "Local" }.to_owned()),
                 ));
-                rows.push(
-                    widget::container(
-                        crate::ui_controls::FadeText::caption(place.path)
-                            .class(cosmic::theme::Text::Custom(design::muted_text)),
-                    )
-                    .padding(Padding::ZERO.left(design::list::ICON + design::list::GAP))
-                    .width(Length::Fill)
-                    .into(),
-                );
+                let path = widget::container(
+                    crate::ui_controls::FadeText::caption(place.path.clone())
+                        .class(cosmic::theme::Text::Custom(design::muted_text)),
+                )
+                .padding(Padding::ZERO.left(design::list::ICON + design::list::GAP))
+                .width(Length::Fill);
+                rows.push(crate::interaction::tooltip(path, place.path));
             }
             None => rows.push(detail(Icon::Folder, place.label, None)),
         }
@@ -1578,27 +1630,34 @@ impl Cagents {
             ),
             _ => (None, None),
         };
+        let switch_to = |choice: WorkspaceView| {
+            crate::ui_controls::icon_button(
+                choice.icon(),
+                format!("Show {}", choice.label().to_lowercase()),
+            )
+            .dense()
+            .on_press_maybe((!self.modal_is_open()).then_some(Message::ContextSection(
+                Action::ShowIn { card, view: choice },
+            )))
+        };
         // One view is not a choice: a plain folder draws no switch.
-        let controls = if git {
-            vec![crate::ui_controls::segmented_controls(
-                [WorkspaceView::SourceControl, WorkspaceView::Files]
-                    .into_iter()
-                    .map(|choice| {
-                        crate::ui_controls::icon_button(
-                            choice.icon(),
-                            format!("Show {}", choice.label().to_lowercase()),
-                        )
-                        .dense()
-                        .selected(open && view == choice)
-                        .on_press_maybe((!self.modal_is_open()).then_some(Message::ContextSection(
-                            Action::ShowIn { card, view: choice },
-                        )))
-                        .into()
-                    })
-                    .collect(),
-            )]
-        } else {
-            Vec::new()
+        let switch = |whole: bool| -> Option<Element<'_, Message>> {
+            let views = [WorkspaceView::SourceControl, WorkspaceView::Files];
+            git.then(|| {
+                if whole {
+                    crate::ui_controls::segmented_controls(
+                        views
+                            .into_iter()
+                            .map(|choice| switch_to(choice).selected(open && view == choice).into())
+                            .collect(),
+                    )
+                } else {
+                    // Short of room, the title says which view this is and
+                    // the switch offers the other.
+                    let [changes, files] = views;
+                    switch_to(if view == changes { files } else { changes }).into()
+                }
+            })
         };
         // Every open inspector shows its own worktree's changes and files
         // directly, sharing source-control state across panes on the same
@@ -1607,7 +1666,8 @@ impl Cagents {
         let mut title: Cow<'_, str> = view.label().into();
         let mut tip = None;
         let mut spoken = None;
-        let mut controls = controls;
+        let mut controls: Vec<Element<'_, Message>> = Vec::new();
+        let mut whole_switch = true;
         let mut body = None;
         let (mut count, mut description) = (count, description);
         // A chat's changes lead with a summary; an editor pane, where the
@@ -1658,22 +1718,35 @@ impl Cagents {
                 ));
             }
             let map_action = move |action| Message::InspectorSidebar(card, action);
+            let mut copy_branch = panel.copy_branch;
+            let mut arrange = if listed { panel.controls } else { Vec::new() };
+            // Beside the chevron. A header short of room gives up copying the
+            // branch, then half its switch, then how the list is arranged;
+            // what acts on the branch stays.
+            let mut wanted = 1
+                + leading.len()
+                + usize::from(copy_branch.is_some())
+                + usize::from(panel.upload.is_some())
+                + arrange.len()
+                + if git { 2 } else { 0 };
+            let slots = header_slots(self.pane_inspector_width(card));
+            if wanted > slots && copy_branch.take().is_some() {
+                wanted -= 1;
+            }
+            if wanted > slots && git {
+                whole_switch = false;
+                wanted -= 1;
+            }
+            if wanted > slots {
+                arrange.clear();
+            }
             leading.extend(
-                panel
-                    .copy_branch
+                copy_branch
                     .into_iter()
                     .chain(panel.upload)
+                    .chain(arrange)
                     .map(move |control| control.map(map_action)),
             );
-            if listed {
-                leading.extend(
-                    panel
-                        .controls
-                        .into_iter()
-                        .map(move |control| control.map(map_action)),
-                );
-            }
-            leading.append(&mut controls);
             controls = leading;
             // A failed push or a refused read is said even while the list
             // is folded away. Each part keeps its place in the column, so the
@@ -1710,6 +1783,7 @@ impl Cagents {
                     .into(),
             );
         }
+        controls.extend(switch(whole_switch));
         // The header names the work only where the branch beneath does not.
         // A remote device's panels show the device, not this work.
         let header = (tip.is_none() && !crate::device::is_remote())
@@ -2721,6 +2795,7 @@ pub(super) mod tests {
         app.sidebar_model = sidebar::test_support::panel_model();
         app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
         let card = app.workspace.focused().unwrap();
+        drop(app.workspace.resize_viewport(1600.0));
         let project = app.sidebar_model.projects[0].id;
         let repository = app.sidebar_model.projects[0].repository.clone();
         let worktree = app.sidebar_model.projects[0].worktrees[0].path.clone();

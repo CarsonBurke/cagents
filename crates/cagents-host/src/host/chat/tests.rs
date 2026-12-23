@@ -5654,6 +5654,7 @@ fn interactive_chat_streaming_reads_and_commands_do_not_block_on_host_mutex() {
             Update::Activity {
                 state: crate::agent::ActivityState::Working,
                 generation: 1,
+                background: None,
             },
         );
         let read_copy = process(

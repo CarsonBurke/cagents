@@ -614,7 +614,7 @@ fn coordinators(
 pub(super) fn activity(host: &HostLock, session: &Session, state: ActivityState) {
     if state != ActivityState::Unknown
         && let Some(unfinished) = host.services().unfinished()
-        && unfinished.observe(session, Some(state != ActivityState::Idle), None)
+        && unfinished.observe(session, Some(state.is_unfinished()), None)
     {
         host.watchers().notifications_changed();
     }
@@ -673,7 +673,7 @@ pub(super) fn hosted(state: &HostState, id: TerminalId) {
     // A provider that is still being reached has reported what it runs.
     let working = match handle.activity() {
         ActivityState::Unknown => None,
-        activity => Some(activity != ActivityState::Idle),
+        activity => Some(activity.is_unfinished()),
     };
     let commands = handle.background_commands();
     if working.is_none() && commands.is_empty() {
@@ -699,10 +699,12 @@ pub(super) fn restored(host: &SharedHost) {
         }
     }
     unfinished.restored(|id| {
-        state.chats.get(&id).is_some_and(|record| {
-            let handle = record.handle();
-            !handle.is_ending() && !handle.is_read_only_history() && !handle.lost_helper()
-        })
+        // A held agent only lacks its console: its provider still works.
+        state.held_agent(id).is_some()
+            || state.chats.get(&id).is_some_and(|record| {
+                let handle = record.handle();
+                !handle.is_ending() && !handle.is_read_only_history() && !handle.lost_helper()
+            })
     });
 }
 

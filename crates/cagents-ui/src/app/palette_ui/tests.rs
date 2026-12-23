@@ -892,7 +892,7 @@ fn selected_no_op_command_restores_retained_settings_input() {
     let renderer = super::super::tests::headless_renderer();
     let mut tree = Tree::new(focus_fixture_view(&app).as_widget());
     let open = app.update_palette(Action::Open);
-    let _ = app.update_palette(Action::Query("turn on tab moves focus".into()));
+    let _ = app.update_palette(Action::Query("toggle projects sidebar".into()));
     assert_eq!(app.palette_entries().len(), 1);
     let _ = focus_fixture_step(&app, &mut tree, &renderer, open, false);
     let submit = app.update_palette(Action::Submit);
@@ -1419,7 +1419,7 @@ fn a_picker_orders_by_match_then_recent_use() {
                 expected
                     .into_iter()
                     .map(|(label, hint, message)| {
-                        (label, app.palette_detail(&hint).to_owned(), message)
+                        (label, app.palette_detail(&hint).into_owned(), message)
                     })
                     .collect()
             ),
@@ -1964,7 +1964,7 @@ fn palette_row_accessibility_keeps_actionable_full_labels_after_target_reset() {
         "Archive held agent with a complete accessible name".into();
     let mut other = app.card_state(original).unwrap().clone();
     other.id = CardId::new();
-    other.title = "Unrelated archive held agent".into();
+    other.title = "Unrelated archive held agent with an even longer accessible name".into();
     let replacement = other.id;
     app.worktree_owners.insert(replacement, path.clone());
     Arc::make_mut(&mut app.durable)
@@ -1984,7 +1984,11 @@ fn palette_row_accessibility_keeps_actionable_full_labels_after_target_reset() {
         original,
         "Archive held agent with a complete accessible name",
     );
-    assert_button(&before, replacement, "Unrelated archive held agent");
+    assert_button(
+        &before,
+        replacement,
+        "Unrelated archive held agent with an even longer accessible name",
+    );
     app.card_state_mut(replacement).unwrap().title = "Held new agent".into();
     // As the projection after the rename rebuilds them.
     app.refresh_palette();
@@ -2109,7 +2113,7 @@ fn native_palette_press_survives_status_refresh_of_the_same_target() {
         .results()
         .find(|entry| entry.identity == Some(EntryIdentity::Pane(target)))
         .map(|entry| app.palette_detail(&entry.detail));
-    assert_eq!(shown, Some("• Unread"));
+    assert_eq!(shown.as_deref(), Some("• Unread"));
     let (_, messages) = palette_pointer_step(
         &app,
         &mut tree,

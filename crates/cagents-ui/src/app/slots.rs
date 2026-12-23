@@ -813,7 +813,7 @@ impl Cagents {
         let attention = self.sidebar_state.card_attention(card);
         let need = if attention.needs_attention() {
             0
-        } else if attention.only_working() {
+        } else if attention.only_in_progress() {
             1
         } else {
             2

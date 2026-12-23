@@ -899,6 +899,34 @@ impl Unfinished {
     }
 }
 
+/// What the resting agents a row speaks for left running, as its tooltip and
+/// accessible name say it: "Waiting for a background command: cargo build".
+/// `None` when there are none.
+pub fn background_line<'a>(
+    agents: impl IntoIterator<
+        Item = (
+            crate::agent::ActivityState,
+            &'a crate::agent::background::Background,
+        ),
+    >,
+    now: u64,
+) -> Option<String> {
+    /// Agents described before the rest are only counted.
+    const DESCRIBED: usize = 3;
+    let mut agents = agents.into_iter();
+    let mut line = agents
+        .by_ref()
+        .take(DESCRIBED)
+        .map(|(state, background)| background.sentence(state, now))
+        .collect::<Vec<_>>();
+    match agents.count() {
+        0 => {}
+        1 => line.push("and 1 more agent".into()),
+        more => line.push(format!("and {more} more agents")),
+    }
+    (!line.is_empty()).then(|| line.join("; "))
+}
+
 /// One project-level channel row.
 ///
 /// A channel is a container: `chats` counts the conversations open inside it,
@@ -923,6 +951,9 @@ pub struct SidebarChannel {
     pub scheduled: Option<String>,
     /// What the channel's stopped chats left unfinished.
     pub unfinished: Option<Unfinished>,
+    /// What the channel's resting agents left running; see
+    /// [`background_line`].
+    pub background: Option<String>,
     /// The Git branch of this channel's checkout, shown in the row's tooltip
     /// and accessible name when the channel's title does not already name it.
     pub branch: Option<String>,
@@ -993,6 +1024,14 @@ impl SidebarChannel {
         self
     }
 
+    /// What the channel's resting agents left running; see
+    /// [`background_line`].
+    pub fn with_background(mut self, background: Option<String>) -> Self {
+        self.background = background;
+        self.describe();
+        self
+    }
+
     /// The Git branch of this channel's checkout; see [`Self::branch`].
     pub fn with_branch(mut self, branch: Option<String>) -> Self {
         self.branch = branch;
@@ -1059,6 +1098,7 @@ impl SidebarChannel {
             plan: self.members.agents_in(ChannelMemberState::Plan),
             question: self.members.agents_in(ChannelMemberState::Question),
             limited: self.members.agents_in(ChannelMemberState::Limited),
+            background: self.members.agents_in(ChannelMemberState::Background),
             ..AttentionSummary::default()
         };
         let attention = self.attention.without(described).description();
@@ -1075,6 +1115,7 @@ impl SidebarChannel {
             branch.as_deref(),
             Some(attention.as_str()),
             self.unfinished.as_ref().map(|left| &*left.described),
+            self.background.as_deref(),
         ]
         .into_iter()
         .chain([scheduled.as_deref(), self.notification_preview.as_deref()])
@@ -1116,6 +1157,7 @@ impl SidebarChannel {
             notification_preview: None,
             scheduled: None,
             unfinished: None,
+            background: None,
             branch: None,
             members: ChannelMembers::default(),
             chats,
@@ -3264,6 +3306,9 @@ struct NavigationListState {
     /// What each row outside the channels says its stopped chats left
     /// unfinished. A row reads it with one lookup.
     row_unfinished: BTreeMap<ChatRow, Unfinished>,
+    /// What each row outside the channels says its resting chats left
+    /// running; see [`background_line`].
+    row_backgrounds: BTreeMap<ChatRow, Arc<str>>,
     /// Worktrees holding at least one open pane. Derived by the application
     /// after its updates, never while drawing, so each row's read is one
     /// lookup however many cards are open.
@@ -3319,7 +3364,7 @@ impl NavigationListState {
         self.lists_panes(project)
             || (self.filter == SidebarFilter::Attention
                 && (self.lists_card(card)
-                    || card.attention.only_working()
+                    || card.attention.only_in_progress()
                     || self.held_in_progress(SelectionRow::Card(card.id))))
     }
 
@@ -3458,6 +3503,10 @@ impl NavigationListState {
                 .row_unfinished
                 .get(&ChatRow::Worktree(project, worktree))
                 .cloned(),
+            background: self
+                .row_backgrounds
+                .get(&ChatRow::Worktree(project, worktree))
+                .cloned(),
         }
     }
 
@@ -3566,6 +3615,11 @@ impl NavigationListState {
     /// What `row`'s stopped chats left unfinished, if anything.
     fn row_unfinished(&self, row: ChatRow) -> Option<&Unfinished> {
         self.row_unfinished.get(&row)
+    }
+
+    /// What `row`'s resting chats left running, if anything.
+    fn row_background(&self, row: ChatRow) -> Option<&str> {
+        self.row_backgrounds.get(&row).map(AsRef::as_ref)
     }
 
     /// Whether `row` can be opened in a new slot now: a channel or pane,
@@ -3761,9 +3815,13 @@ pub struct SidebarState {
     /// What each pane's provider will run by itself, as its outline; see
     /// [`Self::set_card_schedule`]. Never holds an empty schedule.
     card_schedules: BTreeMap<CardId, crate::chat::Schedule>,
-    /// Counts changes to [`Self::card_schedules`], so a caller can tell
-    /// whether any changed without comparing them.
-    schedules_revision: u64,
+    /// What each pane's agent left going when it last reported that it does
+    /// nothing itself; see [`Self::card_background`].
+    card_backgrounds: BTreeMap<CardId, crate::agent::background::Background>,
+    /// Counts changes to [`Self::card_schedules`] and
+    /// [`Self::card_backgrounds`], so a caller can tell whether any changed
+    /// without comparing them.
+    resting_revision: u64,
     /// The checkout row the workspace files each open pane outside every
     /// channel under: its recorded scope, or else the checkout holding its
     /// launch directory. Derived by the application after its updates, it
@@ -3844,6 +3902,8 @@ pub enum SidebarAction {
     FocusFirstSearchResult,
     ScrollProjects(f32),
     ToggleProjects,
+    /// Folds the pane to its rail or unfolds it, as dragging its edge does.
+    SetProjectsCollapsed(bool),
     RenameChannel(ChannelId),
     MarkChannelRead(ChannelId),
     /// The person says the row's stopped chats left nothing to do, whatever

@@ -141,8 +141,13 @@ pub fn section_heading<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> 
     cosmic::widget::text::body(text)
         .size(TEXT_DESCRIPTION)
         .line_height(LineHeight::Absolute(LINE_DESCRIPTION.into()))
-        .font(weighted(Weight::Semibold))
+        .font(section_heading_font())
         .class(cosmic::theme::Text::Custom(muted_text))
+}
+
+/// The face of [`section_heading`], for a widget that cannot be built from it.
+pub fn section_heading_font() -> Font {
+    weighted(Weight::Semibold)
 }
 
 /// The compact line box of an option row's secondary description.

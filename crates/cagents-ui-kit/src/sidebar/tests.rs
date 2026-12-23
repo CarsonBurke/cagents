@@ -284,7 +284,6 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
             &state.nav,
             Some(state.project_attention(project.id)),
             None,
-            None,
         ),
     );
     assert!(
@@ -1253,7 +1252,6 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
             &state.nav,
             Some(state.project_attention(project.id)),
             None,
-            None,
         ),
     );
     assert!(
@@ -1291,7 +1289,6 @@ fn compact_project_initials_paint_bright_inside_the_colored_chip() {
                 false,
                 &NavigationListState::default(),
                 Some(AttentionSummary::default()),
-                None,
                 None,
             );
             let mut tree = Tree::new(&element);
@@ -5672,6 +5669,7 @@ fn a_worktree_name_counts_each_agent_by_what_it_is_doing() {
             has_panes: true,
             scheduled: None,
             unfinished: None,
+            background: None,
         };
         let name = worktree_accessible_name(&row, &state).into_owned();
         assert_eq!(
@@ -10953,30 +10951,35 @@ fn the_first_row_leaves_the_window_controls_their_corner() {
     }
     let renderer = headless_renderer();
     let shortcuts = crate::settings::KeyboardShortcuts::default();
-    // The row's first control: settings in the expanded row, and the
-    // projects toggle atop the rail.
-    let first = |compact: bool, controls: Option<WindowControls>| {
+    // Where a control of a pane `width` wide is laid out.
+    let place = |compact: bool, width: f32, controls: Option<WindowControls>, id: Id| {
         // Padded as the pane pads it.
         let mut element = Element::from(
-            widget::container(utilities(compact, false, 0, &shortcuts, controls))
+            widget::container(utilities(compact, width, false, 0, &shortcuts, controls))
                 .padding([0.0, space::XS]),
         );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
             &mut tree,
             &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(EXPANDED_WIDTH_MIN, 400.0)),
+            &layout::Limits::new(Size::ZERO, Size::new(width, 400.0)),
         );
-        let id = if compact {
-            Id::new("command.toggle-projects")
-        } else {
-            stable_id("settings")
-        };
         let mut found = Find(id, None);
         element
             .as_widget_mut()
             .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
-        found.1.expect("the row's first control is laid out")
+        found.1.expect("the control is laid out")
+    };
+    let toggle = || Id::new("command.toggle-projects");
+    // The first control: settings in the expanded row, and the projects
+    // toggle atop the rail.
+    let first = |compact: bool, controls| {
+        let id = if compact {
+            toggle()
+        } else {
+            stable_id("settings")
+        };
+        place(compact, DEFAULT_EXPANDED_WIDTH, controls, id)
     };
     let controls = WindowControls {
         width: 76.0,
@@ -10989,10 +10992,21 @@ fn the_first_row_leaves_the_window_controls_their_corner() {
     let (bare, kept) = (first(true, None), first(true, Some(controls)));
     assert!(bare.y < controls.height, "{bare:?}");
     assert_eq!((kept.x, kept.y), (bare.x, controls.height));
+
+    // With no room for the row beside them, the toggle keeps the corner's
+    // row and the rest start beneath it.
+    let narrow = |id| place(false, EXPANDED_WIDTH_MIN, Some(controls), id);
+    let toggle = narrow(toggle());
+    assert!(toggle.x >= controls.width && toggle.x + toggle.width <= EXPANDED_WIDTH_MIN);
+    assert_eq!(toggle.width, design::PRIMARY_CONTROL_SIZE);
+    let settings = narrow(stable_id("settings"));
+    assert!(settings.x < controls.width && settings.y >= toggle.y + toggle.height);
+    let work = narrow(stable_id("work"));
+    assert!(work.y == settings.y && work.x + work.width <= EXPANDED_WIDTH_MIN);
 }
 
 #[test]
-fn projects_header_keeps_its_title_and_controls_within_the_minimum_width() {
+fn projects_header_keeps_its_controls_whole_within_the_minimum_width() {
     let renderer = headless_renderer();
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
     let state = SidebarState::default();
@@ -11021,13 +11035,19 @@ fn projects_header_keeps_its_title_and_controls_within_the_minimum_width() {
         for child in node.children() {
             assert!(child.bounds().x + child.bounds().width <= width);
         }
+        for control in node.children().iter().rev().take(4) {
+            assert_eq!(control.bounds().width, design::PRIMARY_CONTROL_SIZE);
+        }
         // The tooltip's title names the control; its shortcut describes it.
         assert!(
-            accessible_descriptions(&renderer, utilities(false, false, 0, &shortcuts, None))
-                .contains(&(
-                    "Hide Projects sidebar".to_owned(),
-                    "Shortcut: Alt+B".to_owned()
-                ))
+            accessible_descriptions(
+                &renderer,
+                utilities(false, DEFAULT_EXPANDED_WIDTH, false, 0, &shortcuts, None)
+            )
+            .contains(&(
+                "Hide Projects sidebar".to_owned(),
+                "Shortcut: Alt+B".to_owned()
+            ))
         );
     }
 }
@@ -14539,11 +14559,67 @@ fn primary_worktree_matches_repository_root_or_git_directory() {
     assert!(!is_primary_worktree(bare, Path::new("/repo")));
 }
 
+/// The rail keeps the handle that folded the pane to it, at its own edge, so
+/// the pane can be dragged open again.
+#[test]
+fn the_pane_and_its_rail_both_end_in_the_resize_handle() {
+    use cosmic::iced::advanced::widget::Operation;
+    struct Handle(Option<Rectangle>);
+    impl Operation for Handle {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&Id>,
+            bounds: Rectangle,
+            _: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+        ) {
+            if id == Some(&resize_handle_id()) {
+                self.0 = Some(bounds);
+            }
+        }
+    }
+    let renderer = headless_renderer();
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let state = SidebarState::default();
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    for (mode, saved, width) in [
+        (SidebarMode::Expanded, 200.0, 200.0),
+        (SidebarMode::Expanded, 40.0, EXPANDED_WIDTH_MIN),
+        (SidebarMode::Compact, 200.0, COMPACT_WIDTH),
+    ] {
+        let mut element = view_inner(
+            &model,
+            &state,
+            mode,
+            saved,
+            false,
+            &shortcuts,
+            WindowCorner::default(),
+        );
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(1200.0, 700.0)),
+        );
+        let mut handle = Handle(None);
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut handle);
+        let handle = handle.0.expect("the edge has its handle");
+        assert_eq!(handle.x + handle.width, width, "{mode:?}");
+        assert_eq!(handle.height, 700.0, "{mode:?}: along the whole edge");
+    }
+}
+
 #[test]
 fn the_resize_handle_is_a_named_focusable_splitter() {
     use iced_accessibility::accesskit::{Action, Role};
 
-    let handle: Element<'_, SidebarAction> = resize_handle(DEFAULT_EXPANDED_WIDTH, false).into();
+    let handle: Element<'_, SidebarAction> =
+        resize_handle(DEFAULT_EXPANDED_WIDTH, false, false).into();
     assert_eq!(
         handle.as_widget().id().map(|id| id.to_string()),
         Some(resize_handle_id().to_string()),

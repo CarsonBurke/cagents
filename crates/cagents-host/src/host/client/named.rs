@@ -2,18 +2,18 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow, AttachCheckedTerminal,
-    AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
-    AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
+    AccountModels, AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow,
+    AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane,
+    AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
     AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
     CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
     ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
     ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, ChatUnfinished,
-    ChatUnfinishedReply, MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
-    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    ChatUnfinishedReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation,
+    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, Recorded,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SessionListing, SessionListingV2, TerminalHookActivity,
+    UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 mod accounts;
@@ -170,6 +170,7 @@ fn dispatch(
             device::update_interruption(host, client_id, frame, proof)
         }
         Some(AccountsHistory::CAPABILITY) => accounts::history(host, client_id, frame, proof),
+        Some(AccountModels::CAPABILITY) => accounts::models(host, client_id, frame, proof),
         Some(RoutingUsage::CAPABILITY) => accounts::routing_usage(host, client_id, frame, proof),
         Some(crate::workspace_model::arrange::Arrangement::CAPABILITY) => {
             workspace::arrange(host, client_id, frame, proof)
@@ -187,6 +188,9 @@ fn dispatch(
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
         Some(ChatAutomations::CAPABILITY) => automations::for_chat(host, client_id, frame, proof),
         Some(SessionListing::CAPABILITY) => agents::list_sessions(host, client_id, frame, proof),
+        Some(SessionListingV2::CAPABILITY) => {
+            agents::list_sessions_v2(host, client_id, frame, proof)
+        }
         Some(CandidateRevision::CAPABILITY) => candidates::revision(host, client_id, frame, proof),
         Some(CandidateList::CAPABILITY) => candidates::list(host, client_id, frame, proof),
         Some(CandidateSteward::CAPABILITY) => candidates::steward(host, client_id, frame, proof),
@@ -246,6 +250,9 @@ fn dispatch(
         Some(ChatAnswerPending::CAPABILITY) => chats::answer(host, client_id, frame, proof),
         Some(MobileSessions::CAPABILITY) => {
             agents::mobile_sessions(host, client_id, stream, frame, proof)
+        }
+        Some(MobileSessionsV2::CAPABILITY) => {
+            agents::mobile_sessions_v2(host, client_id, stream, frame, proof)
         }
         Some(ChatPendingRequests::CAPABILITY) => {
             chats::pending_requests(host, client_id, stream, frame, proof)

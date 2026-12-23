@@ -15,6 +15,9 @@ pub(super) struct State {
     pub(super) queued: close_queue::State,
     /// The ended pane whose terminal the daemon is being asked to release.
     pub(super) completed_release: Option<CardId>,
+    /// That pane, where nobody pressed Close: anything but a finished
+    /// release leaves it open, with nothing asked or reported.
+    pub(super) tidying: Option<CardId>,
     /// Terminal panes hidden from the strip while the daemon is asked to
     /// close their terminals. Each comes back if its close doesn't complete.
     /// The strip's own record is lost when it is rebuilt; this one is not.
@@ -44,6 +47,7 @@ mod state_tests {
         let state = State::default();
         assert!(state.intent.is_none());
         assert!(state.completed_release.is_none());
+        assert!(state.tidying.is_none());
         assert!(state.hidden.is_empty());
         assert!(state.held_answer.is_none());
         assert!(state.kept_panes.is_empty());
@@ -860,6 +864,28 @@ impl Cagents {
         self.close_card_as(card, true, true)
     }
 
+    /// Closes `card` once it has served its purpose, as a sign-in that worked
+    /// has, for a reader who pressed no Close. What its terminal started may
+    /// be theirs by now, as the browser a sign-in opened is, so while any of
+    /// it runs the pane stays as it is.
+    pub(super) fn tidy_ended_terminal(&mut self, card: CardId) -> Task<Message> {
+        if self.ended_terminal(card).is_none()
+            || self.chat_close_dialog_visible()
+            || self.pane_close_owned(card)
+            || self.another_close_under_way(card)
+        {
+            return Task::none();
+        }
+        if !self.workspace.order().any(|id| id == card) {
+            return self.retire_offstrip_card(card);
+        }
+        self.reset_shared_removal_for_new_close(card);
+        let close = self.close_card_as(card, false, true);
+        self.terminal_close_state.tidying =
+            (self.terminal_close_state.completed_release == Some(card)).then_some(card);
+        close
+    }
+
     /// Closes `card` from outside the strip on screen, which has no widget
     /// for it to hand focus from. It only retires the card: whatever the
     /// card ran must already have ended or been closed through the daemon,
@@ -1089,6 +1115,11 @@ impl Cagents {
         if self.terminal_close_state.completed_release == Some(card) {
             self.terminal_close_state.completed_release = None;
         }
+        let tidying = self
+            .terminal_close_state
+            .tidying
+            .take_if(|tidied| *tidied == card)
+            .is_some();
         if !self.card_state(card).is_some_and(|state| {
             state.existence.is_open()
                 && matches!(&state.kind, CardKind::Terminal(current) if current == &session)
@@ -1102,6 +1133,18 @@ impl Cagents {
                     self.next_queued_card_close(),
                 ]);
             }
+            return self.next_queued_card_close();
+        }
+        if tidying
+            && !matches!(
+                &result,
+                Ok(CompletedCloseOutcome::Closed
+                    | CompletedCloseOutcome::ClosedWithBasis(_)
+                    | CompletedCloseOutcome::NotHostedWithBasis(_))
+            )
+        {
+            tracing::debug!(%card, ?result, "kept a finished terminal's pane");
+            self.reset_shared_removal_for_new_close(card);
             return self.next_queued_card_close();
         }
         let absent = matches!(&result, Ok(CompletedCloseOutcome::NotHostedWithBasis(_)));

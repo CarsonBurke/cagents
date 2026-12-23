@@ -22,6 +22,8 @@ agents has:
 - pull requests that pass, fail, wait for review, are approved, need changes
   or are drafts, some whose branch is only on GitHub;
 - branches nobody has touched for weeks, `--leftovers` in each project (40);
+- more filed branches, `--more` in each project (none), for a list at the
+  scale of someone who files all their agents' work;
 - what is no candidate: a merged and a closed pull request's worktrees,
   uncommitted changes in atlas's main checkout, and a detached checkout with
   a commit of its own.
@@ -308,6 +310,20 @@ OLD_SUBJECTS = {
 }
 
 
+# More filed work, for `--more`: a verb and a subject to a branch.
+MORE_VERBS = {
+    "Cache": "Keeps {} in memory between requests, so the second one doesn't wait.",
+    "Trace": "Says in every trace how long {} took.",
+    "Harden": "A damaged input no longer takes {} down.",
+}
+
+
+def more_filed(name):
+    """More titles to file in this project, with what each does."""
+    return {f"{verb} {subject}": does.format(subject)
+            for verb, does in MORE_VERBS.items() for subject in OLD_SUBJECTS[name]}
+
+
 def fail(message):
     print(message, file=sys.stderr)
     sys.exit(1)
@@ -451,6 +467,8 @@ def main():
     require_fixture_home("HOME")
     parser = argparse.ArgumentParser(description="Give a native-evidence fixture a Candidates list to triage.")
     parser.add_argument("--cagents", default="cagents", metavar="PATH")
+    parser.add_argument("--more", type=int, default=0, metavar="N", choices=range(19),
+                        help="more branches filed as candidates, in each project")
     parser.add_argument("--leftovers", type=int, default=40, metavar="N", choices=range(61),
                         help="branches nobody touched for weeks, in each project")
     arguments = parser.parse_args()
@@ -466,8 +484,10 @@ def main():
         fail(f"{arguments.cagents} is not an executable; name the session's with --cagents")
     root = fixture / "triage"
     root.mkdir(exist_ok=True)
-    made = [(root / name, prepare(root / name, titles, arguments.leftovers))
-            for name, titles in PROJECTS.items() if not (root / name).exists()]
+    titles = {name: {**known, **dict(list(more_filed(name).items())[:arguments.more])}
+              for name, known in PROJECTS.items()}
+    made = [(root / name, prepare(root / name, titles[name], arguments.leftovers))
+            for name in PROJECTS if not (root / name).exists()]
     # The switch goes on before the projects are opened, or a candidate is
     # filed from one: a failed read while a remote is there makes the app wait
     # before asking again.
@@ -485,7 +505,7 @@ def main():
             subprocess.run(
                 [arguments.cagents, "candidates", "create", title, "--id", candidate,
                  "--directory", str(worktree), "--base-branch", "main", "--description",
-                 f"{PROJECTS[project.name][title]}\n\nFiled from `{worktree.name}` for review."],
+                 f"{titles[project.name][title]}\n\nFiled from `{worktree.name}` for review."],
                 check=True, capture_output=True)
             if title in PROMOTED:
                 subprocess.run([arguments.cagents, "candidates", "close", candidate, "--pr",
