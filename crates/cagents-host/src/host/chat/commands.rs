@@ -129,7 +129,9 @@ pub(super) fn chat_command(
     };
     let interrupts = matches!(command, chat::Command::Interrupt);
     let outcome = if interrupts {
-        super::super::unfinished::stopping(host, Some(chat_id), || handle.try_command(command))
+        super::super::unfinished::stopping(host, Some(chat_id), &handle, || {
+            handle.try_command(command)
+        })
     } else if let Some(key) = delivery {
         use chat::failure::delivery::DELIVERY_NOT_SENT;
         let deliveries = deliveries.ok_or_else(|| unavailable(DELIVERY_NOT_SENT))?;

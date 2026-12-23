@@ -1210,8 +1210,9 @@ fn interrupt_ahead(
                 };
             };
             let chat = record.session.as_ref().map(HostedSession::id);
-            let interrupted = super::unfinished::stopping(host, chat, || handle.interrupt_run(run))
-                .map_err(String::from);
+            let interrupted =
+                super::unfinished::stopping(host, chat, &handle, || handle.interrupt_run(run))
+                    .map_err(String::from);
             match interrupted {
                 Err(error) if error == chat::runtime::RUN_NO_LONGER_ACTIVE && settled()? => Ok(()),
                 interrupted => interrupted,
@@ -3466,8 +3467,9 @@ fn suspend_for_update(
     if run.is_none() && handle.is_idle() {
         return Ok(());
     }
-    let interrupted =
-        super::unfinished::stopping(host, Some(chat), || handle.interrupt_owned(run, false));
+    let interrupted = super::unfinished::stopping(host, Some(chat), &handle, || {
+        handle.interrupt_owned(run, false)
+    });
     let Err(refusal) = interrupted.map_err(String::from) else {
         return Ok(());
     };
@@ -3694,7 +3696,7 @@ fn control(
                         let handle = handle
                             .as_ref()
                             .ok_or_else(|| stopped(NO_LIVE_PROVIDER.into()))?;
-                        let interrupted = super::unfinished::stopping(host, chat, || {
+                        let interrupted = super::unfinished::stopping(host, chat, handle, || {
                             handle.interrupt_owned(Some(active), including_subagents)
                         })
                         .map_err(String::from);
@@ -3715,7 +3717,7 @@ fn control(
                 }
                 // The withdrawn prompts waited on a turn no run started.
                 (None, Some(handle)) if !handle.is_idle() => {
-                    super::unfinished::stopping(host, chat, || {
+                    super::unfinished::stopping(host, chat, handle, || {
                         handle.interrupt_owned(None, including_subagents)
                     })
                     .map_err(|error| stopped(error.into()))?;
@@ -4095,7 +4097,7 @@ fn console(
             if !withdraw_undelivered(host, &mut dispatch, None)?
                 && !(forgone.any() && handle.is_idle())
             {
-                super::unfinished::stopping(host, Some(terminal.id), || {
+                super::unfinished::stopping(host, Some(terminal.id), &handle, || {
                     handle.interrupt_owned(None, including_subagents)
                 })
                 .map_err(String::from)?;

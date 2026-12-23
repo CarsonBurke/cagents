@@ -701,13 +701,19 @@ fn enqueue_retained_turn(
     let Some((generation, through)) = target.handle.retained_attention_turn(outcome)? else {
         return Ok(None);
     };
+    let (weak, id) = (Arc::downgrade(host), target.source.id);
     notifications
         .commit_retained_turn(
-            target.source.id,
+            id,
             target.identity.instance,
             generation,
             through,
             predecessors,
+            move || {
+                if let Some(host) = weak.upgrade() {
+                    super::super::unfinished::turn_started(&host, id, generation);
+                }
+            },
         )
         .map(Some)
 }
@@ -759,6 +765,29 @@ fn queue_attention(
             resolution == RetainedWaiting::Resolved,
         )
         .map(Some)
+}
+
+/// Remembers a turn that failed, by the outcome at `sequence`, unless a later
+/// turn has started. One that starts from here on is committed after this.
+fn remember_failure(
+    host: &SharedHost,
+    target: &SemanticTarget,
+    kind: crate::notifications::Kind,
+    sequence: u64,
+) -> Result<(), String> {
+    if kind != crate::notifications::Kind::Failed {
+        return Ok(());
+    }
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    target.require_current_state(&state)?;
+    let later = target
+        .handle
+        .retained_attention_turn(Some(sequence))?
+        .is_some_and(|(_, through)| through >= sequence);
+    if !later && let Some(record) = state.chats.get(&target.source.id) {
+        super::super::unfinished::failed(host, &record.current_session());
+    }
+    Ok(())
 }
 
 /// The broker and synchronous Answer boundary share the same semantic writes,
@@ -838,6 +867,7 @@ fn commit_semantic_entry(
         && !(lost && evidence.kind == crate::notifications::Kind::Succeeded)
     {
         acknowledge_retained_turn(host, target, Some(sequence), deadline)?;
+        let kind = evidence.kind;
         let mut event = crate::notifications::Event::session(
             target.source.id,
             target.source.launch.provider,
@@ -855,6 +885,7 @@ fn commit_semantic_entry(
                     |_| "The notification journal has not confirmed this attention outcome",
                 )??;
         }
+        remember_failure(host, target, kind, sequence)?;
     }
     target.require_current(host)?;
     let confirmed = target.confirmed_projection();
@@ -3897,6 +3928,7 @@ fn finish_close_inner(
                 && !(loss.is_some() && evidence.kind == crate::notifications::Kind::Succeeded)
             {
                 acknowledge_retained_turn(host, &target, Some(entry.sequence), deadline)?;
+                let kind = evidence.kind;
                 let mut notification = crate::notifications::Event::session(
                     source.id,
                     source.launch.provider,
@@ -3910,6 +3942,7 @@ fn finish_close_inner(
                         .recv_timeout(Duration::from_secs(10))
                         .map_err(|_| "Final attention has not committed; helper is retained")??;
                 }
+                remember_failure(host, &target, kind, entry.sequence)?;
             }
             let current = {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
