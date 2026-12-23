@@ -414,6 +414,10 @@ pub struct SetupPreparation {
     pub skipped_paths: Vec<SkippedCopy>,
     pub missing_patterns: Vec<String>,
     pub command: Option<String>,
+    /// The commands this project hasn't been trusted to run, which `command`
+    /// therefore leaves out.
+    #[serde(default)]
+    pub trust_required: bool,
 }
 
 /// Load a checked-in configuration from the primary checkout, not the new branch.
@@ -654,8 +658,8 @@ fn matches(
 }
 
 /// Copy approved files and return a shell recipe; never run it implicitly.
-/// Skip is checked before config, Git, trust, or filesystem effects. Commands
-/// require trust before copies begin. Copy-only configurations need no trust.
+/// Skip is checked before config, Git, trust, or filesystem effects. Copies
+/// need no trust. Commands do: without it, the recipe is withheld.
 pub fn prepare(
     primary: &Path,
     destination: &Path,
@@ -703,9 +707,6 @@ fn prepare_with_checkpoints(
     check_cancel(cancel)?;
     let _protection = crate::worktree_cleanup::protect(destination).map_err(error)?;
     current(primary, plan)?;
-    if !is_trusted(primary, plan, cancel)? {
-        return Err(SetupError::TrustRequired);
-    }
     let common = git_lock::common_dir(primary, cancel).map_err(error)?;
     if fs::canonicalize(primary).map_err(error)? == fs::canonicalize(destination).map_err(error)? {
         return Err(error(
@@ -875,7 +876,8 @@ fn prepare_with_checkpoints(
     checkout.check()?;
     current(primary, plan)?;
     if !is_trusted(primary, plan, cancel)? {
-        return Err(SetupError::TrustRequired);
+        result.trust_required = true;
+        return Ok(result);
     }
     result.command = (!plan.commands.is_empty()).then(|| {
         plan.commands
@@ -1970,14 +1972,14 @@ mod tests {
         let plan = fixture.config("copy = ['.env']\nsetup = 'printf done > setup-result'");
         let token = CancellationToken::new();
         assert!(!is_trusted(&fixture.primary, &plan, &token).unwrap());
-        assert!(matches!(
-            fixture.prepare(&plan),
-            Err(SetupError::TrustRequired)
-        ));
-        assert!(!fixture.destination.join(".env").exists());
+        let untrusted = fixture.prepare(&plan).unwrap();
+        assert_eq!(untrusted.copied, [PathBuf::from(".env")]);
+        assert!(untrusted.trust_required);
+        assert_eq!(untrusted.command, None);
         trust(&fixture.primary, &plan, &token).unwrap();
         assert!(is_trusted(&fixture.primary, &plan, &token).unwrap());
         let preparation = fixture.prepare(&plan).unwrap();
+        assert!(!preparation.trust_required);
         assert!(
             !fixture.destination.join("setup-result").exists(),
             "prepare must never run commands"
@@ -2063,10 +2065,10 @@ mod tests {
             let plan = load(&primary).unwrap().unwrap();
             let cancel = CancellationToken::new();
             assert!(!is_trusted(&primary, &plan, &cancel).unwrap());
-            assert!(matches!(
-                prepare(&primary, &destination, &plan, false, &cancel),
-                Err(SetupError::TrustRequired)
-            ));
+            let untrusted = prepare(&primary, &destination, &plan, false, &cancel).unwrap();
+            assert!(untrusted.trust_required);
+            assert_eq!(untrusted.command, None);
+            fs::remove_file(destination.join(".env")).unwrap();
             // Explicit approval here must update this clone, not inherited GIT_DIR.
             trust(&primary, &plan, &cancel).unwrap();
             let prepared = prepare(&primary, &destination, &plan, false, &cancel).unwrap();

@@ -443,6 +443,11 @@ fn setup(
                 ));
                 if let Some(command) = &prepared.command {
                     lines.push(format!("Setup command:\n{command}"));
+                } else if prepared.trust_required {
+                    lines.push(
+                        "Setup commands aren't trusted. Review them with `cagents work setup show`, then approve them with `cagents work setup trust`."
+                            .to_owned(),
+                    );
                 }
             }
             Ok(CommandOutput {
@@ -477,9 +482,24 @@ fn setup(
                     human: format!("No .cagents/worktree.toml in {}", primary.display()),
                 });
             };
+            // Asked to run commands it may not, this copies nothing either.
+            if !skip
+                && !cagents::worktree_setup::is_trusted(&primary, &plan, &cancel)
+                    .map_err(setup_error)?
+            {
+                return Err(setup_error(
+                    cagents::worktree_setup::SetupError::TrustRequired,
+                ));
+            }
             let prepared =
                 cagents::worktree_setup::prepare(&primary, &worktree, &plan, skip, &cancel)
                     .map_err(setup_error)?;
+            // Trust was withdrawn while the files were copied.
+            if prepared.trust_required {
+                return Err(setup_error(
+                    cagents::worktree_setup::SetupError::TrustRequired,
+                ));
+            }
             if prepared.skipped {
                 return Ok(CommandOutput {
                     command: "work.setup.run",
