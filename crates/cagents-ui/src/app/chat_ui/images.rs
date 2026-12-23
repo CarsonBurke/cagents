@@ -1490,7 +1490,7 @@ impl Gallery {
                 path: Url::from_file_path(&path)
                     .map(|url| url.to_string())
                     .unwrap_or_default(),
-                label: format!("{} · {}", device.unwrap_or("This device"), path.display()),
+                label: format!("{} · {}", device.unwrap_or("This computer"), path.display()),
                 preview: None,
                 full_tiled: tiled_if_large(&handle),
                 full: Some(handle),

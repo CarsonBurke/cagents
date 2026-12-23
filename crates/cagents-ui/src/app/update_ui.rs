@@ -1304,6 +1304,9 @@ impl Cagents {
         {
             return Some("Finish pending operations and dialogs before updating.");
         }
+        if let Some(reason) = self.draft_blocker() {
+            return Some(reason);
+        }
         if let Some(reason) = self.parked_chat_restart_blocker() {
             return Some(reason);
         }

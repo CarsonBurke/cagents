@@ -3632,6 +3632,7 @@ impl Cagents {
         super::terminal_output_tests::record_sidebar_refresh();
         self.sidebar_state
             .set_channel_selected(self.durable.active_channel.is_some());
+        self.sync_failures();
         self.refresh_attention_projection();
         let registry = self.workspace_model.identity;
         let durable = &self.durable;

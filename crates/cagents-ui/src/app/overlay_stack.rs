@@ -709,6 +709,29 @@ impl Cagents {
                 );
             }
         }
+        if self.feedback_close_blocker().is_some() {
+            controls.push(
+                crate::ui_controls::button::primary("Return to feedback")
+                    .on_press(Message::ReturnToFeedbackBeforeClose)
+                    .into(),
+            );
+            if self.candidates_ui.can_discard_draft() {
+                controls.push(
+                    crate::ui_controls::button::destructive(
+                        if self.candidates_ui.unsent_candidates().nth(1).is_some() {
+                            "Discard all feedback"
+                        } else {
+                            "Discard feedback"
+                        },
+                    )
+                    .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                    .on_press(Message::DiscardFeedbackAndClose(
+                        self.dialogs.automation_close_generation,
+                    ))
+                    .into(),
+                );
+            }
+        }
         Some(dialog_ui::overlay(
             dialog_ui::confirmation_surface(
                 dialog_ui::Question::CloseWithUnsavedWork,

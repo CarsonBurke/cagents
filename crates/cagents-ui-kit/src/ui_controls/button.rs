@@ -487,6 +487,12 @@ pub fn quiet_class() -> cosmic::theme::Button {
     style(Weight::Quiet)
 }
 
+/// The secondary weight's look for a control with content of its own, such
+/// as one that leads with a status mark and ends with a count.
+pub fn secondary_class() -> cosmic::theme::Button {
+    style(Weight::Secondary)
+}
+
 /// The soft weight's look for a control with content of its own, such as
 /// a way back that carries a status mark and a key cap beside its label:
 /// [`design::soft_lift`] without an edge, deepening under the pointer.

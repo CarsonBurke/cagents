@@ -485,6 +485,8 @@ fn a_second_sign_in_is_read_at_once() {
         end_sign_in(&mut app, sign_in, 0);
         assert!(app.account_ui.is_reading_for_test(&id));
         released(&mut app, sign_in, Ok(()));
+        // Its tab is gone before the next one opens.
+        drop(app.update(Message::CommitClose(sign_in)));
         read(&mut app, &id, UsageStatus::NeedsLogin);
     }
 }

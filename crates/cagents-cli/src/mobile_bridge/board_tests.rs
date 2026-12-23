@@ -339,6 +339,14 @@ fn the_list_is_the_candidates_last_touched_first() {
     );
     assert_ne!(item_id(&branch), item_id(&reviewed));
 
+    // gh's words for being offline are about the computer, not the phone.
+    board.projects[0].forge = Forge::Unavailable {
+        reason: "error connecting to api.github.com".into(),
+    };
+    let problem = list(&board).projects.remove(0).problem.unwrap();
+    assert!(problem.ends_with(" can't reach GitHub."), "{problem}");
+    assert!(!problem.contains("api.github.com"), "{problem}");
+
     // A pull request made elsewhere: the board names its branch all the same.
     let elsewhere = Item {
         key: ItemKey::Branch("elsewhere".into()),

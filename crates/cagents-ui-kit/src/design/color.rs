@@ -670,6 +670,28 @@ pub fn warning_color(theme: &Theme) -> Color {
     theme.cosmic().warning.base.into()
 }
 
+/// The fill of a mark that asks the person for something, which must be
+/// found at a glance among glyphs: a bright yellow in either theme. As a
+/// fill, the amber [`warning_color`] takes on a light theme reads as brown.
+pub fn attention_fill(theme: &Theme) -> Color {
+    if theme.cosmic().is_dark {
+        warning_color(theme)
+    } else {
+        Color::from_rgb8(0xF7, 0xD9, 0x4C)
+    }
+}
+
+/// What is drawn on [`attention_fill`], dark in either theme.
+pub fn on_attention_fill(_: &Theme) -> Color {
+    Color::from_rgb8(0x1C, 0x16, 0x00)
+}
+
+/// The line round [`attention_fill`]: the amber on a light theme, where
+/// yellow alone fades into the surface, and none to see on a dark one.
+pub fn attention_edge(theme: &Theme) -> Color {
+    warning_color(theme)
+}
+
 pub fn success_color(theme: &Theme) -> Color {
     theme.cosmic().success.base.into()
 }

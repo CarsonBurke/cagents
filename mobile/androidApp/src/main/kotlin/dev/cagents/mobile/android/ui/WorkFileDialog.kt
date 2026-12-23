@@ -40,8 +40,6 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import dev.cagents.mobile.client.WorkFile
 import dev.cagents.mobile.protocol.DetailKind
 import dev.cagents.mobile.protocol.DetailPage
@@ -64,7 +62,7 @@ internal fun WorkFileDialog(
     onDismiss: () -> Unit,
 ) {
     val file = files[index]
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    FullScreenDialog(onDismiss) {
         Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 // Read anew once its counts say it changed, and not for each commit that leaves it alone.

@@ -26,6 +26,10 @@ pub(super) struct State {
     /// The comparison last opened from the source control panel with the
     /// keyboard; see [`Cagents::return_to_review_row`].
     pub(super) reviewed: Option<Reviewed>,
+    /// The agent panes last in front, the latest first: the status bar goes
+    /// on naming the account of the last one while a file or a page is; see
+    /// [`Cagents::note_agent_in_front`].
+    pub(super) recent_agents: Vec<CardId>,
     /// The main window's latest input, whichever widget or overlay took it;
     /// hover activation reads it. See [`crate::input_trace`].
     pub(super) input_trace: crate::input_trace::InputTrace,

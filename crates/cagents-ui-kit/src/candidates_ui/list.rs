@@ -736,7 +736,9 @@ impl<'a> View<'a> {
         } else if let Some(trouble) = entry.trouble().into_iter().next() {
             (trouble.into(), design::destructive_text)
         } else if let Some(unsent) = unsent {
-            let words = if unsent.has_drafts() {
+            let words = if unsent.is_sending() {
+                "Sending your feedback…"
+            } else if unsent.has_drafts() {
                 "You have review comments you haven’t sent"
             } else {
                 "You have feedback you haven’t sent"

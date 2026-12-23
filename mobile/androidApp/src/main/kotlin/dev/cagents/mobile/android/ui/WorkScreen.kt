@@ -136,7 +136,13 @@ private fun WorkList(
     val only = project?.takeIf { chosen -> busy.size > 1 && busy.any { it.id == chosen } }
     val shown = remember(ofKind, only) { if (only == null) ofKind else ofKind.filter { it.project == only } }
     val (stale, fresh) = remember(shown) { shown.partition { it.stale } }
-    val problems = remember(work, only) { work.projects.filter { it.problem != null && (only == null || it.id == only) } }
+    // Each problem once, with whose it is unless it is every project's.
+    val problems = remember(work, only) {
+        val asked = work.projects.filter { only == null || it.id == only }
+        asked.filter { it.problem != null }.groupBy { it.problem.orEmpty() }.map { (problem, having) ->
+            problem to having.takeIf { it.size < asked.size || only != null }?.joinToString { it.name }
+        }
+    }
     val reading = remember(work, only) { work.projects.filter { it.reading && (only == null || it.id == only) } }
     if (work.items.isEmpty() && problems.isEmpty() && failure == null) {
         if (reading.isNotEmpty()) {
@@ -195,8 +201,8 @@ private fun WorkList(
             modifier = Modifier.fillMaxSize(),
         ) {
             failure?.let { item(key = "failure", contentType = "problem") { Notice("This list may be out of date. $it") } }
-            items(problems, key = { "problem/${it.id}" }, contentType = { "problem" }) { listed ->
-                Notice(if (work.projects.size > 1) "${listed.name}: ${listed.problem}" else listed.problem.orEmpty())
+            items(problems, key = { "problem/${it.first}" }, contentType = { "problem" }) { (problem, names) ->
+                Notice(if (names == null) problem else "$names: $problem")
             }
             if (reading.isNotEmpty()) {
                 item(key = "reading", contentType = "reading") {
