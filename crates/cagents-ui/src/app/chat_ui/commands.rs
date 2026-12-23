@@ -300,6 +300,9 @@ pub(super) struct Outgoing {
     /// The reader's newest message the transcript held when this went to
     /// the provider. Another in its place is this one arriving.
     newest_user: Option<String>,
+    /// Whether the reader was looking at earlier history when this went, so
+    /// that the conversation had messages newer than `newest_user` already.
+    amid_history: bool,
     /// The messages the provider held for later when this went. A new one
     /// is this one arriving there.
     held: Vec<String>,
@@ -355,6 +358,7 @@ impl Outgoing {
             prompt: prompt::LocalPrompt::new(text, attachments),
             mode,
             newest_user: None,
+            amid_history: false,
             held: Vec::new(),
             turns: 0,
             error: None,
@@ -376,6 +380,7 @@ impl Outgoing {
     /// that what changes afterwards can be told apart as its doing.
     fn leaves_after(&mut self, snapshot: &Snapshot) {
         self.newest_user = newest_user_message(snapshot).map(|(id, _)| id.to_owned());
+        self.amid_history = snapshot.has_later;
         self.held = held_messages(snapshot).map(str::to_owned).collect();
         self.turns = snapshot.turn_generation;
         self.error = snapshot.error.clone();
@@ -397,7 +402,7 @@ impl Outgoing {
     /// once that turn is over. A snapshot without its items, as a hidden
     /// chat's is, can only show where the message is held.
     fn settled_by(&self, snapshot: &Snapshot, items: bool) -> bool {
-        (items && newest_user_message(snapshot).map(|(id, _)| id) != self.newest_user.as_deref())
+        (items && self.newer_user_message_in(snapshot))
             || held_messages(snapshot).any(|id| !self.held.iter().any(|held| held == id))
             || (snapshot.turn_generation > self.turns && !snapshot.busy)
             || (self.mode == PromptMode::Steer
@@ -405,6 +410,24 @@ impl Outgoing {
                 && !snapshot.busy)
             || (items && snapshot.has_later && snapshot.turn_generation > self.turns)
             || snapshot.exited
+    }
+
+    /// Whether the reader's newest message in `snapshot` arrived since this
+    /// went. As the reader goes to earlier history or comes back from it,
+    /// another message is the newest shown without having arrived: it is then
+    /// this one only by its text, or once a turn has started since.
+    fn newer_user_message_in(&self, snapshot: &Snapshot) -> bool {
+        let newest = newest_user_message(snapshot);
+        if newest.map(|(id, _)| id) == self.newest_user.as_deref() {
+            return false;
+        }
+        !(self.amid_history || snapshot.has_later)
+            || snapshot.turn_generation > self.turns
+            || newest.is_some_and(|(_, shown)| {
+                let shown = shown.trim();
+                !shown.is_empty()
+                    && (shown == self.sent_text().trim() || shown == self.prompt.text().trim())
+            })
     }
 
     /// Whether `snapshot` shows that the conversation has this message, which
