@@ -19,7 +19,7 @@ pub enum RevealOutcome {
 impl RevealOutcome {
     pub fn notice(self) -> &'static str {
         match self {
-            Self::Selected => "Revealed in file manager",
+            Self::Selected => "Shown in file manager",
             Self::OpenedContainingFolder => "Opened containing folder in file manager",
         }
     }

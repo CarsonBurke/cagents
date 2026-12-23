@@ -325,12 +325,7 @@ impl Registry {
                 };
                 // A saved conversation's channel is named after it rather
                 // than after the prompt that goes on with it.
-                let named = match &request.destination {
-                    Destination::Saved(_, saved) => saved.title.as_deref(),
-                    _ => None,
-                };
-                let placement =
-                    place_new_agent(tx, spec, named.unwrap_or(&request.prompt), creator)?;
+                let placement = place_new_agent(tx, spec, request.subject(), creator)?;
                 let mut spec = spec.clone();
                 if matches!(spec.target.placement, Some(Placement::Worktree { .. })) {
                     spec.target.placement = Some(placement.clone());

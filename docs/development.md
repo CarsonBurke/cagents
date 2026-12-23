@@ -1195,20 +1195,22 @@ set starts a new count. Other outside-code stops preserve the count.
 
 The sentinel also reads GitHub's own runs on `main`, which test what landed but
 tell nobody when they fail. For each of the Rust, Script contracts, Script
-contracts, more and Mobile app workflows whose newest finished run failed, it
-keeps an issue titled **Main GitHub sentinel: WORKFLOW failed**, with a link to
-the run, the jobs and steps that failed, their failed tests or errors, and the
-commits since the last run that passed. A later run that passes closes it; a
-cancelled or replaced run changes nothing. It reads at the start of a tick and
-after each lane, at most once in five minutes, with one conditional request that
-covers every workflow and one more for a failed run's jobs and each failed job's
-log. When GitHub limits requests, it waits as long as the answer says. What it
-last read is in `github-runs.json` in the state directory. See
-`scripts/github_runs.py`. The Rust workflow's issue lists each lane whose code
-failed, and `scripts/land-pr` [holds landings into those](#landing-a-pull-request).
-A lane stopped by something else, such as a full disk or a step that ran out of
-time, is named only in what the run said. It holds no landing unless its code had
-failed before: a lane that failed holds them until it passes.
+contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
+newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
+WORKFLOW failed**, with a link to the run, the jobs and steps that failed, their
+failed tests or errors, and the commits since the last run that passed. A later
+run that passes closes it; a cancelled or replaced run changes nothing, and
+neither does a push that a workflow doesn't run for, such as one that leaves the
+website alone. It reads at the start of a tick and after each lane, at most once
+in five minutes, with one conditional request that covers every workflow and one
+more for a failed run's jobs and each failed job's log. When GitHub limits
+requests, it waits as long as the answer says. What it last read is in
+`github-runs.json` in the state directory. See `scripts/github_runs.py`. The
+Rust workflow's issue lists each lane whose code failed, and `scripts/land-pr`
+[holds landings into those](#landing-a-pull-request). A lane stopped by
+something else, such as a full disk or a step that ran out of time, is named
+only in what the run said. It holds no landing unless its code had failed
+before: a lane that failed holds them until it passes.
 
 An error that stops the watcher itself opens a separate issue, **Main Rust
 build sentinel: watcher error**. The next completed tick comments and closes it.
@@ -3268,12 +3270,11 @@ reaches and, for a failure, which of the changes edit the files concerned. That
 is a place to look, not a verdict. Leave the worktree alone while lanes run: a
 lane reads its sources when its turn comes, and none counts if they changed.
 
-`--evidence TASK` also builds the union as that task's after side. Each change
-then captures its own states from it, in its own task:
+`--evidence TASK` also builds the union as that task's after side. One command
+then captures [every change's pictures](#pictures-for-several-changes) from it:
 
 ```sh
-scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs \
-    pair --before origin/main --after UNION --after-from train --steps pr1234-prs.sh
+scripts/evidence-batch run b7 1234 1240 --after UNION --after-from train
 ```
 
 Logs stay in `.git/merge-train/UNION/`. Offline coverage:
@@ -3318,7 +3319,11 @@ It then asks GitHub whether the PR merges, reading again for up to a minute
 while GitHub works that out. The merge with the current `main` must pass
 `scripts/check-older-clients`, and `scripts/check-protocol-contract` when it
 changes what that covers: two PRs can take the same protocol number, and
-`main`'s own runs skip commits.
+`main`'s own runs skip commits. It must also add no problem that
+`scripts/check-docs-links` finds: a link to a heading the guides don't have, or a
+section of the user guide that no page in `website/lib/docs.js` shows, stops the
+website deploying. Run that script after renaming a heading; it needs none of the
+website's packages.
 
 When GitHub refuses the merge because `main` moved while it was merging
 (`Base branch was modified`, HTTP 405), it reads the PR again after a short
@@ -3610,12 +3615,23 @@ harness, it provides:
 - **A few sessions at once.** Sessions from different tasks run side by side:
   each has its own compositor, runtime directory, harness state and fixture,
   so nothing in one can reach another. `start` waits for one of the host's
-  native slots, `CAGENTS_EVIDENCE_NATIVE_SLOTS` of them (default 3, at most 8):
+  native slots, `CAGENTS_EVIDENCE_NATIVE_SLOTS` of them (default 5, at most 8; `--remote` passes it on):
   slot 0 is `/var/tmp/cagents-fw16-native.lock` (override with
   `CAGENTS_EVIDENCE_NATIVE_LOCK`) and slot N is that path with `.N` added.
+  Five fit fw16: builds may take 35 of its 46 GiB, and a busy session takes
+  under 1 GiB. The user's 256 inotify instances can run out first,
+  since agents at work take them too, so a session waits up to five minutes for
+  16 to be free before it starts anything.
   Waiters take slots in about the order they arrived, through `LOCK.queue`; update
   rehearsals' desktops take the same slots, and tools from before slots wait
-  for slot 0 alone. `status` shows which slots are held.
+  for slot 0 alone. Older checkouts, which know only slots 0 to 2, wait in the
+  same line, and newer ones take slots 3 and up from anywhere in it. `status`
+  shows which slots are held, of those its checkout knows. Set a lower number
+  only for a private lock: at the head of the shared line, such a waiter keeps
+  the slots it won't take from those behind it.
+  Sessions share the processors with each other and with builds, so a
+  measurement of time should record what else was running: the slots `status`
+  shows held and `uptime`, before and after. Compare sides taken under a similar load.
 - **Short sessions.** A session releases its slot `--limit` seconds after
   taking it, 900 by default, even if its owner has gone, and `start` refuses a limit over
   1800 seconds, so no session keeps the others waiting for long. Stop as soon
@@ -3805,6 +3821,15 @@ after session. A before side that then fails to build has cost that after
 session too. With `--keep-state`,
 which carries the fixture's state from one session to the next, the before
 side runs first.
+
+With `--together`, both sides are built first and then take their pictures in
+one native slot, one session after the other, so the pair waits for a slot
+once. A step that fails ends its own side only: the other still runs, the
+pictures taken so far come back, and `SIDE-steps-stopped.webp` shows what was on
+screen. `shots/steps.tsv` gives each side's exit status and the `drive` command
+that failed. Each session may use half the slot's 30 minutes. With a `--limit`
+over 900 seconds, each side takes a slot of its own. A hand-written script gets
+the same with `native-evidence with-slot COMMAND`, whose sessions share a slot.
 
 To fix a failed step against the app as the steps left it, add
 `--keep-on-failure SECONDS`: the side whose steps failed keeps its session,
@@ -4011,6 +4036,49 @@ To mask an identity, edit the copy in `shots/` and publish that; the tool's
 original stays in `raw/`, which `publish` refuses. OCR misses tiny, faint or
 stylized text and avatars, so look at each image too: a clean
 check does not prove an image is safe. Prefer fixture accounts to masking.
+
+### Pictures for several changes
+
+`scripts/evidence-batch run BATCH CHANGE... --after UNION --after-from TASK`
+takes the pictures of every pull request or branch in a batch from one build,
+with `pair --together` for each. A change brings its own steps: a file its
+branch adds or edits, or one registered with
+`scripts/evidence-batch register CHANGE FILE...`, which wins. The file is an
+ordinary steps file with its session's options in a comment:
+
+```sh
+# evidence options: --width 1200 --codex tool-rows
+# evidence both: list menu
+# evidence after-only: undone
+```
+
+`both` names the pictures each side must have: without it, one that neither side
+reached goes unnoticed. `after-only` and `before-only` name those the other side
+can't have. `optional` names pictures that may be missing, and `before: REV`
+gives the file a before revision of its own. Options that need a build of their
+own, such as `--integrated` and `--cef`, can't be used with `--after-from`.
+`scripts/evidence-batch steps CHANGE...` prints what a run would use.
+
+Before anything runs, the command refuses a change with no steps, or that isn't
+in the union, and it says when the union has an earlier head of one. It reports
+each change as it finishes: where a side stopped, which pictures are missing,
+which pairs show no difference, and which may show an identity. It makes a
+contact sheet for each, Before left and After right, with anything wrong in red
+at the top, in `~/.local/state/cev-batch/BATCH` here and on the build host.
+Running it again takes only what wasn't complete, or everything with `--again`.
+Runs with the same BATCH share their files, so pick a name nobody else uses.
+`scripts/evidence-batch cancel BATCH` ends the pairs under way and starts no
+more.
+
+Look at every sheet before publishing: the command can't tell whether a picture
+shows the change. Then publish the pictures themselves, from
+the `pairs:` directory its report names, with `scripts/pr-screenshots publish`.
+A sheet isn't for publishing: one that isn't complete may show where a side
+stopped, which isn't checked for identities. Say in each pull request that its
+After images show the union, and what is in it.
+
+The fixtures and `native-evidence` come from the union, or from the commit
+`--tool` names. Offline coverage: `python3 -I -B tests/evidence_batch.py`.
 
 ## Installer and package checks
 

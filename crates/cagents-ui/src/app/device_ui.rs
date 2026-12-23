@@ -17,6 +17,10 @@ pub(super) use types::{
     EXTERNAL_EDITORS_ARE_LOCAL, MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_route,
 };
 const FILE_LIST_SCROLL: &str = "device.files.scroll";
+/// Shown until the open file is edited again.
+const SAVED_ON_DEVICE: &str = "Saved on device";
+/// Beside the open file's Save while its text is on its way.
+const SAVING: &str = "Saving…";
 const FILE_ROW_PADDING_Y: f32 = 6.0;
 const FILE_DIALOG_MAX_HEIGHT: f32 = 820.0;
 const FILE_ROWS: crate::interaction::UniformRows = crate::interaction::UniformRows {
@@ -2390,6 +2394,11 @@ impl Cagents {
                     self.device_ui.content.perform(action);
                     if is_edit {
                         self.device_ui.sync_content_dirty();
+                        // What was saved is no longer what the editor holds.
+                        // A save the device couldn't confirm still warns.
+                        if self.device_ui.notice.as_deref() == Some(SAVED_ON_DEVICE) {
+                            self.device_ui.notice = None;
+                        }
                     }
                 }
                 return Task::none();
@@ -2838,12 +2847,13 @@ impl Cagents {
                         self.device_ui.unconfirmed_save = None;
                         self.device_ui.set_original(content);
                         self.device_ui.file_revision = file_revision;
-                        self.device_ui.notice = Some(match reply {
-                            Reply::SavedUnconfirmed { error } => format!(
+                        self.device_ui.notice = match reply {
+                            Reply::SavedUnconfirmed { error } => Some(format!(
                                 "Saved on the device, but it might not survive a power cut there, because its disk didn't confirm it: {error}"
-                            ),
-                            _ => "Saved on device".into(),
-                        });
+                            )),
+                            // Edits made while it was saving are unsaved.
+                            _ => (!self.device_ui.dirty()).then(|| SAVED_ON_DEVICE.to_owned()),
+                        };
                     }
                     Ok(Reply::Project { path, key, kind }) => {
                         // A name learned from the device's checkout listing
@@ -3876,7 +3886,8 @@ impl Cagents {
         }
         if let Some(caption) = state.queued_browse_caption() {
             rows.push(design::caption(caption).into());
-        } else if state.busy {
+        } else if state.busy && !state.saving() {
+            // A save says so beside the open file's Save.
             rows.push(design::caption("Connecting…").into());
         }
         rows.push(design::horizontal_rule());
@@ -4200,6 +4211,8 @@ impl Cagents {
         let editable = state.file_revision.is_some();
         if !editable {
             header.push(design::caption("Update cagents on the device to edit").into());
+        } else if state.saving() {
+            header.push(design::caption(SAVING).into());
         } else if dirty {
             header.push(design::caption("Unsaved changes").into());
         }
@@ -4218,7 +4231,9 @@ impl Cagents {
         }
         // Save and discard stay in place whether or not they can act, and
         // say why when they can't.
-        let unavailable = if state.busy {
+        let unavailable = if state.saving() {
+            Some(SAVING)
+        } else if state.busy {
             Some("Waiting for the device")
         } else if !dirty {
             Some("No unsaved changes")

@@ -1021,11 +1021,17 @@ Each row names the work as its card on the board does and says when it last
 changed. Beneath are the first sentence of its description, the lines it adds
 and removes, how many files it changes and how its checks went. When an agent
 there waits for you, or something keeps the work from landing, such as a
-failing check or a merge conflict, that takes the description's place. A branch
-counts its commits since it left the default branch; hover its marks to see how
-much is not committed yet, or that GitHub is still checking for merge
-conflicts. Work nobody touched for as long as makes a card **Stale** waits
-behind one line at the end of the list.
+failing check, a merge conflict or changes a reviewer asked for, that takes the
+description's place. A branch counts its commits since it left the default
+branch; hover its marks to see how much is not committed yet, or that GitHub is
+still checking for merge conflicts. Work nobody touched for as long as makes a
+card **Stale** waits behind one line at the end of the list.
+
+The same place says when the agent stopped partway through, such as "Cut off
+5 min ago", or is out of usage, and until when if the provider says. Press the
+mark at the row's agent to open its chat and carry on. If there is nothing left
+to do, select the row and press **Mark as done**, and it stops saying so. Usage
+limits show only for chats this window has loaded.
 
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
 its worktree when it has none. `Space` selects the row, holding `Shift` selects
@@ -1070,7 +1076,7 @@ Agents** open it.
 
 An agent's helpers fold into its row, which counts them. One that needs you is
 listed by itself instead, naming the agent it helps. Marks are the
-[sidebar's](#sidebar-marks), and a row's tooltip has what a narrow pane leaves
+[sidebar's](#see-which-agents-are-working-or-waiting), and a row's tooltip has what a narrow pane leaves
 out.
 
 `↑` and `↓` move through the list, `→` and `←` show and hide an agent's
@@ -1629,7 +1635,7 @@ Any verified reply restores the connection state. An idle subscription is not
 a failed request.
 
 For a local daemon, **Restart daemon** opens a confirmation describing the loss
-of active native turns and background subagents. It verifies and pins the exact
+of active native turns, background subagents and commands. It verifies and pins the exact
 process before enabling confirmation; a replacement daemon cannot inherit the
 approval. The confirmed process gets five seconds to stop gracefully before
 forced termination. Saved files and drafts remain; non-durable conversations

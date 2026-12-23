@@ -377,7 +377,7 @@ fn inventory_failure_is_actionable_and_never_dormant_ready() {
     assert!(!app.saved_terminal_ready(card));
     assert_eq!(
         app.saved_terminal_status(card),
-        Some(("Reconnect unavailable", false))
+        Some(("Couldn't reconnect. Open it to try again.", false))
     );
     assert!(app.saved_terminal_view(card).is_some());
     assert!(!app.terminal_start_in_flight(card));
@@ -1076,7 +1076,7 @@ fn a_startup_gate_checks_a_raced_saved_terminal_again() {
     )));
     assert_eq!(
         app.saved_terminal_status(card),
-        Some(("Reconnect unavailable", false))
+        Some(("Couldn't reconnect. Open it to try again.", false))
     );
     assert_eq!(
         app.startup_pane_check(),
