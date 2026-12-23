@@ -269,6 +269,17 @@ Chromium's subprocesses.
   no button press began.
 - Chromium opens a page's file dialog itself, through the desktop's file
   chooser portal.
+- A page's `alert`, `confirm`, `prompt` and `beforeunload` dialogs wait for
+  the person under the pane's toolbar, named by the origin that asks and, for
+  an embedded page, the one around it. Only then does the page go on, and it
+  takes no presses or typing meanwhile. The page chooses when a dialog
+  appears, so accepting takes no press or key for the first half second, nor
+  for half a second after the person last typed what they were typing then.
+  One dialog shows at a time, and another frame's waits for it, except that
+  the question before leaving goes first. A dialog goes when its page does,
+  when the pane is told to go elsewhere, after which the page asks nothing
+  more, and with a pane that hibernates. An agent answers the dialogs of a
+  pane it drives over DevTools; while it isn't connected they are dismissed.
 - Chromium downloads a file in the person's pane itself, so the page's
   cookies, redirects and form posts apply. The host tells the UI the file's
   suggested name and size, then waits. The UI makes a private directory in
@@ -283,11 +294,13 @@ Chromium's subprocesses.
   in folder; a failed one offers Try again, which downloads its address
   again in the same pane.
   - A page's first download goes ahead, and so does one after the person
-    presses a key or button in the pane. One the page starts by itself
-    after another waits, nothing written, until the person allows or blocks
-    it, as Chrome asks. The host decides this itself rather than rely on
-    Chrome's download limiter, which belongs to Chrome's own browser
-    windows, not to the Alloy-style windowless browsers the panes use.
+    presses a key or button in the pane, or one at the very address they
+    opened. After the first, one that address redirects to, or a page
+    starts by itself, waits, nothing written, until the person allows or
+    blocks it, as Chrome asks. The host decides this itself rather than
+    rely on Chrome's download limiter, which belongs to Chrome's own
+    browser windows, not to the Alloy-style windowless browsers the panes
+    use.
   - An interrupted download stays in the host, since Chromium resumes one
     interrupted for a transient reason by itself. Its row says why it
     stopped and offers Resume until it goes on or is cancelled.

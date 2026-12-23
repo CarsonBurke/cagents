@@ -456,9 +456,8 @@ before the limit keep their pull requests and say they may be out of date.
 tool_projects=$(evidence env python3 "$tool/tests/fixtures/work-board-projects.py" |
     python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin)["projects"]))')
 for project in $tool_projects; do evidence cli project open "$project" >/dev/null; done
-evidence drive key ctrl+shift+p >/dev/null
-evidence drive type 'Open Work board' >/dev/null
-evidence drive key Return >/dev/null
+. "$tool/tests/fixtures/lib/palette.sh"
+palette 'Open Work board'
 evidence drive wait 'In review' --timeout 30 >/dev/null
 sleep 10    # the first poll of every project
 evidence env python3 "$tool/tests/fixtures/work-board-projects.py" rate-limit >/dev/null

@@ -545,6 +545,7 @@ impl Cagents {
             )];
             rows.extend(self.browser_agent_notices(id, session.id));
             rows.extend(self.browser_clipboard_question(id));
+            rows.extend(self.browser_dialog(id));
             if browser_runtime.is_some_and(|browser| browser.address_error) {
                 rows.push(
                     crate::design::caption("Invalid URL — edit the address and try again.").into(),
@@ -635,8 +636,11 @@ impl Cagents {
                 .on_shortcut(move |event| browser_shortcut(id, &event))
                 // Keys on a control of the toolbar or find bar aren't the
                 // page's, but the pane's shortcuts, such as reload, still
-                // answer there.
-                .model_focused(card_focused && browser.typing.is_none())
+                // answer there. A page that waits on a dialog takes none
+                // either.
+                .model_focused(
+                    card_focused && browser.typing.is_none() && browser.dialog.is_none(),
+                )
                 .shortcuts_focused(card_focused)
                 .on_focus(Message::PaneWidgetFocused(id))
                 .on_direct_input(self.browser_take_over_on_input(id))

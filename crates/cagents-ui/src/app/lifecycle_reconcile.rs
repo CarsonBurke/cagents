@@ -1297,6 +1297,9 @@ impl Cagents {
                 tasks.push(self.update_browser_view(id, browser_view::Action::CloseFind));
                 self.browser_document_started(id, arrival);
             }
+            BrowserEvent::Dialog(dialog) => {
+                tasks.push(self.browser_dialog_changed(id, dialog));
+            }
             BrowserEvent::ContextMenu(menu) => tasks.push(self.open_browser_menu(id, menu)),
             BrowserEvent::ContextMenuGone(menu) => {
                 tasks.push(self.browser_menu_gone(id, menu));

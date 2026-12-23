@@ -589,26 +589,27 @@ impl Cagents {
         &mut self,
         update: ModelUpdate,
     ) -> (Task<Message>, Projection) {
-        // Another client's move of a pane out of the channel this window
-        // shows, read before the move empties it here. Both reads are of the
+        // A move of a pane out of the channel this window shows, read before
+        // the move empties it here: another client's edge, or the receipt for
+        // this window's own. Both reads are of the
         // window's channels, which in a run hold only the edges reconciled so
         // far: a move out of the shown channel first settles what the edges
         // before it owe, so it meets the window as it would alone.
         let mut tasks = Vec::new();
         let mut settled = Projection::Unchanged;
-        let departure = match &update {
-            ModelUpdate::Changed { edit, changes, .. }
-                if changes
-                    .identity
-                    .is_none_or(|identity| identity == self.workspace_model.identity) =>
-            {
+        let (registry, edit) = match &update {
+            ModelUpdate::Changed { edit, changes, .. } => (changes.identity, Some(edit)),
+            ModelUpdate::Committed { edit, receipt, .. } => (Some(receipt.identity), Some(edit)),
+            _ => (None, None),
+        };
+        let departure = edit
+            .filter(|_| registry.is_none_or(|registry| registry == self.workspace_model.identity))
+            .and_then(|edit| {
                 if self.moves_out_of_shown_channel(edit) {
                     settled = self.settle_observed_run(&mut tasks);
                 }
                 self.pane_departure(edit)
-            }
-            _ => None,
-        };
+            });
         let (task, projection) = self.project_workspace_model_update(update);
         let projection = projection.widen(settled);
         // An update that settled nothing keeps its own task as it is.
