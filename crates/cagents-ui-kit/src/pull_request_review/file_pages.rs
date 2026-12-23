@@ -1084,11 +1084,11 @@ mod tests {
             // receipt, even though its optimistic value differs from GitHub.
             drop(state.update(Action::Refresh));
             drop(state.update(Action::ToggleViewed(path.clone())));
-            let answer = viewed_answer(
+            let outcome = viewed_answer(
                 &state,
                 vec![(path, false, ViewedOutcome::Unknown("lost receipt".into()))],
             );
-            drop(state.update(answer));
+            drop(state.update(outcome));
             finish_load(&mut state, snapshot.clone());
             assert!(!state.files[105].viewed);
             assert_eq!(state.files[105].sync, ViewedSync::Unverified);
