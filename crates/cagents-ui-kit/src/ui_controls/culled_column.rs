@@ -1776,11 +1776,12 @@ mod tests {
             );
             settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
         }
-        let beneath_last = |ui: &mut UserInterface<'_, (), Theme, Renderer>| {
-            let last = Positions::of(ui, &renderer).on_screen("row-59").unwrap();
+        let beneath_last = |ui: &mut UserInterface<'_, (), Theme, Renderer>,
+                            renderer: &Renderer| {
+            let last = Positions::of(ui, renderer).on_screen("row-59").unwrap();
             SCREEN.height - last - uneven(59)
         };
-        assert!((beneath_last(&mut ui) - PADDING).abs() <= 0.5);
+        assert!((beneath_last(&mut ui, &renderer) - PADDING).abs() <= 0.5);
         // The view is built again, as each time the list is read.
         for _ in 0..3 {
             let cache = ui.into_cache();
@@ -1798,7 +1799,7 @@ mod tests {
                 );
             }
         }
-        let gap = beneath_last(&mut ui);
+        let gap = beneath_last(&mut ui, &renderer);
         assert!((gap - PADDING).abs() <= 0.5, "{gap} beneath the last row");
     }
 }

@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use super::{list::DONE_SHOWN, *};
+use super::{
+    list::{DONE_SHOWN, Group},
+    *,
+};
 use crate::{
     agent::{ActivityState, Provider},
     agent_execution::{
