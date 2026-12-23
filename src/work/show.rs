@@ -81,6 +81,9 @@ pub struct Shown {
     pub column: Option<Column>,
     #[serde(default)]
     pub pull_request: Option<PullRequest>,
+    /// What of its branch no open pull request has. Landing it opens one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unopened: Option<Unopened>,
     /// The session that last opened the pull request, pushed to its branch
     /// or edited files there.
     #[serde(default)]
@@ -103,6 +106,20 @@ pub struct Shown {
     /// The session that asks.
     #[serde(default)]
     pub asker: Option<Lineage>,
+}
+
+/// The commits of a branch that would need a pull request to land.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unopened {
+    /// The full ID of its last commit.
+    pub head: String,
+    /// The branch it would go into.
+    pub into: String,
+    /// How many commits `into` lacks, as far as this computer knows.
+    pub commits: u32,
+    /// Changed paths that are in no commit and would not land.
+    #[serde(default)]
+    pub uncommitted: u32,
 }
 
 /// An agent in a card's worktree.
@@ -137,6 +154,12 @@ pub struct PullRequest {
     pub title: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
+    /// The full ID of its last commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The branch it goes into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub into: Option<String>,
     #[serde(default)]
     pub state: Option<PullRequestState>,
     #[serde(default)]
@@ -154,6 +177,8 @@ impl PullRequest {
             number,
             title: None,
             url: None,
+            head: None,
+            into: None,
             state: None,
             draft: false,
             checks: None,
@@ -168,6 +193,8 @@ impl From<&super::PullRequest> for PullRequest {
             number: known.number,
             title: Some(known.title.clone()),
             url: Some(known.url.clone()),
+            head: Some(known.head_oid.clone()),
+            into: None,
             state: Some(known.state),
             draft: known.draft,
             checks: known.checks.and_then(|checks| checks.outcome()),

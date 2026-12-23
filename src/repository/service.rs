@@ -34,6 +34,16 @@ impl RepositoryService<SystemProcessExecutor> {
     }
 }
 
+/// One update of a remote branch, as it is about to be pushed.
+struct Push<'a> {
+    worktree: &'a Path,
+    remote: &'a str,
+    command: CommandSpec,
+    refspec: String,
+    destination: RemoteSideRef,
+    oid: Oid,
+}
+
 /// A Git read with the same command environment and failure diagnostics as
 /// [`RepositoryService`]. Callers supply the query they own.
 pub struct GitQuery<'a, E> {
@@ -2419,41 +2429,100 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 },
             });
         };
-        let refspec = push_refspec(&request.branch, &destination);
-        let pushed = |oid: Oid| PushOutcome::Pushed {
-            remote: request.target.remote().to_owned(),
-            remote_ref: destination.clone(),
-            oid,
+        let push = Push {
+            worktree: &request.worktree,
+            remote: request.target.remote(),
+            refspec: push_refspec(&request.branch, &destination),
+            command,
+            destination,
+            oid: local_oid,
         };
+        Ok(self.carry_out(push, cancellation, |oid| {
+            // The refspec names the branch so Git can retain first-publish
+            // --set-upstream behavior. Another Git client may advance it
+            // after our preflight read: never report that earlier OID as
+            // published unless the observed source remains the same.
+            // This observes endpoints of the attempt; it does not prevent
+            // an external change or detect an A -> B -> A transition.
+            let observation = CancellationToken::new();
+            match self.resolve_optional_ref(&request.worktree, &local_ref, &observation) {
+                Ok(Some(after)) if after == *oid => Ok(()),
+                Ok(_) => Err("The source branch changed during the push"),
+                Err(_) => Err("The source branch could not be verified after the push"),
+            }
+        }))
+    }
+
+    /// Pushes exactly `commit` to `branch` of `remote`, which it makes when
+    /// there is none, whatever the local branch has become since. Never by
+    /// force, and the local branch's upstream stays as it is.
+    pub fn publish_commit(
+        &self,
+        worktree: &Path,
+        remote: &str,
+        branch: &ValidatedBranchName,
+        commit: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<PushOutcome, RepositoryError> {
+        let _protection = crate::worktree_cleanup::protect(worktree)
+            .map_err(|error| ValidationError::Io(error.to_string()))?;
+        let destination = RemoteSideRef::branch(branch);
+        let checked = self.checked_remote(worktree, remote, cancellation)?;
+        let refspec = format!("{}:{destination}", commit.as_str());
+        let command = self.running_hooks(self.git_mutation(
+            worktree,
+            ["push", "--porcelain", checked.0, refspec.as_str()],
+        ));
+        let push = Push {
+            worktree,
+            remote,
+            refspec,
+            command,
+            destination,
+            oid: commit.clone(),
+        };
+        Ok(self.carry_out(push, cancellation, |_| Ok(())))
+    }
+
+    /// Runs a push and finds out what came of it. `confirm` is asked, once
+    /// Git says it succeeded, whether what was pushed is this commit.
+    fn carry_out(
+        &self,
+        push: Push<'_>,
+        cancellation: &CancellationToken,
+        confirm: impl FnOnce(&Oid) -> Result<(), &'static str>,
+    ) -> PushOutcome {
+        let Push {
+            worktree,
+            remote,
+            command,
+            refspec,
+            destination,
+            oid,
+        } = push;
         // Capture the endpoints before Git attempts the push. External Git
         // clients may change remote configuration while the command runs;
         // evidence from a newly configured destination cannot confirm this push.
         // Capture errors do not prevent Git from returning a definitive result.
-        let destinations =
-            self.push_destinations(&request.worktree, request.target.remote(), cancellation);
+        let destinations = self.push_destinations(worktree, remote, cancellation);
+        let pushed = |oid: Oid| PushOutcome::Pushed {
+            remote: remote.to_owned(),
+            remote_ref: destination.clone(),
+            oid,
+        };
         // Whether Git ended by itself with no sign that it sent anything. Else
         // a remote may still be taking the update.
         let mut unattempted = false;
         let failure = match self.run(&command, cancellation) {
             Ok(output) if output.success => {
-                // The refspec names the branch so Git can retain first-publish
-                // --set-upstream behavior. Another Git client may advance it
-                // after our preflight read: never report that earlier OID as
-                // published unless the observed source remains the same.
-                // This observes endpoints of the attempt; it does not prevent
-                // an external change or detect an A -> B -> A transition.
-                let observation = CancellationToken::new();
-                let reason =
-                    match self.resolve_optional_ref(&request.worktree, &local_ref, &observation) {
-                        Ok(Some(after)) if after == local_oid => return Ok(pushed(local_oid)),
-                        Ok(_) => "The source branch changed during the push",
-                        Err(_) => "The source branch could not be verified after the push",
-                    };
-                return Ok(PushOutcome::OutcomeUnknown {
-                    failure: MutationFailure::Reconciliation {
-                        reason: reason.into(),
+                return match confirm(&oid) {
+                    Ok(()) => pushed(oid),
+                    Err(reason) => PushOutcome::OutcomeUnknown {
+                        failure: MutationFailure::Reconciliation {
+                            reason: reason.into(),
+                        },
                     },
-                });
+                };
             }
             Ok(output) => {
                 unattempted = !push_may_have_sent(
@@ -2472,22 +2541,22 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     // Every destination refused this exact update or none was
                     // reached, so no remote ref moved and there is nothing to
                     // reconcile.
-                    return Ok(PushOutcome::NotPushed {
+                    return PushOutcome::NotPushed {
                         failure: failure.into(),
-                    });
+                    };
                 }
                 MutationFailure::from(failure)
             }
             Err(failure) if !failure.started => {
-                return Ok(PushOutcome::NotPushed {
+                return PushOutcome::NotPushed {
                     failure: failure.into(),
-                });
+                };
             }
             Err(failure) => {
                 if push_refused_everywhere(&failure.stdout, &refspec, destinations.as_deref()) {
-                    return Ok(PushOutcome::NotPushed {
+                    return PushOutcome::NotPushed {
                         failure: failure.into(),
-                    });
+                    };
                 }
                 MutationFailure::from(failure)
             }
@@ -2505,26 +2574,26 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             (cancellation, None)
         };
         let Some(destinations) = destinations else {
-            return Ok(PushOutcome::OutcomeUnknown { failure });
+            return PushOutcome::OutcomeUnknown { failure };
         };
         let evidence = self.push_evidence(
-            &request.worktree,
-            request.target.remote(),
+            worktree,
+            remote,
             &destinations,
             &destination,
-            &local_oid,
+            &oid,
             limit,
             reconciliation,
         );
-        Ok(match evidence {
-            PushEvidence::Held => pushed(local_oid),
+        match evidence {
+            PushEvidence::Held => pushed(oid),
             // Such as a `pre-push` hook's refusal, which Git reports no
             // status for.
             PushEvidence::Missing if unattempted => PushOutcome::NotPushed { failure },
             PushEvidence::Missing | PushEvidence::Unclear => {
                 PushOutcome::OutcomeUnknown { failure }
             }
-        })
+        }
     }
 
     /// A slash-containing argument can also name a local repository path.

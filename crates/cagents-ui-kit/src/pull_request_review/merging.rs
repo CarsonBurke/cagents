@@ -3,7 +3,9 @@
 //! it can't be, and nothing is kept to merge later.
 
 use super::*;
-use crate::github::{ChecksOutcome, MergeMethod, MergeStatus, Mergeability};
+use crate::github::{
+    DecisionOutcome as Outcome, MergeMethod, MergeStatus, Mergeability, merge_as_shown,
+};
 
 /// How soon a review is read again while GitHub is still working out whether
 /// its pull request can be merged, which it starts on when asked and which
@@ -25,15 +27,6 @@ pub enum Action {
         repository: GitHubRepoKey,
         number: u64,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    Merged,
-    /// It wasn't, and why.
-    Refused(String),
-    /// GitHub's answer was lost, so it may have been.
-    Unknown,
 }
 
 /// The merges a pane asked for. They outlive the review they were pressed
@@ -92,101 +85,6 @@ impl Merging {
     }
 }
 
-/// Why GitHub wouldn't merge `pull_request`, as what follows "Can't merge:".
-fn held_back(pull_request: &PullRequest, merge: Mergeability) -> Option<String> {
-    let base = &pull_request.base_ref_name;
-    let checks = match merge.checks {
-        Some(ChecksOutcome::Failed) => Some("a check failed"),
-        Some(ChecksOutcome::Running) => Some("checks are still running"),
-        Some(ChecksOutcome::Passed) | None => None,
-    };
-    let decision = pull_request
-        .review_decision
-        .as_ref()
-        .map(|decision| decision.0.as_str());
-    match merge.status {
-        _ if !merge.permitted => Some("your GitHub account isn't allowed to".into()),
-        _ if pull_request.is_draft => Some("it's still a draft".into()),
-        MergeStatus::Ready => None,
-        MergeStatus::Draft => Some("it's still a draft".into()),
-        MergeStatus::Conflicts => Some(format!("it conflicts with {base}")),
-        MergeStatus::Behind => Some(format!("it has to be updated with {base} first")),
-        MergeStatus::ChecksUnmet => Some(checks.unwrap_or("a check didn't pass").into()),
-        MergeStatus::Blocked => Some(match (decision, checks) {
-            (Some("CHANGES_REQUESTED"), _) => "a reviewer asked for changes".into(),
-            (_, Some(checks)) => checks.into(),
-            (Some("REVIEW_REQUIRED"), None) => "it needs an approving review".into(),
-            _ => format!("the rules for {base} don't allow it yet"),
-        }),
-        MergeStatus::Unknown => Some("GitHub is still working out whether it can be".into()),
-    }
-}
-
-/// Merges the pull request if GitHub still finds it ready at `head`, which
-/// is asked first: what the review shows may be half a minute old, and
-/// GitHub itself refuses nothing over a check its rules don't require.
-fn merge(
-    api: &dyn GitHubReviewApi,
-    repository: &GitHubRepoKey,
-    number: u64,
-    head: &str,
-    cancellation: &CancellationToken,
-) -> Outcome {
-    let refused = |reason: &str| Outcome::Refused(reason.into());
-    let key = match PullRequestKey::new(repository.clone(), number) {
-        Ok(key) => key,
-        Err(error) => return Outcome::Refused(error.to_string()),
-    };
-    let now = match api.review_refresh(&key, cancellation) {
-        Ok(now) => now,
-        Err(error) => return Outcome::Refused(error.reported_detail()),
-    };
-    if let Some(metadata) = &now.metadata {
-        match metadata.state.0.as_str() {
-            "OPEN" => {}
-            "MERGED" => return refused("it had already been merged"),
-            _ => return refused("it had been closed"),
-        }
-    }
-    if now.context.head_oid != head {
-        return refused("its branch has new commits, which you haven't seen yet");
-    }
-    let (Some(ready), Some(pull_request)) = (now.merge, &now.metadata) else {
-        return refused("GitHub didn't say whether it can be");
-    };
-    // It is often still working it out right after another merge moved the
-    // base. It finishes before it merges, and refuses what its rules don't
-    // allow; checks they don't require are left to this.
-    let judged = Mergeability {
-        status: match (ready.status, ready.checks) {
-            (MergeStatus::Unknown, None | Some(ChecksOutcome::Passed)) => MergeStatus::Ready,
-            (MergeStatus::Unknown, Some(_)) => MergeStatus::ChecksUnmet,
-            (status, _) => status,
-        },
-        ..ready
-    };
-    if let Some(reason) = held_back(pull_request, judged) {
-        return Outcome::Refused(reason);
-    }
-    match api.merge_pull_request(
-        repository,
-        &now.context.pull_request_id,
-        head,
-        ready.method,
-        cancellation,
-    ) {
-        Ok(ReviewMutationOutcome::Applied(())) => Outcome::Merged,
-        Ok(ReviewMutationOutcome::NotApplied { failure }) => Outcome::Refused(
-            failure
-                .message
-                .strip_prefix("GitHub refused: ")
-                .map_or_else(|| failure.to_string(), str::to_owned),
-        ),
-        Ok(ReviewMutationOutcome::OutcomeUnknown { .. }) => Outcome::Unknown,
-        Err(error) => Outcome::Refused(error.reported_detail()),
-    }
-}
-
 impl State {
     fn mergeability(&self) -> Option<Mergeability> {
         self.context.as_ref()?;
@@ -206,7 +104,7 @@ impl State {
             );
         }
         match self.mergeability() {
-            Some(merge) => held_back(&target.pull_request, merge).map(Cow::Owned),
+            Some(merge) => merge.held_back(&target.pull_request).map(Cow::Owned),
             None => Some("GitHub didn't say whether it can be".into()),
         }
     }
@@ -239,20 +137,24 @@ impl State {
             return ActionTask::none();
         }
         let head = context.head_oid.clone();
+        let into = target.pull_request.base_ref_name.clone();
         self.merging.forget_failure(&repository, number);
         self.merging.under_way.push((repository.clone(), number));
         let api = Arc::clone(&self.api);
         ActionTask::perform(
             async move {
-                let asked = repository.clone();
+                let asked = PullRequestKey {
+                    repository: repository.clone(),
+                    number,
+                };
                 // Leaving the review doesn't stop it: a merge cut short may
                 // or may not have happened.
                 let outcome = tokio::task::spawn_blocking(move || {
-                    merge(
+                    merge_as_shown(
                         api.as_ref(),
                         &asked,
-                        number,
                         &head,
+                        &into,
                         &CancellationToken::new(),
                     )
                 })
@@ -279,7 +181,7 @@ impl State {
             .retain(|(asked, other)| *other != number || !asked.same_repository(&repository));
         let shown = self.shows(&repository, number);
         let text = match outcome {
-            Outcome::Merged => None,
+            Outcome::Done => None,
             Outcome::Refused(reason) => Some(format!("#{number} wasn't merged: {reason}")),
             Outcome::Unknown => Some(if shown {
                 format!(

@@ -595,6 +595,42 @@ mod git_contracts {
     use super::*;
 
     #[test]
+    fn only_the_named_commit_is_published_and_never_by_force() {
+        let directory = tempfile::tempdir().unwrap();
+        let (app, hub) = (directory.path().join("app"), directory.path().join("hub"));
+        for repository in [&app, &hub] {
+            fs::create_dir(repository).unwrap();
+        }
+        git(&hub, &["init", "--bare", "-b", "main"]);
+        git(&app, &["init", "-b", "work"]);
+        git(&app, &["remote", "add", "origin", hub.to_str().unwrap()]);
+        let commit = |title: &str| {
+            git(&app, &["commit", "--allow-empty", "-m", title]);
+            let head = String::from_utf8(git_output(&app, &["rev-parse", "HEAD"])).unwrap();
+            Oid::parse(head.trim()).unwrap()
+        };
+        let (shown, later) = (commit("Shown"), commit("Later"));
+        let work = ValidatedBranchName::parse("work").unwrap();
+        let publish = |commit: &Oid| {
+            service()
+                .publish_commit(&app, "origin", &work, commit, &CancellationToken::new())
+                .unwrap()
+        };
+        let there = || {
+            let tip = git_output(&hub, &["rev-parse", "refs/heads/work"]);
+            Oid::parse(String::from_utf8(tip).unwrap().trim()).unwrap()
+        };
+        // A second time finds it there.
+        for _ in 0..2 {
+            assert!(matches!(publish(&shown), PushOutcome::Pushed { oid, .. } if oid == shown));
+            assert_eq!(there(), shown);
+        }
+        assert!(matches!(publish(&later), PushOutcome::Pushed { .. }));
+        assert!(matches!(publish(&shown), PushOutcome::NotPushed { .. }));
+        assert_eq!(there(), later);
+    }
+
+    #[test]
     fn ignored_file_listing_preserves_collapsed_folders_and_git_rules() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();

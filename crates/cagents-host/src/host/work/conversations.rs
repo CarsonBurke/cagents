@@ -374,6 +374,8 @@ struct Observed {
     detail: Detail,
     /// The branch its head is pushed to.
     head_branch: Option<bases::Branch>,
+    /// The branch it goes into.
+    into: Option<String>,
     observed_at_unix_ms: Option<u64>,
     /// When it merged or closed, when GitHub said.
     finished_at_unix_ms: Option<u64>,
@@ -422,6 +424,8 @@ pub(super) struct Described {
     pub(super) branch: Option<String>,
     /// and the repository that is in.
     pub(super) head: Option<GitHubRepoKey>,
+    /// The branch it goes into.
+    pub(super) into: Option<String>,
     pub(super) finished_at_unix_ms: Option<u64>,
     /// Why GitHub could not be asked just now. Without a reason, having no
     /// `pull_request` means that GitHub shows none, which it also says of a
@@ -435,6 +439,7 @@ impl From<&crate::github::PullRequest> for Described {
             pull_request: Some(found.to_work(false)),
             branch: Some(found.head_ref_name.clone()),
             head: found.head_repository_key(),
+            into: Some(found.base_ref_name.clone()),
             finished_at_unix_ms: finished_at(found),
             error: None,
         }
@@ -1779,6 +1784,7 @@ impl Handle {
             pull_request: read.pull_request,
             branch,
             head,
+            into: read.into,
             finished_at_unix_ms: read.finished_at_unix_ms,
             error,
         }
@@ -2262,6 +2268,7 @@ fn observed_now(
             repository,
             name: found.head_ref_name.clone(),
         }),
+        into: Some(found.base_ref_name.clone()),
         observed_at_unix_ms: Some(at_unix_ms),
         finished_at_unix_ms: finished_at(found),
         checked: Some(Instant::now()),

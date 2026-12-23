@@ -33,6 +33,24 @@ pub(super) fn show(
     project: Option<PathBuf>,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
+    let shown = look_up(subject, project, context)?;
+    let now_ms = cagents::chat::now_ms().unwrap_or_default();
+    Ok(format::listing_output(
+        "work.show",
+        shown,
+        human_output(),
+        |shown| show_human(&shown, &format::program(), budget::line_width(), now_ms),
+        |shown| show_json(&shown, now_ms),
+    ))
+}
+
+/// Asks the daemon for what `subject` names, in `project` or else where this
+/// command runs.
+pub(super) fn look_up(
+    subject: &str,
+    project: Option<PathBuf>,
+    context: &ServiceRequestContext,
+) -> Result<Shown, AppError> {
     let mut daemon = Daemon::connect(context, false)?;
     let subject = match Subject::parse(subject) {
         Subject::Card(name) => Subject::Card(item_argument(name)),
@@ -42,7 +60,7 @@ pub(super) fn show(
         None if names_its_project(&subject) => Scope::All,
         project => daemon.scope(project)?,
     };
-    let shown = daemon
+    daemon
         .client
         .work_show(
             context.authority.clone(),
@@ -55,15 +73,7 @@ pub(super) fn show(
                 "unsupported",
                 "The running cagents daemon predates `cagents work show`. Restart cagents to update it.",
             )
-        })?;
-    let now_ms = cagents::chat::now_ms().unwrap_or_default();
-    Ok(format::listing_output(
-        "work.show",
-        shown,
-        human_output(),
-        |shown| show_human(&shown, &format::program(), budget::line_width(), now_ms),
-        |shown| show_json(&shown, now_ms),
-    ))
+        })
 }
 
 /// Whether `subject` says which repository or worktree it is, wherever this
@@ -94,6 +104,8 @@ fn show_json(shown: &Shown, now_ms: u64) -> Value {
             .put("number", pull.number)
             .put("title", &pull.title)
             .put("url", &pull.url)
+            .put("head", &pull.head)
+            .put("into", &pull.into)
             .put("state", pull.state)
             .put("draft", pull.draft)
             .put("checks", pull.checks)

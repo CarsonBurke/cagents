@@ -22,6 +22,7 @@ use crate::process::{
     ProcessOutput, SystemProcessExecutor,
 };
 
+mod as_shown;
 mod authored;
 mod branch_heads;
 pub mod checkout;
@@ -42,6 +43,7 @@ mod work;
 pub use authored::AuthoredPullRequests;
 pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
 pub use conditional::{ProbeOutcome, ProbeState, Revalidation, checks_settling, issues_probe_path};
+pub use as_shown::{DecisionOutcome, close_as_shown, merge_as_shown};
 pub use merging::{ChecksOutcome, MergeMethod, MergeStatus, Mergeability};
 pub use numbered::{Issue, Numbered, PULL_REQUEST_NUMBER_BATCH};
 pub use review_batches::VIEWED_BATCH_SIZE;
@@ -753,6 +755,10 @@ impl PullRequestStateFilter {
     }
 }
 
+/// How many pull requests from branches of one name are read. A listing this
+/// long may have left out the one that is looked for.
+const BRANCH_LISTING_LIMIT: u16 = 100;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListPullRequestsRequest {
     pub repository: GitHubRepoKey,
@@ -1308,6 +1314,18 @@ pub trait GitHubReviewApi: Send + Sync {
     ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
         Err(GitHubError::Inspection(
             "Merging is unavailable with this review service".into(),
+        ))
+    }
+
+    /// Closes a pull request without merging it, and keeps its branch.
+    fn close_pull_request(
+        &self,
+        _repository: &GitHubRepoKey,
+        _pull_request_id: &str,
+        _cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        Err(GitHubError::Inspection(
+            "Closing is unavailable with this review service".into(),
         ))
     }
 
@@ -2126,20 +2144,54 @@ impl<E: ProcessExecutor> GitHubService<E> {
         head_oid: Option<&str>,
         cancellation: &CancellationToken,
     ) -> Result<Option<PullRequest>, GitHubError> {
-        let candidates = self.branch_candidates(repository, branch, cancellation)?;
+        let candidates = self.branch_candidates(
+            repository,
+            branch,
+            PullRequestStateFilter::All,
+            cancellation,
+        )?;
         Ok(select_branch_pull_request(&candidates, head_repository, branch, head_oid)?.cloned())
+    }
+
+    /// The open pull requests of `repository` from `branch` of
+    /// `head_repository`, whichever branch each goes into.
+    pub fn open_from_branch(
+        &self,
+        repository: &GitHubRepoKey,
+        head_repository: &GitHubRepoKey,
+        branch: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<PullRequest>, GitHubError> {
+        let mut open = self.branch_candidates(
+            repository,
+            branch,
+            PullRequestStateFilter::Open,
+            cancellation,
+        )?;
+        if open.len() >= usize::from(BRANCH_LISTING_LIMIT) {
+            return Err(GitHubError::Inspection(format!(
+                "Too many open pull requests come from branches named {branch} to tell which are its own."
+            )));
+        }
+        open.retain(|pull| {
+            pull.state.0 == "OPEN"
+                && pull.head_ref_name == branch
+                && pull.belongs_to_head(head_repository)
+        });
+        Ok(open)
     }
 
     fn branch_candidates(
         &self,
         repository: &GitHubRepoKey,
         branch: &str,
+        state: PullRequestStateFilter,
         cancellation: &CancellationToken,
     ) -> Result<Vec<PullRequest>, GitHubError> {
         let mut command = self.list_command(&ListPullRequestsRequest {
             repository: repository.clone(),
-            state: PullRequestStateFilter::All,
-            limit: 100,
+            state,
+            limit: BRANCH_LISTING_LIMIT,
         });
         // pr list supports the detail fields: one request supplies the initial UI.
         // The repository selection already established authentication, and the
@@ -3421,6 +3473,15 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         self.merge_at(repository, pull_request_id, head, method, cancellation)
     }
 
+    fn close_pull_request(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_request_id: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        self.close_without_merging(repository, pull_request_id, cancellation)
+    }
+
     fn set_file_viewed(
         &self,
         repository: &GitHubRepoKey,
@@ -3656,7 +3717,7 @@ fn select_branch_pull_request<'a>(
     branch: &str,
     head_oid: Option<&str>,
 ) -> Result<Option<&'a PullRequest>, GitHubError> {
-    if candidates.len() >= 100 {
+    if candidates.len() >= usize::from(BRANCH_LISTING_LIMIT) {
         return Err(GitHubError::Inspection(
             "This branch has too many pull requests to resolve safely. Open GitHub to inspect them.".into(),
         ));

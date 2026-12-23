@@ -12,8 +12,8 @@ use crate::{
     pull_request_signals::PullRequestKeyOrd,
     repository::ProcessExecutor,
     work::{
-        Board, Forge, Item, ItemKey, Scope,
-        show::{Asked, Occupant, Place, PullRequest, Shown, Subject},
+        Board, Forge, Item, ItemKey, PullRequestState, Scope,
+        show::{Asked, Occupant, Place, PullRequest, Shown, Subject, Unopened},
     },
 };
 use std::{
@@ -232,6 +232,9 @@ impl Handle {
         )?;
         if let Some(item) = item {
             shown.present = present(host, item, &shown)?;
+            shown.unopened = (known.forge != Forge::NotGitHub)
+                .then(|| unopened(item, shown.pull_request.as_ref()))
+                .flatten();
         }
         match (wanted, &known.snapshot) {
             (Wanted::PullRequest(number), _) if known.forge == Forge::NotGitHub => Err(format!(
@@ -368,12 +371,41 @@ fn card_of(board: &Board, number: u64) -> Option<&Item> {
 fn of_pull_request(number: Option<u64>, described: Described) -> Shown {
     Shown {
         pull_request: number.map(|number| match &described.pull_request {
-            Some(known) => known.into(),
+            Some(known) => PullRequest {
+                into: described.into.clone(),
+                ..known.into()
+            },
             None => PullRequest::numbered(number),
         }),
         forge_error: described.error,
         ..Shown::default()
     }
+}
+
+/// What of the branch of `item` the pull request `shown` does not have, unless
+/// that is still open.
+fn unopened(item: &Item, shown: Option<&PullRequest>) -> Option<Unopened> {
+    let ItemKey::Branch(_) = item.key else {
+        return None;
+    };
+    let is_over = shown.is_none_or(|pull_request| {
+        !matches!(pull_request.state, None | Some(PullRequestState::Open))
+    });
+    let is_merged = item.pull_request.as_ref().is_some_and(|pull_request| {
+        pull_request.state == PullRequestState::Merged && pull_request.contains_local_head
+    });
+    let comparison = (item.comparison.as_ref()).filter(|it| it.ahead > 0)?;
+    if !is_over || is_merged {
+        return None;
+    }
+    // Compared with a remote's branch where there is one.
+    let base = comparison.base.as_str();
+    Some(Unopened {
+        head: item.head.as_ref()?.oid.clone(),
+        into: base.split_once('/').map_or(base, |(_, it)| it).to_owned(),
+        commits: comparison.ahead,
+        uncommitted: item.dirty.as_ref().map_or(0, |dirty| dirty.paths),
+    })
 }
 
 /// The agents in the worktree of `item` that aren't known to have worked on

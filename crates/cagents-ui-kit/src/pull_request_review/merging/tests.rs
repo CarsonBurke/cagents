@@ -1,7 +1,7 @@
 use super::super::test_support::*;
 use super::super::tests::{element_texts, press_named, settle};
 use super::*;
-use crate::github::{PullRequestFilePage, RemoteValue};
+use crate::github::{ChecksOutcome, PullRequestFilePage, RemoteValue};
 
 const READY: Mergeability = Mergeability {
     status: MergeStatus::Ready,
@@ -98,6 +98,8 @@ fn a_press_sends_nothing_once_it_is_no_longer_ready() {
     let unsettled = with(MergeStatus::Unknown, Some(ChecksOutcome::Running));
     let mut merged = pull_request(1);
     merged.state = RemoteValue("MERGED".into());
+    let mut elsewhere = pull_request(1);
+    elsewhere.base_ref_name = "release".into();
     for (now, says) in [
         (
             (pull_request(1), failed),
@@ -110,6 +112,10 @@ fn a_press_sends_nothing_once_it_is_no_longer_ready() {
         (
             (merged, with(MergeStatus::Unknown, None)),
             "#1 wasn't merged: it had already been merged.",
+        ),
+        (
+            (elsewhere, READY),
+            "#1 wasn't merged: it goes into release by now, not main.",
         ),
     ] {
         let (mut state, api) = reviewing(READY);
@@ -255,7 +261,7 @@ fn a_pull_request_that_is_not_ready_says_why() {
         (&draft, READY, "it's still a draft"),
         (&plain, refused, "your GitHub account isn't allowed to"),
     ] {
-        assert_eq!(held_back(pull_request, merge).as_deref(), Some(says));
+        assert_eq!(merge.held_back(pull_request).as_deref(), Some(says));
     }
 
     let (mut state, api) = reviewing(with(ChecksUnmet, Some(Failed)));

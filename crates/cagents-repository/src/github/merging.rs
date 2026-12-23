@@ -1,5 +1,5 @@
 //! Merging a pull request: whether GitHub says it is ready, and the merge
-//! itself, at the commit it was judged by.
+//! itself, at the commit it was judged by. Closing one instead.
 
 use super::*;
 
@@ -97,6 +97,37 @@ impl Mergeability {
             permitted: matches!(text("/viewerPermission")?, "WRITE" | "MAINTAIN" | "ADMIN"),
         })
     }
+
+    /// Why GitHub wouldn't merge `pull_request`, as what follows "Can't
+    /// merge:".
+    pub fn held_back(self, pull_request: &PullRequest) -> Option<String> {
+        let base = &pull_request.base_ref_name;
+        let checks = match self.checks {
+            Some(ChecksOutcome::Failed) => Some("a check failed"),
+            Some(ChecksOutcome::Running) => Some("checks are still running"),
+            Some(ChecksOutcome::Passed) | None => None,
+        };
+        let decision = pull_request
+            .review_decision
+            .as_ref()
+            .map(|decision| decision.0.as_str());
+        match self.status {
+            _ if !self.permitted => Some("your GitHub account isn't allowed to".into()),
+            _ if pull_request.is_draft => Some("it's still a draft".into()),
+            MergeStatus::Ready => None,
+            MergeStatus::Draft => Some("it's still a draft".into()),
+            MergeStatus::Conflicts => Some(format!("it conflicts with {base}")),
+            MergeStatus::Behind => Some(format!("it has to be updated with {base} first")),
+            MergeStatus::ChecksUnmet => Some(checks.unwrap_or("a check didn't pass").into()),
+            MergeStatus::Blocked => Some(match (decision, checks) {
+                (Some("CHANGES_REQUESTED"), _) => "a reviewer asked for changes".into(),
+                (_, Some(checks)) => checks.into(),
+                (Some("REVIEW_REQUIRED"), None) => "it needs an approving review".into(),
+                _ => format!("the rules for {base} don't allow it yet"),
+            }),
+            MergeStatus::Unknown => Some("GitHub is still working out whether it can be".into()),
+        }
+    }
 }
 
 impl<E: ProcessExecutor> GitHubService<E> {
@@ -121,6 +152,24 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 ("method", method.to_github().into()),
             ],
             "/mergePullRequest/pullRequest",
+            cancellation,
+        )?;
+        Ok(outcome.map(drop))
+    }
+
+    /// Closes a pull request without merging it. Its branch stays.
+    pub(super) fn close_without_merging(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_request_id: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        validate_node_id("pull_request_id", pull_request_id)?;
+        let outcome = self.mutate(
+            repository,
+            "mutation($pullRequest:ID!){closePullRequest(input:{pullRequestId:$pullRequest}){pullRequest{id state}}}",
+            vec![("pullRequest", pull_request_id.into())],
+            "/closePullRequest/pullRequest",
             cancellation,
         )?;
         Ok(outcome.map(drop))

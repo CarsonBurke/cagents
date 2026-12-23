@@ -12,7 +12,10 @@ use crate::{
     agent::Provider,
     github::polling,
     model::ProjectKind,
-    repository::{CancellationToken, CommandSpec, ProcessFailure, ProcessOutput},
+    repository::{
+        CancellationToken, CommandSpec, ProcessFailure, ProcessOutput,
+        test_fixture::git::{git, git_output},
+    },
     work::{PullRequestState, Relation},
     workspace_model::ModelEdit,
 };
@@ -340,6 +343,33 @@ fn a_branch_without_a_card_is_shown_when_someone_worked_on_it() {
     assert_eq!(shown.branch.as_deref(), Some("fix/logout"));
     assert_eq!((shown.column, shown.pull_request), (None, None));
     assert_eq!(shown.holder.unwrap().session, maker);
+}
+
+#[test]
+fn a_branch_that_needs_a_pull_request_says_what_would_land() {
+    let mut daemon = Daemon::new();
+    let login = daemon.login();
+    git(&login, &["commit", "--allow-empty", "--message=Fix it"]);
+    std::fs::write(login.join("notes"), "not yet").unwrap();
+    daemon.restart();
+    listed(&daemon, 0);
+    let github = GitHub::with(Vec::new());
+    let unopened = || show(&daemon, &github, "fix/login").unwrap().unopened;
+    // Its pull request takes what else is committed.
+    assert_eq!(unopened(), None);
+
+    let head = String::from_utf8(git_output(&login, &["rev-parse", "HEAD"])).unwrap();
+    let expected = Some(Unopened {
+        head: head.trim().into(),
+        into: "main".into(),
+        commits: 1,
+        uncommitted: 1,
+    });
+    let merged = pull_request(3, "me", "fix/login", json!({"state": "MERGED"}));
+    for listing in [Vec::new(), vec![merged]] {
+        list(&daemon.work, &daemon.repository(), listing);
+        assert_eq!(unopened(), expected);
+    }
 }
 
 #[test]
