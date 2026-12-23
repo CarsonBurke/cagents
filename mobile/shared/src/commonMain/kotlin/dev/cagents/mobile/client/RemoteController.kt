@@ -195,7 +195,7 @@ data class ControllerConfig(
     /** How long we keep an existing connection if the network stays available in the background. */
     val backgroundGrace: Duration = 30.seconds,
     /** How much longer we keep it for a message whose files are still on their way. */
-    val uploadGrace: Duration = 10.minutes,
+    val uploadGrace: Duration = 30.minutes,
     /** A connection that lasted this long starts the backoff over when it drops. */
     val stableAfter: Duration = 10.seconds,
     /** How long after the computer couldn't list its work to ask again. */
@@ -795,6 +795,9 @@ class RemoteController(
 
     /** How many messages with files are being sent. */
     private val uploading = MutableStateFlow(0)
+
+    /** How many messages' files are on their way, during which the app shouldn't end. */
+    val uploads: StateFlow<Int> get() = uploading
 
     /** Runs [block], keeping [session]'s conversation watched meanwhile, also in the background or once closed. */
     private suspend fun <T> holding(session: String, block: suspend () -> T): T {
