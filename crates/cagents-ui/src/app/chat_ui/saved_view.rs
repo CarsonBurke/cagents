@@ -480,9 +480,14 @@ mod tests {
                 .expect("the reason")
                 .key
                 .clone();
-            drop(app.update(Message::ChatUi(Action::ToggleFailure(target, key))));
+            drop(app.update(Message::ChatUi(Action::ToggleFailure(target, key.clone()))));
             let said = texts(app.chat_view(card), iced::Size::new(900.0, 980.0)).join("\n");
-            assert!(said.contains(REASON), "{said}");
+            assert!(said.contains("Hide details"), "{said}");
+            // Drawn as rich text too.
+            let (preview, _) = chat_runtime(&app, card)
+                .failure_preview(&key)
+                .expect("the opened reason");
+            assert!(preview.contains(REASON), "{preview}");
         }
     }
 
