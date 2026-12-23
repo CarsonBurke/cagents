@@ -1795,6 +1795,8 @@ fn a_move_never_admitted_reopens_nothing() {
         Kept::of(&snapshot),
         None,
     );
+    // An attempt goes on only while its wait is the one that is saved.
+    let wait = with_registry(&chat.host, |registry| registry.follow_limit_stop(wait)).unwrap();
     let begin = Begin {
         wait: wait.clone(),
         live: Some((id, turn, original.clone())),
