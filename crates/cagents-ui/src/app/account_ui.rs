@@ -182,7 +182,7 @@ pub(super) struct State {
     registry: Registry,
     /// A successful authoritative result has admitted the registry's policy.
     /// The constructor's default is only a placeholder until then.
-    registry_ready: bool,
+    pub(super) registry_ready: bool,
     store: Option<Store>,
     homes: Option<Homes>,
     remote_system_homes: BTreeMap<Provider, PathBuf>,
@@ -497,7 +497,7 @@ impl State {
         state
     }
 
-    fn account(&self, id: &AccountId) -> Option<&AccountState> {
+    pub(super) fn account(&self, id: &AccountId) -> Option<&AccountState> {
         self.accounts.iter().find(|account| &account.id == id)
     }
 
