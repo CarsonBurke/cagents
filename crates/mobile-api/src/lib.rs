@@ -40,9 +40,10 @@ pub use accounts::{
     LimitWaitState, SessionLimit, UsageWindow,
 };
 pub use work::{
-    Check, CheckCounts, CheckState, CommitOffer, FirstStaged, NextStep, NextStepGroup,
-    PullRequestOffer, PullRequestPage, PullRequestState, PushOffer, ReviewState, SentBack, Work,
-    WorkChanges, WorkCommit, WorkDone, WorkItem, WorkNext, WorkProject, WorkPullRequest, WorkSize,
+    Check, CheckCounts, CheckState, CommitOffer, FirstStaged, MergeOffer, MergeWords, NextStep,
+    NextStepGroup, PullRequestOffer, PullRequestPage, PullRequestState, PushOffer, ReviewState,
+    SentBack, Work, WorkChanges, WorkCommit, WorkDone, WorkItem, WorkNext, WorkProject,
+    WorkPullRequest, WorkSize,
 };
 
 /// The newest API version this build speaks.
@@ -580,6 +581,31 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         draft: bool,
     },
+    /// Read what merging a listed pull request would do, and what stands
+    /// against it, from GitHub as it is now: answered with the reply's
+    /// `merge`. `shown` is the commit of it the person was looking at, when
+    /// that is known: commits since then stand against it. Under
+    /// [`Feature::Merge`], like the op below.
+    #[serde(rename = "work.merge_question")]
+    AskMerge {
+        item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shown: Option<String>,
+    },
+    /// Merge what a [`MergeOffer`] described. `seen` is the offer's own;
+    /// `message` is the person's, and there exactly when the offer has one.
+    /// `anyway` is their word to merge despite all of
+    /// [`MergeOffer::against`]. The computer refuses once anything else is so
+    /// than the offer said. Answered with the reply's `done`.
+    #[serde(rename = "work.merge")]
+    MergePullRequest {
+        item: String,
+        seen: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<MergeWords>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        anyway: bool,
+    },
     /// Find conversations the computer's providers keep, among those that ran
     /// in its open projects or in `project`, by [`Project::id`]. Every word
     /// of `query` must be in the title, the place or what was said; without
@@ -706,6 +732,8 @@ impl Call {
         "work.commit",
         "work.push",
         "work.open_pull_request",
+        "work.merge_question",
+        "work.merge",
         "history.search",
         "history.reopen",
         "history.resume",
@@ -784,6 +812,7 @@ impl Call {
             | Self::CommitWork { .. }
             | Self::PushWork { .. }
             | Self::OpenPullRequest { .. } => Access::Publish,
+            Self::AskMerge { .. } | Self::MergePullRequest { .. } => Access::Merge,
         }
     }
 }
@@ -807,6 +836,9 @@ pub enum Access {
     /// Commits, pushes and opens pull requests, and reads what there is to.
     /// Under [`Feature::Publish`].
     Publish,
+    /// Merges pull requests, and reads what that would do. Under
+    /// [`Feature::Merge`].
+    Merge,
 }
 
 /// How a message reaches a conversation that is already working.
@@ -951,7 +983,11 @@ pub struct Reply {
     /// The `work.next` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<Box<WorkNext>>,
-    /// What `work.commit`, `work.push` or `work.open_pull_request` did.
+    /// The `work.merge_question` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<Box<MergeOffer>>,
+    /// What `work.commit`, `work.push`, `work.open_pull_request` or
+    /// `work.merge` did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<Box<WorkDone>>,
     /// The `history.search` result.
@@ -1106,6 +1142,10 @@ pub enum Feature {
     /// for a phone paired to allow [`Feature::StartWork`], and withheld with
     /// it.
     Publish,
+    /// The `work.merge_question` and `work.merge` ops: merging a pull
+    /// request, with all that stands against it shown first. Only for a phone
+    /// allowed to, and otherwise in [`Welcome::withheld`].
+    Merge,
     /// The `history.search`, `history.reopen` and `history.resume` ops:
     /// finding a conversation the computer's providers keep and going on with
     /// it. The last two are for a phone paired to allow
