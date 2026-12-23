@@ -543,6 +543,43 @@ impl Operation for CandidateSteward {
     type Reply = CandidateStewardReply;
 }
 
+/// Which session holds each card on the Work board of `scope`; see
+/// [`crate::work::holders`]. JSON-encoded, so what is told of a holder can
+/// grow. An older daemon knows no holders, and a caller then shows none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkHolders {
+    #[serde(with = "automation_reply_json")]
+    pub scope: crate::work::Scope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkHoldersReply(
+    #[serde(with = "automation_reply_json")] pub crate::work::holders::Holders,
+);
+
+impl Operation for WorkHolders {
+    const CAPABILITY: Capability = Capability::WorkHolders;
+    type Reply = WorkHoldersReply;
+}
+
+/// One pull request or card, and who worked on it; see
+/// [`crate::work::show`]. JSON-encoded as [`WorkHolders`] is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkShow {
+    /// Whose session the answer marks as the one that asks.
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub asked: crate::work::show::Asked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkShowReply(#[serde(with = "automation_reply_json")] pub crate::work::show::Shown);
+
+impl Operation for WorkShow {
+    const CAPABILITY: Capability = Capability::WorkShow;
+    type Reply = WorkShowReply;
+}
+
 /// Reads and keeps what the person did with items of the Work board: the
 /// comments they left and their last look. JSON, so a field added later is
 /// left out by a peer that doesn't know it.
@@ -1952,6 +1989,132 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    /// A session with everything there is to say of one that worked on a
+    /// card. A field added later needs a default, so that either side may be
+    /// the older one.
+    fn contributor() -> crate::work::holders::Contributor {
+        use crate::{
+            agent::Provider,
+            agent_execution::{
+                Lineage,
+                directory::{PromptCache, TtlBasis, UsageLimit},
+            },
+            work::{
+                Relation,
+                holders::{Contributor, Standing},
+            },
+        };
+        Contributor {
+            session: TerminalId::from_uuid(uuid::Uuid::from_u128(2)),
+            lineage: Lineage(TerminalId::from_uuid(uuid::Uuid::from_u128(1))),
+            provider: Some(Provider::Claude),
+            title: Some("Fix the login page".into()),
+            state: Standing::Limited,
+            account: Some("claude/system".parse().unwrap()),
+            limit: Some(UsageLimit {
+                summary: "Claude weekly limit reached".into(),
+                reset: None,
+                resets_at: Some(1_800_000_000),
+            }),
+            cache: Some(PromptCache {
+                requested_at: 1_799_000_000_000,
+                ttl_ms: 3_600_000,
+                basis: TtlBasis::Reported,
+                context_tokens: 120_000,
+            }),
+            relation: Relation::Pushed,
+            first_at_unix_ms: 1_798_000_000_000,
+            last_at_unix_ms: 1_799_000_000_000,
+            by_subagent: true,
+            moved_on: false,
+        }
+    }
+
+    #[test]
+    fn work_holders_frames_match_the_recording() {
+        use crate::work::{
+            ItemKey, Scope,
+            holders::{Held, Holders},
+        };
+        exchange_matches_its_recording(
+            318,
+            &WorkHolders {
+                scope: Scope::Project("/work/project/.git".into()),
+            },
+            &WorkHoldersReply(Holders {
+                cards: vec![Held {
+                    project: "/work/project/.git".into(),
+                    key: ItemKey::Branch("fix/login".into()),
+                    holder: contributor(),
+                }],
+                reading: true,
+            }),
+        );
+    }
+
+    #[test]
+    fn work_show_frames_match_the_recording() {
+        use crate::{
+            agent_execution::Authority,
+            github_identity::GitHubRepoKey,
+            work::{
+                CheckOutcome, Column, PullRequestState, Relation, Review, Scope,
+                holders::{Contributor, Standing},
+                show::{Asked, Occupant, Place, PullRequest, Shown, Subject},
+            },
+        };
+        let holder = contributor();
+        exchange_matches_its_recording(
+            318,
+            &WorkShow {
+                authority: Authority::session("token".into()),
+                asked: Asked {
+                    scope: Scope::All,
+                    subject: Subject::PullRequest {
+                        repository: Some(
+                            GitHubRepoKey::new("github.com", None, "acme", "app").unwrap(),
+                        ),
+                        number: 7,
+                    },
+                },
+            },
+            &WorkShowReply(Shown {
+                project: Some(Place {
+                    repository: "/work/project/.git".into(),
+                    name: "project".into(),
+                    root: Some("/work/project".into()),
+                }),
+                branch: Some("fix/login".into()),
+                worktree: Some("/work/project/.worktrees/login".into()),
+                column: Some(Column::InReview),
+                pull_request: Some(PullRequest {
+                    number: 7,
+                    title: Some("Fix the login page".into()),
+                    url: Some("https://github.com/acme/app/pull/7".into()),
+                    state: Some(PullRequestState::Open),
+                    draft: true,
+                    checks: Some(CheckOutcome::Passing),
+                    review: Some(Review::Required),
+                }),
+                others: vec![Contributor {
+                    relation: Relation::Reviewed,
+                    ..holder.clone()
+                }],
+                present: vec![Occupant {
+                    session: holder.session,
+                    lineage: holder.lineage,
+                    provider: holder.provider,
+                    title: holder.title.clone(),
+                    state: Standing::Working,
+                }],
+                asker: Some(holder.lineage),
+                holder: Some(holder),
+                reading: true,
+                forge_error: Some("GitHub did not answer".into()),
+            }),
+        );
     }
 
     #[test]
