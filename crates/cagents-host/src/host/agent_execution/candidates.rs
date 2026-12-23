@@ -200,7 +200,7 @@ fn activity(state: ActivityState) -> Option<Activity> {
     if state.waits_on_user() {
         Some(Activity::Waiting)
     } else {
-        (state == ActivityState::Working).then_some(Activity::Working)
+        state.goes_on().then_some(Activity::Working)
     }
 }
 

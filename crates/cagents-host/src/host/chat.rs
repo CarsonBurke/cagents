@@ -119,11 +119,11 @@ use crate::{
     },
 };
 pub(super) use native_cleanup::{NativeClose, close_retained as close_retained_native};
-pub(super) use native_recovery::AdoptionFailures;
 #[cfg(target_os = "linux")]
 pub(in crate::host) use native_recovery::reconcile_reopened_authority;
 pub(super) use native_recovery::restore_orphaned_native;
 pub(super) use native_recovery::restore_orphaned_native_preserving;
+pub(super) use native_recovery::{AdoptionFailures, reconnect_held_agent};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -822,10 +822,8 @@ fn changed_for_instance(
             }
             return;
         }
-        if matches!(update, Update::TurnStarted { .. }) {
-            if let Some(unfinished) = host.services().unfinished() {
-                unfinished.not_stopping(id);
-            }
+        if let Update::TurnStarted { generation } = &update {
+            super::unfinished::turn_started(&host, id, *generation);
             if let Some(notifications) = host.services().notifications() {
                 notifications.session_started_turn(id, predecessors);
             }
@@ -866,15 +864,16 @@ fn changed_for_instance(
             && !host.services().sandbox_approvals().has_pending(id)
             && matches!(
                 &update,
-                Update::Activity {
-                    state: crate::agent::ActivityState::Working | crate::agent::ActivityState::Idle,
-                    ..
-                }
+                Update::Activity { state, .. }
+                    if state.at_rest() || *state == crate::agent::ActivityState::Working
             )
         {
             notifications.clear_session_waiting(id);
         }
         if let Update::Attention(evidence) | Update::AttentionContext { evidence, .. } = &update {
+            if evidence.kind == crate::notifications::Kind::Failed {
+                super::unfinished::failed(&host, &stream.current_session());
+            }
             if let Some(notifications) = host.services().notifications() {
                 let mut event = crate::notifications::Event::session(
                     id,
@@ -913,18 +912,23 @@ fn changed_for_instance(
         }
         let presentation = matches!(update, Update::Presentation);
         let message = match &update {
-            &Update::Activity { state, generation } => {
+            Update::Activity {
+                state,
+                generation,
+                background,
+            } => {
                 let (overlay_gen, has_pending) =
                     host.services().sandbox_approvals().activity_overlay(id);
-                let state = if has_pending {
-                    crate::agent::ActivityState::Approval
+                let (state, background) = if has_pending {
+                    (crate::agent::ActivityState::Approval, None)
                 } else {
-                    state
+                    (*state, background.clone())
                 };
                 Some(ServerMessage::ChatActivity {
                     chat_id: id,
                     state,
                     generation: generation.saturating_add(overlay_gen),
+                    background,
                 })
             }
             Update::Presentation => Some(ServerMessage::ChatChanged { chat_id: id }),
@@ -3292,6 +3296,11 @@ impl TerminalViewReservation<'_> {
         TerminalViewReservation {
             kind: TerminalViewKind::RetainedConsole { requested },
         }
+    }
+
+    /// Whether this starts the console a retained agent is owed under `id`.
+    pub(super) fn replaces_console(&self, id: TerminalId) -> bool {
+        matches!(&self.kind, TerminalViewKind::RetainedConsole { requested } if requested.id == id)
     }
 
     pub(super) fn authorizes(&self, state: &HostState, terminal_id: TerminalId) -> bool {

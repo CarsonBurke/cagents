@@ -232,6 +232,7 @@ fn listed_terminal(session: TerminalId) -> ServerResponse {
                 cache: None,
                 context: None,
                 request: None,
+                background: None,
             }],
         },
         lineage_channel: None,

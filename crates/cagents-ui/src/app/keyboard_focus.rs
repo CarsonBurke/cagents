@@ -23,6 +23,10 @@ pub(super) struct State {
     /// The pane focus-follows-mouse gave focus to, and the pane the person
     /// last clicked or typed in before it; see [`Cagents::placement_anchor`].
     pub(super) hover_focus: Option<HoverFocus>,
+    /// The agent panes last in front, the latest first: the status bar goes
+    /// on naming the account of the last one while a file or a page is; see
+    /// [`Cagents::note_agent_in_front`].
+    pub(super) recent_agents: Vec<CardId>,
     /// The main window's latest input, whichever widget or overlay took it;
     /// hover activation reads it. See [`crate::input_trace`].
     pub(super) input_trace: crate::input_trace::InputTrace,
@@ -228,6 +232,7 @@ impl Cagents {
     /// with the draft and caret as they were. So does one in a browser whose
     /// page waits on a dialog, which only its own controls answer.
     pub(super) fn focus_pane_keyboard_after_press(&mut self, card: CardId) -> Task<Message> {
+        self.end_sign_in_return();
         let has_control = match self.cards.get(&card) {
             Some(CardRuntime::Chat(_) | CardRuntime::Terminal(_) | CardRuntime::Repository(_)) => {
                 true

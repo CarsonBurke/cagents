@@ -1456,6 +1456,11 @@ impl Application for Cagents {
             } else {
                 AppSettings::default().inspector_width
             };
+            settings.inspector_fit = if view.inspector_fit.is_valid() {
+                view.inspector_fit
+            } else {
+                settings::InspectorFit::default()
+            };
         }
         let sidebar_projects = projects
             .iter()
@@ -2555,6 +2560,7 @@ impl Application for Cagents {
         self.reconcile_browser_dialogs();
         // Before the chrome popup's surface follows what is open.
         self.reconcile_account_popover();
+        self.note_agent_in_front();
         #[cfg(target_os = "linux")]
         let task = self.reconcile_browser_menu(task);
         #[cfg(target_os = "linux")]

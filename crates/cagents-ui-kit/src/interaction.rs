@@ -42,6 +42,9 @@ pub use list_navigation::{
 };
 mod reveal_focus;
 pub use reveal_focus::{focus_group, reveal_focus};
+mod row_focus;
+pub use row_focus::retain_row_focus;
+pub(crate) use row_focus::{RowKind, RowMark};
 mod focus_fallback;
 pub use focus_fallback::{Watch, focus_fallbacks, region_focus_fallback};
 mod focus_report;

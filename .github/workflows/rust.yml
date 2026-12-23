@@ -113,7 +113,7 @@ jobs:
       - name: Make fish the login shell
         if: steps.plan.outputs.needed == 'true'
         run: |
-          curl --proto '=https' -fsSL https://github.com/fish-shell/fish-shell/releases/download/4.6.0/fish-4.6.0-linux-x86_64.tar.xz -o "$RUNNER_TEMP/fish.tar.xz"
+          curl --proto '=https' -fsSL --retry 3 https://github.com/fish-shell/fish-shell/releases/download/4.6.0/fish-4.6.0-linux-x86_64.tar.xz -o "$RUNNER_TEMP/fish.tar.xz"
           echo "497c9c4e3fb3c006fe9d2c9a5a5447c1c90490b6b4ce6bfaf75e53b495c82f36  $RUNNER_TEMP/fish.tar.xz" | sha256sum --check --strict
           sudo tar -xJf "$RUNNER_TEMP/fish.tar.xz" --no-same-owner -C /usr/bin fish
           sudo usermod --shell /usr/bin/fish "$USER"
@@ -121,7 +121,7 @@ jobs:
       - name: Install the pinned Zig
         if: steps.plan.outputs.needed == 'true' && matrix.lane == 'host'
         run: |
-          curl --proto '=https' -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+          curl --proto '=https' -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
           echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
           tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
@@ -178,12 +178,16 @@ jobs:
         if: steps.plan.outputs.needed == 'true'
         run: python3 -I -B scripts/rust-ci hide-scripts ${{ matrix.lane }}
 
+      # A job that reaches its own limit ends cancelled, which reads as a run
+      # nobody needed. A step that does fails the job, and main's issue says so.
       - name: Build and lint
         if: steps.plan.outputs.needed == 'true'
+        timeout-minutes: 24
         run: python3 -I -B scripts/rust-ci build ${{ matrix.lane }}
 
       - name: Test
         if: steps.plan.outputs.needed == 'true'
+        timeout-minutes: 14
         run: python3 -I -B scripts/rust-ci test ${{ matrix.lane }}
 
       - name: Record the verdict

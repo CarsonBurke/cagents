@@ -440,6 +440,34 @@ impl Spec {
 pub enum Destination {
     New(Spec),
     Existing(AgentId),
+    /// A new agent that goes on with a conversation its provider keeps in its
+    /// history, which the prompt continues. `Spec::account` names the account
+    /// that keeps it. Only the person may ask, and only for a conversation
+    /// nothing else has open: one a pane shows reopens there, with
+    /// [`Operation::Resume`]. Since protocol
+    /// [`crate::terminal_ipc::SAVED_CONVERSATIONS`].
+    Saved(Spec, Saved),
+}
+
+/// A conversation in a provider's history, as its catalog lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    /// The provider's own ID for the conversation.
+    pub conversation: String,
+    /// The transcript it was found in.
+    pub transcript: PathBuf,
+    /// What the catalog calls it, which names the channel it opens in.
+    pub title: Option<String>,
+}
+
+impl Destination {
+    /// How the agent this starts launches; `None` for one that exists.
+    pub fn launch(&self) -> Option<&Spec> {
+        match self {
+            Self::New(spec) | Self::Saved(spec, _) => Some(spec),
+            Self::Existing(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,13 +548,13 @@ impl Submit {
     pub fn validate(&self) -> Result<(), String> {
         // Every agent runs as a native conversation, even one shown in a
         // terminal.
-        if let Destination::New(spec) = &self.destination
+        if let Some(spec) = self.destination.launch()
             && !spec.provider.has_native_chat()
         {
             return Err(spec.provider.native_chat_refusal());
         }
         if let Some(name) = &self.name {
-            if !matches!(&self.destination, Destination::New(_)) {
+            if self.destination.launch().is_none() {
                 return Err("Only a new agent can be named".into());
             }
             if uuid::Uuid::parse_str(name).is_ok() {
@@ -558,7 +586,27 @@ impl Submit {
         {
             return Err("An idempotency key must be 1–256 bytes without control characters".into());
         }
-        if let Destination::New(spec) = &self.destination {
+        if let Destination::Saved(spec, saved) = &self.destination {
+            // The ID becomes one argument of the provider's command line.
+            if saved.conversation.len() > 256
+                || !saved
+                    .conversation
+                    .starts_with(|c: char| c.is_ascii_alphanumeric())
+                || saved
+                    .conversation
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err("Invalid saved conversation".into());
+            }
+            if !saved.transcript.is_absolute() {
+                return Err("A saved conversation's transcript must be absolute".into());
+            }
+            if spec.account.is_none() {
+                return Err("Name the account that keeps the saved conversation".into());
+            }
+        }
+        if let Some(spec) = self.destination.launch() {
             if !spec.target.repository.is_absolute() || !spec.target.directory.is_absolute() {
                 return Err("Agent repository and working directory must be absolute".into());
             }
@@ -857,6 +905,14 @@ pub struct Accepted {
     pub created: bool,
 }
 
+/// A request that was accepted, as it was made, and its agent and run as they
+/// are now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Submitted {
+    pub request: Submit,
+    pub accepted: Accepted,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
     Submit(Submit),
@@ -955,6 +1011,11 @@ pub enum Operation {
     /// [`Reply::Hook`]. Since protocol
     /// [`crate::terminal_ipc::TERMINAL_HOOKS`].
     Hook(mailbox::Hook),
+    /// Read what the caller submitted under this idempotency key, for one
+    /// whose answer was lost and that can't, or shouldn't, build the same
+    /// request again. Answered with [`Reply::Submitted`]. Since protocol
+    /// [`crate::terminal_ipc::SAVED_CONVERSATIONS`].
+    Submitted(String),
 }
 
 /// The model, reasoning effort and fast mode an owner asks of its agent's
@@ -1109,6 +1170,9 @@ pub enum Reply {
     /// delivered to the caller; `None` when none wait or the caller is not a
     /// provider in a terminal.
     Hook(Option<String>),
+    /// What [`Operation::Submitted`] found; `None` when nothing was accepted
+    /// under the key.
+    Submitted(Option<Box<Submitted>>),
 }
 
 /// The state of a compaction request for the selected session.
@@ -1444,6 +1508,39 @@ mod tests {
         assert!(request.validate().unwrap_err().contains("Only a new agent"));
         request.name = None;
         request.validate().unwrap();
+    }
+
+    #[test]
+    fn a_saved_conversation_names_its_account_and_only_one_plain_argument() {
+        let saved = |account, conversation: &str, transcript: &str| Submit {
+            name: None,
+            destination: Destination::Saved(
+                Spec { account, ..spec() },
+                Saved {
+                    conversation: conversation.into(),
+                    transcript: transcript.into(),
+                    title: None,
+                },
+            ),
+            prompt: "Go on".into(),
+            idempotency_key: "resume".into(),
+        };
+        let account = Some(crate::account::Account::system(spec().provider).id());
+        let id = "f0e49307-af96-4edd-b23f-60b185fe4fea";
+        let request = saved(account.clone(), id, "/history/one.jsonl");
+        request.validate().unwrap();
+        let decoded: Submit =
+            postcard::from_bytes(&postcard::to_allocvec(&request).unwrap()).unwrap();
+        assert_eq!(decoded, request);
+        for refused in [
+            saved(None, id, "/history/one.jsonl"),
+            saved(account.clone(), "", "/history/one.jsonl"),
+            saved(account.clone(), "--dangerous", "/history/one.jsonl"),
+            saved(account.clone(), "one two", "/history/one.jsonl"),
+            saved(account, id, "history/one.jsonl"),
+        ] {
+            refused.validate().unwrap_err();
+        }
     }
 
     #[test]

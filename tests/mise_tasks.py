@@ -37,9 +37,7 @@ PACKAGES = {"cli": {"cagents", "cagents-os", "cagents-ids", "cagents-repository"
 ALL_TARGETS = ('arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" '
                'help="Cargo arguments, after --; they replace the default --all-targets"')
 NO_ARGUMENTS = 'arg "[unexpected]..." var=#true hide=#true'
-SENTINEL_LANES = {"cli": "cli", "host": "host", "daemon": "host", "ui": "ui", "app": "ui",
-                  "dictate": "dictate", "editor": "editor", "transcript": "ui",
-                  "cef": "cef"}
+SENTINEL_LANES = {"daemon": "host", "ui": "ui", "dictate": "dictate", "transcript": "ui", "cef": "cef"}
 
 
 # Workspace members no check or test lane need select, each with the reason.
@@ -150,7 +148,9 @@ class Structure(unittest.TestCase):
         lanes = {
             "a check task": tasks("check:"),
             "a test task": tasks("test:"),
-            "main's build check": set().union(*map(packages, sentinel.LANES.values())),
+            # GitHub's Rust workflow lints its lanes as their check tasks do.
+            "main's build check": set().union(*map(packages, sentinel.LANES.values()),
+                                              *(packages(variables[lane].split()) for lane in sentinel.GITHUB_LANES)),
             "main's tests": set().union(*map(packages, sentinel.TEST_LANES.values())),
         }
         for where, selected in lanes.items():

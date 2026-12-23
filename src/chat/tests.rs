@@ -378,9 +378,9 @@ fn an_agent_waiting_on_its_background_work_keeps_its_conversation_working_withou
     assert!(snapshot.holds_work());
     // `Waiting` means the person is needed, and nothing here needs them.
     // Nor has the conversation finished: the agent reports back when its
-    // work ends, so its row, tab and card read as work under way.
-    assert!(snapshot.is_working());
-    assert_eq!(snapshot.activity(), crate::agent::ActivityState::Working);
+    // work ends, so its row, tab and card say what it waits for.
+    assert!(snapshot.is_working() && !snapshot.has_finished());
+    assert_eq!(snapshot.activity(), crate::agent::ActivityState::Background);
     // An interrupt kills it, as recorded from Claude Code, so a person is
     // warned as for running work.
     let capabilities = Capabilities {

@@ -52,6 +52,19 @@ struct Progress {
     registered: bool,
 }
 
+impl Progress {
+    fn retirement_ready(&self) -> Result<bool, &'static str> {
+        if self.panicked {
+            return Err("The original terminal worker or holder release panicked");
+        }
+        Ok(self.release_required
+            && self.joined
+            && self.released
+            && self.native_settled
+            && self.reservation.is_none())
+    }
+}
+
 pub(super) struct JoinOwner {
     worker: Mutex<Option<JoinHandle<()>>>,
     published: Arc<PublishedState>,
@@ -61,15 +74,26 @@ pub(super) struct JoinOwner {
 }
 impl JoinOwner {
     pub(super) fn retirement_ready(&self) -> Result<bool, &'static str> {
-        let p = self.progress.lock().unwrap_or_else(|p| p.into_inner());
-        if p.panicked {
-            return Err("The original terminal worker or holder release panicked");
+        self.progress
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retirement_ready()
+    }
+
+    /// Waits for a requested release to settle, which it does just after it
+    /// reports the release itself. Without a requested one nothing would.
+    pub(super) fn wait_retirement_ready(&self, deadline: Instant) {
+        let mut p = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+        while p.release_required && p.retirement_ready() == Ok(false) {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            p = self
+                .changed
+                .wait_timeout(p, remaining)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
-        Ok(p.release_required
-            && p.joined
-            && p.released
-            && p.native_settled
-            && p.reservation.is_none())
     }
 
     pub(super) fn new(published: Arc<PublishedState>, reservation: Reservation) -> Arc<Self> {

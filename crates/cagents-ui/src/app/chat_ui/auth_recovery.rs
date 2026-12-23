@@ -26,6 +26,8 @@ pub(super) struct Recovery {
     pub(super) account: Account,
     label: String,
     signing_in: bool,
+    /// Whether a sign-in just worked and the answer about it is on its way.
+    checking: bool,
     login_change: Option<String>,
     /// Whether the account has been read as signed in since it failed here.
     confirmed: bool,
@@ -87,6 +89,15 @@ impl Runtime {
         ) && self.connected()
             && (!self.provider_stopped()
                 || self.snapshot.provider_parked && self.resumes_in_place())
+    }
+    /// Whether the provider is being asked if a new sign-in works, without
+    /// the reader having asked.
+    fn checking_sign_in(&self) -> bool {
+        matches!(
+            (&self.sign_in_check, self.commands.in_flight()),
+            (Some(Check { state: Asked::By(Some(command)), .. }), Some(pending))
+                if pending.id == *command
+        )
     }
     /// Whether `command`, which was refused, is a check nobody asked for.
     pub(super) fn automatic_check_refused(&mut self, command: u64) -> bool {
@@ -188,6 +199,7 @@ impl Cagents {
             }),
             draft: runtime.is_draft(),
             signing_in: self.account_sign_in_running(&account),
+            checking: self.account_reading_sign_in(&account) || runtime.checking_sign_in(),
             login_change: self.account_login_change(&account),
             account,
         })
@@ -300,15 +312,15 @@ impl Cagents {
         {
             return Task::none();
         }
-        self.update_account_ui(account_ui::Action::SignIn(account.id()))
+        self.sign_in_from(target.card, account.id())
     }
 }
-pub(super) fn view<'a>(
+pub(super) fn view(
     runtime: &Runtime,
     recovery: Option<Recovery>,
     enabled: bool,
     waiting_for_workspace: bool,
-) -> Element<'a, Message> {
+) -> Element<'static, Message> {
     let target = runtime.target;
     let provider = runtime.session.launch.provider;
     let claude = (provider == Provider::Claude)
@@ -320,6 +332,30 @@ pub(super) fn view<'a>(
             .on_press(Message::AccountUi(account_ui::Action::OpenPane))
             .into()
     };
+    // The sign-in worked, so nothing here says it expired; what sends the
+    // message again takes this card's place once the provider agrees.
+    if let Some(recovery) = recovery
+        .as_ref()
+        .filter(|recovery| recovery.checking && recovery.login_change.is_none())
+    {
+        return runtime.failure_card(
+            crate::ui_controls::tinted_icon(
+                Icon::Check,
+                design::LEADING_ICON_SIZE,
+                design::success_color,
+            ),
+            format!("Signed in · {}", recovery.label),
+            vec![failure::card_text(
+                "Making sure this chat can carry on.".to_owned(),
+            )],
+            vec![
+                crate::ui_controls::button::primary("Sign in again")
+                    .instead("Checking…", true)
+                    .into(),
+            ],
+            None,
+        );
+    }
     let mut controls = Vec::new();
     let mut captions = Vec::new();
     let title = if let Some(recovery) = recovery {
@@ -396,32 +432,24 @@ pub(super) fn view<'a>(
         controls.push(open_accounts());
         "Sign-in required · Unregistered session account".into()
     };
-    let mut rows = vec![design::body(title).into()];
-    rows.extend(
-        captions
-            .into_iter()
-            .map(|text| design::caption(text).into()),
-    );
-    rows.push(
-        widget::flex_row(controls)
-            .spacing(step::GAP_S as u16)
-            .into(),
-    );
-    for incident in runtime
+    let incident = runtime
         .failure_ui
         .incidents
         .iter()
-        .filter(|incident| incident.active_recovery)
-    {
-        rows.push(
-            widget::container(runtime.failure_diagnostics(incident, design::base))
-                .id(runtime.find_anchor(&format!("failure:{}", incident.key)))
-                .into(),
-        );
+        .find(|incident| incident.active_recovery);
+    let card = runtime.failure_card(
+        crate::ui_controls::passive_icon(Icon::Warning, design::LEADING_ICON_SIZE),
+        title,
+        captions.into_iter().map(failure::card_text).collect(),
+        controls,
+        incident,
+    );
+    match incident {
+        Some(incident) => widget::container(card)
+            .id(runtime.find_anchor(&format!("failure:{}", incident.key)))
+            .into(),
+        None => card,
     }
-    widget::column::with_children(rows)
-        .spacing(step::GAP_XS)
-        .into()
 }
 
 #[cfg(test)]

@@ -29,8 +29,6 @@ pub mod terminal {
     pub use worker::TerminalStartError;
     pub use worker::ViewportAnchor;
     pub use worker::WeakTerminalHandle;
-    #[cfg(any(test, feature = "test-support"))]
-    pub use worker::flush_archived_notices;
     #[cfg(target_os = "macos")]
     pub use worker::holder::protects_replay as holder_protects_replay;
     pub use worker::holder::{
@@ -38,6 +36,8 @@ pub mod terminal {
     };
     pub use worker::{InputHandoffRefusal, InputSettling};
     pub use worker::{UpgradePreview, UpgradeSnapshot, UpgradeView};
+    #[cfg(any(test, feature = "test-support"))]
+    pub use worker::{fail_next_census_for_test, flush_archived_notices};
 }
 
 cagents::test_binary_setup!();

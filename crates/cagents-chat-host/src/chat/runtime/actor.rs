@@ -2949,7 +2949,8 @@ impl Actor {
             self.dirty = true;
         }
         let activity = state.activity();
-        let unknown = (activity == ActivityState::Idle
+        let background = state.background();
+        let unknown = (state.has_finished()
             && state.turn_outcome == Some(crate::notifications::Kind::Interrupted))
         .then_some(
             state
@@ -3016,10 +3017,12 @@ impl Actor {
                 kind: crate::notifications::Kind::Waiting,
             });
         }
-        if activity_changed {
+        if activity_changed || background != self.background {
+            self.background.clone_from(&background);
             (self.notify)(Update::Activity {
                 state: activity,
                 generation,
+                background,
             });
         }
         if let Some(schedule) = schedule {

@@ -1282,8 +1282,8 @@ The scene then removes the copies and sends again.
 
 [`tests/fixtures/account-usage-scene.sh`](../tests/fixtures/account-usage-scene.sh)
 shows how each summary of an account's usage leads: the chat footer's ring,
-the status bar's chip, and the rows of the composer's account picker and of
-the status bar's switcher. It gives two offline Codex accounts invented
+the status bar, and the rows of the composer's account picker and of the
+status bar's accounts menu. It gives two offline Codex accounts invented
 figures through the `tool-rows` peer: `first@invalid` has spent 95% of its
 5-hour window and 20% of its week, `second@invalid` 10% and 70%. Start with
 `--codex tool-rows --height 900`; a steps file runs `CAGENTS_EVIDENCE_TASK=$task
@@ -1291,7 +1291,7 @@ figures through the `tool-rows` peer: `first@invalid` has spent 95% of its
 session's width. It needs no seed: it links the second account, and for each
 theme in `THEMES` (default `light dark`) relaunches the app on fresh figures
 and captures the draft, the composer's picker opened with the account
-shortcut, and the switcher.
+shortcut, and the accounts menu.
 
 ### Usage history behind the cached figures
 
@@ -1308,9 +1308,9 @@ root.
 
 [`tests/fixtures/account-forecast-scene.sh`](../tests/fixtures/account-forecast-scene.sh)
 puts the two accounts of the usage summaries scene behind that history and
-captures what the forecasts show: the status bar's account popover, the
-Accounts pane, and the pane with the pointer over its chart where the side
-draws one. Start with `--codex tool-rows --width 1500 --height 900`; a steps
+captures what the forecasts show: the status bar's accounts menu, an
+account's details in it, the Accounts pane, and the pane with the pointer over
+its chart where the side draws one. Start with `--codex tool-rows --width 1500 --height 900`; a steps
 file runs `CAGENTS_EVIDENCE_TASK=$task
 "$tool/tests/fixtures/account-forecast-scene.sh" capture`. It needs no seed,
 and for each theme in `THEMES` (default `light dark`) relaunches the app on
@@ -1955,8 +1955,8 @@ through the native command palette. Its dedicated app-server `webSearch` item
 contains two invented results. It captures collapsed and expanded rows at the
 550px docked chat width. No web request is sent.
 
-Keep the native window at 1200x900: below the docked inspector's minimum
-workspace width it becomes an overlay that hides the transcript. Run `wide`
+Keep the native window at 1200x900: in a pane with no room to dock it, the
+inspector floats over a side of the transcript. Run `wide`
 then `narrow` once per session. The ancillary modes `web`, `coordination` and
 `diagnostics` each use a separate named workspace and can run independently;
 they need no core reasoning actor or close request. For a remote `pair`, its

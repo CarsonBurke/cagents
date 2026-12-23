@@ -166,6 +166,7 @@ impl Cagents {
                     Some(activity.provider),
                     match crate::sidebar::AttentionState::of_activity(activity.state) {
                         Some(crate::sidebar::AttentionState::Working) => AgentState::Working,
+                        Some(crate::sidebar::AttentionState::Background) => AgentState::Background,
                         Some(wait) => AgentState::Waiting(wait),
                         None => AgentState::Idle,
                     },

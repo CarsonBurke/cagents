@@ -464,6 +464,7 @@ impl LocalHandle {
                     login_probe,
                     dirty: false,
                     activity: ActivityState::Idle,
+                    background: None,
                     ready: false,
                     prompt_available: false,
                     courier_available: false,
@@ -564,7 +565,7 @@ impl LocalHandle {
                 let cancelled = actor.stop.load(Ordering::Acquire);
                 {
                     let mut state = actor.state.lock().unwrap_or_else(|p| p.into_inner());
-                    let worked = state.activity() != crate::agent::ActivityState::Idle;
+                    let worked = !state.has_finished();
                     state.worked_at_exit = Some(worked);
                 }
                 draining.store(true, Ordering::Release);
@@ -1943,6 +1944,18 @@ impl LocalHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .activity()
+    }
+
+    /// [`Self::activity`], with what goes on for an agent that does nothing
+    /// itself, sampled together.
+    pub(crate) fn status(
+        &self,
+    ) -> (
+        crate::agent::ActivityState,
+        Option<crate::agent::background::Background>,
+    ) {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        (state.activity(), state.background())
     }
 
     /// Whether the conversation's own turn is under way or awaiting the user,

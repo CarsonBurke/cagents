@@ -39,6 +39,10 @@ fun destinationIcon(destination: Destination, selected: Boolean): ImageVector = 
 @Serializable
 data object ProjectsRoute : NavKey
 
+/** The conversations the computer's providers keep, opened from Projects. */
+@Serializable
+data object HistoryRoute : NavKey
+
 @Serializable
 data object AttentionRoute : NavKey
 

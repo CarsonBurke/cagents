@@ -2125,7 +2125,7 @@ fn answer_wire_request(
         authority,
         operation: crate::agent_execution::Operation::Submit(submit),
     } = &request
-        && let crate::agent_execution::Destination::New(spec) = &submit.destination
+        && let Some(spec) = submit.destination.launch()
     {
         return own_admission::start_agent(
             host,
@@ -2432,7 +2432,7 @@ fn attach_for_replay(
     Ok(terminal)
 }
 
-fn prepare_resume(
+pub(super) fn prepare_resume(
     host: &SharedHost,
     client_id: ClientId,
     cursors: Vec<ResumeCursor>,

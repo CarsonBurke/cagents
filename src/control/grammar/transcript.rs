@@ -19,7 +19,8 @@ pub struct TranscriptArgs {
     /// List each tool call with its result, instead of a count per run.
     #[arg(long)]
     pub tools: bool,
-    /// Show messages and tool output whole, instead of clipped.
+    /// Lift the usual limit on each message and tool output. One too large
+    /// for the page is still cut, saying how much was left out.
     #[arg(long)]
     pub full: bool,
     #[arg(long, value_name = "FIELDS", value_delimiter = ',', help = FIELDS_HELP,
