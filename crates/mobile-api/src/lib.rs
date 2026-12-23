@@ -53,6 +53,18 @@ pub const MAX_UPLOAD_IMAGES: usize = 5;
 pub const MAX_IMAGE_TEXT_BYTES: usize = 64 * 1024;
 /// The longest image name a client may send, in UTF-8 bytes.
 pub const MAX_IMAGE_NAME_BYTES: usize = 256;
+/// The most files one `conversation.send_files` message may carry beside its
+/// images, and one connection may have staged and not sent.
+pub const MAX_UPLOAD_FILES: usize = 5;
+/// The largest file `file.stage` takes.
+pub const MAX_UPLOAD_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// The most bytes one connection may have staged and not sent, by the whole
+/// size of each file.
+pub const MAX_STAGED_BYTES: u64 = 64 * 1024 * 1024;
+/// The most bytes of a file one `file.stage` carries, before base64.
+pub const MAX_FILE_PART_BYTES: usize = 256 * 1024;
+/// A file's display name, in UTF-8 bytes.
+pub const MAX_FILE_NAME_BYTES: usize = 255;
 pub const MAX_DOWNLOAD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 // The most images, each at its largest, fit in one client line with the
@@ -247,6 +259,33 @@ pub enum Call {
         session: String,
         text: String,
         images: Vec<ImageUpload>,
+        #[serde(default)]
+        mode: SendMode,
+    },
+    /// Send the computer one part of a file to go with a message, in order,
+    /// each once the one before it was answered. The computer keeps the file
+    /// for this connection until `conversation.send_files` sends it or
+    /// `file.discard` drops it, and removes it when the connection ends.
+    /// Under [`Feature::AttachFiles`].
+    #[serde(rename = "file.stage")]
+    StageFile(FilePart),
+    /// Drop files staged on this connection that no message will carry,
+    /// whole or in part. One it doesn't know is already gone. Under
+    /// [`Feature::AttachFiles`].
+    #[serde(rename = "file.discard")]
+    DiscardFiles { uploads: Vec<String> },
+    /// Send a message with 1 to [`MAX_UPLOAD_FILES`] files staged on this
+    /// connection, after up to [`MAX_UPLOAD_IMAGES`] PNGs. A file goes with
+    /// one message: the same request sent again is refused. Under
+    /// [`Feature::AttachFiles`].
+    #[serde(rename = "conversation.send_files")]
+    SendFiles {
+        session: String,
+        text: String,
+        #[serde(default)]
+        images: Vec<ImageUpload>,
+        /// Each file's [`FilePart::upload`], in order.
+        files: Vec<String>,
         #[serde(default)]
         mode: SendMode,
     },
@@ -531,6 +570,9 @@ impl Call {
         "conversation.image",
         "conversation.send_image",
         "conversation.send_images",
+        "file.stage",
+        "file.discard",
+        "conversation.send_files",
         "conversation.send",
         "conversation.interrupt",
         "conversation.remove_queued",
@@ -591,6 +633,9 @@ impl Call {
             Self::Send { .. }
             | Self::SendImage { .. }
             | Self::SendImages { .. }
+            | Self::StageFile(_)
+            | Self::DiscardFiles { .. }
+            | Self::SendFiles { .. }
             | Self::Interrupt { .. }
             | Self::RemoveQueued { .. }
             | Self::SendQueuedNow { .. }
@@ -655,6 +700,24 @@ pub struct ImageUpload {
     /// A non-animated PNG of up to [`MAX_UPLOAD_IMAGE_BYTES`] in standard
     /// padded base64.
     pub png_base64: String,
+}
+
+/// One part of a file, for `file.stage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePart {
+    /// Names the file on this connection: a fresh UUID for each.
+    pub upload: String,
+    /// What the file is called, up to [`MAX_FILE_NAME_BYTES`]. Shown to the
+    /// person and the agent; never a path.
+    pub name: String,
+    /// The whole file's size, 1 to [`MAX_UPLOAD_FILE_BYTES`], and its
+    /// SHA-256 in lowercase hex. The same with every part.
+    pub total: u64,
+    pub sha256: String,
+    /// Where these bytes start in the file.
+    pub offset: u64,
+    /// 1 to [`MAX_FILE_PART_BYTES`] in standard padded base64.
+    pub base64: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -854,6 +917,9 @@ pub enum Feature {
     /// it. The last two are for a phone paired to allow
     /// [`Feature::StartWork`].
     History,
+    /// The `file.stage`, `file.discard` and `conversation.send_files` ops: a
+    /// message with files that aren't images, such as a log or a PDF.
+    AttachFiles,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,

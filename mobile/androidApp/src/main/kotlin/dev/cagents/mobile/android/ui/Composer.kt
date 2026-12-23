@@ -58,7 +58,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.busyModes
+import dev.cagents.mobile.client.fileHint
 import dev.cagents.mobile.client.photoHint
+import dev.cagents.mobile.client.runsCommand
 import dev.cagents.mobile.client.sendLabel
 import dev.cagents.mobile.client.sendModeDetail
 import dev.cagents.mobile.client.sendModeHint
@@ -73,7 +75,7 @@ private val STOP_ARM_DELAY = 1500.milliseconds
 
 /**
  * Writes to the conversation, as the desktop's composer does: one row, with
- * the + for photos, commands and settings, the field, the microphone to
+ * the + for photos, files, commands and settings, the field, the microphone to
  * dictate into it, and Send. While a turn runs, Send steers it, as the field
  * says until the person writes, and the arrow beside Send, or holding Send,
  * offers queueing the message for the next turn instead, or stopping. With
@@ -97,8 +99,10 @@ internal fun Composer(
     val modes = busyModes(controls)
     val text = watch.text
     val images = watch.images
+    val files = watch.files
     val sending = watch.sending
     val preparing = watch.preparing > 0
+    val readingFiles = watch.preparingFiles > 0
     val commands = caps.can(Feature.SlashCommands)
     // A second tap meant for Send, where Stop takes its place once the text
     // clears, mustn't interrupt the turn it just steered.
@@ -116,17 +120,21 @@ internal fun Composer(
     val dictating = rememberDictating(watch, { watch.input }) { watch.input = it }
 
     val busy = state.busy
-    val hasDraft = text.isNotBlank() || images.isNotEmpty()
+    val hasDraft = text.isNotBlank() || images.isNotEmpty() || files.isNotEmpty()
     val canAttach = caps.can(Feature.ConversationDetails) && state.canAttachImage
+    val canAttachFiles = caps.can(Feature.AttachFiles) && state.canAttachImage
     val photosOn = caps.updateFor(Feature.ConversationDetails)
-    val canSend = connected && hasDraft && !sending && !preparing && watch.restored && (state.ready || busy) &&
-        (images.isEmpty() || canAttach)
+    // A reply while the agent waits on a decision goes the default way.
+    val mode = if (busy) modes.first() else SendMode.Send
+    // The computer refuses it, but only once the files have gone there.
+    val loadedCommand = mode == SendMode.Send && (images.isNotEmpty() || files.isNotEmpty()) &&
+        runsCommand(text, conversation.catalog, controls, commands)
+    val canSend = connected && hasDraft && !sending && !preparing && !readingFiles && watch.restored && (state.ready || busy) &&
+        (images.isEmpty() || canAttach) && (files.isEmpty() || canAttachFiles) && !loadedCommand
     val offered = remember(text, conversation.catalog, controls, commands, busy) {
         suggestions(text, conversation.catalog, controls, commands, busy)
     }
     val more = SheetOffer(conversation, caps).any
-    // A reply while the agent waits on a decision goes the default way.
-    val mode = if (busy) modes.first() else SendMode.Send
 
     fun send(how: SendMode) {
         // What was heard so far goes with it, as on the desktop.
@@ -191,12 +199,27 @@ internal fun Composer(
         if (images.isNotEmpty() && !canAttach && connected) {
             Hint(if (images.size == 1) "This conversation can’t take a photo now. Remove it to send." else "This conversation can’t take photos now. Remove them to send.")
         }
-        watch.imageError?.let { Note(it, error = true, onDismiss = watch::dismissImageError) }
+        if (files.isNotEmpty() || readingFiles) {
+            FileStrip(files, watch.preparingFiles, removable = !sending, onRemove = watch::remove)
+        }
+        if (files.isNotEmpty() && !canAttachFiles && connected) {
+            val outdated = caps.updateFor(Feature.AttachFiles)
+            Hint(
+                when {
+                    outdated != null -> fileHint(outdated)
+                    files.size == 1 -> "This conversation can’t take a file now. Remove it to send."
+                    else -> "This conversation can’t take files now. Remove them to send."
+                },
+            )
+        }
+        if (loadedCommand && !sending) Hint("Send photos and files with a message, not a command.")
+        watch.filesSent?.let { SendingFiles(it, onCancel = watch::cancelSending) }
+        watch.attachError?.let { Note(it, error = true, onDismiss = watch::dismissAttachError) }
         DictationStatus(dictating)
         Row(verticalAlignment = Alignment.Bottom) {
             if (more) {
                 IconButton(onClick = { watch.sheet = SheetFrom.Composer }, enabled = !sending) {
-                    Icon(Icons.Outlined.Add, if (canAttach) "Add photos, commands and more" else "Commands and settings")
+                    Icon(Icons.Outlined.Add, if (canAttachFiles) "Add photos, files, commands and more" else if (canAttach) "Add photos, commands and more" else "Commands and settings")
                 }
             } else if (photosOn != null) {
                 // Where the + would be, say what would bring it.

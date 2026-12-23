@@ -200,6 +200,15 @@ private fun JsonObjectBuilder.putAnswers(answers: List<FieldAnswer>) {
     })
 }
 
+private fun imageUploads(images: List<ImageAttachment>) = buildJsonArray {
+    images.forEach { image ->
+        add(buildJsonObject {
+            put("name", image.name)
+            put("png_base64", image.pngBase64)
+        })
+    }
+}
+
 /** What the app asks of the bridge: an `op` and its parameters. */
 sealed class Call(val op: String) {
     open fun params(): JsonObject? = null
@@ -397,14 +406,55 @@ sealed class Call(val op: String) {
             put("session", session)
             put("text", text)
             put("mode", mode.wire)
-            put("images", buildJsonArray {
-                images.forEach { image ->
-                    add(buildJsonObject {
-                        put("name", image.name)
-                        put("png_base64", image.pngBase64)
-                    })
-                }
-            })
+            put("images", imageUploads(images))
+        }
+    }
+
+    /**
+     * One part of a file for a message, in order, each once the last was
+     * answered. The computer holds the file under [upload] until
+     * [SendFiles] or [DiscardFiles] names it, or the connection ends.
+     */
+    data class StageFile(
+        /** A UUID the phone chose for this file. */
+        val upload: String,
+        val name: String,
+        val total: Long,
+        val sha256: String,
+        val offset: Long,
+        val base64: String,
+    ) : Call("file.stage") {
+        override fun params() = buildJsonObject {
+            put("upload", upload)
+            put("name", name)
+            put("total", total)
+            put("sha256", sha256)
+            put("offset", offset)
+            put("base64", base64)
+        }
+    }
+
+    /** Has the computer drop files no message will carry. */
+    data class DiscardFiles(val uploads: List<String>) : Call("file.discard") {
+        override fun params() = buildJsonObject {
+            put("uploads", buildJsonArray { uploads.forEach { add(JsonPrimitive(it)) } })
+        }
+    }
+
+    /** A message with the [files] staged on this connection, after up to [MAX_UPLOAD_IMAGES] PNGs, under [Feature.AttachFiles]. */
+    data class SendFiles(
+        override val session: String,
+        val text: String,
+        val mode: SendMode,
+        val images: List<ImageAttachment>,
+        val files: List<String>,
+    ) : OnSession("conversation.send_files") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("text", text)
+            put("mode", mode.wire)
+            put("images", imageUploads(images))
+            put("files", buildJsonArray { files.forEach { add(JsonPrimitive(it)) } })
         }
     }
 

@@ -92,6 +92,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Finding a conversation the computer's providers keep, and going on with it; see [SavedConversation]. */
     History("history"),
+
+    /** Sending files that aren't photos with a message, where the conversation takes attachments. */
+    AttachFiles("attach_files"),
 }
 
 /**
@@ -859,6 +862,21 @@ const val MAX_IMAGE_TEXT_BYTES = 64 * 1024
 
 /** The longest photo name the app may send, in UTF-8 bytes. */
 const val MAX_IMAGE_NAME_BYTES = 256
+
+/** The most files one message may carry beside its photos, under [Feature.AttachFiles]. */
+const val MAX_UPLOAD_FILES = 5
+
+/** The largest file the app may send. */
+const val MAX_UPLOAD_FILE_BYTES = 32 * 1024 * 1024L
+
+/** The most bytes the files of one message may hold together. */
+const val MAX_STAGED_BYTES = 64 * 1024 * 1024L
+
+/** The most bytes of a file one [Call.StageFile] carries, before base64. */
+const val MAX_FILE_PART_BYTES = 256 * 1024
+
+/** The longest file name the app may send, in UTF-8 bytes. */
+const val MAX_FILE_NAME_BYTES = 255
 const val MAX_DOWNLOAD_IMAGE_BYTES = 8 * 1024 * 1024
 
 @Serializable(with = DetailKind.Serializer::class)
