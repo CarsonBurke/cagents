@@ -69,14 +69,23 @@ pub(super) async fn probe_muse(
     let result = after_close(read.await, group.finish()).await;
     let (output, complaint) = result?;
     let observed_at = now_ms();
-    let catalog = tokio::task::spawn_blocking(move || {
+    let catalog = installed_catalog_at(observed_at).await;
+    usage(&output, &complaint, observed_at, catalog)
+}
+
+/// The models Muse last fetched for its own pickers.
+pub(super) async fn installed_catalog() -> Result<Option<CatalogObservation>, String> {
+    Ok(installed_catalog_at(now_ms()).await)
+}
+
+async fn installed_catalog_at(observed_at: u64) -> Option<CatalogObservation> {
+    tokio::task::spawn_blocking(move || {
         let data = data_home(&|name| std::env::var(name).ok())?;
         catalog(&data, observed_at)
     })
     .await
     .ok()
-    .flatten();
-    usage(&output, &complaint, observed_at, catalog)
+    .flatten()
 }
 
 /// What `muse usage --json` printed, and complained, means.
@@ -143,22 +152,19 @@ fn catalog(data: &Path, observed_at: u64) -> Option<CatalogObservation> {
         })
         .collect::<Vec<_>>();
     candidates.sort_unstable();
-    let (index, modified, cache) = candidates
+    let (modified, cache) = candidates
         .into_iter()
         .rev()
-        .enumerate()
-        .find_map(|(index, (modified, path))| Some((index, modified, read_catalog(&path)?)))?;
-    // A fallback keeps its file's age. An unknown stamp or one ahead of the
-    // probe's clock can seed an empty cache without replacing a live reading.
-    let catalog_at = if index == 0 {
-        observed_at
-    } else {
-        modified
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .and_then(|duration| u64::try_from(duration.as_millis()).ok())
-            .filter(|at| *at <= observed_at)
-            .unwrap_or_default()
-    };
+        .find_map(|(modified, path)| Some((modified, read_catalog(&path)?)))?;
+    // The list is as old as its file: Muse may not have run since, and a
+    // conversation may have listed newer models. An unknown stamp or one
+    // ahead of the probe's clock can seed an empty cache without replacing a
+    // live reading.
+    let catalog_at = modified
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .filter(|at| *at <= observed_at)
+        .unwrap_or_default();
     observe_catalog(&cache.rows, catalog_at)
 }
 
@@ -221,6 +227,7 @@ fn observe_catalog(rows: &[Value], observed_at: u64) -> Option<CatalogObservatio
             reasoning_defaults: Default::default(),
         },
         reasoning_observed_at: Some(Default::default()),
+        probed: false,
     })
 }
 
@@ -308,11 +315,23 @@ mod tests {
         let reading = catalog(data.path(), 5_000).unwrap();
         assert_eq!(reading.models[0].id, "muse-wonder-1.0");
         assert_eq!(reading.observed_at, 2_000);
+        assert!(!reading.probed, "it gives way to what a conversation lists");
+
+        // Reading the newest file now doesn't make its list new.
+        save(
+            "spark.json",
+            5,
+            br#"{"schema_version":3,"rows":[{"model_id":"muse-spark-1.2","visibility":"visible"}]}"#,
+        );
+        let reading = catalog(data.path(), 9_000).unwrap();
+        assert_eq!(reading.models[0].id, "muse-spark-1.2");
+        assert_eq!(reading.observed_at, 5_000);
+        assert!(!reading.probed);
 
         // An empty compatible cache describes the current catalog and must
         // not resurrect models from a file it replaced.
-        save("empty.json", 5, br#"{"schema_version":3,"rows":[]}"#);
-        assert!(catalog(data.path(), 6_000).is_none());
+        save("empty.json", 6, br#"{"schema_version":3,"rows":[]}"#);
+        assert!(catalog(data.path(), 7_000).is_none());
     }
 
     #[test]

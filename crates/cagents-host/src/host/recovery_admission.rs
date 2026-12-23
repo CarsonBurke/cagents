@@ -16,16 +16,22 @@
 //! did not start during the hold, and any allocation an authenticated holder
 //! still owns. A conversation or terminal started during the hold is recorded
 //! as independent, so it can send, read, close and reopen like any other.
+//!
+//! When only one terminal's own restore fails, that terminal is held by itself
+//! ([`HostState::hold_original`]) and startup finishes: the daemon reports
+//! Ready, and refuses only what reaches that terminal, or would carry, close or
+//! remove many sessions at once, until it is closed.
 use super::state::{HostState, SharedHost};
 use crate::{
     agent::Provider,
     agent_execution::Operation as AgentOperation,
     chat::Session,
     device_service::{GitOperation, Operation as DeviceOperation},
-    model::{TerminalId, TerminalSession},
+    model::{LaunchRecipe, TerminalId, TerminalSession, agent_recovery},
     terminal_ipc::{ClientRequest, ProtocolError, ProtocolErrorCode},
     workspace_model::ModelEdit,
 };
+use std::borrow::Cow;
 
 /// How a request relates to the originals recovery holds.
 enum Access<'a> {
@@ -51,8 +57,14 @@ enum Access<'a> {
     Spawn(&'a TerminalSession),
     /// Acts on one hosted conversation or terminal.
     Target(TerminalId),
+    /// Moves a terminal's conversation into a native chat, or reads it to
+    /// offer that.
+    HandOff(&'a Session),
     /// Names, could reuse, or changes what an original depends on.
     Held,
+    /// Carries, closes or removes many sessions at once, so it could take a
+    /// single held original with it.
+    Everything,
 }
 
 /// Classified without a fallback arm, so every new request has to choose.
@@ -145,7 +157,11 @@ fn access(request: &ClientRequest) -> Access<'_> {
         // Closing an original the reader is still attached to, as when the
         // hold is raised while it runs, is the Close the refusal offers.
         R::ChatClose { chat_id } => Access::Close(Some(*chat_id)),
-        R::CloseTerminalChecked { terminal_id, .. } => Access::Close(Some(*terminal_id)),
+        // `cagents terminal close` sends the second, which makes the same
+        // checked close. An orphan has no pane to close it from instead.
+        R::CloseTerminalChecked { terminal_id, .. } | R::ShutdownTerminal { terminal_id } => {
+            Access::Close(Some(*terminal_id))
+        }
         R::CloseTerminalSource { session, .. }
         | R::AbandonExitedTerminal { session, .. } => Access::Close(Some(session.id)),
         R::ChatCloseRetained { session } | R::BeginChatClose { session, .. } => Access::Close(Some(session.id)),
@@ -196,32 +212,32 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::Resume { terminal_id, .. }
         | R::SetTheme { terminal_id, .. }
         | R::ClearTerminalScrollback { terminal_id }
-        | R::ShutdownTerminal { terminal_id }
         | R::RefreshAgentActivity { terminal_id } => Access::Target(*terminal_id),
         R::ReleaseCompletedTerminal { session, .. } => Access::Target(session.id),
         R::Agent { operation, .. } => agent_access(operation),
         R::Automation { operation, .. } => automation_access(operation),
         R::Command { .. } => Access::Held,
         R::DeviceOperation { operation } => device_access(operation),
-        // A start from a terminal names that source, and the rest carry the
-        // update's or a pending start's own authority.
-        R::ChatStart { .. }
-        | R::ChatPreview { .. }
-        | R::ChatStartSelected { .. }
-        | R::ResolveUpgradeChat { .. }
+        R::ChatStart { session, .. }
+        | R::ChatPreview { session, .. }
+        | R::ChatStartSelected { session, .. } => Access::HandOff(session),
+        // These carry the update's or a pending start's own authority. What a
+        // pending start would run is known only once its pane is read, so its
+        // reservation checks it against single held originals.
+        R::ResolveUpgradeChat { .. }
         | R::CompletePendingTerminal { .. }
         | R::SpawnTerminalRetry { .. }
         | R::RetryPendingTerminalSave { .. }
-        | R::PrepareUpgrade { .. }
         | R::ProviderUpdate { .. }
         | R::ProviderManage { .. }
-        | R::PrepareConfirmedUpgrade { .. }
         | R::ChatCapacitySet { .. }
         | R::Candidates { .. }
-        | R::Work(crate::work::Request::Remove(_))
         // Recovery may still adopt an original that is not resident yet, and
         // a window prunes the transcripts this leaves out.
         | R::ListResidentTerminals => Access::Held,
+        R::PrepareUpgrade { .. }
+        | R::PrepareConfirmedUpgrade { .. }
+        | R::Work(crate::work::Request::Remove(_)) => Access::Everything,
     }
 }
 
@@ -253,8 +269,8 @@ fn model_access(edit: &ModelEdit) -> Access<'static> {
         | ModelEdit::RetireUnnamedChannel { .. } => Access::Open,
         ModelEdit::CloseProject { .. }
         | ModelEdit::CloseConfirmedProject { .. }
-        | ModelEdit::DeleteChannel { .. }
-        | ModelEdit::AgentsChanged => Access::Held,
+        | ModelEdit::DeleteChannel { .. } => Access::Everything,
+        ModelEdit::AgentsChanged => Access::Held,
     }
 }
 
@@ -367,7 +383,7 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         | O::ConversationHistory(_) => Access::Open,
         O::Git { operation, .. } => match operation {
             GitOperation::RemoveWorktree { .. }
-            | GitOperation::CloseAndRemoveWorktree { .. } => Access::Held,
+            | GitOperation::CloseAndRemoveWorktree { .. } => Access::Everything,
             GitOperation::Status
             | GitOperation::Worktrees
             | GitOperation::CreateWorktree { .. }
@@ -382,11 +398,10 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
             | GitOperation::Commit { .. }
             | GitOperation::CheckWorktreeRemoval { .. } => Access::Open,
         },
-        O::RemoveMergedWorktree { .. }
-        | O::CloseTerminalRetained(_)
-        | O::AccountLifecycle { .. }
-        | O::AccountsUpdate { .. }
-        | O::CloseSessions(_) => Access::Held,
+        O::CloseTerminalRetained(_) | O::AccountLifecycle { .. } | O::AccountsUpdate { .. } => {
+            Access::Held
+        }
+        O::RemoveMergedWorktree { .. } | O::CloseSessions(_) => Access::Everything,
     }
 }
 
@@ -454,7 +469,9 @@ fn admit_access(
     access: Access<'_>,
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] parked_exempt: bool,
 ) -> Result<(), ProtocolError> {
-    if host.startup_state() == crate::terminal_ipc::StartupState::Ready {
+    if host.startup_state() == crate::terminal_ipc::StartupState::Ready
+        && !host.lifecycle().holds_originals()
+    {
         return Ok(());
     }
     let mut guard = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -472,7 +489,7 @@ fn admit_access(
         ));
     }
     let Some(detail) = state.startup_recovery().map(str::to_owned) else {
-        return Ok(());
+        return admit_beside_held(state, &access);
     };
     let admitted = match access {
         Access::Open => true,
@@ -484,7 +501,9 @@ fn admit_access(
             }
             true
         }
-        Access::Shutdown => !state.recovery_owns_work(),
+        // One admitted while this blocks it would never finish, and refuse
+        // the Close that could end the hold.
+        Access::Shutdown => !state.startup_blocks_shutdown(),
         Access::Target(id) => {
             state
                 .recovery_independence
@@ -539,12 +558,121 @@ fn admit_access(
             }
             admitted
         }
-        Access::Held => false,
+        Access::HandOff(_) | Access::Held | Access::Everything => false,
     };
     if admitted {
         return Ok(());
     }
     Err(refusal(&detail))
+}
+
+/// Refuses what reaches an original held by itself once startup is otherwise
+/// finished. Everything else restored, so nothing beside it waits.
+fn admit_beside_held(state: &HostState, access: &Access<'_>) -> Result<(), ProtocolError> {
+    let by_id = |id: TerminalId| Some((id, state.original_hold(id)?));
+    let held = match access {
+        Access::Open | Access::Close(_) | Access::Held => None,
+        // A shutdown waits for the Close even of one that has exited, so once
+        // admitted it would never finish and refuse that Close.
+        Access::Everything | Access::Shutdown => state.held_originals().next(),
+        Access::Target(id) | Access::PrepareResume(id) => by_id(*id),
+        Access::RecoverAccount {
+            source,
+            replacement,
+        } => by_id(*source).or_else(|| by_id(replacement.id)),
+        Access::StartChat(session) | Access::HandOff(session) => held_chat(state, session),
+        Access::Spawn(session) => {
+            by_id(session.id).or_else(|| held_selection(state, &session.launch))
+        }
+    };
+    held.map_or(Ok(()), |held| Err(refusal_beside_held(held)))
+}
+
+/// Not `StartupRecoveryHeld`: a window answers that by waiting for Ready,
+/// which this daemon already reports, and trying again. It gives the command
+/// that ends the hold, since an orphan has no pane to close.
+fn refusal_beside_held((id, reason): (TerminalId, &str)) -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::TerminalUnavailable,
+        format!(
+            "A terminal could not be fully restored. Close its pane, or run `cagents terminal close {id}`, then try again: {reason}"
+        ),
+        false,
+    )
+}
+
+/// Refuses to start or adopt `id` again while it is held by itself.
+pub(super) fn admit_original(state: &HostState, id: TerminalId) -> Result<(), ProtocolError> {
+    state
+        .original_hold(id)
+        .map_or(Ok(()), |reason| Err(refusal_beside_held((id, reason))))
+}
+
+/// Refuses to run `launch` when it would open the conversation of an original
+/// held by itself. Checked where a terminal's start is reserved, so it covers
+/// every route to one, including those whose request does not carry the launch.
+pub(super) fn admit_launch(state: &HostState, launch: &LaunchRecipe) -> Result<(), ProtocolError> {
+    held_selection(state, launch).map_or(Ok(()), |held| Err(refusal_beside_held(held)))
+}
+
+/// Refuses to start a provider for `session` when that would open the
+/// conversation of an original held by itself. Checked where a conversation's
+/// start is reserved, so it covers every route to one: an agent's own resume
+/// names another conversation than the one it opens.
+pub(super) fn admit_chat(state: &HostState, session: &Session) -> Result<(), ProtocolError> {
+    held_chat(state, session).map_or(Ok(()), |held| Err(refusal_beside_held(held)))
+}
+
+/// The original held by itself that `session` is, is paired with, or would
+/// open the conversation of, and why it is held.
+fn held_chat<'a>(state: &'a HostState, session: &Session) -> Option<(TerminalId, &'a str)> {
+    let by_id = |id: TerminalId| Some((id, state.original_hold(id)?));
+    by_id(session.id)
+        .or_else(|| by_id(session.terminal.as_ref()?.id))
+        .or_else(|| {
+            let id = session.launch.session_id.as_deref()?;
+            held_conversation(state, session.launch.provider, Some(id))
+        })
+}
+
+/// The original held by itself whose conversation `launch` would open, or
+/// could pick, and why it is held.
+fn held_selection<'a>(
+    state: &'a HostState,
+    launch: &LaunchRecipe,
+) -> Option<(TerminalId, &'a str)> {
+    // A picker opens nothing until a person chooses, as they could by hand in
+    // any shell, and it is how an update reopens an agent it can't resume.
+    if agent_recovery::is_picker_recipe(launch) {
+        return None;
+    }
+    match selection(launch) {
+        Selection::Nothing => None,
+        Selection::New(provider, id) | Selection::Existing(provider, id) => {
+            held_conversation(state, provider, Some(&id))
+        }
+        Selection::Unknown => {
+            let (provider, _) = Provider::launched(launch)?;
+            held_conversation(state, provider, None)
+        }
+    }
+}
+
+/// The original held by itself that runs the provider conversation `id`.
+/// Without an ID the provider picks one, which could be any original's.
+fn held_conversation<'a>(
+    state: &'a HostState,
+    provider: Provider,
+    id: Option<&str>,
+) -> Option<(TerminalId, &'a str)> {
+    state.held_originals().find_map(|(terminal, reason)| {
+        let session = &state.terminals.get(&terminal)?.session;
+        match id {
+            Some(id) => runs_conversation(session, provider, id),
+            None => could_run(session, provider),
+        }
+        .then_some((terminal, reason))
+    })
 }
 
 /// Refuses a request while startup recovery retains the original owner.
@@ -600,14 +728,7 @@ fn checkpoint_names(checkpoint: &crate::upgrade::handoff::Checkpoint, id: Termin
 /// start during the hold. A resume of one would be a second writer for an
 /// original.
 fn conversation_held_by_recovery(state: &HostState, provider: Provider, id: &str) -> bool {
-    let runs = |session: &TerminalSession| {
-        named_by(&session.launch, provider, id)
-            || session
-                .resume_hint
-                .as_deref()
-                .and_then(crate::model::agent_recovery::recipe_from_hint)
-                .is_some_and(|recipe| named_by(&recipe, provider, id))
-    };
+    let runs = |session: &TerminalSession| runs_conversation(session, provider, id);
     if state.terminals.iter().any(|(terminal, record)| {
         !state.recovery_independence.contains(*terminal) && runs(&record.session)
     }) || state
@@ -722,7 +843,7 @@ enum Selection {
 /// subcommands, such as `codex exec resume`, resume conversations too. It
 /// reads the launches cagents builds, which run the provider directly; a
 /// shell command line is the person's own, as anything typed into one is.
-fn selection(launch: &crate::model::LaunchRecipe) -> Selection {
+fn selection(launch: &LaunchRecipe) -> Selection {
     let Some((provider, arguments)) = Provider::launched(launch) else {
         return Selection::Nothing;
     };
@@ -761,8 +882,49 @@ fn selection(launch: &crate::model::LaunchRecipe) -> Selection {
     selected
 }
 
+/// The launches a terminal's session names: its own, and the agent last seen
+/// running in it, such as one typed into a shell. That one counts even when it
+/// can't be resumed exactly, since it still says what the terminal runs.
+fn launches(session: &TerminalSession) -> impl Iterator<Item = Cow<'_, LaunchRecipe>> {
+    std::iter::once(Cow::Borrowed(&session.launch)).chain(
+        session
+            .resume_hint
+            .as_deref()
+            .and_then(agent_recovery::observed_launch_from_hint)
+            .map(Cow::Owned),
+    )
+}
+
+/// Whether a terminal runs the provider conversation `id`. Any argument that
+/// names it counts, since an observed launch can carry options cagents can't
+/// parse.
+fn runs_conversation(session: &TerminalSession, provider: Provider, id: &str) -> bool {
+    launches(session).any(|launch| {
+        Provider::launched(&launch).is_some_and(|(runs, arguments)| {
+            runs == provider
+                && arguments.iter().any(|argument| {
+                    argument == id
+                        || argument
+                            .split_once('=')
+                            .is_some_and(|(_, value)| value == id)
+                })
+        })
+    })
+}
+
+/// Whether a terminal runs `provider`, or an agent that couldn't be identified.
+fn could_run(session: &TerminalSession, provider: Provider) -> bool {
+    let unidentified = session.resume_hint.as_deref().is_some_and(|hint| {
+        agent_recovery::withholds_original_resume(hint)
+            && agent_recovery::observed_launch_from_hint(hint).is_none()
+    });
+    unidentified
+        || launches(session)
+            .any(|launch| Provider::launched(&launch).is_some_and(|(runs, _)| runs == provider))
+}
+
 /// Whether `launch` opens the provider conversation `id`, new or saved.
-fn named_by(launch: &crate::model::LaunchRecipe, provider: Provider, id: &str) -> bool {
+fn named_by(launch: &LaunchRecipe, provider: Provider, id: &str) -> bool {
     matches!(selection(launch),
         Selection::New(selected, ref conversation) | Selection::Existing(selected, ref conversation)
             if selected == provider && conversation == id)
@@ -771,7 +933,7 @@ fn named_by(launch: &crate::model::LaunchRecipe, provider: Provider, id: &str) -
 /// Whether the conversation a launch opens is independent of recovery: a new
 /// one under an ID nothing recovery holds uses, or one started during the
 /// hold, as [`fresh_chat`] admits for conversations.
-fn independent_selection(state: &mut HostState, launch: &crate::model::LaunchRecipe) -> bool {
+fn independent_selection(state: &mut HostState, launch: &LaunchRecipe) -> bool {
     match selection(launch) {
         Selection::Nothing => true,
         Selection::New(provider, id) => !conversation_held_by_recovery(state, provider, &id),
