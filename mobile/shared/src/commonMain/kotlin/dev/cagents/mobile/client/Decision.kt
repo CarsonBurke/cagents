@@ -54,8 +54,18 @@ val Choice.stake: Stake
     }
 
 /** Whether the label goes on to name the rule it keeps, so all of it has to be read. */
-val Choice.namesRule: Boolean
+private val Choice.namesRule: Boolean
     get() = listOf(ALLOW_AND_REMEMBER, DENY_AND_REMEMBER).any { label.startsWith("$it ") }
+
+/**
+ * The rows [actions] are shown in, in their order: two to a row, except that
+ * one naming the rule it keeps has a row to itself, so its label fits.
+ */
+fun buttonRows(actions: List<Choice>): List<List<Choice>> =
+    actions.fold(emptyList()) { rows, action ->
+        val open = rows.lastOrNull()?.singleOrNull()?.takeUnless { it.namesRule || action.namesRule }
+        if (open == null) rows + listOf(listOf(action)) else rows.dropLast(1) + listOf(listOf(open, action))
+    }
 
 // What an ACP agent's answers say when they settle this request alone
 // (`ACP_ALLOW_ONCE_DESCRIPTION` in src/chat.rs).

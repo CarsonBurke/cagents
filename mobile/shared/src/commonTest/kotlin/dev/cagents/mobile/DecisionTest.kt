@@ -4,6 +4,7 @@ import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.client.DecisionKind
 import dev.cagents.mobile.client.FieldValue
 import dev.cagents.mobile.client.Stake
+import dev.cagents.mobile.client.buttonRows
 import dev.cagents.mobile.client.choose
 import dev.cagents.mobile.client.initialAnswers
 import dev.cagents.mobile.client.stake
@@ -113,6 +114,19 @@ class DecisionTest {
         assertEquals(listOf("decision-2"), decision.refusals.map { it.id })
         // What each rule covers is written out, a refusal's as well as a grant's.
         assertEquals(listOf("decision-1", "decision-2"), decision.described.map { it.id })
+    }
+
+    @Test
+    fun anAnswerThatNamesItsRuleHasARowToItself() {
+        val npm = choice("decision-1", "Allow and remember npm install")
+        val host = choice("decision-2", "Allow and remember registry.npmjs.org")
+        val block = choice("decision-3", "Deny and remember registry.npmjs.org")
+        val deny = choice("decision-4", "Deny")
+        val stop = choice("decision-5", "Cancel")
+        assertEquals(listOf(listOf(npm), listOf(host), listOf(block), listOf(deny)), buttonRows(listOf(npm, host, block, deny)))
+        assertEquals(listOf(listOf(deny), listOf(npm), listOf(stop)), buttonRows(listOf(deny, npm, stop)))
+        assertEquals(listOf(listOf(deny, stop), listOf(npm)), buttonRows(listOf(deny, stop, npm)))
+        assertEquals(emptyList(), buttonRows(emptyList()))
     }
 
     @Test
