@@ -603,7 +603,8 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// `UNCONFIRMED_TERMINAL_CLEANUP`.
 /// Version 318 appends `automations::When::CandidateSteward` and
 /// `automations::Trigger::CandidateSteward`: an automation may run for queued
-/// candidates in FIFO order; see `AUTOMATION_STEWARD`.
+/// candidates in FIFO order; see `AUTOMATION_STEWARD`. Both are retired, and
+/// the trigger keeps its position.
 /// Version 319 appends `chat::Phase::Steer`, which marks a reader's message
 /// that reached a turn already at work rather than beginning one; see
 /// `READER_STEERS`.
@@ -652,8 +653,8 @@ pub const TERMINAL_ID_BATCH_SIZE: usize = 8;
 pub const RETIRED_PERMISSION_REVIEWER: &str = "The Permission reviewer is an automation now: turn it on or edit it with `cagents automations`";
 /// The refusal of a request to queue a candidate for stewarding, or to finish
 /// that, since the steward queue was removed. Only a window or command from
-/// before that sends one, and such a window has no way to ask an agent.
-pub const RETIRED_STEWARD_QUEUE: &str = "Candidates are no longer queued for stewarding. Restart cagents, then select them in Candidates and ask an agent";
+/// before that sends one.
+pub const RETIRED_STEWARD_QUEUE: &str = "Candidates are no longer queued for stewarding. Ask an agent to steward the candidate's branch instead";
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";
