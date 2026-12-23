@@ -145,6 +145,7 @@ fn item(id: &str, role: Role, body: ItemBody) -> Item {
         started_at: Some(1),
         at: Some(2),
         step: None,
+        pictures: Vec::new(),
     }
 }
 
@@ -336,9 +337,76 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 Call::ReadImage {
                     session: session(),
                     item: "image".into(),
+                    picture: None,
                     cursor: None,
                 },
             ),
+        ),
+        (
+            "conversation.image picture",
+            request(
+                97,
+                Call::ReadImage {
+                    session: session(),
+                    item: "answer".into(),
+                    picture: Some("3f1c9a7be0d24c58".into()),
+                    cursor: None,
+                },
+            ),
+        ),
+        (
+            "welcome pictures",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.4.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                now: None,
+                features: vec![Feature::ConversationDetails, Feature::Pictures],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "event conversation pictures",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: state(),
+                catalog: None,
+                order: None,
+                items: vec![Item {
+                    pictures: vec![
+                        Picture {
+                            id: "3f1c9a7be0d24c58".into(),
+                            address: "/tmp/before.png".into(),
+                            width: 1080,
+                            height: 2400,
+                            version: "18a2-5f".into(),
+                            changed: true,
+                            unavailable: None,
+                        },
+                        Picture {
+                            id: "8be0217dd4a65b19".into(),
+                            address: "after.png".into(),
+                            unavailable: Some("This picture isn’t on the computer.".into()),
+                            ..Picture::default()
+                        },
+                    ],
+                    ..item(
+                        "answer",
+                        Role::Assistant,
+                        ItemBody::Text {
+                            text: "| Before | After |\n| --- | --- |\n| ![](/tmp/before.png) | ![](after.png) |".into(),
+                            thinking: false,
+                            commentary: false,
+                        },
+                    )
+                }],
+                appends: Vec::new(),
+            }))),
         ),
         (
             "conversation.send_image",

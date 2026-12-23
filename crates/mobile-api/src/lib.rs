@@ -236,11 +236,16 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
-    /// Read a stored image named by an item in the watched transcript.
+    /// Read an image an item in the watched transcript holds or shows.
     #[serde(rename = "conversation.image")]
     ReadImage {
         session: String,
         item: String,
+        /// The [`Picture::id`] of one of the item's [`Item::pictures`].
+        /// Without it, the image the item itself is. Under
+        /// [`Feature::Pictures`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picture: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
@@ -1173,6 +1178,10 @@ pub enum Feature {
     /// [`Feature::StartWork`]: images and files with a new agent's first
     /// message.
     StartAttachments,
+    /// Each [`Item::pictures`], and `conversation.image`'s `picture`: the
+    /// pictures an answer shows and those an agent's tools returned, with
+    /// their sizes, so they show in place.
+    Pictures,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -2241,6 +2250,37 @@ pub struct Item {
     /// deliveries. Sent under [`Feature::StepTitles`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<StepTitle>,
+    /// The pictures the item shows: the files on the computer that an
+    /// agent's text names as Markdown images, or the one an image item is.
+    /// Sent under [`Feature::Pictures`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
+}
+
+/// A picture an [`Item`] shows, to read with `conversation.image`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    /// Names it within its item.
+    pub id: String,
+    /// The image address in the item's text that it stands for, as written
+    /// there. Empty for an image item's own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address: String,
+    /// Its size in pixels as it shows, turned as its file says; 0 when the
+    /// computer couldn't tell.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub width: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub height: u32,
+    /// Changes when the file does, so a copy kept under it stays right.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    /// The file was written again after the text that shows it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed: bool,
+    /// Why it can't be read, in words for the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
 }
 
 /// A step as the desktop's row names it, "Read src/report.rs", and what it

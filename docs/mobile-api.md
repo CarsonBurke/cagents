@@ -263,6 +263,7 @@ clock, so count how long until one from it: the phone's own may be off.
 | `history` | `history.search`, and, for a phone paired to start work, `history.reopen` and `history.resume`: finding the conversations the computer's providers keep and going on with one. See [Saved conversations](#saved-conversations). |
 | `usage` | `accounts.read`, for a phone paired to start work, and each session's `limit`: what the computer's accounts have left and when it resets, and which agents ran out. See [Accounts and usage limits](#accounts-and-usage-limits). |
 | `account_default` | `accounts.set_default`, for a phone paired to start work, with the accounts' `revision` and `id` and a provider's `shells`: choosing the account new agents start on. See [Accounts and usage limits](#accounts-and-usage-limits). |
+| `pictures` | An item's `pictures`, and `conversation.image`'s `picture`: the pictures an answer shows and those an agent's tools returned, with their sizes. See [Pictures in an answer](#pictures-in-an-answer). |
 | `limit_waits` | `limit.read`, and, for a phone paired to start work, `limit.change`: how a conversation that ran out of usage goes on. See [Accounts and usage limits](#accounts-and-usage-limits). |
 
 - An absent `features` means the computer predates the list and has no
@@ -350,7 +351,7 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.send` | `session`, `text`, `mode` | Sends a message. `mode` is `send` (default), `steer` (into the running turn) or `queue` (after it). |
 | `conversation.output` | `session`, `item`, `cursor` | Reads saved command or tool output. |
 | `conversation.diff` | `session`, `item`, `path`, `cursor` | Reads the conversation's saved patches for a file listed in that edit item. |
-| `conversation.image` | `session`, `item`, `cursor` | Reads a stored image when the item has `available` set. |
+| `conversation.image` | `session`, `item`, `picture`, `cursor` | Reads the image an item is when it has `available` set, or with `picture`, one of the item's `pictures`. |
 | `conversation.send_image` | `session`, `text`, `mode`, `name`, `png_base64` | Sends one PNG with a message when the conversation has `can_attach_image` set. |
 | `conversation.send_images` | `session`, `text`, `mode`, `images` | Sends 1 to 5 PNGs, each `{name, png_base64}`, with a message when the conversation has `can_attach_image` set. Needs `multiple_images`. |
 | `conversation.interrupt` | `session` | Stops the running turn. |
@@ -871,9 +872,39 @@ per connection. Item IDs, paths and cursors may be at most 64 KiB, 4 KiB and
   starts another reported patch. Other offsets continue the preceding patch.
 - An `image` page carries up to 192 KiB of raw bytes encoded in `base64`.
   Decode each page separately and concatenate its bytes. Images up to 8 MiB
-  can be read from the computer's owned image receipts. Other image rows
-  show a description. Each connection holds one image transfer at a time.
-  Requesting a different image starts a new transfer.
+  can be read: those the computer stored for the conversation, and those an
+  agent's tools returned. Other image rows show a description. Each
+  connection holds one image transfer at a time. Requesting a different image
+  starts a new transfer.
+
+#### Pictures in an answer
+
+On a computer with the `pictures` feature, an item carries `pictures`: for an
+agent's text, the files on the computer its Markdown images name, and for an
+`image` item, the image it is.
+
+```json
+{"id":"3f1c9a7be0d24c58","address":"/tmp/before.png","width":1080,"height":2400,"version":"18a2-5f"}
+```
+
+- `address` is the image's address in the text, by which to find the picture
+  for each `![…](…)`. It is absent for an image item.
+- `width` and `height` are the size it shows at, so its place can be held
+  before it loads. They are absent when the computer couldn't tell.
+- `version` changes when the file does. Keep a loaded picture under it.
+- `changed` says the file was written again after the text that shows it, so
+  it may not be what the text meant.
+- `unavailable` says, for the person, why there is nothing to load.
+
+To load one, send `conversation.image` with the item and the picture's `id` as
+`picture`, and page through it as above. The computer finds the file itself,
+from the text it holds: an address or path names nothing here. It sends only
+PNG, JPEG, GIF and WebP files, whatever the text names, up to 8 MiB. Images in
+the person's own text have no `pictures`, and neither have those on the web:
+nobody fetches them, since that would tell their host about the conversation.
+Files are looked at again when a watch begins and when a turn ends.
+
+#### Sending images
 
 For `conversation.send_image`, encode a non-animated PNG up to 512 KiB and
 2048 pixels per side in standard padded base64. `name` is a display name of

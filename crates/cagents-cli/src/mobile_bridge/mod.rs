@@ -30,6 +30,7 @@ mod files;
 mod history;
 mod overview;
 mod partials;
+mod pictures;
 mod presence;
 mod publish;
 mod push;
@@ -374,6 +375,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::Publish,
     api::Feature::Usage,
     api::Feature::AccountDefault,
+    api::Feature::Pictures,
 ];
 
 /// How long the computer waits to take an answer given outside its
@@ -1146,8 +1148,17 @@ impl Bridge {
             api::Call::ReadImage {
                 session,
                 item,
+                picture,
                 cursor,
-            } => self.read_detail(id, &session, details::Request::Image { item, cursor }),
+            } => self.read_detail(
+                id,
+                &session,
+                details::Request::Image {
+                    item,
+                    picture,
+                    cursor,
+                },
+            ),
             api::Call::SendImage {
                 session,
                 text,

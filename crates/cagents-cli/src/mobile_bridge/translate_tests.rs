@@ -1428,3 +1428,86 @@ fn an_unchanged_item_is_sent_again_only_on_a_reset() {
     let reset = mirror.update("s", &replaced, true).unwrap();
     assert!(reset.items[0].step.is_some());
 }
+
+#[test]
+fn an_answers_picture_is_looked_at_again_when_the_phone_follows_it_anew() {
+    let folder = tempfile::tempdir().unwrap();
+    let shot = folder.path().join("shot.gif");
+    std::fs::write(&shot, b"GIF89a\x04\x00\x03\x00").unwrap();
+    let mut mirror = Mirror::new(
+        Provider::Claude,
+        Place {
+            directory: folder.path().into(),
+            home: None,
+        },
+    );
+    let shows = snapshot(vec![text("answer", "Done. ![After](shot.gif)")]);
+    let first = mirror.update("session", &shows, true).unwrap();
+    let [picture] = &first.items[0].pictures[..] else {
+        panic!("one picture")
+    };
+    assert_eq!((picture.width, picture.height), (4, 3));
+    assert_eq!(picture.address, "shot.gif");
+
+    std::fs::remove_file(&shot).unwrap();
+    // Not with every word of the turn after it.
+    assert!(mirror.update("session", &shows, false).is_none());
+    let again = mirror.update("session", &shows, true).unwrap();
+    assert!(again.items[0].pictures[0].unavailable.is_some());
+}
+
+#[test]
+fn a_picture_arriving_in_text_is_sent_with_its_item_rather_than_as_an_append() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("shot.gif"), b"GIF89a\x04\x00\x03\x00").unwrap();
+    let mut mirror = Mirror::new(
+        Provider::Claude,
+        Place {
+            directory: folder.path().into(),
+            home: None,
+        },
+    );
+    let mut update = |body: &str| {
+        mirror
+            .update("session", &snapshot(vec![text("answer", body)]), false)
+            .unwrap()
+    };
+    update("Done. ![Aft");
+    let whole = update("Done. ![After](shot.gif)");
+    assert!(whole.appends.is_empty());
+    assert_eq!(whole.items[0].pictures.len(), 1);
+    let more = update("Done. ![After](shot.gif) Say");
+    assert!(more.items.is_empty());
+    assert_eq!(more.appends.len(), 1);
+}
+
+#[test]
+fn an_image_a_tool_returned_can_be_read() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("shot.gif"), b"GIF89a\x04\x00\x03\x00").unwrap();
+    let mut mirror = Mirror::new(
+        Provider::Claude,
+        Place {
+            directory: folder.path().into(),
+            home: None,
+        },
+    );
+    let mut image = text("image", "");
+    image.content = chat::ItemContent::Image {
+        path: "shot.gif".into(),
+        description: "A screenshot".into(),
+        reference: None,
+        steered: false,
+    };
+    let update = mirror
+        .update("session", &snapshot(vec![image]), true)
+        .unwrap();
+    assert!(matches!(
+        update.items[0].body,
+        api::ItemBody::Image {
+            available: true,
+            ..
+        }
+    ));
+    assert_eq!(update.items[0].pictures[0].height, 3);
+}

@@ -15,6 +15,7 @@ use std::{
 
 use cagents_mobile_api as api;
 
+use super::pictures::Known;
 use cagents::{
     agent::{ActivityState, Provider, background::Background},
     agent_execution::{State, directory},
@@ -716,7 +717,17 @@ pub fn item(item: &chat::Item, place: &Place) -> api::Item {
         started_at: item.started_at,
         at: item.at,
         step: step(&item.content, place),
+        pictures: Vec::new(),
     }
+}
+
+/// Tells the phone of the pictures an item shows, and that an image item is
+/// one it can read.
+fn show_pictures(item: &mut api::Item, pictures: Vec<api::Picture>) {
+    if let api::ItemBody::Image { available, .. } = &mut item.body {
+        *available = pictures.iter().any(|picture| picture.unavailable.is_none());
+    }
+    item.pictures = pictures;
 }
 
 /// What a step's row on the desktop says it did, and what it counts as in
@@ -918,6 +929,8 @@ pub struct Mirror {
     provider: Provider,
     /// Where its steps name their paths from.
     place: Place,
+    /// The files its pictures are.
+    pictures: Known,
     /// When the last turn ended and how, as kept since it did: the
     /// provider's later account of that turn may move an ordinary finish,
     /// and nothing else does.
@@ -939,6 +952,7 @@ impl Mirror {
         Self {
             provider,
             place,
+            pictures: Known::default(),
             ended: None,
             state: None,
             catalog: None,
@@ -960,6 +974,7 @@ impl Mirror {
         if let Some(message) = snapshot.error.as_deref() {
             state.error = Some(failure_text(self.provider, message).into_owned());
         }
+        let held_end = self.ended;
         self.ended = snapshot.finished_at.map(|at| match self.ended {
             Some((held, outcome)) if held == at => (at, outcome.since(snapshot)),
             _ => (at, TurnOutcome::of(snapshot)),
@@ -967,6 +982,9 @@ impl Mirror {
         state.finished = self
             .ended
             .and_then(|(_, outcome)| finished(snapshot, outcome));
+        // Pictures are files, which change without their item: each is looked
+        // at again as the phone starts following and as a turn ends.
+        let look_again = reset || self.ended != held_end;
         let catalog_changed = reset
             || !self
                 .catalog
@@ -981,13 +999,22 @@ impl Mirror {
             if let Some((held_source, held)) = &held
                 && Arc::ptr_eq(held_source, source)
             {
-                if reset {
-                    items.push(held.clone());
+                let mut current = held.clone();
+                let mut changed = false;
+                if look_again && !held.pictures.is_empty() {
+                    let pictures = self.pictures.of(source, &self.place.directory);
+                    changed = pictures != held.pictures;
+                    show_pictures(&mut current, pictures);
                 }
-                next.insert(source.id.clone(), (source.clone(), held.clone()));
+                if reset || changed {
+                    items.push(current.clone());
+                }
+                next.insert(source.id.clone(), (source.clone(), current));
                 continue;
             }
             let mut current = item(source, &self.place);
+            let pictures = self.pictures.of(source, &self.place.directory);
+            show_pictures(&mut current, pictures);
             if let (Some(login), api::ItemBody::Delivery { body, .. }) =
                 (refused_login(self.provider, source), &mut current.body)
             {
@@ -1088,6 +1115,7 @@ fn appended(held: &api::Item, current: &api::Item) -> Option<api::TextAppend> {
     let suffix = text.strip_prefix(held_text.as_str())?;
     (held.role == current.role
         && held.started_at == current.started_at
+        && held.pictures == current.pictures
         && held_thinking == thinking
         && held_commentary == commentary)
         .then(|| api::TextAppend {

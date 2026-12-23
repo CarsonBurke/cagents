@@ -83,6 +83,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "publish",
             "usage",
             "account_default",
+            "pictures",
             "answer_unwatched",
             "history",
             "limit_waits",

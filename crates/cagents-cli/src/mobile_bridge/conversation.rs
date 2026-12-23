@@ -757,10 +757,7 @@ impl Connection {
                 drop(slot);
                 self.finish_detail(id, Ok(page));
             }
-            Ok(details::Page::Daemon(read)) => match self.request(ClientRequest::ChatCommand {
-                chat_id: self.chat_id,
-                command: read.command(),
-            }) {
+            Ok(details::Page::Daemon(read)) => match self.request(read.request(self.chat_id)) {
                 Ok(request_id) => {
                     self.pending
                         .insert(request_id, Pending::Detail { id, read, slot });
@@ -1029,8 +1026,8 @@ impl Connection {
             },
             Some(Pending::Detail { id, read, slot }) => {
                 let result = match envelope.message {
-                    ServerMessage::Response { response } => read.finish(response),
-                    ServerMessage::Error(error) => Err(refused(&error)),
+                    ServerMessage::Response { response } => read.finish(response, &followed.detail),
+                    ServerMessage::Error(error) => Err(read.refused(refused(&error))),
                     _ => Err(internal("The background service answered unexpectedly.")),
                 };
                 drop(slot);
