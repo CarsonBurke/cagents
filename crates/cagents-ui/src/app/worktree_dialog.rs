@@ -2556,7 +2556,7 @@ mod tests {
             result: Ok(Box::new(prepared)),
         }));
         assert_eq!(app.cards.len(), terminals);
-        let notice = app.status.as_ref().unwrap();
+        let notice = &app.notices.entries.back().expect("a notice").notice;
         assert_eq!(
             notice.message,
             "Worktree setup copied 1 file. Its setup commands didn't run because you haven't trusted them."
