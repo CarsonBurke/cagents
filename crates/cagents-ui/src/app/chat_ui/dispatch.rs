@@ -2826,7 +2826,7 @@ impl Cagents {
                 let answer_session = runtime.session.id;
                 let answer_ok = result.is_ok();
                 let mut followups_sent = false;
-                let mut doubted = false;
+                let mut resave = false;
                 let mut due = Task::none();
                 // A message whose outcome is unknown, with what the
                 // provider said of it, where it said anything. A copy of
@@ -2912,7 +2912,7 @@ impl Cagents {
                         // nothing of its first sending: it goes back to
                         // being not confirmed, as it was.
                         runtime.commands.return_unconfirmed(outgoing, command);
-                        doubted = true;
+                        resave = true;
                         runtime.prepare_local_prompt();
                         runtime.note(error);
                         None
@@ -2926,7 +2926,7 @@ impl Cagents {
                         // are in it now.
                         runtime.commands.hold_unconfirmed(outgoing, command);
                         runtime.let_go_as_unconfirmed(&mut pending);
-                        doubted = true;
+                        resave = true;
                         // An outcome about the conversation is its state too.
                         if !outcome.notice {
                             runtime.note(error.clone());
@@ -3052,6 +3052,7 @@ impl Cagents {
                             runtime.prepare_local_prompt();
                         } else if !pending.followups.is_empty() {
                             runtime.restore_followups();
+                            resave = true;
                         }
                         runtime.fork_requested = false;
                         // A page that didn't come leaves a chat as
@@ -3085,7 +3086,8 @@ impl Cagents {
                 // Sent follow-ups were saved with the draft, so a restart
                 // before the next save would offer them to send again. So
                 // was one now in doubt, which is no longer to be offered.
-                if followups_sent || doubted {
+                // Those that came back are the draft's again.
+                if followups_sent || resave {
                     self.persist();
                 }
                 if let Some((prompt, has_image)) = first_prompt {
