@@ -19,7 +19,7 @@ use cosmic::{
 };
 
 use crate::{
-    agent::{ActivityState, background::Background},
+    agent::ActivityState,
     design::{self, space},
     model::{HostSessionProof, TerminalId},
     ui_controls::{

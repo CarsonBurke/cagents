@@ -11841,10 +11841,9 @@ impl Backgrounds {
 
     /// What the agent does, and what every view says goes on for it.
     fn says(&self) -> (crate::agent::ActivityState, Option<String>) {
-        (
-            self.snapshot.activity(),
-            self.snapshot.background().map(|left| left.sentence(0)),
-        )
+        let state = self.snapshot.activity();
+        let background = self.snapshot.background();
+        (state, background.map(|left| left.sentence(state, 0)))
     }
 }
 
@@ -11865,7 +11864,7 @@ fn a_command_left_running_is_named_until_it_ends() {
     assert_eq!(
         codex.says(),
         (
-            ActivityState::Background,
+            ActivityState::LeftRunning,
             Some("A background command is still running: cargo build".into())
         )
     );

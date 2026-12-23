@@ -29,7 +29,7 @@ use crate::{
         registry::Store,
         workload::{self, Load, Workload},
     },
-    agent::{ActivityState, Provider},
+    agent::Provider,
     host::{service, state::SharedHost},
     model::TerminalId,
 };

@@ -4860,14 +4860,13 @@ fn a_retained_helper_reports_what_was_left_running_in_states_older_daemons_read(
     assert_eq!(idle.status(), (ActivityState::Idle, None));
     assert!(sent.get("background").is_none());
 
-    let build = Tasks::new([Task::new(None, "cargo build", true)], true);
+    let build = Tasks::new([Task::new(None, "cargo build", true)]);
     let (sent, finished) = resident(&|state| state.left_running = build.clone());
     assert_eq!(sent["activity"], "Idle");
     assert_eq!(sent["close"]["activity"], "Idle");
     let (activity, background) = finished.status();
-    assert_eq!(activity, ActivityState::Background);
-    let background = background.unwrap();
-    assert_eq!((&background.tasks, background.unfinished), (&build, false));
+    assert_eq!(activity, ActivityState::LeftRunning);
+    assert_eq!(background.unwrap().tasks, build);
 
     // Its own turn is held open by the build, so what was asked goes on.
     let (sent, waits) = resident(&|state| {
@@ -4877,7 +4876,7 @@ fn a_retained_helper_reports_what_was_left_running_in_states_older_daemons_read(
     assert_eq!(sent["activity"], "Working");
     let (activity, background) = waits.status();
     assert_eq!(activity, ActivityState::Background);
-    assert!(background.unwrap().unfinished);
+    assert_eq!(background.unwrap().tasks, build);
 
     // A helper from before the field says only what it always did.
     let mut older = sent;
@@ -4902,7 +4901,7 @@ fn a_change_to_what_was_left_running_is_told_though_the_state_is_not() {
             state, background, ..
         } = update
         {
-            let says = background.map(|left| left.sentence(0));
+            let says = background.map(|left| left.sentence(state, 0));
             sink.lock().unwrap().push((state, says));
         }
     });
@@ -4912,7 +4911,7 @@ fn a_change_to_what_was_left_running_is_told_though_the_state_is_not() {
     for command in ["cargo build", "cargo test"] {
         next.changed += 1;
         next.background = Some(Background {
-            tasks: Tasks::new([Task::new(None, command, true)], true),
+            tasks: Tasks::new([Task::new(None, command, true)]),
             ..Default::default()
         });
         assert!(actor.publish_resident(next.clone()));
@@ -4920,18 +4919,18 @@ fn a_change_to_what_was_left_running_is_told_though_the_state_is_not() {
     next.changed += 1;
     next.background = None;
     assert!(actor.publish_resident(next));
-    let waits = |command: &str| {
+    let runs = |command: &str| {
         (
-            ActivityState::Background,
-            Some(format!("Waiting for a background command: {command}")),
+            ActivityState::LeftRunning,
+            Some(format!("A background command is still running: {command}")),
         )
     };
     let told = told.lock().unwrap();
     assert_eq!(
         told[told.len() - 3..],
         [
-            waits("cargo build"),
-            waits("cargo test"),
+            runs("cargo build"),
+            runs("cargo test"),
             (ActivityState::Idle, None)
         ]
     );

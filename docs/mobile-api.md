@@ -589,8 +589,10 @@ the conversation to answer it.
 
 The bridge offers the feature when the computer's cagents daemon takes
 answers through `chat.answer_pending.v1` and provides their tokens through
-`mobile.sessions.v1` or `chat.pending_requests.v1`. The combined session read
-returns the request summaries and their tokens with the session list.
+`mobile.sessions.v2`, `mobile.sessions.v1` or `chat.pending_requests.v1`.
+A `mobile.sessions` read returns the request summaries and their tokens with
+the session list; its second revision also says what each session left
+running or has scheduled.
 
 `request.answer` sends an answer, a `quick` one or one the person composed,
 with the `token` instead of the request's `id`, and needs no watch. It is

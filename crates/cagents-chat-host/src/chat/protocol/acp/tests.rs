@@ -3408,7 +3408,6 @@ fn a_turn_held_open_by_background_commands_says_so() {
     };
     let named = left(&step);
     assert_eq!(named.len(), 1);
-    assert!(named[0].reports_back);
     assert_eq!(
         named[0].listed[0].label,
         "sleep 60 && echo done-sleeping > slept.txt"

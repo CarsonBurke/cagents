@@ -185,23 +185,25 @@ fn a_command_left_running_is_listed_until_its_provider_drops_it() {
     let listed = || {
         let live = agent_execution::live_sessions(&chat.host);
         assert_eq!(live.len(), 1);
-        let says = live[0].background.as_ref().map(|left| left.sentence(0));
-        (live[0].state, says, live[0].holds_work())
+        let state = live[0].state;
+        let background = live[0].background.as_ref();
+        let says = background.map(|left| left.sentence(state, 0));
+        (state, says, live[0].holds_work())
     };
     chat.works();
     assert_eq!(listed(), (ActivityState::Working, None, true));
     chat.reports(|script| {
         script.activity = Some(ActivityState::Idle);
         script.background = Some(Background {
-            tasks: Tasks::new([Task::new(None, "cargo build", true)], true),
+            tasks: Tasks::new([Task::new(None, "cargo build", true)]),
             ..Default::default()
         });
     });
     assert_eq!(
         listed(),
         (
-            ActivityState::Background,
-            Some("Waiting for a background command: cargo build".into()),
+            ActivityState::LeftRunning,
+            Some("A background command is still running: cargo build".into()),
             false
         )
     );

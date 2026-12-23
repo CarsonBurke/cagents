@@ -1141,6 +1141,10 @@
           "Unit"
         ],
         [
+          "LeftRunning",
+          "Unit"
+        ],
+        [
           "Scheduled",
           "Unit"
         ]
@@ -1187,10 +1191,6 @@
           {
             "Option": "U64"
           }
-        ],
-        [
-          "unfinished",
-          "Bool"
         ]
       ]
     },
@@ -1225,10 +1225,6 @@
         [
           "more",
           "U32"
-        ],
-        [
-          "reports_back",
-          "Bool"
         ]
       ]
     },

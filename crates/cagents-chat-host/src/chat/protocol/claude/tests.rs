@@ -15986,18 +15986,17 @@ fn a_background_shell_that_outlives_its_turn_counts_as_a_live_task() {
     assert!(lead.snapshot.background_commands.is_empty());
 }
 
-/// An agent whose turn is over while a command it started runs is waiting
-/// for that command, which it names, and not idle. Once Claude Code's level
+/// An agent whose turn is over while a command it started runs says so, and
+/// which command, rather than that it is idle. Once Claude Code's level
 /// leaves the command out it is over, though nothing ever said how it ended.
 #[test]
 fn a_turn_that_ends_before_its_command_says_which_command_goes_on() {
     use crate::agent::ActivityState;
     let mut lead = Lead::default();
     let says = |lead: &Lead| {
-        (
-            lead.snapshot.activity(),
-            lead.snapshot.background().map(|left| left.sentence(0)),
-        )
+        let state = lead.snapshot.activity();
+        let background = lead.snapshot.background();
+        (state, background.map(|left| left.sentence(state, 0)))
     };
     lead.receive(
         json!({"type":"assistant","uuid":"a","message":{"id":"m","role":"assistant","content":[
@@ -16014,8 +16013,8 @@ fn a_turn_that_ends_before_its_command_says_which_command_goes_on() {
     assert_eq!(
         says(&lead),
         (
-            ActivityState::Background,
-            Some("Waiting for a background command: Build the workspace".into())
+            ActivityState::LeftRunning,
+            Some("A background command is still running: Build the workspace".into())
         )
     );
     // What the person asked for is done all the same.
@@ -16027,14 +16026,14 @@ fn a_turn_that_ends_before_its_command_says_which_command_goes_on() {
     );
 
     // A monitor is no command, and a watcher Claude Code runs for itself
-    // is nothing to wait for.
+    // is nothing the agent left running.
     lead.receive(background_level(json!([
         {"task_id":"watch","task_type":"monitor","description":"Watch the log"},
         {"task_id":"tail","task_type":"local_bash","description":"Follow it","ambient":true}
     ])));
     assert_eq!(
         says(&lead).1.as_deref(),
-        Some("Waiting for a background task: Watch the log")
+        Some("A background task is still running: Watch the log")
     );
 
     lead.receive(background_level(json!([])));
@@ -16047,14 +16046,12 @@ fn a_turn_that_ends_before_its_command_says_which_command_goes_on() {
 fn an_agents_command_is_what_its_conversation_waits_for() {
     let mut lead = lead_with_agent_waiting_on_its_command();
     lead.receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"turn"}));
-    assert_eq!(
-        lead.snapshot.activity(),
-        crate::agent::ActivityState::Background
-    );
+    let state = lead.snapshot.activity();
+    assert_eq!(state, crate::agent::ActivityState::Background);
     let left = lead.snapshot.background().unwrap();
-    assert_eq!((left.subagents, left.unfinished), (1, true));
+    assert_eq!(left.subagents, 1);
     assert_eq!(
-        left.sentence(0),
+        left.sentence(state, 0),
         "Waiting for a background command: Watch CI"
     );
     assert!(!lead.snapshot.has_finished());

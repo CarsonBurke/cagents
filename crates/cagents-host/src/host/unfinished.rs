@@ -611,11 +611,7 @@ fn coordinators(
 
 /// A chat started or stopped working. What a lost attachment leaves unknown
 /// changes nothing: only its provider's end does.
-pub(super) fn activity(
-    host: &HostLock,
-    session: &Session,
-    state: ActivityState,
-) {
+pub(super) fn activity(host: &HostLock, session: &Session, state: ActivityState) {
     if state != ActivityState::Unknown
         && let Some(unfinished) = host.services().unfinished()
         && unfinished.observe(session, Some(state.is_unfinished()), None)

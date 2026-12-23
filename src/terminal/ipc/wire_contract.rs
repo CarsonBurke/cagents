@@ -518,6 +518,11 @@ const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
     ),
     (
         "cagents::agent::ActivityState",
+        "LeftRunning",
+        BACKGROUND_WORK,
+    ),
+    (
+        "cagents::agent::ActivityState",
         "Scheduled",
         BACKGROUND_WORK,
     ),

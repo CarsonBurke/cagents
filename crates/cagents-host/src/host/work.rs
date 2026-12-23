@@ -49,7 +49,6 @@ use super::{
     state::{ClientId, HostLock, SharedHost},
 };
 use crate::{
-    agent::ActivityState,
     git_watch,
     model::{ProjectId, ProjectKind, WorktreeId},
     repository::CancellationToken,

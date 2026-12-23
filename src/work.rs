@@ -237,7 +237,9 @@ mod tests {
 
     #[test]
     fn sessions_keep_older_provider_and_activity_encodings() {
-        use crate::terminal_ipc::{ANTIGRAVITY_AND_MUSE, PLAN_WAITS, encoding_for};
+        use crate::terminal_ipc::{
+            ANTIGRAVITY_AND_MUSE, PLAN_WAITS, PROTOCOL_VERSION, decoding_from, encoding_for,
+        };
 
         let session = Session {
             provider: Some(Provider::Muse),
@@ -246,9 +248,14 @@ mod tests {
         };
         let encode_for =
             |protocol| encoding_for(protocol, || postcard::to_allocvec(&session).unwrap());
-        let decode = |bytes: &[u8]| postcard::from_bytes::<Session>(bytes).unwrap();
+        let read = |protocol| {
+            let bytes = encode_for(protocol);
+            decoding_from(protocol, || {
+                postcard::from_bytes::<Session>(&bytes).unwrap()
+            })
+        };
         assert_eq!(
-            decode(&encode_for(ANTIGRAVITY_AND_MUSE - 1)),
+            read(ANTIGRAVITY_AND_MUSE - 1),
             Session {
                 provider: None,
                 state: ActivityState::Waiting,
@@ -256,13 +263,13 @@ mod tests {
             }
         );
         assert_eq!(
-            decode(&encode_for(PLAN_WAITS - 1)),
+            read(PLAN_WAITS - 1),
             Session {
                 state: ActivityState::Approval,
                 ..session.clone()
             }
         );
-        assert_eq!(decode(&postcard::to_allocvec(&session).unwrap()), session);
+        assert_eq!(read(PROTOCOL_VERSION), session);
     }
 
     #[test]

@@ -242,9 +242,8 @@ mod tests {
             background.sentence(ActivityState::Background, 0),
             "Waiting for background work"
         );
-        let scheduled = |background: &Background, now| {
-            background.sentence(ActivityState::Scheduled, now)
-        };
+        let scheduled =
+            |background: &Background, now| background.sentence(ActivityState::Scheduled, now);
         assert!(scheduled(&background, 0).starts_with("Runs again at "));
         assert_eq!(scheduled(&background, 10 * 60_000), "Runs again by itself");
         background.wakes_at = None;

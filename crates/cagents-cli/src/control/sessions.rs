@@ -749,11 +749,7 @@ fn urgency(member: &Member, beside: &impl Fn(&Entry) -> bool) -> u8 {
         Relation::Myself => 0,
         Relation::Parent | Relation::Child => 1,
         Relation::Peer if held => 2,
-        Relation::Peer
-            if live && (entry.state.goes_on() || entry.state.runs_in_background()) =>
-        {
-            3
-        }
+        Relation::Peer if live && (entry.state.goes_on() || entry.state.runs_in_background()) => 3,
         Relation::Peer if beside(entry) => 4,
         Relation::Peer => 5,
     }

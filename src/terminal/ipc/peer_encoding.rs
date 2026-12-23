@@ -982,10 +982,11 @@ mod tests {
     }
 
     /// What an agent left running reaches a client that knows of it. An older
-    /// one is told the agent is idle, as it was before, and an older source,
-    /// which never says, is read as saying nothing.
+    /// one is told an agent that waits for it works and any other is idle, as
+    /// it was before, and an older source, which never says, is read as
+    /// saying nothing.
     #[test]
-    fn an_older_peer_reads_an_agent_with_a_running_command_as_idle() {
+    fn an_older_peer_reads_an_agent_that_waits_for_a_command_as_working() {
         use crate::{
             agent::{
                 ActivityState, Provider,
@@ -994,7 +995,7 @@ mod tests {
             chat::Snapshot,
             work::Session,
         };
-        let tasks = Tasks::new([Task::new(Some("call".into()), "cargo build", true)], true);
+        let tasks = Tasks::new([Task::new(Some("call".into()), "cargo build", true)]);
         let session = Session {
             id: crate::model::TerminalId::new(),
             provider: Some(Provider::Claude),
@@ -1004,7 +1005,6 @@ mod tests {
                 tasks: tasks.clone(),
                 subagents: 1,
                 wakes_at: Some(5),
-                unfinished: true,
             }),
         };
         // With what follows each, which a misread field would shift.
@@ -1016,16 +1016,20 @@ mod tests {
             decoding_from(BACKGROUND_WORK - 1, || read(&older)),
             (
                 Session {
-                    state: ActivityState::Idle,
+                    state: ActivityState::Working,
                     background: None,
                     ..session.clone()
                 },
                 7
             )
         );
-        for state in [ActivityState::Background, ActivityState::Scheduled] {
-            let told = encoding_for(BACKGROUND_WORK - 1, || serde_json::to_value(state).unwrap());
-            assert_eq!(told, "Idle");
+        for (state, told) in [
+            (ActivityState::Background, "Working"),
+            (ActivityState::LeftRunning, "Idle"),
+            (ActivityState::Scheduled, "Idle"),
+        ] {
+            let json = encoding_for(BACKGROUND_WORK - 1, || serde_json::to_value(state).unwrap());
+            assert_eq!(json, told);
         }
 
         let snapshot = Snapshot {
@@ -1035,7 +1039,7 @@ mod tests {
         let encode = || postcard::to_stdvec(&(&snapshot, 7_u32)).unwrap();
         let read = |bytes: &[u8]| postcard::from_bytes::<(Snapshot, u32)>(bytes).unwrap();
         let (current, after) = read(&encode());
-        assert_eq!((current.activity(), after), (ActivityState::Background, 7));
+        assert_eq!((current.activity(), after), (ActivityState::LeftRunning, 7));
         assert_eq!(current.left_running, snapshot.left_running);
         let older = encoding_for(BACKGROUND_WORK - 1, encode);
         let (old, after) = decoding_from(BACKGROUND_WORK - 1, || read(&older));

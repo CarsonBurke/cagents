@@ -2870,9 +2870,9 @@ fn the_provider_exiting_ends_what_it_left_running() {
     use crate::agent::background::{Task, Tasks};
     let mut state = Snapshot::default();
     let mut indices = Default::default();
-    let running = Tasks::new([Task::new(None, "cargo build", true)], true);
+    let running = Tasks::new([Task::new(None, "cargo build", true)]);
     apply_event(&mut state, &mut indices, Event::LeftRunning(running));
-    assert_eq!(state.activity(), ActivityState::Background);
+    assert_eq!(state.activity(), ActivityState::LeftRunning);
     apply_event(&mut state, &mut indices, Event::Exited { code: None });
     assert!(state.left_running.is_empty());
     assert_eq!(state.background(), None);
@@ -2884,7 +2884,7 @@ fn a_running_command_never_hides_work_or_a_request() {
     use crate::agent::background::{Task, Tasks};
     let mut state = Snapshot::default();
     let mut indices = Default::default();
-    let running = Tasks::new([Task::new(None, "cargo build", true)], true);
+    let running = Tasks::new([Task::new(None, "cargo build", true)]);
     apply_event(&mut state, &mut indices, Event::LeftRunning(running));
     apply_event(&mut state, &mut indices, Event::TurnStarted);
     apply_event(

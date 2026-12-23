@@ -9,11 +9,11 @@ use crate::terminal_ipc::named::{
     CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
     ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
     ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, ChatUnfinished,
-    ChatUnfinishedReply, MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
-    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    ChatUnfinishedReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation,
+    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, Recorded,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SessionListing, SessionListingV2, TerminalHookActivity,
+    UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -471,32 +471,13 @@ fn dispatch(
             reply::<ChatAutomations>(frame, proof, related, Vec::new())
         }
         Some(SessionListing::CAPABILITY) => {
-            use crate::agent_execution::{Operation, directory::Listed};
-            let SessionListing {
-                authority,
-                listed,
-                answerers,
-            } = payload::<SessionListing>(frame)?;
-            let gate = control_gate(host);
-            let _shared = gate.shared();
-            // Admitted as the baseline read of the same sessions is.
-            let operation = match &listed {
-                Listed::Scope(scope) => Operation::SessionsWithPlacement(scope.clone()),
-                Listed::Channel(channel) => Operation::Members(*channel),
-            };
-            admit_shared_request(
-                host,
-                client_id,
-                &ClientRequest::Agent {
-                    authority: authority.clone(),
-                    operation,
-                },
-            )?;
-            let listing =
-                super::super::agent_execution::session_listing(host, &authority, listed, answerers)
-                    // Refused as the baseline read's sentence is.
-                    .map_err(|error| super::agent_acceptance_refusal(error.into()))?;
-            reply::<SessionListing>(frame, proof, listing, Vec::new())
+            let listing = session_listing(host, client_id, payload::<SessionListing>(frame)?)?;
+            reply::<SessionListing>(frame, proof, Recorded(listing), Vec::new())
+        }
+        Some(SessionListingV2::CAPABILITY) => {
+            let SessionListingV2(request) = payload(frame)?;
+            let listing = session_listing(host, client_id, request)?;
+            reply::<SessionListingV2>(frame, proof, Recorded(listing), Vec::new())
         }
         Some(CandidateRevision::CAPABILITY) => {
             payload::<CandidateRevision>(frame)?;
@@ -1134,22 +1115,12 @@ fn dispatch(
         Some(MobileSessions::CAPABILITY) => {
             payload::<MobileSessions>(frame)?;
             let members = mobile_members(host, client_id, stream, Default::default())?;
-            let sessions = Some(members.into_iter().map(Into::into).collect());
-            // Check the body before the named envelope allocates its encoded
-            // payload. Check the full frame again to include its headers.
-            if !postcard::experimental::serialized_size(&sessions)
-                .is_ok_and(|size| size <= MAX_FRAME_BYTES)
-            {
-                return reply::<MobileSessions>(frame, proof, None, Vec::new());
-            }
-            let combined = reply::<MobileSessions>(frame, proof, sessions, Vec::new())?;
-            if postcard::experimental::serialized_size(&combined.0.wire())
-                .is_ok_and(|size| size <= MAX_FRAME_BYTES)
-            {
-                Ok(combined)
-            } else {
-                reply::<MobileSessions>(frame, proof, None, Vec::new())
-            }
+            mobile_sessions::<MobileSessions, _>(frame, proof, members)
+        }
+        Some(MobileSessionsV2::CAPABILITY) => {
+            payload::<MobileSessionsV2>(frame)?;
+            let members = mobile_members(host, client_id, stream, Default::default())?;
+            mobile_sessions::<MobileSessionsV2, _>(frame, proof, members)
         }
         Some(ChatPendingRequests::CAPABILITY) => {
             let request = payload::<ChatPendingRequests>(frame)?;
@@ -1406,6 +1377,62 @@ fn mobile_members(
             false,
         )),
     }
+}
+
+/// Lists `members` in one frame, or `None` when they don't fit in one.
+fn mobile_sessions<R, const PROTOCOL: u16>(
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+    members: Vec<crate::agent_execution::directory::Member>,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError>
+where
+    R: Operation<Reply = Recorded<Option<Vec<MobileSession>>, PROTOCOL>>,
+{
+    let sessions: R::Reply = Recorded(Some(members.into_iter().map(Into::into).collect()));
+    // Check the body before the named envelope allocates its encoded
+    // payload. Check the full frame again to include its headers.
+    if !postcard::experimental::serialized_size(&sessions).is_ok_and(|size| size <= MAX_FRAME_BYTES)
+    {
+        return reply::<R>(frame, proof, Recorded(None), Vec::new());
+    }
+    let combined = reply::<R>(frame, proof, sessions, Vec::new())?;
+    if postcard::experimental::serialized_size(&combined.0.wire())
+        .is_ok_and(|size| size <= MAX_FRAME_BYTES)
+    {
+        Ok(combined)
+    } else {
+        reply::<R>(frame, proof, Recorded(None), Vec::new())
+    }
+}
+
+fn session_listing(
+    host: &SharedHost,
+    client_id: ClientId,
+    SessionListing {
+        authority,
+        listed,
+        answerers,
+    }: SessionListing,
+) -> Result<crate::agent_execution::directory::ListingWithAnswerers, ProtocolError> {
+    use crate::agent_execution::{Operation, directory::Listed};
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as the baseline read of the same sessions is.
+    let operation = match &listed {
+        Listed::Scope(scope) => Operation::SessionsWithPlacement(scope.clone()),
+        Listed::Channel(channel) => Operation::Members(*channel),
+    };
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation,
+        },
+    )?;
+    super::super::agent_execution::session_listing(host, &authority, listed, answerers)
+        // Refused as the baseline read's sentence is.
+        .map_err(|error| super::agent_acceptance_refusal(error.into()))
 }
 
 fn reply<R: Operation>(
