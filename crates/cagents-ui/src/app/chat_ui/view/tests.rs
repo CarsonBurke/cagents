@@ -10717,6 +10717,27 @@ fn reasoning_reads_its_end_from_its_own_position() {
     assert_eq!(reasoning_elapsed(&items, 4, true, Some(90_000)), None);
 }
 
+/// A sent message is drawn again when one of its chips opens another quote.
+#[test]
+fn an_opened_quote_redraws_its_message() {
+    let quote =
+        |file| format!("About {file}:3, in the staged changes:\n\n```rs\nlet a = 1;\n```\n\n");
+    let asked = format!("{}{}Why two?", quote("src/a.rs"), quote("src/b.rs"));
+    let sent = message("sent", chat::Role::User, &asked, false, 1_000);
+    let (mut runtime, _handle) = prepared_runtime_for_test(&[sent]);
+    let item = runtime.snapshot.items[0].clone();
+    let mut drawn = vec![fingerprints(&runtime, true)];
+    for index in 0..2 {
+        let key = runtime.fold_key(&item, &crate::app::chat_ui::prompt::quote_part(index));
+        runtime.unfolded.edit().clear();
+        runtime.unfolded.edit().insert(key);
+        assert_eq!(runtime.open_quote(&item), Some(index));
+        let now = fingerprints(&runtime, true);
+        assert!(!drawn.contains(&now), "quote {index}");
+        drawn.push(now);
+    }
+}
+
 #[test]
 fn reasoning_own_end_changes_invalidate_parent_and_mounted_child_rows() {
     use iced::advanced::{Layout, layout, widget::Tree};

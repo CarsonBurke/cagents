@@ -1921,7 +1921,7 @@ impl Runtime {
             edits_unfolded: Revised::default(),
             tool_groups_expanded: false,
             composer: quotes::Composer::new(),
-            open_local_prompt: None,
+            open_local_quote: None,
             revision: 0,
             attachments: Vec::new(),
             detached_attachments: Vec::new(),
@@ -3404,6 +3404,12 @@ impl Runtime {
         self.row_unfolded_parts(item).any(|open| open == part)
             || (!requires_row_identity(&self.colliding_row_ids, &item.id)
                 && self.part_unfolded(&self.fold_key(item, part)))
+    }
+
+    /// Which of the quotes in the reader's own message `item` shows its lines.
+    pub(super) fn open_quote(&self, item: &chat::Item) -> Option<usize> {
+        let quotes = &self.prepared_prompt(item)?.quotes;
+        (0..quotes.len()).find(|index| self.row_part_unfolded(item, &prompt::quote_part(*index)))
     }
 
     pub(in crate::app) fn row_unfolded_parts<'a>(

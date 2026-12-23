@@ -181,9 +181,23 @@ pub(super) enum PreviewPolicy {
     Notice,
 }
 
+/// The part of a sent message's row that its `index`th quote is.
+pub(super) fn quote_part(index: usize) -> String {
+    format!("{QUOTE_PART}{index}")
+}
+
+const QUOTE_PART: &str = "quote-";
+
+/// Whether `part` is one [`quote_part`] names.
+pub(super) fn is_quote_part(part: &str) -> bool {
+    part.starts_with(QUOTE_PART)
+}
+
 pub(super) struct Prepared {
     pub(super) full: markdown::Text,
     preview: markdown::Text,
+    /// Its own words in full, where neither of the others has just them.
+    words: Option<markdown::Text>,
     /// Its words have more to show than the preview has.
     pub(super) long: bool,
     /// The lines it quotes, which the preview leaves to their chips.
@@ -209,15 +223,18 @@ impl Prepared {
         };
         check()?;
         let mut quotes = Vec::new();
+        let mut words = None;
         let (preview, long) = match policy {
             PreviewPolicy::User => {
-                let words;
-                (quotes, words) = quotes::parts(body);
-                preview(if quotes.is_empty() {
-                    words
+                let own;
+                (quotes, own) = quotes::parts(body);
+                if quotes.is_empty() {
+                    preview(own)
                 } else {
-                    words.trim()
-                })
+                    let (preview, long) = preview(own.trim());
+                    words = long.then(|| markdown::Text::literal(own.trim().to_owned()));
+                    (preview, long)
+                }
             }
             PreviewPolicy::Notice => {
                 let long = body.lines().take(view::NOTICE_LINES + 1).count() > view::NOTICE_LINES
@@ -249,10 +266,15 @@ impl Prepared {
         };
         preview.plain();
         preview.plain_prefixes();
+        if let Some(words) = &words {
+            words.plain();
+            words.plain_prefixes();
+        }
         check()?;
         Ok(Box::new(Self {
             full,
             preview,
+            words,
             long,
             quotes,
             #[cfg(test)]
@@ -274,6 +296,14 @@ impl Prepared {
             &self.preview
         }
     }
+    /// Its own words in full, without what it quotes.
+    pub(super) fn words(&self) -> &markdown::Text {
+        if self.quotes.is_empty() {
+            &self.full
+        } else {
+            self.words.as_ref().unwrap_or(&self.preview)
+        }
+    }
     pub(super) fn retained_bytes(&self) -> usize {
         // Exposed literal raw/plain backing, not allocator or renderer totals.
         self.full.len().saturating_mul(2)
@@ -282,6 +312,10 @@ impl Prepared {
             } else {
                 0
             }
+            + self
+                .words
+                .as_ref()
+                .map_or(0, |words| words.len().saturating_mul(2))
     }
 }
 
@@ -313,8 +347,8 @@ mod tests {
 
     const QUOTE: &str = "About src/a.rs:3, in the staged changes:\n\n```rs\nlet a = 1;\n```\n\n";
 
-    /// A sent message leaves what it quotes to its chips until it is opened,
-    /// which shows the text the agent got.
+    /// A sent message leaves what it quotes to its chips. Opened whole, as a
+    /// search opens it, it shows the text the agent got.
     #[test]
     fn a_sent_message_folds_its_quotes_and_opens_whole() {
         let never = AtomicBool::new(false);
@@ -324,6 +358,13 @@ mod tests {
         assert_eq!(prompt.quotes.len(), 1);
         assert_eq!(&*prompt.shown(false).plain(), "Why one?");
         assert_eq!(&*prompt.shown(true).plain(), asked.as_str());
+
+        assert_eq!(&*prompt.words().plain(), "Why one?");
+
+        let question = "One line of a long question.\n".repeat(20);
+        let long = Prepared::new(&format!("{QUOTE}{question}"), &never).unwrap();
+        assert!(long.long && !long.shown(false).plain().contains("let a"));
+        assert_eq!(&*long.words().plain(), question.trim());
 
         let alone = Prepared::new(QUOTE.trim_end(), &never).unwrap();
         assert!(alone.only_quotes(false) && !alone.only_quotes(true));
