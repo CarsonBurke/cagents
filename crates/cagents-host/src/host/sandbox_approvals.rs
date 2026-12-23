@@ -402,7 +402,6 @@ impl SandboxApprovals {
         })
     }
 
-    #[cfg(test)]
     pub(in crate::host) fn has_pending(&self, chat_id: TerminalId) -> bool {
         self.lock()
             .chats
