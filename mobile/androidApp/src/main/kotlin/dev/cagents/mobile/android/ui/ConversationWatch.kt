@@ -230,6 +230,8 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     fun send(mode: SendMode, done: (Boolean) -> Unit) {
         val draft = this.draft
         if (!vm.outgoing.begin(session, draft)) return done(false)
+        // It was about what goes with this message, which the person sends without it.
+        attachError = null
         val sent = { delivered: Boolean ->
             // Also once this screen has gone: the draft kept as it went is forgotten.
             if (delivered) keeper.delivered(draft)
