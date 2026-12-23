@@ -284,3 +284,108 @@ impl RepositoryRuntime {
         Ok(Task::batch([shown, self.focus_editor(card)]))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEXT: &str = "one\ntwo\nthree\nfour\nfive\n";
+
+    fn load(runtime: &mut RepositoryRuntime, card: CardId, path: &str) {
+        let identity = runtime.current_identity(card, path.into());
+        drop(runtime.update(RepositoryAction::FileLoaded {
+            identity,
+            result: Ok(LoadedFile {
+                source: path.into(),
+                content: crate::editor::FileContent::Editable {
+                    content_hash: blake3::hash(TEXT.as_bytes()),
+                    text: TEXT.into(),
+                    markdown: false,
+                },
+            }),
+        }));
+    }
+
+    fn open(runtime: &mut RepositoryRuntime, card: CardId, path: &str) {
+        drop(runtime.update(RepositoryAction::OpenFile {
+            card,
+            path: path.into(),
+        }));
+        load(runtime, card, path);
+    }
+
+    fn at(runtime: &RepositoryRuntime) -> (String, usize) {
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("a file is open");
+        };
+        (
+            runtime.selected_path().unwrap().display().to_string(),
+            document.content.cursor().position.line + 1,
+        )
+    }
+
+    fn travel(runtime: &mut RepositoryRuntime, card: CardId, travel: Travel) {
+        drop(runtime.update(RepositoryAction::Travel { card, travel }));
+    }
+
+    fn browser(card: CardId, paths: &[&str]) -> RepositoryRuntime {
+        let worktree = PathBuf::from("/repo");
+        let mut runtime = RepositoryRuntime::file_list_fixture(
+            RepositoryView {
+                project: crate::model::ProjectId::new(),
+                repository: worktree.clone(),
+                worktree,
+                selected_file: None,
+                reveal: None,
+            },
+            paths,
+        );
+        open(&mut runtime, card, paths[0]);
+        runtime
+    }
+
+    #[test]
+    fn back_and_forward_go_between_files_and_lines() {
+        let card = CardId::new();
+        let mut runtime = browser(card, &["a.rs", "b.rs"]);
+        assert!(!runtime.can_travel(Travel::Back), "nothing was left yet");
+        drop(runtime.go_to_line(card, 4, None));
+        drop(runtime.go_to_line(card, 4, Some(2)));
+        open(&mut runtime, card, "b.rs");
+        drop(runtime.go_to_line(card, 3, None));
+
+        travel(&mut runtime, card, Travel::Back);
+        assert_eq!(at(&runtime), ("b.rs".into(), 1));
+        travel(&mut runtime, card, Travel::Back);
+        load(&mut runtime, card, "a.rs");
+        assert_eq!(at(&runtime), ("a.rs".into(), 4));
+        travel(&mut runtime, card, Travel::Back);
+        assert_eq!(at(&runtime), ("a.rs".into(), 1), "line 4 was one place");
+        assert!(!runtime.can_travel(Travel::Back));
+
+        travel(&mut runtime, card, Travel::Forward);
+        assert_eq!(at(&runtime), ("a.rs".into(), 4));
+        travel(&mut runtime, card, Travel::Forward);
+        load(&mut runtime, card, "b.rs");
+        assert_eq!(at(&runtime), ("b.rs".into(), 1));
+        // A jump from here ends what was forward.
+        drop(runtime.go_to_line(card, 5, None));
+        assert!(!runtime.can_travel(Travel::Forward));
+    }
+
+    #[test]
+    fn a_file_that_is_gone_gives_way_to_the_place_before_it() {
+        let card = CardId::new();
+        let mut runtime = browser(card, &["a.rs", "gone.rs", "c.rs"]);
+        open(&mut runtime, card, "gone.rs");
+        open(&mut runtime, card, "c.rs");
+        let FileListState::Ready(files) = &mut runtime.files else {
+            panic!("the list is ready");
+        };
+        files.retain(|file| file.path != Path::new("gone.rs"));
+        travel(&mut runtime, card, Travel::Back);
+        load(&mut runtime, card, "a.rs");
+        assert_eq!(at(&runtime).0, "a.rs");
+        assert!(!runtime.can_travel(Travel::Back));
+    }
+}
