@@ -74,6 +74,8 @@ pub(super) struct State {
     disconnected_pending: HashMap<TerminalId, ActivityState>,
     cached_queue: DecisionQueue,
     pub(super) triage: Option<TriageState>,
+    /// How many waiting agents the window title last counted.
+    pub(super) titled: usize,
 }
 
 impl State {
@@ -342,50 +344,44 @@ impl DecisionQueue {
         self.entries.iter().find(|entry| entry.session == session)
     }
 
-    /// Where "Next decision" goes from `current_session`, or from the pane
-    /// `focused`: the chats it can answer in workspace order, then the other
-    /// agents that wait, then around again, skipping mirrors of the same
-    /// conversation. The only one waiting is its own next, so its remaining
-    /// requests stay reachable.
+    /// Where "Next decision" goes from the pane `focused`: the next agent
+    /// waiting in `order`, the sidebar's, whether or not that pane waits
+    /// itself, and around again. The only one waiting is its own next, so
+    /// its remaining requests stay reachable.
     pub(super) fn next_waiting(
         &self,
-        current_session: Option<TerminalId>,
+        order: &[CardId],
         focused: Option<CardId>,
     ) -> Option<Step<'_>> {
-        let steps: Vec<_> = self
+        let chats = self
             .entries
             .iter()
-            .map(Step::Chat)
-            .chain(self.asking.iter().copied().map(Step::Agent))
-            .collect();
-        next_around(&steps, |step| match step {
-            Step::Chat(entry) => Some(entry.session) == current_session,
-            Step::Agent(card) => Some(*card) == focused,
-        })
-        .find(|step| match step {
-            Step::Chat(entry) => entry.status == DecisionStatus::Pending,
-            Step::Agent(_) => true,
+            .filter(|entry| entry.status == DecisionStatus::Pending)
+            .map(Step::Chat);
+        let agents = self.asking.iter().map(Step::Agent);
+        next_in_order(order, focused, chats.chain(agents), Step::cards)
+    }
+
+    /// The failed conversation after the pane `focused` in `order`.
+    pub(super) fn next_failed(&self, order: &[CardId], focused: Option<CardId>) -> Option<CardId> {
+        next_in_order(order, focused, self.failed.iter(), |card| {
+            std::slice::from_ref(*card)
         })
         .copied()
     }
 
-    /// The failed conversation after the one in `focused`, around the list.
-    pub(super) fn next_failed_after(&self, focused: Option<CardId>) -> Option<CardId> {
-        next_around(&self.failed, |card| Some(*card) == focused)
-            .next()
-            .copied()
-    }
-
-    /// Selects the next disconnected conversation needing refresh after
-    /// `current_session`, wrapping around cleanly.
-    pub(super) fn next_needs_refresh_after(
+    /// The disconnected conversation needing refresh after the pane
+    /// `focused` in `order`.
+    pub(super) fn next_needs_refresh(
         &self,
-        current_session: Option<TerminalId>,
+        order: &[CardId],
+        focused: Option<CardId>,
     ) -> Option<&DecisionEntry> {
-        next_around(&self.entries, |entry| {
-            Some(entry.session) == current_session
-        })
-        .find(|entry| entry.status == DecisionStatus::NeedsRefresh)
+        let stale = self
+            .entries
+            .iter()
+            .filter(|entry| entry.status == DecisionStatus::NeedsRefresh);
+        next_in_order(order, focused, stale, |entry| &entry.cards)
     }
 
     pub(super) fn summary(&self) -> crate::sidebar::DecisionSummary {
@@ -397,12 +393,25 @@ impl DecisionQueue {
     }
 }
 
-/// Every one of `steps` once, starting after the current one, which comes
-/// last, or at the first where none is.
-fn next_around<T>(steps: &[T], current: impl Fn(&T) -> bool) -> impl Iterator<Item = &T> {
-    let start = steps.iter().position(current).map_or(0, |index| index + 1);
-    let (before, after) = steps.split_at(start);
-    after.iter().chain(before)
+/// The step that comes first after the pane `focused` in `order`, going
+/// around to the start and ending at `focused` itself. A step stands where
+/// the first of its panes does, or at `focused` when that is one of them.
+fn next_in_order<T>(
+    order: &[CardId],
+    focused: Option<CardId>,
+    steps: impl Iterator<Item = T>,
+    cards: impl Fn(&T) -> &[CardId],
+) -> Option<T> {
+    let front = focused.and_then(|focused| order.iter().position(|card| *card == focused));
+    steps.min_by_key(|step| {
+        let cards = cards(step);
+        let place = if focused.is_some_and(|focused| cards.contains(&focused)) {
+            front
+        } else {
+            order.iter().position(|card| cards.contains(card))
+        };
+        (place <= front, place)
+    })
 }
 
 /// Why an answer submission was refused at submission time.
@@ -459,16 +468,18 @@ pub(super) fn pending_activity_before_disconnect(
         .filter(|state| is_structured_decision_state(*state))
 }
 
-/// Human-readable live detail shown for "Next decision" in the command palette.
-pub(super) fn palette_detail(summary: crate::sidebar::DecisionSummary) -> String {
+/// Names "Next decision" in the command palette, with how many it leads to.
+pub(super) fn palette_label(summary: crate::sidebar::DecisionSummary) -> String {
     match (summary.pending, summary.needs_refresh) {
-        (0, 0) => "No pending decisions".into(),
-        (1, 0) => "1 conversation awaiting a decision".into(),
-        (n, 0) => format!("{n} conversations awaiting a decision"),
-        (0, 1) => "1 disconnected decision needs refresh".into(),
-        (0, m) => format!("{m} disconnected decisions need refresh"),
-        (n, m) => format!("{n} waiting · {m} need refresh"),
+        (0, 0) => "Next decision".into(),
+        (0, stale) => format!("Next decision ({stale} disconnected)"),
+        (pending, _) => format!("Next decision ({pending})"),
     }
+}
+
+/// Answers "Next decision" while nothing waits.
+pub(super) fn none_waiting_notice() -> TransientNotice {
+    TransientNotice::success("Nothing is waiting for you").answering_gesture()
 }
 
 /// What the command palette says beside "Next failed chat".
@@ -486,13 +497,49 @@ pub(super) enum Step<'a> {
     /// A chat whose question, approval or plan it can answer.
     Chat(&'a DecisionEntry),
     /// Another agent waiting for the user; see [`DecisionQueue::asking`].
-    Agent(CardId),
+    Agent(&'a CardId),
+}
+
+impl Step<'_> {
+    fn cards(&self) -> &[CardId] {
+        match self {
+            Self::Chat(entry) => &entry.cards,
+            Self::Agent(card) => std::slice::from_ref(card),
+        }
+    }
 }
 
 impl Cagents {
-    /// Collects open current-host chat cards in visual Attention/sidebar order
-    /// (projects → channels → worktree panes) with a deterministic fallback to
-    /// remaining open cards in `durable.cards` order.
+    /// Every pane in the order the sidebar shows them, whichever rows are
+    /// folded or filtered out: a channel's panes in its strip's order at the
+    /// channel's row, then each pane outside a channel at its own row or its
+    /// checkout's. A pane may come more than once; its first place is the
+    /// one that counts. Panes no row leads to come last.
+    fn cards_in_sidebar_order(&self) -> Vec<CardId> {
+        use crate::sidebar::SelectionRow;
+        let mut order = Vec::new();
+        for project in &self.sidebar_model.projects {
+            for row in crate::sidebar::rows_in_sidebar_order(project, &self.sidebar_state) {
+                match row {
+                    SelectionRow::Channel(id) => order.extend(
+                        self.durable
+                            .channels
+                            .iter()
+                            .filter(|channel| channel.id == id)
+                            .flat_map(|channel| &channel.cards),
+                    ),
+                    SelectionRow::Card(card) => order.push(card),
+                    SelectionRow::Project(_) | SelectionRow::Worktree(..) => {}
+                }
+            }
+        }
+        order.extend(self.durable.cards.iter().map(|card| card.id));
+        order
+    }
+
+    /// Collects open current-host chat cards by project, then channel, then
+    /// the panes outside channels, with a deterministic fallback to remaining
+    /// open cards in `durable.cards` order.
     fn ordered_open_current_host_chat_cards(&self) -> Vec<(CardId, TerminalId)> {
         self.ordered_open_current_host_cards()
             .into_iter()
@@ -503,7 +550,8 @@ impl Cagents {
             .collect()
     }
 
-    /// Every open current-host card, in the order the sidebar lists them.
+    /// Every open current-host card, project by project. Which comes next is
+    /// decided by [`Self::cards_in_sidebar_order`].
     fn ordered_open_current_host_cards(&self) -> Vec<&CardState> {
         let mut seen_cards: HashSet<CardId> = HashSet::new();
         let mut ordered: Vec<&CardState> = Vec::new();
@@ -769,15 +817,6 @@ impl Cagents {
         cards.first().copied()
     }
 
-    fn focused_chat_session(&self) -> Option<TerminalId> {
-        let focused = self.workspace.focused()?;
-        let state = self.card_state(focused)?;
-        match &state.kind {
-            CardKind::Chat(session) if state.existence.is_open() => Some(session.id),
-            _ => None,
-        }
-    }
-
     fn return_target_still_reachable(&self, origin: &ReturnTarget) -> bool {
         let card_open = self
             .card_state(origin.card)
@@ -868,8 +907,9 @@ impl Cagents {
     }
 
     /// Opens the next distinct current-host conversation awaiting a decision
-    /// in workspace order (or cycles through disconnected decisions needing
-    /// refresh when no connected decision is waiting). Preserves the original
+    /// in the sidebar's order (or cycles through disconnected decisions needing
+    /// refresh when no connected decision is waiting), or says that nothing
+    /// waits and stays where the user is. Preserves the original
     /// return target across consecutive hops and starts no unrelated providers.
     pub(super) fn open_next_decision(&mut self) -> Task<Message> {
         if !self.can_navigate_for_decision() {
@@ -881,21 +921,21 @@ impl Cagents {
             .triage
             .as_ref()
             .filter(|triage| self.workspace.focused() == Some(triage.active.card));
-        let current_session = active_triage
-            .map(|triage| triage.active.session)
-            .or_else(|| self.focused_chat_session());
-        let entry = match queue.next_waiting(current_session, self.workspace.focused()) {
-            Some(Step::Agent(card)) => {
+        let order = self.cards_in_sidebar_order();
+        let focused = self.workspace.focused();
+        let entry = match queue.next_waiting(&order, focused) {
+            Some(Step::Agent(&card)) => {
                 let focus = self.focus_attention_card(card);
                 self.sync_decision_inbox_summary();
                 return focus;
             }
             Some(Step::Chat(entry)) => Some(entry),
-            None => queue.next_needs_refresh_after(current_session),
+            None => queue.next_needs_refresh(&order, focused),
         };
         let Some(entry) = entry.cloned() else {
             self.sidebar_state.set_decisions(queue.summary());
             self.decision_inbox.cached_queue = queue;
+            self.status = Some(none_waiting_notice());
             return Task::none();
         };
 
@@ -936,14 +976,14 @@ impl Cagents {
         focus
     }
 
-    /// Opens the next conversation whose last run went wrong, in workspace
+    /// Opens the next conversation whose last run went wrong, in the sidebar's
     /// order, going around past the one in view. Opening it leaves its mark.
     pub(super) fn open_next_failed(&mut self) -> Task<Message> {
         if !self.can_navigate_for_decision() {
             return Task::none();
         }
         let queue = self.decision_queue();
-        let next = queue.next_failed_after(self.workspace.focused());
+        let next = queue.next_failed(&self.cards_in_sidebar_order(), self.workspace.focused());
         self.sidebar_state.set_decisions(queue.summary());
         self.decision_inbox.cached_queue = queue;
         next.map_or_else(Task::none, |card| self.focus_attention_card(card))
@@ -1242,8 +1282,10 @@ mod tests {
     use crate::chat::{Choice, Field, Item, ItemContent, Phase, Request, RequestKind, Snapshot};
     use crate::model::{BootId, CardKind, HostIncarnation, HostSessionId};
 
-    fn next_chat(queue: &DecisionQueue, current: Option<TerminalId>) -> Option<TerminalId> {
-        match queue.next_waiting(current, None)? {
+    /// The chat "Next decision" opens from the pane `focused`.
+    fn next_chat(app: &Cagents, focused: Option<CardId>) -> Option<TerminalId> {
+        let queue = app.decision_queue();
+        match queue.next_waiting(&app.cards_in_sidebar_order(), focused)? {
             Step::Chat(entry) => Some(entry.session),
             Step::Agent(_) => None,
         }
@@ -1500,17 +1542,31 @@ mod tests {
         assert_eq!(queue.entries[0].cards, vec![approval_card, approval_mirror]);
         assert_eq!(queue.entries[0].request_count, 2);
 
-        assert_eq!(next_chat(&queue, None), Some(approval_session));
+        for (focused, next) in [
+            (None, approval_session),
+            (Some(approval_card), question_session),
+            (Some(question_card), plan_session),
+            (Some(plan_card), approval_session),
+        ] {
+            assert_eq!(next_chat(&app, focused), Some(next));
+        }
+        // From a pane that waits for nothing, the next is the one below it,
+        // not the first of all.
+        let idle = |title: &str| {
+            app.durable
+                .cards
+                .iter()
+                .find(|card| card.title == title)
+                .unwrap()
+                .id
+        };
         assert_eq!(
-            next_chat(&queue, Some(approval_session)),
-            Some(question_session)
+            next_chat(&app, Some(idle("idle-before-3"))),
+            Some(approval_session)
         );
+        assert_eq!(next_chat(&app, Some(term_card)), Some(question_session));
         assert_eq!(
-            next_chat(&queue, Some(question_session)),
-            Some(plan_session)
-        );
-        assert_eq!(
-            next_chat(&queue, Some(plan_session)),
+            next_chat(&app, Some(idle("idle-after-0"))),
             Some(approval_session)
         );
     }
@@ -1679,20 +1735,105 @@ mod tests {
         assert_eq!(queue.asking, [terminal]);
         assert_eq!(queue.other_pending_count(session), 1);
         assert_eq!(
-            queue.next_waiting(Some(session), Some(chat)),
-            Some(Step::Agent(terminal))
+            queue.next_waiting(&app.cards_in_sidebar_order(), Some(chat)),
+            Some(Step::Agent(&terminal))
         );
-        assert_eq!(next_chat(&queue, None), Some(session));
-        assert!(matches!(
-            queue.next_waiting(None, Some(terminal)),
-            Some(Step::Chat(entry)) if entry.session == session
-        ));
+        assert_eq!(next_chat(&app, None), Some(session));
+        assert_eq!(next_chat(&app, Some(terminal)), Some(session));
 
         drop(app.focus_workspace_card(chat));
         drop(app.open_next_decision());
         assert_eq!(app.workspace.focused(), Some(terminal));
         drop(app.open_next_decision());
         assert_eq!(app.workspace.focused(), Some(chat));
+    }
+
+    /// The order the sidebar shows decides which comes next, a channel the
+    /// user moved included, not the order the panes were opened in.
+    #[test]
+    fn next_decision_follows_the_order_the_sidebar_shows() {
+        use crate::model::{ChannelId, ProjectChannel, ProjectId, RepositoryId};
+        use crate::sidebar::{SidebarChannel, SidebarProject};
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project = ProjectId::new();
+        let mut listed = SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "project".into(),
+            "/project".into(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut chats = Vec::new();
+        for ordinal in 0..3 {
+            let title = format!("opened {ordinal}");
+            let (card, _, session) = add_live_chat(&mut app, &title);
+            let id = ChannelId::new();
+            Arc::make_mut(&mut app.durable)
+                .channels
+                .push(ProjectChannel {
+                    title_source: Default::default(),
+                    id,
+                    project_id: project,
+                    title: title.clone(),
+                    ordinal,
+                    shared: false,
+                    cards: vec![card],
+                    focused: Some(card),
+                    checkout: None,
+                });
+            listed.channels.push(SidebarChannel::new(
+                id, title, false, None, false, ordinal, true, 1,
+            ));
+            publish_requests(
+                &mut app,
+                card,
+                vec![sample_request(RequestKind::Approval, "r", "Allow", "cmd")],
+            );
+            chats.push((id, card, session));
+        }
+        app.sidebar_model.projects.push(listed);
+        // The newest channel is at the top.
+        for (from, to) in [(2, 1), (1, 0), (0, 2)] {
+            assert_eq!(next_chat(&app, Some(chats[from].1)), Some(chats[to].2));
+        }
+        app.sidebar_model.projects[0].navigation_order = [1, 2, 0]
+            .map(|at: usize| crate::workspace_model::NavigationItem::Channel(chats[at].0))
+            .to_vec();
+        for (from, to) in [(1, 2), (2, 0), (0, 1)] {
+            assert_eq!(next_chat(&app, Some(chats[from].1)), Some(chats[to].2));
+        }
+    }
+
+    /// The shortcut goes to the next agent waiting, and when none does, says
+    /// so and leaves the user where they are.
+    #[test]
+    fn the_shortcut_opens_the_next_decision_or_says_nothing_waits() {
+        use crate::workspace_widget::GlobalShortcut;
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (idle, _, _) = add_live_chat(&mut app, "idle");
+        let (chat, _, _) = add_live_chat(&mut app, "asks");
+        publish_requests(
+            &mut app,
+            chat,
+            vec![sample_request(RequestKind::Approval, "r", "Allow", "cmd")],
+        );
+        drop(app.focus_workspace_card(idle));
+        drop(app.update(Message::RunCommand(GlobalShortcut::NextDecision)));
+        assert_eq!(app.workspace.focused(), Some(chat));
+        assert_eq!(app.decision_inbox.titled, 1, "the window title counts it");
+        assert!(app.notices.is_empty());
+
+        publish_requests(&mut app, chat, Vec::new());
+        drop(app.focus_workspace_card(idle));
+        drop(app.update(Message::RunCommand(GlobalShortcut::NextDecision)));
+        assert_eq!(app.workspace.focused(), Some(idle));
+        assert_eq!(app.decision_inbox.titled, 0);
+        assert!(
+            app.notices
+                .recent()
+                .any(|logged| logged.notice.message == "Nothing is waiting for you")
+        );
     }
 
     #[test]
@@ -2072,14 +2213,14 @@ mod tests {
             ))),
         );
         assert_eq!(
-            palette_detail(app.sidebar_state.decisions()),
-            "2 conversations awaiting a decision"
+            palette_label(app.sidebar_state.decisions()),
+            "Next decision (2)"
         );
         publish_requests(&mut app, second_card, Vec::new());
         app.refresh_palette();
         assert_eq!(
-            palette_detail(app.sidebar_state.decisions()),
-            "1 conversation awaiting a decision"
+            palette_label(app.sidebar_state.decisions()),
+            "Next decision (1)"
         );
         drop(app.update(Message::Palette(super::super::palette_ui::Action::Submit)));
         assert_eq!(app.workspace.focused(), Some(first_card));

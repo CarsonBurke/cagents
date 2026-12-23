@@ -988,6 +988,9 @@ impl Cagents {
     /// The header bar shows only what is being shown, because the application
     /// name is already the window's identity everywhere the header is visible;
     /// the window title appends it, because a task switcher shows nothing else.
+    /// The window title leads with how many agents wait for the user, so a
+    /// window behind others still says it. The header bar leaves that out:
+    /// the sidebar beside it says it already.
     /// `header_title` doubles as the record of what was last applied, so an
     /// unchanged title costs one string comparison and no allocation.
     pub(super) fn sync_window_title(&mut self) -> Task<Message> {
@@ -1005,23 +1008,34 @@ impl Cagents {
                 showing
             };
             if self.core.window.header_title == showing {
-                return Task::none();
+                return self.sync_waiting_in_title().unwrap_or_else(Task::none);
             }
             showing.to_owned()
         };
-        let mut window_title = if header == APPLICATION_NAME {
-            header.clone()
-        } else {
-            format!("{header}{WINDOW_TITLE_SEPARATOR}{APPLICATION_NAME}")
-        };
-        if let Some(device) = crate::device::selected() {
-            window_title = format!("{} · {}", device.name, window_title);
-        }
         self.set_header_title(header);
-        match self.core.main_window_id() {
-            Some(id) => self.set_window_title(window_title, id),
-            None => Task::none(),
-        }
+        self.apply_window_title()
+    }
+
+    /// Follows the number of agents waiting, which changes between
+    /// projections, in the window title.
+    pub(super) fn sync_waiting_in_title(&mut self) -> Option<Task<Message>> {
+        let current = self.decision_inbox.titled == self.sidebar_state.decisions().pending;
+        (!current && !self.core.window.header_title.is_empty()).then(|| self.apply_window_title())
+    }
+
+    fn apply_window_title(&mut self) -> Task<Message> {
+        let waiting = self.sidebar_state.decisions().pending;
+        self.decision_inbox.titled = waiting;
+        let Some(window) = self.core.main_window_id() else {
+            return Task::none();
+        };
+        let device = crate::device::selected();
+        let title = window_title(
+            &self.core.window.header_title,
+            device.as_ref().map(|device| device.name.as_str()),
+            waiting,
+        );
+        self.set_window_title(title, window)
     }
 
     pub(super) fn finish_initial_hydration(
@@ -1783,6 +1797,39 @@ const SYSTEM_BROWSER_RETRY: &str = "Open in system browser";
 
 /// The label of a failed pane's Retry: a browser pane without the embedded
 /// browser opens the page in the system browser instead.
+/// The window's name outside the application: how many agents wait for the
+/// user, the device shown when it is not this one, what the window shows, and
+/// the application.
+fn window_title(header: &str, device: Option<&str>, waiting: usize) -> String {
+    let mut title = String::new();
+    if waiting > 0 {
+        title.push_str(&format!("({waiting}) "));
+    }
+    if let Some(device) = device {
+        title.push_str(&format!("{device} · "));
+    }
+    title.push_str(header);
+    if header != APPLICATION_NAME {
+        title.push_str(WINDOW_TITLE_SEPARATOR);
+        title.push_str(APPLICATION_NAME);
+    }
+    title
+}
+
+#[cfg(test)]
+#[test]
+fn the_window_title_leads_with_how_many_agents_wait() {
+    assert_eq!(window_title(APPLICATION_NAME, None, 0), APPLICATION_NAME);
+    assert_eq!(
+        window_title("Fix login", None, 0),
+        format!("Fix login{WINDOW_TITLE_SEPARATOR}{APPLICATION_NAME}")
+    );
+    assert_eq!(
+        window_title("Fix login", Some("Laptop"), 2),
+        format!("(2) Laptop · Fix login{WINDOW_TITLE_SEPARATOR}{APPLICATION_NAME}")
+    );
+}
+
 pub(super) fn retry_label(browser: bool) -> &'static str {
     if cfg!(not(target_os = "linux")) && browser {
         SYSTEM_BROWSER_RETRY

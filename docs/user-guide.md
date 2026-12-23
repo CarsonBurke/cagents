@@ -110,6 +110,7 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` |
 | New project | `Ctrl+Shift+O` |
 | Show projects needing attention / all projects | `Alt+A` |
+| Next decision: open the next chat or terminal waiting for you | `Alt+Shift+A` |
 | Show or hide checkouts in the sidebar (with the `sidebar_checkouts` experiment on) | Unbound |
 | Toggle Projects / inspector | `Ctrl+Shift+B` / `Alt+I` |
 | Show or hide every pane's inspector | `Alt+Shift+I`, or the inspectors button at the top right |
@@ -2021,9 +2022,13 @@ it, and provider session storage remains the source for resumed history.
   choose **Mark as done** in the row's menu.
 - **Next decision**, above the list, opens the next agent waiting for you, in a
   chat or a terminal; the red button beside it opens the next chat that failed.
-  Both are in the command palette too. While the pointer is over the list they
+  Both are in the command palette too, and `Alt+Shift+A` is **Next decision**
+  from anywhere. Each goes down the sidebar from the pane you are in, folded
+  projects included, and around again. While the pointer is over the list they
   hold still, so no row moves as you press it, and the bell counts what arrived
   meanwhile.
+- The window's title starts with how many agents wait for you, as in **(2) Fix
+  login**, so a task switcher or window list shows it too.
 - **Show projects needing attention** also lists agents at work, folded under
   **Working** at the end of the list until you open it.
 - Attention is tracked per pane: activating a pane reads only that pane, not

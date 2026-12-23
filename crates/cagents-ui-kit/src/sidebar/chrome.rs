@@ -940,6 +940,39 @@ pub(super) fn cards_in_display_order<'a>(
     cards
 }
 
+/// The channels of `project` and its open panes outside every channel, in the
+/// order the list would show them with nothing folded, filtered or searched.
+/// A pane without a row of its own stands where its checkout's row does.
+pub fn rows_in_sidebar_order(project: &SidebarProject, state: &SidebarState) -> Vec<SelectionRow> {
+    let nav = &state.nav;
+    let mut rows: Vec<_> = channels_in_display_order(&project.channels)
+        .into_iter()
+        .map(|channel| SelectionRow::Channel(channel.id))
+        .chain(
+            cards_in_display_order(project, nav.worktree_sort, &project.panes)
+                .into_iter()
+                .map(|card| SelectionRow::Card(card.id)),
+        )
+        .collect();
+    apply_partial_navigation_order(&mut rows, &project.navigation_order, |row| {
+        navigation_item(project, *row)
+    });
+    if nav.filter == SidebarFilter::All
+        && nav.worktree_display(project.id) == crate::settings::SidebarWorktrees::Grouped
+    {
+        // The other checkouts are together at the end.
+        let primary = primary_worktree_id(project);
+        let grouped: std::collections::HashSet<_> = project
+            .panes
+            .iter()
+            .filter(|card| card.worktree.is_some() && card.worktree != primary)
+            .map(|card| SelectionRow::Card(card.id))
+            .collect();
+        rows.sort_by_key(|row| grouped.contains(row));
+    }
+    rows
+}
+
 /// Which rows the list showed, and where, when the pointer came over it.
 ///
 /// Agents start, finish and come to need the user all the time, and each
