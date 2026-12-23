@@ -2504,10 +2504,20 @@ mod tests {
                 "next decision".into(),
             ))),
         );
-        assert_eq!(app.decision_queue().stop_count(), 2);
+        let offered = |app: &Cagents, label: &str| {
+            app.palette_entries()
+                .iter()
+                .any(|(offered, ..)| offered == label)
+        };
+        assert!(offered(&app, "Next agent to look at (2)"));
+        // The second goes from waiting to finished, then is read.
         publish_requests(&mut app, second_card, Vec::new());
         app.refresh_palette();
-        assert_eq!(app.decision_queue().stop_count(), 1);
+        assert_eq!(app.decision_queue().unread, [second_card]);
+        assert!(offered(&app, "Next agent to look at (2)"));
+        drop(app.mark_cards_read(vec![second_card]));
+        app.refresh_palette();
+        assert!(offered(&app, "Next agent to look at (1)"));
         drop(app.update(Message::Palette(super::super::palette_ui::Action::Submit)));
         assert_eq!(app.workspace.focused(), Some(first_card));
         assert!(app.decision_inbox.triage.is_some());
