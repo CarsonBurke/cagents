@@ -30,6 +30,14 @@ pub(super) struct Departure {
     pub(super) follow: bool,
 }
 
+/// The worktree strip this window shows and the pane it is on, read before
+/// whatever may move the strip's panes into a channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ShownStrip {
+    root: PathBuf,
+    card: CardId,
+}
+
 /// The move the notice under [`NoticeKey::PaneMoved`] reports.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Reported {
@@ -178,6 +186,108 @@ impl Cagents {
             TransientNotice::success(Raised::Asked, text).with_key(NoticeKey::PaneMoved),
         );
         task
+    }
+
+    /// Whether `edit` moves the pane this window is on out of the worktree
+    /// strip it shows and into a channel.
+    pub(super) fn moves_out_of_shown_strip(&self, edit: &ModelEdit) -> bool {
+        matches!(
+            edit,
+            ModelEdit::ChangeView {
+                scope: Scope::Worktree { .. },
+                change: Change::Transfer {
+                    id,
+                    destination: Scope::Channel(_),
+                    ..
+                },
+                ..
+            } if self.durable.active_channel.is_none()
+                && self.workspace.focused() == Some(*id)
+        )
+    }
+
+    /// The strip on screen and the pane it is on, for
+    /// [`Self::follow_strip`] once the strip's panes may have moved. A strip
+    /// whose pane moved while the window couldn't follow is returned again
+    /// for as long as the window shows nothing else.
+    pub(super) fn strip_on_screen(&mut self) -> Option<ShownStrip> {
+        let waiting = self.channel_ui.strip_left.take();
+        if self.durable.active_channel.is_some()
+            || self.slots_shown()
+            || self.history_workspace().is_some()
+        {
+            return None;
+        }
+        let root = self.active_workspace.clone()?;
+        let focused = self.workspace.focused();
+        if let Some(waiting) = waiting
+            && waiting.root == root
+            && focused.is_none_or(|card| card == waiting.card)
+        {
+            return Some(waiting);
+        }
+        // Settings and its like stay in the strip, and a pane the person is
+        // moving goes without the window.
+        let card = focused.filter(|&card| {
+            self.card_state(card)
+                .is_some_and(|state| !state.kind.is_utility())
+                && !self.pane_transfer_pending(card)
+                && channels_holding(&self.durable.channels, card)
+                    .next()
+                    .is_none()
+        })?;
+        Some(ShownStrip { root, card })
+    }
+
+    /// Shows the channel that took the pane this window was on, with that
+    /// pane still focused: the strip it was in is left empty. A window that
+    /// showed anything else has no `strip` and stays as it is.
+    pub(super) fn follow_strip(&mut self, strip: Option<ShownStrip>) -> Task<Message> {
+        let Some(strip) = strip.filter(|strip| {
+            self.durable.active_channel.is_none()
+                && self.active_workspace.as_ref() == Some(&strip.root)
+        }) else {
+            return Task::none();
+        };
+        let card = strip.card;
+        let Some(channel) = channels_holding(&self.durable.channels, card)
+            .next()
+            .map(|channel| channel.id)
+        else {
+            // The strip can lose the pane before its channel shows it: a
+            // channel new to this window fills once the registry has settled
+            // its view.
+            if self.workspace.focused() != Some(card)
+                && self
+                    .card_state(card)
+                    .is_some_and(|state| state.existence.is_open())
+            {
+                self.channel_ui.strip_left = Some(strip);
+            }
+            return Task::none();
+        };
+        if !self.may_follow() || self.channel_directory(channel).is_none() {
+            self.channel_ui.strip_left = Some(strip);
+            return Task::none();
+        }
+        let destination = Arc::make_mut(&mut self.durable)
+            .channels
+            .iter_mut()
+            .find(|candidate| candidate.id == channel)
+            .expect("found above");
+        destination.focused = Some(card);
+        let moved = destination.cards.clone();
+        // Leaving a strip discards the unused chats it opened with, but these
+        // left it before the window did.
+        self.sparing_default_chats(&moved, |app| app.reveal_channel_card(channel, card))
+    }
+
+    /// Moves strip panes into their channels as [`Self::adopt_strip_cards`]
+    /// does, and goes with them when this window was showing their strip.
+    pub(super) fn adopt_strip_cards_and_follow(&mut self) -> Task<Message> {
+        let strip = self.strip_on_screen();
+        self.adopt_strip_cards();
+        self.follow_strip(strip)
     }
 
     fn reveal_channel_card(&mut self, channel: ChannelId, card: CardId) -> Task<Message> {

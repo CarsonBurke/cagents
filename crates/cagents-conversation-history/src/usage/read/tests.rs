@@ -436,3 +436,34 @@ fn a_response_made_later_than_asked_for_is_left_for_the_next_read() {
     assert_eq!(second.used.len(), 1);
     assert_eq!(second.used[0].tokens.output, 6);
 }
+
+#[test]
+fn a_claude_turn_counts_what_answered_its_prompt() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("chat.jsonl");
+    let asked = |uuid: &str| json!({"type":"user","uuid":uuid,"message":{"content":"Go on"}});
+    let mut helper = claude("helper", 4, 1_000);
+    helper["isSidechain"] = json!(true);
+    // A record can name the prompt without being it.
+    let mut child = claude("before", 1, 500);
+    child["parentUuid"] = json!("second");
+    write(
+        &path,
+        &[
+            asked("first"),
+            child,
+            asked("second"),
+            claude("m1", 2, 7),
+            claude("m1", 2, 20),
+            claude("m2", 3, 5),
+            helper,
+        ],
+    );
+    let turn = |prompt| claude_turn(&path, prompt, &AtomicBool::new(false));
+    let used = turn("second").unwrap();
+    assert_eq!((used.input_tokens, used.output_tokens), (20, 25));
+    assert_eq!(used.context_tokens, 2_310);
+    assert_eq!(turn("third"), None);
+    write(&path, &[asked("third")]);
+    assert_eq!(turn("third"), None, "nothing answered it");
+}
