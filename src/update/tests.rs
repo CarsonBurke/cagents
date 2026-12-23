@@ -87,17 +87,17 @@ fn a_drain_names_each_conversation_as_its_turn_finishes() {
     let two = named(&[(lead, "lead"), (build, "build")]);
     assert_eq!(
         idle_wait_progress(Some(&all), &two).unwrap(),
-        "review finished.\n2 conversations still finishing: lead, build.\n"
+        "review finished.\n2 chats still finishing: lead, build.\n"
     );
     let one = named(&[(lead, "lead")]);
     assert_eq!(
         idle_wait_progress(Some(&two), &one).unwrap(),
-        "build finished.\n1 conversation still finishing: lead.\n"
+        "build finished.\n1 chat still finishing: lead.\n"
     );
     let joined = named(&[(lead, "lead"), (review, "review")]);
     assert_eq!(
         idle_wait_progress(Some(&one), &joined).unwrap(),
-        "Also waiting for:\n  review\n2 conversations still finishing: lead, review.\n"
+        "Also waiting for:\n  review\n2 chats still finishing: lead, review.\n"
     );
     assert_eq!(
         idle_wait_progress(Some(&one), &[]).unwrap(),
@@ -126,7 +126,7 @@ fn a_drain_says_a_terminal_waits_for_its_input_rather_than_a_turn() {
     );
     assert_eq!(
         idle_wait_progress(Some(&both), std::slice::from_ref(&lead)).unwrap(),
-        "zsh's program has read its input.\n1 conversation still finishing: lead.\n"
+        "zsh's program has read its input.\n1 chat still finishing: lead.\n"
     );
 }
 
@@ -2946,7 +2946,7 @@ fn first_terminal_failure_preserves_the_exact_stop_report() {
         recorded_by: None,
     };
     let report = concat!(
-        "\nThe terminal service accepted the stop.\n",
+        "\nThe background service accepted the stop.\n",
         "Ended or stopped:\n",
         "  build · alpha: screen and directory kept; press Restart in the pane\n",
         "  review · beta: press Resume in the pane\n",
@@ -3155,7 +3155,7 @@ fn terminal_driver_waits_for_worker_recovery_before_returning_failure() {
             assert_eq!(self.pauses, 1, "the settled failure must return promptly");
             self.recovery_finished = true;
             self.job.message.push_str(
-                "\nThe terminal service could not restart. Run `cagents daemon start` to recover your saved panes.",
+                "\nThe background service could not restart. Run `cagents daemon start` to recover your saved panes.",
             );
         }
     }
@@ -3187,7 +3187,7 @@ fn terminal_driver_waits_for_worker_recovery_before_returning_failure() {
     assert_eq!(terminal.pauses, 1);
     assert_eq!(terminal.worker_checks, 2);
     assert!(
-        error.contains("The terminal service could not restart"),
+        error.contains("The background service could not restart"),
         "{error}"
     );
     assert!(

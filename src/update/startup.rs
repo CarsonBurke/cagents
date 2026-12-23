@@ -136,7 +136,7 @@ impl Snapshot {
             Some(UpdatePhase::Downloading) => "Downloading the update",
             Some(UpdatePhase::Verifying) => "Verifying the update",
             Some(UpdatePhase::AwaitingConfirmation) => "The update needs your approval",
-            Some(UpdatePhase::WaitingForIdle) => "Waiting for conversations to finish",
+            Some(UpdatePhase::WaitingForIdle) => "Waiting for chats to finish",
             Some(UpdatePhase::ClosingWindows) => "Saving and closing your windows",
             Some(UpdatePhase::Installing) => "Installing cagents",
             Some(UpdatePhase::Complete) => "Finishing the update",
@@ -158,7 +158,7 @@ impl Snapshot {
                 Some(job) if job.phase == UpdatePhase::Failed && job.refused =>
                     "Something held the update back, so nothing was installed. Open cagents to see what, then update again.".into(),
                 Some(job) if job.phase == UpdatePhase::Failed && job.daemon_timeout =>
-                    "The daemon did not finish starting. Open cagents to review recovery, or check diagnostics before trying again.".into(),
+                    "The background service did not finish starting. Open cagents to review recovery, or check diagnostics before trying again.".into(),
                 Some(job) if !job.phase.is_terminal() =>
                     "The update lease is no longer held. Its last recorded phase is not proof that the update completed. You can safely try opening cagents through the normal startup checks.".into(),
                 _ => "You can try opening cagents through its normal startup checks. This does not restart the updater or discard saved work.".into(),
@@ -175,7 +175,7 @@ impl Snapshot {
         }
         if job.waiting > 0 {
             return format!(
-                "{} conversation{} still need{} to become idle. You can keep working in an existing window; no conversation will be interrupted from here.",
+                "{} chat{} still need{} to finish. You can keep working in an existing window; no chat will be interrupted from here.",
                 job.waiting,
                 if job.waiting == 1 { "" } else { "s" },
                 if job.waiting == 1 { "s" } else { "" }
@@ -185,7 +185,7 @@ impl Snapshot {
             UpdatePhase::AwaitingConfirmation => "Open an existing window to review the update and approve its current impact. This window cannot approve changes on your behalf.".into(),
             UpdatePhase::ClosingWindows => "The update is waiting for windows to save and close. Drafts and their existing save guards remain in place.".into(),
             UpdatePhase::Installing => "Keep this window open. It follows the update and opens your requested workspace once the same operation has completed.".into(),
-            _ => "Progress updates automatically. No additional updater or daemon will be started while the installation is locked.".into(),
+            _ => "Progress updates automatically. No other updater or background service will be started while the installation is locked.".into(),
         }
     }
     pub fn technical_summary(&self) -> String {

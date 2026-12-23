@@ -1048,7 +1048,7 @@ fn live_session_confirmation_is_modal_and_cancel_never_starts_an_update() {
 #[test]
 fn terminal_confirmation_failure_keeps_the_command_in_the_notice_summary() {
     let command = "Stopping live work needs confirmation in a terminal. Run `cagents daemon upgrade --version 9.8.7` from a system terminal outside cagents.";
-    let details = "The running terminal service (old) cannot hand these over.\nUpdating stops them:\n\n  build · Release Details: rollout · alpha\n      shell running `cargo test`\n";
+    let details = "The running background service (old) cannot hand these over.\nUpdating stops them:\n\n  build · Release Details: rollout · alpha\n      shell running `cargo test`\n";
     let failure = startup_gate::update_failure(&format!("{command} Details: {details}"));
     assert_eq!(failure.summary, command.trim_end_matches('.'));
     assert_eq!(failure.notice.message, command);
@@ -1248,7 +1248,7 @@ fn paired_terminal_input_offers_no_interruption_choice() {
         "{details}"
     );
     assert!(
-        details.contains("Input sent to this conversation's terminal"),
+        details.contains("Input sent to this chat's terminal"),
         "{details}"
     );
 }
@@ -1270,7 +1270,7 @@ fn paired_terminal_input_keeps_the_active_turn_visible() {
         "{details}"
     );
     assert!(
-        details.contains("Input sent to this conversation's terminal"),
+        details.contains("Input sent to this chat's terminal"),
         "{details}"
     );
 }
@@ -1347,7 +1347,7 @@ fn a_wait_for_terminal_input_says_so_and_offers_only_cancelling() {
     };
     assert_eq!(
         wait.label(),
-        "1 conversation still finishing and 1 terminal still delivering input"
+        "1 chat still finishing and 1 terminal still delivering input"
     );
     assert_eq!(
         waiting_summary(2, 1),
@@ -1399,12 +1399,9 @@ fn a_confirmed_idle_wait_stays_visible_and_offers_a_way_out() {
     assert!(!other.modal_is_open());
     assert_eq!(
         other.idle_wait().unwrap().label(),
-        "2 conversations still finishing"
+        "2 chats still finishing"
     );
-    assert_eq!(
-        app.idle_wait().unwrap().label(),
-        "2 conversations still finishing"
-    );
+    assert_eq!(app.idle_wait().unwrap().label(), "2 chats still finishing");
     let ids = custom_widget_ids(&mut app.view());
     assert_eq!(
         ids.iter()
@@ -1435,7 +1432,7 @@ fn a_confirmed_idle_wait_stays_visible_and_offers_a_way_out() {
     poll(&mut app, &job);
     assert!(app.update_popup_is_open());
     let wait = app.idle_wait().unwrap();
-    assert_eq!(wait.label(), "1 conversation still finishing");
+    assert_eq!(wait.label(), "1 chat still finishing");
     assert_eq!(
         wait.remaining()
             .into_iter()
@@ -1688,9 +1685,10 @@ fn the_preview_counts_what_blocks_it_and_copies_as_one_text() {
     daemon.sessions[1].disposition = Disposition::WaitsForIdle;
     let details = preview_details(&confirmation.preview);
     assert!(details.starts_with("Update to 9.8.7\n"));
-    assert!(details.contains(
-        "Shell · project — Continues\nThe conversation and its running work stay alive.\n"
-    ));
+    assert!(
+        details
+            .contains("Shell · project — Continues\nThe chat and its running work stay alive.\n")
+    );
     assert!(details.ends_with("Wait for starting sessions to finish opening.\n"));
 }
 
@@ -1725,7 +1723,7 @@ fn copied_review_keeps_diagnostics_out_and_preserves_recovery_actions() {
         STOPPED_WITH_UNSETTLED_WORK.into();
     let details = preview_details(&confirmation.preview);
     assert!(
-        details.contains("Close this conversation before updating."),
+        details.contains("Close this chat before updating."),
         "{details}"
     );
 }

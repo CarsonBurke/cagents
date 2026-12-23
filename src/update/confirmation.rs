@@ -735,7 +735,7 @@ impl Approval {
             ),
             Self::Granted => (
                 UpdatePhase::WaitingForIdle,
-                "Waiting for the confirmed conversations to become idle",
+                "Waiting for the confirmed chats to finish",
             ),
         }
     }
@@ -834,7 +834,7 @@ impl Lifetime {
 fn finishing_message(preview: &impact::Preview) -> String {
     preview
         .finishing_summary()
-        .unwrap_or_else(|| "Waiting for the confirmed conversations to become idle".into())
+        .unwrap_or_else(|| "Waiting for the confirmed chats to finish".into())
 }
 
 /// Why a confirmed update was not installed when its turns kept running past
@@ -842,7 +842,7 @@ fn finishing_message(preview: &impact::Preview) -> String {
 fn drain_expired(preview: &impact::Preview, limit: Duration, held: bool) -> UpdateError {
     let finishing = preview
         .finishing_summary()
-        .unwrap_or_else(|| "conversations still finishing their work".into());
+        .unwrap_or_else(|| "chats still finishing their work".into());
     let minutes = limit.as_secs() / 60;
     let waited = if minutes.is_multiple_of(60) {
         let hours = minutes / 60;

@@ -2,7 +2,7 @@
   "id": "fixture-update-review",
   "version": "9.8.7",
   "phase": "WaitingForIdle",
-  "message": "Waiting for the confirmed conversations to become idle",
+  "message": "Waiting for the confirmed chats to finish",
   "log_path": "/fixture/update.log",
   "confirmation": {
     "nonce": "fixture-review-nonce",

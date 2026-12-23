@@ -193,7 +193,10 @@ impl Change for ControlClient {
         match self.device_operation(Operation::Repository(request)) {
             Ok(Reply::Repository(reply)) => serde_json::from_str(&reply)
                 .map_err(|error| unsure(what, &format!("its answer can't be read: {error}"))),
-            Ok(_) => Err(unsure(what, "its daemon answered something else")),
+            Ok(_) => Err(unsure(
+                what,
+                "its background service answered something else",
+            )),
             Err(error @ (ControlError::NotSent(_) | ControlError::Remote { .. })) => {
                 Err(work::not_done(error))
             }
@@ -842,7 +845,10 @@ impl<R: Repository + Change> Steps<'_, R> {
         };
         let answer = self.reader.repository.change(create, OPENED)?;
         let RepositoryReply::PullRequestCreated(outcome) = answer else {
-            return Err(unsure(OPENED, "its daemon answered something else"));
+            return Err(unsure(
+                OPENED,
+                "its background service answered something else",
+            ));
         };
         // gh never ran.
         match outcome.map_err(refused)? {

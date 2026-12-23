@@ -96,7 +96,7 @@ fn real_worker_lock_and_unchanged_status_distinguish_active_from_orphan_without_
     let lock = super::super::acquire_lock(&state).unwrap();
     let active = observe_installation(&executable, LockState::Held);
     assert_eq!(active.helper_lock, LockState::Held);
-    assert_eq!(active.heading(), "Waiting for conversations to finish");
+    assert_eq!(active.heading(), "Waiting for chats to finish");
     assert!(!active.can_open());
     assert!(
         matches!(

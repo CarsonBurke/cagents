@@ -138,7 +138,7 @@ fn real_narrow_and_roomy_buttons_keep_details_progress_and_close_reachable() {
             assert!(
                 labels
                     .iter()
-                    .any(|label| label.contains("Waiting for conversations to finish"))
+                    .any(|label| label.contains("Waiting for chats to finish"))
             );
         }
         let (_, mut messages) = rendered(&state, width, height, Some("Technical details"));
