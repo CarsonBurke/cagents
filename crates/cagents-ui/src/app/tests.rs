@@ -3924,30 +3924,6 @@ fn the_notice_log_collapses_repeats_and_bounds_itself() {
 }
 
 #[test]
-fn empty_workspace_exposes_provider_status_on_real_account_controls() {
-    let app = context_inspector_test_app(false);
-    let nodes = accessible_nodes(
-        &mut app.view(),
-        &headless_renderer(),
-        iced::Size::new(1200.0, 800.0),
-    );
-    for provider in crate::account::Account::REPORTED {
-        let expected = format!(
-            "{} · {} · Manage accounts",
-            provider.label(),
-            app.account_ui.provider_status(provider)
-        );
-        assert!(
-            nodes.iter().any(|node| {
-                node.node().role() == iced_accessibility::accesskit::Role::Button
-                    && node.node().label() == Some(expected.as_str())
-            }),
-            "provider identity and status must remain accessible: {expected}"
-        );
-    }
-}
-
-#[test]
 fn modal_controls_remain_available_to_assistive_technology() {
     let mut element = dialog_ui::overlay(
         dialog_ui::surface(
@@ -14634,6 +14610,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         device_update_ui: device_update_ui::State::default(),
         device_github: device_github::State::default(),
         phone_ui: phone_ui::State::default(),
+        start_ui: start_ui::State::default(),
         account_ui: account_ui::Accounts::default(),
         sign_ins: account_ui::SignIns::default(),
         automation_ui: crate::automation_ui::State::default(),

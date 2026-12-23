@@ -151,6 +151,7 @@ pub(super) struct SidebarProjectsProps {
     modal_open: bool,
     drawn_followed_card: Option<CardId>,
     device: Option<String>,
+    beside_start_page: bool,
     nav: FastEq<NavigationListState>,
     unavailable_projects: FastEq<Vec<UnavailableProject>>,
     project_ranks: FastEq<HashMap<PathBuf, usize>>,
@@ -170,6 +171,7 @@ impl SidebarProjectsProps {
             modal_open,
             drawn_followed_card: state.drawn_followed_card(),
             device: model.device.clone(),
+            beside_start_page: model.beside_start_page,
             nav: FastEq(state.nav.clone()),
             unavailable_projects: FastEq(model.unavailable_projects.clone()),
             project_ranks: FastEq(model.project_ranks.clone()),
@@ -1008,13 +1010,13 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
                     } else {
                         // Nothing needs the user, though agents are still at work.
                         widget::column::with_children(vec![
-                            empty(nav, compact, modal_open),
+                            empty(nav, compact, modal_open, props.beside_start_page),
                             in_progress,
                         ])
                         .into()
                     }
                 }
-                None => empty(nav, compact, modal_open),
+                None => empty(nav, compact, modal_open, props.beside_start_page),
             },
             nav.filter,
             sticky_viewport,
@@ -1240,10 +1242,13 @@ pub(super) fn error<'a>(
     .into()
 }
 
+const NO_PROJECTS: &str = "Your project folders appear here.";
+
 pub(super) fn empty(
     nav: &NavigationListState,
     compact: bool,
     modal_open: bool,
+    beside_start_page: bool,
 ) -> Element<'static, SidebarAction> {
     let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
     let (icon_name, title, detail, action_label, action) = if searching {
@@ -1258,8 +1263,8 @@ pub(super) fn empty(
         match nav.filter {
             SidebarFilter::All => (
                 Icon::OpenFolder,
-                "No projects",
-                "Open a folder to add a project.",
+                NO_PROJECTS,
+                "",
                 "Open folder",
                 SidebarAction::OpenRepositoryPicker,
             ),
@@ -1272,21 +1277,37 @@ pub(super) fn empty(
             ),
         }
     };
+    let first_folder = !searching && nav.filter == SidebarFilter::All;
+    if first_folder && beside_start_page {
+        // The start page has the button that opens a folder.
+        return if compact {
+            cosmic::iced::widget::Space::new().into()
+        } else {
+            no_projects(None)
+        };
+    }
     if compact {
         return icon_action(
             icon_name,
-            format!("{title}. {detail} {action_label}"),
+            if first_folder {
+                action_label.to_owned()
+            } else {
+                format!("{title}. {detail} {action_label}")
+            },
             gated(action, modal_open),
             stable_id("empty.action"),
         );
     }
-    let action_icon = if searching {
-        Icon::Clear
-    } else if nav.filter == SidebarFilter::All {
-        Icon::OpenFolder
-    } else {
-        Icon::Tree
-    };
+    if first_folder {
+        return no_projects(Some(
+            crate::ui_controls::button::secondary(action_label)
+                .icon(icon_name)
+                .width(Length::Fill)
+                .on_press_maybe(gated(action, modal_open))
+                .id(stable_id("empty.action")),
+        ));
+    }
+    let action_icon = if searching { Icon::Clear } else { Icon::Tree };
     let action_button =
         crate::ui_controls::icon_button(action_icon, format!("{action_label} · {detail}"))
             .on_press_maybe(gated(action, modal_open))
@@ -1302,6 +1323,23 @@ pub(super) fn empty(
     .padding(space::M)
     .width(Length::Fill)
     .into()
+}
+
+/// What the list says before there is a project, and the button that opens
+/// one where nothing beside the list has it.
+fn no_projects(
+    open: Option<crate::ui_controls::button::Button<'static, SidebarAction>>,
+) -> Element<'static, SidebarAction> {
+    let mut content = vec![
+        design::caption(NO_PROJECTS)
+            .class(theme::Text::Custom(design::muted_text))
+            .into(),
+    ];
+    content.extend(open.map(Into::into));
+    widget::container(widget::column::with_children(content).spacing(space::S))
+        .padding(space::M)
+        .width(Length::Fill)
+        .into()
 }
 
 /// Which of the two grids a navigation row sits on.

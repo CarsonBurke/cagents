@@ -564,6 +564,7 @@ fn an_explicit_login_can_finish_while_unrelated_initial_probes_wait() {
 fn provider_status_does_not_treat_retained_signed_out_identity_as_available() {
     for provider in [Provider::Claude, Provider::Codex] {
         let mut state = State::new(None, None, None);
+        state.now_ms = NOW;
         state.installed.insert(provider, true);
         let system = Account::system(provider).id();
         let account = state.account_mut(&system).unwrap();
@@ -573,7 +574,7 @@ fn provider_status_does_not_treat_retained_signed_out_identity_as_available() {
         });
         account.usage_for_test().snapshot =
             Some(UsageSnapshot::state(UsageStatus::NeedsLogin, "", NOW));
-        assert_eq!(state.provider_status(provider), "Sign in again");
+        assert_eq!(state.provider_status(provider), "Signed out");
         assert_eq!(
             state
                 .account(&system)
@@ -591,10 +592,10 @@ fn provider_status_does_not_treat_retained_signed_out_identity_as_available() {
         let account = state.account_mut(&managed).unwrap();
         account.usage_for_test().identity = Some(Identity::default());
         account.usage_for_test().snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "", NOW));
-        assert_eq!(state.provider_status(provider), "Account available");
+        assert_eq!(state.provider_status(provider), "Ready");
 
         state.installed.insert(provider, false);
-        assert_eq!(state.provider_status(provider), "CLI not found on PATH");
+        assert_eq!(state.provider_status(provider), "Not installed");
     }
 }
 

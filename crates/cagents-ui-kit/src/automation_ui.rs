@@ -37,6 +37,8 @@ pub use formatting::{
 };
 use rows::{Derived, Tracked};
 
+/// Why an automation can't be added while no project is open.
+const NEEDS_PROJECT: &str = "Open a project folder first";
 const PAGE: usize = 50;
 /// How many of an automation's newest lifecycle receipts are read to find
 /// why it was paused: enough to reach past the edits made since.
@@ -4098,11 +4100,16 @@ impl State {
                     if !removed_builtins.is_empty() && !self.rows.is_empty() {
                         listing.push(crate::design::section_heading("Built-in").into());
                         for key in &removed_builtins {
-                            listing.push(button_owned(
+                            let add = button_owned(
                                 format!("Add {}", builtin::name(key).unwrap_or(key)),
                                 Action::AddBuiltin(key),
                                 !busy && self.has_targets && !self.list_settling(),
-                            ));
+                            );
+                            listing.push(if self.has_targets {
+                                add
+                            } else {
+                                crate::interaction::tooltip(add, NEEDS_PROJECT)
+                            });
                         }
                     }
                     // A read in flight is announced by the header's progress,
@@ -4143,20 +4150,27 @@ impl State {
                     } else {
                         let placeholder = crate::ui_controls::placeholder("No automations yet")
                             .icon(crate::ui_controls::Icon::Alarm.handle())
-                            .detail(
-                                "Run an agent on a schedule, or when an agent asks for permission, in an open project. Automations keep running while this window is closed.",
-                            );
+                            .detail(if self.has_targets {
+                                "Run an agent on a schedule, or when an agent asks for permission, in an open project. Automations keep running while this window is closed."
+                            } else {
+                                "Run an agent on a schedule, or when an agent asks for permission. Open a project folder first: automations run in one."
+                            });
                         Some(match removed_builtins.first() {
-                            Some(key) => placeholder.action(
-                                crate::ui_controls::button::secondary(format!(
+                            Some(key) => {
+                                let add = crate::ui_controls::button::secondary(format!(
                                     "Add {}",
                                     builtin::name(key).unwrap_or(key)
                                 ))
                                 .on_press_maybe(
                                     (!busy && self.has_targets && !self.list_settling())
                                         .then_some(Action::AddBuiltin(key)),
-                                ),
-                            ),
+                                );
+                                placeholder.action(if self.has_targets {
+                                    add
+                                } else {
+                                    add.disabled_reason(NEEDS_PROJECT)
+                                })
+                            }
                             None => placeholder,
                         })
                     };

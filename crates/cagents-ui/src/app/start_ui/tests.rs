@@ -1,0 +1,296 @@
+use super::*;
+use crate::account::UsageStatus;
+use crate::app::tests::{
+    accessible_nodes, context_inspector_test_app, current_thread_runtime, headless_renderer,
+};
+use iced_accessibility::accesskit::Role;
+
+/// A window that found every agent it looked for, and asked each who is
+/// signed in.
+fn app_with(agents: &[(Provider, UsageStatus)]) -> Cagents {
+    let mut app = context_inspector_test_app(false);
+    app.sidebar_model.data_state = sidebar::SidebarDataState::Ready;
+    for provider in Account::REPORTED {
+        let answer = agents.iter().find(|(agent, _)| *agent == provider);
+        app.account_ui.set_cli_for_test(provider, answer.is_some());
+        if let Some((_, status)) = answer {
+            answer_with(&mut app, provider, *status);
+        }
+    }
+    app
+}
+
+fn answer_with(app: &mut Cagents, provider: Provider, status: UsageStatus) {
+    let email = (status == UsageStatus::Ok).then_some("me@example.com");
+    app.account_ui.set_answer_for_test(provider, status, email);
+}
+
+/// The page's buttons and text, top to bottom, as a screen reader hears them.
+fn page(app: &Cagents) -> (Vec<String>, Vec<String>) {
+    let page = app.start_page().expect("the start page");
+    let nodes = accessible_nodes(
+        &mut app.start_page_view(page),
+        &headless_renderer(),
+        iced::Size::new(900.0, 1_600.0),
+    );
+    let of = |role: Role| {
+        nodes
+            .iter()
+            .filter(|node| node.node().role() == role)
+            .filter_map(|node| node.node().label().or(node.node().value()))
+            .map(str::to_owned)
+            .collect()
+    };
+    (of(Role::Button), of(Role::Label))
+}
+
+/// The messages `task` ends with.
+fn messages(task: Task<Message>) -> Vec<Message> {
+    use cosmic::iced::futures::StreamExt;
+    current_thread_runtime().block_on(async {
+        let Some(stream) = iced::runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        stream
+            .filter_map(|action| async move {
+                match action {
+                    iced::runtime::Action::Output(cosmic::Action::App(message)) => Some(message),
+                    _ => None,
+                }
+            })
+            .collect()
+            .await
+    })
+}
+
+#[test]
+fn a_first_run_offers_one_folder_button_and_a_fix_for_every_agent() {
+    let app = app_with(&[
+        (Provider::Claude, UsageStatus::NeedsLogin),
+        (Provider::Muse, UsageStatus::Ok),
+    ]);
+    assert_eq!(app.start_page(), Some(Page::First));
+    // Those installed come before those that aren't, and none is left out.
+    let agents: Vec<_> = app
+        .start_page_agents()
+        .into_iter()
+        .map(|(provider, _)| provider)
+        .collect();
+    assert_eq!(agents.len(), Account::REPORTED.len());
+    assert!(
+        agents[..2].contains(&Provider::Claude) && agents[..2].contains(&Provider::Muse),
+        "{agents:?}"
+    );
+
+    let (buttons, _) = page(&app);
+    assert_eq!(
+        buttons
+            .iter()
+            .filter(|name| name.contains("folder"))
+            .count(),
+        1
+    );
+    assert!(
+        buttons.contains(&"Sign in to Claude Code".to_owned()),
+        "{buttons:?}"
+    );
+    for missing in agents[2..].iter().copied() {
+        let install = format!("How to install {}", agent_name(missing));
+        assert!(buttons.contains(&install), "{install}: {buttons:?}");
+    }
+    // What nothing can be done with yet stays away.
+    for absent in ["New conversation", "New terminal", "New browser"] {
+        assert!(
+            !buttons.iter().any(|name| name.contains(absent)),
+            "{absent}"
+        );
+    }
+}
+
+#[test]
+fn an_agent_is_never_called_ready_before_it_answered() {
+    let mut app = app_with(&[]);
+    app.account_ui.set_cli_for_test(Provider::Codex, true);
+    assert_eq!(
+        app.account_ui.readiness(Provider::Codex),
+        Readiness::Checking
+    );
+    assert!(app.start_page_checking());
+    assert!(!app.agent_ready());
+}
+
+#[test]
+fn installing_shows_its_command_until_the_agent_is_found() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    let _ = app.update(Message::Start(Action::HowToInstall(Provider::Claude)));
+    assert!(
+        page(&app)
+            .0
+            .contains(&"Copy the command that installs Claude Code".to_owned())
+    );
+    // Pressed again it goes, and another agent's takes its place.
+    let _ = app.update(Message::Start(Action::HowToInstall(Provider::Claude)));
+    assert_eq!(app.start_ui.installing, None);
+    let _ = app.update(Message::Start(Action::HowToInstall(Provider::Claude)));
+    let _ = app.update(Message::Start(Action::HowToInstall(Provider::Muse)));
+    assert_eq!(app.start_ui.installing, Some(Provider::Muse));
+
+    app.account_ui.set_cli_for_test(Provider::Muse, true);
+    let _ = app.sync_start_page();
+    assert_eq!(app.start_ui.installing, None);
+    assert!(!page(&app).0.contains(&"How to install Muse".to_owned()));
+}
+
+/// Every agent the page can list has a command to copy and a page to read.
+#[test]
+fn every_agent_can_be_installed_from_its_own_site() {
+    for provider in Account::REPORTED {
+        let command = account_ui::install_command(provider);
+        assert!(command.contains("https://"), "{provider:?}: {command}");
+        assert!(account_ui::install_url(provider).starts_with("https://"));
+    }
+}
+
+#[test]
+fn the_sidebar_leaves_the_folder_button_to_the_page() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    let _ = app.sync_start_page();
+    assert!(app.sidebar_model.beside_start_page);
+    app.active_workspace = Some("/fixture".into());
+    let _ = app.sync_start_page();
+    assert!(!app.sidebar_model.beside_start_page);
+}
+
+/// Opening the first folder reads the projects again. The page does not
+/// blink away for it.
+#[test]
+fn reading_the_projects_again_keeps_the_page() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    app.sidebar_model.data_state = sidebar::SidebarDataState::Loading;
+    assert_eq!(app.start_page(), Some(Page::Loading));
+    app.sidebar_model.data_state = sidebar::SidebarDataState::Ready;
+    let _ = app.sync_start_page();
+    app.sidebar_model.data_state = sidebar::SidebarDataState::Loading;
+    assert_eq!(app.start_page(), Some(Page::First));
+}
+
+#[test]
+fn a_project_opens_a_conversation_only_where_an_agent_could_answer() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    app.active_workspace = Some("/fixture".into());
+    let _ = app.ensure_default_pane();
+    let card = app.workspace.focused().expect("a new conversation");
+    assert!(matches!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(_)
+    ));
+
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::NeedsLogin)]);
+    app.active_workspace = Some("/fixture".into());
+    let _ = app.ensure_default_pane();
+    assert_eq!(app.start_page(), Some(Page::Scoped));
+    assert!(app.start_page_needs_agent());
+    let (buttons, text) = page(&app);
+    assert!(
+        buttons.contains(&"Sign in to Codex".to_owned()),
+        "{buttons:?}"
+    );
+    assert!(
+        buttons.contains(&"New conversation".to_owned()),
+        "it can still be tried: {buttons:?}"
+    );
+    assert!(
+        text.contains(&"No agent is ready yet".to_owned()),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn the_page_leads_with_the_agent_nearest_to_ready() {
+    // Installed and never signed in to comes before one not installed.
+    let app = app_with(&[(Provider::Claude, UsageStatus::NeedsLogin)]);
+    assert_eq!(app.agent_to_fix(), Some(Provider::Claude));
+    // One that was signed in here before comes before one that never was.
+    let mut app = app_with(&[
+        (Provider::Codex, UsageStatus::NeedsLogin),
+        (Provider::Claude, UsageStatus::NeedsLogin),
+    ]);
+    assert_eq!(app.agent_to_fix(), Some(Provider::Codex));
+    app.account_ui.set_answer_for_test(
+        Provider::Claude,
+        UsageStatus::NeedsLogin,
+        Some("me@example.com"),
+    );
+    assert_eq!(app.agent_to_fix(), Some(Provider::Claude));
+    let app = app_with(&[]);
+    assert_eq!(app.agent_to_fix(), Some(Provider::Codex));
+}
+
+#[test]
+fn a_project_that_waited_opens_its_conversation_once_an_agent_is_ready() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::NeedsLogin)]);
+    app.active_workspace = Some("/fixture".into());
+    let _ = app.sync_start_page();
+    assert_eq!(app.start_ui.waiting_in, app.active_workspace);
+    // Asked again, it is no longer known to be signed out, nor to be ready.
+    app.account_ui.look_again();
+    answer_with(&mut app, Provider::Codex, UsageStatus::Ok);
+    assert!(app.start_page_needs_agent(), "the list stays until then");
+    let ready = messages(app.sync_start_page());
+    assert!(
+        ready
+            .iter()
+            .any(|message| matches!(message, Message::Start(Action::AgentReady))),
+        "{ready:?}"
+    );
+    let _ = app.update(Message::Start(Action::AgentReady));
+    let card = app.workspace.focused().expect("a new conversation");
+    assert!(matches!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(_)
+    ));
+    assert_eq!(app.start_ui.waiting_in, None);
+
+    // A project left before then opens nothing later.
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::NeedsLogin)]);
+    app.active_workspace = Some("/fixture".into());
+    let _ = app.sync_start_page();
+    app.active_workspace = Some("/other".into());
+    answer_with(&mut app, Provider::Codex, UsageStatus::Ok);
+    let ready = messages(app.sync_start_page());
+    assert!(
+        !ready
+            .iter()
+            .any(|message| matches!(message, Message::Start(Action::AgentReady)))
+    );
+    assert_eq!(app.start_ui.waiting_in, None);
+}
+
+/// Where the person chose a terminal to open first, an agent becoming ready
+/// starts no conversation on its own.
+#[test]
+fn a_ready_agent_opens_nothing_where_conversations_are_not_the_first_pane() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::NeedsLogin)]);
+    app.settings.default_worktree_pane = crate::settings::DefaultPane::Terminal;
+    app.active_workspace = Some("/fixture".into());
+    let _ = app.sync_start_page();
+    answer_with(&mut app, Provider::Codex, UsageStatus::Ok);
+    let ready = messages(app.sync_start_page());
+    assert!(
+        !ready
+            .iter()
+            .any(|message| matches!(message, Message::Start(Action::AgentReady)))
+    );
+}
+
+#[test]
+fn this_computers_saved_conversations_appear_only_once_there_are_some() {
+    let app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    let (buttons, text) = page(&app);
+    assert!(!text.iter().any(|line| line.contains("aved conversations")));
+    assert!(
+        !buttons
+            .iter()
+            .any(|name| name.contains("aved conversations"))
+    );
+}

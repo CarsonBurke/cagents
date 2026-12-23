@@ -453,6 +453,9 @@ impl<'a> View<'a> {
                 .detail(
                     "Open a Git project and its worktrees, branches and pull requests appear here.",
                 )
+                .action(ui_controls::open_folder(
+                    self.gated(Action::Work(Box::new(work_ui::Action::OpenFolder))),
+                ))
                 .into();
         }
         placeholder("No candidates")

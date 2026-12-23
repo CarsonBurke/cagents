@@ -254,6 +254,8 @@ pub enum Action {
     CardMenu(CardRef),
     OpenDestination(CardRef, Destination),
     OpenUrl(CardRef, String),
+    /// Chooses a folder to open as a project, where none is open.
+    OpenFolder,
     FocusSession(CardRef, TerminalId),
     Copy(CardRef, String),
     /// Pins a card to a column, or unpins it with `None`.
@@ -293,6 +295,7 @@ pub enum Effect {
         url: String,
     },
     OpenUrl(String),
+    OpenFolder,
     FocusSession(TerminalId),
     Copy(String),
 }
@@ -752,6 +755,7 @@ impl State {
                 self.close_card_menu(&card);
                 Some(Effect::OpenUrl(url))
             }
+            Action::OpenFolder => Some(Effect::OpenFolder),
             Action::FocusSession(card, id) => {
                 if !self
                     .item(&card)?
@@ -1146,6 +1150,9 @@ impl State {
                 .detail(
                     "Open a Git project and its worktrees, branches and pull requests appear here.",
                 )
+                .action(ui_controls::open_folder(
+                    (!modal_open).then_some(Action::OpenFolder),
+                ))
                 .into(),
             Some(_) => match self.layout {
                 Layout::Board => self.board_view(width),

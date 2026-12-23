@@ -1,5 +1,6 @@
 //! Native tools for remote files and source control. They never resolve a
 //! selected device's path through the local filesystem.
+use super::worktree_dialog::{error_note, field};
 use super::*;
 use crate::device_service::{FileSaveFailure, GitOperation, Operation, ReadFailure, Reply, editor};
 use crate::fs_safety::FileRevision;
@@ -173,6 +174,34 @@ pub(super) struct State {
 }
 
 impl State {
+    /// What the Connect dialog still needs before it can connect.
+    fn connection_missing(&self) -> Option<&'static str> {
+        let host = self.config_host.trim();
+        if host.is_empty() {
+            Some("Enter the SSH address first")
+        } else if host.starts_with('-') || host.contains(char::is_whitespace) {
+            Some("Enter only the address, without ssh or its options")
+        } else if self.config_name.trim().is_empty() {
+            Some("Give the device a name first")
+        } else if self.config_executable.trim().is_empty() {
+            Some("Enter where cagents is on that device")
+        } else {
+            self.connection_name_problem()
+        }
+    }
+
+    /// Why the typed name can't be used.
+    fn connection_name_problem(&self) -> Option<&'static str> {
+        match self.config_name.trim() {
+            "" => None,
+            "local" => Some("“local” is this computer. Choose another name."),
+            name if crate::device::validate_name(name).is_err() => {
+                Some("Use up to 16 letters, digits, - or _.")
+            }
+            _ => None,
+        }
+    }
+
     /// Clears per-project disconnection and probe-backoff tracking when a
     /// project leaves the window.
     pub(super) fn forget_project(&mut self, project: ProjectId) {
@@ -1909,7 +1938,8 @@ impl Cagents {
                 self.device_ui.config_name.clear();
                 self.device_ui.config_host.clear();
                 self.device_ui.config_executable = DEFAULT_EXECUTABLE.into();
-                return Task::none();
+                return iced::widget::operation::focus(widget::Id::new(CONNECT_ADDRESS_ID))
+                    .map(cosmic::Action::App);
             }
             Action::ConfigName(value) => {
                 self.device_ui.config_name = value;
@@ -1924,6 +1954,17 @@ impl Cagents {
                 return Task::none();
             }
             Action::ConfigSave => {
+                if self.device_ui.busy || self.device_ui.connection_missing().is_some() {
+                    return Task::none();
+                }
+                // A pasted address often brings spaces with it.
+                for value in [
+                    &mut self.device_ui.config_name,
+                    &mut self.device_ui.config_host,
+                    &mut self.device_ui.config_executable,
+                ] {
+                    *value = value.trim().to_owned();
+                }
                 if let Some(current) = crate::device::selected()
                     && current.name == self.device_ui.config_name
                     && (current.host != self.device_ui.config_host
@@ -3631,38 +3672,71 @@ impl Cagents {
             Element::from(button)
         };
         if state.configure {
+            let missing = state.connection_missing();
+            let submit = || {
+                (!state.busy && missing.is_none()).then_some(Message::Device(Action::ConfigSave))
+            };
+            let note = |text: &'static str| -> Element<'_, Message> {
+                design::caption(text)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .into()
+            };
             let mut rows = vec![
                 design::title("Connect to a device").into(),
-                design::body("Use an SSH host alias already configured on this computer. If the device doesn't have this computer's cagents, connecting offers to install or update it there.").into(),
-                crate::ui_controls::field::text("Device name", &state.config_name)
-                    .on_input(|value| Message::Device(Action::ConfigName(value)))
-                    .into(),
-                crate::ui_controls::field::text(
-                    "SSH host alias (for example build-host)",
-                    &state.config_host,
+                design::body(
+                    "Work on another computer from this window. Agents run there, with its files and its sign-ins.",
                 )
-                .on_input(|value| Message::Device(Action::ConfigHost(value)))
                 .into(),
-                crate::ui_controls::field::text(
-                    "Remote cagents executable",
-                    &state.config_executable,
+                design::body(
+                    "Before the first connection, run ssh with that computer's address in a terminal. It has to connect without asking anything: accept the host key, and use a key instead of a password. If cagents isn't on the device yet, you'll be asked to install it.",
                 )
-                .on_input(|value| Message::Device(Action::ConfigExecutable(value)))
+                .class(cosmic::theme::Text::Custom(design::muted_text))
                 .into(),
+                field(
+                    "SSH address",
+                    crate::ui_controls::field::text("you@192.168.1.20", &state.config_host)
+                        .id(widget::Id::new(CONNECT_ADDRESS_ID))
+                        .on_input(|value| Message::Device(Action::ConfigHost(value)))
+                        .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
+                    Some(note(
+                        "What you'd type after ssh in a terminal: user@host, or a name from ~/.ssh/config.",
+                    )),
+                ),
+                field(
+                    "Name",
+                    crate::ui_controls::field::text("build-box", &state.config_name)
+                        .on_input(|value| Message::Device(Action::ConfigName(value)))
+                        .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
+                    Some(match state.connection_name_problem() {
+                        Some(problem) => error_note(problem),
+                        None => note(
+                            "How cagents lists it. Up to 16 letters, digits, - or _.",
+                        ),
+                    }),
+                ),
+                field(
+                    "Location of cagents on that device",
+                    crate::ui_controls::field::text(DEFAULT_EXECUTABLE, &state.config_executable)
+                        .on_input(|value| Message::Device(Action::ConfigExecutable(value)))
+                        .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
+                    Some(note(
+                        "Leave this as it is unless you installed it somewhere else.",
+                    )),
+                ),
             ];
-            // What the last attempt said, such as an SSH error, sits above
-            // the actions it is about; a long one scrolls with the fields.
+            // What went wrong with saving it sits above the actions it is
+            // about; a long one scrolls with the fields.
             if let Some(notice) = &state.notice {
-                rows.push(design::body(notice).into());
+                rows.push(error_note(notice));
             }
+            let connect = crate::ui_controls::button::primary("Connect")
+                .disabled_reason(missing.unwrap_or("Connecting…"))
+                .on_press_maybe(submit());
             return dialog_ui::scrolling_surface_with_actions(
                 widget::column::with_children(rows).spacing(space::M),
-                widget::row::with_children(vec![
-                    button("Close", Action::Close),
-                    button("Save and switch device", Action::ConfigSave),
-                ])
-                .spacing(space::S),
-                600.0,
+                widget::row::with_children(vec![button("Cancel", Action::Close), connect.into()])
+                    .spacing(space::S),
+                560.0,
                 dialog_ui::MAX_HEIGHT,
             );
         }
@@ -4339,6 +4413,8 @@ impl Cagents {
     }
 }
 
+/// The first field of the Connect dialog, focused when it opens.
+const CONNECT_ADDRESS_ID: &str = "device.connect.address";
 const WORKTREE_BRANCH_ID: &str = "device.worktree.branch";
 /// The focus identity of the field naming the directory the dialog lists.
 pub(super) const DIRECTORY_ID: &str = "device.directory";

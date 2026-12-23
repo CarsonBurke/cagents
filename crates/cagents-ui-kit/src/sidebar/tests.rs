@@ -62,7 +62,7 @@ fn worktree_group_row(
 }
 
 fn empty(state: &SidebarState, compact: bool, modal_open: bool) -> Element<'static, SidebarAction> {
-    super::empty(&state.nav, compact, modal_open)
+    super::empty(&state.nav, compact, modal_open, false)
 }
 
 #[test]

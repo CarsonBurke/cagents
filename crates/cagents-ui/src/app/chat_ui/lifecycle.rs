@@ -198,7 +198,9 @@ impl Cagents {
     pub(super) fn default_chat_provider(&self) -> Option<Provider> {
         std::iter::once(Provider::Codex)
             .chain(crate::account::Account::REPORTED)
-            .filter(|provider| provider.has_native_chat() && self.chat_provider_available(*provider))
+            .filter(|provider| {
+                provider.has_native_chat() && self.chat_provider_available(*provider)
+            })
             .min_by_key(|provider| self.account_ui.readiness(*provider).preference())
     }
 
@@ -321,28 +323,6 @@ impl Cagents {
         self.clear_chat_account_recovery(card);
         self.replace_chat_conversation(card, session);
         Task::batch([self.load_draft_details(target), self.save_snapshot_soon()])
-    }
-
-    /// What the start page says when no provider can start a conversation:
-    /// each one is turned off or, as Accounts found, missing on this
-    /// window's device.
-    pub(in crate::app) fn no_chat_provider_note(&self) -> Option<String> {
-        if self.available_chat_provider().is_some() {
-            return None;
-        }
-        if !Provider::ALL
-            .into_iter()
-            .any(|provider| provider.has_native_chat() && self.account_ui.uses(provider))
-        {
-            return Some(
-                "Every agent is turned off. Turn one on in Settings to start a conversation."
-                    .into(),
-            );
-        }
-        Some(format!(
-            "No agent you use is installed on {}. Install one there, such as Claude Code or Codex, then open Accounts to check again.",
-            conversation_place()
-        ))
     }
 
     /// A start the daemon refused because its provider isn't installed, in

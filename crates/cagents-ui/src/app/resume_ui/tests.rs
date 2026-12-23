@@ -205,6 +205,28 @@ fn list(app: &mut Cagents, generation: u64, entries: Vec<SavedConversation>) {
     let _ = app.update_resume(Action::Indexed(generation, Progress::Counted(0)));
 }
 
+/// The start page reads the conversations once, keeps its rows while the
+/// reader looks on, and gives them up with the page.
+#[test]
+fn the_start_page_lists_the_latest_conversations_while_it_shows() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let _ = app.sync_start_page_conversations(true);
+    assert!(app.resume_ui.on_page && !app.resume_ui.open);
+    assert!(app.start_page_conversations_pending());
+    let generation = app.resume_ui.generation;
+    let _ = app.sync_start_page_conversations(true);
+    assert_eq!(app.resume_ui.generation, generation, "read once");
+
+    let entries = (0..5).map(|_| saved(directory.path())).collect();
+    list(&mut app, generation, entries);
+    assert_eq!(app.latest_conversations(3).len(), 3);
+
+    let _ = app.sync_start_page_conversations(false);
+    assert!(!app.resume_ui.on_page);
+    assert!(app.latest_conversations(3).is_empty());
+}
+
 /// A saved conversation the service must prepare: its retained actor
 /// either still runs or has ended.
 fn retained(directory: &Path) -> SavedConversation {

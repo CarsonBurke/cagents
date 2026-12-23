@@ -74,9 +74,7 @@ impl Readiness {
     pub(in crate::app) fn preference(self) -> u8 {
         match self {
             Self::SignedOut { .. } | Self::Missing => 2,
-            Self::Unknown
-            | Self::SelfManaged
-            | Self::Unconfirmed { signed_in_at: None } => 1,
+            Self::Unknown | Self::SelfManaged | Self::Unconfirmed { signed_in_at: None } => 1,
             Self::Ready
             | Self::OutOfUsage
             | Self::Checking
@@ -198,6 +196,18 @@ impl State {
     pub(in crate::app) fn look_again(&mut self) {
         self.now_ms = now_ms();
         self.looking_since = self.now_ms;
+    }
+
+    /// The terminal the sign-in to `account` runs in, until its end is
+    /// noticed.
+    pub(in crate::app) fn sign_in_terminal_of(&self, account: &AccountId) -> Option<TerminalId> {
+        self.account(account)?.sign_in_terminal
+    }
+
+    /// What `provider`'s last check ran into.
+    pub(in crate::app) fn check_failure(&self, provider: Provider) -> Option<&str> {
+        self.of(provider)
+            .find_map(|account| account.usage().failure.as_deref())
     }
 
     /// The account the page's Sign in signs in: the CLI's own, which is the

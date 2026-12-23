@@ -6455,3 +6455,46 @@ fn content_matches_str_agrees_with_serialized_text() {
         }
     }
 }
+
+/// Connect says what it still needs, rather than sending what SSH or the
+/// device list would refuse.
+#[test]
+fn connecting_waits_for_an_address_and_a_name_the_device_list_takes() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.update(Message::Device(Action::Configure)));
+    assert!(
+        app.device_ui
+            .connection_missing()
+            .unwrap()
+            .contains("SSH address")
+    );
+    let mut enter = |host: &str, name: &str| {
+        drop(app.update(Message::Device(Action::ConfigHost(host.into()))));
+        drop(app.update(Message::Device(Action::ConfigName(name.into()))));
+        app.device_ui.connection_missing()
+    };
+    assert!(
+        enter("ssh me@studio", "studio")
+            .unwrap()
+            .contains("without ssh")
+    );
+    assert!(enter("-p 22", "studio").unwrap().contains("without ssh"));
+    assert!(enter("me@studio", "").unwrap().contains("name"));
+    assert!(
+        enter("me@studio", "local")
+            .unwrap()
+            .contains("this computer")
+    );
+    assert!(
+        enter("me@studio", "my studio")
+            .unwrap()
+            .contains("16 letters")
+    );
+    // Pasted spaces are the page's to take off.
+    assert_eq!(enter(" me@studio ", "studio"), None);
+
+    // Refused, nothing starts.
+    enter("me@studio", "local");
+    drop(app.update(Message::Device(Action::ConfigSave)));
+    assert!(!app.device_ui.busy);
+}

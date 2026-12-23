@@ -342,6 +342,7 @@ impl Cagents {
             }
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),
+            Message::Start(action) => self.update_start(action),
             Message::Palette(action) => {
                 // Opening, closing, dismissing, switching modes, recording,
                 // typing a query, or scrolling updates only `self.palette`
@@ -3424,6 +3425,7 @@ impl Cagents {
         // After everything above that may open, end or close a terminal or
         // change the accounts, so the frame looks the sign-ins up.
         projection_stage!("sign_ins", self.sync_sign_ins());
+        let start_page = projection_stage!("start_page", self.sync_start_page());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
         projection_stage!(
@@ -3439,6 +3441,7 @@ impl Cagents {
             keyboard,
             preview,
             limit_usage,
+            start_page,
         ])
     }
 }

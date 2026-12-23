@@ -1,0 +1,922 @@
+//! What the workspace shows with no pane open: what the app is for and the
+//! two steps to a first conversation, a device's name and what was saved on
+//! it, or the project that is open and what can start there.
+//!
+//! The page only reads what the window already knows. An agent's state comes
+//! from Accounts (see [`Readiness`]), whose checks run while the page lists
+//! the agents, and the conversations come from the reader the Resume picker
+//! uses. Nothing here writes saved browser, pane or project state.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use super::account_ui::Readiness;
+use super::*;
+use crate::account::{Account, AccountId};
+use crate::agent::Provider;
+use crate::ui_controls::{FadeText, button};
+
+/// The widest the page's one column grows, so its lines stay easy to read.
+const COLUMN_WIDTH: f32 = 600.0;
+/// How many saved conversations the page lists before "Show all".
+const LATEST: usize = 3;
+/// How many projects the page offers before pointing at the sidebar.
+const PROJECTS: usize = 5;
+/// The column of agents' names, so their states line up.
+const NAME_WIDTH: f32 = 128.0;
+/// How often an agent the person is being told how to install is looked for
+/// again. It asks their shell where it looks for commands, so not oftener.
+const INSTALL_TICK: Duration = Duration::from_secs(10);
+
+/// What the empty workspace is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Page {
+    /// The projects are still being read.
+    Loading,
+    /// This computer has no project yet.
+    First,
+    /// Another device has no project yet.
+    Device,
+    /// There are projects, and none is chosen.
+    Choose,
+    /// A project or channel is chosen, with nothing open in it.
+    Scoped,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct State {
+    /// Whether the projects were read once. Opening the first folder reads
+    /// them again, and the page stays up while it does.
+    projects_read: bool,
+    /// Whether the page listed the agents when the last update ended.
+    lists_agents: bool,
+    /// The agent whose install command is shown.
+    installing: Option<Provider>,
+    signing_in: Option<SigningIn>,
+    /// The folder a conversation is to open in once an agent is ready.
+    waiting_in: Option<PathBuf>,
+}
+
+/// A sign-in started from the page. Its terminal takes the page's place, and
+/// closes once the sign-in succeeds, which brings the person back.
+#[derive(Debug)]
+struct SigningIn {
+    account: AccountId,
+    terminal: Option<TerminalId>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    SignIn(AccountId),
+    /// Asks an agent again, or looks for the agents again where no account
+    /// is known.
+    CheckAgain(Option<AccountId>),
+    /// Shows or hides how to install an agent.
+    HowToInstall(Provider),
+    CopyInstallCommand(Provider),
+    /// The agents came into view.
+    AgentsShown,
+    /// Time to see whether the agent being installed is there.
+    LookForInstalled,
+    SignedIn {
+        account: AccountId,
+        card: CardId,
+    },
+    /// An agent became ready in a project that waited for one.
+    AgentReady,
+}
+
+impl Action {
+    pub(super) fn is_from_reader(&self) -> bool {
+        matches!(
+            self,
+            Self::SignIn(_)
+                | Self::CheckAgain(_)
+                | Self::HowToInstall(_)
+                | Self::CopyInstallCommand(_)
+        )
+    }
+}
+
+impl Cagents {
+    /// What the workspace shows in place of panes, while it holds none.
+    pub(super) fn start_page(&self) -> Option<Page> {
+        // A pane out of sight while its close is decided is not one the
+        // reader has: hiding the last one shows this page.
+        if self.slots_shown() || self.workspace.shown().next().is_some() {
+            return None;
+        }
+        Some(
+            if self.active_workspace.is_some() || self.durable.active_channel.is_some() {
+                Page::Scoped
+            } else if self.sidebar_model.has_project_rows() {
+                Page::Choose
+            } else if self.sidebar_model.data_state == sidebar::SidebarDataState::Loading
+                && !self.start_ui.projects_read
+            {
+                Page::Loading
+            } else if crate::device::is_remote() {
+                Page::Device
+            } else {
+                Page::First
+            },
+        )
+    }
+
+    /// Whether the open project has nothing that could answer a new
+    /// conversation, so the page is about getting an agent ready.
+    fn start_page_needs_agent(&self) -> bool {
+        self.start_page() == Some(Page::Scoped)
+            && (self.start_ui.waiting_in.is_some() || self.no_agent_usable())
+    }
+
+    /// Whether the page lists the agents, which are then kept checked.
+    pub(super) fn start_page_lists_agents(&self) -> bool {
+        matches!(self.start_page(), Some(Page::First | Page::Device))
+            || self.start_page_needs_agent()
+    }
+
+    /// Whether the page shows an agent being checked.
+    pub(super) fn start_page_checking(&self) -> bool {
+        self.start_page_lists_agents()
+            && self
+                .start_page_agents()
+                .iter()
+                .any(|(_, readiness)| *readiness == Readiness::Checking)
+    }
+
+    /// The agents the person uses and how each stands, the installed first.
+    fn start_page_agents(&self) -> Vec<(Provider, Readiness)> {
+        let mut agents: Vec<_> = Account::REPORTED
+            .into_iter()
+            .filter(|provider| self.account_ui.uses(*provider))
+            .map(|provider| (provider, self.account_ui.readiness(provider)))
+            .collect();
+        agents.sort_by_key(|(_, readiness)| *readiness == Readiness::Missing);
+        agents
+    }
+
+    /// The agent most likely to be wanted where none is ready: one that only
+    /// needs signing in to, before one that needs installing. One that was
+    /// signed in here before comes first.
+    fn agent_to_fix(&self) -> Option<Provider> {
+        std::iter::once(Provider::Codex)
+            .chain(Account::REPORTED)
+            .filter(|provider| provider.has_native_chat() && self.account_ui.uses(*provider))
+            .filter_map(|provider| {
+                let order = match self.account_ui.readiness(provider) {
+                    Readiness::SignedOut { again: true } => 0,
+                    Readiness::SignedOut { again: false } => 1,
+                    Readiness::Missing => 2,
+                    _ => return None,
+                };
+                Some((order, provider))
+            })
+            .min_by_key(|(order, _)| *order)
+            .map(|(_, provider)| provider)
+    }
+
+    /// Whether an agent is known to be ready for a conversation.
+    fn agent_ready(&self) -> bool {
+        Provider::ALL
+            .into_iter()
+            .filter(|provider| provider.has_native_chat() && self.account_ui.uses(*provider))
+            .any(|provider| self.account_ui.readiness(provider).is_ready())
+    }
+
+    pub(super) fn start_subscription(&self) -> Subscription<Message> {
+        if self.start_ui.installing.is_some()
+            && self.start_page_lists_agents()
+            && self.refresh_ui.watching()
+        {
+            iced::time::every(INSTALL_TICK).map(|_| Message::Start(Action::LookForInstalled))
+        } else {
+            Subscription::none()
+        }
+    }
+
+    pub(super) fn update_start(&mut self, action: Action) -> Task<Message> {
+        match action {
+            Action::SignIn(account) => {
+                self.start_ui.signing_in = Some(SigningIn {
+                    account: account.clone(),
+                    terminal: None,
+                });
+                self.update_account_ui(account_ui::Action::SignIn(account))
+            }
+            Action::CheckAgain(account) => {
+                self.account_ui.look_again();
+                match account {
+                    Some(account) => self.update_account_ui(account_ui::Action::Refresh(account)),
+                    None => self.locate_accounts(),
+                }
+            }
+            Action::HowToInstall(provider) => {
+                self.start_ui.installing =
+                    (self.start_ui.installing != Some(provider)).then_some(provider);
+                Task::none()
+            }
+            Action::CopyInstallCommand(provider) => {
+                chat_ui::invalidate_copy_intent();
+                self.status = Some(TransientNotice::success("Copied the install command"));
+                iced::clipboard::write(account_ui::install_command(provider).to_owned())
+            }
+            Action::AgentsShown => {
+                self.account_ui.look_again();
+                self.accounts_pane_shown_again()
+            }
+            Action::LookForInstalled => self.locate_accounts(),
+            Action::SignedIn { account, card } => {
+                // The terminal is what says the sign-in finished, so that is
+                // recorded before it goes.
+                self.account_ui.look_again();
+                self.refresh_login_watch(&account, account_ui::now_ms());
+                let closed = self.close_card_in_turn(card);
+                Task::batch([
+                    closed,
+                    self.update_account_ui(account_ui::Action::Refresh(account)),
+                ])
+            }
+            Action::AgentReady => {
+                if self.start_page() == Some(Page::Scoped) {
+                    self.ensure_default_pane()
+                } else {
+                    Task::none()
+                }
+            }
+        }
+    }
+
+    /// Follows what this update left the page about. It runs after
+    /// everything that may open or close a pane, or change the accounts, and
+    /// asks for what would change those again with a message of its own.
+    pub(super) fn sync_start_page(&mut self) -> Task<Message> {
+        if self.sidebar_model.data_state != sidebar::SidebarDataState::Loading {
+            self.start_ui.projects_read = true;
+        }
+        let page = self.start_page();
+        let mut tasks = Vec::new();
+        tasks.extend(self.follow_sign_in());
+        tasks.extend(self.follow_agent_wait(page));
+        let lists_agents = self.start_page_lists_agents();
+        if lists_agents && !self.start_ui.lists_agents {
+            tasks.push(cosmic::task::message(Message::Start(Action::AgentsShown)));
+        }
+        self.start_ui.lists_agents = lists_agents;
+        // The page has the button that opens a first folder.
+        self.sidebar_model.beside_start_page = matches!(page, Some(Page::First | Page::Device));
+        if let Some(installing) = self.start_ui.installing
+            && (!lists_agents || self.account_ui.cli_installed(installing) == Some(true))
+        {
+            self.start_ui.installing = None;
+        }
+        // Until the accounts are read, a conversation's own is not known.
+        let conversations = self.account_ui.registry_ready
+            && matches!(page, Some(Page::First | Page::Device | Page::Choose));
+        tasks.push(self.sync_start_page_conversations(conversations));
+        Task::batch(tasks)
+    }
+
+    /// Brings the person back once the sign-in they started here succeeds.
+    /// One that failed stays, as its terminal says why.
+    fn follow_sign_in(&mut self) -> Option<Task<Message>> {
+        let signing_in = self.start_ui.signing_in.as_mut()?;
+        if signing_in.terminal.is_none() {
+            signing_in.terminal = self.account_ui.sign_in_terminal_of(&signing_in.account);
+        }
+        let account = signing_in.account.clone();
+        let Some(terminal) = signing_in.terminal else {
+            let preparing = self
+                .account_ui
+                .account(&account)
+                .is_some_and(|state| self.account_sign_in_running(&state.account));
+            if !preparing {
+                self.start_ui.signing_in = None;
+            }
+            return None;
+        };
+        let pane = self.durable.cards.iter().find_map(|card| match &card.kind {
+            CardKind::Terminal(session) if session.id == terminal && card.existence.is_open() => {
+                Some((card.id, session))
+            }
+            _ => None,
+        });
+        let succeeded = match pane {
+            Some((_, session)) if !terminal_ended(session) => return None,
+            Some((card, session)) => account_ui::signed_in(session).then_some(card),
+            None => None,
+        };
+        self.start_ui.signing_in = None;
+        succeeded
+            .map(|card| cosmic::task::message(Message::Start(Action::SignedIn { account, card })))
+    }
+
+    /// Opens the conversation a project waited for, once an agent is ready
+    /// and nothing else was opened there instead.
+    fn follow_agent_wait(&mut self, page: Option<Page>) -> Option<Task<Message>> {
+        if page != Some(Page::Scoped) {
+            // A sign-in started here is still part of the wait.
+            if self.start_ui.signing_in.is_none() && self.start_ui.waiting_in.is_some() {
+                self.start_ui.waiting_in = None;
+            }
+            return None;
+        }
+        if self.no_agent_usable() {
+            if self.start_ui.waiting_in != self.active_workspace {
+                self.start_ui.waiting_in = self.active_workspace.clone();
+            }
+            return None;
+        }
+        let waiting_in = self.start_ui.waiting_in.as_ref()?;
+        if Some(waiting_in) != self.active_workspace.as_ref() {
+            self.start_ui.waiting_in = None;
+            return None;
+        }
+        // The sign-in's own pane may still be going.
+        if !self.agent_ready() || self.modal_is_open() || self.workspace.order().next().is_some() {
+            return None;
+        }
+        self.start_ui.waiting_in = None;
+        let pane = if self.durable.active_channel.is_some() {
+            self.settings.default_channel_pane
+        } else {
+            self.settings.default_worktree_pane
+        };
+        (pane == crate::settings::DefaultPane::NativeChat)
+            .then(|| cosmic::task::message(Message::Start(Action::AgentReady)))
+    }
+
+    pub(super) fn start_page_view(&self, page: Page) -> Element<'_, Message> {
+        let content = match page {
+            Page::Loading => self.loading_content(),
+            Page::First => self.first_content(),
+            Page::Device => self.device_content(),
+            Page::Choose => self.choose_content(),
+            Page::Scoped => self.scoped_content(),
+        };
+        let column = widget::column::with_children(content)
+            .spacing(space::XL)
+            .width(Length::Fill)
+            .max_width(COLUMN_WIDTH);
+        widget::scrollable(
+            widget::container(column)
+                .center_x(Length::Fill)
+                .padding(design::with_vertical_rail([space::XXL, space::XL].into())),
+        )
+        .id(widget::Id::new("start-page"))
+        .direction(iced::widget::scrollable::Direction::Vertical(
+            design::scrollbar(),
+        ))
+        .class(cosmic::style::iced::Scrollable::Minimal)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// This computer's projects are read in a moment, so nothing is said
+    /// that would only flash by. Another device can take longer.
+    fn loading_content(&self) -> Vec<Element<'_, Message>> {
+        if !crate::device::is_remote() {
+            return Vec::new();
+        }
+        let device = project_ui::device_label();
+        vec![introduction(
+            device,
+            format!("Loading the projects on {device}…"),
+        )]
+    }
+
+    fn first_content(&self) -> Vec<Element<'_, Message>> {
+        let mut content = vec![
+            introduction(
+                "Put coding agents to work on your projects",
+                "Run Claude Code, Codex and others side by side, and review what they change.",
+            ),
+            section(
+                "1. Open a project folder",
+                Some("Agents read and edit the files in it. A Git repository works best."),
+                open_folder("Open folder…"),
+            ),
+            section(
+                "2. Check your agents",
+                Some("You need one that's ready. You can add others later."),
+                self.agent_list(None),
+            ),
+        ];
+        content.extend(self.conversations_section());
+        content
+    }
+
+    fn device_content(&self) -> Vec<Element<'_, Message>> {
+        let device = project_ui::device_label();
+        let mut content = vec![
+            introduction(
+                device,
+                format!(
+                    "This window works on {device}. Agents run there, with its files and its sign-ins."
+                ),
+            ),
+            open_folder(format!("Open folder on {device}…")),
+        ];
+        content.extend(self.conversations_section());
+        content.push(section(
+            format!("Agents on {device}"),
+            None,
+            self.agent_list(None),
+        ));
+        content
+    }
+
+    fn choose_content(&self) -> Vec<Element<'_, Message>> {
+        let projects = &self.sidebar_model.projects;
+        let rows: Vec<Element<'_, Message>> = projects
+            .iter()
+            .take(PROJECTS)
+            .map(|project| {
+                let path = crate::ui_controls::display_path(&project.repository).into_owned();
+                let text = widget::column::with_children(vec![
+                    crate::ui_controls::fade_text(project.name.as_str())
+                        .width(Length::Fill)
+                        .into(),
+                    FadeText::caption(path)
+                        .edge(crate::ui_controls::FadeEdge::Start)
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .spacing(space::XXS)
+                .width(Length::Fill);
+                widget::button::custom(
+                    widget::row::with_children(vec![
+                        crate::ui_controls::icon_slot(crate::ui_controls::passive_icon(
+                            Icon::Folder,
+                            design::ROW_ICON_SIZE,
+                        )),
+                        text.into(),
+                    ])
+                    .spacing(design::list::GAP)
+                    .align_y(Alignment::Center),
+                )
+                .name(format!("Open {}", project.name))
+                .class(sidebar::navigation_row_style(false))
+                .padding([space::S, design::list::INSET])
+                .width(Length::Fill)
+                .on_press(Message::Sidebar(SidebarAction::OpenRepository {
+                    project_id: project.id,
+                    repository: project.repository.clone(),
+                }))
+                .into()
+            })
+            .collect();
+        let more = projects.len() > PROJECTS || rows.is_empty();
+        let mut content = vec![introduction(
+            "Choose a project",
+            if more {
+                "Pick one from the sidebar to see its conversations and start new ones."
+            } else {
+                "Its conversations open here, and you can start new ones."
+            },
+        )];
+        if !rows.is_empty() {
+            content.push(list(rows));
+        }
+        content.push(
+            button::secondary("Open another folder…")
+                .icon(Icon::OpenFolder)
+                .on_press(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
+                .into(),
+        );
+        content.extend(self.conversations_section());
+        content
+    }
+
+    fn scoped_content(&self) -> Vec<Element<'_, Message>> {
+        let directory = self
+            .terminal_directory()
+            .unwrap_or_else(|| STARTING_DIRECTORY.clone());
+        let name = self
+            .durable
+            .active_channel
+            .and_then(|id| {
+                self.durable
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == id)
+                    .map(|channel| channel.title.clone())
+            })
+            .or_else(|| {
+                directory
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "Workspace".into());
+        let heading = widget::column::with_children(vec![
+            design::display(name).into(),
+            crate::interaction::tooltip(
+                FadeText::caption(display_path(&directory).into_owned())
+                    .edge(crate::ui_controls::FadeEdge::Start)
+                    .width(Length::Fill),
+                directory.display().to_string(),
+            ),
+        ])
+        .spacing(space::S);
+        let needs_agent = self.start_page_needs_agent();
+        let mut content: Vec<Element<'_, Message>> =
+            vec![heading.into(), self.scope_actions(needs_agent)];
+        if needs_agent {
+            content.push(section(
+                "No agent is ready yet",
+                Some("Sign in to one, or install it, to start a conversation here."),
+                self.agent_list(self.agent_to_fix()),
+            ));
+        }
+        content
+    }
+
+    /// What can start in the open project. A new conversation is what the
+    /// page leads with, unless no agent could answer it yet.
+    fn scope_actions(&self, needs_agent: bool) -> Element<'_, Message> {
+        let quick = |glyph, label: crate::interaction::TipBody<'static>, id, message| {
+            Element::from(
+                crate::ui_controls::icon_button(glyph, label)
+                    .on_press(message)
+                    .id(widget::Id::new(id)),
+            )
+        };
+        let tip = |shortcut| {
+            workspace_widget::shortcut_tooltip(shortcut, &self.settings.keyboard_shortcuts)
+        };
+        let conversation = if needs_agent {
+            button::secondary("New conversation")
+        } else {
+            button::primary("New conversation")
+        };
+        let mut actions: Vec<Element<'_, Message>> = vec![
+            crate::interaction::tooltip(
+                conversation.icon(Icon::Chat).on_press(Message::ChromeUi(
+                    chrome_ui::Action::Launch(chrome_ui::NewTab::Thread),
+                )),
+                tip(workspace_widget::GlobalShortcut::NewThread),
+            ),
+            quick(
+                Icon::History,
+                "Resume conversation".into(),
+                "empty.resume-conversation",
+                Message::ResumeConversation(resume_ui::Action::Open),
+            ),
+            quick(
+                Icon::Terminal,
+                tip(workspace_widget::GlobalShortcut::NewTerminal).into(),
+                "empty.new-terminal",
+                Message::NewTerminal,
+            ),
+        ];
+        // An editor needs a worktree to open on; without one the workspace
+        // offers only what can start anywhere.
+        if self.editor_worktree().is_some() {
+            actions.push(quick(
+                Icon::TextFile,
+                tip(workspace_widget::GlobalShortcut::NewEditor).into(),
+                "empty.new-editor",
+                Message::NewEditor,
+            ));
+        }
+        actions.extend([
+            quick(
+                Icon::Browser,
+                if cfg!(target_os = "linux") {
+                    "New browser"
+                } else {
+                    "Open in system browser"
+                }
+                .into(),
+                "empty.new-browser",
+                Message::NewBrowser,
+            ),
+            quick(
+                Icon::Avatar,
+                "Agent accounts".into(),
+                "empty.accounts",
+                Message::AccountUi(account_ui::Action::OpenPane),
+            ),
+        ]);
+        widget::row::with_children(actions)
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    /// Every agent the person uses, how it stands and the button that gets
+    /// it ready. `lead` is the one whose button the page leads with.
+    fn agent_list(&self, lead: Option<Provider>) -> Element<'_, Message> {
+        let agents = self.start_page_agents();
+        if agents.is_empty() {
+            return list(vec![
+                widget::row::with_children(vec![
+                    design::body("Every agent is turned off.")
+                        .width(Length::Fill)
+                        .into(),
+                    button::secondary("Open Settings")
+                        .on_press(Message::Sidebar(SidebarAction::OpenSettings))
+                        .into(),
+                ])
+                .spacing(space::M)
+                .padding([space::S, space::M])
+                .align_y(Alignment::Center)
+                .into(),
+            ]);
+        }
+        list(
+            agents
+                .into_iter()
+                .map(|(provider, readiness)| {
+                    self.agent_row(provider, readiness, lead == Some(provider))
+                })
+                .collect(),
+        )
+    }
+
+    fn agent_row(
+        &self,
+        provider: Provider,
+        readiness: Readiness,
+        lead: bool,
+    ) -> Element<'_, Message> {
+        let name = agent_name(provider);
+        let state = crate::ui_controls::fade_text(readiness.label())
+            .width(Length::Fill)
+            .class(cosmic::theme::Text::Custom(match readiness {
+                Readiness::Ready => design::success_text,
+                _ => design::muted_text,
+            }));
+        // What the last check ran into, where it left the state unknown.
+        let failure = matches!(readiness, Readiness::Unconfirmed { .. })
+            .then(|| self.account_ui.check_failure(provider))
+            .flatten();
+        let state: Element<'_, Message> = match failure {
+            Some(failure) => crate::interaction::tooltip(state, failure.to_owned()),
+            None => state.into(),
+        };
+        let mut row: Vec<Element<'_, Message>> = vec![
+            crate::ui_controls::icon_slot(crate::ui_controls::passive_icon(
+                crate::ui_controls::provider_icon(provider),
+                design::ROW_ICON_SIZE,
+            )),
+            design::body(name)
+                .font(design::heading_font())
+                .width(Length::Fixed(NAME_WIDTH))
+                .into(),
+            state,
+        ];
+        let open = self.start_ui.installing == Some(provider) && readiness == Readiness::Missing;
+        row.extend(self.agent_remedy(provider, readiness, lead, open));
+        let row = widget::row::with_children(row)
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .height(design::HEADER_HEIGHT);
+        let mut lines: Vec<Element<'_, Message>> = vec![row.into()];
+        if open {
+            lines.push(install_help(provider, lead));
+        }
+        widget::container(widget::column::with_children(lines))
+            .padding([0.0, space::M])
+            .width(Length::Fill)
+            .into()
+    }
+
+    /// The button that gets an agent that isn't ready there.
+    fn agent_remedy(
+        &self,
+        provider: Provider,
+        readiness: Readiness,
+        lead: bool,
+        open: bool,
+    ) -> Option<Element<'_, Message>> {
+        let name = agent_name(provider);
+        let account = || self.account_ui.sign_in_account(provider);
+        let button = |label: &'static str| {
+            if lead && !open {
+                button::primary(label)
+            } else {
+                button::secondary(label)
+            }
+        };
+        Some(match readiness {
+            Readiness::Ready
+            | Readiness::OutOfUsage
+            | Readiness::Checking
+            | Readiness::SelfManaged => return None,
+            Readiness::SignedOut { .. }
+            | Readiness::Unreported
+            | Readiness::Unconfirmed { signed_in_at: None } => {
+                let account = account()?;
+                let running = self
+                    .account_ui
+                    .account(&account)
+                    .is_some_and(|state| self.account_sign_in_running(&state.account));
+                button("Sign in")
+                    .instead("Signing in…", running)
+                    .name(format!("Sign in to {name}"))
+                    .disabled_reason("Finish the sign-in that's open first")
+                    .on_press_maybe((!running).then(|| Message::Start(Action::SignIn(account))))
+                    .into()
+            }
+            Readiness::Unconfirmed {
+                signed_in_at: Some(_),
+            } => button("Check again")
+                .name(format!("Check {name} again"))
+                .on_press(Message::Start(Action::CheckAgain(account())))
+                .into(),
+            Readiness::Unknown => button("Check again")
+                .name(format!("Look for {name} again"))
+                .on_press(Message::Start(Action::CheckAgain(None)))
+                .into(),
+            Readiness::Missing => button("How to install")
+                .instead("Hide", open)
+                .name(if open {
+                    format!("Hide how to install {name}")
+                } else {
+                    format!("How to install {name}")
+                })
+                .on_press(Message::Start(Action::HowToInstall(provider)))
+                .into(),
+        })
+    }
+
+    /// The latest saved conversations. This computer's appear once found,
+    /// and nothing is said while there are none; another device's take
+    /// longer, and are what a person often went there for.
+    fn conversations_section(&self) -> Option<Element<'_, Message>> {
+        let rows = self.latest_conversations(LATEST);
+        let remote = crate::device::is_remote();
+        if rows.is_empty() && !remote {
+            return None;
+        }
+        let device = project_ui::device_label();
+        let title = if remote {
+            format!("Saved conversations on {device}")
+        } else {
+            "Saved conversations".to_owned()
+        };
+        let show_all = || {
+            button::quiet("Show all…")
+                .name(title.clone())
+                .on_press(Message::ResumeConversation(resume_ui::Action::Open))
+        };
+        let body: Element<'_, Message> = if !rows.is_empty() {
+            widget::column::with_children(vec![list(rows), show_all().into()])
+                .spacing(space::S)
+                .into()
+        } else if self.start_page_conversations_pending() {
+            design::body(format!("Looking for saved conversations on {device}…"))
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into()
+        } else if self.resume_ui.error.is_some() {
+            widget::row::with_children(vec![
+                design::body("Couldn't read them.")
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .into(),
+                show_all().into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            design::body("None yet.")
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into()
+        };
+        Some(section(title.clone(), None, body))
+    }
+}
+
+/// An agent by the name its maker gives it.
+fn agent_name(provider: Provider) -> &'static str {
+    match provider {
+        // Accounts calls it by its command.
+        Provider::Omp => "Oh My Pi",
+        provider => crate::account::probe::cli_name(provider),
+    }
+}
+
+/// The page's title and the sentence under it.
+fn introduction<'a>(
+    title: impl Into<std::borrow::Cow<'a, str>> + 'a,
+    detail: impl Into<std::borrow::Cow<'a, str>> + 'a,
+) -> Element<'a, Message> {
+    widget::column::with_children(vec![
+        design::display(title).into(),
+        design::body(detail)
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+            .into(),
+    ])
+    .spacing(space::S)
+    .into()
+}
+
+fn section<'a>(
+    title: impl Into<std::borrow::Cow<'a, str>> + 'a,
+    detail: Option<&'a str>,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let mut heading = vec![design::heading(title).into()];
+    heading.extend(detail.map(|detail| {
+        design::body(detail)
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+            .into()
+    }));
+    widget::column::with_children(vec![
+        widget::column::with_children(heading)
+            .spacing(space::XS)
+            .into(),
+        body,
+    ])
+    .spacing(space::S)
+    .width(Length::Fill)
+    .into()
+}
+
+fn open_folder<'a>(label: impl Into<std::borrow::Cow<'a, str>>) -> Element<'a, Message> {
+    button::primary(label)
+        .icon(Icon::OpenFolder)
+        .id(widget::Id::new("start.open-folder"))
+        .on_press(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
+        .into()
+}
+
+/// Rows on one raised surface, with a rule between them.
+fn list(rows: Vec<Element<'_, Message>>) -> Element<'_, Message> {
+    let mut lines = Vec::with_capacity(rows.len() * 2);
+    for (index, row) in rows.into_iter().enumerate() {
+        if index > 0 {
+            lines.push(design::horizontal_rule());
+        }
+        lines.push(row);
+    }
+    widget::container(widget::column::with_children(lines))
+        .class(design::surface(
+            Some(design::raised),
+            [design::RADIUS_M; 4],
+            true,
+        ))
+        .padding(design::BORDER_WIDTH)
+        .width(Length::Fill)
+        .into()
+}
+
+/// The command that installs an agent, for the person to run themselves.
+fn install_help<'a>(provider: Provider, lead: bool) -> Element<'a, Message> {
+    let name = agent_name(provider);
+    let copy = if lead {
+        button::primary("Copy")
+    } else {
+        button::secondary("Copy")
+    };
+    let command = widget::container(
+        widget::row::with_children(vec![
+            design::body(account_ui::install_command(provider))
+                .font(iced::Font::MONOSPACE)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .into(),
+            copy.icon(Icon::Copy)
+                .name(format!("Copy the command that installs {name}"))
+                .on_press(Message::Start(Action::CopyInstallCommand(provider)))
+                .into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center),
+    )
+    .padding([space::S, space::S, space::S, space::M])
+    .class(design::surface(
+        Some(design::raised),
+        [design::RADIUS_S; 4],
+        true,
+    ))
+    .width(Length::Fill);
+    let place = crate::device::selected()
+        .map_or_else(|| "this computer".to_owned(), |device| device.name.clone());
+    widget::column::with_children(vec![
+        command.into(),
+        widget::row::with_children(vec![
+            design::caption(format!(
+                "Run it in a terminal on {place}. This row updates by itself once {name} is installed."
+            ))
+            .width(Length::Fill)
+            .into(),
+            button::quiet("Read more")
+                .name(format!("Read more about installing {name}"))
+                .on_press(Message::AccountUi(account_ui::Action::Install(provider)))
+                .into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .into(),
+    ])
+    .spacing(space::S)
+    .padding([0.0, 0.0, space::M, 0.0])
+    .into()
+}
+
+#[cfg(test)]
+#[path = "start_ui/tests.rs"]
+mod tests;

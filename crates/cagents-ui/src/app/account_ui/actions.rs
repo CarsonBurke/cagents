@@ -298,7 +298,7 @@ impl Cagents {
 
     /// Judges again, on the shell's `PATH`, which accounts have a CLI to ask,
     /// restoring what the cache has for any found only there.
-    pub(super) fn locate_accounts(&mut self) -> Task<Message> {
+    pub(in crate::app) fn locate_accounts(&mut self) -> Task<Message> {
         self.locate_accounts_for(None)
     }
 
@@ -2882,7 +2882,7 @@ impl Cagents {
         }
     }
 
-    pub(super) fn refresh_login_watch(&mut self, id: &AccountId, now: Millis) {
+    pub(in crate::app) fn refresh_login_watch(&mut self, id: &AccountId, now: Millis) {
         let watch = self.login_watch(id);
         if let Some(state) = self.account_ui.account_mut(id)
             && state.probe.watch_login(watch, now)

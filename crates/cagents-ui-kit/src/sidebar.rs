@@ -283,6 +283,9 @@ pub struct SidebarModel {
     /// The device whose projects this window shows, or `None` for this
     /// computer. Its menus offer only what runs there.
     pub device: Option<String>,
+    /// Whether the workspace shows the start page, which has the button that
+    /// opens a first folder, so an empty list offers none of its own.
+    pub beside_start_page: bool,
     /// Revisioned and `Arc`-backed so the navigation list can snapshot and
     /// recognize an unchanged project list in O(1) on every frame.
     pub projects: SharedRevisioned<Vec<SidebarProject>>,

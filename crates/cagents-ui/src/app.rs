@@ -174,6 +174,7 @@ mod shared_views;
 mod sidebar_selection_ui;
 mod sidebar_ui;
 mod source_control_ui;
+mod start_ui;
 mod startup_gate;
 mod startup_restore;
 mod terminal_adoption;
@@ -406,6 +407,8 @@ pub struct Cagents {
     device_update_ui: device_update_ui::State,
     device_github: device_github::State,
     phone_ui: phone_ui::State,
+    /// What the workspace shows while no pane is open.
+    start_ui: start_ui::State,
     workspace: Workspace,
     durable: Arc<WorkspaceState>,
     cards: HashMap<CardId, CardRuntime>,
@@ -1621,6 +1624,7 @@ impl Application for Cagents {
             device_update_ui: device_update_ui::State::default(),
             device_github: device_github::State::default(),
             phone_ui: phone_ui::State::default(),
+            start_ui: start_ui::State::default(),
             account_ui: account_ui::State::installation().into(),
             sign_ins: account_ui::SignIns::default(),
             automation_ui: crate::automation_ui::State::default(),
@@ -1912,6 +1916,7 @@ impl Application for Cagents {
             part!("review request", self.review_request_subscription()),
             part!("git", self.git_subscription()),
             part!("account", self.account_subscription()),
+            part!("start page", self.start_subscription()),
             part!("automation", self.automation_subscription()),
             part!("prompt answering", self.prompt_answering_subscription()),
             part!("work", self.work_subscription()),
@@ -2140,165 +2145,8 @@ impl Application for Cagents {
             && self.workspace.shown().next().is_none()
         {
             self.slots_empty_view()
-        } else if self.workspace.shown().next().is_none() {
-            let directory = self
-                .terminal_directory()
-                .unwrap_or_else(|| STARTING_DIRECTORY.clone());
-            let scoped = self.active_workspace.is_some() || self.durable.active_channel.is_some();
-            let scope_name = self
-                .durable
-                .active_channel
-                .and_then(|id| {
-                    self.durable
-                        .channels
-                        .iter()
-                        .find(|channel| channel.id == id)
-                        .map(|channel| channel.title.clone())
-                })
-                .or_else(|| {
-                    directory
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                })
-                .unwrap_or_else(|| "Workspace".into());
-            let quick = |glyph, label: crate::interaction::TipBody<'static>, id, message| {
-                Element::from(
-                    crate::ui_controls::icon_button(glyph, label)
-                        .on_press(message)
-                        .id(widget::Id::new(id)),
-                )
-            };
-            let mut actions: Vec<Element<'_, Message>> = vec![
-                crate::interaction::tooltip(
-                    crate::ui_controls::button::primary("New conversation")
-                        .icon(Icon::Chat)
-                        .on_press(Message::ChromeUi(chrome_ui::Action::Launch(
-                            chrome_ui::NewTab::Thread,
-                        ))),
-                    workspace_widget::shortcut_tooltip(
-                        workspace_widget::GlobalShortcut::NewThread,
-                        &self.settings.keyboard_shortcuts,
-                    ),
-                ),
-                quick(
-                    Icon::History,
-                    "Resume conversation".into(),
-                    "empty.resume-conversation",
-                    Message::ResumeConversation(resume_ui::Action::Open),
-                ),
-                quick(
-                    Icon::Terminal,
-                    workspace_widget::shortcut_tooltip(
-                        workspace_widget::GlobalShortcut::NewTerminal,
-                        &self.settings.keyboard_shortcuts,
-                    )
-                    .into(),
-                    "empty.new-terminal",
-                    Message::NewTerminal,
-                ),
-            ];
-            // An editor needs a worktree to open on; without one the
-            // workspace offers only what can start anywhere.
-            if self.editor_worktree().is_some() {
-                actions.push(quick(
-                    Icon::TextFile,
-                    workspace_widget::shortcut_tooltip(
-                        workspace_widget::GlobalShortcut::NewEditor,
-                        &self.settings.keyboard_shortcuts,
-                    )
-                    .into(),
-                    "empty.new-editor",
-                    Message::NewEditor,
-                ));
-            }
-            actions.extend([
-                quick(
-                    Icon::Browser,
-                    if cfg!(target_os = "linux") {
-                        "New browser"
-                    } else {
-                        "Open in system browser"
-                    }
-                    .into(),
-                    "empty.new-browser",
-                    Message::NewBrowser,
-                ),
-                quick(
-                    Icon::Avatar,
-                    "Agent accounts".into(),
-                    "empty.accounts",
-                    Message::AccountUi(account_ui::Action::OpenPane),
-                ),
-            ]);
-            if !scoped {
-                actions.pop();
-            }
-            let primary = actions.remove(0);
-            let actions = widget::column::with_children(vec![
-                primary,
-                widget::row::with_children(actions)
-                    .align_y(Alignment::Center)
-                    .spacing(space::S)
-                    .into(),
-            ])
-            .spacing(space::M);
-            let mut content: Vec<Element<'_, Message>> = vec![
-                crate::ui_controls::passive_icon(Icon::Chat, 32),
-                design::display(if scoped {
-                    scope_name
-                } else {
-                    "Workspace".into()
-                })
-                .into(),
-                crate::interaction::tooltip(
-                    crate::ui_controls::FadeText::caption(display_path(&directory).into_owned())
-                        .edge(crate::ui_controls::FadeEdge::Start)
-                        .width(Length::Fill),
-                    directory.display().to_string(),
-                ),
-                actions.into(),
-            ];
-            if let Some(note) = self.no_chat_provider_note() {
-                content.push(design::caption(note).into());
-            }
-            if !scoped {
-                content.push(
-                    // The providers whose accounts the Accounts pane shows.
-                    widget::row::with_children(
-                        crate::agent::Provider::ALL
-                            .into_iter()
-                            .filter(|provider| {
-                                crate::account::Account::REPORTED.contains(provider)
-                                    && self.account_ui.uses(*provider)
-                            })
-                            .map(|provider| {
-                                let status = self.account_ui.provider_status(provider);
-                                let control = crate::ui_controls::icon_button(
-                                    crate::ui_controls::provider_icon(provider),
-                                    format!("{} · {status} · Manage accounts", provider.label()),
-                                )
-                                .on_press(Message::AccountUi(account_ui::Action::OpenPane));
-                                Element::from(if status == "Account available" {
-                                    control.tone(design::Tone::Themed(design::success_color))
-                                } else {
-                                    control
-                                })
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                    .spacing(space::M)
-                    .into(),
-                );
-            }
-            let surface =
-                widget::container(widget::column::with_children(content).spacing(space::L))
-                    .padding(space::XL)
-                    .width(Length::Fill)
-                    .max_width(440);
-            widget::container(surface)
-                .center(Length::Fill)
-                .padding(space::XL)
-                .into()
+        } else if let Some(page) = self.start_page() {
+            self.start_page_view(page)
         } else {
             let pane_env = self.global_pane_env(has_multiple_panes);
             workspace_widget::view(

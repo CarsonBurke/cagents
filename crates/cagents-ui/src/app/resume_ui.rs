@@ -1345,6 +1345,11 @@ impl Cagents {
         self.list_conversations(None)
     }
 
+    /// Whether the start page's list may still find its first conversation.
+    pub(super) fn start_page_conversations_pending(&self) -> bool {
+        !self.account_ui.registry_ready || self.resume_ui.indexing.is_some()
+    }
+
     /// Whether the picker or the start page is listing conversations.
     fn resume_listed_somewhere(&self) -> bool {
         self.resume_ui.open || self.resume_ui.on_page
@@ -1586,8 +1591,7 @@ impl Cagents {
                 }
                 // The first page holds the newest, which is all the start
                 // page lists: the rest of the histories stay unread.
-                let enough =
-                    self.resume_ui.on_page && matches!(progress, Progress::Found { .. });
+                let enough = self.resume_ui.on_page && matches!(progress, Progress::Found { .. });
                 let task = self.resume_indexed(progress);
                 if enough {
                     let state = &mut self.resume_ui;

@@ -305,6 +305,28 @@ impl State {
         }
     }
 
+    /// Records that `provider`'s own account answered a check just now, as
+    /// signed in to `email` where it names one.
+    #[cfg(test)]
+    pub(in crate::app) fn set_answer_for_test(
+        &mut self,
+        provider: Provider,
+        status: UsageStatus,
+        email: Option<&str>,
+    ) {
+        let now = self.now_ms;
+        let account = self
+            .account_mut(&Account::system(provider).id())
+            .expect("the CLI's own account");
+        let usage = account.usage_for_test();
+        usage.absent_since = None;
+        usage.snapshot = Some(UsageSnapshot::state(status, "", now));
+        usage.identity = email.map(|email| Identity {
+            email: Some(email.into()),
+            ..Identity::default()
+        });
+    }
+
     /// Marks what discovery found as waiting for the shell's `PATH`.
     #[cfg(test)]
     pub(in crate::app) fn set_provisional_for_test(&mut self) {
@@ -1925,7 +1947,7 @@ impl Action {
     }
 }
 
-fn now_ms() -> Millis {
+pub(super) fn now_ms() -> Millis {
     crate::chat::now_ms().unwrap_or_default()
 }
 
@@ -2991,7 +3013,7 @@ fn signs_in(account: &Account, recipe: &LaunchRecipe) -> bool {
 
 /// Whether the sign-in terminal `session` ended with its login finished:
 /// its CLI exited cleanly, rather than being closed or failing.
-fn signed_in(session: &TerminalSession) -> bool {
+pub(super) fn signed_in(session: &TerminalSession) -> bool {
     let exit = match &session.continuity {
         TerminalContinuity::RelaunchAvailable {
             last_exit: Some(exit),
