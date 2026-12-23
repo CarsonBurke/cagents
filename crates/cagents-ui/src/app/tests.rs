@@ -4965,6 +4965,10 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
             number: 1,
             url: Url::parse("https://github.com/o/r/pull/1").unwrap(),
         }),
+        Message::PullRequestUi(pull_request_ui::Action::OpenChanges {
+            card: focused,
+            path: PathBuf::from("/worktree"),
+        }),
         Message::PullRequestUi(pull_request_ui::Action::OpenCheck(
             Url::parse("https://example.com").unwrap(),
         )),

@@ -149,6 +149,8 @@ impl Cagents {
                 )
                 .map(Message::Repository),
             );
+        } else if let Some(opening) = review.opening_page(collapsed, modal_open) {
+            main.push(opening.map(move |action| Message::PullRequestReview { card: id, action }));
         } else {
             let explain = self.review_explained_in_main_area(id, collapsed);
             let (prompt, link) = review_placeholder(review, explain);
