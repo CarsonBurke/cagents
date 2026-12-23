@@ -1274,6 +1274,38 @@ waiting; pausing or resuming the automation, or closing its project, skips it.
 A precheck that passed before the wait is not run again. Once started, the
 run's history notes that it waited, unless it ends with an error of its own.
 
+A run whose account can't take its work waits as well, before it starts or
+wherever it was stopped, and says what for:
+
+- **Waiting for usage**: the account is at its limit. The run continues once the
+  limit resets, or sooner on another account that has room.
+- **Waiting for a sign-in**: the account is signed out. Sign in to it under
+  **Accounts** and the run continues by itself, within a minute or so. If you
+  sign in elsewhere, it can take about five minutes. You get one notification
+  for the account, however many automations wait for it, and it goes away once
+  none does.
+- **Waiting for the model**: there is no capacity for the chosen model now. The
+  run is tried again after a minute, then after longer waits. If there is still
+  none after several tries, the run fails and says so.
+
+A run that could not start at all, with nothing sent to its agent, reads
+**Trying again** with the reason. It is tried again after 15 seconds, then after
+1, 5 and 15 minutes, and fails if none of those works. A run whose chat is
+busy with other work asks once a minute until it is free.
+
+The automation's directory and account are checked before anything is created
+for a run. If the directory or the account is gone, the run fails without a new
+agent or channel, and the automation is paused until you fix it.
+
+A run moves to another account only where the automation is saved with your
+default one. An account chosen for the automation or its project is kept, and so
+is every account when you have no default. The next run starts on the saved
+account again. A run that was stopped continues in the same chat with a short
+prompt saying what happened; its own prompt is never sent twice. A stopped
+run holds no agent slot while it waits, so it may wait for one before it
+continues. All of this holds when the background service restarts in
+between.
+
 ### Keep one conversation across runs
 
 A fresh conversation closes the automation's idle provider after its result is

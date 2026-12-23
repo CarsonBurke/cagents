@@ -98,7 +98,7 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
     };
     let notice = "Continued on Work. Personal is out until Tuesday.";
     for ended in 0..3 {
-        let sent = continue_on_account(notice, ended);
+        let sent = continue_on_account(notice, CONTINUE_ON_ACCOUNT, ended);
         assert_eq!(sent.contains("in the background"), ended > 0);
         let Some(ItemContent::Delivery {
             kind,

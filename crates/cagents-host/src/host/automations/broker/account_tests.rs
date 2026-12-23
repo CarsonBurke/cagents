@@ -1,0 +1,842 @@
+//! An automation whose account can't take its work: each occurrence is done
+//! once in the end, or says what it waits for, and no prompt is sent twice.
+use super::{slot_tests::by_hand, *};
+use crate::{
+    account::{Account, UsageStatus},
+    agent::Provider,
+    agent_execution::{Destination, HostedSession, Run, State},
+    automations::{
+        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_RETRY, AWAITING_SIGN_IN, AWAITING_USAGE,
+        Automation, Definition, Schedule, SchedulePattern, When,
+    },
+    chat,
+    host::{
+        agent_execution::{
+            account_selection::tests::Accounts,
+            mailbox::Courier,
+            tests::{fixture as installation, fixture_after_a_reboot, isolated, settled},
+        },
+        model::automation_sign_ins::Untold,
+    },
+    test_timing::eventually,
+};
+
+struct Fixture {
+    host: SharedHost,
+    root: PathBuf,
+    accounts: Accounts,
+    handle: Handle,
+    automation: Automation,
+    /// Dropped first, so nothing it moves outlives its host.
+    courier: Option<Courier>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.courier = None;
+        let _ = crate::host::finish_chat_shutdown(&self.host);
+    }
+}
+
+impl Fixture {
+    /// An automation asked for `prompt` on the reader's default account.
+    /// Both accounts have a name and room.
+    fn new(prompt: &str) -> Self {
+        let (host, request, path) = installation();
+        let root = path.parent().unwrap().to_owned();
+        std::fs::write(root.join("capture-user-frames"), "").unwrap();
+        let accounts = Accounts::of(Provider::Claude);
+        accounts.edit(|registry| {
+            registry.set_label(&accounts.default, Some("Personal".into()));
+            registry.set_label(&accounts.other, Some("Work".into()));
+        });
+        accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+        accounts.keep(&accounts.other, UsageStatus::Ok, 0.1);
+        let Destination::New(agent) = request.destination else {
+            unreachable!()
+        };
+        let minute = (service::now().unwrap() / 60_000 % 60) as u8;
+        let automation = service::create(
+            &host,
+            Definition {
+                name: "Account fixture".into(),
+                prompt: prompt.into(),
+                agent,
+                when: When::Schedule(Schedule {
+                    // One occurrence is due just now.
+                    pattern: SchedulePattern::Hourly { minute },
+                    timezone: "UTC".into(),
+                }),
+                builtin: None,
+                visibility: None,
+                session_mode: SessionMode::Fresh,
+                reuse_minutes: None,
+                precheck: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            automation.definition.agent.account,
+            Some(accounts.default.id())
+        );
+        Self {
+            handle: by_hand(&host, &root),
+            courier: Some(Courier::start(&host).unwrap()),
+            host,
+            root,
+            accounts,
+            automation,
+        }
+    }
+
+    /// The project's account was chosen, so its work stays there.
+    fn pinned(prompt: &str) -> Self {
+        let fixture = Self::new(prompt);
+        fixture.accounts.edit(|registry| {
+            registry.set_project_default(&fixture.root.join("project"), &fixture.accounts.default);
+        });
+        fixture
+    }
+
+    fn fire(&self) -> Firing {
+        self.fire_of(&self.automation)
+    }
+
+    fn fire_of(&self, automation: &Automation) -> Firing {
+        let route = self.handle.route(&self.host, automation.id);
+        let (claim, _) = self
+            .handle
+            .claim_manual(
+                automation.id,
+                automation.execution_revision,
+                Uuid::new_v4(),
+                automation.next.clone(),
+                true,
+                &route,
+                service::now().unwrap(),
+            )
+            .unwrap();
+        let firing = claim.firing.clone();
+        self.handle.launch(&self.host, claim).unwrap();
+        firing
+    }
+
+    fn saved(&self, firing: &Firing) -> Firing {
+        self.handle
+            .0
+            .registry
+            .lock()
+            .unwrap()
+            .automation_firing(firing.id)
+            .unwrap()
+    }
+
+    fn ended(&self, firing: &Firing) -> Run {
+        let run = self.saved(firing).run.expect("the firing started");
+        settled(&self.host, run)
+    }
+
+    fn account(&self, firing: &Firing) -> Option<crate::account::AccountId> {
+        let agent = self.saved(firing).agent.unwrap();
+        let registry = self.handle.0.registry.lock().unwrap();
+        registry.agent(agent).unwrap().spec.account
+    }
+
+    /// Waits until the firing says it waits for `label`.
+    fn waits(&self, firing: &Firing, label: &str) -> String {
+        eventually("the firing saying what it waits for", || {
+            self.saved(firing).waits_for() == Some(label)
+        });
+        self.saved(firing).diagnostic.unwrap()
+    }
+
+    /// `account` was read just now, and has room.
+    fn has_room(&self, account: &Account) {
+        self.accounts.reported(
+            account,
+            UsageStatus::Ok,
+            0.1,
+            0.0,
+            service::now().unwrap() + 1,
+        );
+    }
+
+    /// The account the reader is still to be told to sign in to.
+    fn untold(&self) -> Option<Untold> {
+        let registry = self.handle.0.registry.lock().unwrap();
+        registry.untold_sign_in().unwrap()
+    }
+
+    /// Whether the notice `told` asked for has nothing left to ask for.
+    fn is_over(&self, told: &Untold) -> bool {
+        let registry = self.handle.0.registry.lock().unwrap();
+        registry
+            .automation_attention_resolved(told.automation, told.sequence)
+            .unwrap()
+    }
+
+    /// At most `slots` agents run at once.
+    fn allow(&self, slots: usize) {
+        use crate::agent_execution::concurrency::{Limits, Setting};
+        let mut registry = self.handle.0.registry.lock().unwrap();
+        registry.use_concurrency(Setting::fixed(Limits {
+            per_caller: slots,
+            total: slots,
+        }));
+    }
+
+    /// Brings the next look at the held run forward.
+    fn due(&self) {
+        self.handle
+            .0
+            .registry
+            .lock()
+            .unwrap()
+            .fixture_connection()
+            .execute_batch(
+                "UPDATE chat_limit_waits SET revision = revision + 1,
+                 record = json_replace(record, '$.waits_for.seen_ms', 1,
+                     '$.waits_for.until_ms', 1, '$.automation.again_ms', 1)",
+            )
+            .unwrap();
+        self.look();
+    }
+
+    /// Has the courier look at every held run now.
+    fn look(&self) {
+        let mailbox = self.host.services().mailbox().unwrap();
+        mailbox.continuations().look_now();
+        self.courier.as_ref().unwrap().wake_and_wait_for_scan();
+    }
+
+    /// Whether `firing`'s run waits to be sent by its scheduler.
+    fn is_unsent(&self, firing: &Firing) -> bool {
+        let firing = self.saved(firing);
+        let registry = self.handle.0.registry.lock().unwrap();
+        registry.unsent_automation_run(&firing).unwrap().is_some()
+    }
+
+    /// Waits until `firing`'s run is found not to have started, and has it
+    /// tried again now.
+    fn try_again(&self, firing: &Firing) {
+        eventually("the run is found unsent", || self.is_unsent(firing));
+        self.handle.tick(&self.host).unwrap();
+        for unsent in self.handle.0.unsent.lock().unwrap().values_mut() {
+            unsent.retry = Instant::now();
+        }
+        self.handle.tick(&self.host).unwrap();
+    }
+
+    /// An automation whose agents start under Work, which doesn't let them
+    /// until [`starts_again`](Self::starts_again).
+    fn that_cannot_start(&self, when: When) -> Automation {
+        std::fs::write(self.refusal(), "").unwrap();
+        let mut definition = self.automation.definition.clone();
+        definition.name = "Work's".into();
+        definition.agent.account = Some(self.accounts.other.id());
+        definition.when = when;
+        service::create(&self.host, definition).unwrap()
+    }
+
+    fn starts_again(&self) {
+        std::fs::remove_file(self.refusal()).unwrap();
+    }
+
+    fn refusal(&self) -> PathBuf {
+        let home = self.accounts.other.resolved_home().unwrap();
+        home.join("refuse-start")
+    }
+
+    /// The computer restarts, and the next daemon serves.
+    fn reboot(&mut self) {
+        self.courier = None;
+        crate::host::finish_chat_shutdown(&self.host).unwrap();
+        let (host, _, path) = fixture_after_a_reboot();
+        crate::host::model::Registry::at(&path)
+            .unwrap()
+            .interrupt_unproven_agent_runs(service::now().unwrap())
+            .unwrap();
+        self.handle = by_hand(&host, &self.root);
+        self.host = host;
+        self.courier = Some(Courier::start(&self.host).unwrap());
+    }
+
+    /// Has the automation's schedule start it now.
+    fn occurs(&self) -> Option<Firing> {
+        let now = service::now().unwrap();
+        let schedule = self.automation.definition.when.schedule().unwrap();
+        let due = Compiled::new(schedule)
+            .unwrap()
+            .next_after(now - 59 * 60 * 1000)
+            .unwrap();
+        let id = self.automation.id;
+        let registry = || self.handle.0.registry.lock().unwrap();
+        let revision = registry().automation(id).unwrap().revision;
+        registry()
+            .set_automation_enabled(id, revision, Some(due), true, now)
+            .unwrap();
+        self.handle.tick(&self.host).unwrap();
+        registry()
+            .automation_history(None, None, 1)
+            .unwrap()
+            .firings
+            .pop()
+    }
+
+    /// Claude keeps the history of each conversation it starts.
+    fn keeps_history(&self) {
+        std::fs::write(
+            self.root.join("new-history"),
+            concat!(
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Begun"}]}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Has the agent of `firing` keep the ID its provider gave the
+    /// conversation, as the process that outlives the daemon does.
+    fn names_conversation(&self, firing: &Firing) {
+        let arguments = std::fs::read_to_string(self.root.join("claude-arguments")).unwrap();
+        let id = arguments
+            .lines()
+            .find_map(|argument| argument.strip_prefix("--session-id="))
+            .expect("a new conversation is given its ID");
+        let agent = self.saved(firing).agent.unwrap();
+        let mut registry = self.handle.0.registry.lock().unwrap();
+        let Some(HostedSession::Chat(bound)) = registry.agent(agent).unwrap().session else {
+            panic!("the agent runs in a chat");
+        };
+        let mut named = bound.clone();
+        named.launch.session_id = Some(id.into());
+        assert!(
+            registry
+                .adopt_authenticated_agent_session(
+                    &[HostedSession::Chat(bound)],
+                    &HostedSession::Chat(named),
+                )
+                .unwrap()
+        );
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.join("user-frames"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The run `firing` started ended well, asked once to begin and once to
+    /// go on.
+    fn assert_went_on(&self, firing: &Firing) -> String {
+        let run = self.ended(firing);
+        assert_eq!(run.state, State::Succeeded, "{run:?}");
+        let prompts = self.prompts();
+        let [_, on] = prompts.as_slice() else {
+            panic!("each prompt is sent once: {prompts:?}");
+        };
+        assert!(on.contains(chat::CARRY_ON), "{on}");
+        on.clone()
+    }
+}
+
+#[test]
+fn a_new_run_starts_on_an_account_with_room() {
+    if isolated(
+        "host::automations::broker::account_tests::a_new_run_starts_on_an_account_with_room",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let default = &fixture.accounts.default;
+    fixture.accounts.keep(default, UsageStatus::Limited, 1.0);
+    let firing = fixture.fire();
+    assert_eq!(fixture.account(&firing), Some(fixture.accounts.other.id()));
+    assert_eq!(fixture.ended(&firing).state, State::Succeeded);
+    // Its next run starts where it was saved to again.
+    let registry = fixture.handle.0.registry.lock().unwrap();
+    let saved = registry.automation(fixture.automation.id).unwrap();
+    assert_eq!(saved.definition.agent.account, Some(default.id()));
+}
+
+/// The scheduler that starts it is not the one that had it wait.
+#[test]
+fn a_new_run_waits_for_the_account_chosen_for_it() {
+    if isolated(
+        "host::automations::broker::account_tests::a_new_run_waits_for_the_account_chosen_for_it",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::pinned("Read the owned fixture");
+    let default = &fixture.accounts.default;
+    fixture.accounts.keep(default, UsageStatus::NeedsLogin, 0.0);
+    let firing = fixture.fire();
+    let saved = fixture.saved(&firing);
+    assert!(saved.awaits_start(), "{saved:?}");
+    assert_eq!(saved.state_label(), AWAITING_SIGN_IN);
+    assert_eq!(
+        saved.diagnostic.as_deref(),
+        Some(
+            "Waiting for a sign-in: Personal is signed out. Sign in to it under Accounts, and the run starts by itself."
+        )
+    );
+    fixture.handle.tick(&fixture.host).unwrap();
+    assert!(fixture.saved(&firing).awaits_start());
+
+    // It is signed in, and then out of usage.
+    fixture.accounts.reported(
+        default,
+        UsageStatus::Limited,
+        1.0,
+        0.0,
+        service::now().unwrap(),
+    );
+    let next = by_hand(&fixture.host, &fixture.root);
+    next.tick(&fixture.host).unwrap();
+    assert_eq!(fixture.saved(&firing).state_label(), AWAITING_USAGE);
+
+    fixture.has_room(default);
+    let next = by_hand(&fixture.host, &fixture.root);
+    next.tick(&fixture.host).unwrap();
+    let run = fixture.ended(&firing);
+    assert_eq!(run.state, State::Succeeded, "{run:?}");
+    assert_eq!(fixture.account(&firing), Some(default.id()));
+    assert_eq!(fixture.prompts().len(), 1);
+}
+
+/// While no agent runs, nothing reads its account again, so what was last
+/// read of it still holds. After a day a run finds out by itself.
+#[test]
+fn a_new_run_waits_on_what_was_last_read_of_its_account() {
+    if isolated("host::automations::broker::account_tests::a_new_run_waits_on_what_was_last_read_of_its_account").is_some() {
+        return;
+    }
+    const HOUR: u64 = 60 * 60 * 1000;
+    let mut fixture = Fixture::pinned("Read the owned fixture");
+    // Nothing reads the account during the test.
+    fixture.courier = None;
+    fixture.host.services().set_mailbox(None);
+    let read = |status, used, ago| {
+        let at = service::now().unwrap() - ago;
+        // An older reading replaces no newer one.
+        let cache = crate::account::cache::Cache::installation().unwrap();
+        std::fs::remove_file(cache.path()).unwrap();
+        fixture
+            .accounts
+            .reported(&fixture.accounts.default, status, used, 0.0, at);
+    };
+    let tick = || {
+        by_hand(&fixture.host, &fixture.root)
+            .tick(&fixture.host)
+            .unwrap();
+    };
+    read(UsageStatus::NeedsLogin, 0.0, 3 * HOUR);
+    let firing = fixture.fire();
+    assert_eq!(fixture.saved(&firing).state_label(), AWAITING_SIGN_IN);
+    read(UsageStatus::Limited, 1.0, 2 * HOUR);
+    tick();
+    assert_eq!(fixture.saved(&firing).state_label(), AWAITING_USAGE);
+    read(UsageStatus::NeedsLogin, 0.0, 25 * HOUR);
+    tick();
+    assert_eq!(fixture.ended(&firing).state, State::Succeeded);
+}
+
+/// However many runs wait for the same account, the reader is told once.
+#[test]
+fn a_signed_out_account_makes_one_notice() {
+    if isolated("host::automations::broker::account_tests::a_signed_out_account_makes_one_notice")
+        .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::pinned("Read the owned fixture");
+    let default = &fixture.accounts.default;
+    fixture.accounts.keep(default, UsageStatus::NeedsLogin, 0.0);
+    let another = {
+        let mut definition = fixture.automation.definition.clone();
+        definition.name = "Another".into();
+        service::create(&fixture.host, definition).unwrap()
+    };
+    let first = fixture.fire();
+    let told = fixture.untold().expect("the reader is told");
+    assert_eq!(told.automation, fixture.automation.id);
+    let second = fixture.fire_of(&another);
+    assert_eq!(fixture.saved(&second).state_label(), AWAITING_SIGN_IN);
+    assert_eq!(fixture.untold(), Some(told.clone()));
+    fixture
+        .handle
+        .0
+        .registry
+        .lock()
+        .unwrap()
+        .told_of_sign_in(&told)
+        .unwrap();
+    assert_eq!(fixture.untold(), None);
+    assert!(!fixture.is_over(&told));
+    fixture.handle.tick(&fixture.host).unwrap();
+    assert_eq!(fixture.untold(), None);
+
+    // Both go on once it is signed in, and it is said again if it is signed
+    // out another time.
+    fixture.has_room(default);
+    by_hand(&fixture.host, &fixture.root)
+        .tick(&fixture.host)
+        .unwrap();
+    assert_eq!(fixture.ended(&first).state, State::Succeeded);
+    assert_eq!(fixture.ended(&second).state, State::Succeeded);
+    assert!(fixture.is_over(&told));
+    fixture.handle.tick(&fixture.host).unwrap();
+    fixture.accounts.reported(
+        default,
+        UsageStatus::NeedsLogin,
+        0.0,
+        0.0,
+        service::now().unwrap() + 2,
+    );
+    let third = fixture.fire();
+    assert_eq!(fixture.saved(&third).state_label(), AWAITING_SIGN_IN);
+    let again = fixture.untold().expect("the reader is told again");
+    assert_ne!(again.evidence_key(), told.evidence_key());
+}
+
+#[test]
+fn a_run_its_sign_in_stopped_goes_on_once_signed_in() {
+    if isolated("host::automations::broker::account_tests::a_run_its_sign_in_stopped_goes_on_once_signed_in").is_some() {
+        return;
+    }
+    let fixture = Fixture::pinned("SIGNED_OUT");
+    let default = &fixture.accounts.default;
+    let firing = fixture.fire();
+    fixture.accounts.keep(default, UsageStatus::NeedsLogin, 0.0);
+    let said = fixture.waits(&firing, AWAITING_SIGN_IN);
+    assert!(said.contains("Personal is signed out"), "{said}");
+    fixture.due();
+    assert_eq!(fixture.prompts().len(), 1, "it is still signed out");
+
+    fixture.has_room(default);
+    fixture.due();
+    let on = fixture.assert_went_on(&firing);
+    assert!(on.contains("It is signed in again."), "{on}");
+}
+
+#[test]
+fn a_run_the_models_capacity_stopped_goes_on_later() {
+    if isolated(
+        "host::automations::broker::account_tests::a_run_the_models_capacity_stopped_goes_on_later",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::pinned("NO_CAPACITY");
+    let firing = fixture.fire();
+    fixture.waits(&firing, AWAITING_CAPACITY);
+    assert_eq!(fixture.prompts().len(), 1);
+    fixture.due();
+    let on = fixture.assert_went_on(&firing);
+    assert!(on.contains("had no capacity"), "{on}");
+}
+
+/// It may wait for days, so it holds neither an agent slot nor an update.
+#[test]
+fn a_waiting_run_holds_nothing_up_and_takes_a_slot_to_go_on() {
+    if isolated("host::automations::broker::account_tests::a_waiting_run_holds_nothing_up_and_takes_a_slot_to_go_on").is_some() {
+        return;
+    }
+    let fixture = Fixture::pinned("NO_CAPACITY");
+    fixture.allow(1);
+    let firing = fixture.fire();
+    fixture.waits(&firing, AWAITING_CAPACITY);
+    let run = fixture.saved(&firing).run.unwrap();
+    {
+        let registry = fixture.handle.0.registry.lock().unwrap();
+        assert!(registry.held_run_has_slot(run).unwrap());
+        assert_eq!(registry.agent_update_holds(None).unwrap(), []);
+    }
+    fixture.allow(0);
+    fixture.due();
+    fixture.waits(&firing, AWAITING_AGENT_SLOT);
+    assert_eq!(fixture.prompts().len(), 1);
+    fixture.allow(1);
+    fixture.due();
+    fixture.assert_went_on(&firing);
+}
+
+#[test]
+fn a_waiting_run_ends_when_it_is_cancelled() {
+    if isolated("host::automations::broker::account_tests::a_waiting_run_ends_when_it_is_cancelled")
+        .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::pinned("NO_CAPACITY");
+    let firing = fixture.fire();
+    fixture.waits(&firing, AWAITING_CAPACITY);
+    fixture
+        .handle
+        .cancel(fixture.automation.id, firing.id)
+        .unwrap();
+    assert_eq!(fixture.ended(&firing).state, State::Cancelled);
+    fixture.courier.as_ref().unwrap().wake_and_wait_for_scan();
+    assert_eq!(fixture.prompts().len(), 1);
+}
+
+#[test]
+fn a_scheduled_run_that_waits_ends_when_its_automation_is_paused() {
+    if isolated("host::automations::broker::account_tests::a_scheduled_run_that_waits_ends_when_its_automation_is_paused").is_some() {
+        return;
+    }
+    let fixture = Fixture::pinned("NO_CAPACITY");
+    let id = fixture.automation.id;
+    let registry = || fixture.handle.0.registry.lock().unwrap();
+    let firing = fixture.occurs().unwrap();
+    fixture.waits(&firing, AWAITING_CAPACITY);
+
+    let revision = registry().automation(id).unwrap().revision;
+    service::process_under_control(
+        &fixture.host,
+        crate::agent_execution::Authority::default(),
+        crate::automations::Request::SetEnabled {
+            id,
+            revision,
+            enabled: false,
+            confirmed: true,
+        },
+    )
+    .unwrap();
+    let run = fixture.ended(&firing);
+    assert_eq!(run.state, State::Failed, "{run:?}");
+    assert_eq!(fixture.prompts().len(), 1);
+}
+
+#[test]
+fn a_run_goes_on_under_another_account_as_the_same_run() {
+    if isolated("host::automations::broker::account_tests::a_run_goes_on_under_another_account_as_the_same_run").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("USAGE_LIMIT");
+    fixture.keeps_history();
+    let firing = fixture.fire();
+    let on = fixture.assert_went_on(&firing);
+    assert!(on.contains("Continued on Work. Personal is out"), "{on}");
+}
+
+/// The daemon that sees the reset is not the one the limit stopped it under.
+#[test]
+fn a_run_waits_for_usage_across_a_restart() {
+    if isolated("host::automations::broker::account_tests::a_run_waits_for_usage_across_a_restart")
+        .is_some()
+    {
+        return;
+    }
+    let mut fixture = Fixture::pinned("USAGE_LIMIT");
+    fixture.keeps_history();
+    let firing = fixture.fire();
+    let default = &fixture.accounts.default;
+    fixture.accounts.keep(default, UsageStatus::Limited, 1.0);
+    let said = fixture.waits(&firing, AWAITING_USAGE);
+    assert!(said.contains("Personal is out until "), "{said}");
+
+    fixture.reboot();
+    fixture.handle.tick(&fixture.host).unwrap();
+    fixture.due();
+    fixture.waits(&firing, AWAITING_USAGE);
+    assert_eq!(fixture.prompts().len(), 1, "it is still out");
+
+    fixture.has_room(&fixture.accounts.default);
+    fixture.due();
+    let on = fixture.assert_went_on(&firing);
+    assert!(on.contains("There is usage again."), "{on}");
+}
+
+/// The same run is tried again, so its agent and its request stay the same.
+#[test]
+fn a_run_that_could_not_start_is_tried_again() {
+    if isolated(
+        "host::automations::broker::account_tests::a_run_that_could_not_start_is_tried_again",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let when = fixture.automation.definition.when.clone();
+    let firing = fixture.fire_of(&fixture.that_cannot_start(when));
+    fixture.waits(&firing, AWAITING_RETRY);
+    let before = fixture.saved(&firing);
+    fixture.handle.tick(&fixture.host).unwrap();
+    assert!(fixture.is_unsent(&firing), "it waits before it tries again");
+    {
+        let registry = fixture.handle.0.registry.lock().unwrap();
+        assert_eq!(registry.agent_update_holds(None).unwrap(), []);
+    }
+
+    fixture.starts_again();
+    fixture.try_again(&firing);
+    let run = fixture.ended(&firing);
+    assert_eq!(run.state, State::Succeeded, "{run:?}");
+    let after = fixture.saved(&firing);
+    assert_eq!((after.run, after.agent), (before.run, before.agent));
+    assert_eq!(fixture.prompts().len(), 1);
+}
+
+#[test]
+fn a_run_that_never_starts_fails_once_in_the_end() {
+    if isolated(
+        "host::automations::broker::account_tests::a_run_that_never_starts_fails_once_in_the_end",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let when = fixture.automation.definition.when.clone();
+    let firing = fixture.fire_of(&fixture.that_cannot_start(when));
+    for _ in Unsent::DELAYS {
+        assert_eq!(fixture.saved(&firing).state, FiringState::Accepted);
+        fixture.try_again(&firing);
+    }
+    eventually("the last try failing", || fixture.is_unsent(&firing));
+    fixture.handle.tick(&fixture.host).unwrap();
+    let run = fixture.ended(&firing);
+    assert_eq!(run.state, State::Failed, "{run:?}");
+    let why = run.result.diagnostic.unwrap();
+    assert!(
+        why.starts_with("Gave up after 5 tries; nothing was sent."),
+        "{why}"
+    );
+    assert_eq!(fixture.prompts().len(), 0);
+}
+
+#[test]
+fn a_run_that_could_not_start_can_be_cancelled() {
+    if isolated(
+        "host::automations::broker::account_tests::a_run_that_could_not_start_can_be_cancelled",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let when = fixture.automation.definition.when.clone();
+    let automation = fixture.that_cannot_start(when);
+    let firing = fixture.fire_of(&automation);
+    fixture.waits(&firing, AWAITING_RETRY);
+    fixture.handle.cancel(automation.id, firing.id).unwrap();
+    assert_eq!(fixture.ended(&firing).state, State::Cancelled);
+    fixture.starts_again();
+    fixture.handle.tick(&fixture.host).unwrap();
+    assert!(!fixture.is_unsent(&firing));
+    assert_eq!(fixture.prompts().len(), 0);
+}
+
+/// A merge starts an automation once, so the one start it has is not lost with
+/// a provider that would not start, or with the daemon.
+#[test]
+fn a_merges_run_that_could_not_start_is_sent_after_a_restart() {
+    if isolated("host::automations::broker::account_tests::a_merges_run_that_could_not_start_is_sent_after_a_restart").is_some() {
+        return;
+    }
+    let mut fixture = Fixture::new("Read the owned fixture");
+    let automation = fixture.that_cannot_start(When::PullRequestMerged {
+        scope: crate::automations::PromptScope::Project,
+    });
+    let automation = service::enabled(
+        &fixture.host,
+        automation.id,
+        automation.revision,
+        true,
+        true,
+    )
+    .unwrap();
+    let merge = crate::automations::merges::Merge {
+        project: fixture.root.join("project"),
+        repository: "owner/code".into(),
+        number: 42,
+        title: "Fixture".into(),
+        url: "https://github.com/owner/code/pull/42".into(),
+        merged_at: "2026-12-01T10:00:00Z".into(),
+        merged_ms: 1,
+        worktree: fixture.root.join("project"),
+        branch: "fixture".into(),
+        uncommitted: Some(false),
+    };
+    let fire = |fixture: &Fixture| {
+        fixture
+            .handle
+            .fire_on_merge(automation.id, automation.execution_revision, &merge)
+    };
+    fire(&fixture).unwrap();
+    let firing = {
+        let registry = fixture.handle.0.registry.lock().unwrap();
+        registry.active_automation_firings().unwrap().remove(0)
+    };
+    fixture.waits(&firing, AWAITING_RETRY);
+
+    fixture.reboot();
+    fixture.starts_again();
+    assert!(fixture.is_unsent(&firing));
+    fixture.try_again(&firing);
+    assert_eq!(fixture.ended(&firing).state, State::Succeeded);
+    assert_eq!(fixture.prompts().len(), 1);
+    assert!(fire(&fixture).is_err(), "the merge started it already");
+}
+
+/// Its provider had the prompt, so it is not sent again: the conversation goes
+/// on from what it had done.
+#[test]
+fn a_run_cut_off_with_the_daemon_goes_on() {
+    if isolated("host::automations::broker::account_tests::a_run_cut_off_with_the_daemon_goes_on")
+        .is_some()
+    {
+        return;
+    }
+    let mut fixture = Fixture::new("HOLD_UNTIL_INTERRUPT");
+    fixture.keeps_history();
+    let firing = fixture.fire();
+    eventually("the turn beginning", || {
+        fixture.root.join("turn-open").exists()
+    });
+    fixture.names_conversation(&firing);
+    fixture.courier = None;
+    agent_execution::continuation::cut_off_at_exit(&fixture.host);
+    fixture.reboot();
+    fixture.look();
+    let run = fixture.ended(&firing);
+    assert_eq!(run.state, State::Succeeded, "{run:?}");
+    let prompts = fixture.prompts();
+    let [_, on] = prompts.as_slice() else {
+        panic!("each prompt is sent once: {prompts:?}");
+    };
+    assert!(on.contains(chat::CONTINUE_AFTER_CUT), "{on}");
+}
+
+/// A scheduled run is checked as one a person starts is: before it has an
+/// agent or a channel.
+#[test]
+fn a_scheduled_run_whose_directory_is_gone_leaves_nothing_behind() {
+    if isolated("host::automations::broker::account_tests::a_scheduled_run_whose_directory_is_gone_leaves_nothing_behind").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let project = fixture.root.join("project");
+    std::fs::rename(&project, fixture.root.join("elsewhere")).unwrap();
+    let firing = fixture.occurs().unwrap();
+    assert_eq!(firing.state, FiringState::Failed, "{firing:?}");
+    assert_eq!((firing.agent, firing.run), (None, None));
+    let registry = fixture.handle.0.registry.lock().unwrap();
+    let automation = registry.automation(fixture.automation.id).unwrap();
+    assert!(!automation.enabled);
+    assert_eq!(automation.channel, None);
+    let agents: usize = registry
+        .fixture_connection()
+        .query_row("SELECT count(*) FROM agents", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(agents, 0);
+}

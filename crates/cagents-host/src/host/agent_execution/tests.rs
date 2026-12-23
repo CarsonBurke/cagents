@@ -195,6 +195,12 @@ done
 if [ -e "$HOME/../runtime-settings" ]; then
   confirmed='{"current_permission_mode":"manual","model":"launch-model","models":[{"value":"updated-model","supportedEffortLevels":["high"]}],"fast_mode_state":"off"}'
 fi
+# Keeps the history a test gives each new conversation, where Claude does.
+if [ -e "$HOME/../new-history" ]; then
+  history="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(pwd -P | sed 's/[^[:alnum:]]/-/g')"
+  mkdir -p "$history"
+  [ -e "$history/$session.jsonl" ] || cp "$HOME/../new-history" "$history/$session.jsonl"
+fi
 while IFS= read -r frame; do
   case "$frame" in
     *'"type":"control_request"'*)
@@ -377,6 +383,17 @@ while IFS= read -r frame; do
           continue
           ;;
       esac
+      # Refuses the turn as a provider does for a sign-in that ended, or
+      # a model with no capacity.
+      for refusal in 'SIGNED_OUT Invalid API key · Please run /login' 'NO_CAPACITY Selected model is at capacity. Please try a different model.'; do
+        name=${refusal%% *}
+        case "$frame" in
+          *"$name"*) ;;
+          *) continue ;;
+        esac
+        printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":true,"result":"%s","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$n" "${refusal#* }" "$session"
+        continue 2
+      done
       case "$frame" in
         # Leaves the turn open until it is interrupted.
         *HOLD_UNTIL_INTERRUPT*)

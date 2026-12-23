@@ -97,6 +97,12 @@ impl RoutingEntry {
         self.catalog.as_ref()?.offers(model, now)
     }
 
+    /// Who was signed in when it was read, where that said.
+    #[cfg(feature = "host")]
+    pub fn identity(&self) -> Option<&super::Identity> {
+        self.entry.identity.as_ref()
+    }
+
     pub(super) fn antigravity_quota(
         &self,
         account: &super::Account,

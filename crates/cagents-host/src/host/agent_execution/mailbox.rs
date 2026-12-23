@@ -1611,7 +1611,7 @@ impl Handle {
         self.wake();
     }
 
-    pub(super) fn continuations(&self) -> &super::continuation::Continuations {
+    pub(in crate::host) fn continuations(&self) -> &super::continuation::Continuations {
         &self.0.continuations
     }
 

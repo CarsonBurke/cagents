@@ -9,8 +9,8 @@ use super::super::{
 };
 use super::{
     Registry, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND, active_run,
-    advance_agent_run_in, channel_open, decode, encode, is_live_agent, pin_agent_directory_in,
-    read_agent, require_checkout, require_placement, saved_conversation,
+    advance_agent_run_in, channel_open, decode, encode, is_live_agent, limits,
+    pin_agent_directory_in, read_agent, require_checkout, require_placement, saved_conversation,
 };
 use crate::{
     agent_execution::{
@@ -502,7 +502,8 @@ fn check_parent_depth(db: &Connection, origin: &Origin) -> Result<(), String> {
 /// caller's to wait on or close. A run holds
 /// one while it is its agent's head and unfinished, or while its interruption
 /// is unacknowledged and its agent is open. Runs queued behind a head wait
-/// for it and hold nothing.
+/// for it and hold nothing, and neither does an automation's run that waits
+/// for its account, which may take days.
 fn concurrency_refusal(
     db: &Connection,
     origin_json: &str,
@@ -515,11 +516,13 @@ fn concurrency_refusal(
              WHERE (r.state IN ('accepted', 'running', 'waiting')
                     AND NOT EXISTS(SELECT 1 FROM agent_runs e WHERE e.agent = r.agent
                         AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
+                    AND NOT ({held} AND json_extract(a.origin, '$.Automation') IS NOT NULL)
                     AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id
                         AND {UNACKNOWLEDGED_INTERRUPTION}))
                 OR ({UNACKNOWLEDGED_INTERRUPTION}
                     AND EXISTS(SELECT 1 FROM live_agents WHERE id=r.agent))
-             ORDER BY r.rowid"
+             ORDER BY r.rowid",
+            held = limits::HELD,
         ))
         .map_err(|error| error.to_string())?;
     let rows = query

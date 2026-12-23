@@ -40,6 +40,7 @@ pub(super) use automation_attention::AutomationAttentionReceipt;
 pub(crate) use automation_changes::AutomationsChanged;
 pub(super) mod automation_notifications;
 mod automation_proposals;
+pub(super) mod automation_sign_ins;
 mod automations;
 pub(super) mod browser_owners;
 #[cfg(test)]
@@ -51,7 +52,7 @@ mod command_rollback;
 pub(super) mod command_runs;
 mod command_schema;
 mod commands;
-pub(super) use automations::{Claimed, SlotRetry};
+pub(super) use automations::{AccountRoute, AccountWait, Claimed, SlotRetry, UnsentRun};
 pub(super) mod console_relaunch;
 mod execution;
 mod execution_deltas;
@@ -66,9 +67,9 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, EARLIER_MESSAGES, HeldRun, UNVERIFIED_BEHIND, UpdateSuspension,
+    AgentRunUpdateRisk, Cause, EARLIER_MESSAGES, HeldRun, UNVERIFIED_BEHIND, UpdateSuspension,
 };
-pub(super) use limit_waits::{KeptSettings, LimitWait, WaitPhase, WaitsFor};
+pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
 pub(super) mod automation_prompts;
@@ -104,7 +105,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 69;
+const SCHEMA_VERSION: u32 = 70;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -2267,6 +2268,10 @@ fn migrate_through(
     if version < 69 && target >= 69 {
         execution::limits::migrate_cuts(tx)?;
         schema::migration_checkpoint(69)?;
+    }
+    if version < 70 && target >= 70 {
+        automation_sign_ins::migrate(tx)?;
+        schema::migration_checkpoint(70)?;
     }
     Ok(())
 }

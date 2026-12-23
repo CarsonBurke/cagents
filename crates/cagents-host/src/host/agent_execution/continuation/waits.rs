@@ -60,6 +60,8 @@ const SPACING: Duration = Duration::from_secs(5);
 /// on there is left alone, at first and at most.
 const BACK_OFF: Duration = Duration::from_secs(5 * 60);
 const LONGEST_BACK_OFF: Duration = Duration::from_secs(60 * 60);
+/// How often in a row a conversation that can't be opened is tried again.
+const MOST_REOPENS: u16 = (OVERDUE.as_secs() / REOPEN.as_secs()) as u16;
 
 /// What only this daemon knows of a [`LimitWait`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -75,10 +77,24 @@ pub(super) struct Followed {
     missing: Option<u64>,
     /// How many attempts in a row were refused.
     failures: u8,
+    /// How many times in a row it could not be opened.
+    closed: u16,
     /// The person asked for it to go on now.
     pressed: bool,
     /// The windows were told that it is overdue.
     overdue: bool,
+}
+
+impl Followed {
+    /// The conversation was just stopped, after `turn` of the process that has
+    /// it, if one does.
+    pub(super) fn at(turn: Option<Turn>) -> Self {
+        Self {
+            turn,
+            original: turn.is_some(),
+            ..Self::default()
+        }
+    }
 }
 
 /// What to begin, and what was known when that was decided.
@@ -106,6 +122,8 @@ pub(super) enum After {
     Look,
     /// It could not be opened now.
     Closed,
+    /// As many agents run as may at once.
+    Slot,
     /// Nothing changed, and it is tried again a few times.
     Refused,
     Asked,
@@ -228,14 +246,9 @@ impl Continuations {
                 run,
             );
             registry.follow_limit_stop(wait)?;
-            self.state().waits.insert(
-                lineage,
-                Followed {
-                    turn: Some(stop.turn),
-                    original: true,
-                    ..Followed::default()
-                },
-            );
+            self.state()
+                .waits
+                .insert(lineage, Followed::at(Some(stop.turn)));
             Ok(())
         })?;
         tracing::info!(%chat, age_ms = now.saturating_sub(stop.at), "a usage limit stopped a conversation that is to go on");
@@ -378,8 +391,10 @@ impl Continuations {
                 .is_some_and(|(_, _, availability, _)| *availability == Availability::Running);
         if !followed.pressed {
             // Nobody was told that it goes on, so it does so only soon.
-            let forgotten =
-                original && wait.waits_for.is_none() && now > after(wait.stopped_ms, RECENT);
+            let forgotten = original
+                && wait.waits_for.is_none()
+                && wait.automation.is_none()
+                && now > after(wait.stopped_ms, RECENT);
             if forgotten || wait.run.is_some() && overdue(&wait, now) {
                 return Ok(Look::Over(stopped));
             }
@@ -445,12 +460,16 @@ impl Continuations {
             Some(until) => after(until, GRACE),
             None => after(waits.seen_ms, REREAD),
         };
+        let again = wait
+            .automation
+            .map_or(again, |automation| automation.due(waits, again));
         if now >= again {
             return Ok(Ok(true));
         }
         // A reading newer than the stop can show room before the reset.
         let here = now >= self.state().not_before(wait.lineage);
         let lifted = original
+            && wait.waits_for_usage()
             && !limited
             && here
             && waits.until_ms.is_none_or(|until| after(now, GRACE) < until);
@@ -567,7 +586,7 @@ impl Continuations {
                 After::Waits => Some(RECHECK),
                 After::Look => Some(SETTLING),
                 After::Closed => Some(REOPEN),
-                After::Refused => Some(RETRY),
+                After::Refused | After::Slot => Some(RETRY),
                 _ => None,
             };
             followed.look = look.map(|look| after(now, look));
@@ -576,7 +595,12 @@ impl Continuations {
                 After::Look | After::Closed => followed.failures,
                 _ => 0,
             };
-            let given_up = followed.failures >= super::ATTEMPTS;
+            followed.closed = match outcome.after {
+                After::Closed => followed.closed + 1,
+                After::Look => followed.closed,
+                _ => 0,
+            };
+            let given_up = followed.failures >= super::ATTEMPTS || followed.closed >= MOST_REOPENS;
             followed.pressed &= !given_up;
             if outcome.successor.is_some() {
                 // The next look finds where it is.
@@ -623,7 +647,7 @@ impl Continuations {
                     wait.phase = WaitPhase::Asking;
                 }),
                 After::Waits => self.change(courier, host, lineage, |_| {}),
-                After::Look | After::Closed | After::Refused => Ok(()),
+                After::Look | After::Closed | After::Refused | After::Slot => Ok(()),
             };
         if let Err(error) = settled {
             tracing::warn!(%chat, %error, "cannot save how a limited conversation goes on");
@@ -984,7 +1008,9 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
         .on
         .as_ref()
         .and_then(|on| accounts.account(provider, on))
-        && (here && accounts.has_room(&own, wait.stopped_ms, model, effort)
+        && (wait
+            .passed(&accounts, Some(&own), model, effort)
+            .unwrap_or_else(|| here && accounts.has_room(&own, wait.stopped_ms, model, effort))
             || waits.until_ms.is_none()
                 && accounts
                     .back(&own, model, effort)
@@ -1005,8 +1031,12 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
 }
 
 /// Whether the usage `wait` is for has been back so long that starting the old
-/// work again would surprise the person.
+/// work again would surprise the person. An automation starts work by itself
+/// as it is.
 fn overdue(wait: &LimitWait, now: u64) -> bool {
+    if wait.automation.is_some() {
+        return false;
+    }
     let back = wait.waits_for.as_ref().map_or(wait.stopped_ms, |waits| {
         waits.until_ms.unwrap_or(waits.seen_ms)
     });
@@ -1269,7 +1299,7 @@ fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, Str
         // Until it waits for something, it is about to go on, or the person
         // stopped it before it did. One that may have been asked needs them.
         let waits_for = wait.waits_for.as_ref();
-        if waits_for.is_none() && wait.phase != WaitPhase::Asking {
+        if waits_for.is_none() && wait.phase != WaitPhase::Asking || !wait.waits_for_usage() {
             continue;
         }
         let going = match &courier {
@@ -1358,7 +1388,7 @@ impl Continuations {
     }
 
     /// Has the next pass look at every wait, as the one a minute later does.
-    pub(super) fn look_now(&self) {
+    pub(in crate::host) fn look_now(&self) {
         for followed in self.state().waits.values_mut() {
             followed.look = None;
         }

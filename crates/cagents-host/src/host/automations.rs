@@ -8,6 +8,7 @@ mod notification_event;
 mod notifications;
 pub(super) mod precheck;
 pub(super) mod prompts;
+mod sign_in_notices;
 pub(super) use crate::automations::schedule;
 pub(super) mod service;
 pub(super) mod target;
