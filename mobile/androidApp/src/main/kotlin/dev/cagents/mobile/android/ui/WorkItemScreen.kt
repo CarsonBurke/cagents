@@ -336,8 +336,10 @@ fun WorkItemScreen(
             live = link.live,
         )
     }
+    // Merged, closed or its branch deleted, as far as the list the computer read says.
+    val gone = item != null && listed == null && work.work?.projects?.any { it.id == item.project && !it.reading && it.problem == null } == true
     question?.takeIf { model.merging }?.let {
-        MergeSheet(model, it, it.offer?.number ?: item?.pullRequest?.number ?: 0, unpushed = item?.unpushed == true, live = link.live)
+        MergeSheet(model, it, it.offer?.number ?: item?.pullRequest?.number ?: 0, gone, unpushed = item?.unpushed == true, live = link.live)
     }
     CompositionLocalProvider(LocalLive provides link.live, LocalClockAhead provides link.clockAhead) {
         Scaffold(
@@ -402,7 +404,7 @@ fun WorkItemScreen(
                 ) {
                     Page(
                         vm, item, reading,
-                        gone = listed == null && work.work?.projects?.any { it.id == item.project && !it.reading && it.problem == null } == true,
+                        gone = gone,
                         sessions = sessions,
                         note = when {
                             listed == null -> null

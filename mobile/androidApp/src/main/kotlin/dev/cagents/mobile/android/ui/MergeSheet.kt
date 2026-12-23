@@ -49,10 +49,12 @@ import dev.cagents.mobile.client.MergeQuestion.Doing
 import dev.cagents.mobile.protocol.MergeOffer
 
 /** What [question] asks about pull request [number], or why there is nothing to ask. */
-internal fun mergeHeading(question: MergeQuestion, number: Long): String {
+internal fun mergeHeading(question: MergeQuestion, number: Long, gone: Boolean = false): String {
     val offer = question.offer
     return when {
         offer?.merged == true -> "#$number is merged"
+        // Off the list the computer has nothing more to say of it.
+        question.lost && gone && question.doing == Doing.Unanswered -> "#$number is no longer open"
         question.lost && (question.doing == Doing.Unanswered || offer == null) -> "#$number may have merged"
         question.doing == Doing.Unanswered || offer?.held != null -> "#$number can't be merged now"
         offer == null -> "Merge #$number?"
@@ -67,7 +69,7 @@ internal fun mergeHeading(question: MergeQuestion, number: Long): String {
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: Long, unpushed: Boolean, live: Boolean) {
+internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: Long, gone: Boolean, unpushed: Boolean, live: Boolean) {
     val busy = question.doing == Doing.Merging
     val latestBusy by rememberUpdatedState(busy)
     // Back after a lost answer, whether it merged is known again.
@@ -87,7 +89,7 @@ internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: L
                 .padding(bottom = 16.dp),
         ) {
             val offer = question.offer
-            Heading(mergeHeading(question, number))
+            Heading(mergeHeading(question, number, gone))
             offer?.let { Subject(it) }
             if (unpushed && offer?.merged != true) SheetNote("The computer has commits this pull request lacks. They won't be merged.")
             // Why a merge failed says more than why asking after it did.
@@ -124,7 +126,7 @@ internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: L
                     onClick = model::confirmMerge,
                 )
                 question.mayAskAgain || offer != null && question.doing == Doing.Asking ->
-                    GoOnButton("Try again", "Checking…", busy = question.doing == Doing.Asking, enabled = live, onClick = model::askMerge)
+                    GoOnButton(if (question.lost) "Check again" else "Try again", "Checking…", busy = question.doing == Doing.Asking, enabled = live, onClick = model::askMerge)
                 question.doing != Doing.Asking -> GoOnButton("Close", "", busy = false, enabled = true) { model.merging = false }
             }
         }
