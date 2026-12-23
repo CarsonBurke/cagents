@@ -220,6 +220,9 @@ impl Cagents {
         }
         // A pane the pointer only passed over is not read.
         if focus_changed {
+            if self.input_focus.hover_focus.is_none() {
+                self.decision_inbox.note_focus_moved(focused);
+            }
             tasks.push(self.acknowledge_active_pane());
         }
         if self.chrome_ui.tabs_focus != focused {

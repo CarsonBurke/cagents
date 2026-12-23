@@ -214,11 +214,12 @@ pub enum SettingsField {
     ShortcutToggleTabFocus,
     ShortcutNextDecision,
     ShortcutEndChat,
+    ShortcutPreviousDecision,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 61] = [
+    pub const SHORTCUTS: [Self; 62] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -280,6 +281,7 @@ impl SettingsField {
         Self::ShortcutToggleTabFocus,
         Self::ShortcutNextDecision,
         Self::ShortcutEndChat,
+        Self::ShortcutPreviousDecision,
     ];
 
     /// The shortcut table in the order the settings pane lists it: as
@@ -297,7 +299,7 @@ impl SettingsField {
             .flat_map(|field| {
                 let follows = Self::SHORTCUTS_LISTED_BESIDE
                     .iter()
-                    .find(|(beside, _)| *beside == field)
+                    .filter(move |(beside, _)| *beside == field)
                     .map(|(_, placed)| *placed);
                 std::iter::once(field).chain(follows)
             })
@@ -305,9 +307,13 @@ impl SettingsField {
 
     /// Newer actions listed right after an older one they belong with,
     /// rather than at the end of the table.
-    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 6] = [
+    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 7] = [
         (Self::ShortcutCloseFocusedColumn, Self::ShortcutEndChat),
         (Self::ShortcutFilterAttention, Self::ShortcutNextDecision),
+        (
+            Self::ShortcutFilterAttention,
+            Self::ShortcutPreviousDecision,
+        ),
         (Self::ShortcutCyclePaneWidth, Self::ShortcutFitPanes),
         (Self::ShortcutOpenWorktrees, Self::ShortcutOpenCandidates),
         (Self::ShortcutNewTerminal, Self::ShortcutNewEditor),
@@ -387,8 +393,9 @@ impl SettingsField {
             Self::ShortcutOpenSettings => "Open settings",
             Self::ShortcutOpenWorktrees => "Open worktrees",
             Self::ShortcutOpenCandidates => "Open candidates",
-            Self::ShortcutNextDecision => "Next decision",
             Self::ShortcutEndChat => "End chat",
+            Self::ShortcutNextDecision => "Next agent to look at",
+            Self::ShortcutPreviousDecision => "Previous agent to look at",
             Self::ShortcutNewEditor => "New editor",
             Self::ShortcutToggleTabFocus => "Toggle Tab moves focus",
             Self::ShortcutMovePaneLeft => "Move pane left",
@@ -557,6 +564,7 @@ impl SettingsField {
             | Self::ShortcutOpenCandidates
             | Self::ShortcutNextDecision
             | Self::ShortcutEndChat
+            | Self::ShortcutPreviousDecision
             | Self::ShortcutNewEditor
             | Self::ShortcutToggleTabFocus
             | Self::ShortcutMovePaneLeft
@@ -638,6 +646,7 @@ pub(crate) struct ShortcutDraft {
     open_candidates: String,
     next_decision: String,
     end_chat: String,
+    previous_decision: String,
     new_editor: String,
     toggle_tab_focus: String,
     move_pane_left: String,
@@ -704,6 +713,7 @@ impl ShortcutDraft {
             open_candidates: settings::format_chords(&shortcuts.open_candidates),
             next_decision: settings::format_chords(&shortcuts.next_decision),
             end_chat: settings::format_chords(&shortcuts.end_chat),
+            previous_decision: settings::format_chords(&shortcuts.previous_decision),
             new_editor: settings::format_chords(&shortcuts.new_editor),
             toggle_tab_focus: settings::format_chords(&shortcuts.toggle_tab_focus),
             move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
@@ -1141,6 +1151,9 @@ impl SettingsDraft {
             }
             SettingsField::ShortcutNextDecision => self.keyboard_shortcuts.next_decision = value,
             SettingsField::ShortcutEndChat => self.keyboard_shortcuts.end_chat = value,
+            SettingsField::ShortcutPreviousDecision => {
+                self.keyboard_shortcuts.previous_decision = value
+            }
             SettingsField::ShortcutNewEditor => self.keyboard_shortcuts.new_editor = value,
             SettingsField::ShortcutToggleTabFocus => {
                 self.keyboard_shortcuts.toggle_tab_focus = value;
@@ -1349,6 +1362,10 @@ pub fn settings_update(
         }
         SettingsField::ShortcutEndChat => {
             next.keyboard_shortcuts.end_chat = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutPreviousDecision => {
+            next.keyboard_shortcuts.previous_decision = settings::parse_chords(value);
             Ok(())
         }
         SettingsField::ShortcutNewEditor => {
@@ -2012,6 +2029,7 @@ impl SettingsField {
             Self::ShortcutOpenCandidates => Some(Command::OpenCandidates),
             Self::ShortcutNextDecision => Some(Command::NextDecision),
             Self::ShortcutEndChat => Some(Command::EndChat),
+            Self::ShortcutPreviousDecision => Some(Command::PreviousDecision),
             Self::ShortcutNewEditor => Some(Command::NewEditor),
             Self::ShortcutToggleTabFocus => Some(Command::ToggleTabFocus),
             Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
@@ -2110,6 +2128,7 @@ impl ShortcutDraft {
             (Command::OpenCandidates, self.open_candidates.as_str()),
             (Command::NextDecision, self.next_decision.as_str()),
             (Command::EndChat, self.end_chat.as_str()),
+            (Command::PreviousDecision, self.previous_decision.as_str()),
             (Command::NewEditor, self.new_editor.as_str()),
             (Command::ToggleTabFocus, self.toggle_tab_focus.as_str()),
             (Command::MovePaneLeft, self.move_pane_left.as_str()),

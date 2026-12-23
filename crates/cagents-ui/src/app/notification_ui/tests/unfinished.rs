@@ -204,6 +204,35 @@ fn only_mark_as_done_settles_what_a_row_shows() {
     assert_eq!(window.outside(), [None, None]);
 }
 
+/// A worktree's row reads the news it shows, which a channel's panes show
+/// elsewhere, and "Mark all as read" reads all of it. Neither settles a
+/// failure.
+#[test]
+fn a_worktrees_row_and_the_palette_mark_news_as_read() {
+    let mut window = Window::new();
+    let session = window.session();
+    window.told(vec![cut_off(session.id, session.launch.provider, None)]);
+    let news = |window: &mut Window, action: Option<SidebarAction>| {
+        if let Some(action) = action {
+            drop(window.app.update(Message::Sidebar(action)));
+        } else {
+            window.app.sidebar_state.observe_card_update(window.card);
+            window.app.refresh_sidebar_channels();
+        }
+        window.app.sidebar_state.has_card_update(window.card)
+    };
+    let worktree = SidebarAction::MarkWorktreeRead(window.project, window.checkout);
+    assert!(news(&mut window, None));
+    assert!(news(&mut window, Some(worktree.clone())), "a channel's");
+    assert!(!news(&mut window, Some(SidebarAction::MarkAllRead)));
+    assert_eq!(window.channel(), Some("Cut off"));
+
+    Arc::make_mut(&mut window.app.durable).channels.clear();
+    assert!(news(&mut window, None));
+    assert!(!news(&mut window, Some(worktree)));
+    assert_eq!(window.outside(), [Some("Cut off"), Some("Cut off")]);
+}
+
 /// The Candidates list is told of every stopped chat, open here or not, and
 /// marks what it left as done where the record is an earlier session's.
 #[test]

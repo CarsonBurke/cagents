@@ -1428,6 +1428,7 @@ fn required_review_policy_does_not_claim_the_viewer_was_requested() {
     }
 }
 
+use super::context_menus::RowOffers;
 use super::test_support::*;
 use super::*;
 
@@ -3924,10 +3925,11 @@ fn a_channels_tooltip_and_name_say_what_it_left_unfinished() {
     );
 }
 
-/// Only a row that speaks for unfinished work offers to settle it.
+/// Only a row that speaks for unfinished work offers to settle it, and only
+/// a worktree's with news to read it.
 #[test]
-fn mark_as_done_is_offered_where_something_was_left_unfinished() {
-    use super::project_list::MARK_DONE_LABEL;
+fn a_row_offers_to_settle_and_read_what_it_shows() {
+    use super::project_list::{MARK_DONE_LABEL, MARK_READ_LABEL};
     let row = |unfinished: bool| {
         let channel = channel_with("Release prep", &[], 1);
         let channel = if unfinished {
@@ -3956,7 +3958,7 @@ fn mark_as_done_is_offered_where_something_was_left_unfinished() {
     );
 
     let (project, worktree) = (project_id(17), worktree(1, "feature", false).id);
-    let checkout = |unfinished| {
+    let checkout = |unread, unfinished| {
         context_controls(
             widget::Space::new().width(900).height(900),
             project,
@@ -3967,18 +3969,28 @@ fn mark_as_done_is_offered_where_something_was_left_unfinished() {
             false,
             ProjectMenus::default(),
             Some(1),
-            unfinished,
+            RowOffers { unread, unfinished },
         )
     };
-    assert_eq!(chosen_in_menu(checkout(false), MARK_DONE_LABEL), None);
     assert_eq!(
-        chosen_in_menu(checkout(true), MARK_DONE_LABEL).as_deref(),
-        Some(
-            &[SidebarAction::MarkDone(SelectionRow::Worktree(
-                project, worktree
-            ))][..]
-        )
+        chosen_in_menu(checkout(false, false), MARK_DONE_LABEL),
+        None
     );
+    let unread = [SidebarAction::MarkWorktreeRead(project, worktree)];
+    let done = [SidebarAction::MarkDone(SelectionRow::Worktree(
+        project, worktree,
+    ))];
+    for (offers, label, sent) in [
+        ((false, false), MARK_READ_LABEL, None),
+        ((true, false), MARK_READ_LABEL, Some(&unread[..])),
+        ((true, false), MARK_DONE_LABEL, None),
+        ((false, true), MARK_DONE_LABEL, Some(&done[..])),
+        ((true, true), MARK_READ_LABEL, Some(&unread[..])),
+        ((true, true), MARK_DONE_LABEL, Some(&done[..])),
+    ] {
+        let menu = checkout(offers.0, offers.1);
+        assert_eq!(chosen_in_menu(menu, label).as_deref(), sent, "{offers:?}");
+    }
 }
 
 /// A Folder's root has no row, so its header says what a chat there left
@@ -8144,7 +8156,7 @@ fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
         false,
         ProjectMenus::default(),
         Some(1),
-        false,
+        RowOffers::default(),
     );
     assert_eq!(
         chosen_in_menu(element, "Copy path").expect("project root offers Copy path"),
@@ -8189,7 +8201,7 @@ fn context_menu_preserves_child_cursors_and_primary_clicks() {
         false,
         ProjectMenus::default(),
         Some(1),
-        false,
+        RowOffers::default(),
     );
     let mut tree = Tree::new(&element);
     let viewport = Rectangle::with_size(Size::new(240.0, 32.0));
@@ -10393,7 +10405,7 @@ fn context_rows_survive_opening_and_closing_a_modal() {
             true,
             ProjectMenus::default(),
             Some(1),
-            false,
+            RowOffers::default(),
         )
     };
     let renderer = headless_renderer();

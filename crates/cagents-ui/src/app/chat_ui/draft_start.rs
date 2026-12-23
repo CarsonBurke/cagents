@@ -3177,7 +3177,17 @@ impl Cagents {
             runtime.error = None;
         }
         let snapshot = runtime.snapshot.clone();
+        let acted = matches!(
+            command,
+            Command::Prompt { .. }
+                | Command::Slash { .. }
+                | Command::Answer { .. }
+                | Command::RevisePlan { .. }
+        );
         runtime.commands.enqueue(pending, command, &snapshot);
+        if acted {
+            self.decision_inbox.note_acted(target.card);
+        }
         // The command queue owns `id` as soon as enqueue returns, even when
         // dispatch waits behind a command already in flight. Routing through
         // `dispatch_next_chat_command` keeps every dispatch behind the same

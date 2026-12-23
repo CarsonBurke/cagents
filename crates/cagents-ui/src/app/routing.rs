@@ -492,7 +492,11 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::NextFailed
             )
             | Message::AgentsUi(crate::agents_ui::Action::Open)
-            | Message::DecisionInbox(decision_inbox::Action::Next | decision_inbox::Action::Return)
+            | Message::DecisionInbox(
+                decision_inbox::Action::Next
+                    | decision_inbox::Action::Go(_)
+                    | decision_inbox::Action::Return
+            )
     )
 }
 

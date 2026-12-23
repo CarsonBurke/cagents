@@ -366,6 +366,10 @@ fn newer_shortcuts_are_listed_beside_the_ones_they_belong_with() {
             SettingsField::ShortcutFilterAttention,
             SettingsField::ShortcutNextDecision,
         ),
+        (
+            SettingsField::ShortcutNextDecision,
+            SettingsField::ShortcutPreviousDecision,
+        ),
     ] {
         let at = listed.iter().position(|field| *field == beside).unwrap();
         assert_eq!(listed[at + 1], placed);
