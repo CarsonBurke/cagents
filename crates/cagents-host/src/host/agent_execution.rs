@@ -3466,7 +3466,9 @@ fn suspend_for_update(
     if run.is_none() && handle.is_idle() {
         return Ok(());
     }
-    let Err(refusal) = handle.interrupt_owned(run, false).map_err(String::from) else {
+    let interrupted =
+        super::unfinished::stopping(host, Some(chat), || handle.interrupt_owned(run, false));
+    let Err(refusal) = interrupted.map_err(String::from) else {
         return Ok(());
     };
     // The turn already ended, perhaps at an earlier request of this update,
