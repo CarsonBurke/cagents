@@ -151,6 +151,26 @@ impl TerminalFilePart {
     }
 }
 
+/// Removes the file [`FilePart::upload`] `upload` left at `path`, the path the
+/// daemon answered, and its folder in the upload store. For a file no draft
+/// or message names, by whoever sent it.
+pub fn remove(path: &std::path::Path, upload: uuid::Uuid) -> std::io::Result<()> {
+    use crate::fs_safety::{self, Root};
+    let folder = upload.simple().to_string();
+    let elsewhere = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let name = path.file_name().ok_or_else(elsewhere)?;
+    let store = path
+        .parent()
+        .filter(|parent| parent.file_name() == Some(folder.as_ref()))
+        .and_then(std::path::Path::parent)
+        .ok_or_else(elsewhere)?;
+    let store = Root::open(store)?;
+    let held = fs_safety::open_directory_beneath(&store, folder.as_ref())
+        .map_err(std::io::Error::other)?;
+    fs_safety::unlink_within(&held, name).map_err(std::io::Error::other)?;
+    fs_safety::remove_directory_within(&store, folder.as_ref()).map_err(std::io::Error::other)
+}
+
 /// The name the device stores a file under: the last component of what it
 /// was called, if that is a usable file name, and `attachment` otherwise.
 #[cfg(feature = "host")]
@@ -1277,6 +1297,31 @@ mod tests {
             assert_eq!(partials(store), 1);
             forget_connection(connection);
             assert_eq!(partials(store), 0);
+        });
+    }
+
+    #[test]
+    fn a_file_no_message_took_is_removed_with_its_folder_and_nothing_else() {
+        with_store(|store| {
+            let mut kept = Vec::new();
+            for name in ["build.log", "notes.pdf"] {
+                let part = parts(b"fixture", name, Provider::Codex).remove(0);
+                let upload = part.upload;
+                let Reply::FileStaging {
+                    attachment: Some(attachment),
+                    ..
+                } = receive(9_011, part).unwrap()
+                else {
+                    panic!("a whole file is attached");
+                };
+                kept.push((attachment.path, upload));
+            }
+            let (path, upload) = &kept[0];
+            assert!(remove(path, kept[1].1).is_err());
+            assert!(path.exists());
+            remove(path, *upload).unwrap();
+            assert!(!store.join(upload.simple().to_string()).exists());
+            assert!(kept[1].0.exists());
         });
     }
 

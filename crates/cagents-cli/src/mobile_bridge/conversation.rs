@@ -28,7 +28,7 @@ use std::{
 use cagents_mobile_api as api;
 
 use super::{
-    Failure, Outbox, WatchSocket, daemon_lost, details,
+    Failure, Outbox, WatchSocket, daemon_lost, details, files,
     translate::{self, Mirror},
 };
 use cagents::{
@@ -54,10 +54,12 @@ pub enum Command {
         request: details::Request,
         slot: Arc<()>,
     },
-    ImagePrompt {
+    /// A message with images, files or both.
+    AttachedPrompt {
         id: u64,
         text: String,
         images: Vec<api::ImageUpload>,
+        files: files::Taken,
         mode: api::SendMode,
         slot: Arc<()>,
     },
@@ -509,19 +511,29 @@ impl Connection {
                 Ok(Input::Command(Command::Detail { id, request, slot })) => {
                     self.detail(&followed, id, request, slot)
                 }
-                Ok(Input::Command(Command::ImagePrompt {
+                Ok(Input::Command(Command::AttachedPrompt {
                     id,
                     text,
                     images,
+                    files,
                     mode,
                     slot,
-                })) => match details::upload(&followed.snapshot, text, images, mode) {
-                    Ok(command) => self.command(&mut followed, id, command, Some(slot)),
-                    Err(error) => {
-                        self.outbox.error(Some(id), error);
-                        Ok(())
+                })) => {
+                    let staged = files.attachments();
+                    match details::upload(&followed.snapshot, text, images, staged, mode) {
+                        Ok(command) => {
+                            files.sent();
+                            self.command(&mut followed, id, command, Some(slot))
+                        }
+                        Err(error) => {
+                            // Staged again before the phone hears, so it can
+                            // drop them.
+                            drop(files);
+                            self.outbox.error(Some(id), error);
+                            Ok(())
+                        }
                     }
-                },
+                }
                 Ok(Input::Command(Command::RefreshReadCheckpoint { id })) => {
                     self.refresh_read_checkpoint(&mut followed, id)
                 }
@@ -1062,7 +1074,7 @@ fn waiting_requests(inputs: &Receiver<Input>) -> impl Iterator<Item = u64> + '_ 
         Input::Command(
             Command::Chat { id, .. }
             | Command::Detail { id, .. }
-            | Command::ImagePrompt { id, .. }
+            | Command::AttachedPrompt { id, .. }
             | Command::RefreshReadCheckpoint { id }
             | Command::Read { id, .. },
         ) => Some(id),
@@ -1248,7 +1260,7 @@ pub(super) fn submission(
                         "Manage permissions from the conversation's settings or on the computer."
                     }
                     Unsendable::CommandWithAttachments | Unsendable::CompactWithAttachments => {
-                        "Send a photo with a message, not a command."
+                        "Send photos and files with a message, not a command."
                     }
                 },
             )

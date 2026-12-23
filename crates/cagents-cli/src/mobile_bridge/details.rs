@@ -442,15 +442,16 @@ impl Scope {
     }
 }
 
-/// The message with `images` as the conversation takes it, after each
-/// image is stored on this computer. `conversation.send_image` is a list of
-/// one. What would refuse the message is checked, and every image decoded,
+/// The message with `images` and then `files`, which are already on this
+/// computer, as the conversation takes it, after each image is stored here.
+/// `conversation.send_image` is a list of one image. What would refuse the message is checked, and every image decoded,
 /// before any is stored, so a message refused as malformed or unsendable
 /// leaves nothing behind.
 pub fn upload(
     snapshot: &chat::Snapshot,
     text: String,
     images: Vec<api::ImageUpload>,
+    files: Vec<chat::Attachment>,
     mode: api::SendMode,
 ) -> Result<chat::Command, api::Error> {
     if snapshot.exited || snapshot.read_only_reason.is_some() {
@@ -462,10 +463,14 @@ pub fn upload(
     if !snapshot.capabilities.attachments {
         return Err(error(
             api::ErrorCode::NotAllowed,
-            "This conversation cannot receive images.",
+            if files.is_empty() {
+                "This conversation cannot receive images."
+            } else {
+                "This conversation cannot receive files."
+            },
         ));
     }
-    if images.is_empty() || images.len() > api::MAX_UPLOAD_IMAGES {
+    if (images.is_empty() && files.is_empty()) || images.len() > api::MAX_UPLOAD_IMAGES {
         return Err(error(
             api::ErrorCode::BadRequest,
             &format!(
@@ -498,6 +503,7 @@ pub fn upload(
     let placeholders: Vec<_> = images
         .iter()
         .map(|image| chat::Attachment::file(&image.name))
+        .chain(files.iter().cloned())
         .collect();
     super::conversation::submission(snapshot, &text, &placeholders, mode)?;
     let decoded = images
@@ -507,7 +513,7 @@ pub fn upload(
     // A store that fails part way leaves the images before it stored, as
     // a message the daemon refuses leaves its images: stored images are
     // removed only by the person, on the computer.
-    let attachments = images
+    let mut attachments = images
         .iter()
         .zip(&decoded)
         .map(|(image, bytes)| {
@@ -520,6 +526,7 @@ pub fn upload(
             .map_err(|message| error(api::ErrorCode::Unavailable, &message))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    attachments.extend(files);
     Ok(chat::Command::Prompt {
         text: attachments.iter().fold(text, with_reference),
         attachments,
@@ -659,6 +666,7 @@ mod tests {
                         &snapshot,
                         "Compare these".into(),
                         images,
+                        Vec::new(),
                         api::SendMode::Queue
                     )
                     .unwrap()
@@ -675,6 +683,7 @@ mod tests {
                         &snapshot,
                         "Is [Image 6] like this?\n".into(),
                         images,
+                        Vec::new(),
                         api::SendMode::Send
                     )
                     .unwrap()
@@ -685,9 +694,53 @@ mod tests {
                 )
             );
             let most = vec![photo("a.png"); api::MAX_UPLOAD_IMAGES];
-            let (_, references) =
-                sent(upload(&snapshot, String::new(), most, api::SendMode::Send).unwrap());
+            let (_, references) = sent(
+                upload(
+                    &snapshot,
+                    String::new(),
+                    most,
+                    Vec::new(),
+                    api::SendMode::Send,
+                )
+                .unwrap(),
+            );
             assert_eq!(references.len(), api::MAX_UPLOAD_IMAGES);
+        });
+    }
+
+    #[test]
+    fn files_follow_the_images_and_need_no_mention_in_the_text() {
+        let file = || chat::Attachment::file("/fixture/uploads/build.log");
+        chat::attachment_assets::with_test_image(|_| {
+            let send = |text: &str, images| {
+                upload(
+                    &attachable(),
+                    text.into(),
+                    images,
+                    vec![file()],
+                    api::SendMode::Queue,
+                )
+            };
+            let Ok(chat::Command::Prompt {
+                text, attachments, ..
+            }) = send("Why does it fail?", vec![photo("a.png")])
+            else {
+                panic!("an upload is a prompt");
+            };
+            assert_eq!(text, "Why does it fail? [Image 2]");
+            assert_eq!(attachments.len(), 2);
+            assert_eq!(attachments[1], file());
+            let Ok(chat::Command::Prompt {
+                text, attachments, ..
+            }) = send("", Vec::new())
+            else {
+                panic!("an upload is a prompt");
+            };
+            assert_eq!((text.as_str(), attachments), ("", vec![file()]));
+            assert_eq!(
+                send("/compact", Vec::new()).unwrap_err().code,
+                api::ErrorCode::BadRequest
+            );
         });
     }
 
@@ -696,9 +749,15 @@ mod tests {
         let snapshot = attachable();
         chat::attachment_assets::with_test_image(|_| {
             let refused = |text: &str, images: Vec<api::ImageUpload>| {
-                upload(&snapshot, text.into(), images, api::SendMode::Send)
-                    .unwrap_err()
-                    .code
+                upload(
+                    &snapshot,
+                    text.into(),
+                    images,
+                    Vec::new(),
+                    api::SendMode::Send,
+                )
+                .unwrap_err()
+                .code
             };
             assert_eq!(refused("", Vec::new()), api::ErrorCode::BadRequest);
             assert_eq!(
@@ -740,6 +799,7 @@ mod tests {
                     &read_only,
                     String::new(),
                     vec![photo("a.png")],
+                    Vec::new(),
                     api::SendMode::Send
                 )
                 .unwrap_err()
@@ -753,6 +813,7 @@ mod tests {
                         &snapshot,
                         String::new(),
                         vec![photo("a.png")],
+                        Vec::new(),
                         api::SendMode::Send
                     )
                     .unwrap()
@@ -787,6 +848,7 @@ mod tests {
                 &snapshot,
                 text.into(),
                 vec![photo("photo.png")],
+                Vec::new(),
                 api::SendMode::Send,
             )
             .unwrap()
