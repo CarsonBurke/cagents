@@ -14,7 +14,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-// The current schema has 149 named objects. Keep room to diagnose a small
+// Schema 66 has 149 named objects, the most yet. Keep room to diagnose a small
 // layout mismatch and read one extra row to detect oversized input.
 const MAX_SCHEMA_OBJECTS: usize = 151;
 
@@ -248,11 +248,13 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            // An older daemon keeps receipts of stewarded candidates.
+            67 => super::retired_automation_steward::migrate(&tx)?,
             // An older daemon would carry on a run a usage limit holds as
             // though an update had stopped it.
             66 => super::execution::limits::downgrade(&tx)?,
             // An older daemon knows no candidate-steward automations or receipts.
-            65 => super::automation_steward::downgrade(&tx)?,
+            65 => super::retired_automation_steward::remove(&tx)?,
             // An older daemon does not record which agent lineage created a
             // channel.
             64 => tx
@@ -595,6 +597,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static SIXTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static SIXTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static SIXTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static SIXTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -651,6 +654,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         64 => &SIXTY_FOUR,
         65 => &SIXTY_FIVE,
         66 => &SIXTY_SIX,
+        67 => &SIXTY_SEVEN,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
