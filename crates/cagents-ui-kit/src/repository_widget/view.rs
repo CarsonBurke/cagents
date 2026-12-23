@@ -1604,118 +1604,175 @@ fn disk_notice<'a>(
     let reload = (!runtime.is_saving()).then_some(RepositoryAction::Reload { card });
     // What the failing component reported, beneath what it means.
     let mut cause = None;
-    let (heading, detail, actions): (Option<&str>, &str, Vec<Element<'a, RepositoryAction>>) =
-        if let Some(version) = &document.disk_version {
-            let comparing = runtime.current_disk_comparison().is_some();
-            let reload = choosable.then_some(RepositoryAction::Reload { card });
-            // A save that failed for its own reason, not because of this
-            // newer file, still needs saying.
-            let save_error = document
-                .error
-                .as_deref()
-                .filter(|error| !document.error_from_document_watch && *error != SAVE_CONFLICT);
-            // Autosave is only worth mentioning to someone who has it on.
-            let (heading, detail) = match (version.undone, runtime.auto_save) {
-                (true, true) => (
-                    "Undid a change from disk",
-                    "Your text no longer matches the file on disk, and autosave is paused until you choose. Reload takes the file on disk; Keep mine saves this text over it.",
-                ),
-                (true, false) => (
-                    "Undid a change from disk",
-                    "Your text no longer matches the file on disk. Reload takes the file on disk; Keep mine lets your next save replace it.",
-                ),
-                (false, true) => (
-                    "Changed on disk",
-                    "Your unsaved edits are kept, and autosave is paused until you choose. Reload takes the new version, and you can undo it.",
-                ),
-                (false, false) => (
-                    "Changed on disk",
-                    "Your unsaved edits are kept. Reload takes the new version, and you can undo it.",
-                ),
-            };
-            (
-                Some(heading),
-                save_error.unwrap_or(detail),
-                vec![
-                    button::primary("Reload")
-                        .description("Replace your edits with the file on disk")
-                        .on_press_maybe(reload)
-                        .into(),
-                    button::secondary("Compare")
-                        .instead("Hide comparison", comparing)
-                        .description("Show how your edits differ from the file on disk")
-                        .on_press(RepositoryAction::CompareWithDisk { card })
-                        .into(),
-                    button::secondary("Keep mine")
-                        .description("Keep your edits; the next save replaces the file on disk")
-                        .on_press_maybe(
-                            choosable.then_some(RepositoryAction::KeepBufferVersion { card }),
-                        )
-                        .into(),
-                ],
-            )
-        } else if let Some(unconfirmed) =
-            document.durability_warning().filter(|_| !document.conflict)
-        {
-            cause = Some(unconfirmed);
-            let (heading, detail) = match document.error.as_deref() {
-                Some(error) => (None, error),
-                // Says what each button does to the text, since the file and
-                // the buffer may differ by now.
-                None if runtime.auto_save => (
-                    Some("Saved, but not confirmed"),
-                    "Your last save is in the file, but it might not survive a power cut, because the disk didn't confirm it. Autosave waits until you choose: Retry save writes your text again; Reload keeps the file as it is, without anything you typed since.",
-                ),
-                None => (
-                    Some("Saved, but not confirmed"),
-                    "Your last save is in the file, but it might not survive a power cut, because the disk didn't confirm it. Retry save writes your text again; Reload keeps the file as it is, without anything you typed since.",
-                ),
-            };
-            (
-                heading,
-                detail,
-                vec![
-                    button::primary("Retry save")
-                        .description("Write your text to the file again")
-                        .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
-                            card,
-                            overwrite: false,
-                        }))
-                        .into(),
-                    button::secondary("Reload")
-                        .description(if document.dirty {
-                            "Drop what you typed since the save. You can undo it"
-                        } else {
-                            "Keep the file as it is on disk"
-                        })
-                        .on_press_maybe(reload)
-                        .into(),
-                ],
-            )
-        } else {
-            let error = document.error.as_deref()?;
-            let mut actions: Vec<Element<'a, RepositoryAction>> = Vec::new();
-            if document.conflict {
-                actions.push(
-                    button::primary("Reload")
-                        .description("Open the file as it is on disk now")
-                        .on_press_maybe(reload)
-                        .into(),
-                );
-                // Saving over a missing or unreadable file recreates it, which
-                // is the reader's call.
-                actions.push(
-                    button::secondary("Overwrite")
-                        .description("Save your edits over the file on disk")
-                        .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
-                            card,
-                            overwrite: true,
-                        }))
-                        .into(),
-                );
-            }
-            (None, error, actions)
+    let (heading, detail, actions): (
+        Option<&str>,
+        Cow<'a, str>,
+        Vec<Element<'a, RepositoryAction>>,
+    ) = if let Some(version) = &document.disk_version {
+        let comparing = runtime.current_disk_comparison().is_some();
+        let reload = choosable.then_some(RepositoryAction::Reload { card });
+        // A save that failed for its own reason, not because of this
+        // newer file, still needs saying.
+        let save_error = document
+            .error
+            .as_deref()
+            .filter(|error| !document.error_from_document_watch && *error != SAVE_CONFLICT);
+        // Autosave is only worth mentioning to someone who has it on.
+        let (heading, detail) = match (version.undone, runtime.auto_save) {
+            (true, true) => (
+                "Undid a change from disk",
+                "Your text no longer matches the file on disk, and autosave is paused until you choose. Reload takes the file on disk; Keep mine saves this text over it.",
+            ),
+            (true, false) => (
+                "Undid a change from disk",
+                "Your text no longer matches the file on disk. Reload takes the file on disk; Keep mine lets your next save replace it.",
+            ),
+            (false, true) => (
+                "Changed on disk",
+                "Your unsaved edits are kept, and autosave is paused until you choose. Reload takes the new version, and you can undo it.",
+            ),
+            (false, false) => (
+                "Changed on disk",
+                "Your unsaved edits are kept. Reload takes the new version, and you can undo it.",
+            ),
         };
+        (
+            Some(heading),
+            save_error.unwrap_or(detail).into(),
+            vec![
+                button::primary("Reload")
+                    .description("Replace your edits with the file on disk")
+                    .on_press_maybe(reload)
+                    .into(),
+                button::secondary("Compare")
+                    .instead("Hide comparison", comparing)
+                    .description("Show how your edits differ from the file on disk")
+                    .on_press(RepositoryAction::CompareWithDisk { card })
+                    .into(),
+                button::secondary("Keep mine")
+                    .description("Keep your edits; the next save replaces the file on disk")
+                    .on_press_maybe(
+                        choosable.then_some(RepositoryAction::KeepBufferVersion { card }),
+                    )
+                    .into(),
+            ],
+        )
+    } else if let Some(problem) = &document.disk_problem {
+        // A save that failed since is the newer news.
+        let save_error = document
+            .error
+            .as_deref()
+            .filter(|_| !document.error_from_document_watch);
+        cause = problem.cause().filter(|_| save_error.is_none());
+        let name = document
+            .path
+            .file_name()
+            .unwrap_or(document.path.as_os_str())
+            .to_string_lossy();
+        let save = |overwrite| {
+            runtime
+                .can_save()
+                .then_some(RepositoryAction::Save { card, overwrite })
+        };
+        let overwrite = || {
+            button::secondary("Overwrite")
+                .description("Save your text over what is there now")
+                .on_press_maybe(save(true))
+                .into()
+        };
+        let actions = match problem {
+            DiskProblem::Deleted => vec![
+                button::primary("Save again")
+                    .description("Create the file again with this text")
+                    .on_press_maybe(save(false))
+                    .into(),
+            ],
+            DiskProblem::Unreadable { .. } => {
+                let retry = button::primary("Retry")
+                    .description("Read the file again")
+                    .on_press_maybe(reload)
+                    .into();
+                // A save here reads what it replaces first, so it would
+                // fail as this read did. A device may take it.
+                if runtime.host.is_local() {
+                    vec![retry]
+                } else {
+                    vec![retry, overwrite()]
+                }
+            }
+            DiskProblem::Relinked | DiskProblem::NotText { .. } => vec![
+                button::primary("Reload")
+                    .description("Open the file as it is on disk now")
+                    .on_press_maybe(reload)
+                    .into(),
+                overwrite(),
+            ],
+        };
+        (
+            Some(problem.heading()),
+            save_error.map_or_else(|| problem.detail(&name).into(), Into::into),
+            actions,
+        )
+    } else if let Some(unconfirmed) = document.durability_warning().filter(|_| !document.conflict) {
+        cause = Some(unconfirmed);
+        let (heading, detail) = match document.error.as_deref() {
+            Some(error) => (None, error),
+            // Says what each button does to the text, since the file and
+            // the buffer may differ by now.
+            None if runtime.auto_save => (
+                Some("Saved, but not confirmed"),
+                "Your last save is in the file, but it might not survive a power cut, because the disk didn't confirm it. Autosave waits until you choose: Retry save writes your text again; Reload keeps the file as it is, without anything you typed since.",
+            ),
+            None => (
+                Some("Saved, but not confirmed"),
+                "Your last save is in the file, but it might not survive a power cut, because the disk didn't confirm it. Retry save writes your text again; Reload keeps the file as it is, without anything you typed since.",
+            ),
+        };
+        (
+            heading,
+            detail.into(),
+            vec![
+                button::primary("Retry save")
+                    .description("Write your text to the file again")
+                    .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
+                        card,
+                        overwrite: false,
+                    }))
+                    .into(),
+                button::secondary("Reload")
+                    .description(if document.dirty {
+                        "Drop what you typed since the save. You can undo it"
+                    } else {
+                        "Keep the file as it is on disk"
+                    })
+                    .on_press_maybe(reload)
+                    .into(),
+            ],
+        )
+    } else {
+        let error = document.error.as_deref()?;
+        let mut actions: Vec<Element<'a, RepositoryAction>> = Vec::new();
+        if document.conflict {
+            actions.push(
+                button::primary("Reload")
+                    .description("Open the file as it is on disk now")
+                    .on_press_maybe(reload)
+                    .into(),
+            );
+            // Saving over a missing or unreadable file recreates it, which
+            // is the reader's call.
+            actions.push(
+                button::secondary("Overwrite")
+                    .description("Save your edits over the file on disk")
+                    .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
+                        card,
+                        overwrite: true,
+                    }))
+                    .into(),
+            );
+        }
+        (None, error.into(), actions)
+    };
     let text = widget::column::with_children(
         heading
             .map(|heading| crate::design::heading(heading).into())

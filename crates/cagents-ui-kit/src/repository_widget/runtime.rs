@@ -4370,7 +4370,10 @@ impl RepositoryRuntime {
 
     pub fn can_save(&self) -> bool {
         matches!(&self.document, DocumentState::Editable(document)
-            if (document.dirty || document.durability_warning().is_some() || !document.device_unconfirmed.is_empty())
+            if (document.dirty
+                || document.durability_warning().is_some()
+                || document.deleted_on_disk()
+                || !document.device_unconfirmed.is_empty())
                 && document.active_save.is_none())
     }
 
@@ -4418,6 +4421,11 @@ impl RepositoryRuntime {
             )
     }
 
+    /// Whether the open file is gone from disk, so that saving creates it.
+    pub fn deleted_on_disk(&self) -> bool {
+        matches!(&self.document, DocumentState::Editable(document) if document.deleted_on_disk())
+    }
+
     pub fn has_durability_warning(&self) -> bool {
         self.unconfirmed_save_cause().is_some()
     }
@@ -4443,6 +4451,10 @@ impl RepositoryRuntime {
             DocumentState::None => "No file selected",
             DocumentState::Loading { .. } => "Loading",
             DocumentState::Editable(_) if self.is_saving() => "Saving",
+            DocumentState::Editable(document) if document.disk_problem.is_some() => document
+                .disk_problem
+                .as_ref()
+                .map_or("Unavailable", DiskProblem::heading),
             DocumentState::Editable(document) if document.conflict => "Save conflict",
             DocumentState::Editable(document) if document.durability_warning().is_some() => {
                 "Save not confirmed"

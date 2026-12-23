@@ -1596,6 +1596,47 @@ fn viewport_retention_evicts_old_paths_but_refreshes_revisited_paths() {
     assert_eq!(runtime.diff_viewport.offset, 600.0);
 }
 
+/// #4339: a buffer whose lines a plain-text split would pair differently has
+/// to be rebuilt, and that is still one step Undo takes back, after the steps
+/// before it.
+#[test]
+fn a_rebuilt_buffer_is_one_undo_step() {
+    let saved = "ab\n";
+    let mut document = EditorDocument::unlinked(
+        "live.txt".into(),
+        saved.into(),
+        blake3::hash(saved.as_bytes()),
+        false,
+    );
+    // An LF and a CR typed apart stay two line endings.
+    for (at, text) in [((0, 1), "\n"), ((1, 0), "\r")] {
+        document.content.set_cursor(text_editor::Cursor {
+            position: text_editor::Position {
+                line: at.0,
+                column: at.1,
+            },
+            selection: None,
+        });
+        document.apply(text_editor::Action::Edit(text_editor::Edit::Paste(
+            Arc::new(text.into()),
+        )));
+    }
+    let mine = document.content.text();
+    let layout = document.history_line_layout();
+    let before = document.whole_text();
+    document.rebuild("theirs\n", before);
+    assert_eq!(document.content.text(), "theirs\n");
+
+    assert!(document.step_history(false).is_some());
+    assert_eq!(document.content.text(), mine);
+    assert_eq!(document.history_line_layout(), layout);
+    assert!(document.step_history(true).is_some());
+    assert_eq!(document.content.text(), "theirs\n");
+    while document.step_history(false).is_some() {}
+    assert_eq!(document.content.text(), saved);
+    assert!(document.history.can_redo());
+}
+
 #[test]
 fn text_preview_preserves_literal_extensionless_content_and_retains_its_viewport() {
     let card = CardId::new();

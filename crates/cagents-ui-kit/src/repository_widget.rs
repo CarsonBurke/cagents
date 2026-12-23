@@ -1436,6 +1436,8 @@ struct EditorDocument {
     /// exactly while the reader is asked whether to reload, compare or keep
     /// their edits.
     disk_version: Option<DiskVersion>,
+    /// Why the file can't be read, while the buffer keeps its text.
+    disk_problem: Option<DiskProblem>,
     /// The history revision a reload from disk replaced, and the disk
     /// version it took, while that is still the file's version. Undoing back
     /// to it reverts a change made outside the editor, which autosave must
@@ -1470,6 +1472,101 @@ const UNCONFIRMED_SAVE: &str = "Your last save is in the file, but it might not 
 /// Why a save was refused: the file changed after the buffer read it.
 const SAVE_CONFLICT: &str = "The file changed on disk after it was opened.";
 const DEVICE_SAVE_CONFLICT: &str = "The file changed on the device after it was opened.";
+
+/// Why the open file can no longer be read as its buffer's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiskProblem {
+    /// Nothing is at the path, so a save creates the file again.
+    Deleted,
+    /// The file, or the device it is on, can't be read now.
+    Unreadable { cause: String },
+    /// The link the reader opened leads somewhere else now.
+    Relinked,
+    /// What is there now isn't text the editor opens.
+    NotText { cause: String },
+}
+
+impl DiskProblem {
+    /// What a read answered in place of the buffer's file, `link` being the
+    /// row that was read. A read of the same file's text is no problem, and
+    /// is answered as the link leading elsewhere: callers take it first.
+    fn of(link: &Path, result: Result<LoadedFile, FileIoError>) -> Self {
+        match result {
+            Err(FileIoError::Missing(_))
+            | Ok(LoadedFile {
+                content:
+                    FileContent::ReadOnly(ReadOnlyReason::Symlink {
+                        refusal: LinkRefusal::Dangling,
+                        ..
+                    }),
+                ..
+            }) => Self::Deleted,
+            Err(error) => Self::Unreadable {
+                cause: error.to_string(),
+            },
+            Ok(LoadedFile {
+                content: FileContent::Editable { .. },
+                ..
+            }) => Self::Relinked,
+            Ok(LoadedFile {
+                content: FileContent::ReadOnly(reason @ ReadOnlyReason::Symlink { .. }),
+                ..
+            }) => Self::Unreadable {
+                cause: read_only_detail(link, &reason),
+            },
+            Ok(LoadedFile {
+                source,
+                content: FileContent::ReadOnly(reason),
+            }) => Self::NotText {
+                cause: read_only_detail(&source, &reason),
+            },
+            Ok(_) => Self::NotText {
+                cause: String::new(),
+            },
+        }
+    }
+
+    fn heading(&self) -> &'static str {
+        match self {
+            Self::Deleted => "Deleted on disk",
+            Self::Unreadable { .. } => "Can't read the file",
+            Self::Relinked => "The link leads elsewhere",
+            Self::NotText { .. } => "No longer a text file",
+        }
+    }
+
+    /// What happened to the file called `name`, and to the text.
+    fn detail(&self, name: &str) -> String {
+        match self {
+            Self::Deleted => format!(
+                "{name} was deleted or moved. Your text is kept here; saving creates the file again."
+            ),
+            Self::Unreadable { .. } => {
+                format!("{name} can't be read right now. Your text is kept here.")
+            }
+            Self::Relinked => {
+                format!(
+                    "{name} now leads to a different file. Your text is kept here; Reload opens that file."
+                )
+            }
+            Self::NotText { .. } => {
+                format!(
+                    "{name} changed on disk and no longer opens as text. Your text is kept here; Reload opens the file as it is now."
+                )
+            }
+        }
+    }
+
+    /// What the read reported, for a line beneath [`Self::detail`].
+    fn cause(&self) -> Option<&str> {
+        match self {
+            Self::Deleted | Self::Relinked => None,
+            Self::Unreadable { cause } | Self::NotText { cause } => {
+                Some(cause.as_str()).filter(|cause| !cause.is_empty())
+            }
+        }
+    }
+}
 
 /// A file's contents on disk, newer than the ones its buffer was loaded from.
 struct DiskVersion {

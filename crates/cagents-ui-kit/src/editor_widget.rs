@@ -2130,7 +2130,7 @@ where
     }
 
     /// Serializes lines `first..=last` exactly as [`Content::text`] would.
-    fn excerpt(&self, first: usize, last: usize) -> Excerpt {
+    pub(crate) fn excerpt(&self, first: usize, last: usize) -> Excerpt {
         let internal = self.0.borrow();
         let count = internal.editor.line_count();
         let mut excerpt = Excerpt::new(first);
@@ -2358,6 +2358,9 @@ pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
     preedit: Option<input_method::Preedit>,
     last_click: Option<mouse::Click>,
     drag_click: Option<mouse::click::Kind>,
+    /// Whether the keyboard has selected text here since the primary
+    /// selection was last published.
+    keyboard_selection: bool,
     partial_scroll: f32,
     /// The last modifier state the compositor reported, because a wheel event
     /// carries none of its own and the Shift axis swap has to know.
@@ -2418,6 +2421,7 @@ impl<Highlighter: text::Highlighter, Theme> State<Highlighter, Theme> {
         self.focus = None;
         self.pending_paste.clear();
         self.drag_click = None;
+        self.keyboard_selection = false;
         self.context_menu_position = None;
     }
 
@@ -2461,6 +2465,7 @@ where
             preedit: None,
             last_click: None,
             drag_click: None,
+            keyboard_selection: false,
             partial_scroll: 0.0,
             modifiers: keyboard::Modifiers::default(),
             scrollbar_grab: None,
@@ -3047,6 +3052,17 @@ where
                     }
                 }
             }
+            // A keyboard selection becomes the primary selection as one made
+            // with the pointer does. It is finished when its key comes up, by
+            // when the content holds it: once for Shift held down over a
+            // large selection, rather than once for every repeat.
+            Event::Keyboard(keyboard::Event::KeyReleased { .. })
+                if std::mem::take(&mut state.keyboard_selection) && state.focus.is_some() =>
+            {
+                if let Some(selection) = self.content.selection().filter(|text| !text.is_empty()) {
+                    clipboard.write(clipboard::Kind::Primary, selection);
+                }
+            }
             _ => {}
         }
 
@@ -3180,6 +3196,7 @@ where
                             Binding::Unfocus => {
                                 state.focus = None;
                                 state.drag_click = None;
+                                state.keyboard_selection = false;
                                 state.pending_paste.clear();
                             }
                             Binding::Copy => {
@@ -3203,15 +3220,19 @@ where
                                 publish(Action::Move(motion));
                             }
                             Binding::Select(motion) => {
+                                state.keyboard_selection = true;
                                 publish(Action::Select(motion));
                             }
                             Binding::SelectWord => {
+                                state.keyboard_selection = true;
                                 publish(Action::SelectWord);
                             }
                             Binding::SelectLine => {
+                                state.keyboard_selection = true;
                                 publish(Action::SelectLine);
                             }
                             Binding::SelectAll => {
+                                state.keyboard_selection = true;
                                 publish(Action::SelectAll);
                             }
                             Binding::Insert(c) => {
