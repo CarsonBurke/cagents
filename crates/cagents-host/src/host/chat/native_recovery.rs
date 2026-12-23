@@ -406,8 +406,13 @@ fn restore_with_policy_for_start(
         } else {
             false
         };
-        if !capacity::holding(&state, &source.id) && admission.is_none() && !retained_startup {
-            capacity::require_available(&state)?;
+        // A held agent kept its place from the moment its console failed.
+        if !capacity::holding(&state, &source.id)
+            && admission.is_none()
+            && !retained_startup
+            && state.awaiting_console(source.id).is_none()
+        {
+            capacity::require_adoptable(&state)?;
         }
         capacity::Reservation::install(&mut admission, host, &mut state, source)?;
         state.inventory_changed();

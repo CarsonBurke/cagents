@@ -293,6 +293,8 @@ fn assert_only_the_agent_is_held(
         let state = host.lock().unwrap();
         assert!(state.startup_recovery().is_none());
         assert_eq!(state.held_agent(id).unwrap().agent, Some(agent));
+        // It keeps its place, as its provider still runs.
+        assert_eq!(super::capacity::usage(&state), 1);
     }
     let retained = retained_actor::retained_runs(host);
     registry
@@ -958,6 +960,7 @@ while True:
         assert!(view.root.exited(), "its console is still running");
         assert!(!successor.lock().unwrap().terminals.contains_key(&id));
         assert!(successor.lock().unwrap().held_agent(id).is_none());
+        assert_eq!(super::capacity::usage(&successor.lock().unwrap()), 0);
         assert!(!successor.lifecycle().holds_originals());
         wait(
             || !identity.record.root.is_current(),
@@ -1090,6 +1093,7 @@ while True:
         "the original provider process must survive replacement"
     );
     let state = successor.lock().unwrap();
+    assert_eq!(super::capacity::usage(&state), 1);
     let replacement = &state.terminals[&id];
     let matched_cli = root.join(matched_cli_path);
     assert!(!replacement.handle.is_completed());

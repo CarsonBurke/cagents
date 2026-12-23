@@ -517,6 +517,9 @@ pub(super) struct StartupCustody {
 pub(super) struct HeldAgent {
     pub agent: Option<crate::model::AgentId>,
     pub reason: String,
+    /// The helper that owns its provider. While it runs, the agent keeps its
+    /// place under the chat limit.
+    pub helper: crate::daemon::holder_registry::Process,
     /// Every descriptor the helper authenticated for its conversation.
     pub sources: Vec<crate::chat::Session>,
     /// The runs its helper says it owns, or `None` when it could not be asked.
@@ -527,6 +530,7 @@ impl HeldAgent {
     /// Takes the newer failure, keeping what an earlier one established.
     fn supersede(&mut self, newer: Self) {
         self.reason = newer.reason;
+        self.helper = newer.helper;
         self.agent = newer.agent.or(self.agent);
         for source in newer.sources {
             if !self.sources.contains(&source) {

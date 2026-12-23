@@ -5301,6 +5301,8 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
             HeldAgent {
                 agent: Some(agent),
                 reason: "the console did not start".into(),
+                helper: crate::daemon::holder_registry::Process::read(std::process::id() as i32)
+                    .unwrap(),
                 sources: vec![session.clone()],
                 runs: None,
             },

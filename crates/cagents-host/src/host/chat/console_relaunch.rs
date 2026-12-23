@@ -70,6 +70,7 @@ fn detached(proof: &HostSessionProof) -> TerminalContinuity {
 pub(super) fn hold(
     host: &SharedHost,
     id: TerminalId,
+    owner: &crate::daemon::holder_registry::Record,
     sources: Vec<Session>,
     runs: Option<Vec<crate::model::RunId>>,
     reason: &str,
@@ -90,6 +91,7 @@ pub(super) fn hold(
         super::super::state::HeldAgent {
             agent: agent.as_ref().map(|agent| agent.id),
             reason: reason.to_owned(),
+            helper: owner.holder.clone(),
             sources,
             runs,
         },
