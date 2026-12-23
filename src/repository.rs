@@ -1151,6 +1151,10 @@ pub struct WorkingFiles {
     /// their own and duplicating the listing of a large worktree to answer one
     /// number would not be free.
     pub tracked_count: usize,
+    /// Where in `paths` the untracked ones are, in order: a file browser marks
+    /// them even when the status read beside it left untracked files out.
+    #[serde(default)]
+    pub untracked: Vec<u32>,
     /// Ignored entries for file browsing, read separately from source control.
     #[serde(default)]
     pub ignored: Vec<RepoPath>,

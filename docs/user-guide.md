@@ -263,7 +263,8 @@ remembers the order and which sections are expanded.
 The Source control and Files views:
 
 - **Files** browses the selected worktree and can list untracked, nonignored
-  file names.
+  file names. Files with uncommitted changes carry their Git status, and a
+  folder has a dot when something in it changed; hover either to read it.
 - **Source control** provides diffs, staging, commits, push/publish, and history. Its
   views are **Changes** (staged, unstaged, and untracked files), **Branch**
   (everything changed since the merge base with the default branch), and
@@ -1356,6 +1357,11 @@ selected. Reloading the page or opening another also closes the bar.
 **Ctrl++** and **Ctrl+-** zoom the page and **Ctrl+0** puts it back to its own
 size, as does the percentage the toolbar shows while a page is zoomed. Each
 site keeps its zoom.
+
+A page that asks something, with a dialog of its own or before you leave it with
+unsaved changes, waits while you answer under its toolbar: **Enter** accepts and
+**Escape** refuses. When a page keeps asking, **Block more dialogs** refuses the
+rest until it loads again. Closing the pane doesn't ask.
 
 ## Native agent chat
 

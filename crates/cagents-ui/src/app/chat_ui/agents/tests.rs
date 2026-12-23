@@ -1287,6 +1287,7 @@ fn approval_card_above_subagent_bar_labels_main_conversation_ownership() {
             &answer_context,
             &request,
             &answers,
+            false,
             None,
             true,
             surface,

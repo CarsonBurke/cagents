@@ -130,6 +130,8 @@ pub(super) struct BrowserRuntime {
     pub(super) document: Option<Box<browser_document::BrowserDocument>>,
     /// The find bar, while it is open over the page.
     pub(super) find: Option<super::browser_view::Find>,
+    /// The dialog the page waits on.
+    pub(super) dialog: Option<super::browser_dialog::Asked>,
     /// How large the page shows, in percent of its own size.
     pub(super) zoom: u32,
     /// The agent profile the page runs in, or `None` for the person's.

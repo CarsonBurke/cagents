@@ -11819,6 +11819,7 @@ fn permission_approval_popup_and_transcript_keep_distinct_named_widget_state() {
                 &answer_context,
                 &runtime.snapshot.requests[0],
                 &runtime.answers,
+                false,
                 None,
                 true,
                 view::RequestSurface::Transcript,
@@ -22868,12 +22869,29 @@ fn an_ended_terminal_switched_to_chat_continues_its_conversation_in_its_place() 
         directory.path(),
         Some("neighbour"),
     );
+    app.chrome_ui.agent_names.insert(card, "Lead".into());
     let _ = app.update(Message::FocusCard(card));
+    let inspector = |app: &Cagents, card| {
+        let choices = app.pane_inspectors.choices(|_| true);
+        (
+            choices.opened.contains(&card),
+            choices.closed.contains(&card),
+        )
+    };
+    let _ = app.update(Message::ToggleContextInspector);
+    let chosen = inspector(&app, card);
+    assert_ne!(chosen, (false, false), "the reader chose");
 
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
     assert!(errors(&app).is_empty(), "{:?}", errors(&app));
     let chat = app.workspace.focused().unwrap();
     assert_ne!(chat, card);
+    assert_eq!(inspector(&app, chat), chosen);
+    assert_eq!(
+        app.chrome_ui.agent_names.get(&chat).map(String::as_str),
+        Some("Lead"),
+        "below the reader's own name"
+    );
     let state = app.card_state(chat).unwrap();
     assert!((state.width_fraction - 0.7).abs() < f32::EPSILON);
     let CardKind::Chat(session) = &state.kind else {
@@ -38217,6 +38235,72 @@ fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_
         ["staging"],
         "a field with a box to empty keeps its one choice"
     );
+}
+
+/// A note for a refusal is written in a box opened for it and goes only with
+/// that refusal: allowing sends none, and removing the note takes back what
+/// was written.
+#[test]
+fn a_denial_note_goes_only_with_its_refusal() {
+    for (action, note) in [
+        (chat::DENY, vec!["Use the staging copy".to_owned()]),
+        ("allow", vec![]),
+    ] {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some("denial-note"));
+        let target = chat_runtime(&app, card).target;
+        let request = chat::Request {
+            kind: chat::RequestKind::Approval,
+            id: "run".into(),
+            title: "Claude: Bash".into(),
+            description: String::new(),
+            fields: vec![chat::Field {
+                id: chat::DENIAL_NOTE.into(),
+                label: "Note to Claude".into(),
+                description: String::new(),
+                choices: Vec::new(),
+                multiple: false,
+                secret: false,
+                initial: String::new(),
+                choices_only: false,
+            }],
+            actions: ["allow", chat::DENY]
+                .map(|id| chat::Choice {
+                    id: id.into(),
+                    label: id.into(),
+                    description: String::new(),
+                })
+                .to_vec(),
+        };
+        let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.requests = vec![request.clone()];
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        let write_note = |app: &mut Cagents, text: &str| {
+            drop(app.handle_chat_ui(Action::DenialNote(target, "run".into(), true)));
+            drop(app.handle_chat_ui(Action::Field(
+                target,
+                "run".into(),
+                chat::DENIAL_NOTE.into(),
+                text.into(),
+            )));
+        };
+        write_note(&mut app, "Not this");
+        assert!(chat_runtime(&app, card).transition_blocker().is_some());
+        drop(app.handle_chat_ui(Action::DenialNote(target, "run".into(), false)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.denial_notes.is_empty());
+        assert_eq!(runtime.transition_blocker(), None);
+
+        write_note(&mut app, "Use the staging copy");
+        assert_eq!(
+            chat_runtime(&app, card).answers_with(&request, action),
+            [chat::Answer {
+                field: chat::DENIAL_NOTE.into(),
+                values: note,
+            }],
+            "{action}"
+        );
+    }
 }
 
 /// What is written in a plan's feedback box is what Keep planning sends:

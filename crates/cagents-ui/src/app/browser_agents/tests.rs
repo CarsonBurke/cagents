@@ -641,6 +641,7 @@ fn running_agent_page() -> (Cagents, CardId, BrowserId) {
             document: None,
             find: None,
             zoom: cagents_browser::zoom::FULL,
+            dialog: None,
             profile: profile(app.workspace_model.browser_agents[0].lineage),
             driven: true,
             agent_connected: false,

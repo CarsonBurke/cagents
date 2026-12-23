@@ -1690,6 +1690,10 @@ fn files_section_parts<'a>(
                         .width(Length::Fill)
                         .into()
                 },
+                slot(
+                    row.git_status
+                        .map(|status| tree_git_mark(status, row.directory)),
+                ),
             ])
             .align_y(Alignment::Center)
             .spacing(space::XS),
@@ -1750,6 +1754,57 @@ fn files_section_parts<'a>(
         },
     }
 }
+
+/// A Files row's Git status: the mark and color Changes gives the file, or for
+/// a folder a dot in the color of what it holds. Changes tells an added file
+/// from an untracked one by the section it is in, which the tree lacks, so
+/// here the added one has its letter.
+fn tree_git_mark<'a>(status: TreeGitStatus, directory: bool) -> Element<'a, SidebarAction> {
+    let tone = status.tone();
+    let mark: Element<'a, SidebarAction> = if directory {
+        widget::container(widget::Space::new())
+            .width(FOLDER_MARK_SIZE)
+            .height(FOLDER_MARK_SIZE)
+            .class(theme::Container::custom(move |theme| {
+                let cosmic = theme.cosmic();
+                let color: cosmic::iced::Color = match tone {
+                    BadgeTone::Success => cosmic.success.base.into(),
+                    BadgeTone::Warning => cosmic.warning.base.into(),
+                    BadgeTone::Danger => cosmic.destructive.base.into(),
+                    BadgeTone::Neutral => design::muted_icon_color(theme),
+                };
+                cosmic::iced::widget::container::Style {
+                    background: Some(cosmic::iced::Background::Color(color)),
+                    border: cosmic::iced::Border {
+                        radius: (FOLDER_MARK_SIZE / 2.0).into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }))
+            .into()
+    } else {
+        match status {
+            TreeGitStatus::Untracked => super::chrome::toned_icon(Icon::AddedFile, tone),
+            TreeGitStatus::Modified => semantic_caption("M", tone),
+            TreeGitStatus::TypeChanged => semantic_caption("T", tone),
+            TreeGitStatus::Renamed => semantic_caption("R", tone),
+            TreeGitStatus::Copied => semantic_caption("C", tone),
+            TreeGitStatus::Added => semantic_caption("A", tone),
+            TreeGitStatus::Deleted => semantic_caption("D", tone),
+            TreeGitStatus::Conflicted => semantic_caption("U", tone),
+        }
+    };
+    crate::interaction::tooltip(
+        // As tall as the row, so its meaning isn't hidden behind a tiny dot.
+        widget::container(mark)
+            .center_x(Length::Fixed(ROW_ICON_WIDTH))
+            .center_y(Length::Fixed(PANEL_ROW_HEIGHT)),
+        crate::interaction::TipBody::Text(status.describe(directory).into()),
+    )
+}
+
+const FOLDER_MARK_SIZE: f32 = 6.0;
 
 /// What the search can say about its results, beside the filter.
 fn search_notice(
