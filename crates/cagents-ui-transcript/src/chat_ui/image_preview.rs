@@ -54,6 +54,32 @@ pub fn previewed(url: &str) -> bool {
     Kind::of(url) == Kind::Local
 }
 
+/// Whether a link to `url`, written as `words`, shows the picture it names as
+/// well: a file named in full or a picture at a commit however it is
+/// written, and a relative path only where the author linked it. One merely
+/// mentioned may be from any folder.
+pub fn shows_link(url: &str, words: &str) -> bool {
+    match Kind::of(url) {
+        Kind::Committed => true,
+        Kind::Local => {
+            let named_in_full = Path::new(url).is_absolute() || Url::parse(url).is_ok();
+            crate::chat_pictures::names_picture(url) && (named_in_full || words != url)
+        }
+        Kind::Web | Kind::Other => false,
+    }
+}
+
+/// The last part of `url`, without what follows its path.
+pub fn file_name(url: &str) -> &str {
+    let path = match url.find("://") {
+        Some(_) => url.split(['?', '#']).next().unwrap_or(url),
+        None => url,
+    };
+    path.rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or(url)
+}
+
 /// `handle`'s pixels, sized as a conversation draws an image.
 pub fn image<Message: 'static>(handle: iced::widget::image::Handle) -> Element<'static, Message> {
     image_within(handle, Size::new(f32::INFINITY, MAX_HEIGHT))

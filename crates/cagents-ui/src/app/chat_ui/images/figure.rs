@@ -1151,6 +1151,47 @@ impl Shared {
         }
     }
 
+    /// Whether linked image `url` shows nothing beneath the text that links
+    /// it: what it names can't be looked for here, or isn't found in the
+    /// repository. A file that is gone or can't be read says so.
+    pub(in crate::app::chat_ui) fn withheld(&self, url: &markdown::Uri) -> bool {
+        if Kind::of(url) != Kind::Local {
+            return !self.previews(url);
+        }
+        let store = self.figures.store();
+        store
+            .ids
+            .get(&Key {
+                url: url.clone(),
+                child: self.child,
+            })
+            .and_then(|id| store.entries.get(id))
+            .is_some_and(|entry| {
+                matches!(
+                    entry.state,
+                    State::Failed {
+                        reason: Reason::Unavailable | Reason::Elsewhere,
+                        ..
+                    }
+                )
+            })
+    }
+
+    /// The place of [`Self::withheld`] image `url`, which draws nothing and
+    /// asks for the image once it is near the viewport.
+    pub(in crate::app::chat_ui) fn place(
+        &self,
+        target: Target,
+        url: &markdown::Uri,
+    ) -> Element<'static, Message> {
+        let mut store = self.figures.store();
+        let id = store.id(Key {
+            url: url.clone(),
+            child: self.child,
+        });
+        sighted(target, id, store.entries[&id].sight)
+    }
+
     /// Image `url` as an answer shows it: a preview, or a compact link to its
     /// source. `alt` names it for the tooltip and assistive technology; the
     /// answer draws a title beneath it.

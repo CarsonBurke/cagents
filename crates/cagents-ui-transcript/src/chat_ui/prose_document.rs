@@ -358,6 +358,7 @@ impl Metadata {
                 title,
                 title_text,
                 alt,
+                linked,
             } => {
                 // The alternative text is drawn as no text of its own: it
                 // names the preview or its link. The title is a caption.
@@ -383,7 +384,7 @@ impl Metadata {
                 }
                 stats.nodes = stats.nodes.saturating_add(1);
                 let mut hasher = cagents_ui_kit::fingerprint::hasher();
-                (7u8, url, title, caption.fingerprint).hash(&mut hasher);
+                (7u8, url, title, linked, caption.fingerprint).hash(&mut hasher);
                 alt.fingerprint(&mut hasher);
                 children.push(caption);
                 Self {

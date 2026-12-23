@@ -1155,3 +1155,69 @@ fn a_pull_requests_picture_is_read_from_the_chats_repository_and_nowhere_else() 
     assert!(asks(&redraw(&mut element, &mut tree, &node, near), target));
     assert!(figures.begin(id, false, false).is_none(), "too soon");
 }
+
+#[test]
+fn a_linked_picture_that_cannot_be_looked_for_adds_nothing_and_a_missing_one_says_so() {
+    let figures = Figures::default();
+    let shared = figures.shared(false);
+    let target = Target {
+        card: CardId::new(),
+        generation: 3,
+    };
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let committed = uri(&format!("https://github.com/o/r/blob/{commit}/x.png"));
+    assert!(shared.withheld(&committed), "until the repository is asked");
+    let mut element = shared.place(target, &committed);
+    let mut tree = Tree::new(element.as_widget());
+    let renderer = crate::app::tests::headless_renderer();
+    let size = Size::new(600.0, 800.0);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, size),
+    );
+    let messages = redraw(&mut element, &mut tree, &node, Rectangle::with_size(size));
+    assert!(asks(&messages, target), "its place still asks for it");
+    let id = figures.store().id(Key {
+        url: committed.clone(),
+        child: false,
+    });
+    let request = figures.begin(id, false, false).unwrap();
+    let Outcome::Ready { handle, stamp, .. } = ready("/x.png") else {
+        unreachable!()
+    };
+    figures.complete(
+        id,
+        request.attempt,
+        Outcome::Ready {
+            handle,
+            path: None,
+            stamp,
+        },
+    );
+    assert!(!shared.withheld(&committed));
+
+    for (url, reason, withheld) in [
+        ("/gone.png", Reason::Missing, false),
+        ("/other.png", Reason::Elsewhere, true),
+        ("rel.png", Reason::Unavailable, true),
+    ] {
+        let url = uri(url);
+        assert!(!shared.withheld(&url), "{url} is looked for");
+        let id = figures.store().id(Key {
+            url: url.clone(),
+            child: false,
+        });
+        let request = figures.begin(id, false, false).unwrap();
+        figures.complete(
+            id,
+            request.attempt,
+            Outcome::Failed {
+                reason,
+                detail: String::new(),
+                stamp: None,
+            },
+        );
+        assert_eq!(shared.withheld(&url), withheld, "{url}");
+    }
+}

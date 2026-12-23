@@ -336,12 +336,19 @@ impl Renderer {
                     continue;
                 }
                 let together = self.pictures_from(index);
-                children.push(if together > 1 {
-                    drawn = index + together;
+                drawn = index + together;
+                let withheld = self.withheld(index, together);
+                let block = if together > 1 {
                     self.pictures(index, together)
                 } else {
                     self.child(index as u32).item(item, index, settings)
-                });
+                };
+                // What draws nothing leaves no gap.
+                if withheld && let Some(above) = children.pop() {
+                    children.push(widget::column::with_children(vec![above, block]).into());
+                } else {
+                    children.push(block);
+                }
             }
             return widget::column::with_children(children)
                 .spacing(settings.spacing.0)
@@ -363,8 +370,9 @@ impl Renderer {
                     } else {
                         parent.child(index as u32).item_at(index, settings)
                     };
+                    let withheld = parent.withheld(index, together);
                     widget::container(block)
-                        .padding(iced::Padding::ZERO.top(if index == 0 {
+                        .padding(iced::Padding::ZERO.top(if index == 0 || withheld {
                             0.0
                         } else {
                             settings.spacing.0
@@ -444,38 +452,62 @@ impl Renderer {
             .count()
     }
 
+    /// Whether the `count` pictures from `first` on all draw nothing.
+    fn withheld(&self, first: usize, count: usize) -> bool {
+        count > 0
+            && (first..first + count).all(|index| {
+                matches!(
+                    self.child(index as u32).node(),
+                    prose_document::Node::Item(markdown::Item::Image { url, linked: true, .. })
+                        if self.figures.withheld(url)
+                )
+            })
+    }
+
     /// The `count` pictures from `first` on, beside each other where there is
     /// room, each named beneath. While one of them has no preview, its line
     /// and the others go one above the other, so those stay large.
     fn pictures(&self, first: usize, count: usize) -> Element<'static, Message> {
         let mut beside = true;
-        let pictures = (first..first + count)
-            .map(|index| {
+        let mut places = Vec::new();
+        let pictures: Vec<_> = (first..first + count)
+            .filter_map(|index| {
                 let renderer = self.child(index as u32);
-                let prose_document::Node::Item(markdown::Item::Image { url, alt, .. }) =
-                    renderer.node()
+                let prose_document::Node::Item(markdown::Item::Image {
+                    url, alt, linked, ..
+                }) = renderer.node()
                 else {
                     unreachable!("picture path")
                 };
+                if *linked && self.figures.withheld(url) {
+                    places.push(self.figures.place(self.target, url));
+                    return None;
+                }
                 let name = alt.plain();
                 let figure = self.figures.view(self.target, url, &name);
                 if !self.figures.previews(url) {
                     // The line names it already.
                     beside = false;
-                    return figure;
+                    return Some(figure);
                 }
                 if name.trim().is_empty() {
-                    return figure;
+                    return Some(figure);
                 }
-                widget::column::with_children(vec![
+                let named = widget::column::with_children(vec![
                     figure,
                     design::caption(name.trim().to_owned()).into(),
                 ])
-                .spacing(step::GAP_XS)
-                .into()
+                .spacing(step::GAP_XS);
+                Some(named.into())
             })
             .collect();
-        picture_grid::grid(pictures, beside, step::GAP_M)
+        if places.is_empty() {
+            return picture_grid::grid(pictures, beside, step::GAP_M);
+        }
+        if !pictures.is_empty() {
+            places.push(picture_grid::grid(pictures, beside, step::GAP_M));
+        }
+        widget::column::with_children(places).into()
     }
 
     fn item(
@@ -526,7 +558,11 @@ impl Renderer {
                 title,
                 title_text,
                 alt,
+                linked,
             } => {
+                if *linked && self.figures.withheld(url) {
+                    return self.figures.place(self.target, url);
+                }
                 let figure = self.figures.view(self.target, url, &alt.plain());
                 if title.is_empty() {
                     return figure;

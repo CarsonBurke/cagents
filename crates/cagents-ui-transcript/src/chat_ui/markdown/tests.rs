@@ -1520,3 +1520,103 @@ fn extracting_a_visible_span_range_does_not_style_the_hidden_paragraph() {
             .is_none_or(|cache| cache.spans.is_empty())
     );
 }
+
+/// Each paragraph's text, and each image as its address, name and whether the
+/// text above links it, within lists too.
+fn shown(items: &[Item]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            Item::Paragraph(text) => out.push(text.plain().to_string()),
+            Item::Image {
+                url, alt, linked, ..
+            } => out.push(format!("[{} {url} {linked}]", alt.plain())),
+            Item::List { bullets, .. } => {
+                for bullet in bullets {
+                    out.extend(shown(bullet.items()));
+                }
+            }
+            Item::Table { .. } => out.push("table".into()),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    out
+}
+
+#[test]
+fn a_linked_or_named_picture_is_shown_beneath_the_text_that_names_it() {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let committed = format!("https://github.com/o/r/blob/{commit}/after.webp?raw=true");
+    for (source, expected) in [
+        // A path written out in full keeps its text.
+        (
+            "It is in `/tmp/after.png`.".to_owned(),
+            vec![
+                "It is in /tmp/after.png.",
+                "[after.png /tmp/after.png true]",
+            ],
+        ),
+        (
+            "See [the new page](shots/after.webp).".to_owned(),
+            vec!["See the new page.", "[the new page shots/after.webp true]"],
+        ),
+        // Links alone are the pictures, under the names they were given.
+        (
+            "[Before](/a.png) | [After](file:///b.png)".to_owned(),
+            vec!["[Before /a.png false]", "[After file:///b.png false]"],
+        ),
+        (
+            "- Before: [before](/a.png)\n- After: [after](/b.png)".to_owned(),
+            vec![
+                "Before: before",
+                "[before /a.png true]",
+                "After: after",
+                "[after /b.png true]",
+            ],
+        ),
+        // Once is enough.
+        (
+            "![Shot](/a.png)\n\nSaved as [the shot](/a.png) and `/a.png`.".to_owned(),
+            vec!["[Shot /a.png false]", "Saved as the shot and /a.png."],
+        ),
+        // A name without its folder, another kind of file, a web picture.
+        (
+            "`after.png`, `shots/after.png`, [notes](/a.md), [x](https://example.com/x.png)"
+                .to_owned(),
+            vec!["after.png, shots/after.png, notes, x"],
+        ),
+        ("| Shot |\n|---|\n| [x](/a.png) |".to_owned(), vec!["table"]),
+    ] {
+        assert_eq!(shown(Content::parse(&source).items()), expected, "{source}");
+    }
+    let content = Content::parse(&format!("Merged; [after]({committed}) shows it."));
+    assert_eq!(
+        shown(content.items()),
+        [
+            "Merged; after shows it.".to_owned(),
+            format!("[after {committed} true]"),
+        ]
+    );
+    assert!(content.images().contains(committed.as_str()));
+}
+
+#[test]
+fn a_streamed_answer_shows_the_linked_pictures_the_whole_one_does() {
+    for source in [
+        "![Shot](/a.png)\n\nSee [the shot](/a.png) and /tmp/b.png too.\n\nThen /tmp/b.png again.\n",
+        "- one /tmp/a.png\n- two [b](/b.png)\n\nAnd /b.png.\n",
+        "| H | B |\n|---|---|\n| V | /tmp/a.png |\n| [x](/b.png) | W |\n\nOutside /tmp/c.png.\n",
+        "[Before](/a.png)\n\n[After](/b.png)\n",
+    ] {
+        let mut streamed = Content::new();
+        for (end, ch) in source.char_indices() {
+            streamed.push_str(ch.encode_utf8(&mut [0; 4]));
+            let prefix = &source[..end + ch.len_utf8()];
+            assert_eq!(
+                native_outline(streamed.items()),
+                native_outline(Content::parse(prefix).items()),
+                "{prefix:?}"
+            );
+        }
+    }
+}
