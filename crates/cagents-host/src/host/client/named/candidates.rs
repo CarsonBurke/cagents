@@ -1,4 +1,4 @@
-//! Candidates, their items and their steward.
+//! Candidates and their items.
 
 use super::*;
 
@@ -23,32 +23,6 @@ pub(super) fn list(
     let candidates = candidate_reader(host, client_id)?;
     let page = candidates.list_filtered(host, request.filter, request.before, request.limit)?;
     reply::<CandidateList>(frame, proof, page, Vec::new())
-}
-
-pub(super) fn steward(
-    host: &SharedHost,
-    client_id: ClientId,
-    frame: &NamedEnvelope,
-    proof: &HostSessionProof,
-) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    let mut request = payload::<CandidateSteward>(frame)?;
-    if request.authority.presenter().is_none()
-        && let Some(presenter) = host.client_standing().presenter(client_id)
-    {
-        request.authority.presented_by(presenter);
-    }
-    let candidates = match &request.request {
-        crate::candidates::StewardRequest::Status { .. }
-        | crate::candidates::StewardRequest::History { .. } => candidate_reader(host, client_id)?,
-        crate::candidates::StewardRequest::Queue { .. }
-        | crate::candidates::StewardRequest::Cancel { .. }
-        | crate::candidates::StewardRequest::Retry { .. }
-        | crate::candidates::StewardRequest::ApplyToBacklog { .. } => {
-            candidate_writer(host, client_id, &request.authority)?
-        }
-    };
-    let response = candidates.process_steward(host, request.authority, request.request)?;
-    reply::<CandidateSteward>(frame, proof, CandidateStewardReply(response), Vec::new())
 }
 
 pub(super) fn items(

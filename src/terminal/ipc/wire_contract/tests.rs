@@ -16,7 +16,7 @@ fn candidate_steward_trigger_downgrades_to_manual_before_protocol_318() {
 
     let attempt = uuid::Uuid::from_u128(42);
     let candidate = uuid::Uuid::from_u128(99);
-    let trigger = Trigger::CandidateSteward {
+    let trigger = Trigger::RetiredCandidateSteward {
         attempt,
         candidate,
         mode: StewardMode::Merge,
