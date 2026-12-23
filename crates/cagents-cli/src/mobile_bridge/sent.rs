@@ -22,8 +22,11 @@ pub fn service(proof: &HostSessionProof) -> Option<String> {
 
 /// The key a message goes under, if the phone gave one.
 pub fn key(key: Option<&str>) -> Result<Option<DeliveryKey>, api::Error> {
-    key.map(|key| key.parse().map_err(|_| bad_request("The message has no usable key.")))
-        .transpose()
+    key.map(|key| {
+        key.parse()
+            .map_err(|_| bad_request("The message has no usable key."))
+    })
+    .transpose()
 }
 
 pub fn question(key: &str, service: &str) -> Result<Question, api::Error> {
