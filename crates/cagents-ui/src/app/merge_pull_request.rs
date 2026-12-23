@@ -4,7 +4,9 @@
 use super::*;
 use crate::github::{
     PullRequest, PullRequestKey,
-    merging::{Confirmed, Held, MergeMessage, Question, Reply, Request, put_back, said, unseen},
+    merging::{
+        Asked, Confirmed, Held, MergeMessage, Question, Reply, Request, put_back, said, unseen,
+    },
 };
 use iced::widget::text_editor;
 use request_failure::{Activity, Failure};
@@ -12,6 +14,10 @@ use request_failure::{Activity, Failure};
 #[derive(Default)]
 pub(super) struct State {
     dialog: Option<Dialog>,
+    /// Questions closed while they merge. Asked about again, one comes back
+    /// as it was, so that no second merge is sent before the first is
+    /// answered.
+    under_way: Vec<Dialog>,
     /// Counts what was asked, so a late answer finds its question or none.
     ticket: u64,
 }
@@ -24,6 +30,9 @@ impl State {
 
 struct Dialog {
     key: PullRequestKey,
+    /// The commit the person was looking at when they pressed Merge, or else
+    /// the first one the question named.
+    shown: Option<String>,
     ticket: u64,
     doing: Doing,
     /// What GitHub last said of it. The confirmation is of exactly this.
@@ -38,12 +47,19 @@ struct Dialog {
     anyway: bool,
     /// Why the last attempt, or the last question, came to nothing.
     failure: Option<String>,
+    /// An answer already given came to nothing, or it was asked again. The
+    /// keyboard then stays on the way out, so that the same key pressed or
+    /// held once more agrees to nothing it now says.
+    second_look: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Doing {
     Asking,
     Waiting,
+    /// It couldn't be asked about again, so what `question` says is no longer
+    /// known to hold.
+    Unanswered,
     Merging,
 }
 
@@ -58,6 +74,12 @@ pub enum Action {
         ticket: u64,
         answer: Result<Reply, String>,
     },
+    /// Where one stands whose merge got no clear answer after its question
+    /// was closed.
+    Looked {
+        key: PullRequestKey,
+        answer: Result<Reply, String>,
+    },
     Title(String),
     Body(text_editor::Action),
     PutBack,
@@ -67,10 +89,21 @@ pub enum Action {
     Dismiss,
 }
 
+impl Action {
+    /// Whether it brings an answer, rather than something the person did.
+    pub(super) fn is_answer(&self) -> bool {
+        matches!(
+            self,
+            Self::Answered { .. } | Self::Merged { .. } | Self::Looked { .. }
+        )
+    }
+}
+
 impl Dialog {
-    fn new(key: PullRequestKey, ticket: u64) -> Self {
+    fn new(asked: Asked, ticket: u64) -> Self {
         Self {
-            key,
+            key: asked.pull_request,
+            shown: asked.shown,
             ticket,
             doing: Doing::Asking,
             question: None,
@@ -80,6 +113,7 @@ impl Dialog {
             left_out: Vec::new(),
             anyway: false,
             failure: None,
+            second_look: false,
         }
     }
 
@@ -98,6 +132,8 @@ impl Dialog {
         }
         self.anyway &= earlier
             .is_some_and(|earlier| unseen(&question.standing.against, &earlier.against).is_empty());
+        // Any later commit is new to the person from here on.
+        (self.shown).get_or_insert_with(|| question.standing.head.clone());
         if question.standing.held == Some(Held::Merged) {
             // However an attempt seemed to end.
             self.failure = None;
@@ -111,11 +147,22 @@ impl Dialog {
 
     /// Whether asking again may bring another answer.
     fn may_ask_again(&self) -> bool {
-        self.doing == Doing::Waiting
-            && match &self.question {
-                None => true,
-                Some(_) => matches!(self.held(), Some(Held::Settling | Held::ReviewsUnread)),
-            }
+        match self.doing {
+            Doing::Unanswered => true,
+            Doing::Waiting => matches!(
+                self.held(),
+                Some(Held::Settling | Held::ReviewsUnread | Held::ChecksUnread)
+            ),
+            Doing::Asking | Doing::Merging => false,
+        }
+    }
+
+    /// Whether merging it is all that is left to do about it, with nothing the
+    /// person should look at first.
+    fn ready(&self) -> bool {
+        !self.second_look
+            && self.confirmed().is_some()
+            && (self.question.as_ref()).is_some_and(|question| question.standing.against.is_empty())
     }
 
     /// What pressing the button confirms, once there is nothing left to
@@ -156,7 +203,20 @@ fn confirm_focus_id() -> widget::Id {
     widget::Id::new("dialog.merge-pull-request.confirm")
 }
 
-/// Asks the daemon, off the UI thread.
+fn title_focus_id() -> widget::Id {
+    widget::Id::new("dialog.merge-pull-request.title")
+}
+
+fn body_focus_id() -> widget::Id {
+    widget::Id::new("dialog.merge-pull-request.body")
+}
+
+fn anyway_focus_id() -> widget::Id {
+    widget::Id::new("dialog.merge-pull-request.anyway")
+}
+
+/// Asks the daemon, off the UI thread. A merge that may have reached it, and
+/// whose answer was lost on the way, is [`Reply::Unknown`].
 fn request(
     request: Request,
     answer: impl FnOnce(Result<Reply, String>) -> Action + Send + 'static,
@@ -164,12 +224,18 @@ fn request(
     const ACTIVITY: Activity = Activity::MergePullRequest;
     let context = work_ui::transport::Context::capture();
     let device = crate::device::selected().map(|device| device.name.clone());
+    let merges = matches!(request, Request::Merge(_));
     cosmic::task::future(async move {
         let reply = tokio::task::spawn_blocking(move || {
             let mut client =
                 context.connect_for(true, work_ui::transport::Purpose::Mutation, ACTIVITY)?;
-            client
-                .merge_pull_request(request)
+            let reply = match client.merge_pull_request(request) {
+                Err(error) if merges && may_have_arrived(&error) => {
+                    return Ok(unknown(error.reason()));
+                }
+                reply => reply,
+            };
+            reply
                 .map_err(|error| request_failure::message(error, ACTIVITY, context.is_scoped()))?
                 .ok_or_else(|| match device {
                     Some(device) => format!(
@@ -179,22 +245,59 @@ fn request(
                 })
         })
         .await
-        .unwrap_or_else(|error| Err(Failure::of(ACTIVITY, error).into_text()));
+        .unwrap_or_else(|error| {
+            if merges {
+                Ok(unknown(error))
+            } else {
+                Err(Failure::of(ACTIVITY, error).into_text())
+            }
+        });
         Message::MergePullRequest(answer(reply))
     })
 }
 
+/// Whether the daemon may have acted on a request that failed with `error`,
+/// rather than never having read it or having refused it.
+fn may_have_arrived(error: &crate::control::ControlError) -> bool {
+    use crate::control::ControlError;
+    !matches!(
+        error,
+        ControlError::NotSent(_) | ControlError::Remote { .. } | ControlError::DeviceAccess(_)
+    )
+}
+
+/// A merge whose answer was lost, for the reason `cause` gives.
+fn unknown(cause: impl std::fmt::Display) -> Reply {
+    Reply::Unknown(format!(
+        "The answer was lost. It may have merged all the same: look on GitHub before you try again.\n{cause}"
+    ))
+}
+
 impl Cagents {
-    /// Asks the person about merging `key`, the one press before the one that
-    /// merges it.
-    pub(super) fn ask_merge(&mut self, key: PullRequestKey) -> Task<Message> {
-        let focus = self.open_merge_question(key);
+    /// Asks the person about merging a pull request, the one press before the
+    /// one that merges it.
+    pub(super) fn ask_merge(&mut self, asked: Asked) -> Task<Message> {
+        let state = &mut self.merge_pull_request;
+        if let Some(at) =
+            (state.under_way.iter()).position(|dialog| dialog.key == asked.pull_request)
+        {
+            state.dialog = Some(state.under_way.swap_remove(at));
+            return self.focus_merge_question();
+        }
+        let focus = self.open_merge_question(asked);
         Task::batch([self.ask_about_merge(), focus])
     }
 
-    fn open_merge_question(&mut self, key: PullRequestKey) -> Task<Message> {
-        self.merge_pull_request.dialog = Some(Dialog::new(key, self.merge_pull_request.ticket));
-        dialog_ui::Question::MergePullRequest.focus(close_focus_id(), confirm_focus_id())
+    fn open_merge_question(&mut self, asked: Asked) -> Task<Message> {
+        self.merge_pull_request.dialog = Some(Dialog::new(asked, self.merge_pull_request.ticket));
+        self.focus_merge_question()
+    }
+
+    fn focus_merge_question(&self) -> Task<Message> {
+        self.merge_pull_request_focus()
+            .map_or_else(Task::none, |focus| {
+                iced::widget::operation::focus(focus).map(cosmic::Action::App)
+            })
     }
 
     /// Asks GitHub, through the daemon, where the open question's pull request
@@ -208,8 +311,13 @@ impl Cagents {
         let ticket = state.ticket;
         dialog.ticket = ticket;
         dialog.doing = Doing::Asking;
-        request(Request::Ask(dialog.key.clone()), move |answer| {
-            Action::Answered { ticket, answer }
+        let asked = Asked {
+            pull_request: dialog.key.clone(),
+            shown: dialog.shown.clone(),
+        };
+        request(Request::Ask(asked), move |answer| Action::Answered {
+            ticket,
+            answer,
         })
     }
 
@@ -221,19 +329,25 @@ impl Cagents {
                 ticket,
                 answer,
             } => self.merge_answered(&key, ticket, answer),
-            Action::Dismiss => match self.merge_pull_request.dialog.take() {
-                Some(_) => self.focus_after_dialog(),
-                None => Task::none(),
-            },
+            Action::Looked { key, answer } => self.unclear_merge_looked_at(&key, answer),
+            Action::Dismiss => {
+                let state = &mut self.merge_pull_request;
+                let Some(dialog) = state.dialog.take() else {
+                    return Task::none();
+                };
+                if dialog.doing == Doing::Merging {
+                    state.under_way.push(dialog);
+                }
+                self.focus_after_dialog()
+            }
             Action::AskAgain => {
                 if let Some(dialog) = &mut self.merge_pull_request.dialog {
                     dialog.failure = None;
+                    // Its button becomes the one that merges, which the press
+                    // that is still held must not reach.
+                    dialog.second_look = true;
                 }
-                // Its button goes with the press.
-                Task::batch([
-                    self.ask_about_merge(),
-                    iced::widget::operation::focus(close_focus_id()).map(cosmic::Action::App),
-                ])
+                Task::batch([self.ask_about_merge(), self.focus_merge_question()])
             }
             Action::Confirm => self.merge_confirmed(),
             Action::Title(_) | Action::Body(_) | Action::PutBack | Action::Anyway(_) => {
@@ -261,26 +375,34 @@ impl Cagents {
         else {
             return Task::none();
         };
-        dialog.doing = Doing::Waiting;
+        dialog.doing = Doing::Unanswered;
         let question = match answer {
             Ok(Reply::Question(question)) => *question,
             Ok(Reply::Merged { pull_request, read }) => {
                 return self.show_merged(&pull_request, read);
             }
-            Ok(Reply::Failed(reason)) | Err(reason) => {
+            Ok(Reply::Failed(reason) | Reply::Unknown(reason)) | Err(reason) => {
                 // Why a merge failed says more than why asking after it did.
                 dialog.failure.get_or_insert(reason);
-                dialog.question = None;
+                dialog.second_look = true;
                 return Task::none();
             }
         };
         let (found, read) = (question.pull_request.clone(), question.read);
+        dialog.doing = Doing::Waiting;
         dialog.take(question);
+        let focus = if dialog.ready() {
+            dialog_ui::Question::MergePullRequest
+                .focus_task_after(close_focus_id(), close_focus_id(), confirm_focus_id())
+                .map(cosmic::Action::App)
+        } else {
+            Task::none()
+        };
         if dialog.held() == Some(&Held::Merged) {
             return self.show_merged(&found, read);
         }
         self.observe_pull_requests(|seen| seen.take_listed([(&found, read)]));
-        Task::none()
+        focus
     }
 
     fn merge_confirmed(&mut self) -> Task<Message> {
@@ -312,13 +434,10 @@ impl Cagents {
         ticket: u64,
         answer: Result<Reply, String>,
     ) -> Task<Message> {
-        let reason = match answer {
+        (self.merge_pull_request.under_way).retain(|dialog| dialog.ticket != ticket);
+        let (reason, unclear) = match answer {
             Ok(Reply::Merged { pull_request, read }) => {
-                let shown = self.show_merged(&pull_request, read);
-                self.status = Some(TransientNotice::success(
-                    Raised::Asked,
-                    format!("Merged #{} into {}", key.number, pull_request.base_ref_name),
-                ));
+                let shown = self.say_merged(&pull_request, read);
                 let asked = &mut self.merge_pull_request.dialog;
                 // Asked again meanwhile, it has nothing left to ask.
                 if asked.take_if(|dialog| dialog.key == *key).is_none() {
@@ -326,8 +445,9 @@ impl Cagents {
                 }
                 return Task::batch([shown, self.focus_after_dialog()]);
             }
-            Ok(Reply::Failed(reason)) | Err(reason) => reason,
-            Ok(Reply::Question(_)) => "The answer didn't say whether it merged.".to_owned(),
+            Ok(Reply::Failed(reason)) | Err(reason) => (reason, false),
+            Ok(Reply::Unknown(reason)) => (reason, true),
+            Ok(Reply::Question(_)) => ("The answer didn't say whether it merged.".to_owned(), true),
         };
         let Some(dialog) = self
             .merge_pull_request
@@ -335,16 +455,68 @@ impl Cagents {
             .as_mut()
             .filter(|dialog| dialog.ticket == ticket)
         else {
-            self.status = Some(
-                TransientNotice::warning(Raised::Asked, format!("Couldn't merge #{}", key.number))
-                    .with_details(reason),
+            let said = if unclear {
+                format!("#{} may have merged", key.number)
+            } else {
+                format!("Couldn't merge #{}", key.number)
+            };
+            self.status = Some(TransientNotice::warning(Raised::Asked, said).with_details(reason));
+            if !unclear {
+                return Task::none();
+            }
+            let (asked, key) = (
+                Asked {
+                    pull_request: key.clone(),
+                    shown: None,
+                },
+                key.clone(),
             );
-            return Task::none();
+            return request(Request::Ask(asked), move |answer| Action::Looked {
+                key,
+                answer,
+            });
         };
         dialog.failure = Some(reason);
+        dialog.second_look = true;
         // Something may stand against it that did not when this was ticked.
         dialog.anyway = false;
-        self.ask_about_merge()
+        Task::batch([self.ask_about_merge(), self.focus_merge_question()])
+    }
+
+    /// Says what became of a merge that got no clear answer, if GitHub knows
+    /// by now.
+    fn unclear_merge_looked_at(
+        &mut self,
+        key: &PullRequestKey,
+        answer: Result<Reply, String>,
+    ) -> Task<Message> {
+        // What was said before the look still holds.
+        let Ok(Reply::Question(question)) = answer else {
+            return Task::none();
+        };
+        if question.standing.held == Some(Held::Merged) {
+            return self.say_merged(&question.pull_request, question.read);
+        }
+        self.observe_pull_requests(|seen| {
+            seen.take_listed([(&question.pull_request, question.read)]);
+        });
+        self.status = Some(TransientNotice::warning(
+            Raised::Asked,
+            format!("#{} isn't merged, as far as GitHub says now", key.number),
+        ));
+        Task::none()
+    }
+
+    fn say_merged(
+        &mut self,
+        merged: &PullRequest,
+        read: Option<crate::work::Read>,
+    ) -> Task<Message> {
+        self.status = Some(TransientNotice::success(
+            Raised::Asked,
+            format!("Merged #{} into {}", merged.number, merged.base_ref_name),
+        ));
+        self.show_merged(merged, read)
     }
 
     /// Has every row, tab and open page say that it merged, before GitHub is
@@ -375,13 +547,15 @@ impl Cagents {
         Task::batch(read_again)
     }
 
-    /// Where the open question has the keyboard. It stays there when GitHub
-    /// answers: an Enter meant for Cancel may already be on its way.
+    /// Where the open question takes the keyboard: its merge once that is
+    /// ready, or is under way, and otherwise the way out.
     pub(super) fn merge_pull_request_focus(&self) -> Option<widget::Id> {
-        self.merge_pull_request.is_open().then(|| {
-            dialog_ui::Question::MergePullRequest
-                .initial_focus(close_focus_id(), confirm_focus_id())
-        })
+        let dialog = self.merge_pull_request.dialog.as_ref()?;
+        Some(dialog_ui::Question::MergePullRequest.initial_focus_if(
+            dialog.doing == Doing::Merging || dialog.ready(),
+            close_focus_id(),
+            confirm_focus_id(),
+        ))
     }
 
     pub(super) fn merge_pull_request_dialog(&self) -> Option<Element<'_, Message>> {
@@ -413,6 +587,9 @@ impl Dialog {
 
     fn heading(&self) -> String {
         let number = self.key.number;
+        if self.doing == Doing::Unanswered {
+            return format!("#{number} can't be merged now");
+        }
         match &self.question {
             Some(question) => match (&question.standing.held, question.standing.methods.first()) {
                 (Some(Held::Merged), _) => format!("#{number} is merged"),
@@ -423,7 +600,6 @@ impl Dialog {
                     question.standing.base
                 ),
             },
-            None if self.failure.is_some() => format!("#{number} can't be merged now"),
             None => format!("Merge #{number}?"),
         }
     }
@@ -453,6 +629,7 @@ impl Dialog {
         let mut rows: Vec<Element<'a, Message>> = against.into_iter().map(notice_warning).collect();
         rows.push(
             crate::ui_controls::field::checkbox(self.anyway)
+                .id(anyway_focus_id())
                 .label("Merge anyway")
                 .on_toggle(|on| Message::MergePullRequest(Action::Anyway(on)))
                 .into(),
@@ -470,9 +647,11 @@ impl Dialog {
         let mut rows: Vec<Element<'_, Message>> = vec![
             design::caption("Commit message").into(),
             field::text("Commit title", &self.title)
+                .id(title_focus_id())
                 .on_input(|title| Message::MergePullRequest(Action::Title(title)))
                 .into(),
             field::editor("Commit description", &self.body)
+                .id(body_focus_id())
                 .placeholder("Description (optional)")
                 .size(design::TEXT_BODY)
                 .height(Length::Shrink)
@@ -520,7 +699,13 @@ impl Dialog {
             None if self.failure.is_none() => rows.push(notice_detail("Asking GitHub…")),
             None => {}
             Some(question) => match &question.standing.held {
-                Some(held) => rows.push(notice_body(held.reason(&question.standing.base))),
+                Some(held) => {
+                    rows.push(notice_body(held.reason(&question.standing.base)));
+                    // What was typed isn't lost to a merge that has to wait.
+                    if self.edited && !matches!(held, Held::Merged | Held::Closed) {
+                        rows.push(self.message());
+                    }
+                }
                 None => {
                     if question.message.is_some() {
                         rows.push(self.message());
@@ -533,7 +718,8 @@ impl Dialog {
                 }
             },
         }
-        let mergeable = self.question.is_some() && self.held().is_none();
+        let mergeable =
+            self.question.is_some() && self.held().is_none() && self.doing != Doing::Unanswered;
         let dismiss = button::secondary(if mergeable && self.doing != Doing::Merging {
             "Cancel"
         } else {
@@ -550,7 +736,7 @@ impl Dialog {
             let label = match self.doing {
                 Doing::Merging => "Merging…",
                 Doing::Asking => "Checking…",
-                Doing::Waiting => verb,
+                Doing::Waiting | Doing::Unanswered => verb,
             };
             button::primary(label)
                 .id(confirm_focus_id())
@@ -558,7 +744,7 @@ impl Dialog {
                     self.confirmed()
                         .map(|_| Message::MergePullRequest(Action::Confirm)),
                 )
-                .focus_stop(self.doing != Doing::Waiting)
+                .focus_stop(self.doing == Doing::Merging)
                 .into()
         } else if self.may_ask_again() {
             button::secondary("Try again")

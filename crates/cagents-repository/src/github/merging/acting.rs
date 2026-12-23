@@ -24,22 +24,36 @@ impl MergeMethod {
 impl<E: ProcessExecutor> GitHubService<E> {
     /// Answers `request` for the person. Whoever calls it has made sure that
     /// it is theirs.
-    pub fn merging(&self, request: Request, cancellation: &CancellationToken) -> Reply {
+    /// `asked` is when it was asked for, from which [`SEND_WITHIN`] counts.
+    pub fn merging(
+        &self,
+        request: Request,
+        asked: Instant,
+        cancellation: &CancellationToken,
+    ) -> Reply {
         match request {
-            Request::Ask(key) => self
-                .merge_question(&key, cancellation)
+            Request::Ask(asked) => self
+                .merge_question(&asked, cancellation)
                 .map(|question| Reply::Question(Box::new(question))),
-            Request::Merge(confirmed) => self.merge_confirmed(&confirmed, cancellation),
+            Request::Merge(confirmed) => {
+                self.merge_confirmed(&confirmed, asked + SEND_WITHIN, cancellation)
+            }
         }
         .unwrap_or_else(|error| Reply::Failed(error.reported_detail()))
     }
 
     fn merge_question(
         &self,
-        key: &PullRequestKey,
+        asked: &Asked,
         cancellation: &CancellationToken,
     ) -> Result<Question, GitHubError> {
-        let (pull_request, id, standing, read) = self.settled(key, cancellation)?;
+        let key = &asked.pull_request;
+        let (pull_request, id, mut standing, read) = self.settled(key, cancellation)?;
+        if (asked.shown.as_ref()).is_some_and(|shown| *shown != standing.head) {
+            standing
+                .against
+                .insert(0, Against::NewCommits(standing.head.clone()));
+        }
         let proposed = match (&standing.held, standing.methods.first()) {
             (None, Some(method)) if method.makes_a_commit() => {
                 Some(self.proposed_message(&key.repository, &id, *method, cancellation)?)
@@ -120,11 +134,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
         }
     }
 
-    /// Merges what the person confirmed, once and never later, if it still is
-    /// what they were shown.
+    /// Merges what the person confirmed, if it still is what they were shown,
+    /// once and not after `send_by`.
     fn merge_confirmed(
         &self,
         confirmed: &Confirmed,
+        send_by: Instant,
         cancellation: &CancellationToken,
     ) -> Result<Reply, GitHubError> {
         let key = &confirmed.pull_request;
@@ -144,11 +159,17 @@ impl<E: ProcessExecutor> GitHubService<E> {
             variables.push(("headline", message.title.as_str().into()));
             variables.push(("body", message.body.as_str().into()));
         }
-        let outcome = self.mutate(
+        if Instant::now() >= send_by {
+            return Ok(Reply::Failed(
+                "It wasn't merged: GitHub took too long to say how it stands. Try again.".into(),
+            ));
+        }
+        let outcome = self.mutate_within(
             &key.repository,
             "mutation($pullRequest:ID!,$head:GitObjectID!,$method:PullRequestMergeMethod!,$headline:String,$body:String){mergePullRequest(input:{pullRequestId:$pullRequest,expectedHeadOid:$head,mergeMethod:$method,commitHeadline:$headline,commitBody:$body}){pullRequest{id state updatedAt mergedAt}}}",
             variables,
             "/mergePullRequest/pullRequest",
+            Some(MERGE_WITHIN),
             cancellation,
         )?;
         let merged = match outcome {
@@ -157,7 +178,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 return Ok(Reply::Failed(sentence(&failure.reported_detail())));
             }
             ReviewMutationOutcome::OutcomeUnknown { failure } => {
-                return Ok(Reply::Failed(format!(
+                return Ok(Reply::Unknown(format!(
                     "{} It may have merged all the same: look on GitHub before you try again.",
                     sentence(&failure.reported_detail())
                 )));

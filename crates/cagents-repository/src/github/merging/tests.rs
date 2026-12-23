@@ -165,6 +165,45 @@ fn checks_stand_against_it_by_their_last_run() {
     }
 }
 
+/// Checks GitHub's answer leaves out aren't taken for having none.
+#[test]
+fn checks_that_were_not_read_hold_it() {
+    let unread: [fn(&mut Value); 3] = [
+        |it| drop(it.as_object_mut().unwrap().remove("commits")),
+        |it| it["commits"]["nodes"] = json!([]),
+        |it| it["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"] = json!(null),
+    ];
+    for unread in unread {
+        let mut repository = repository("CLEAN", Some("SUCCESS"), &[]);
+        unread(&mut repository["pullRequest"]);
+        let read = standing(&repository);
+        assert_eq!(read.held, Some(Held::ChecksUnread), "{repository}");
+        assert!(
+            Held::ChecksUnread
+                .reason("main")
+                .contains("couldn't be read")
+        );
+    }
+}
+
+/// Of more checks than one answer lists, the rest may have failed.
+#[test]
+fn checks_past_the_first_page_are_said_to_be_unread() {
+    let more = |verdict, listed: &[Value]| {
+        let mut repository = repository("UNSTABLE", Some(verdict), listed);
+        repository["pullRequest"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
+            ["totalCount"] = json!(listed.len() + 3);
+        said(&standing(&repository).against)
+    };
+    let unread = "3 checks weren't read, and may have failed";
+    assert_eq!(
+        more("FAILURE", &[run("test", "IN_PROGRESS", None, 1)]),
+        ["1 check is still running: test", unread]
+    );
+    let passed = run("test", "COMPLETED", Some("SUCCESS"), 1);
+    assert_eq!(more("FAILURE", &[passed]), [unread]);
+}
+
 #[test]
 fn only_what_was_not_shown_is_new() {
     let failed = |name: &str| Against::FailedCheck(name.into());
@@ -214,11 +253,27 @@ mod acting {
         }
 
         fn ask(self: &Arc<Self>, request: Request) -> Reply {
-            GitHubService::new("gh", self.clone()).merging(request, &CancellationToken::new())
+            self.asked_at(Instant::now(), request)
+        }
+
+        fn asked_at(self: &Arc<Self>, asked: Instant, request: Request) -> Reply {
+            GitHubService::new("gh", self.clone()).merging(
+                request,
+                asked,
+                &CancellationToken::new(),
+            )
         }
 
         fn question(self: &Arc<Self>) -> Question {
-            match self.ask(Request::Ask(key())) {
+            self.question_of(None)
+        }
+
+        fn question_of(self: &Arc<Self>, shown: Option<String>) -> Question {
+            let asked = Asked {
+                pull_request: key(),
+                shown,
+            };
+            match self.ask(Request::Ask(asked)) {
                 Reply::Question(question) => *question,
                 reply => panic!("{reply:?}"),
             }
@@ -436,26 +491,83 @@ mod acting {
     }
 
     #[test]
+    fn commits_the_person_has_not_seen_stand_against_it() {
+        let forge = Forge::new(squash_only("CLEAN", None, &[]));
+        let seen = forge.question_of(Some(commit(HEAD)));
+        assert!(seen.standing.against.is_empty());
+        let unseen = forge.question_of(Some(commit('c')));
+        assert_eq!(unseen.standing.against, [Against::NewCommits(commit(HEAD))]);
+        assert!(said(&unseen.standing.against)[0].contains("new commits"));
+        // Told of them, the person may merge all the same.
+        assert!(matches!(
+            forge.merge(confirmed(&unseen)),
+            Reply::Merged { .. }
+        ));
+    }
+
+    #[test]
+    fn a_merge_that_waited_too_long_is_never_sent() {
+        let forge = Forge::new(squash_only("CLEAN", None, &[]));
+        let question = forge.question();
+        let request = || Request::Merge(Box::new(confirmed(&question)));
+        let Some(long_ago) = Instant::now().checked_sub(SEND_WITHIN) else {
+            return;
+        };
+        let reason = failure(forge.asked_at(long_ago, request()));
+        assert!(reason.contains("took too long"), "{reason}");
+        assert_eq!(forge.merges(), 0);
+        assert!(SEND_WITHIN + MERGE_WITHIN < DEADLINE);
+    }
+
+    /// GitHub itself is told which commit to merge, so one pushed after the
+    /// last read is refused there.
+    #[test]
+    fn a_commit_pushed_at_the_last_moment_is_refused_by_github() {
+        let mut forge = Forge::new(squash_only("CLEAN", None, &[]));
+        Arc::get_mut(&mut forge).unwrap().merges = json!({
+            "data": {"mergePullRequest": null}, "errors": [{"type": "UNPROCESSABLE",
+                "message": "Head branch was modified. Review and try the merge again."}]});
+        let question = forge.question();
+        let reason = failure(forge.merge(confirmed(&question)));
+        assert_eq!(
+            reason,
+            "GitHub refused: Head branch was modified. Review and try the merge again."
+        );
+        let merged = forge.merged.lock().unwrap();
+        let [arguments] = merged.as_slice() else {
+            panic!("it is asked for once");
+        };
+        assert!(arguments.contains(&format!("head={}", commit(HEAD))));
+        assert!((arguments.iter()).any(|it| it.contains("expectedHeadOid:$head")));
+    }
+
+    #[test]
     fn githubs_refusal_and_its_silence_are_told_apart() {
         let answers = [
             (
                 json!({"data": {"mergePullRequest": null}, "errors": [
                     {"type": "UNPROCESSABLE", "message": "Head branch was modified"}]}),
                 "GitHub refused: Head branch was modified.",
+                false,
             ),
             (
                 json!({"data": {"mergePullRequest": null}, "errors": [
                     {"message": "Something went wrong"}]}),
                 "It may have merged all the same",
+                true,
             ),
         ];
-        for (answer, expected) in answers {
+        for (answer, expected, unclear) in answers {
             let mut forge = Forge::new(squash_only("CLEAN", None, &[]));
             Arc::get_mut(&mut forge).unwrap().merges = answer;
             let question = forge.question();
-            let reason = failure(forge.merge(confirmed(&question)));
+            let reason = match forge.merge(confirmed(&question)) {
+                Reply::Failed(reason) if !unclear => reason,
+                Reply::Unknown(reason) if unclear => reason,
+                reply => panic!("{reply:?}"),
+            };
             assert!(reason.contains(expected), "{reason}");
-            assert_eq!(forge.merges(), 1);
+            assert_eq!(forge.merges(), 1, "it is never sent again");
         }
     }
 }

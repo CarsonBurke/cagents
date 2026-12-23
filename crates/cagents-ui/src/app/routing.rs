@@ -402,8 +402,8 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 )
                 | Message::SidebarSelection(_)
                 | Message::CandidatesSelection(_)
-                | Message::MergePullRequest(_)
         )
+        || matches!(message, Message::MergePullRequest(action) if !action.is_answer())
 }
 
 pub(super) fn focused_save_in_flight(

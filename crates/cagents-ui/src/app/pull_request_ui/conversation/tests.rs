@@ -1391,6 +1391,10 @@ fn a_rows_button_says_where_it_opens_the_pull_request() {
 fn a_row_offers_to_merge_only_what_is_ready_for_review() {
     let mut ready = row(9, Relation::Created);
     assert!(offers_merging(&ready));
+    ready.pull_request.as_mut().unwrap().head_oid = "c".repeat(40);
+    let asked = asked_to_merge(&ready);
+    assert_eq!(asked.pull_request, key_of(&ready));
+    assert_eq!(asked.shown, Some("c".repeat(40)), "the commit it lists");
     ready.pull_request.as_mut().unwrap().draft = true;
     assert!(!offers_merging(&ready));
     let mut merged = row(9, Relation::Created);

@@ -56,6 +56,7 @@ pub(super) fn merge(
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::host::agent_execution::terminals::{Guardrail, admit_person_only};
+    let asked = std::time::Instant::now();
     ensure_open(host, None)?;
     {
         // Held only to admit it: GitHub can take minutes to answer.
@@ -74,7 +75,7 @@ pub(super) fn merge(
     reply::<MergePullRequest>(
         frame,
         proof,
-        MergePullRequestReply(work.merging(request)),
+        MergePullRequestReply(work.merging(request, asked)),
         Vec::new(),
     )
 }

@@ -10,6 +10,14 @@ fn key() -> PullRequestKey {
     PullRequestKey::from_url(test_support::pull_request(1).url.as_str()).unwrap()
 }
 
+/// Merge pressed where the commit [`question`] is about shows.
+fn asking() -> Asked {
+    Asked {
+        pull_request: key(),
+        shown: Some("a".repeat(40)),
+    }
+}
+
 fn objection(review: &str) -> Against {
     Against::Objection(Objection {
         review: review.into(),
@@ -61,17 +69,279 @@ fn send(app: &mut Cagents, action: Action) {
 
 fn asked(question: Question) -> Cagents {
     let mut app = crate::app::tests::context_inspector_test_app(true);
-    drop(app.open_merge_question(key()));
+    drop(app.open_merge_question(asking()));
     answer_with(&mut app, question);
     app
 }
 
-/// One ready to merge, asked about and answered, with the task that opened
+/// One ready to merge, asked about and answered, with the tasks that opened
 /// it.
 pub(in crate::app) fn ask_and_answer(app: &mut Cagents) -> Task<Message> {
-    let opening = app.open_merge_question(key());
-    answer_with(app, question(Vec::new(), None));
-    opening
+    let opening = app.open_merge_question(asking());
+    opening.chain(answer_now(app, question(Vec::new(), None)))
+}
+
+/// Gives GitHub's answer, with the task that follows from it alone.
+fn answer_now(app: &mut Cagents, question: Question) -> Task<Message> {
+    let ticket = dialog(app).ticket;
+    app.update_merge_pull_request(Action::Answered {
+        ticket,
+        answer: Ok(Reply::Question(Box::new(question))),
+    })
+}
+
+fn merge_answer(app: &mut Cagents, ticket: u64, answer: Result<Reply, String>) {
+    send(
+        app,
+        Action::Merged {
+            key: key(),
+            ticket,
+            answer,
+        },
+    );
+}
+
+/// What `event` does with the keyboard on `focused`.
+fn typed(app: &Cagents, focused: widget::Id, event: keyboard::Event) -> Vec<Message> {
+    dialog_ui::tests::key_control(app.merge_pull_request_dialog().unwrap(), focused, event).0
+}
+
+fn enter(repeat: bool) -> keyboard::Event {
+    crate::app::tests::KeyPress::named(keyboard::key::Named::Enter)
+        .code(keyboard::key::Code::Enter)
+        .repeat(repeat)
+        .event()
+}
+
+fn confirms(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .any(|message| matches!(message, Message::MergePullRequest(Action::Confirm)))
+}
+
+#[test]
+fn a_ready_one_opens_on_merging_and_a_held_enter_answers_nothing() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    drop(app.open_merge_question(asking()));
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    let arrives = answer_now(&mut app, question(Vec::new(), None));
+    assert_eq!(
+        crate::app::tests::focused_element(app.merge_pull_request_dialog().unwrap(), arrives),
+        Some(confirm_focus_id())
+    );
+    assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
+    // The key that pressed Merge on the page may still be down.
+    assert!(!confirms(&typed(&app, confirm_focus_id(), enter(true))));
+    assert!(confirms(&typed(&app, confirm_focus_id(), enter(false))));
+}
+
+#[test]
+fn enter_merges_nothing_while_something_stands_against_it() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    drop(app.open_merge_question(asking()));
+    let arrives = answer_now(&mut app, question(vec![objection("PRR_1")], None));
+    assert_eq!(
+        crate::app::tests::focused_element(app.merge_pull_request_dialog().unwrap(), arrives),
+        None,
+        "the keyboard stays where it is, on the way out"
+    );
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    let everywhere = [
+        close_focus_id(),
+        confirm_focus_id(),
+        title_focus_id(),
+        body_focus_id(),
+        anyway_focus_id(),
+    ];
+    for focused in everywhere {
+        let messages = typed(&app, focused.clone(), enter(false));
+        assert!(!confirms(&messages), "{focused:?}: {messages:?}");
+    }
+    send(&mut app, Action::Anyway(true));
+    assert_eq!(
+        app.merge_pull_request_focus(),
+        Some(close_focus_id()),
+        "merging despite it is no answer to open on"
+    );
+    assert!(confirms(&typed(&app, confirm_focus_id(), enter(false))));
+}
+
+/// Commits that came since the page was read stand against it, as does any
+/// that comes while the question is open.
+#[test]
+fn new_commits_need_a_choice_of_their_own() {
+    let new = |commit: &str| {
+        let mut question = question(vec![Against::NewCommits(commit.repeat(40))], None);
+        question.standing.head = commit.repeat(40);
+        question
+    };
+    let mut app = asked(new("c"));
+    assert!(dialog(&mut app).confirmed().is_none());
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+
+    let mut app = asked(question(Vec::new(), None));
+    send(&mut app, Action::Title("Mine".into()));
+    send(&mut app, Action::Confirm);
+    let ticket = dialog(&mut app).ticket;
+    let refused = "It wasn't merged, since it has other commits than you were shown.";
+    merge_answer(&mut app, ticket, Ok(Reply::Failed(refused.into())));
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    assert_eq!(
+        dialog(&mut app).shown,
+        Some("a".repeat(40)),
+        "asked about again, it is told which commit the person saw"
+    );
+    answer_with(&mut app, new("d"));
+    assert_eq!(dialog(&mut app).title, "Mine");
+    assert_eq!(dialog(&mut app).failure.as_deref(), Some(refused));
+    assert!(dialog(&mut app).confirmed().is_none());
+    // Ticked for one commit, it isn't for the next.
+    send(&mut app, Action::Anyway(true));
+    assert!(dialog(&mut app).confirmed().is_some());
+    answer_with(&mut app, new("e"));
+    assert!(dialog(&mut app).confirmed().is_none());
+}
+
+#[test]
+fn one_asked_from_where_no_commit_shows_takes_the_first_it_names() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    drop(app.open_merge_question(Asked {
+        shown: None,
+        ..asking()
+    }));
+    answer_with(&mut app, question(Vec::new(), None));
+    assert_eq!(dialog(&mut app).shown, Some("a".repeat(40)));
+}
+
+/// After a refusal the question says why and keeps what was typed, though
+/// GitHub can't be asked again; nothing can be confirmed until it can.
+#[test]
+fn a_question_that_could_not_be_asked_again_keeps_the_message_and_merges_nothing() {
+    let mut app = asked(question(Vec::new(), None));
+    send(&mut app, Action::Title("Mine".into()));
+    send(&mut app, Action::Confirm);
+    let ticket = dialog(&mut app).ticket;
+    merge_answer(
+        &mut app,
+        ticket,
+        Ok(Reply::Unknown("The answer was lost.".into())),
+    );
+    assert_eq!(dialog(&mut app).doing, Doing::Asking, "it looks first");
+    send(&mut app, Action::Confirm);
+    assert_eq!(
+        dialog(&mut app).doing,
+        Doing::Asking,
+        "and sends nothing before"
+    );
+    drop(answer(&mut app, Err("Offline.".into())));
+    let shown = dialog(&mut app);
+    assert_eq!(shown.failure.as_deref(), Some("The answer was lost."));
+    assert_eq!(shown.title, "Mine");
+    assert!(shown.confirmed().is_none() && shown.may_ask_again());
+    assert_eq!(shown.heading(), "#1 can't be merged now");
+    send(&mut app, Action::Confirm);
+    assert_eq!(dialog(&mut app).doing, Doing::Unanswered);
+    assert!(!confirms(&typed(&app, confirm_focus_id(), enter(false))));
+
+    send(&mut app, Action::AskAgain);
+    answer_with(&mut app, question(Vec::new(), None));
+    assert_eq!(dialog(&mut app).confirmed().unwrap().head, "a".repeat(40));
+    assert_eq!(
+        app.merge_pull_request_focus(),
+        Some(close_focus_id()),
+        "the Enter that asked again may still be held"
+    );
+}
+
+#[test]
+fn checks_or_reviews_that_were_not_read_do_not_look_ready() {
+    for held in [Held::ReviewsUnread, Held::ChecksUnread] {
+        let mut app = asked(question(Vec::new(), Some(held)));
+        assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+        let dialog = dialog(&mut app);
+        assert_eq!(dialog.heading(), "#1 can't be merged now");
+        assert!(dialog.confirmed().is_none() && dialog.may_ask_again());
+    }
+}
+
+/// Closed while it merges and asked about again, the question comes back as
+/// it was, rather than as one that could send a second merge.
+#[test]
+fn a_merge_under_way_is_not_asked_about_as_if_it_were_not() {
+    let mut app = asked(question(Vec::new(), None));
+    send(&mut app, Action::Confirm);
+    let ticket = dialog(&mut app).ticket;
+    send(&mut app, Action::Dismiss);
+    drop(app.ask_merge(asking()));
+    assert_eq!(dialog(&mut app).doing, Doing::Merging);
+    assert_eq!(dialog(&mut app).ticket, ticket);
+    send(&mut app, Action::Confirm);
+    assert_eq!(dialog(&mut app).ticket, ticket, "nothing is sent");
+    merge_answer(&mut app, ticket, Ok(Reply::Failed("No.".into())));
+    assert_eq!(dialog(&mut app).failure.as_deref(), Some("No."));
+    assert!(app.merge_pull_request.under_way.is_empty());
+}
+
+#[test]
+fn an_unclear_merge_whose_question_closed_is_looked_at_again() {
+    let looked = |held: Option<Held>| {
+        let mut app = asked(question(Vec::new(), None));
+        send(&mut app, Action::Confirm);
+        let ticket = dialog(&mut app).ticket;
+        send(&mut app, Action::Dismiss);
+        merge_answer(&mut app, ticket, Ok(Reply::Unknown("Lost.".into())));
+        let said = app.status.as_ref().unwrap().message.clone();
+        assert_eq!(said, "#1 may have merged");
+        assert!(app.merge_pull_request.under_way.is_empty());
+        send(
+            &mut app,
+            Action::Looked {
+                key: key(),
+                answer: Ok(Reply::Question(Box::new(question(Vec::new(), held)))),
+            },
+        );
+        app.status.as_ref().unwrap().message.clone()
+    };
+    assert_eq!(looked(Some(Held::Merged)), "Merged #1 into main");
+    assert_eq!(looked(None), "#1 isn't merged, as far as GitHub says now");
+}
+
+#[test]
+fn only_a_merge_that_may_have_reached_the_daemon_may_have_merged() {
+    use crate::control::ControlError;
+    assert!(may_have_arrived(&ControlError::ConnectionClosed));
+    assert!(!may_have_arrived(&ControlError::NotSent(Box::new(
+        ControlError::ConnectionClosed
+    ))));
+    let Reply::Unknown(said) = unknown("closed") else {
+        panic!("it isn't known");
+    };
+    assert!(said.contains("may have merged"));
+}
+
+/// An update holds back what the person does, and not the answer to what they
+/// did before it.
+#[test]
+fn an_answer_arrives_while_an_update_is_prepared() {
+    let blocked = |action| {
+        crate::app::routing::user_message_blocked_during_update(&Message::MergePullRequest(action))
+    };
+    let answer = || Err("No.".to_owned());
+    assert!(!blocked(Action::Answered {
+        ticket: 1,
+        answer: answer()
+    }));
+    assert!(!blocked(Action::Merged {
+        key: key(),
+        ticket: 1,
+        answer: answer()
+    }));
+    assert!(!blocked(Action::Looked {
+        key: key(),
+        answer: answer()
+    }));
+    assert!(blocked(Action::Confirm));
+    assert!(blocked(Action::AskAgain));
 }
 
 #[test]

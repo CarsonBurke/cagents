@@ -1270,14 +1270,18 @@ impl Handle {
     pub(super) fn merging(
         &self,
         request: crate::github::merging::Request,
+        asked: Instant,
     ) -> crate::github::merging::Reply {
         use crate::github::merging::{Reply, Request};
         let key = match &request {
-            Request::Ask(key) => key.clone(),
+            Request::Ask(asked) => asked.pull_request.clone(),
             Request::Merge(confirmed) => confirmed.pull_request.clone(),
         };
-        let reply =
-            crate::github::GitHubService::system("gh").merging(request, &self.0.cancellation);
+        let reply = crate::github::GitHubService::system("gh").merging(
+            request,
+            asked,
+            &self.0.cancellation,
+        );
         if let Reply::Merged { pull_request, read } = &reply {
             self.pull_request_merged(&key, pull_request, *read);
         }

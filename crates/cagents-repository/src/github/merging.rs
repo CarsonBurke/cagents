@@ -69,6 +69,12 @@ pub enum Against {
     RunningCheck(String),
     /// GitHub says not every check passed, and not which.
     Checks,
+    /// Not every check passed, and this many beside the ones named were not
+    /// read.
+    UnlistedChecks(u64),
+    /// It is at this commit now, and not at the one the person was looking at
+    /// when they asked to merge it.
+    NewCommits(String),
 }
 
 impl Against {
@@ -76,6 +82,7 @@ impl Against {
     fn is(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Objection(this), Self::Objection(other)) => this.review == other.review,
+            (Self::UnlistedChecks(_), Self::UnlistedChecks(_)) => true,
             _ => self == other,
         }
     }
@@ -95,6 +102,9 @@ pub fn said(against: &[Against]) -> Vec<String> {
     let mut lines: Vec<String> = against
         .iter()
         .filter_map(|against| match against {
+            Against::NewCommits(_) => {
+                Some("It has new commits, which weren't there when you opened it".into())
+            }
             Against::Objection(objection) => {
                 Some(asked_for_changes(std::slice::from_ref(objection)))
             }
@@ -132,6 +142,17 @@ pub fn said(against: &[Against]) -> Vec<String> {
     if against.contains(&Against::Checks) {
         lines.push("Not every check has passed".into());
     }
+    for against in against {
+        match against {
+            Against::UnlistedChecks(1) => {
+                lines.push("1 check wasn't read, and may have failed".into());
+            }
+            Against::UnlistedChecks(count) => {
+                lines.push(format!("{count} checks weren't read, and may have failed"));
+            }
+            _ => {}
+        }
+    }
     lines
 }
 
@@ -162,6 +183,8 @@ pub enum Held {
     },
     /// Not every review could be read, so one may ask for changes.
     ReviewsUnread,
+    /// GitHub's answer says nothing of its checks, so one may have failed.
+    ChecksUnread,
     Conflicts,
     /// The base's rules ask for a branch that has its latest commits.
     Behind,
@@ -187,6 +210,7 @@ impl Held {
                 "{repository} allows no way of merging that cagents knows. Merge it on GitHub."
             ),
             Self::ReviewsUnread => "Its reviews couldn't all be read, so one may ask for changes. Try again, or merge it on GitHub.".into(),
+            Self::ChecksUnread => "Its checks couldn't be read, so one may have failed. Try again, or merge it on GitHub.".into(),
             Self::Conflicts => {
                 format!("It conflicts with {base}. Resolve that on its branch first.")
             }
@@ -262,6 +286,8 @@ impl Standing {
             .map(Against::Objection)
             .collect();
         let checks = unpassed(pull_request);
+        let checks_unread = checks.is_none();
+        let checks = checks.unwrap_or_default();
         if checks.is_empty() && status == "UNSTABLE" {
             against.push(Against::Checks);
         }
@@ -283,6 +309,7 @@ impl Standing {
                 .then(|| Held::NoMethod { repository: name() })
         })
         .or_else(|| objections.is_none().then_some(Held::ReviewsUnread))
+        .or_else(|| checks_unread.then_some(Held::ChecksUnread))
         .or(match status {
             "CLEAN" | "HAS_HOOKS" | "UNSTABLE" => None,
             "DIRTY" => Some(Held::Conflicts),
@@ -304,16 +331,25 @@ impl Standing {
 
 /// The checks of a pull request's head that haven't passed, each by its last
 /// run. One GitHub's own verdict passes over, such as an earlier run of a
-/// check since repeated, doesn't count.
-fn unpassed(pull_request: &serde_json::Value) -> Vec<Against> {
+/// check since repeated, doesn't count. `None` when the answer lacks the
+/// checks or their verdict, which is not the same as having none.
+fn unpassed(pull_request: &serde_json::Value) -> Option<Vec<Against>> {
+    if pull_request
+        .pointer("/commits/nodes/0/commit/statusCheckRollup")?
+        .is_null()
+    {
+        return Some(Vec::new());
+    }
     let mut row = pull_request.clone();
     authored::list_checks(&mut row);
-    let Some(verdict) = row["statusCheckState"].as_str() else {
-        return Vec::new();
-    };
-    if verdict == "SUCCESS" {
-        return Vec::new();
+    if row["statusCheckState"].as_str()? == "SUCCESS" {
+        return Some(Vec::new());
     }
+    let listed = row["statusCheckRollup"].as_array().map_or(0, Vec::len);
+    let unlisted = row["statusCheckCount"]
+        .as_u64()
+        .unwrap_or_default()
+        .saturating_sub(u64::try_from(listed).unwrap_or(u64::MAX));
     let link = Url::parse("https://github.com").expect("an address");
     let mut last: BTreeMap<(String, String), PullRequestCheck> = BTreeMap::new();
     for check in decode_value::<Vec<PullRequestCheckRollup>>(&row["statusCheckRollup"])
@@ -339,10 +375,21 @@ fn unpassed(pull_request: &serde_json::Value) -> Vec<Against> {
             against.push(unpassed);
         }
     }
-    if against.is_empty() {
+    if unlisted > 0 {
+        against.push(Against::UnlistedChecks(unlisted));
+    } else if against.is_empty() {
         against.push(Against::Checks);
     }
-    against
+    Some(against)
+}
+
+/// A pull request the person pressed Merge on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asked {
+    pub pull_request: PullRequestKey,
+    /// The commit of it they were looking at, where that is known. Commits
+    /// that came since stand against the merge.
+    pub shown: Option<String>,
 }
 
 /// What the person's window asks the daemon.
@@ -350,7 +397,7 @@ fn unpassed(pull_request: &serde_json::Value) -> Vec<Against> {
 #[serde(rename_all = "snake_case")]
 pub enum Request {
     /// What merging it would do, and whether anything is in the way.
-    Ask(PullRequestKey),
+    Ask(Asked),
     Merge(Box<Confirmed>),
 }
 
@@ -391,13 +438,23 @@ pub enum Reply {
         pull_request: Box<PullRequest>,
         read: Option<Read>,
     },
-    /// Why there is no question to ask, or why it isn't known to be merged.
+    /// Why there is no question to ask, or why it wasn't merged.
     Failed(String),
+    /// The merge was sent, and why it isn't known what became of it: it may
+    /// have merged. Ask again before another is sent.
+    Unknown(String),
 }
 
-/// How long the daemon may take to answer: a few reads and the merge, each
-/// bounded, with GitHub given a while to work out whether it can be merged.
-pub const DEADLINE: Duration = Duration::from_secs(150);
+/// How long after it was asked for a merge may still be sent. One that GitHub
+/// kept waiting longer is given up, so none lands after the window that asked
+/// has stopped waiting.
+pub const SEND_WITHIN: Duration = Duration::from_secs(60);
+/// How long GitHub may take to answer the merge itself.
+const MERGE_WITHIN: Duration = Duration::from_secs(60);
+/// How long the window waits for the daemon's answer: until the last moment a
+/// merge may be sent, its own bound, and time for the answer to arrive.
+pub const DEADLINE: Duration =
+    Duration::from_secs(SEND_WITHIN.as_secs() + MERGE_WITHIN.as_secs() + 30);
 
 #[cfg(test)]
 mod tests;

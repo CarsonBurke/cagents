@@ -839,7 +839,7 @@ fn hosted_socket_peer_needs_session_authority_for_user_scoped_requests() {
 #[test]
 fn no_connection_an_agent_opens_can_merge_a_pull_request() {
     use crate::{
-        github::merging::{Confirmed, MergeMessage, MergeMethod, Request},
+        github::merging::{Asked, Confirmed, MergeMessage, MergeMethod, Request},
         github_identity::{GitHubRepoKey, PullRequestKey},
     };
 
@@ -850,7 +850,10 @@ fn no_connection_an_agent_opens_can_merge_a_pull_request() {
     )
     .unwrap();
     let requests = [
-        Request::Ask(key.clone()),
+        Request::Ask(Asked {
+            pull_request: key.clone(),
+            shown: None,
+        }),
         Request::Merge(Box::new(Confirmed {
             pull_request: key,
             head: "a".repeat(40),

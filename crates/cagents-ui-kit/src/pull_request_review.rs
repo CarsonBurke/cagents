@@ -342,7 +342,7 @@ pub enum Action {
     ResumeReview(u64),
     Description(crate::github_markdown::Action),
     /// Asks about merging the open pull request.
-    Merge(PullRequestKey),
+    Merge(crate::github::merging::Asked),
     /// Opens every section of a description, or folds them.
     SetDescriptionsOpen(bool),
     SelectFile(RepoPath),
@@ -428,7 +428,7 @@ pub enum Effect {
     /// now on.
     DescriptionsOpen(bool),
     /// Ask the person about merging it.
-    Merge(PullRequestKey),
+    Merge(crate::github::merging::Asked),
 }
 
 /// One row of the rendered tree: a directory or a file.
@@ -1469,7 +1469,7 @@ pub struct AppliedRepositoryEffects {
     /// shells that show and remember it (last wins).
     pub descriptions_open: Option<bool>,
     /// The pull request the person asked to merge, if any (last wins).
-    pub merge: Option<PullRequestKey>,
+    pub merge: Option<crate::github::merging::Asked>,
 }
 
 impl State {
@@ -1527,7 +1527,7 @@ impl State {
                 Effect::OpenCheckout(path) => applied.open_checkout = Some(path),
                 Effect::SelectionChanged(number) => applied.selection_changed = Some(number),
                 Effect::DescriptionsOpen(open) => applied.descriptions_open = Some(open),
-                Effect::Merge(key) => applied.merge = Some(key),
+                Effect::Merge(asked) => applied.merge = Some(asked),
             }
         }
         applied
@@ -1890,8 +1890,8 @@ impl State {
                 self.update_description(action);
                 ActionTask::none()
             }
-            Action::Merge(key) => {
-                self.effects.push(Effect::Merge(key));
+            Action::Merge(asked) => {
+                self.effects.push(Effect::Merge(asked));
                 ActionTask::none()
             }
             Action::SetDescriptionsOpen(open) => {

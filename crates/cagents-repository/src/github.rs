@@ -2758,12 +2758,28 @@ impl<E: ProcessExecutor> GitHubService<E> {
         payload: &str,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<serde_json::Value>, GitHubError> {
+        self.mutate_within(repository, mutation, variables, payload, None, cancellation)
+    }
+
+    /// As [`Self::mutate`], taking at most `timeout` rather than the default.
+    fn mutate_within(
+        &self,
+        repository: &GitHubRepoKey,
+        mutation: &str,
+        variables: Vec<(&str, GraphQlValue)>,
+        payload: &str,
+        timeout: Option<Duration>,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<serde_json::Value>, GitHubError> {
         self.with_transport_scope(&repository.authority(), "graphql", || {
             repository.validate()?;
             if let Some(limit) = polling::rate_limit(&repository.authority()) {
                 return Err(GitHubError::RateLimited { limit });
             }
-            let command = self.graphql_command(repository, mutation, variables);
+            let mut command = self.graphql_command(repository, mutation, variables);
+            if let Some(timeout) = timeout {
+                command = command.timeout(timeout);
+            }
             let output = match self.execute(&command, cancellation) {
                 Ok(output) => output,
                 Err(failure) if failure.started => {

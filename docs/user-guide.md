@@ -564,17 +564,25 @@ it again. The same controls are available in ceditor's Pull requests panel.
 Press **Merge** on an open pull request's page, or on its Work row in the
 inspector. The page shows what stands against merging: a reviewer who asked for
 changes, and whether commits came since, and checks that failed or are still
-running.
+running. When GitHub hasn't said whether it can be merged, the page says that.
 
 Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines
 crediting an AI are left out; **Put back** adds them again. When something
-stands against it, choose **Merge anyway** as well. The merge uses the way your
-repository offers first: a squash, a merge commit or a rebase.
+stands against it, choose **Merge anyway** as well. Commits that came after the
+page or row was read count as that too. The merge uses the way your repository
+offers first: a squash, a merge commit or a rebase.
+
+The question reads the checks and reviews from GitHub as it opens, and again
+right before it merges. If they can't be read, it says so and merges nothing.
+When nothing stands against the merge, `Enter` merges and `Escape` cancels.
+Otherwise the keyboard starts on the way out.
 
 What you confirmed is what merges. If commits, a different base branch, a new
 failure or a new request for changes came in the meantime, nothing is merged and
-the question shows how it stands now. A draft, a conflict, a branch rule that
+the question shows how it stands now, with the message you typed. If GitHub's
+answer to the merge is lost, cagents says it may have merged and looks again
+before you can send another. A draft, a conflict, a branch rule that
 isn't met, or a repository your account can't merge in holds it back, and the
 question says what to do. Rules an administrator could pass over are left to
 GitHub.
