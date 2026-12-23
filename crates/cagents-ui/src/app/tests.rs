@@ -15929,6 +15929,7 @@ fn attention_keeps_channels_the_user_dealt_with_until_hidden() {
         "answering a waiting agent keeps its channel"
     );
     drop(app.update(hide()));
+    app.sidebar_state.unfold_in_progress();
     assert_eq!(
         sidebar::visible_selection_rows(&app.sidebar_model, &app.sidebar_state, false),
         vec![sidebar::SelectionRow::Channel(channel)],
