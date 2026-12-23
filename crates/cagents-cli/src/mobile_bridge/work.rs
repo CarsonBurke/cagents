@@ -554,8 +554,8 @@ impl Accounts {
         if let Some(account) = registry.fixed_account(repository, provider, homes) {
             return RunsAs::Fixed(self.located(account));
         }
-        // Automatic switching keeps the project's default until it runs
-        // out, and then moves to another of the provider's accounts.
+        // The launch keeps the preferred account until it runs out, and then
+        // takes another of the provider's accounts.
         let preferred = registry.project_default_account(repository, provider, homes);
         let preferred_id = preferred.id();
         let others = registry
@@ -600,7 +600,7 @@ impl Accounts {
 enum RunsAs {
     /// This account, settled before it launches, which the start names.
     Fixed(Account),
-    /// Whichever of these automatic switching picks when it launches.
+    /// Whichever of these the daemon picks when it launches.
     Switched(Vec<Account>),
     /// The daemon couldn't say, so the start leaves it to the daemon.
     Unknown,
