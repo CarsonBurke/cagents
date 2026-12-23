@@ -1404,9 +1404,15 @@ async fn run_instance<P>(
                         }
 
                         if redraw_count >= 2 {
+                            let cause = state
+                                .layout_invalidation()
+                                .map_or_else(
+                                    || "a message".to_owned(),
+                                    ToString::to_string,
+                                );
                             log::warn!(
                                 "More than 3 consecutive RedrawRequested events \
-                                        produced layout invalidation"
+                                        produced layout invalidation, last by {cause}"
                             );
 
                             break state;

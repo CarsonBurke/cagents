@@ -2518,6 +2518,12 @@ impl Operation for UpdateViewport {
             };
             let wanted = visible(&state.offsets, top, height);
             if wanted != state.realized {
+                eprintln!( // PROBE
+                    "probe wanted={wanted:?} realized={:?} rows={} top={top} height={height} observed={:?} total={} bounds={}",
+                    state.realized, state.offsets.len(),
+                    state.observed.map(|seen| (seen.top, seen.height, seen.bottom)),
+                    state.offsets.total(), bounds.height
+                );
                 self.changed = true;
                 operation::invalidate_layout();
             }

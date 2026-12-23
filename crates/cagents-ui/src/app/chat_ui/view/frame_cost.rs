@@ -432,6 +432,121 @@ fn selection_catalog_replies_cannot_install_for_a_rewrite_or_a_retarget() {
     );
 }
 
+/// Messages shaped as agents write them: prose under a heading, code, a list
+/// and a table.
+fn streamed_reply(index: usize) -> String {
+    let words = |count: usize| {
+        [
+            "daemon", "window", "frame", "report", "chart", "budget", "reader",
+        ]
+        .iter()
+        .cycle()
+        .skip(index)
+        .take(count)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ")
+    };
+    let rows = |row: &dyn Fn(usize) -> String| (0..10).map(row).collect::<Vec<_>>().join("\n");
+    match index % 4 {
+        0 => format!("## Step {index}\n\n{0}\n\n{0}\n\n{0}", words(60)),
+        1 => format!(
+            "{}\n\n```rust\nfn step() {{\n{1}\n{1}\n}}\n```\n",
+            words(25),
+            rows(&|line| format!("    let part_{line} = value.checked_add({line})?;"))
+        ),
+        2 => format!(
+            "{}\n\n{}",
+            words(20),
+            rows(&|_| format!("- **{}** `{}`: {}", words(1), words(1), words(14)))
+        ),
+        _ => format!(
+            "{}\n\n| Name | State | Note |\n| --- | --- | --- |\n{}",
+            words(20),
+            rows(&|line| format!("| {} | {line} | {} |", words(1), words(6)))
+        ),
+    }
+}
+
+/// The layout that comes with a frame's view is the frame's only one: nothing
+/// in a chat asks for another when the shell then hands it the redraw event.
+/// A window laid out twice a frame costs every pane in it twice (#8946).
+#[test]
+fn a_streaming_chat_lays_each_frame_out_once() {
+    for reading_back in [false, true] {
+        let mut items = Vec::new();
+        items.push(item(
+            "prompt".into(),
+            chat::Role::User,
+            prose("Work through it.".into(), false, chat::Phase::Final),
+        ));
+        items.extend((0..30).map(|index| {
+            item(
+                format!("history-{index}"),
+                chat::Role::Assistant,
+                prose(streamed_reply(index), false, chat::Phase::Commentary),
+            )
+        }));
+        let mut pane = Pane::new(items);
+        pane.metadata.busy = true;
+        pane.publish();
+        pane.settle_geometry();
+        pane.frame();
+        if reading_back {
+            pane.wheel(1_500.0);
+        }
+        let mut relayouts = Vec::new();
+        for index in 0..8 {
+            pane.items.push(item(
+                format!("streamed-{index}"),
+                chat::Role::Assistant,
+                prose(String::new(), false, chat::Phase::Commentary),
+            ));
+            let reply: Vec<char> = streamed_reply(index).chars().collect();
+            for (chunk, text) in reply.chunks(40).enumerate() {
+                pane.tail().extend(text);
+                for source in pane.presented_publication() {
+                    relayouts.push(format!("reply {index} chunk {chunk}: {source}"));
+                }
+            }
+            for output in [None, Some("a line of the output\n".repeat(4 * index + 1))] {
+                let running = output.is_none();
+                let command = item(
+                    format!("command-{index}"),
+                    chat::Role::Assistant,
+                    ItemContent::Command {
+                        label: String::new(),
+                        command: "rg -n frame src".into(),
+                        working_directory: "/project".into(),
+                        action: chat::CommandAction::Run,
+                        status: if running {
+                            chat::ToolStatus::Running
+                        } else {
+                            chat::ToolStatus::Succeeded
+                        },
+                        exit_code: (!running).then_some(0),
+                        duration_ms: (!running).then_some(1_250),
+                        output: output.unwrap_or_default(),
+                    },
+                );
+                if !running {
+                    pane.items.pop();
+                }
+                pane.items.push(command);
+                for source in pane.presented_publication() {
+                    relayouts.push(format!("command {index} running={running}: {source}"));
+                }
+            }
+        }
+        assert!(
+            relayouts.is_empty(),
+            "reading_back={reading_back}: {} frames were laid out again:\n{}",
+            relayouts.len(),
+            relayouts.join("\n")
+        );
+    }
+}
+
 /// A streamed chunk changes the selection document, so Find's document epoch
 /// moves with the frame that shows it, but nothing catalogs the transcript
 /// until something reads the catalog: a selection, a press, Copy or Find.
@@ -671,6 +786,56 @@ fn cold_runtime_of(provider: Provider, items: &[chat::Item]) -> (Runtime, Arc<Cl
     (runtime, handle)
 }
 
+/// The pane's view of `runtime`.
+fn shown<'a>(
+    runtime: &'a Runtime,
+    shortcuts: &'a crate::settings::KeyboardShortcuts,
+) -> Element<'a, Message> {
+    runtime.view(
+        None,
+        false,
+        true,
+        shortcuts,
+        720.0,
+        0.0,
+        Place::default(),
+        true,
+        None,
+        Vec::new(),
+        true,
+    )
+}
+
+/// Finishes the text layouts the shown rows asked a worker for, and returns
+/// the items they belong to.
+fn completed_flows(runtime: &Runtime) -> Vec<String> {
+    let mut changed = Vec::new();
+    for (id, cached) in runtime.presentation_cache() {
+        let mut completed = cached.flow_cache.complete_fixture();
+        for tool in cached
+            .tool_input
+            .iter()
+            .chain(cached.tool_output.iter())
+            .chain(cached.patches.iter())
+        {
+            completed |= tool.flow_cache.complete_fixture();
+        }
+        if completed {
+            changed.push(id.clone());
+        }
+    }
+    changed
+}
+
+/// Marks what owns a completed text layout, as `FlowReady` does.
+fn mark_flows_ready(runtime: &mut Runtime, items: Vec<String>) {
+    for id in items {
+        let cached = runtime.presentation_cache_mut().get_mut(&id).unwrap();
+        cached.revision = CachedItem::next_revision();
+        cached.flow_revision = cached.revision;
+    }
+}
+
 /// A chat pane on a headless renderer, driven one frame at a time.
 pub(super) struct Pane {
     pub(super) runtime: Runtime,
@@ -744,40 +909,14 @@ impl Pane {
         self.runtime.refresh();
         preparation::drain_fixture(&mut self.runtime);
         for _ in 0..16 {
-            let element = self.runtime.view(
-                None,
-                false,
-                true,
-                &self.shortcuts,
-                720.0,
-                0.0,
-                Place::default(),
-                true,
-                None,
-                Vec::new(),
-                true,
-            );
+            let element = shown(&self.runtime, &self.shortcuts);
             let mut ui = UserInterface::build(
                 element,
                 WINDOW,
                 std::mem::replace(&mut self.cache, Cache::new()),
                 &mut self.renderer,
             );
-            let mut changed = Vec::new();
-            for (id, cached) in self.runtime.presentation_cache() {
-                let mut completed = cached.flow_cache.complete_fixture();
-                for tool in cached
-                    .tool_input
-                    .iter()
-                    .chain(cached.tool_output.iter())
-                    .chain(cached.patches.iter())
-                {
-                    completed |= tool.flow_cache.complete_fixture();
-                }
-                if completed {
-                    changed.push(id.clone());
-                }
-            }
+            let changed = completed_flows(&self.runtime);
             let mut probe = Probe::default();
             ui.operate(&self.renderer, &mut probe);
             self.cache = ui.into_cache();
@@ -792,12 +931,7 @@ impl Pane {
                 );
                 return probe.ready_bytes;
             }
-            // As `FlowReady` marks what owns a completed layout.
-            for id in changed {
-                let cached = self.runtime.presentation_cache_mut().get_mut(&id).unwrap();
-                cached.revision = CachedItem::next_revision();
-                cached.flow_revision = cached.revision;
-            }
+            mark_flows_ready(&mut self.runtime, changed);
         }
         panic!("visible geometry preparation did not quiesce");
     }
@@ -880,6 +1014,62 @@ impl Pane {
         self.frame_with_pointer(false).0
     }
 
+    /// One frame as the shell presents it: laid out with its view, then handed
+    /// the redraw event, again for as long as that lays it out once more, up to
+    /// the shell's three times. Returns what laid it out again.
+    fn presented_frame(&mut self) -> Vec<String> {
+        self.runtime.refresh();
+        let mut ui = UserInterface::build(
+            shown(&self.runtime, &self.shortcuts),
+            WINDOW,
+            std::mem::replace(&mut self.cache, Cache::new()),
+            &mut self.renderer,
+        );
+        let mut relayouts = Vec::new();
+        for _ in 0..3 {
+            let (state, _) = ui.update(
+                &[iced::Event::Window(iced::window::Event::RedrawRequested(
+                    Instant::now(),
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut self.renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Vec::new(),
+            );
+            match state.layout_invalidation() {
+                Some(source) => relayouts.push(source.to_string()),
+                None => break,
+            }
+        }
+        ui.draw(
+            &mut self.renderer,
+            &self.theme,
+            &cosmic::iced::advanced::renderer::Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        self.cache = ui.into_cache();
+        relayouts
+    }
+
+    /// Presents a publication's frames in the order a window shows them: with
+    /// the text its workers have not prepared yet, once they have, and with
+    /// each text layout they finish. Returns what laid any out again.
+    fn presented_publication(&mut self) -> Vec<String> {
+        self.publish();
+        let mut relayouts = self.presented_frame();
+        preparation::drain_fixture(&mut self.runtime);
+        relayouts.extend(self.presented_frame());
+        for _ in 0..16 {
+            let ready = completed_flows(&self.runtime);
+            if ready.is_empty() {
+                return relayouts;
+            }
+            mark_flows_ready(&mut self.runtime, ready);
+            relayouts.extend(self.presented_frame());
+        }
+        panic!("the text layouts did not settle");
+    }
+
     /// Turns the wheel over the transcript, toward its start when `pixels`
     /// is positive, and shows where that leaves the reader.
     pub(super) fn wheel(&mut self, pixels: f32) {
@@ -917,19 +1107,7 @@ impl Pane {
         self.runtime.refresh();
         let refreshed = clock.elapsed();
         let clock = Instant::now();
-        let element = self.runtime.view(
-            None,
-            false,
-            true,
-            &self.shortcuts,
-            720.0,
-            0.0,
-            Place::default(),
-            true,
-            None,
-            Vec::new(),
-            true,
-        );
+        let element = shown(&self.runtime, &self.shortcuts);
         let viewed = clock.elapsed();
         let clock = Instant::now();
         let mut ui = UserInterface::build(
