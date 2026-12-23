@@ -466,7 +466,7 @@ impl Cagents {
         };
         let kind = mutation.queue.behind.unwrap_or(mutation.kind);
         let fetched = kind == MutationKind::Fetch && report.is_none();
-        // Otherwise "Cancelling…" would end with nothing said.
+        // Otherwise "Cancelling…" would end as if it had been cancelled.
         let outran_cancel = match kind {
             _ if report.is_some() || !mutation.cancellation.is_cancelled() => None,
             MutationKind::Commit => Some("The commit finished before it could be cancelled"),
@@ -555,9 +555,10 @@ impl Cagents {
         }
         if fetched {
             // It may have found nothing, and then nothing else would change.
-            self.status = Some(TransientNotice::success("Fetched the remote’s commits"));
+            self.status =
+                Some(TransientNotice::success("Fetched the remote’s commits").answering_gesture());
         } else if let Some(notice) = outran_cancel {
-            self.status = Some(TransientNotice::success(notice));
+            self.status = Some(TransientNotice::warning(notice).answering_gesture());
         }
         // Navigation does not cancel Git. Only this exact completion
         // releases the worktree, then the index is read afresh.
