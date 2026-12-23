@@ -129,7 +129,7 @@ fn next_line(lines: &Lines) -> api::ServerLine {
         .recv_timeout(WAIT)
         .expect("a line for the phone")
     {
-        Outgoing::Line(line) => line,
+        Outgoing::Line(line) => *line,
         Outgoing::Exit => panic!("the bridge exited"),
         Outgoing::TerminalScreen(_) => panic!("unexpected terminal screen"),
     }

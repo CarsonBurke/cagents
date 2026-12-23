@@ -1178,7 +1178,7 @@ fn try_answer_unwatched(
         .recv_timeout(Duration::from_secs(10))
         .unwrap()
     {
-        Outgoing::Line(line) => line,
+        Outgoing::Line(line) => *line,
         _ => panic!("expected a line for the phone"),
     };
     (asked, told)
@@ -1562,7 +1562,7 @@ fn send_images_is_refused_while_another_upload_holds_the_slot() {
 
     assert_eq!(bridge.handle(&request(2)), None);
     let refused = match lines.outgoing.recv_timeout(Duration::from_secs(5)).unwrap() {
-        Outgoing::Line(line) => line,
+        Outgoing::Line(line) => *line,
         _ => panic!("expected an error line for the second upload"),
     };
     assert!(

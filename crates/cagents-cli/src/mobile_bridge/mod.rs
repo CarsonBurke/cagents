@@ -557,7 +557,7 @@ fn read_line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, TooLong> {
 type PendingScreen = Arc<Mutex<Option<api::TerminalScreen>>>;
 
 enum Outgoing {
-    Line(api::ServerLine),
+    Line(Box<api::ServerLine>),
     /// The screen can be replaced while this slot waits for the phone.
     TerminalScreen(PendingScreen),
     /// Flush what came before and end the process.
@@ -575,7 +575,7 @@ struct Lines {
 fn write_lines(lines: Lines, mut output: impl Write) {
     for outgoing in lines.outgoing {
         let line = match outgoing {
-            Outgoing::Line(line) => line,
+            Outgoing::Line(line) => *line,
             Outgoing::TerminalScreen(pending) => {
                 let screen = pending
                     .lock()
@@ -637,7 +637,7 @@ impl Outbox {
     fn send(&self, line: api::ServerLine) {
         self.enqueue(
             &mut self.backlog.count.lock().unwrap(),
-            Outgoing::Line(line),
+            Outgoing::Line(Box::new(line)),
         );
     }
 
@@ -676,7 +676,7 @@ impl Outbox {
     fn send_while_watched(&self, active: &AtomicBool, line: api::ServerLine) {
         let mut count = self.backlog.count.lock().unwrap();
         if active.load(Ordering::Relaxed) {
-            self.enqueue(&mut count, Outgoing::Line(line));
+            self.enqueue(&mut count, Outgoing::Line(Box::new(line)));
         }
     }
 
@@ -685,7 +685,9 @@ impl Outbox {
         if active.load(Ordering::Relaxed) {
             self.enqueue(
                 &mut count,
-                Outgoing::Line(api::ServerLine::Event(api::Event::Closing { message })),
+                Outgoing::Line(Box::new(api::ServerLine::Event(api::Event::Closing {
+                    message,
+                }))),
             );
             self.exit();
         }

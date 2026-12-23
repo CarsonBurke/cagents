@@ -271,7 +271,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 .awaitAll()
-                .filter { !it.isNullOrEmpty() }
+                .mapNotNull { it?.ifEmpty { null } }
             if (failures.isEmpty()) {
                 if (unsure > 0) _messages.send("The answer was lost. What wasn’t cleared shows here once the computer is back.")
                 return@launch

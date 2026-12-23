@@ -1425,11 +1425,14 @@ fn reading_current_models_and_known_ones_do_not_wait_for_each_other() {
         .to_string();
         assert_eq!(bridge.handle(line.as_bytes()), None);
         // Nothing listens at the socket, so one that isn't busy fails too.
-        let Outgoing::Line(api::ServerLine::Error { error, .. }) = lines
+        let Outgoing::Line(line) = lines
             .outgoing
             .recv_timeout(Duration::from_secs(10))
             .unwrap()
         else {
+            panic!("expected a line for the phone");
+        };
+        let api::ServerLine::Error { error, .. } = *line else {
             panic!("expected an error for the phone");
         };
         error.message.contains("The computer is still ")
@@ -1464,11 +1467,14 @@ fn a_start_while_another_is_under_way_waits_its_turn() {
     })
     .to_string();
     assert_eq!(bridge.handle(line.as_bytes()), None);
-    let Outgoing::Line(api::ServerLine::Error { id, error }) = lines
+    let Outgoing::Line(line) = lines
         .outgoing
         .recv_timeout(Duration::from_secs(10))
         .unwrap()
     else {
+        panic!("expected a line for the phone");
+    };
+    let api::ServerLine::Error { id, error } = *line else {
         panic!("expected an error for the phone");
     };
     assert_eq!(id, Some(9));
@@ -1491,11 +1497,14 @@ fn going_on_with_a_conversation_and_starting_other_work_do_not_wait_for_each_oth
     let refused_for_its_turn = |bridge: &mut Bridge, op: &str, params: &serde_json::Value| {
         let line = json!({"type": "request", "id": 1, "op": op, "params": params}).to_string();
         assert_eq!(bridge.handle(line.as_bytes()), None);
-        let Outgoing::Line(api::ServerLine::Error { error, .. }) = lines
+        let Outgoing::Line(line) = lines
             .outgoing
             .recv_timeout(Duration::from_secs(10))
             .unwrap()
         else {
+            panic!("expected a line for the phone");
+        };
+        let api::ServerLine::Error { error, .. } = *line else {
             panic!("expected an error for the phone");
         };
         error.message.contains("still being")
@@ -1576,11 +1585,14 @@ fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
     ] {
         let line = json!({"type": "request", "id": id, "op": op, "params": params}).to_string();
         assert_eq!(bridge.handle(line.as_bytes()), None);
-        let Outgoing::Line(api::ServerLine::Error { id: told, error }) = lines
+        let Outgoing::Line(line) = lines
             .outgoing
             .recv_timeout(Duration::from_secs(10))
             .unwrap()
         else {
+            panic!("expected a line for the phone");
+        };
+        let api::ServerLine::Error { id: told, error } = *line else {
             panic!("expected an error for the phone");
         };
         assert_eq!(told, Some(id), "{op}");
@@ -1947,7 +1959,7 @@ fn one_change_at_a_time_across_every_bridge() {
         else {
             panic!("expected a line for the phone");
         };
-        (told, asked)
+        (*told, asked)
     };
     let (told, _) = answer(1, "work.options", json!({"project": computer.project_id()}));
     assert!(
