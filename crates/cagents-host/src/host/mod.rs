@@ -2240,6 +2240,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     drop(automation_broker.take());
                     drop(schedule_service.take());
                     drop(courier.take());
+                    if daemon::termination_requested() {
+                        // Before the agents end, so that what they then report
+                        // doesn't settle work nobody asked to stop.
+                        agent_execution::continuation::cut_off_at_exit(&host);
+                    }
                     host.services().set_work(None);
                     drop(work_board.take());
                     tracing::info!(pending = %ordinary_exit_drain.as_ref().unwrap().pending_description(),

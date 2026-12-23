@@ -3049,6 +3049,14 @@ pub const CONTINUE_PAST_LIMIT: &str = "Your account ran out of usage, and that s
 /// The summary of the notice that stands for [`CONTINUE_PAST_LIMIT`].
 pub const CONTINUED_PAST_LIMIT_NOTICE: &str = "Carried on now that there is usage again";
 
+/// What the daemon asks an agent whose turn ended with its process, as when
+/// the computer lost power, once its conversation is open again. Nothing says
+/// how far its last step got, so it looks before it does anything again.
+pub const CONTINUE_AFTER_CUT: &str = "You were cut off while working on this, because cagents or this computer stopped. It may have happened in the middle of a step. Check what you had already done, then carry on with the task from where you left off. A command, push, message or comment may have gone through even if its result isn't above, so find out before you do it again. Commands and subagents you had running may have stopped, and agents you started with cagents go on by themselves, so look at which still run before you start any again. If you had asked a question or for permission and it has no answer above, ask again.";
+
+/// The summary of the notice that stands for [`CONTINUE_AFTER_CUT`].
+pub const CONTINUED_AFTER_CUT_NOTICE: &str = "Carried on after being cut off";
+
 /// The sentence every prompt [`internal_prompt`] recognizes contains, for a
 /// search of encoded items that opens only those that may hold one.
 pub const CARRY_ON: &str =
@@ -3076,6 +3084,9 @@ fn internal_notice(text: &str) -> Option<(&str, &str)> {
     }
     if text == CONTINUE_PAST_LIMIT {
         return Some((CONTINUED_PAST_LIMIT_NOTICE, text));
+    }
+    if text == CONTINUE_AFTER_CUT {
+        return Some((CONTINUED_AFTER_CUT_NOTICE, text));
     }
     let (notice, words) = text.split_once("\n\n")?;
     (!notice.contains('\n') && words.starts_with(CONTINUE_ON_ACCOUNT)).then_some((notice, words))
