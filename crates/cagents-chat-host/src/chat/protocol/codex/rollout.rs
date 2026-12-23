@@ -1482,6 +1482,7 @@ fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
             path: item["path"].as_str().unwrap_or_default().into(),
             description: String::new(),
             reference: None,
+            steered: false,
         },
         // The `compacted` record that accompanies it carries any summary.
         "ContextCompaction" => return None,

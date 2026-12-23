@@ -1590,6 +1590,7 @@ fn image(id: &str, description: usize, data: usize) -> Item {
             path: "x".repeat(data),
             description: "d".repeat(description),
             reference: None,
+            steered: false,
         },
     }
 }
@@ -1837,6 +1838,7 @@ fn window_sized_attachment_does_not_stall_pagination_overlap() {
                 path: "x".repeat(WINDOW_BYTES - 32 * 1024),
                 description: "image".into(),
                 reference: None,
+                steered: false,
             },
         }))
         .unwrap();
@@ -2518,6 +2520,7 @@ fn inline_image_far_past_the_identity_budget_round_trips() {
                 path: payload,
                 description: "screenshot".into(),
                 reference: None,
+                steered: false,
             },
             started_at: None,
             at: None,
@@ -2573,6 +2576,7 @@ fn image_payloads_share_one_file_and_invalid_payloads_do_not_end_history() {
                     },
                     description: id.into(),
                     reference: None,
+                    steered: false,
                 },
             }))
             .unwrap();
