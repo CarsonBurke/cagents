@@ -363,6 +363,38 @@ pub fn asks(provider: Provider, mode: &str) -> Option<bool> {
     Mode::parse(provider, mode).map(Mode::asks)
 }
 
+/// The draft mode among `offered` that allows the most without allowing more
+/// than `chosen`, a draft mode of `provider` that a new agent can't start in.
+/// Planning is a stance for one task and a mode that denies what it would ask
+/// about stops the work, so neither stands in for it. `None` when nothing
+/// stricter is left, or cagents can't rank `chosen`.
+pub fn nearest_stricter<'a>(
+    provider: Provider,
+    chosen: &str,
+    offered: &'a [String],
+) -> Option<&'a str> {
+    let parse = |mode: &str| {
+        Mode::parse(
+            provider,
+            crate::chat::permission_mode::spec_mode(provider, mode),
+        )
+    };
+    let ceiling = parse(chosen)?;
+    offered
+        .iter()
+        .filter(|mode| *mode != crate::chat::permission_mode::PLAN)
+        .filter_map(|mode| Some((mode.as_str(), parse(mode)?)))
+        .filter(|(_, mode)| *mode != ceiling && mode.asks() && mode.within(ceiling))
+        .reduce(|nearest, next| {
+            if nearest.1.within(next.1) {
+                next
+            } else {
+                nearest
+            }
+        })
+        .map(|(mode, _)| mode)
+}
+
 /// The most a spawning agent session may give the agents it starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ceiling {
