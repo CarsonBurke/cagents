@@ -55,7 +55,8 @@ pub enum Outcome {
     Refused {
         reason: String,
     },
-    /// An answer was lost, so it may have been done.
+    /// An answer was lost, so it may have been done. A reason says in full
+    /// what isn't known.
     Unknown {
         #[serde(default)]
         reason: Option<String>,

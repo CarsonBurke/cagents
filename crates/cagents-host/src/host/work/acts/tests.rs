@@ -538,7 +538,10 @@ fn a_branch_in_a_worktree_is_pushed_from_there() {
     let app = project.app();
     git(&app, &["switch", "main"]);
     let worktree = project.directory.path().join("worktree");
-    git(&app, &["worktree", "add", worktree.to_str().unwrap(), "fix"]);
+    git(
+        &app,
+        &["worktree", "add", worktree.to_str().unwrap(), "fix"],
+    );
     std::fs::write(worktree.join("only-here"), "").unwrap();
     let hook = app.join(".git/hooks/pre-push");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();

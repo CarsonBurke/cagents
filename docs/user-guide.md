@@ -623,6 +623,9 @@ cagents work --fresh              # rescan and poll GitHub first, up to 30 s
 cagents work --json               # the cards listed, as JSON, with their projects and scope
 cagents work --fields card,column # only these fields of each card, as JSON
 cagents work show 123             # one pull request: how it stands and who has it
+cagents work land 123             # show a pull request and how to merge it
+cagents work open-pr fix/login    # show a branch and how to open its pull request
+cagents work dismiss 123          # show a pull request and how to close it
 ```
 
 `cagents work` is short for `cagents work ls`. It covers the open Git project
@@ -749,6 +752,42 @@ the agents only `in_worktree`, with `relation` `me` on the caller's own.
 sessions did, and `forge_error` says why GitHub could not be asked. When GitHub
 never said which pull request it is, sessions that worked on it can be missing,
 which `holders_incomplete` marks.
+
+### Merging, opening and closing pull requests from the command line
+
+`cagents work land` merges a pull request, `cagents work open-pr` opens one for a
+branch, and `cagents work dismiss` closes one and keeps its branch. They take what
+`cagents work show` takes. Each first only shows what it is about, and the command
+that does it:
+
+```text
+$ cagents work land 123
+#123 Fix the login page
+open, checks pass, approved; at 4505df5630b8, into main
+https://github.com/acme/app/pull/123
+
+Nothing was changed yet.
+hint: `cagents work land https://github.com/acme/app/pull/123 --head 4505df5630b8 --into main` merges exactly this
+```
+
+`--head` is the commit you were shown and `--into` the branch it goes into. When
+someone has pushed since, or changed where it goes, nothing is done and you see
+how it is now. Each command does its work once and then says what came of it: a
+pull request with a running or failed check, a conflict or a missing review is
+not merged, with the reason, and nothing waits or is tried again later.
+
+`cagents work open-pr` shows the last commit of the branch, how many commits it
+adds, and how many changed paths aren't committed. With `--head` and `--into` it
+pushes that commit under the branch's name and opens a pull request, which it
+never merges. The title is the first commit's, and the description is the rest of
+that commit's message, or the list of commits where there are several. It never
+pushes by force: a branch that has other commits on GitHub, or that has a pull
+request by then, is left alone.
+
+When GitHub's answer is lost, the command fails and says that the work may have
+been done; `cagents work show` then shows whether it was. Only you can use these
+commands to change something, not an agent. With `--json`, `data.done` says
+whether anything was done, and `data.outcome` what.
 
 ### Worktrees
 

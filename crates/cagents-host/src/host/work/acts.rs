@@ -181,7 +181,10 @@ fn open<E: ProcessExecutor, G: ProcessExecutor>(
             Err(only_pushed(failure.reported_detail()))
         }
         Some(None) | None => Ok(Outcome::Unknown {
-            reason: Some(failure.reported_detail()),
+            reason: Some(format!(
+                "GitHub's answer was lost, so a pull request may have been opened: {}",
+                failure.reported_detail()
+            )),
         }),
     }
 }

@@ -13,6 +13,7 @@ use cagents::work::{
 use cagents_work_client::{self as work_client, BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
 
 mod holders;
+mod land;
 mod show;
 use holders::{holder_cell, holder_json};
 
@@ -151,6 +152,13 @@ pub(super) fn execute_with_context(
     match command {
         WorkCommand::List(arguments) => list(arguments, context),
         WorkCommand::Show { subject, project } => show::show(&subject, project, context),
+        WorkCommand::Land { subject, shown } => land::land(&subject, shown, context),
+        WorkCommand::OpenPr { branch, shown } => land::open(&branch, shown, context),
+        WorkCommand::Dismiss {
+            subject,
+            head,
+            project,
+        } => land::dismiss(&subject, head, project, context),
         WorkCommand::Pin {
             item,
             column,

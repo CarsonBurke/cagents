@@ -1,3 +1,5 @@
+use clap::Args;
+
 use super::{FIELDS_HELP, PathBuf, Subcommand};
 use crate::work::Column;
 
@@ -20,6 +22,47 @@ pub enum WorkCommand {
         /// comment unless quoted, so give `123`.
         #[arg(value_name = "NUMBER|URL|BRANCH|PATH")]
         subject: String,
+        /// The open project it is in, by name or path. The default is the
+        /// project containing the current directory.
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Merge a pull request that is ready.
+    #[command(
+        after_help = "Without --head this only shows the pull request, its last commit and where it goes, with the command that merges exactly that. One that isn't ready, has other commits by then or goes elsewhere is refused with the reason: nothing waits, and nothing is tried again later. Only you can do this, not an agent."
+    )]
+    Land {
+        /// The pull request's number in this project, its URL or
+        /// OWNER/REPO#N; its card's branch, or its worktree's path.
+        #[arg(value_name = "NUMBER|URL|BRANCH|PATH")]
+        subject: String,
+        #[command(flatten)]
+        shown: ShownArgs,
+    },
+    /// Push a branch and open a pull request for it.
+    #[command(
+        after_help = "Without --head this only shows what the pull request would have and where it would go, with the command that opens exactly that. It pushes that commit, never by force, and merges nothing. Only you can do this, not an agent."
+    )]
+    OpenPr {
+        /// The branch, or its worktree's path.
+        #[arg(value_name = "BRANCH|PATH")]
+        branch: String,
+        #[command(flatten)]
+        shown: ShownArgs,
+    },
+    /// Close a pull request without merging it, and keep its branch.
+    #[command(
+        after_help = "Without --head this only shows the pull request and its last commit, with the command that closes it. One that has other commits by then stays open. Only you can do this, not an agent."
+    )]
+    Dismiss {
+        /// The pull request's number in this project, its URL or
+        /// OWNER/REPO#N; its card's branch, or its worktree's path.
+        #[arg(value_name = "NUMBER|URL|BRANCH|PATH")]
+        subject: String,
+        /// The last commit you were shown, by its ID or at least its first 7
+        /// characters.
+        #[arg(long, value_name = "COMMIT")]
+        head: Option<String>,
         /// The open project it is in, by name or path. The default is the
         /// project containing the current directory.
         #[arg(long)]
@@ -82,6 +125,22 @@ pub enum WorkCommand {
         #[command(subcommand)]
         command: WorkSetupCommand,
     },
+}
+
+/// What the person was shown, which is all that is acted on.
+#[derive(Debug, Args)]
+pub struct ShownArgs {
+    /// The last commit you were shown, by its ID or at least its first 7
+    /// characters.
+    #[arg(long, value_name = "COMMIT", requires = "into")]
+    pub head: Option<String>,
+    /// The branch you were shown that it goes into.
+    #[arg(long, value_name = "BRANCH", requires = "head")]
+    pub into: Option<String>,
+    /// The open project it is in, by name or path. The default is the
+    /// project containing the current directory.
+    #[arg(long)]
+    pub project: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -171,7 +230,7 @@ pub enum WorkSetupCommand {
     },
 }
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Args)]
 pub struct RemoveArgs {
     /// The card's branch, or its worktree's path.
     #[arg(required_unless_present = "landed")]
@@ -209,7 +268,7 @@ pub struct RemoveArgs {
     pub yes: bool,
 }
 
-#[derive(Debug, Default, PartialEq, clap::Args)]
+#[derive(Debug, Default, PartialEq, Args)]
 pub struct WorkListArgs {
     /// Only the open project with this name, or containing this path. The
     /// default is the project containing the current directory, or every

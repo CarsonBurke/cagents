@@ -81,7 +81,7 @@ pub struct Shown {
     pub column: Option<Column>,
     #[serde(default)]
     pub pull_request: Option<PullRequest>,
-    /// What of its branch no open pull request has. Landing it opens one.
+    /// What of its branch no open pull request has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unopened: Option<Unopened>,
     /// The session that last opened the pull request, pushed to its branch
@@ -117,7 +117,7 @@ pub struct Unopened {
     pub into: String,
     /// How many commits `into` lacks, as far as this computer knows.
     pub commits: u32,
-    /// Changed paths that are in no commit and would not land.
+    /// Changed paths that are in no commit, which a pull request would lack.
     #[serde(default)]
     pub uncommitted: u32,
 }
