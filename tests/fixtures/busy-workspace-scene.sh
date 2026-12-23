@@ -20,9 +20,10 @@
 #
 # `launch` closes the window and opens it again on the running chats. `open`
 # goes between the long chats, opens the large change and opens the command
-# palette, eight times each. `idle` needs the chats at rest: it counts what
-# the daemon does by itself. `memory` samples the window and the daemon once a
-# minute for that many minutes while it goes from channel to channel.
+# palette, eight times each; `comparison` does only the large change. `idle`
+# needs the chats at rest: it counts what the daemon does by itself. `memory`
+# samples the window and the daemon once a minute for that many minutes while
+# it goes from channel to channel.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -209,9 +210,20 @@ cmd_open() {
         evidence drive key Escape >/dev/null
         sleep 1
     done
+    cmd_comparison "$side"
+}
+
+# Opens the large change eight times.
+cmd_comparison() {
+    local side=$1 n
+    show_projects
+    open_channel "Plan the ${names[0]}"
+    rest 2
     mark "$side" comparison
     for n in $(seq 8); do
-        evidence drive click "$changed" >/dev/null
+        # The button beside the changes of the pane on the right; both panes
+        # have one, so a name can't pick it.
+        evidence drive click 1569,141 >/dev/null
         sleep 3
         [ "$n" != 1 ] || evidence shot comparison >/dev/null
         evidence drive key ctrl+w >/dev/null
@@ -260,6 +272,7 @@ case ${1:-} in
     streaming) cmd_streaming ;;
     launch) cmd_launch "${2:?name the side}" "${3:-5}" ;;
     open) cmd_open "${2:?name the side}" ;;
+    comparison) cmd_comparison "${2:?name the side}" ;;
     idle) cmd_idle "${2:?name the side}" "${3:-60}" ;;
     memory) cmd_memory "${2:?name the side}" "${3:?minutes}" ;;
     *) sed -n '2,/^set /{/^#/p}' "$0" >&2; exit 2 ;;
