@@ -1885,6 +1885,8 @@ impl Runtime {
             answers: HashMap::new(),
             denial_notes: HashSet::new(),
             request_cards: request_card::Cards::default(),
+            keyboard_card: None,
+            composer_rests: std::cell::Cell::new(None),
             commands: commands::Commands::default(),
             next_command: 0,
             disconnected: false,
@@ -2295,7 +2297,8 @@ impl Runtime {
     }
 
     /// What the reader has written or chosen for each of `request`'s fields,
-    /// as `action` sends it: a note goes only with the refusal it explains.
+    /// as `action` sends it: a note goes only with the refusal it explains, and
+    /// only while the reader sees it.
     pub(super) fn answers_with(&self, request: &chat::Request, action: &str) -> Vec<chat::Answer> {
         request
             .fields
@@ -2305,7 +2308,10 @@ impl Runtime {
                 values: self
                     .answers
                     .get(&(request.id.clone(), field.id.clone()))
-                    .filter(|_| field.id != chat::DENIAL_NOTE || action == chat::DENY)
+                    .filter(|_| {
+                        field.id != chat::DENIAL_NOTE
+                            || (action == chat::DENY && self.denial_notes.contains(&request.id))
+                    })
                     .cloned()
                     .unwrap_or_default(),
             })

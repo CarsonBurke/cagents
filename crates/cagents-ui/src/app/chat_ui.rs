@@ -142,6 +142,7 @@ use cagents_ui_transcript::chat_ui::{
     table_layout, tool_title, unloaded, virtualized,
 };
 use draft_images::TrayPlace;
+mod asked_steps;
 mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
@@ -216,6 +217,7 @@ pub(super) use pull_request_links::Board as PullRequestBoard;
 mod plan_text;
 mod reattach;
 mod request_card;
+mod request_keys;
 pub(super) use closed_draft::closed_draft_source_matches;
 pub(super) mod blocked_recovery;
 mod pane_resume;
@@ -4503,6 +4505,12 @@ pub(super) struct Runtime {
     denial_notes: HashSet<String>,
     /// The card of each pending request.
     request_cards: request_card::Cards,
+    /// The card whose answers have the keyboard, and which of them, as it
+    /// last said.
+    keyboard_card: Option<(u64, request_keys::CardFocus)>,
+    /// Until when the composer ignores Enter and Escape: see
+    /// [`request_keys::SECOND_PRESS`].
+    composer_rests: std::cell::Cell<Option<Instant>>,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,

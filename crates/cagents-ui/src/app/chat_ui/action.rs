@@ -657,6 +657,19 @@ pub enum Action {
     /// Opens the box for the note a refusal of this request can carry, or
     /// puts it away with what was written.
     DenialNote(Target, String, bool),
+    /// Closes that box and keeps what was written in it.
+    CloseDenialNote(Target, String),
+    /// Moves the keyboard from the composer to the first request that waits.
+    FocusRequest(Target),
+    /// Refuses the request on this card, as its own refusing answer does.
+    RefuseRequest(Target, u64),
+    /// What on this card's answers has the keyboard, if anything.
+    RequestKeyboard(Target, u64, Option<super::request_keys::CardFocus>),
+    /// Scrolls the answer with the keyboard into view.
+    RevealRequestAnswer(Target),
+    /// A key that must not answer a request or act in its place: one held
+    /// down, pressed with others, or pressed again right after it did.
+    RequestKeyIgnored,
     Choice(Target, String, String, String),
     Answer(Box<AnswerSubmission>),
     /// Turns answering its prompts off, or back on, for the conversation
@@ -1123,6 +1136,12 @@ impl Action {
             Self::OpenRequestWhole(..) => "OpenRequestWhole",
             Self::AskForChangesWithDraft(..) => "AskForChangesWithDraft",
             Self::DenialNote(..) => "DenialNote",
+            Self::CloseDenialNote(..) => "CloseDenialNote",
+            Self::FocusRequest(..) => "FocusRequest",
+            Self::RefuseRequest(..) => "RefuseRequest",
+            Self::RequestKeyboard(..) => "RequestKeyboard",
+            Self::RevealRequestAnswer(..) => "RevealRequestAnswer",
+            Self::RequestKeyIgnored => "RequestKeyIgnored",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",
             Self::PromptAnswering(..) => "PromptAnswering",
@@ -1216,6 +1235,7 @@ impl Action {
                 | Self::RequestsSettled(..)
                 // Its card says it on every frame until it is heard.
                 | Self::RequestEndSeen(..)
+                | Self::RequestKeyboard(..)
                 | Self::ChangedFileResolved(..)
                 | Self::MessageCopied(..)
                 | Self::LogicalProseRead(..)
@@ -1371,6 +1391,8 @@ impl Action {
             | Self::PermissionSetting(target, _)
             | Self::Field(target, _, _, _)
             | Self::DenialNote(target, _, _)
+            | Self::CloseDenialNote(target, _)
+            | Self::RefuseRequest(target, _)
             | Self::AskForChangesWithDraft(target)
             | Self::Choice(target, _, _, _)
             | Self::PromptAnswering(target, _)

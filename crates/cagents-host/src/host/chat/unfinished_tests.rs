@@ -71,6 +71,48 @@ fn a_provider_that_ends_at_work_leaves_its_chat_crashed() {
     assert_eq!(fixture.left(), crashed);
 }
 
+/// A chat that moved between accounts leaves nothing it was asked or said in
+/// the sessions it had before, unless one of them is still running.
+#[test]
+fn a_closed_chat_takes_the_lines_of_its_earlier_sessions_with_it() {
+    let fixture = Fixture::at_work();
+    let mut registry =
+        crate::host::model::Registry::at(&fixture.directory.path().join("model.sqlite3")).unwrap();
+    let (first, second, last) = (TerminalId::new(), TerminalId::new(), TerminalId::new());
+    let (apart, resumed) = (TerminalId::new(), TerminalId::new());
+    for (next, before) in [(second, first), (last, second), (resumed, fixture.id)] {
+        drop(registry.succeed(next, before, None, |_| false).unwrap());
+    }
+    fixture
+        .host
+        .services()
+        .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+    let latest = chat::latest::Latest {
+        asked: "Rank the results".into(),
+        said: "Recency wins.".into(),
+        started_at: Some(1),
+        finished_at: Some(2),
+    };
+    for id in [first, second, last, apart, resumed, fixture.id] {
+        fixture.unfinished.latest(id, &latest);
+    }
+    let kept = || {
+        let reply = fixture.unfinished.latest_since(Default::default());
+        let mut ids: Vec<_> = reply.chats.iter().map(|chat| chat.session).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let sorted = |mut ids: Vec<TerminalId>| {
+        ids.sort_unstable();
+        ids
+    };
+
+    crate::host::unfinished::closed(&fixture.host, last);
+    assert_eq!(kept(), sorted(vec![apart, resumed, fixture.id]));
+    crate::host::unfinished::closed(&fixture.host, resumed);
+    assert_eq!(kept(), sorted(vec![apart, fixture.id]), "one still runs");
+}
+
 /// A chat whose provider runs in a helper process, as a script tells it. No
 /// window shows it, so only what the helper reports is known of it.
 struct Helped {

@@ -555,12 +555,23 @@ impl Runtime {
         }
     }
 
+    /// What a row of the conversation says the agent waits on the person for:
+    /// the step an approval is about, or the newest one.
+    pub(super) fn wait_on_a_row(&self) -> Option<crate::sidebar::AttentionState> {
+        self.wait_on_newest_row().or_else(|| {
+            (!self.steps_asked_about().is_empty())
+                .then_some(crate::sidebar::AttentionState::Approval)
+        })
+    }
+
     /// What the agent waits on the person for, where the newest row is the
     /// call that asks for it. That row says so, in place of its spinner, and
     /// the closing line leaves it to it: with the request itself above the
     /// composer, the conversation says once that it waits. A plan's own row
     /// says it already; no other coordination card does.
-    pub(super) fn wait_on_newest_row(&self) -> Option<crate::sidebar::AttentionState> {
+    pub(in crate::app::chat_ui) fn wait_on_newest_row(
+        &self,
+    ) -> Option<crate::sidebar::AttentionState> {
         let snapshot = &self.snapshot;
         if snapshot.requests.is_empty() || snapshot.has_later {
             return None;
@@ -580,7 +591,10 @@ impl Runtime {
             .and_then(|cached| cached.coordination.as_deref())
             .filter(|coordinated| coordinated.is_card())
         {
-            None => true,
+            // One of several may be asked about, and which isn't known here.
+            None => {
+                state != crate::sidebar::AttentionState::Approval || self.asks_for_only_running()
+            }
             Some(card) => {
                 state == crate::sidebar::AttentionState::Plan
                     && card.only().is_some_and(|step| {
@@ -704,7 +718,7 @@ impl Runtime {
     /// lead is idle, the group with the newest running step, such as a
     /// background command, carries it unless the closing line already
     /// spins. A strip that does not is marked as working by a still dot,
-    /// beside its counting time. The strip whose newest step waits on the
+    /// beside its counting time. The strip that holds a step waiting on the
     /// person says that instead.
     pub(in crate::app::chat_ui) fn strip_status(
         &self,
@@ -722,6 +736,19 @@ impl Runtime {
             && let Some(wait) = self.wait_on_newest_row()
         {
             return Some(disclosure::Status::Waiting(wait));
+        }
+        let asked = self.steps_asked_about();
+        if !asked.is_empty()
+            && turn.steps.iter().any(|step| {
+                snapshot
+                    .items
+                    .get(step.index)
+                    .is_some_and(|item| asked.contains(&item.id))
+            })
+        {
+            return Some(disclosure::Status::Waiting(
+                crate::sidebar::AttentionState::Approval,
+            ));
         }
         let carries = if snapshot.busy && !snapshot.has_later {
             // A thought listed last among the steps spins on its own row
@@ -751,7 +778,7 @@ impl Runtime {
     /// appears above the composer. When distinct state remains, it keeps a
     /// calm working dot in the 14px leading slot so it aligns with every
     /// other turn-state row. The same holds for a row that says the agent waits
-    /// on the person; see [`Self::wait_on_newest_row`].
+    /// on the person; see [`Self::wait_on_a_row`].
     pub(super) fn closing_line(
         &self,
         glyph: Icon,
@@ -770,7 +797,7 @@ impl Runtime {
         };
         if selected.is_none()
             && let Some(rest) = self
-                .wait_on_newest_row()
+                .wait_on_a_row()
                 .and_then(|wait| beyond(wait.look().label))
         {
             if rest.is_empty() && !failure {
@@ -3339,6 +3366,7 @@ impl Runtime {
             let take_back_all = self.take_back_all_answers();
             let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
+            let answers_requests = available && self.request_for_keys().is_some();
             let subagent_shown = self.selected_subagent.is_some();
             // Finishing counts too: an Escape pressed again while the last
             // words arrive must not fall through and interrupt the turn.
@@ -3357,6 +3385,36 @@ impl Runtime {
                         && matches!(press.key, keyboard::Key::Named(keyboard::key::Named::End))
                     {
                         return Some(text_editor::Binding::Custom(action(Action::Latest(target))));
+                    }
+                    // No key answers a request from here. This one takes the
+                    // keyboard to it, onto a button the reader sees.
+                    if answers_requests
+                        && matches!(press.status, text_editor::Status::Focused { .. })
+                        && press.modifiers == keyboard::Modifiers::SHIFT
+                        && matches!(press.key, keyboard::Key::Named(keyboard::key::Named::Tab))
+                    {
+                        // The keyboard is here until the next frame. An
+                        // Enter that comes first was for the card.
+                        self.rest_composer_keys();
+                        return Some(text_editor::Binding::Custom(action(Action::FocusRequest(
+                            target,
+                        ))));
+                    }
+                    // An Enter or Escape pressed twice on a card is no
+                    // message to send and no turn to stop.
+                    if (matches!(completion_key(&press), Some(CompletionKey::Dismiss))
+                        || submit_chord(
+                            &press,
+                            Some(PromptMode::Send),
+                            Some(PromptMode::Send),
+                            enter_sends,
+                        )
+                        .is_some())
+                        && self.composer_keys_rest()
+                    {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::RequestKeyIgnored,
+                        )));
                     }
                     // The message has its own undo history, which takes these
                     // chords ahead of the workspace's while it has a step that
