@@ -86,7 +86,14 @@ fn opening_the_pane_of_a_held_agent_pairs_the_console_it_already_started() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn closing_a_held_agent_ends_its_hold_and_its_provider() {
-    run_case(Some("unpair"), false, WayOut::Close);
+    run_case(
+        Some("unpair"),
+        false,
+        WayOut::Close {
+            helper_died: false,
+            console: Console::Attached,
+        },
+    );
 }
 
 #[test]
@@ -95,7 +102,14 @@ fn closing_a_held_agent_ends_its_hold_and_its_provider() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn closing_a_held_agent_ends_the_console_it_never_paired() {
-    run_case(Some("spawn"), false, WayOut::Close);
+    run_case(
+        Some("spawn"),
+        false,
+        WayOut::Close {
+            helper_died: false,
+            console: Console::Attached,
+        },
+    );
 }
 
 /// Its helper leaves no receipt when it is killed, so the Close settles what
@@ -106,7 +120,14 @@ fn closing_a_held_agent_ends_the_console_it_never_paired() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn closing_a_held_agent_whose_helper_died_ends_its_hold() {
-    run_case(Some("unpair"), false, WayOut::CloseDead);
+    run_case(
+        Some("unpair"),
+        false,
+        WayOut::Close {
+            helper_died: true,
+            console: Console::Attached,
+        },
+    );
 }
 
 /// The replacement a failed reconnection started outlives the helper it was
@@ -117,7 +138,14 @@ fn closing_a_held_agent_whose_helper_died_ends_its_hold() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn closing_a_held_agent_whose_helper_died_ends_the_console_it_started() {
-    run_case(Some("spawn"), false, WayOut::CloseDead);
+    run_case(
+        Some("spawn"),
+        false,
+        WayOut::Close {
+            helper_died: true,
+            console: Console::Attached,
+        },
+    );
 }
 
 /// With no worker left here to ask, the relaunch record says that the console
@@ -128,7 +156,14 @@ fn closing_a_held_agent_whose_helper_died_ends_the_console_it_started() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn closing_an_agent_whose_helper_died_accepts_a_console_recorded_closed() {
-    run_case(Some("unpair"), false, WayOut::CloseDeadUnattached);
+    run_case(
+        Some("unpair"),
+        false,
+        WayOut::Close {
+            helper_died: true,
+            console: Console::Unattached,
+        },
+    );
 }
 
 #[test]
@@ -137,7 +172,48 @@ fn closing_an_agent_whose_helper_died_accepts_a_console_recorded_closed() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn closing_an_agent_whose_helper_died_refuses_while_its_console_runs_unattached() {
-    run_case(Some("spawn"), false, WayOut::CloseDeadUnattached);
+    run_case(
+        Some("spawn"),
+        false,
+        WayOut::Close {
+            helper_died: true,
+            console: Console::Unattached,
+        },
+    );
+}
+
+/// A killed console leaves no receipt, which must not strand a Close that has
+/// already stopped the provider.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_accepts_a_console_that_was_killed() {
+    run_case(
+        Some("spawn"),
+        false,
+        WayOut::Close {
+            helper_died: false,
+            console: Console::Killed,
+        },
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_accepts_a_helper_and_console_that_were_killed() {
+    run_case(
+        Some("spawn"),
+        false,
+        WayOut::Close {
+            helper_died: true,
+            console: Console::Killed,
+        },
+    );
 }
 
 /// How an agent whose console could not reconnect stops being held.
@@ -145,10 +221,18 @@ fn closing_an_agent_whose_helper_died_refuses_while_its_console_runs_unattached(
 enum WayOut {
     Restart,
     Reopen,
-    Close,
-    CloseDead,
-    /// As [`WayOut::CloseDead`], with no worker of its console in this daemon.
-    CloseDeadUnattached,
+    Close { helper_died: bool, console: Console },
+}
+
+/// What a Close of a held agent finds of its console.
+#[derive(Clone, Copy, PartialEq)]
+enum Console {
+    /// The worker the failed reconnection left in this daemon.
+    Attached,
+    /// That worker, after its holder and everything in it was killed.
+    Killed,
+    /// No worker in this daemon.
+    Unattached,
 }
 
 /// Only the agent whose console failed waits: the daemon is Ready, its
@@ -686,13 +770,15 @@ while True:
             assert!(intent.replacement_holder.is_none());
         }
     }
-    if crash.is_some()
-        && matches!(
-            way_out,
-            WayOut::Close | WayOut::CloseDead | WayOut::CloseDeadUnattached
-        )
+    if let (
+        Some(crash),
+        WayOut::Close {
+            helper_died,
+            console: found,
+        },
+    ) = (crash, way_out)
     {
-        if way_out != WayOut::Close {
+        if helper_died {
             for process in [&identity.record.holder, &identity.record.root] {
                 super::retained_resolution_tests::stop_fixture_process(process);
                 wait(|| !process.is_current(), "the killed helper stayed alive");
@@ -709,22 +795,33 @@ while True:
             .and_then(|console| console.holder_identity())
             .unwrap_or(&pair)
             .clone();
-        assert_eq!(view != pair, crash == Some("spawn"));
-        if way_out == WayOut::CloseDeadUnattached
-            && let Some(console) = console
-        {
-            if !console.is_completed() {
-                console.preserve_for_restart().unwrap();
+        assert_eq!(view != pair, crash == "spawn");
+        match (found, console) {
+            (Console::Killed, Some(console)) => {
+                for process in [&view.holder, &view.root] {
+                    super::retained_resolution_tests::stop_fixture_process(process);
+                    wait(|| !process.is_current(), "the killed console stayed alive");
+                }
+                wait(
+                    || console.is_completed(),
+                    "the console's worker never noticed that it was killed",
+                );
             }
-            let retired = successor.lock().unwrap().retire_terminal(id);
-            drop(retired);
+            (Console::Unattached, Some(console)) => {
+                if !console.is_completed() {
+                    console.preserve_for_restart().unwrap();
+                }
+                let retired = successor.lock().unwrap().retire_terminal(id);
+                drop(retired);
+            }
+            _ => {}
         }
         let closed = super::super::agent_execution::process(
             &successor,
             crate::agent_execution::Authority::default(),
             crate::agent_execution::Operation::Close(accepted.agent.id),
         );
-        if way_out == WayOut::CloseDeadUnattached && crash == Some("spawn") {
+        if found == Console::Unattached && crash == "spawn" {
             assert!(view.root.is_current());
             let refused = closed.unwrap_err();
             assert!(

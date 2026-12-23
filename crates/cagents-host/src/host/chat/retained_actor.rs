@@ -3048,9 +3048,13 @@ fn close_with_target_inner(
                 }
                 Some(owner) if !chat::native_holder::retire_abandoned(owner)? => {}
                 _ => {
-                    return settle_lost_actor(host, requested, &proof, || {
+                    let console = settle_lost_actor(host, requested, &proof, || {
                         super::console_relaunch::close_orphaned(host, requested, &proof)
-                    });
+                    })?;
+                    if let Some(console) = console {
+                        console.retire(host);
+                    }
+                    return Ok(());
                 }
             }
         }
@@ -3200,19 +3204,22 @@ fn close_with_target_inner(
                     let holds = super::Holds::Running;
                     return Err(super::lost_execution_refusal(&source, holds));
                 }
-                settle_lost_actor(host, &source, &proof, || {
+                let console = settle_lost_actor(host, &source, &proof, || {
                     let Some((terminal, worker)) = &paired else {
-                        return Ok(());
+                        return super::console_relaunch::close_attached(host, source.id, &proof);
                     };
                     target
                         .require_current(host)
                         .map_err(|error| error.message)?;
-                    close_paired_worker(host, terminal, worker, &proof)
+                    close_paired_worker(host, terminal, worker, &proof)?;
+                    Ok(None)
                 })?;
                 let paired = paired.as_ref();
-                return remove_closed_resident(
-                    host, &proof, &source, &target, paired, ending, authority,
-                );
+                remove_closed_resident(host, &proof, &source, &target, paired, ending, authority)?;
+                if let Some(console) = console {
+                    console.retire(host);
+                }
+                return Ok(());
             }
         };
     verify_close_ownership(
@@ -3280,11 +3287,12 @@ fn close_with_target_inner(
         handle.close()?;
     }
     authority.require_current(host, &target)?;
+    let mut unpaired = None;
     if let Some((terminal, worker)) = &paired {
         close_paired_worker(host, terminal, worker, &proof)?;
-    } else if ending == Ending::Closed && source.terminal.is_none() {
+    } else if ending == Ending::Closed {
         // A console its helper was never paired with has no other owner.
-        super::console_relaunch::close_attached(host, source.id, &proof)?;
+        unpaired = super::console_relaunch::close_attached(host, source.id, &proof)?;
     }
     authority.require_current(host, &target)?;
     if let Some(verified) = retired {
@@ -3305,7 +3313,11 @@ fn close_with_target_inner(
         paired.as_ref(),
         ending,
         authority,
-    )
+    )?;
+    if let Some(console) = unpaired {
+        console.retire(host);
+    }
+    Ok(())
 }
 
 /// Settles an actor that died without its retirement, once nothing of it can
@@ -3315,12 +3327,12 @@ fn close_with_target_inner(
 /// console's own evidence proves that it ended; the roster proves the rest.
 /// Everything that can still refuse comes before `close_console`, so a refused
 /// Close keeps the pane as it was.
-fn settle_lost_actor(
+fn settle_lost_actor<T>(
     host: &SharedHost,
     source: &Session,
     proof: &HostSessionProof,
-    close_console: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+    close_console: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let actor = Session {
         terminal: None,
         ..source.clone()
@@ -3329,8 +3341,9 @@ fn settle_lost_actor(
     if let Some(holds) = super::what_holds(host, &actor, proof)? {
         return Err(super::lost_execution_refusal(source, holds));
     }
-    close_console()?;
-    super::settle_lost_execution(host, &actor, proof)
+    let console = close_console()?;
+    super::settle_lost_execution(host, &actor, proof)?;
+    Ok(console)
 }
 
 /// Closes a retained actor's paired console through its own worker, unless
