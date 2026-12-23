@@ -398,6 +398,9 @@ struct BodyState {
     /// The column a run of moves up and down keeps to.
     column: Option<usize>,
     reveal: u8,
+    /// A key is opening the menu, so the right press that comes next is not
+    /// the pointer's.
+    menu_by_key: bool,
 }
 
 impl Default for BodyState {
@@ -414,6 +417,7 @@ impl Default for BodyState {
             next_scroll: None,
             column: None,
             reveal: 0,
+            menu_by_key: false,
         }
     }
 }
@@ -507,7 +511,7 @@ struct FindCaret {
     frame: Frame,
     side: Side,
     at: At,
-    x: Option<f32>,
+    found: Option<Point>,
 }
 
 impl Operation for FindCaret {
@@ -536,9 +540,11 @@ impl Operation for FindCaret {
         if let Some(text) = state.downcast_mut::<Selectable>()
             && text.row == Some((self.side, self.at.row))
         {
-            self.x = Some(
-                self.frame.bounds(bounds).x + caret_x(&text.paragraph, &text.plain, self.at.byte),
-            );
+            let bounds = self.frame.bounds(bounds);
+            self.found = Some(Point::new(
+                bounds.x + caret_x(&text.paragraph, &text.plain, self.at.byte),
+                bounds.center_y(),
+            ));
         }
     }
 }
@@ -638,6 +644,32 @@ impl<'a, Message: 'a> Body<'a, Message> {
         Some(place)
     }
 
+    /// Where the caret is drawn, or the nearest place on screen to it.
+    fn caret_on_screen(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+    ) -> Option<Point> {
+        let selection = self.document.selection()?;
+        let mut find = FindCaret {
+            frame: Frame::default(),
+            side: selection.side,
+            at: selection.head,
+            found: None,
+        };
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut find);
+        let shown = layout.bounds().shrink(1.0);
+        find.found.map(|at| {
+            Point::new(
+                at.x.clamp(shown.x, shown.x + shown.width),
+                at.y.clamp(shown.y, shown.y + shown.height),
+            )
+        })
+    }
+
     /// The word, line or place of `unit` around `place`.
     fn around(&self, place: &Place, unit: Unit) -> (At, At) {
         let line = self.document.line(place.side, place.row).unwrap_or("");
@@ -690,7 +722,7 @@ impl<'a, Message: 'a> Body<'a, Message> {
             frame: Frame::default(),
             side: selection.side,
             at: selection.head,
-            x: None,
+            found: None,
         };
         self.content
             .as_widget_mut()
@@ -699,7 +731,7 @@ impl<'a, Message: 'a> Body<'a, Message> {
             .columns
             .iter()
             .find(|column| column.side == selection.side);
-        let (Some(x), Some(column)) = (find.x, column) else {
+        let (Some(Point { x, .. }), Some(column)) = (find.found, column) else {
             return false;
         };
         const MARGIN: f32 = 24.0;
@@ -810,6 +842,15 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Body<'a, Message> {
             layout.bounds(),
             tree.state.downcast_mut::<BodyState>(),
         );
+        if tree.state.downcast_ref::<BodyState>().focused {
+            let mut menu = crate::interaction::MenuPlace::default();
+            operation.custom(Some(&self.id), layout.bounds(), &mut menu);
+            if menu.wanted {
+                tree.state.downcast_mut::<BodyState>().menu_by_key = true;
+                menu.at = self.caret_on_screen(tree, layout, renderer);
+                operation.custom(Some(&self.id), layout.bounds(), &mut menu);
+            }
+        }
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
@@ -1098,13 +1139,25 @@ impl<'a, Message: 'a> Body<'a, Message> {
             // The menu this opens is for the selection, or for the line it was
             // opened on when that isn't in it.
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
-                let Some(point) = cursor.position().filter(|point| visible.contains(*point)) else {
-                    return;
+                let by_key = std::mem::take(&mut state.menu_by_key);
+                let selection = self.document.selection().filter(|_| by_key);
+                let place = if let Some(selection) = selection {
+                    // Opened by a key, it is for the selection or the caret's
+                    // line, wherever the menu found room.
+                    Some(Place {
+                        side: selection.side,
+                        row: selection.head.row,
+                        byte: selection.head.byte,
+                        level: true,
+                    })
+                } else {
+                    cursor
+                        .position()
+                        .filter(|point| visible.contains(*point))
+                        .and_then(|point| self.locate(tree, layout, renderer, point, None))
+                        .filter(|place| place.level)
                 };
-                let Some(place) = self
-                    .locate(tree, layout, renderer, point, None)
-                    .filter(|place| place.level)
-                else {
+                let Some(place) = place else {
                     return;
                 };
                 let at = At {

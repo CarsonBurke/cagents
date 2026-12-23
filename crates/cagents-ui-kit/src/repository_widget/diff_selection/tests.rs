@@ -371,3 +371,24 @@ fn the_menus_commands_take_the_selected_lines() {
     assert_eq!(pane.runtime.diff_patch(), None);
     assert!(pane.runtime.diff_reference().unwrap().ends_with(":1"));
 }
+
+/// A key opens the menu for what is selected, wherever that is on screen, and
+/// for the caret's line when nothing is.
+#[test]
+fn a_key_opens_the_menu_for_the_selection() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let (from, to) = (pane.at(UNIFIED, 1, 0.0), pane.at(UNIFIED, 1, 8.0));
+    pane.drag(from, to);
+    let selected = pane.runtime.selection();
+    pane.key(keyboard::Key::Named(Named::F10), keyboard::Modifiers::SHIFT);
+    assert_eq!(pane.runtime.selection(), selected);
+
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let at = pane.at(UNIFIED, 0, 2.0);
+    pane.drag(at, at);
+    pane.key(
+        keyboard::Key::Named(Named::ContextMenu),
+        keyboard::Modifiers::empty(),
+    );
+    assert_eq!(pane.copied().as_deref(), Some("fn main() {"));
+}

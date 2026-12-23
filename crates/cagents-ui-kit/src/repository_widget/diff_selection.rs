@@ -225,8 +225,8 @@ impl RepositoryRuntime {
         lines.reference(old.as_deref().unwrap_or(&path), &path, side == OLD)
     }
 
-    /// The selected text without its removed lines, when it has both kinds.
-    fn text_without_removed(&self) -> Option<String> {
+    /// The selected rows, when some are removed lines and some aren't.
+    fn rows_with_and_without_removed(&self) -> Option<(&DiffModel, &[InlineDiffRow], At, At)> {
         let model = self.diff_model()?;
         let selection = self
             .selection()
@@ -237,9 +237,12 @@ impl RepositoryRuntime {
             rows.iter()
                 .any(|row| (row.kind == DiffRowKind::Deletion) == removed)
         };
-        if !has(true) || !has(false) {
-            return None;
-        }
+        (has(true) && has(false)).then_some((model, rows, start, end))
+    }
+
+    /// The selected text without its removed lines, when it has both kinds.
+    fn text_without_removed(&self) -> Option<String> {
+        let (model, rows, start, end) = self.rows_with_and_without_removed()?;
         let kept: Vec<&str> = rows
             .iter()
             .enumerate()
@@ -323,7 +326,7 @@ impl RepositoryRuntime {
         };
         let lines = self.selected_diff_lines();
         let mut items = vec![entry("Copy", DiffTextCommand::Copy, lines.is_some())];
-        if self.text_without_removed().is_some() {
+        if self.rows_with_and_without_removed().is_some() {
             items.push(entry(
                 "Copy without removed lines",
                 DiffTextCommand::CopyWithoutRemoved,
@@ -381,6 +384,7 @@ impl RepositoryRuntime {
     pub fn diff_focus_target(&self, card: CardId) -> Option<widget::Id> {
         (self.source_surface == SourceSurface::Diff
             && self.basis_resolution.is_none()
+            && self.current_disk_comparison().is_none()
             && self.working_diff_failure().is_none()
             && self.diff_model().is_some_and(|model| !model.is_empty()))
         .then(|| diff_focus_id(card))
