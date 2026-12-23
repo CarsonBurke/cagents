@@ -404,6 +404,47 @@ impl Store {
             .map(Option::flatten)
     }
 
+    /// Each time `provider`'s conversation `id` edited files on a branch whose
+    /// target starts with `prefix`.
+    pub(in crate::host::work) fn edits_on(
+        &mut self,
+        provider: Provider,
+        id: &str,
+        prefix: &str,
+    ) -> Result<Vec<Touch>, String> {
+        let mut statement = self
+            .0
+            .prepare_cached(
+                "SELECT work.target, times.at_unix_ms, times.by_subagent
+                 FROM conversations
+                 JOIN conversation_work AS work ON work.conversation = conversations.id
+                 JOIN conversation_work_times AS times ON times.work = work.id
+                 WHERE conversations.provider = ?1 AND conversations.conversation = ?2
+                 AND work.relation = ?3 AND substr(work.target, 1, length(?4)) = ?4",
+            )
+            .map_err(failed)?;
+        let rows = statement
+            .query_map(
+                params![provider.executable(), id, Relation::Edited.as_str(), prefix],
+                |row| {
+                    let touch = || -> rusqlite::Result<Touch> {
+                        Ok(Touch {
+                            target: row.get(0)?,
+                            relation: Relation::Edited,
+                            at_unix_ms: millis(row.get(1)?),
+                            by_subagent: row.get(2)?,
+                        })
+                    };
+                    // A damaged time is none.
+                    Ok(touch().ok())
+                },
+            )
+            .map_err(failed)?;
+        rows.filter_map(Result::transpose)
+            .collect::<rusqlite::Result<_>>()
+            .map_err(failed)
+    }
+
     /// Forgets the conversations last written before `before_unix_ms`.
     pub(in crate::host::work) fn forget_conversations(
         &mut self,

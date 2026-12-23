@@ -33,6 +33,7 @@ use std::{
 };
 
 pub(super) use lookup::Sessions;
+pub(super) use touches::branch as on_branch;
 
 mod lookup;
 mod reading;
