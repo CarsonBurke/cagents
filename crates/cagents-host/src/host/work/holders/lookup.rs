@@ -659,7 +659,8 @@ fn standing(member: &Member) -> Standing {
             | ActivityState::Approval
             | ActivityState::Question
             | ActivityState::Plan => Standing::Waiting,
-            ActivityState::Background | ActivityState::LeftRunning => Standing::Background,
+            ActivityState::Background => Standing::Background,
+            ActivityState::LeftRunning => Standing::LeftRunning,
             ActivityState::Scheduled => Standing::Scheduled,
             ActivityState::Unknown => Standing::Unknown,
         }

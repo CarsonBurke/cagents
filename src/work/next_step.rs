@@ -5,7 +5,7 @@
 //! and the phone say the same of it.
 
 use super::{
-    CheckOutcome, Item, PullRequest, PullRequestState, Review,
+    CHECKS_START_WITHIN, CheckOutcome, Checks, Item, PullRequest, PullRequestState, Review,
     holders::{Contributor, SendBack, Standing},
 };
 use crate::agent_execution::directory::UsageLimit;
@@ -65,6 +65,10 @@ pub enum Going {
     /// A check that fails without its changes too.
     FailsOnBase(SendBack),
     ChecksRunning(u32),
+    /// It changed so lately that its checks may not have started.
+    ChecksMayStart,
+    /// Whether everything here is pushed is still being found out.
+    Comparing,
     /// The repository wants a review that it hasn't had.
     AwaitsReview,
     /// What GitHub says of it is not known, or too old to go by.
@@ -81,23 +85,28 @@ pub fn next_step(
     sent_back: Option<&SendBack>,
     now_unix_ms: u64,
 ) -> Option<NextStep> {
-    let pull_request = item.pull_request.as_ref();
-    if pull_request.is_some_and(|pull_request| pull_request.state != PullRequestState::Open) {
-        return None;
-    }
     let agents = || {
         item.sessions
             .iter()
             .filter(|session| session.provider.is_some())
             .map(|session| session.state)
     };
+    // One that moved on to another conversation says nothing of this work.
+    let holder = holder.filter(|holder| !holder.moved_on);
     let holder_is = |standing| holder.is_some_and(|holder| holder.state == standing);
     if agents().any(|state| state.waits_on_user()) || holder_is(Standing::Waiting) {
         return Some(NextStep::NeedsYou(Need::Answer));
     }
     // Something an agent left running, such as a server, holds nothing up.
-    if agents().any(|state| state.goes_on()) || holder_is(Standing::Working) {
+    if agents().any(|state| state.goes_on())
+        || holder_is(Standing::Working)
+        || holder_is(Standing::Background)
+    {
         return Some(NextStep::UnderWay(Going::AtWork));
+    }
+    let pull_request = item.pull_request.as_ref();
+    if pull_request.is_some_and(|pull_request| pull_request.state != PullRequestState::Open) {
+        return None;
     }
     if let Some(problem) = sent_back.filter(|problem| problem.needs_you()) {
         return Some(NextStep::NeedsYou(Need::Problem(problem.clone())));
@@ -110,61 +119,83 @@ pub fn next_step(
         return Some(NextStep::UnderWay(Going::SentBack));
     }
     let pull_request = pull_request.filter(|pull_request| pull_request.ready())?;
-    Some(standing(item, pull_request, sent_back, now_unix_ms))
+    Some(
+        against(pull_request, sent_back)
+            .or_else(|| unsettled(item, pull_request, now_unix_ms))
+            .unwrap_or(NextStep::ReadyToMerge(Ready {
+                reviewed: pull_request.review == Some(Review::Approved),
+                checked: pull_request.checks.and_then(Checks::outcome).is_some(),
+            })),
+    )
 }
 
-/// What comes next for an open `pull_request` that no agent is on.
-fn standing(
-    item: &Item,
-    pull_request: &PullRequest,
-    sent_back: Option<&SendBack>,
-    now_unix_ms: u64,
-) -> NextStep {
-    let read = pull_request
-        .read
-        .is_some_and(|read| now_unix_ms.saturating_sub(read.at_unix_ms) <= FRESH_FOR_MS);
-    let (Some(checks), true) = (pull_request.checks, read) else {
-        return NextStep::UnderWay(Going::Unread);
-    };
+/// What GitHub last said stands against an open `pull_request` that no agent
+/// is on. It stands until GitHub says otherwise, however long ago that was.
+fn against(pull_request: &PullRequest, sent_back: Option<&SendBack>) -> Option<NextStep> {
     if pull_request.review == Some(Review::ChangesRequested) {
-        return NextStep::NeedsYou(Need::ChangesRequested);
+        return Some(NextStep::NeedsYou(Need::ChangesRequested));
     }
     if pull_request.mergeable == Some(false) {
-        return NextStep::NeedsYou(Need::Conflicts);
+        return Some(NextStep::NeedsYou(Need::Conflicts));
     }
-    let outcome = checks.outcome();
-    match outcome {
-        Some(CheckOutcome::Failing) => {
-            return match sent_back {
-                Some(fails @ SendBack::FailsOnBase { .. }) => {
-                    NextStep::UnderWay(Going::FailsOnBase(fails.clone()))
-                }
-                _ => NextStep::NeedsYou(Need::ChecksFailed(checks.failed)),
-            };
-        }
-        Some(CheckOutcome::Pending) => {
-            return NextStep::UnderWay(Going::ChecksRunning(checks.pending));
-        }
-        Some(CheckOutcome::Cancelled) => return NextStep::NeedsYou(Need::ChecksCancelled),
-        Some(CheckOutcome::Passing | CheckOutcome::Skipped) | None => {}
+    let checks = pull_request.checks?;
+    match checks.outcome()? {
+        CheckOutcome::Failing => Some(match sent_back {
+            Some(fails @ SendBack::FailsOnBase { .. }) => {
+                NextStep::UnderWay(Going::FailsOnBase(fails.clone()))
+            }
+            _ => NextStep::NeedsYou(Need::ChecksFailed(checks.failed)),
+        }),
+        CheckOutcome::Cancelled => Some(NextStep::NeedsYou(Need::ChecksCancelled)),
+        CheckOutcome::Pending | CheckOutcome::Passing | CheckOutcome::Skipped => None,
     }
-    let unpushed = item
-        .head_comparison
-        .and_then(|comparison| comparison.unpushed)
-        .unwrap_or(!pull_request.contains_local_head);
-    if unpushed {
-        return NextStep::NeedsYou(Need::Unpushed);
+}
+
+/// What keeps an open `pull_request` with nothing against it from being ready:
+/// something that is unknown, still runs or is still to come.
+fn unsettled(item: &Item, pull_request: &PullRequest, now_unix_ms: u64) -> Option<NextStep> {
+    let within = |since: u64, limit| now_unix_ms.saturating_sub(since) <= limit;
+    let unread = Some(NextStep::UnderWay(Going::Unread));
+    let read = pull_request
+        .read
+        .is_some_and(|read| within(read.at_unix_ms, FRESH_FOR_MS));
+    let (Some(checks), true) = (pull_request.checks, read) else {
+        return unread;
+    };
+    if checks.pending > 0 {
+        return Some(NextStep::UnderWay(Going::ChecksRunning(checks.pending)));
+    }
+    // Right after a push, GitHub lists no checks for a repository that has some.
+    let may_start = u64::try_from(CHECKS_START_WITHIN.as_millis()).unwrap_or(u64::MAX);
+    if checks.outcome().is_none()
+        && pull_request
+            .updated_at_unix_ms()
+            .is_none_or(|updated| within(updated, may_start))
+    {
+        return Some(NextStep::UnderWay(Going::ChecksMayStart));
+    }
+    // A branch that is only on GitHub has nothing here to push.
+    if item.head.is_some() {
+        let unpushed = match item.head_comparison {
+            Some(compared) => compared.unpushed,
+            // A daemon before the comparison says only this much.
+            None => Some(!pull_request.contains_local_head),
+        };
+        match unpushed {
+            Some(true) => return Some(NextStep::NeedsYou(Need::Unpushed)),
+            None if !pull_request.contains_local_head => {
+                return Some(NextStep::UnderWay(Going::Comparing));
+            }
+            Some(false) | None => {}
+        }
     }
     if pull_request.review == Some(Review::Required) {
-        return NextStep::UnderWay(Going::AwaitsReview);
+        return Some(NextStep::UnderWay(Going::AwaitsReview));
     }
     if pull_request.mergeable.is_none() {
-        return NextStep::UnderWay(Going::Unread);
+        return unread;
     }
-    NextStep::ReadyToMerge(Ready {
-        reviewed: pull_request.review == Some(Review::Approved),
-        checked: outcome.is_some(),
-    })
+    None
 }
 
 impl NextStep {
@@ -228,6 +259,8 @@ impl Going {
             Self::FailsOnBase(fails) => sentence(&fails.label().unwrap_or_default()),
             Self::ChecksRunning(1) => "1 check is running".into(),
             Self::ChecksRunning(count) => format!("{count} checks are running"),
+            Self::ChecksMayStart => "Waits to see whether checks start".into(),
+            Self::Comparing => "Finding out whether everything is pushed".into(),
             Self::AwaitsReview => "Waits for a review".into(),
             Self::Unread => "Waits for GitHub to say how it stands".into(),
         }
@@ -249,7 +282,7 @@ mod tests {
         agent::{ActivityState, Provider},
         agent_execution::Lineage,
         model::TerminalId,
-        work::{Checks, HeadComparison, ItemKey, Read, Relation, Session},
+        work::{Head, HeadComparison, ItemKey, Read, Relation, Session},
     };
 
     const NOW: u64 = 1_800_000_000_000;
@@ -306,6 +339,18 @@ mod tests {
     fn with(change: impl FnOnce(&mut PullRequest)) -> Item {
         let mut item = ready();
         change(item.pull_request.as_mut().unwrap());
+        item
+    }
+
+    /// One whose branch is here too, with a commit GitHub doesn't have for all
+    /// the pull request says.
+    fn here(head_comparison: Option<HeadComparison>) -> Item {
+        let mut item = with(|it| it.contains_local_head = false);
+        item.head = Some(Head {
+            oid: "def".into(),
+            committed_at_unix_ms: None,
+        });
+        item.head_comparison = head_comparison;
         item
     }
 
@@ -378,6 +423,22 @@ mod tests {
         assert_eq!(alone(&with(|it| it.mergeable = None)), unread);
         let read_ago = |ago| alone(&with(|it| it.read = Some(Read::new("someone", NOW - ago))));
         assert_eq!(read_ago(FRESH_FOR_MS), READY);
+        // What stood against it still does, for all that is known.
+        let old = with(|it| {
+            it.read = None;
+            it.mergeable = Some(false);
+        });
+        assert_eq!(alone(&old), Some(NextStep::NeedsYou(Need::Conflicts)));
+        // Right after a push, no checks may mean none yet.
+        let pushed = |ago| {
+            let mut item = with(|it| it.checks = Some(Checks::default()));
+            let updated = item.pull_request.as_ref().unwrap().updated_at_unix_ms();
+            let now = updated.unwrap() + ago;
+            item.pull_request.as_mut().unwrap().read = Some(Read::new("someone", now));
+            next_step(&item, None, None, now).unwrap()
+        };
+        assert_eq!(pushed(60_000), NextStep::UnderWay(Going::ChecksMayStart));
+        assert_eq!(pushed(3_600_000).heading(), "Ready to merge");
         assert_eq!(read_ago(FRESH_FOR_MS + 1), unread);
         assert_eq!(
             alone(&with(|it| it.checks = Some(Checks {
@@ -416,18 +477,26 @@ mod tests {
                 }),
                 Need::ChecksCancelled,
             ),
-            (with(|it| it.contains_local_head = false), Need::Unpushed),
+            (here(None), Need::Unpushed),
         ] {
             assert_eq!(alone(&item), Some(NextStep::NeedsYou(need)));
         }
 
-        // Commits that are only on GitHub are merged with the rest.
-        let mut behind = with(|it| it.contains_local_head = false);
-        behind.head_comparison = Some(HeadComparison {
-            unpushed: Some(false),
-            unpulled: Some(true),
-        });
-        assert_eq!(alone(&behind), READY);
+        let compared = |unpushed| {
+            alone(&here(Some(HeadComparison {
+                unpushed,
+                unpulled: Some(true),
+            })))
+        };
+        assert_eq!(
+            compared(Some(true)),
+            Some(NextStep::NeedsYou(Need::Unpushed))
+        );
+        assert_eq!(compared(None), Some(NextStep::UnderWay(Going::Comparing)));
+        // Commits that are only on GitHub are merged with the rest, and so is
+        // a branch that is only there.
+        assert_eq!(compared(Some(false)), READY);
+        assert_eq!(alone(&with(|it| it.contains_local_head = false)), READY);
 
         let base = SendBack::FailsOnBase {
             check: "test".into(),
@@ -463,7 +532,14 @@ mod tests {
             held(Standing::Limited),
             Some(NextStep::UnderWay(Going::Limited(None)))
         );
+        assert_eq!(held(Standing::Background), at_work);
+        assert_eq!(held(Standing::LeftRunning), READY);
         assert_eq!(held(Standing::Closed), READY);
+        let moved_on = Contributor {
+            moved_on: true,
+            ..holder(Standing::Waiting)
+        };
+        assert_eq!(next_step(&ready(), Some(&moved_on), None, NOW), READY);
 
         // A shell says nothing of the work.
         let mut shell = ready();
@@ -501,8 +577,10 @@ mod tests {
         assert_eq!(alone(&with(|it| it.draft = true)), None);
         for state in [PullRequestState::Merged, PullRequestState::Closed] {
             let mut done = with(|it| it.state = state);
-            done.sessions = vec![agent(ActivityState::Working)];
             assert_eq!(alone(&done), None, "{state:?}");
+            // Its branch can be used again.
+            done.sessions = vec![agent(ActivityState::Question)];
+            assert_eq!(alone(&done), Some(NextStep::NeedsYou(Need::Answer)));
         }
         let mut branch = ready();
         branch.pull_request = None;
