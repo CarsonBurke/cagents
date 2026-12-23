@@ -1,12 +1,16 @@
 name: Rust
 
-# Builds, lints and tests the Rust lanes scripts/rust-ci covers. The other
-# lanes, and every measurement, still run on the build host.
+# scripts/land-pr reads the base from a run that replaced a cancelled one.
+run-name: ${{ github.base_ref && format('{0} (into {1})', github.event.pull_request.title, github.base_ref) }}
+
+# Builds, lints and tests the Rust lanes scripts/rust-ci covers: some for every
+# pull request that needs them, the longer ones when asked for. The other lanes,
+# and every measurement, still run on the build host.
 on:
   pull_request:
-  # A merge train tests its union, which is no pull request, by pushing it to a
-  # merge-train/ branch and dispatching this there. Only someone who can write
-  # to the repository can do either.
+  # `scripts/rust-ci request` asks for lanes at a branch's exact head: a pull
+  # request's, or the union a merge train pushed to a merge-train/ branch. Only
+  # someone who can write to the repository can.
   workflow_dispatch:
     inputs:
       lanes:
@@ -40,25 +44,20 @@ jobs:
   lane:
     name: Rust ${{ matrix.lane }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         lane: [cli, editor]
-    # At most five jobs of a lane run at once over all pull requests, and the
-    # rest queue: releases, Pages and the script contracts share the runners.
-    # Consecutive runs take consecutive places, by their number's last digit.
-    # A merge train's union, which several pull requests wait for, queues
-    # behind none of them.
-    concurrency:
-      group: >-
-        rust-${{ matrix.lane }}-${{
-        github.event_name == 'workflow_dispatch' && github.run_id ||
-        (endsWith(github.run_number, '0') || endsWith(github.run_number, '5')) && 'a' ||
-        (endsWith(github.run_number, '1') || endsWith(github.run_number, '6')) && 'b' ||
-        (endsWith(github.run_number, '2') || endsWith(github.run_number, '7')) && 'c' ||
-        (endsWith(github.run_number, '3') || endsWith(github.run_number, '8')) && 'd' || 'e' }}
-      queue: max
+        # A dispatch has a job for each lane it names and for no other.
+        exclude:
+          - lane: ${{ inputs.lanes && !contains(inputs.lanes, 'cli') && 'cli' || 'none' }}
+          - lane: ${{ inputs.lanes && !contains(inputs.lanes, 'editor') && 'editor' || 'none' }}
+        include: >-
+          ${{ fromJSON(
+          contains(inputs.lanes, 'ui') && contains(inputs.lanes, 'host') && '[{"lane":"ui"},{"lane":"host"}]' ||
+          contains(inputs.lanes, 'ui') && '[{"lane":"ui"}]' ||
+          contains(inputs.lanes, 'host') && '[{"lane":"host"}]' || '[]') }}
     steps:
       - name: Check out the tested revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -88,8 +87,8 @@ jobs:
         run: |
           sudo apt-get -qq update
           sudo apt-get -qq install --yes --no-install-recommends \
-            bubblewrap libasound2-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev \
-            libgbm-dev libgl1-mesa-dev libssl-dev libudev-dev libwayland-dev libxkbcommon-dev xdg-utils
+            bubblewrap gnome-keyring libasound2-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev \
+            libgbm-dev libgl1-mesa-dev libsecret-tools libssl-dev libudev-dev libwayland-dev libxkbcommon-dev xdg-utils
 
       - name: Install the pinned toolchain
         if: steps.plan.outputs.needed == 'true'
@@ -109,9 +108,76 @@ jobs:
           install -d -m 700 /var/tmp/ct/t
           printf '%s\n' "XDG_RUNTIME_DIR=$runtime" "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" >> "$GITHUB_ENV"
 
+      # Tests of the app's shells pass without checking anything where fish is
+      # missing or is not the login shell. This is the version the build host has:
+      # Ubuntu's leaves a job running in a new home, which some take for work.
+      - name: Make fish the login shell
+        if: steps.plan.outputs.needed == 'true'
+        run: |
+          curl --proto '=https' -fsSL https://github.com/fish-shell/fish-shell/releases/download/4.6.0/fish-4.6.0-linux-x86_64.tar.xz -o "$RUNNER_TEMP/fish.tar.xz"
+          echo "497c9c4e3fb3c006fe9d2c9a5a5447c1c90490b6b4ce6bfaf75e53b495c82f36  $RUNNER_TEMP/fish.tar.xz" | sha256sum --check --strict
+          sudo tar -xJf "$RUNNER_TEMP/fish.tar.xz" --no-same-owner -C /usr/bin fish
+          sudo usermod --shell /usr/bin/fish "$USER"
+
+      - name: Install the pinned Zig
+        if: steps.plan.outputs.needed == 'true' && matrix.lane == 'host'
+        run: |
+          curl --proto '=https' -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+
+      # The UI's tests lay out text in the fonts its machines have, and measure it.
+      - name: Install the fonts the UI's tests lay text out in
+        if: steps.plan.outputs.needed == 'true' && matrix.lane == 'ui'
+        run: |
+          sudo apt-get -qq install --yes --no-install-recommends \
+            fonts-noto-core fonts-noto-mono fonts-noto-color-emoji fonts-open-sans
+          install -d ~/.config/fontconfig
+          cat > ~/.config/fontconfig/fonts.conf <<'EOF'
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+          <fontconfig>
+            <alias binding="same"><family>sans-serif</family><prefer><family>Noto Sans</family></prefer></alias>
+            <alias binding="same"><family>monospace</family><prefer><family>Noto Sans Mono</family></prefer></alias>
+          </fontconfig>
+          EOF
+          fc-cache -f
+          while IFS=: read -r asked wanted; do
+            found=$(fc-match --format '%{family[0]}' "$asked")
+            [ "$found" = "$wanted" ] || { echo "::error::The UI's tests need $wanted for $asked, and this machine has $found"; exit 1; }
+          done <<'EOF'
+          sans-serif:Noto Sans
+          monospace:Noto Sans Mono
+          Open Sans:Open Sans
+          Noto Color Emoji:Noto Color Emoji
+          EOF
+
       - name: Download crates
         if: steps.plan.outputs.needed == 'true'
         run: cargo fetch --locked
+
+      # The build runs offline, and the terminal library's build script compiles
+      # Ghostty's release from these.
+      - name: Download Ghostty's release
+        if: steps.plan.outputs.needed == 'true' && matrix.lane == 'host'
+        run: |
+          archives=$RUNNER_TEMP/ghostty-vt
+          mkdir "$archives"
+          grep -E ' libghostty-vt-[0-9.]+(-deps)?\.tar\.gz$' crates/ghostty-vt-sys/upstream/SHA256SUMS > "$archives/SHA256SUMS"
+          cd "$archives"
+          while read -r _ name; do
+            version=${name#libghostty-vt-} version=${version%.tar.gz} version=${version%-deps}
+            curl --proto '=https' -fsSL --retry 3 "https://release.files.ghostty.org/libghostty-vt/$version/$name" -o "$name"
+          done < SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          printf '%s\n' "GHOSTTY_VT_ARCHIVE_DIR=$archives" >> "$GITHUB_ENV"
+
+      # A change to these alone does not run the lane, so if it comes to need one
+      # it has to fail here.
+      - name: Take away the scripts the lane is not known to use
+        if: steps.plan.outputs.needed == 'true'
+        run: python3 -I -B scripts/rust-ci hide-scripts ${{ matrix.lane }}
 
       - name: Build and lint
         if: steps.plan.outputs.needed == 'true'

@@ -833,6 +833,9 @@ mod tests {
             review: None,
             updated_at: String::new(),
             read: None,
+            size: None,
+            created_at: None,
+            mergeable: None,
         };
         assert_eq!(
             WorktreePullRequestState::from_work(&pull_request),

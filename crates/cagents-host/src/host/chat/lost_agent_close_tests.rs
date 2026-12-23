@@ -175,7 +175,11 @@ fn open_project(host: &SharedHost, directory: &std::path::Path) {
 
 /// An open agent bound to `source`, with the run daemon startup could not
 /// prove finished, and no daemon stop recorded: what a crash leaves.
-fn lost_agent(host: &SharedHost, directory: &std::path::Path, source: &Session) -> Accepted {
+pub(super) fn lost_agent(
+    host: &SharedHost,
+    directory: &std::path::Path,
+    source: &Session,
+) -> Accepted {
     open_project(host, directory);
     let registry = registry(host);
     let mut registry = registry.lock().unwrap();
@@ -200,11 +204,11 @@ fn register_authority(host: &SharedHost, source: &Session) {
         .unwrap();
 }
 
-fn agent_open(host: &SharedHost, id: crate::model::AgentId) -> bool {
+pub(super) fn agent_open(host: &SharedHost, id: crate::model::AgentId) -> bool {
     !registry(host).lock().unwrap().agent(id).unwrap().closed
 }
 
-fn close_agent(host: &SharedHost, id: crate::model::AgentId) -> Result<Reply, String> {
+pub(super) fn close_agent(host: &SharedHost, id: crate::model::AgentId) -> Result<Reply, String> {
     super::super::agent_execution::process(host, Default::default(), Operation::Close(id))
 }
 

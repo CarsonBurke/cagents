@@ -21,6 +21,7 @@ person.
 | A chat whose inspector lists the pull requests and worktrees it worked on | [`tests/fixtures/conversation-work.py`](#conversation-work), run through `scripts/native-evidence env python3 ...` before starting a Claude chat, or an Antigravity or Muse chat prompted with `work` |
 | The website's screenshots, in both themes from one state | [The website scene](#the-website-scene) |
 | A project of 256 worktrees whose main checkout holds over 80 open chats, some under placeholder titles, for the Worktrees view (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) | `scripts/native-evidence seed --profile busy-checkout`; see [Fixture workspaces](fixture-workspace.md#profiles) |
+| Candidates to triage in three projects: filed, filed by nobody, as pull requests in every state, weeks old, and with agents at work on some | [`tests/fixtures/candidates-triage-scene.sh`](../tests/fixtures/candidates-triage-scene.sh), run from a steps file; its header lists its commands |
 | A Work board of fourteen GitHub projects, optionally with the account's GraphQL quota spent | [`tests/fixtures/work-board-projects.py`](#many-projects-on-the-work-board), run through `scripts/native-evidence env python3 ...` |
 | A pull request review read from cache while GitHub is unavailable, with a restored draft line comment | [`tests/fixtures/offline-review-cache.py`](#an-offline-cached-review), run through `scripts/native-evidence env python3 ...` once the app has started |
 | A fresh pull request review, with different casing in the Git remote and the forge | [The live review fixture](#a-fresh-review-from-the-offline-forge) |
@@ -30,6 +31,7 @@ person.
 | A saved Claude conversation the reader steered, to resume | [`tests/fixtures/claude-steered-history.py`](../tests/fixtures/claude-steered-history.py)` PROJECT`, run in a session's fixture with `scripts/native-evidence env python3 ...`; the steer is saved as Claude Code saves one, as an attachment rather than a message |
 | A long saved chat for paging backward and forward | [`tests/fixtures/claude-long-history.py`](../tests/fixtures/claude-long-history.py)` PROJECT`, run through `scripts/native-evidence env python3 ...`; 260 numbered exchanges exceed the retained history window |
 | Many agents at once: eight Claude chats streaming for ten minutes, three side by side | [`tests/fixtures/streaming-chats-scene.sh`](performance.md#many-streaming-chats); its header lists its commands |
+| Answered Claude exchanges folding under their Worked for line, with a background helper that is still working, Find inside a fold, or a long conversation going on below a reader who has scrolled back: the helper finishing, and messages arriving after a turn they steered, with what moved on screen printed | [`tests/fixtures/worked-fold-scene.sh`](../tests/fixtures/worked-fold-scene.sh)` [reading]`; in a remote `pair`, a steps file containing `CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/worked-fold-scene.sh" reading`. Its header lists its shots |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
 | Real Codex app-server ownership, saved-history loading or socket behaviour | [An isolated real executable](#a-real-codex-in-the-fixture), selected by `native-evidence start SIDE --codex-executable /absolute/path/to/codex` |
 | The status bar's phone popover: paired phones, a connected phone, Tailscale up or down, no SSH server | [The phone host marker](#phone-connection-states), `home/.cagents-fixture-mobile-host`, and the fixture HOME's own `.ssh/authorized_keys` |
@@ -408,6 +410,10 @@ show the same fixture thread and transcript in the terminal and the restored cha
 scripts/native-evidence --remote fw16 --task /var/tmp/cev/codex-roundtrip pair \
     --before BEFORE_REVISION --after . --steps tests/fixtures/codex-terminal-roundtrip.sh --codex tool-rows
 ```
+
+For a terminal whose agent has already exited, the
+[ended-terminal steps](../tests/fixtures/ended-terminal-to-chat.sh) check that
+switching it to chat continues its conversation in the same place.
 
 ## Many projects on the Work board
 
@@ -1229,21 +1235,23 @@ reply by up to 30 seconds, so the send can wait, be cancelled, or time out.
 If `fixture-rate-limits-audit` exists, the peer appends one line at the start
 of each stdio usage read.
 
-To make that switch meet a busy daemon, create `.cagents-fixture-hold-preflight`
-in the fixture `HOME` and run `cli daemon preflight`; its client gives up
-after a few seconds. A debug daemon whose `HOME` is inside a native-evidence
-task keeps that preflight in ordinary admission while the file exists, for at
-most two minutes, as a slow request would, so a switch sent meanwhile waits at
-the control gate for its deadline and is refused there. A marker reading
-`exclusive` holds the daemon as a long operation such as an update does, so
-even the switch's connection waits. Remove the file to
-free the daemon. Release builds and any other home ignore it.
+To make that switch meet a busy daemon, create `.cagents-fixture-hold-switch`
+in the fixture `HOME`. In a debug daemon whose `HOME` is inside a
+native-evidence task, a switch that arrives while the file exists finds the
+control gate held, as by a long operation such as an update, for at most two
+minutes: it waits there for its deadline and is refused. To have the daemon
+busy before the switch reaches it, so that even its connection waits, write
+`exclusive` to `.cagents-fixture-hold-preflight` instead and run `cli daemon
+preflight`; its client gives up after a few seconds, and the daemon keeps the
+gate held. Without that word the preflight is held as a slow ordinary request,
+which only requests that need the daemon to themselves wait for. Remove the
+file to free the daemon. Release builds and any other home ignore both.
 [`tests/fixtures/account-switch-busy-scene.sh`](../tests/fixtures/account-switch-busy-scene.sh)
 prepares both accounts and plays the refused switch, sending again once the
 daemon is free; see the script for its seed and the exit variant. With
 `CANCEL=1` the scene cancels the waiting send instead, checks that the message
 is still in the composer with nothing reported, frees the daemon and sends it
-again. With the `exclusive` marker that cancel lands before the switch reached
+again. With `VARIANT=exclusive` that cancel lands before the switch reached
 the daemon; otherwise the daemon withdraws the switch it was holding.
 
 A switch the daemon refuses for a reason of its own needs no hold. Its

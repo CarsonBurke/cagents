@@ -49,13 +49,12 @@ pub(super) struct Opened {
     pub version: Option<String>,
 }
 
-/// Probes the selected Antigravity sign-in.
-pub(super) async fn probe_antigravity(
+/// The account's home and the `agy acp` that opens a probe's session in it.
+async fn antigravity_session(
     account: &Account,
     program: &Path,
     search_path: Option<&OsStr>,
-    deadline: Instant,
-) -> Result<Probed, String> {
+) -> Result<(PathBuf, Command), String> {
     if !account.is_system() {
         super::require_antigravity_account_home(program, search_path).await?;
     }
@@ -63,14 +62,43 @@ pub(super) async fn probe_antigravity(
         .resolved_home()
         .filter(|home| home.is_absolute())
         .ok_or("Antigravity's data directory could not be found")?;
-    let scoped = !account.is_system();
     // A system login may live under a symlink. Resolve that established root
     // before validating the probe-owned subtree; a linked path is already pinned.
-    let home = if scoped {
-        home
-    } else {
+    let home = if account.is_system() {
         tokio::fs::canonicalize(&home).await.unwrap_or(home)
+    } else {
+        home
     };
+    let mut command = super::antigravity_command(account, program, search_path)?;
+    command
+        .args(["acp", "--disable-telemetry", "--app-data-dir"])
+        .arg(ANTIGRAVITY_PROBE_DATA);
+    Ok((home, command))
+}
+
+/// The models a session offers the selected Antigravity sign-in, without
+/// asking for its quota.
+pub(super) async fn list_antigravity(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+) -> Result<Option<CatalogObservation>, String> {
+    let (home, command) = antigravity_session(account, program, search_path).await?;
+    let data = home.join(ANTIGRAVITY_PROBE_DATA);
+    let scoped_home = (!account.is_system()).then_some(home.as_path());
+    let opened = open_antigravity_in(data, command, scoped_home, || Ok(())).await?;
+    Ok(opened.value.catalog)
+}
+
+/// Probes the selected Antigravity sign-in.
+pub(super) async fn probe_antigravity(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+    deadline: Instant,
+) -> Result<Probed, String> {
+    let (home, command) = antigravity_session(account, program, search_path).await?;
+    let scoped = !account.is_system();
     let original_sign_in = {
         let home = home.clone();
         tokio::task::spawn_blocking(move || private_sign_in_stamp(&home, scoped))
@@ -79,10 +107,6 @@ pub(super) async fn probe_antigravity(
             .flatten()
     };
     let data = home.join(ANTIGRAVITY_PROBE_DATA);
-    let mut command = super::antigravity_command(account, program, search_path)?;
-    command
-        .args(["acp", "--disable-telemetry", "--app-data-dir"])
-        .arg(ANTIGRAVITY_PROBE_DATA);
     let usage = super::antigravity_command(account, program, search_path)?;
     let probed = probe_antigravity_in(
         data,
@@ -101,11 +125,6 @@ pub(super) async fn probe_antigravity(
     probed.map(|mut probed| {
         if let Some(antigravity) = &mut probed.antigravity {
             antigravity.sign_in = current_sign_in.filter(|stamp| Some(*stamp) == original_sign_in);
-        }
-        // The shared catalog is keyed by provider. The selected chat gets
-        // its own model list from ACP, independently of the system catalog.
-        if !account.is_system() {
-            probed.catalog = None;
         }
         probed
     })

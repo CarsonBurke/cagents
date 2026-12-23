@@ -1014,6 +1014,131 @@ fn an_agents_names_reach_an_older_client_only_as_names_it_knows() {
     assert_eq!(seen.title, pane.title);
 }
 
+/// What cards say of their work is new to an older client, which is sent the
+/// card it knows; what someone here recorded about it may grow fields without
+/// a new protocol, and one this side can't read costs only itself.
+#[test]
+fn card_descriptions_are_omitted_for_older_clients_and_preserved_for_current() {
+    use crate::{
+        terminal_ipc::WORK_DESCRIPTIONS,
+        work::{Column, Filed, Item, ItemKey, PullRequest, PullRequestState, Record, Size},
+    };
+
+    let size = Some(Size {
+        additions: 14,
+        deletions: 5,
+        files: 3,
+    });
+    let item = Item {
+        project: "/repo/.git".into(),
+        project_name: "repo".into(),
+        key: ItemKey::Branch("fix/redirect".into()),
+        branch: Some("fix/redirect".into()),
+        worktree: None,
+        head: None,
+        comparison: None,
+        dirty: None,
+        pull_request: Some(PullRequest {
+            number: 7,
+            title: "Fix the redirect".into(),
+            url: "https://github.com/owner/repo/pull/7".into(),
+            state: PullRequestState::Open,
+            draft: false,
+            head_oid: "a".into(),
+            contains_local_head: true,
+            checks: None,
+            review: None,
+            updated_at: "2026-10-01T00:00:00Z".into(),
+            read: None,
+            size,
+            created_at: Some("2026-09-30T00:00:00Z".into()),
+            mergeable: Some(true),
+        }),
+        linear: None,
+        sessions: Vec::new(),
+        last_activity: None,
+        error: None,
+        column: Column::InReview,
+        derived: Column::InReview,
+        pinned: false,
+        head_comparison: None,
+        subject: Some("fix: keep the query on a redirect".into()),
+        summary: Some("Signing in lost the page asked for.".into()),
+        size,
+        record: Record {
+            filed: Some(Filed {
+                id: uuid::Uuid::new_v4(),
+                title: "Keep the query on a redirect".into(),
+            }),
+        },
+    };
+    // An older client's encoding is today's of a card without them, cut
+    // before them: three absent, and an empty record.
+    let older = WORK_DESCRIPTIONS - 1;
+    let pull_request = item.pull_request.as_ref().unwrap();
+    let known = PullRequest {
+        size: None,
+        created_at: None,
+        mergeable: None,
+        ..pull_request.clone()
+    };
+    assert_eq!(
+        [
+            encoding_for(older, || postcard::to_stdvec(pull_request)).unwrap(),
+            vec![0, 0, 0]
+        ]
+        .concat(),
+        postcard::to_stdvec(&known).unwrap()
+    );
+    let described = Item {
+        pull_request: None,
+        ..item.clone()
+    };
+    let known = Item {
+        subject: None,
+        summary: None,
+        size: None,
+        record: Record::default(),
+        ..described.clone()
+    };
+    assert_eq!(
+        [
+            encoding_for(older, || postcard::to_stdvec(&described)).unwrap(),
+            b"\0\0\0\x02{}".to_vec()
+        ]
+        .concat(),
+        postcard::to_stdvec(&known).unwrap()
+    );
+
+    let bytes = postcard::to_stdvec(&(&item, 9u32)).unwrap();
+    let (seen, following): (Item, u32) = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!((&seen, following), (&item, 9));
+
+    // The record is the card's last field, as JSON in a string.
+    let recorded = serde_json::to_string(&item.record).unwrap();
+    let start = bytes
+        .windows(recorded.len())
+        .position(|window| window == recorded.as_bytes())
+        .unwrap();
+    for (json, read) in [
+        (
+            recorded.replacen('{', r#"{"landed":{"by":"me"},"#, 1),
+            item.record.clone(),
+        ),
+        (r#"{"filed":7}"#.to_owned(), Record::default()),
+    ] {
+        let length = |text: &str| postcard::to_stdvec(&text.len()).unwrap();
+        let mut bytes = bytes.clone();
+        bytes.splice(
+            start - length(&recorded).len()..start + recorded.len(),
+            [length(&json), json.into_bytes()].concat(),
+        );
+        let (seen, following): (Item, u32) = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!((seen.record, following), (read, 9));
+        assert_eq!(seen.summary, item.summary);
+    }
+}
+
 #[test]
 fn conversation_pull_request_changed_files_is_omitted_for_older_clients_and_preserved_for_current()
 {

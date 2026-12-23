@@ -37,6 +37,7 @@ fn image(id: String) -> chat::Item {
             path: String::new(),
             description: "Synthetic attachment".into(),
             reference: None,
+            steered: false,
         },
     }
 }

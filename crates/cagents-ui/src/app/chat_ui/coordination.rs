@@ -1576,10 +1576,11 @@ pub(super) fn delivery_preview(content: &chat::ItemContent) -> Option<String> {
 /// it is read as a row or its tooltip can show.
 fn plain(markdown: &str) -> String {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-    let source = match markdown.char_indices().nth(4 * TIP_CHARS) {
-        Some((end, _)) => &markdown[..end],
-        None => markdown,
-    };
+    let end = markdown
+        .char_indices()
+        .nth(4 * TIP_CHARS)
+        .map_or(markdown.len(), |(end, _)| end);
+    let source = chat::cut_markdown::cut(markdown, end);
     let mut text = String::new();
     // Each open list's next number, or `None` for a bulleted one.
     let mut lists: Vec<Option<u64>> = Vec::new();
@@ -1590,7 +1591,7 @@ fn plain(markdown: &str) -> String {
             text.push_str("\n\n");
         }
     };
-    for event in Parser::new(source) {
+    for event in Parser::new(&source) {
         match event {
             Event::Text(part) | Event::Code(part) | Event::InlineMath(part) => text.push_str(&part),
             Event::DisplayMath(part) | Event::Html(part) | Event::InlineHtml(part) => {
@@ -3149,9 +3150,25 @@ impl Runtime {
         let glyph = Icon::Agent;
         // Use the observed task state while a native launch tool is still
         // settling, but keep an explicit launch failure visible.
-        let state = match background
-            .filter(|_| matches!(status, ToolStatus::Running | ToolStatus::Succeeded))
-        {
+        let observed = background.filter(|_| match status {
+            // A launch that waits says how its own call goes. Once that has
+            // ended, so has the agent, unless a message set it to work again.
+            ToolStatus::Running => !spawn.waits,
+            ToolStatus::Succeeded => !spawn.waits || self.listed_subagents(step).any(turn::at_work),
+            _ => false,
+        });
+        // While the agent it started is at it, the row says what is going
+        // on, as a running step's does; once it is done, what the step did.
+        let at_work = match observed {
+            Some(state) => matches!(
+                state,
+                BackgroundState::Working
+                    | BackgroundState::Waiting
+                    | BackgroundState::OnBackgroundWork(_)
+            ),
+            None => status == ToolStatus::Running && spawn.waits,
+        };
+        let state = match observed {
             Some(state) => state.status(),
             None => match status {
                 ToolStatus::Running if spawn.waits => RowStatus::live("Working").quiet(),
@@ -3225,6 +3242,7 @@ impl Runtime {
             place: step.place,
             glyph,
             verb: match status {
+                _ if at_work => "Running",
                 _ if !unstarted => "Started",
                 ToolStatus::Denied => "Didn't start",
                 _ => "Couldn't start",
@@ -3446,13 +3464,10 @@ impl Runtime {
         Some(crate::interaction::context_menu_lazy(row, menu))
     }
 
-    /// How the agents a step left running in the background are doing now,
-    /// for as long as this conversation tracks them.
+    /// How the agents a step started are doing now, for as long as this
+    /// conversation tracks them.
     fn background_state(&self, step: &Step) -> Option<BackgroundState<'_>> {
-        let Kind::Spawn(spawn) = &step.reading.kind else {
-            return None;
-        };
-        if spawn.waits || step.reading.cli {
+        if step.reading.cli || !matches!(step.reading.kind, Kind::Spawn(_)) {
             return None;
         }
         let (agents, unloaded): (Vec<&chat::Subagent>, Vec<_>) = self

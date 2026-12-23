@@ -1111,7 +1111,7 @@ pub(super) fn inspect_source_panes_mode(
         &serde_json::to_string(&request)?,
     ]);
     guard.inherit_for_install(&mut command)?;
-    let mut output = bounded_command(
+    let output = bounded_command(
         &mut command,
         "source pane inspection (windows remain open)",
         JOB_STATE_LIMIT,
@@ -1131,8 +1131,7 @@ pub(super) fn inspect_source_panes_mode(
             "The source inspector changed during inspection; source windows remain usable",
         ));
     }
-    let result: Result<source_inspection::SourceInspection, String> =
-        serde_json::from_reader(&mut output)?;
+    let result: Result<source_inspection::SourceInspection, String> = read_json(output)?;
     let inspection = result.map_err(invalid)?;
     let (current_protocol, current_proof) = source::inspect_identity(request.proof.as_ref())?;
     if current_protocol != request.protocol || current_proof != request.proof {
@@ -1232,7 +1231,7 @@ pub(super) fn companion_read(
     }
     crate::install_guard::sanitize_child_environment(&mut command);
     command.env_remove(crate::agent_execution::AUTHORITY_ENV);
-    let mut output = bounded_command(
+    let output = bounded_command(
         &mut command,
         operation,
         SMALL_ASSET_LIMIT,
@@ -1243,7 +1242,7 @@ pub(super) fn companion_read(
     if !same_companion_executable(&before, &after) {
         return Err(invalid(format!("{subject} changed during preflight")));
     }
-    Ok(serde_json::from_reader(&mut output)?)
+    read_json(output)
 }
 
 pub(super) fn same_companion_executable(before: &fs::Metadata, after: &fs::Metadata) -> bool {

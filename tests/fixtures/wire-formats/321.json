@@ -6917,6 +6917,10 @@
                     "Container": "cagents::chat::ImageReference"
                   }
                 }
+              ],
+              [
+                "steered",
+                "Bool"
               ]
             ]
           }
@@ -18893,6 +18897,30 @@
               "Container": "cagents::work::HeadComparison"
             }
           }
+        ],
+        [
+          "subject",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "summary",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "size",
+          {
+            "Option": {
+              "Container": "cagents::work::Size"
+            }
+          }
+        ],
+        [
+          "record",
+          "Str"
         ]
       ]
     },
@@ -19056,6 +19084,26 @@
             "Option": {
               "Container": "cagents::work::Read"
             }
+          }
+        ],
+        [
+          "size",
+          {
+            "Option": {
+              "Container": "cagents::work::Size"
+            }
+          }
+        ],
+        [
+          "created_at",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "mergeable",
+          {
+            "Option": "Bool"
           }
         ]
       ]
@@ -19503,6 +19551,22 @@
           {
             "Container": "cagents::agent::ActivityState"
           }
+        ]
+      ]
+    },
+    "cagents::work::Size": {
+      "Struct": [
+        [
+          "additions",
+          "U64"
+        ],
+        [
+          "deletions",
+          "U64"
+        ],
+        [
+          "files",
+          "U64"
         ]
       ]
     },

@@ -8,6 +8,7 @@
 //! way wherever it is evaluated and can be tested without Git or a daemon.
 
 use std::{
+    borrow::Cow,
     ffi::{OsStr, OsString},
     fmt,
     path::PathBuf,
@@ -15,6 +16,10 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+
+mod sentence;
+
+pub use sentence::first_sentence;
 
 /// How recent a local change must be for its card to count as active.
 pub const ACTIVE_WINDOW_MS: u64 = 3 * 60 * 60 * 1000;
@@ -266,6 +271,23 @@ pub struct RemovalPlan {
     pub merged_pull_request: Option<u64>,
 }
 
+/// Asks for the removal plan of the card named by `item`, and whether its
+/// worktree may go together with others the person doesn't review one by one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanClearing {
+    pub scope: Scope,
+    pub item: String,
+}
+
+/// The answer to [`PlanClearing`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearingPlan {
+    pub plan: RemovalPlan,
+    /// Why the worktree stays: removing it would lose something, or it is in
+    /// use or was until recently.
+    pub stays: Option<String>,
+}
+
 impl RemovalPlan {
     /// What removal keeps and loses, in a sentence.
     pub fn summary(&self) -> String {
@@ -387,6 +409,19 @@ pub struct Project {
     pub forge: Forge,
 }
 
+impl Project {
+    /// Whether `branch` is the one work is compared with and lands on, which
+    /// `base` names as its remote has it (`origin/main`) or as it is here.
+    pub fn is_default_branch(&self, branch: &str) -> bool {
+        self.base.as_deref().is_some_and(|base| {
+            base == branch
+                || base
+                    .split_once('/')
+                    .is_some_and(|(_, remote_branch)| remote_branch == branch)
+        })
+    }
+}
+
 /// What the board knows from the project's forge. Externally tagged, like
 /// every enum on the postcard wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,7 +443,14 @@ pub enum Forge {
 
 /// The activity a board needs from its application's session representation.
 pub trait WorkSession {
+    /// Working, or waiting for its user.
     fn is_live(&self) -> bool;
+
+    /// An agent's session, whatever it is doing, rather than a shell.
+    fn is_agent(&self) -> bool;
+
+    /// What its agent calls the work, when an agent runs in it.
+    fn title(&self) -> Option<&str>;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -441,9 +483,126 @@ pub struct Item<S> {
         skip_serializing_if = "crate::peer_encoding::before_worktree_head_comparison"
     )]
     pub head_comparison: Option<HeadComparison>,
+    /// The subject of the first commit of its own, which says what work
+    /// without a pull request is. [`Item::words`] picks between them.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::peer_encoding::before_work_descriptions"
+    )]
+    pub subject: Option<String>,
+    /// What the change does, in the first sentence written about it: in its
+    /// pull request's description, else in its first commit's message.
+    /// `None` where neither has a sentence.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::peer_encoding::before_work_descriptions"
+    )]
+    pub summary: Option<String>,
+    /// What its own commits change since they left the default branch.
+    /// `None` until that has been measured, which a card doesn't wait for,
+    /// and for a branch without any. [`Item::size`] picks between this and
+    /// what its pull request says.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::peer_encoding::before_work_descriptions"
+    )]
+    pub size: Option<Size>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::peer_encoding::before_work_descriptions",
+        with = "record_encoding"
+    )]
+    pub record: Record,
+}
+
+/// How much a change adds, removes and touches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Size {
+    pub additions: u64,
+    pub deletions: u64,
+    pub files: u64,
+}
+
+/// What someone wrote or did about a card's work in cagents, which Git and
+/// GitHub know nothing of. Empty for work nobody has touched here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Record {
+    /// Its candidate, when someone filed the work for review.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filed: Option<Filed>,
+}
+
+/// The candidate that names a card's work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filed {
+    pub id: uuid::Uuid,
+    pub title: String,
+}
+
+/// A [`Record`] crosses the wire as JSON inside the board's binary encoding,
+/// so a field added to it needs no new protocol: a reader that doesn't know
+/// one leaves it out, and one that can't read the record at all still has the
+/// rest of the board.
+mod record_encoding {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::Error as _};
+
+    use super::Record;
+
+    pub fn serialize<S: Serializer>(record: &Record, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            return record.serialize(serializer);
+        }
+        serde_json::to_string(record)
+            .map_err(S::Error::custom)?
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Record, D::Error> {
+        if deserializer.is_human_readable() {
+            return Record::deserialize(deserializer);
+        }
+        let json = String::deserialize(deserializer)?;
+        Ok(serde_json::from_str(&json).unwrap_or_default())
+    }
 }
 
 impl<S> Item<S> {
+    /// What the work is, in the best words anyone gave it: its pull request's
+    /// title, else its filed one, else its first commit's subject, else what
+    /// an agent there calls it. `None` when nobody has said.
+    pub fn words(&self) -> Option<&str>
+    where
+        S: WorkSession,
+    {
+        self.pull_request
+            .as_ref()
+            .map(|pull_request| pull_request.title.as_str())
+            .or_else(|| self.record.filed.as_ref().map(|filed| filed.title.as_str()))
+            .or(self.subject.as_deref())
+            .or_else(|| self.sessions.iter().find_map(WorkSession::title))
+    }
+
+    /// What to call the work: those [`words`](Self::words), else the name of
+    /// its branch or checkout.
+    pub fn title(&self) -> Cow<'_, str>
+    where
+        S: WorkSession,
+    {
+        self.words()
+            .map_or_else(|| self.label().into(), Cow::Borrowed)
+    }
+
+    /// How much there is to read: what GitHub counts in its open pull
+    /// request, else what its own commits change.
+    pub fn size(&self) -> Option<Size> {
+        self.pull_request
+            .as_ref()
+            .filter(|pull_request| pull_request.state == PullRequestState::Open)
+            .and_then(|pull_request| pull_request.size)
+            .or(self.size)
+    }
+
     /// The text that names this card on the command line. A second checkout
     /// of a branch is named by its worktree, as it is for any other branch.
     pub fn label(&self) -> String {
@@ -463,6 +622,50 @@ impl<S> Item<S> {
         S: WorkSession,
     {
         self.sessions.iter().any(WorkSession::is_live)
+    }
+
+    /// When this work was last touched: the later of what happened here and
+    /// the last change to its pull request, such as a review.
+    pub fn touched_at_unix_ms(&self) -> Option<u64> {
+        self.last_activity.map(|activity| activity.at_unix_ms).max(
+            self.pull_request
+                .as_ref()
+                .and_then(PullRequest::updated_at_unix_ms),
+        )
+    }
+
+    /// Whether this is work to read, change or land: an open pull request,
+    /// or commits or uncommitted changes that no merged or closed pull
+    /// request already has. The default branch is what work lands on rather
+    /// than work, and a detached head is somebody's only while an agent has
+    /// a session there.
+    pub fn is_candidate(&self, project: &Project) -> bool
+    where
+        S: WorkSession,
+    {
+        if let Some(pull_request) = &self.pull_request {
+            if pull_request.state == PullRequestState::Open {
+                return true;
+            }
+            if pull_request.contains_local_head {
+                return false;
+            }
+        }
+        let somebodys = match &self.branch {
+            // With no default branch to compare with, the primary checkout
+            // is on what everything else started from.
+            Some(_) if project.base.is_none() => {
+                !self.worktree.as_ref().is_some_and(|tree| tree.primary)
+            }
+            Some(branch) => !project.is_default_branch(branch),
+            None => self.sessions.iter().any(WorkSession::is_agent),
+        };
+        somebodys
+            && (self
+                .comparison
+                .as_ref()
+                .is_some_and(|comparison| comparison.ahead > 0)
+                || self.dirty.as_ref().is_some_and(|dirty| dirty.paths > 0))
     }
 }
 
@@ -520,6 +723,24 @@ pub struct PullRequest {
         skip_serializing_if = "crate::peer_encoding::before_pull_request_reads"
     )]
     pub read: Option<Read>,
+    /// What GitHub counts in it, when it said.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::peer_encoding::before_work_descriptions"
+    )]
+    pub size: Option<Size>,
+    /// When it was opened, as RFC 3339, when GitHub said.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::peer_encoding::before_work_descriptions"
+    )]
+    pub created_at: Option<String>,
+    /// Whether it merges into its base without conflicts, when GitHub said.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::peer_encoding::before_work_descriptions"
+    )]
+    pub mergeable: Option<bool>,
 }
 
 /// One read of GitHub.
@@ -551,6 +772,12 @@ impl PullRequest {
     /// Open and not a draft: what the forge asks reviewers to look at.
     pub fn ready(&self) -> bool {
         self.state == PullRequestState::Open && !self.draft
+    }
+
+    /// When GitHub last saw it change: a push, a comment, a review or an edit.
+    pub fn updated_at_unix_ms(&self) -> Option<u64> {
+        let seconds = crate::timestamp::parse_rfc3339(&self.updated_at)?;
+        u64::try_from(seconds).ok()?.checked_mul(1000)
     }
 }
 
@@ -982,7 +1209,8 @@ pub fn last_activity(
 ///    it: a worktree's status read clean, and its head is the merged head or
 ///    an ancestor of it.
 /// 3. **Active** when the last local change is within [`ACTIVE_WINDOW_MS`].
-/// 4. **Stale** when the last activity is older than `stale_after_days`.
+/// 4. **Stale** when neither the work here nor its pull request was touched
+///    for `stale_after_days`.
 /// 5. **In review** with an open, non-draft pull request.
 /// 6. **In progress** otherwise: commits, changes, drafts and closed drafts.
 pub fn derive_column<S: WorkSession>(
@@ -1006,17 +1234,17 @@ pub fn derive_column<S: WorkSession>(
     {
         return Column::Landed;
     }
-    let age = item
-        .last_activity
-        .map(|activity| now_unix_ms.saturating_sub(activity.at_unix_ms));
-    if age.is_some_and(|age| age <= ACTIVE_WINDOW_MS)
-        && item
-            .last_activity
-            .is_some_and(|activity| activity.source != ActivitySource::PullRequest)
-    {
+    let age = |at_unix_ms: u64| now_unix_ms.saturating_sub(at_unix_ms);
+    if item.last_activity.is_some_and(|activity| {
+        activity.source != ActivitySource::PullRequest
+            && age(activity.at_unix_ms) <= ACTIVE_WINDOW_MS
+    }) {
         return Column::Active;
     }
-    if age.is_some_and(|age| age > u64::from(stale_after_days.max(1)) * DAY_MS) {
+    if item
+        .touched_at_unix_ms()
+        .is_some_and(|at| age(at) > u64::from(stale_after_days.max(1)) * DAY_MS)
+    {
         return Column::Stale;
     }
     if item.pull_request.as_ref().is_some_and(PullRequest::ready) {
@@ -1027,22 +1255,23 @@ pub fn derive_column<S: WorkSession>(
 
 /// When, after `now_unix_ms`, the clock alone may next move `item` to
 /// another column: once its last activity leaves [`ACTIVE_WINDOW_MS`], and
-/// once it is older than `stale_after_days`. `None` when time can no longer
-/// move it. A board need not be assembled again before the earliest of these
-/// across its cards unless its facts change.
+/// once nothing has touched it for `stale_after_days`. `None` when time can no
+/// longer move it. A board need not be assembled again before the earliest of
+/// these across its cards unless its facts change.
 pub fn column_changes_at<S>(
     item: &Item<S>,
     now_unix_ms: u64,
     stale_after_days: u16,
 ) -> Option<u64> {
-    let activity = item.last_activity?;
-    let active_until = (activity.source != ActivitySource::PullRequest)
-        .then(|| activity.at_unix_ms.saturating_add(ACTIVE_WINDOW_MS));
-    let stale_from = activity
-        .at_unix_ms
-        .saturating_add(u64::from(stale_after_days.max(1)) * DAY_MS);
+    let active_until = item
+        .last_activity
+        .filter(|activity| activity.source != ActivitySource::PullRequest)
+        .map(|activity| activity.at_unix_ms.saturating_add(ACTIVE_WINDOW_MS));
+    let stale_from = item
+        .touched_at_unix_ms()
+        .map(|at| at.saturating_add(u64::from(stale_after_days.max(1)) * DAY_MS));
     // The thresholds are inclusive, so the column changes a millisecond on.
-    [active_until, Some(stale_from)]
+    [active_until, stale_from]
         .into_iter()
         .flatten()
         .map(|at| at.saturating_add(1))

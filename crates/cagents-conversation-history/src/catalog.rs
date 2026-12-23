@@ -39,7 +39,7 @@ const CACHE_LIMIT: usize = 131_072;
 const STORE_LIMIT: u64 = 256 << 20;
 /// Changes when what a saved catalog holds changes meaning, so an older one
 /// is read again from the transcripts rather than misread.
-const STORE_FORMAT: u32 = 1;
+const STORE_FORMAT: u32 = 2;
 
 /// A transcript found by its file alone, before anything in it is read.
 pub struct Candidate {
@@ -1831,10 +1831,59 @@ mod tests {
     }
 
     #[test]
+    fn a_catalog_from_before_scans_changed_meaning_is_read_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resume-catalog");
+        let row = |name: &str| {
+            (
+                PathBuf::from(name),
+                Entry {
+                    version: FileVersion {
+                        device: 1,
+                        inode: 1,
+                        len: 1,
+                        modified: (1, 0),
+                        changed: (1, 0),
+                    },
+                    scan: Arc::new(Scan::default()),
+                },
+            )
+        };
+        let save = |name: &str| {
+            sqlite_store::save_incremental(
+                &path,
+                &[row(name)],
+                &[],
+                CACHE_LIMIT,
+                STORE_LIMIT,
+                STORE_LIMIT,
+            )
+            .unwrap();
+        };
+        let restored = || {
+            let cache = Cache::default();
+            cache.restore(&path);
+            cache.entries.into_inner().unwrap()
+        };
+        save("/before");
+        assert!(restored().contains_key(Path::new("/before")));
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", sqlite_store::SQLITE_FORMAT - 1)
+            .unwrap();
+        assert!(restored().is_empty());
+
+        save("/again");
+        let restored = restored();
+        assert_eq!(restored.len(), 1);
+        assert!(restored.contains_key(Path::new("/again")));
+    }
+
+    #[test]
     fn sqlite_catalog_upgrades_preexisting_auto_vacuum_none_and_handles_tiny_limit() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("legacy-auto-vacuum");
-        // Seed a pre-existing v2 SQLite catalog with auto_vacuum = NONE (0).
+        // Seed a pre-existing SQLite catalog with auto_vacuum = NONE (0).
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(
@@ -1852,10 +1901,11 @@ mod tests {
                      scan BLOB NOT NULL
                  ) WITHOUT ROWID;
                  CREATE INDEX entries_mtime
-                     ON entries (mtime_sec DESC, mtime_nsec DESC, path ASC);
-                 PRAGMA user_version = 2;",
+                     ON entries (mtime_sec DESC, mtime_nsec DESC, path ASC);",
             )
             .unwrap();
+            conn.pragma_update(None, "user_version", sqlite_store::SQLITE_FORMAT)
+                .unwrap();
         }
         let file_limit = 48 * 1024_u64;
         let rows: Vec<_> = (1..=120)

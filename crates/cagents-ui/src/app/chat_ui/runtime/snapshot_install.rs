@@ -37,9 +37,13 @@ impl Runtime {
                     .is_some_and(|(snapshot, _)| snapshot.generation != self.snapshot.generation)
             })
         {
-            // A warm chat with queued work reads while hidden. Rather than
-            // prepare what it reads where nobody sees it, it goes cold and
-            // follows its hidden metadata as any other hidden chat does.
+            // Nothing it reads is prepared where nobody sees it. A chat only
+            // waiting for an answer shows what it read once it is shown.
+            if !self.sends_while_hidden() {
+                return;
+            }
+            // One with queued work acts on its metadata meanwhile, so it goes
+            // cold and follows that as any other hidden chat does.
             self.cool();
         }
         if !self.presents() {
@@ -567,12 +571,26 @@ impl Runtime {
             }
         }
         self.set_source_clock(source_clock);
+        // Against the turn last presented rather than the last snapshot, as
+        // one can begin while nothing is.
+        if snapshot.turn_generation != self.settled_generation {
+            self.settled_generation = snapshot.turn_generation;
+            self.settled_folds = self
+                .turns
+                .iter()
+                .filter_map(|turn| Some(turn.fold.as_ref()?.key.clone()))
+                .collect();
+        }
         let turns = (grouping_dirty
             || plan_was_pinned != view::pinned_plan(&snapshot, self.plan_turn).is_some()
             || working_on_newest(&self.snapshot) != working_on_newest(&snapshot)
             || !turn::same_structure(&self.snapshot.items, &snapshot.items)
             || !same_agents(&self.snapshot.subagents, &snapshot.subagents))
-        .then(|| self.transcript_turns(&snapshot));
+        .then(|| {
+            let mut turns = self.transcript_turns(&snapshot);
+            self.keep_folds_in_view(&mut turns, &snapshot.items);
+            turns
+        });
         if let Some(turns) = &turns {
             carry_step_disclosures(
                 &mut self.opened,

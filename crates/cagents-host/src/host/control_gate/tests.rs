@@ -487,3 +487,31 @@ fn an_abandoned_request_cannot_enter_an_empty_gate() {
     assert!(gate.try_shared().is_some());
     assert!(gate.try_exclusive().is_some());
 }
+
+/// Gives up as its client does, without holding anyone else back meanwhile.
+#[test]
+fn an_ordinary_request_with_a_deadline_waits_only_while_its_client_does() {
+    let gate = ControlGate::default();
+    let soon = || Instant::now() + Duration::from_millis(20);
+    let later = || Instant::now() + Duration::from_secs(30);
+    let exclusive = gate.exclusive();
+    assert_eq!(
+        gate.shared_until_while_connected(soon(), || false).err(),
+        Some(WaitFailure::Busy)
+    );
+    assert_eq!(
+        gate.shared_until_while_connected(later(), || true).err(),
+        Some(WaitFailure::Abandoned)
+    );
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| gate.shared_until_while_connected(later(), || false).is_ok());
+        drop(exclusive);
+        assert!(waiting.join().unwrap());
+    });
+    assert_eq!(
+        gate.shared_until_while_connected(later(), || true).err(),
+        Some(WaitFailure::Abandoned),
+        "a free gate admits nobody whose client has gone"
+    );
+    assert!(gate.try_exclusive().is_some());
+}

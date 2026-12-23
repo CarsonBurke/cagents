@@ -1,5 +1,7 @@
 //! Wire types for daemon-owned candidates. Reads never start an agent.
 
+pub mod items;
+
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
