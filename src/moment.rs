@@ -52,6 +52,30 @@ impl Calendar {
         format!("{} at {}", self.day(at.date()), at.strftime("%H:%M"))
     }
 
+    /// `at` as the end of something still going on, to follow "until": its
+    /// time within the next hours, then `tomorrow`, a day in the coming week
+    /// by its name, and any other by its date. None once it has passed.
+    pub fn until(&self, at: Timestamp) -> Option<String> {
+        let seconds = at.as_second() - self.now.as_second();
+        if seconds <= 0 {
+            return None;
+        }
+        let at = at.to_zoned(self.zone.clone());
+        let today = self.today();
+        let days = today
+            .until(at.date())
+            .map_or(i32::MAX, |span| span.get_days());
+        Some(match days {
+            // Within hours it can only be the next one, so it needs no day.
+            _ if seconds < RECENT_HOURS => at.strftime("%H:%M").to_string(),
+            0 => at.strftime("%H:%M").to_string(),
+            1 => "tomorrow".to_owned(),
+            2..=6 => at.strftime("%A").to_string(),
+            _ if at.year() == today.year() => at.strftime("%b %-d").to_string(),
+            _ => at.strftime("%b %-d, %Y").to_string(),
+        })
+    }
+
     /// [`Calendar::moment`], followed by the same instant in `other`'s zone
     /// when that zone's clock differs then, as `Today at 14:30 (08:30
     /// America/New_York)`. A schedule saved in another zone is still read in
@@ -386,6 +410,23 @@ mod tests {
         assert_eq!(named("2026-11-26T15:00:00Z"), "Thu Nov 26 at 16:00");
         assert_eq!(named("2027-01-04T08:00:00Z"), "Mon Jan 4, 2027 at 09:00");
         assert_eq!(named("2025-12-24T08:00:00Z"), "Wed Dec 24, 2025 at 09:00");
+    }
+
+    #[test]
+    fn what_ends_later_is_named_by_its_time_then_by_its_day() {
+        // Monday 30 November 2026, 20:00 in Berlin.
+        let berlin = calendar("2026-11-30T19:00:00Z", "Europe/Berlin");
+        let until = |text| berlin.until(at(text));
+        let named = |text: &str| Some(text.to_owned());
+        assert_eq!(until("2026-11-30T21:30:00Z"), named("22:30"));
+        // Hours ahead, the next 01:00 is tonight's.
+        assert_eq!(until("2026-12-01T00:00:00Z"), named("01:00"));
+        assert_eq!(until("2026-12-01T08:30:00Z"), named("tomorrow"));
+        assert_eq!(until("2026-12-04T15:00:00Z"), named("Friday"));
+        assert_eq!(until("2026-12-07T15:00:00Z"), named("Dec 7"));
+        assert_eq!(until("2027-01-04T08:00:00Z"), named("Jan 4, 2027"));
+        assert_eq!(until("2026-11-30T19:00:00Z"), None);
+        assert_eq!(until("2026-11-30T18:00:00Z"), None);
     }
 
     #[test]
