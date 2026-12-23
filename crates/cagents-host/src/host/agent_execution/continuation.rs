@@ -657,8 +657,14 @@ impl Continuations {
         else {
             return Ok(Verdict::Leave);
         };
-        if availability != Availability::Running || handle.is_read_only_history() {
+        if handle.is_read_only_history() {
             return Ok(Verdict::Leave);
+        }
+        match availability {
+            Availability::Running => {}
+            // Which can be called off.
+            Availability::Retiring => return Ok(Verdict::Wait(after(now, RETRY))),
+            Availability::Parked | Availability::Exited => return Ok(Verdict::Leave),
         }
         if handle.confirmed_session_id().is_none() {
             // Its first turn confirms the conversation, just after the limit

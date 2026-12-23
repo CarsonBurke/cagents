@@ -1337,6 +1337,32 @@ fn a_conversation_confirmed_after_its_limit_goes_on() {
     chat.assert_moved();
 }
 
+/// Closing an idle process can be called off, and the conversation then goes
+/// on from it.
+#[test]
+fn a_conversation_whose_process_was_to_be_closed_goes_on_once_it_is_not() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_whose_process_was_to_be_closed_goes_on_once_it_is_not").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    // Nothing is decided before the conversation is confirmed.
+    chat.run_out_with("USAGE_LIMIT LIMIT_BEFORE_SESSION");
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    chat.host.lock().unwrap().retiring_providers.insert(
+        id,
+        Arc::new(crate::host::chat::capacity::provider_retirement::Completion::default()),
+    );
+    std::fs::write(chat.root.join("name-session"), "").unwrap();
+    eventually("the conversation being confirmed", || {
+        handle.confirmed_session_id().is_some()
+    });
+    chat.assert_stays(1);
+    chat.host.lock().unwrap().retiring_providers.remove(&id);
+    // It looks again within seconds.
+    chat.assert_moved();
+}
+
 /// A move would cancel what only the provider's own process remembers.
 #[test]
 fn a_conversation_whose_provider_keeps_its_wakeup_stays() {
