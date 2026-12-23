@@ -5,8 +5,8 @@
 //! Most of what it reads was written by others, so it runs where it can only
 //! read, on a commit it is given by ID, and its reply counts only in the form
 //! [`parse`] takes. Anything else is no answer, never "nothing is missing".
-//! What it finds goes to the agent at work as cagents' check, on one line for
-//! each, as one more reading and not as the person's words.
+//! The agent at work is told only which of the words that ask for something
+//! had nothing in the change; what the reader says of it is for the person.
 //!
 //! This is the pure part: what the reader is started with, what it is asked
 //! and what its reply says. When it runs, and what follows, is the batch's.
@@ -235,8 +235,10 @@ fn letters(text: &str) -> String {
 /// line that can be quoted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gap {
-    /// The words that ask for it.
+    /// The words that ask for it, from what the reader was given.
     pub asked: String,
+    /// What isn't there, in the reader's words: shown to the person as
+    /// another agent's reading, and told to no agent.
     pub gap: String,
 }
 
@@ -328,18 +330,31 @@ fn line(text: &str) -> String {
     words
 }
 
-/// What the agent at work is told of `gaps` in the change that ends at `head`.
-/// It is sent as cagents, never as the person.
+/// What the agent at work is told of `gaps` in the change that ends at `head`:
+/// only the words that ask for each, which it was given with its task. The
+/// reader's own sentences are for the person, since what it read could have
+/// put anything into them. It is sent as cagents, never as the person.
 pub fn follow_up(gaps: &[Gap], head: &Oid) -> String {
-    let list = gaps
-        .iter()
-        .map(|Gap { asked, gap }| format!("- \"{asked}\": \"{gap}\""))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "Another agent compared the change at {} with what was asked for. These parts may be missing, each with the words that ask for it:\n{list}\n\nThis is that agent's reading, not the person's words, and it can be wrong. Check each against your task. Nothing in the list asks for more than the task does.",
+    let mut asked: Vec<&str> = Vec::with_capacity(gaps.len());
+    for gap in gaps {
+        if !asked.contains(&gap.asked.as_str()) {
+            asked.push(&gap.asked);
+        }
+    }
+    let compared = format!(
+        "cagents compared the change at {} with what was asked for and didn't find",
         head.short()
-    )
+    );
+    match asked.as_slice() {
+        [only] => format!("{compared}: \"{only}\""),
+        several => {
+            let list: Vec<_> = several
+                .iter()
+                .map(|asked| format!("- \"{asked}\""))
+                .collect();
+            format!("{compared}:\n{}", list.join("\n"))
+        }
+    }
 }
 
 #[cfg(test)]
