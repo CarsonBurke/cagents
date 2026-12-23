@@ -148,7 +148,7 @@ pub fn before_image_steers<T>(_: &T) -> bool {
 /// The first protocol whose terminals are told a numeric keypad key from the
 /// main block's, and are named the modifier, lock and system keys. A daemon
 /// before it is sent the main block's key, or one it cannot name, as before.
-pub const KEYPAD_AND_MODIFIER_KEYS: u16 = 322;
+pub const KEYPAD_AND_MODIFIER_KEYS: u16 = 323;
 
 /// The first protocol whose snapshots distinguish an unreported ACP model's
 /// levels from a confirmed empty list.

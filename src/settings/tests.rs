@@ -4552,6 +4552,32 @@ fn candidates_are_on_by_default_and_their_choice_round_trips() {
     assert!(load(&path).unwrap().candidates_enabled);
 }
 
+/// Candidates opens on pull requests, for a file from before the setting too,
+/// and remembers another choice without touching the Worktrees view's.
+#[test]
+fn candidates_open_on_pull_requests_and_remember_another_choice() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+    assert!(document.remove("candidates_pull_request_filter").is_some());
+    fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+    let mut settings = load(&path).unwrap();
+    assert_eq!(
+        settings.candidates_pull_request_filter,
+        PullRequestFilter::With
+    );
+    assert_eq!(settings.work_pull_request_filter, PullRequestFilter::Any);
+
+    settings.candidates_pull_request_filter = PullRequestFilter::Without;
+    save(&path, &settings).unwrap();
+    let loaded = load(&path).unwrap();
+    assert_eq!(
+        loaded.candidates_pull_request_filter,
+        PullRequestFilter::Without
+    );
+    assert_eq!(loaded.work_pull_request_filter, PullRequestFilter::Any);
+}
+
 /// Open candidates has a chord of its own on each platform that no other
 /// default, fixed or system chord holds. While candidates are off the
 /// window does not offer it and it yields that chord to any other action;

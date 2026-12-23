@@ -11,6 +11,7 @@ mod browser_clipboard;
 mod browser_import_ui;
 #[cfg(target_os = "linux")]
 mod browser_menu;
+mod browser_window;
 mod candidates_pane;
 mod card_index;
 #[cfg(test)]
@@ -2665,6 +2666,8 @@ fn pull_request_dialog_focus_id() -> widget::Id {
 struct BrowserStart<'a> {
     session: &'a BrowserSession,
     draft: Option<&'a Url>,
+    /// The window a page opened that it shows.
+    window: Option<crate::browser::PageWindow>,
 }
 
 #[cfg(target_os = "linux")]
@@ -2676,7 +2679,11 @@ fn spawn_browser(
     scale_factor: f32,
     fallback: Option<Arc<dyn WaylandSubsurfaceFactory>>,
 ) -> Result<BrowserRuntime, String> {
-    let BrowserStart { session, draft } = start;
+    let BrowserStart {
+        session,
+        draft,
+        window,
+    } = start;
     let restore = BrowserRestoreState {
         url: session.current_url.clone(),
         history: session.history.clone(),
@@ -2692,11 +2699,12 @@ fn spawn_browser(
         browser: session.id,
         driven,
     });
-    BrowserHandle::spawn(restore, agent, visible, fallback)
+    BrowserHandle::spawn(restore, agent, window, visible, fallback)
         .map(|handle| BrowserRuntime {
             profile,
             driven,
             agent_connected: false,
+            opener: None,
             address_focused: false,
             address_error: false,
             cursor: None,

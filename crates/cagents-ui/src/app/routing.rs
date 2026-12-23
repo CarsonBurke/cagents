@@ -295,7 +295,7 @@ pub(super) fn background_poll(message: &Message) -> bool {
                 phone_ui::Action::Tick
                     | phone_ui::Action::ConnectionsObserved { .. }
                     | phone_ui::Action::Probed(_)
-                    | phone_ui::Action::Progressed(_)
+                    | phone_ui::Action::Progressed(..)
             )
             // Starts a background read of the Changes panel and nothing
             // else; the read's answer is projected when it lands.
@@ -310,6 +310,11 @@ pub(super) fn background_poll(message: &Message) -> bool {
 }
 
 pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
+    // The page's browser is about to go, and the window with it.
+    #[cfg(target_os = "linux")]
+    if let Message::OpenPageWindow { .. } = message {
+        return true;
+    }
     user_workspace_message_blocked_while_modal(message)
         || matches!(
             message,
@@ -488,6 +493,10 @@ pub(super) fn defers_repository_reconciliation(message: &Message) -> bool {
 }
 
 pub(super) fn completion_navigates(message: &Message) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Message::OpenPageWindow { .. } | Message::PageClosed(_) = message {
+        return true;
+    }
     matches!(
         message,
         Message::PullRequestCheckoutReady { .. }

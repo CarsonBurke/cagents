@@ -3063,7 +3063,7 @@ impl Cagents {
                     return if self.work_ui.shows_worktrees() {
                         self.update_worktrees_ui(crate::worktrees_ui::Action::Filter(open))
                     } else if self.work_ui.shows_candidates() {
-                        self.update_candidates_ui(crate::candidates_ui::Action::Filter(open))
+                        self.update_candidates_ui(crate::candidates_ui::Action::Find)
                     } else if self.work_ui.shows_agents() {
                         self.update_agents_ui(crate::agents_ui::Action::Filter(open))
                     } else {

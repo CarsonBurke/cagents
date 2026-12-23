@@ -1206,9 +1206,13 @@ impl Cagents {
     /// from: in its channel, or in the view that pane was filed in. A pane
     /// in neither belongs where its directory puts it.
     pub(super) fn register_slots_card(&mut self, card: CardId) {
-        let Some(opener) = self.placement_anchor().filter(|opener| *opener != card) else {
-            return;
-        };
+        if let Some(opener) = self.placement_anchor().filter(|opener| *opener != card) {
+            self.file_beside(card, opener);
+        }
+    }
+
+    /// Files `card` where `opener` is filed: in its channel or its view.
+    pub(super) fn file_beside(&mut self, card: CardId, opener: CardId) {
         let durable = Arc::make_mut(&mut self.durable);
         if let Some(channel) = durable
             .channels
