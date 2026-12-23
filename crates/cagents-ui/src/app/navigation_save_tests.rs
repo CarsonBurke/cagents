@@ -418,8 +418,11 @@ fn dragging_the_projects_sidebar_shut_saves_it_when_the_drag_ends() {
     assert!(app.chrome_ui.projects_collapsed);
     assert_eq!(app.settings.sidebar_width, 300.0);
     assert_eq!(app.settings_persistence.save_generation, generation);
+    // Even under a dialog that opened meanwhile.
+    app.device_ui.open = true;
     drop(app.update(Message::Sidebar(SidebarAction::ResizeFinished)));
     assert!(app.settings_persistence.save_generation > generation);
+    app.device_ui.open = false;
     drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleProjects)));
     assert!(!app.chrome_ui.projects_collapsed);
     assert_eq!(app.settings.sidebar_width, 300.0);

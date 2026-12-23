@@ -251,7 +251,10 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
         Message::PullRequestReview { action, .. } => !action.allowed_while_modal(),
         Message::Sidebar(action) | Message::InspectorSidebar(_, action) => {
-            !action.answers_confirmation() && !action.is_report()
+            // A dialog that opens during a drag still lets it end.
+            !action.answers_confirmation()
+                && !action.is_report()
+                && !matches!(action, SidebarAction::ResizeFinished)
         }
         #[cfg(target_os = "linux")]
         Message::BrowserBack(_)

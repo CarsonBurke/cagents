@@ -327,7 +327,13 @@ impl Cagents {
         // `SidebarAction`s that arrive right here, so refusing
         // everything while it is up would strand it with no way out - a
         // worse fault than the one this guard exists for.
-        if self.modal_is_open() && !action.answers_confirmation() && !action.is_report() {
+        // A dialog that opens during a drag of the edge still lets it end,
+        // which saves the width.
+        if self.modal_is_open()
+            && !action.answers_confirmation()
+            && !action.is_report()
+            && !matches!(action, SidebarAction::ResizeFinished)
+        {
             return ControlFlow::Break(Task::none());
         }
         // Nothing reaches the primary, or this computer's disk, for another
