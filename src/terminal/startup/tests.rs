@@ -145,6 +145,68 @@ fn existing_daemon_can_dial_during_the_restore_allowance() {
     server.join().unwrap();
 }
 
+/// A daemon that ends as it is dialed can take the connection and reset it.
+/// The caller then starts another, as when nothing was listening.
+#[test]
+fn a_daemon_that_ends_before_answering_is_not_there() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        let stream = accept_connection(&listener);
+        drop(listener);
+        drop(stream);
+    });
+    assert!(
+        connect_existing_daemon(&socket, Instant::now())
+            .unwrap()
+            .is_none()
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn a_daemon_that_replaces_one_ending_is_joined() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        drop(accept_connection(&listener));
+        answer_ready_hello(&mut accept_connection(&listener));
+    });
+    assert!(
+        connect_existing_daemon(&socket, Instant::now())
+            .unwrap()
+            .is_some()
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn a_daemon_that_keeps_closing_connections_is_an_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    let (finished, finish) = crossbeam_channel::bounded::<()>(0);
+    let server = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let mut taken = 0;
+        while finish.recv_timeout(Duration::from_millis(1)).is_err() {
+            taken += usize::from(listener.accept().is_ok());
+        }
+        taken
+    });
+    let error =
+        connect_existing_daemon_redialing(&socket, Instant::now(), Duration::from_millis(100))
+            .unwrap_err();
+    finished.send(()).unwrap();
+    assert!(
+        matches!(&error, HostedTerminalStartError::HostProtocol(error) if error.is_connection_closed()),
+        "{error:?}"
+    );
+    assert!(server.join().unwrap() > 1, "it is dialed again first");
+}
+
 fn hold_startup_lease(socket: &Path) -> crate::daemon::HostLease {
     use std::os::unix::fs::OpenOptionsExt;
 

@@ -276,9 +276,42 @@ fn refuse_state_served_elsewhere(socket: &Path) -> Result<(), HostedTerminalStar
     }
 }
 
+/// Connects to the daemon listening at `socket`, or none where nothing does.
+///
+/// A daemon that stops as it is dialed can take the connection and close it
+/// before it answers. Nothing was asked of it, so it is dialed again, which
+/// finds it gone. One that keeps taking connections and closing them fails.
+fn connect_existing_daemon(
+    socket: &Path,
+    started: Instant,
+) -> Result<Option<crate::control::ControlClient>, HostedTerminalStartError> {
+    connect_existing_daemon_redialing(socket, started, DAEMON_READY_TIMEOUT)
+}
+
+fn connect_existing_daemon_redialing(
+    socket: &Path,
+    started: Instant,
+    patience: Duration,
+) -> Result<Option<crate::control::ControlClient>, HostedTerminalStartError> {
+    let mut deadline = None;
+    loop {
+        match dial_existing_daemon(socket, started) {
+            Err(HostedTerminalStartError::HostProtocol(error))
+                if error.is_connection_closed()
+                    && Instant::now()
+                        < *deadline.get_or_insert_with(|| Instant::now() + patience) =>
+            {
+                tracing::debug!(target: "cagents::terminal::hosted",%error, "the daemon closed the connection before answering; dialing again");
+                thread::sleep(DAEMON_READY_POLL_INTERVAL);
+            }
+            result => return result,
+        }
+    }
+}
+
 /// A bound listener may still be restoring. A full backlog and a slow hello
 /// both draw from the same restoration allowance counted from connect start.
-fn connect_existing_daemon(
+fn dial_existing_daemon(
     socket: &Path,
     started: Instant,
 ) -> Result<Option<crate::control::ControlClient>, HostedTerminalStartError> {
