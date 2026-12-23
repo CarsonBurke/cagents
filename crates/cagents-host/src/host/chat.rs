@@ -824,6 +824,15 @@ fn changed_for_instance(
             }
             return;
         }
+        if matches!(update, Update::QueueEnded) {
+            let original = stream.session.clone();
+            let current = stream.current_session();
+            let execution = stream.execution_instance;
+            let handle = stream.handle.clone();
+            drop(stream);
+            save_ended_queue(&host, &original, current, execution, &handle);
+            return;
+        }
         if let Update::TurnStarted { generation } = &update {
             super::unfinished::turn_started(&host, id, *generation);
             if let Some(notifications) = host.services().notifications() {

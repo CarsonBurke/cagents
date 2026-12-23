@@ -805,11 +805,13 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
             self.run = Some(run);
             Ok(Step {
                 suppress_current_notification: false,
+                thinking_progress: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -831,11 +833,13 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
             let run = self.run.take().unwrap();
             Ok(Step {
                 suppress_current_notification: false,
+                thinking_progress: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -4714,11 +4718,13 @@ impl Adapter for Echo {
     fn initialize(&mut self) -> Result<Step, String> {
         Ok(Step {
             suppress_current_notification: false,
+            thinking_progress: false,
             detached_turn_content: None,
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
             follow_ups: Vec::new(),
+            held_prompt: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -4733,11 +4739,13 @@ impl Adapter for Echo {
         }
         Ok(Step {
             suppress_current_notification: false,
+            thinking_progress: false,
             detached_turn_content: None,
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
             follow_ups: Vec::new(),
+            held_prompt: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -4749,11 +4757,13 @@ impl Adapter for Echo {
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         Ok(Step {
             suppress_current_notification: false,
+            thinking_progress: false,
             detached_turn_content: None,
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
             follow_ups: Vec::new(),
+            held_prompt: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -5605,11 +5615,13 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                thinking_progress: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5624,11 +5636,13 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
         fn receive(&mut self, _: Value) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                thinking_progress: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5787,11 +5801,13 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                thinking_progress: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5811,11 +5827,13 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
         fn receive(&mut self, _: Value) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                thinking_progress: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5928,11 +5946,13 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                thinking_progress: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5948,11 +5968,13 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
             let execution = |event| Event::Execution { run: self.0, event };
             Ok(Step {
                 suppress_current_notification: false,
+                thinking_progress: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -6121,11 +6143,13 @@ impl Adapter for WebSocketFixture {
         if command == Command::Interrupt {
             Ok(Step {
                 suppress_current_notification: false,
+                thinking_progress: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -6416,6 +6440,7 @@ fn real_unix_websocket_preserves_hidden_history_pongs_and_interrupts_before_clos
             | Update::ConversationNameChanged
             | Update::RecordChanged
             | Update::FailureChanged
+            | Update::QueueEnded
             | Update::TurnStarted { .. }
             | Update::SideAnswer(_)
             | Update::Schedule { .. }
@@ -10332,6 +10357,185 @@ fn direct_provider_scope_preserves_pipes_and_process_group() {
         .unwrap();
     assert_eq!(reply, "scope transport preserved\n");
     provider.terminate().unwrap();
+}
+
+fn start_local(spec: ProcessSpec, mut adapter: Box<dyn Adapter>) -> LocalHandle {
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    LocalHandle::start_with_scope(
+        spec,
+        adapter,
+        initial,
+        store,
+        None,
+        None,
+        None,
+        None,
+        Default::default(),
+        |_| {},
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_chat_reads_its_metadata_again_as_it_comes_on_screen() {
+    struct Renamed {
+        told: std::sync::mpsc::Sender<bool>,
+        due: Option<Instant>,
+    }
+    impl Adapter for Renamed {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn set_visible(&mut self, visible: bool) {
+            self.told.send(visible).unwrap();
+            self.due = visible.then(Instant::now);
+        }
+        fn metadata_wake(&self) -> Option<super::super::protocol::MetadataWake> {
+            self.due.map(super::super::protocol::MetadataWake::retry)
+        }
+        fn refresh_metadata(&mut self) -> Option<Step> {
+            self.due = None;
+            Some(Step {
+                events: vec![Event::Session {
+                    id: "saved".into(),
+                    title: Some("Renamed elsewhere".into()),
+                }],
+                ..Default::default()
+            })
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let (told, heard) = std::sync::mpsc::channel();
+    let handle = start_local(
+        ProcessSpec::from(&crate::model::LaunchRecipe {
+            program: "/bin/cat".into(),
+            arguments: vec![],
+            working_directory: directory.path().into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        }),
+        Box::new(Renamed { told, due: None }),
+    );
+    handle.set_visible(true);
+    assert!(heard.recv_timeout(crate::test_timing::EVENTUALLY).unwrap());
+    let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+    while handle.title().as_deref() != Some("Renamed elsewhere") {
+        assert!(Instant::now() < deadline, "title: {:?}", handle.title());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    handle.set_visible(true);
+    handle.set_visible(false);
+    assert!(!heard.recv_timeout(crate::test_timing::EVENTUALLY).unwrap());
+    handle.close().unwrap();
+}
+
+/// Text is most of what a working agent writes, so whether it hurries the
+/// command sweep decides what every streaming chat costs.
+#[cfg(target_os = "linux")] // Sweeps belong to Linux cgroups.
+#[test]
+fn streamed_text_leaves_command_sweeps_slow_and_other_output_hurries_them() {
+    struct Echo;
+    impl Adapter for Echo {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn receive(&mut self, frame: serde_json::Value) -> Result<Step, String> {
+            let text = frame["text"] == true;
+            Ok(Step {
+                events: text
+                    .then(|| Event::TextDelta {
+                        id: "reply".into(),
+                        role: crate::chat::Role::Assistant,
+                        thinking: false,
+                        delta: "word ".into(),
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            })
+        }
+    }
+    /// How often this process's sweeper slept, once per sweep.
+    fn sweeps() -> Option<u64> {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .find_map(|task| {
+                let status = std::fs::read_to_string(task.ok()?.path().join("status")).ok()?;
+                status.starts_with("Name:\tcagents-command").then_some(())?;
+                let count = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))?;
+                count.trim().parse().ok()
+            })
+    }
+    /// Sweeps in a second.
+    fn rate() -> u64 {
+        let before = sweeps().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        sweeps().unwrap() - before
+    }
+    fn settles(expected: impl Fn(u64) -> bool) -> Result<u64, Vec<u64>> {
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            seen.push(rate());
+            if expected(*seen.last().unwrap()) {
+                return Ok(seen.pop().unwrap());
+            }
+        }
+        Err(seen)
+    }
+
+    if crate::daemon::process_scope::HostedScope::for_launch()
+        .unwrap()
+        .is_none()
+    {
+        eprintln!("command sweeps unqualified: no provable Linux user scope");
+        return;
+    }
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let tools = directory.path().join("tools");
+    let spec = ProcessSpec::from(&crate::model::LaunchRecipe {
+        program: "/usr/bin/python3".into(),
+        arguments: vec![
+            "-I".into(),
+            "-c".into(),
+            r#"
+import os, sys, time
+while True:
+    print('{"text":false}' if os.path.exists(sys.argv[1]) else '{"text":true}', flush=True)
+    time.sleep(0.03)
+"#
+            .into(),
+            tools.to_str().unwrap().into(),
+        ],
+        working_directory: directory.path().into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    });
+    let handle = start_local(spec, Box::new(Echo));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while sweeps().is_none() {
+        assert!(Instant::now() < deadline, "no command sweeper started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // One a second. A sweep hurried by each frame comes twenty times.
+    settles(|rate| rate <= 3).expect("streamed text must leave sweeps slow");
+    std::fs::write(&tools, "").unwrap();
+    settles(|rate| rate >= 8).expect("a frame that may announce a command must hurry them");
+    handle.close().unwrap();
 }
 
 #[cfg(target_os = "linux")]

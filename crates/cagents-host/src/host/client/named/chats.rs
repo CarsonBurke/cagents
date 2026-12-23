@@ -94,6 +94,31 @@ pub(super) fn running_commands(
     reply::<ChatRunningCommands>(frame, proof, ChatRunningCommandsReply(running), Vec::new())
 }
 
+pub(super) fn sent(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatSent(question) = payload::<ChatSent>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // The answer can close the key, so it is for the person's windows, which
+    // send messages under keys.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::AcknowledgeNotification { id: question.key },
+    )?;
+    let became = host
+        .services()
+        .chat_deliveries()
+        .map_or(crate::chat::sent::Became::Unknown, |deliveries| {
+            deliveries.became(question.key, question.service == *proof)
+        });
+    reply::<ChatSent>(frame, proof, ChatSentReply(became), Vec::new())
+}
+
 pub(super) fn open_history(
     host: &SharedHost,
     client_id: ClientId,

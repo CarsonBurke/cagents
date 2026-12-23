@@ -227,10 +227,42 @@ pub(super) fn start_agent<'gate>(
     spec: &crate::agent_execution::Spec,
     stream: Option<&UnixStream>,
 ) -> Result<RequestOutcome<Answer>, WireFailure> {
-    let accepted = crate::host::agent_execution::spawn(host, authority, submit, spec, |refresh| {
-        // Account probes hold their own account-home lock and launch
-        // admission. Let shutdown and updates take the control gate while
-        // a provider answers, then admit the original request again.
+    let started = spawn_agent(
+        host,
+        client_id,
+        gate,
+        shared,
+        request,
+        authority,
+        submit,
+        spec,
+        crate::host::agent_execution::Unnamed::Provider,
+        stream,
+    )?;
+    Ok((
+        ServerResponse::Agent(crate::agent_execution::Reply::Accepted(started.accepted)).into(),
+        Vec::new(),
+        false,
+    ))
+}
+
+/// Starts the agent `submit` asks for, admitted as `request`. Account probes
+/// hold their own account-home lock and launch admission. Let shutdown and
+/// updates take the control gate while a provider answers, then admit the
+/// original request again.
+pub(super) fn spawn_agent<'gate>(
+    host: &SharedHost,
+    client_id: ClientId,
+    gate: &'gate ControlGate,
+    shared: &mut Option<Shared<'gate>>,
+    request: &ClientRequest,
+    authority: &crate::agent_execution::Authority,
+    submit: &crate::agent_execution::Submit,
+    spec: &crate::agent_execution::Spec,
+    unnamed: crate::host::agent_execution::Unnamed,
+    stream: Option<&UnixStream>,
+) -> Result<crate::host::agent_execution::Started, WireFailure> {
+    crate::host::agent_execution::spawn(host, authority, submit, spec, unnamed, |refresh| {
         drop(shared.take());
         refresh.run(host)?;
         *shared = Some(gate.shared());
@@ -239,12 +271,7 @@ pub(super) fn start_agent<'gate>(
         }
         admit_shared_request(host, client_id, request)?;
         Ok(())
-    })?;
-    Ok((
-        ServerResponse::Agent(crate::agent_execution::Reply::Accepted(accepted)).into(),
-        Vec::new(),
-        false,
-    ))
+    })
 }
 
 /// A reply to mail a linked device relayed here goes back to that device,

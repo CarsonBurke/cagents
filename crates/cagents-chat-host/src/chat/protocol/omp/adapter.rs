@@ -131,7 +131,7 @@ impl Adapter for Omp {
         !self.started
     }
 
-    fn metadata_wake(&self) -> Option<MetadataWake<'_>> {
+    fn metadata_wake(&self) -> Option<MetadataWake> {
         let history = self.history_recovery_deadline.map(|deadline| {
             self.history_retry
                 .as_ref()

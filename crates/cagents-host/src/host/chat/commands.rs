@@ -284,7 +284,11 @@ pub(super) fn begin_chat_command(
         // A key is tried again only once every earlier sending under it was
         // refused, so one tried and refused now has delivered nothing.
         let undelivered = parked_before_input.get() || (delivery.is_some() && tried.get());
-        command_failure(error, undelivered, awaits_prompt_receipt)
+        command_failure(
+            error,
+            undelivered,
+            awaits_prompt_receipt || delivery.is_some(),
+        )
     })?;
     if let Some(mode) = set_mode {
         super::super::agent_execution::continuation::mode_chosen(host, chat_id, &handle, mode);
@@ -299,18 +303,24 @@ pub(super) fn begin_chat_command(
 
 /// How a command's failure reads to the window that gave it. `undelivered`
 /// says that a refusal is of everything sent under the command's key, which
-/// lets the window return the message to its composer.
+/// lets the window return the message to its composer. `message` says that
+/// the command gave one, whose unknown outcome is said in words the window
+/// knows: taken for a refusal, the message would be sent twice.
 pub(super) fn command_failure(
     rejection: chat::runtime::Rejection,
     undelivered: bool,
-    awaits_prompt_receipt: bool,
+    message: bool,
 ) -> ProtocolError {
     use chat::runtime::Rejection;
     match rejection {
         Rejection::Refused(reason) if undelivered => {
             error_with(ProtocolErrorCode::NotAdmitted, reason)
         }
-        Rejection::Unacknowledged(_) if awaits_prompt_receipt => {
+        Rejection::Unacknowledged(reason)
+            if message
+                && !chat::failure::DeliveryOutcome::parse(&reason)
+                    .is_some_and(|outcome| outcome.unknown) =>
+        {
             unavailable(chat::failure::delivery::LOST_DELIVERY_OUTCOME)
         }
         rejection => unavailable(String::from(rejection)),
@@ -801,12 +811,27 @@ pub(super) fn archive_completed_queue(
     archive.retain(original.clone(), current, execution, identity, &bytes)
 }
 
-pub(super) fn completed_queue_owner(
-    record: &Record,
-    source: &Session,
-    execution: Option<uuid::Uuid>,
-) -> bool {
-    record.stream().completed_queue_owner(source, execution)
+/// Saves what a provider ended holding before its exit is announced, so a
+/// daemon crash cannot lose it before a window has it. A refused write leaves
+/// it in memory, where closing the chat saves it again. A daemon shutting down
+/// ends its own providers, and hands on what they held as it always has.
+pub(super) fn save_ended_queue(
+    host: &SharedHost,
+    original: &Session,
+    current: Session,
+    execution: uuid::Uuid,
+    handle: &Handle,
+) {
+    if host.shutting_down() {
+        return;
+    }
+    if let Err(error) = archive_completed_queue(host, original, current, execution, handle) {
+        tracing::warn!(
+            error = %error.message,
+            chat = %original.id,
+            "queued messages of an ended agent are only in memory"
+        );
+    }
 }
 
 pub(super) fn completed_queue_source(
@@ -839,7 +864,7 @@ pub(super) fn commit_completed_queue(
     let identity = chat::exited_queue_fingerprint(queue_ids.iter().map(String::as_str));
     let archive = host.exited_queue_archive();
     let verified = if completed_queue_source(source, host.proof())?.is_none() {
-        host.chat_presentation().completed_queue_owner(source, None)
+        host.chat_presentation().ended_queue_owner(source, None)
     } else {
         None
     };
@@ -853,8 +878,9 @@ pub(super) fn commit_completed_queue(
     if let Some((instance, handle)) = resident {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.chats.get(&source.id).is_some_and(|record| {
-            completed_queue_owner(record, source, Some(instance))
-                && record.handle().same_attachment(&handle)
+            // Reading the handle takes the stream's lock again.
+            let owns = record.stream().ended_queue_owner(source, Some(instance));
+            owns && record.handle().same_attachment(&handle)
         }) {
             // Order the resident mark with removal. The durable receipt is
             // unlinked outside HostState and serialized with publication.
