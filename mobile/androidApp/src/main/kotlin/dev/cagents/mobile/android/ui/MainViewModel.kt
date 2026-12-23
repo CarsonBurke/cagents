@@ -371,6 +371,9 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     /** Short messages for a snackbar, such as why an action failed. */
     val messages = _messages.receiveAsFlow()
 
+    /** How many messages to its agents this phone keeps that weren't sent. */
+    suspend fun unsent(): Int = graph.drafts.count(settings.value.computer)
+
     fun trustHostKey(failure: ConnectFailure.UnknownHostKey) {
         val before = settings.value
         val twin = graph.settings.computers.value.twin(before, failure.keyType, failure.fingerprint)
