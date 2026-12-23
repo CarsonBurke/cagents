@@ -1887,6 +1887,11 @@ fn explicit_history_reads_a_saved_codex_conversation_without_its_app_server() {
 
     let host = host();
     let directory = crate::fixture_tempdir().unwrap();
+    let registry =
+        super::super::super::model::Registry::at(&directory.path().join("capacity-model.sqlite"))
+            .unwrap();
+    host.services()
+        .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
     let conversation = "12345678-1234-4234-8234-123456789abc";
     let saved = directory.path().join("codex/sessions/2026/12/10");
     std::fs::create_dir_all(&saved).unwrap();
