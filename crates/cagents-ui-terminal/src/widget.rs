@@ -39,9 +39,9 @@ use cosmic::{
 };
 
 use cagents::terminal::{
-    CellSnapshot, CursorShape, KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton,
-    MouseInput, PasteOrigin, RenderSnapshot, Rgb, RowSnapshot, ScrollSnapshot, SearchMatch,
-    TerminalKey, TerminalSendError, TerminalSize, Underline,
+    CellSnapshot, CursorShape, KeyAction, KeyInput, KeyModifiers, KeypadKey, ModifierKey,
+    MouseAction, MouseButton, MouseInput, PasteOrigin, RenderSnapshot, Rgb, RowSnapshot,
+    ScrollSnapshot, SearchMatch, TerminalKey, TerminalSendError, TerminalSize, Underline,
 };
 use cagents_terminal_client::TerminalSurface;
 
@@ -2867,7 +2867,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     shell.capture_event();
                     return;
                 }
-                let input = key_press(
+                let mut input = key_press(
                     key,
                     modified_key,
                     *physical_key,
@@ -2875,6 +2875,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     text.as_deref(),
                     *repeat,
                 );
+                // A repeat is of the key that was pressed, whatever a Shift or
+                // Num Lock pressed since makes of it.
+                if *repeat && let Some(press) = state.child_keys.held(*physical_key) {
+                    input.key = press.key;
+                    input.unshifted_codepoint = press.unshifted_codepoint;
+                }
                 if self.key_pastes_images
                     && holds_for_an_image(key, *physical_key, *modifiers, *repeat, snapshot.scroll)
                     && let Some(callback) = &self.on_clipboard_paste
@@ -2931,15 +2937,25 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             }
             Event::Keyboard(keyboard::Event::KeyReleased {
                 key,
+                modified_key,
                 physical_key,
                 modifiers,
                 ..
             }) if self.model_focused => {
                 state.modifiers = map_iced_modifiers(*modifiers);
-                // A release whose press never went to the child is still
-                // sent below: the worker drops it, and knows better than this
-                // state which presses it wrote.
-                state.child_keys.forget(*physical_key);
+                // The child is owed the release of what it was sent, whatever
+                // the chord or the pane has become since.
+                if let Some(sent) = state.child_keys.release_key(*physical_key, state.modifiers) {
+                    match sent {
+                        Ok(()) => shell.capture_event(),
+                        Err(error) => {
+                            self.publish_error(TerminalWidgetCommand::Input, error, shell);
+                        }
+                    }
+                    return;
+                }
+                // Any other is still sent below: the worker drops it, and knows
+                // better than this state which presses it wrote.
                 // Kept before any other early return, so a hold can't
                 // outlive its own release and swallow a later one.
                 if let Some(index) = state.image_keys.iter().position(|key| key == physical_key) {
@@ -2980,7 +2996,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 if !reaches_the_child(*modifiers) {
                     return;
                 }
-                let input = key_release(key, *physical_key, *modifiers);
+                let input = key_release(key, modified_key, *physical_key, *modifiers);
                 match self.handle.key(input) {
                     Ok(()) => shell.capture_event(),
                     Err(error) => self.publish_error(TerminalWidgetCommand::Input, error, shell),
@@ -4050,7 +4066,7 @@ fn key_press(
         } else {
             KeyAction::Press
         },
-        key: map_iced_key(key, physical_key),
+        key: map_iced_key(key, modified_key, physical_key),
         modifiers: map_iced_modifiers(modifiers),
         text: key_text(text, modified_key),
         unshifted_codepoint: character_from_key(key),
@@ -4060,12 +4076,13 @@ fn key_press(
 /// The release iced reported, naming the key its press named.
 fn key_release(
     key: &keyboard::Key,
+    modified_key: &keyboard::Key,
     physical_key: keyboard::key::Physical,
     modifiers: keyboard::Modifiers,
 ) -> KeyInput {
     KeyInput {
         action: KeyAction::Release,
-        key: map_iced_key(key, physical_key),
+        key: map_iced_key(key, modified_key, physical_key),
         modifiers: map_iced_modifiers(modifiers),
         text: None,
         unshifted_codepoint: character_from_key(key),
@@ -4118,7 +4135,20 @@ fn character_from_key(key: &keyboard::Key) -> Option<char> {
 /// carries the layout's own text and unshifted character, so a child reading
 /// the kitty protocol sees `с`, and `c` as its base-layout key when it asks for
 /// alternates.
-fn map_iced_key(key: &keyboard::Key, physical_key: keyboard::key::Physical) -> TerminalKey {
+///
+/// `key` is what the key types with no modifier at all, Num Lock included, so
+/// what a keypad key does now is in `modified_key`.
+fn map_iced_key(
+    key: &keyboard::Key,
+    modified_key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+) -> TerminalKey {
+    if let Some(keypad) = keypad_key(modified_key, physical_key) {
+        return TerminalKey::Keypad(keypad);
+    }
+    if let Some(modifier) = modifier_key(key, physical_key) {
+        return TerminalKey::Modifier(modifier);
+    }
     match key.as_ref() {
         keyboard::Key::Character(text) => key
             .to_latin(physical_key)
@@ -4169,6 +4199,104 @@ fn map_iced_key(key: &keyboard::Key, physical_key: keyboard::key::Physical) -> T
         },
         keyboard::Key::Unidentified => TerminalKey::Unidentified,
     }
+}
+
+/// The keypad key at this place on the keyboard, if it is one. A key the layout
+/// gives another use, as some do the whole keypad, is left to what it types.
+fn keypad_key(
+    modified_key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+) -> Option<KeypadKey> {
+    use keyboard::key::{Code, Named};
+
+    let keyboard::key::Physical::Code(code) = physical_key else {
+        return None;
+    };
+    if !matches!(
+        code,
+        Code::Numpad0
+            | Code::Numpad1
+            | Code::Numpad2
+            | Code::Numpad3
+            | Code::Numpad4
+            | Code::Numpad5
+            | Code::Numpad6
+            | Code::Numpad7
+            | Code::Numpad8
+            | Code::Numpad9
+            | Code::NumpadAdd
+            | Code::NumpadComma
+            | Code::NumpadDecimal
+            | Code::NumpadDivide
+            | Code::NumpadEnter
+            | Code::NumpadEqual
+            | Code::NumpadMultiply
+            | Code::NumpadStar
+            | Code::NumpadSubtract
+    ) {
+        return None;
+    }
+    Some(match modified_key.as_ref() {
+        keyboard::Key::Character(text) => {
+            let mut characters = text.chars();
+            let character = characters.next().filter(|_| characters.next().is_none())?;
+            match character {
+                '0'..='9' => KeypadKey::Digit(character as u8 - b'0'),
+                '.' => KeypadKey::Decimal,
+                ',' => KeypadKey::Separator,
+                '/' => KeypadKey::Divide,
+                '*' => KeypadKey::Multiply,
+                '-' => KeypadKey::Subtract,
+                '+' => KeypadKey::Add,
+                '=' => KeypadKey::Equal,
+                _ => return None,
+            }
+        }
+        keyboard::Key::Named(named) => match named {
+            Named::Enter => KeypadKey::Enter,
+            Named::Insert => KeypadKey::Insert,
+            Named::Delete => KeypadKey::Delete,
+            Named::Home => KeypadKey::Home,
+            Named::End => KeypadKey::End,
+            Named::PageUp => KeypadKey::PageUp,
+            Named::PageDown => KeypadKey::PageDown,
+            Named::ArrowUp => KeypadKey::ArrowUp,
+            Named::ArrowDown => KeypadKey::ArrowDown,
+            Named::ArrowLeft => KeypadKey::ArrowLeft,
+            Named::ArrowRight => KeypadKey::ArrowRight,
+            _ => return None,
+        },
+        // No toolkit name exists for what the middle key does without Num Lock.
+        keyboard::Key::Unidentified => (code == Code::Numpad5).then_some(KeypadKey::Begin)?,
+    })
+}
+
+/// The modifier a key is. The layout decides which modifier, as when it makes
+/// Caps Lock a Control, and the key's place which of the pair.
+fn modifier_key(key: &keyboard::Key, physical_key: keyboard::key::Physical) -> Option<ModifierKey> {
+    use keyboard::key::{Code, Named, Physical};
+
+    let keyboard::Key::Named(named) = key else {
+        return None;
+    };
+    let right = matches!(
+        physical_key,
+        Physical::Code(Code::ShiftRight | Code::ControlRight | Code::AltRight | Code::SuperRight)
+    );
+    Some(match (named, right) {
+        (Named::Shift, false) => ModifierKey::ShiftLeft,
+        (Named::Shift, true) => ModifierKey::ShiftRight,
+        (Named::Control, false) => ModifierKey::ControlLeft,
+        (Named::Control, true) => ModifierKey::ControlRight,
+        (Named::Alt, false) => ModifierKey::AltLeft,
+        (Named::Alt, true) => ModifierKey::AltRight,
+        (Named::Super | Named::Meta, false) => ModifierKey::SuperLeft,
+        (Named::Super | Named::Meta, true) => ModifierKey::SuperRight,
+        (Named::CapsLock, _) => ModifierKey::CapsLock,
+        (Named::NumLock, _) => ModifierKey::NumLock,
+        (Named::ScrollLock, _) => ModifierKey::ScrollLock,
+        _ => return None,
+    })
 }
 
 /// What a US layout's punctuation key types unshifted, the part of the
@@ -4381,7 +4509,11 @@ fn opens_links(modifiers: &KeyModifiers) -> bool {
 /// Whether a key press types or does something in the program, as opposed to a
 /// modifier or a media key, which leaves the view where the reader put it.
 fn produces_input(input: &KeyInput) -> bool {
-    input.key != TerminalKey::Unidentified || input.text.is_some()
+    input.text.is_some()
+        || !matches!(
+            input.key,
+            TerminalKey::Unidentified | TerminalKey::Modifier(_)
+        )
 }
 
 /// Whether a key event with these modifiers goes to the program in the
