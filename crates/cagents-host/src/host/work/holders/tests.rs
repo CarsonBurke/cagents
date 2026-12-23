@@ -658,6 +658,28 @@ fn a_restarted_daemon_reads_on_from_where_the_last_one_stopped() {
     );
 }
 
+/// The daemon stopped before it read an agent's last push, and the agent is
+/// in no session when the next one starts.
+#[test]
+fn what_an_agent_did_last_is_read_though_no_session_is_in_its_conversation() {
+    let mut daemon = Daemon::new();
+    let session = daemon.open(Provider::Claude, FIRST);
+    append(&daemon.claude(FIRST), &pushed(1));
+    daemon.turn(session);
+    append(&daemon.claude(FIRST), &pushed(9));
+    daemon.close(session);
+    daemon.restart();
+    daemon.settle();
+    let holder = daemon.holder();
+    assert_eq!((holder.session, holder.last_at_unix_ms), (session, at(9)));
+
+    // All of it was read, so the next one has nothing to do.
+    daemon.restart();
+    let host = daemon.host.clone();
+    daemon.observer.start(&daemon.work, &host).unwrap();
+    assert!(daemon.observer.backlog.is_empty());
+}
+
 #[test]
 fn a_transcript_that_shrank_or_was_replaced_is_read_again() {
     let mut daemon = Daemon::new();
@@ -815,6 +837,30 @@ fn a_branch_used_again_belongs_to_who_works_on_it_now() {
     append(&daemon.claude(SECOND), &pushed(11));
     daemon.turn(now);
     assert_eq!(daemon.makers(), [now]);
+}
+
+/// GitHub can't always reopen a pull request, so another is opened from the
+/// branch, with the commits it has.
+#[test]
+fn a_pull_request_opened_again_belongs_to_who_pushed_its_branch() {
+    let mut daemon = Daemon::new();
+    list(
+        &daemon.work,
+        &daemon.repository(),
+        vec![
+            unmerged(7, "me", "fix/login"),
+            pull_request(
+                3,
+                "me",
+                "fix/login",
+                json!({"state": "CLOSED", "closedAt": stamp(10)}),
+            ),
+        ],
+    );
+    let session = daemon.open(Provider::Claude, FIRST);
+    append(&daemon.claude(FIRST), &pushed(9));
+    daemon.turn(session);
+    assert_eq!(daemon.holder().session, session);
 }
 
 #[test]

@@ -305,8 +305,8 @@ impl Card {
 pub(super) struct Names {
     pull_request: Vec<String>,
     branch: Vec<String>,
-    /// What was done to the branch before this went into an earlier pull
-    /// request,
+    /// What was done to the branch before this was merged with an earlier
+    /// pull request,
     since_unix_ms: u64,
     /// and after this, into none or a later one.
     until_unix_ms: Option<u64>,
@@ -368,6 +368,8 @@ impl Names {
             ),
             None => {}
         }
+        // One that closed without being merged left its commits on the branch,
+        // for the next pull request from it.
         names.since_unix_ms = number
             .into_iter()
             .flat_map(|number| {
@@ -378,6 +380,7 @@ impl Names {
             .filter(|earlier| {
                 earlier.head_ref_name == branch && earlier.head_repository_key().as_ref() == head
             })
+            .filter(|earlier| earlier.merged_at.is_some())
             .filter_map(conversations::finished_at)
             .max()
             .unwrap_or_default();
