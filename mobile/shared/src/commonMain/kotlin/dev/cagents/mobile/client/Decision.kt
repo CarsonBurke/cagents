@@ -224,9 +224,13 @@ class Decision(val request: PendingRequest, directory: String? = null) {
      */
     val primary: Choice? = when {
         asked != null -> request.actions.firstOrNull { it.id == (asked.allows ?: asked.main) }
-        kind == DecisionKind.Plan -> request.actions.firstOrNull { it.id.startsWith(PLAN_APPROVAL) }
+        // An older computer lists first the mode from before the plan. Where that never asks, no approval leads.
+        kind == DecisionKind.Plan -> request.actions.firstOrNull { it.id.startsWith(PLAN_APPROVAL) }?.takeUnless { it.id == NEVER_ASKS }
         else -> request.actions.firstOrNull { it.stake == Stake.Once }
     }
+
+    /** Going back to never asking, where only the action's name tells what it does: it comes last. */
+    private val loosest: Choice? = request.actions.firstOrNull { kind == DecisionKind.Plan && asked == null && it.id == NEVER_ASKS }
 
     /**
      * Whether [primary] may be drawn as the answer to give: for an approval,
@@ -235,7 +239,7 @@ class Decision(val request: PendingRequest, directory: String? = null) {
      */
     val recommendsPrimary: Boolean =
         primary != null && unshown.isEmpty() &&
-            if (asked != null) primary.id == asked.main else kind != DecisionKind.Approval && primary.id != NEVER_ASKS
+            if (asked != null) primary.id == asked.main else kind != DecisionKind.Approval
 
     /** Whether the request has to be read to its end before allowing it is recommended. */
     val readFirst: Boolean get() = kind == DecisionKind.Approval || kind == DecisionKind.Plan
@@ -258,9 +262,10 @@ class Decision(val request: PendingRequest, directory: String? = null) {
     /**
      * The answers after [primary], in the order they are given: the plain
      * refusal beside it, where the computer says which that is, then what
-     * covers more, then any other way to refuse.
+     * covers more, then any other way to refuse, and [loosest] after them all.
      */
-    val others: List<Choice> = listOfNotNull(refuses) + alternatives + (refusals - setOfNotNull(refuses))
+    val others: List<Choice> =
+        listOfNotNull(refuses) + (alternatives - setOfNotNull(loosest)) + (refusals - setOfNotNull(refuses)) + listOfNotNull(loosest)
 
     /**
      * The answers whose descriptions say more than their labels, such as what

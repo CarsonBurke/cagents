@@ -443,7 +443,10 @@ class DecisionTest {
         assertFalse(decision.recommendsPrimary)
         assertEquals(listOf("deny", "approve:bypassPermissions", "approve:acceptEdits"), decision.others.map { it.id })
         assertTrue(decision.proseIsMarkdown)
-        assertFalse(Decision(plan.copy(parts = null)).recommendsPrimary, "an older computer lists it first")
+        val older = Decision(plan.copy(parts = null))
+        assertNull(older.primary, "an older computer lists it first")
+        assertFalse(older.recommendsPrimary)
+        assertEquals(listOf("approve:acceptEdits", "deny", "approve:bypassPermissions"), older.others.map { it.id })
         assertTrue(Decision(plan.copy(parts = RequestParts(allows = "approve:acceptEdits", main = "approve:acceptEdits", refuses = "deny"))).recommendsPrimary)
     }
 }

@@ -24,10 +24,11 @@ internal sealed interface MarkdownBlock {
 
     /**
      * [depth] is how many list items it sits within, which indents it under
-     * their text; [language] is the first word of its fence's info string.
+     * their text; [language] is the first word of its fence's info string,
+     * and [cut] whether that string goes on, which is left out.
      */
-    data class Code(private val content: BlockText, val depth: Int = 0, val language: String = "") : MarkdownBlock {
-        constructor(text: String, depth: Int = 0, language: String = "") : this(BlockText(text), depth, language)
+    data class Code(private val content: BlockText, val depth: Int = 0, val language: String = "", val cut: Boolean = false) : MarkdownBlock {
+        constructor(text: String, depth: Int = 0, language: String = "", cut: Boolean = false) : this(BlockText(text), depth, language, cut)
         val text by lazy(LazyThreadSafetyMode.NONE) { content.toString() }
     }
 
@@ -109,7 +110,8 @@ private fun MarkdownBlock.drawsAll(): Boolean = when (this) {
     is MarkdownBlock.ListItem -> inlineDrawsAll(text)
     is MarkdownBlock.Quote -> blocks.all { it.drawsAll() }
     is MarkdownBlock.Table -> !cut && header.size <= WHOLE_TABLE_COLUMNS && (header + rows.flatten()).all { inlineDrawsAll(it) }
-    is MarkdownBlock.Code, MarkdownBlock.Rule -> true
+    is MarkdownBlock.Code -> !cut
+    MarkdownBlock.Rule -> true
 }
 
 /** Whether [inlineRuns] says all of [text] with its stars kept: where a link leads can't be seen on a phone. */
@@ -152,6 +154,7 @@ private sealed interface Leaf {
         val text: BlockText = BlockText.Empty,
         val breaks: Int = 0,
         val language: String = "",
+        val cut: Boolean = false,
     ) : Leaf
     data class Quote(val depth: Int, val reader: BlockReader) : Leaf
 
@@ -266,8 +269,9 @@ private class BlockReader private constructor(
         }
         fenceOf(trimmed)?.let { (fence, length) ->
             close(out)
-            val language = trimmed.substring(length).trim().substringBefore(' ').substringBefore('{').substringBefore(',').trim()
-            leaf = Leaf.Code(keepLevelsFor(indent), fence, length, indent, language = language)
+            val info = trimmed.substring(length).trim()
+            val language = info.substringBefore(' ').substringBefore('{').substringBefore(',').trim()
+            leaf = Leaf.Code(keepLevelsFor(indent), fence, length, indent, language = language, cut = language != info)
             return
         }
         if (isHeading(trimmed)) {
@@ -351,7 +355,7 @@ private class BlockReader private constructor(
             Leaf.None -> Unit
             Leaf.Paragraph -> if (prose.visible.length > 0) out += MarkdownBlock.Paragraph(prose.visible)
             is Leaf.Item -> out += MarkdownBlock.ListItem(open.depth, open.marker, prose.visible)
-            is Leaf.Code -> out += MarkdownBlock.Code(open.text, open.depth, open.language)
+            is Leaf.Code -> out += MarkdownBlock.Code(open.text, open.depth, open.language, open.cut)
             is Leaf.Quote -> {
                 val tail = quoteTail
                 val blocks = open.reader.ending(tail?.text, unfinished, tail?.lazy == true)

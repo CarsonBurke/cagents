@@ -52,6 +52,9 @@ class MarkdownTest {
             "Run **`rm` [notes](/)**",
             "| a |\n| --- |\n| b | * |\n",
             "```sh /\nls\n```",
+            "```rm *\nls\n```",
+            "> ```rm *\n> ls\n> ```",
+            "```sh{*}\nls\n```",
             "| a | b | c | d | e |\n| - | - | - | - | - |\n| 1 | 2 | 3 | 4 | 5 |\n",
         )) {
             assertNull(wholeMarkdown(plan), plan)
@@ -82,7 +85,7 @@ class MarkdownTest {
     @Test
     fun aFenceKeepsItsLanguageForTheBlocksHeading() {
         assertEquals(
-            listOf(Code("x", language = "rust"), Code("y"), Code("z", language = "js")),
+            listOf(Code("x", language = "rust"), Code("y"), Code("z", language = "js", cut = true)),
             markdownBlocks("```rust\nx\n```\n\n```\ny\n```\n\n~~~ js {.numberLines}\nz\n~~~", finished = true),
         )
     }
