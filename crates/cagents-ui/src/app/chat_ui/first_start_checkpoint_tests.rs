@@ -246,7 +246,7 @@ fn a_device_first_send_waits_for_the_current_permission_answer() {
             draft
                 .composer_note()
                 .unwrap()
-                .contains("couldn't confirm a fallback")
+                .contains("Choose this chat's permissions")
         );
         assert_eq!(draft.chosen_permission_mode(), None);
         assert_eq!(draft.session, source);

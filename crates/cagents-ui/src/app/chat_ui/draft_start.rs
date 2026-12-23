@@ -622,6 +622,13 @@ impl Cagents {
         let mut verify_local = None;
         let mut expected_permission = None;
         if let Some(remembered) = recipe.environment.remove(REMEMBERED_DRAFT_PERMISSION) {
+            if must_choose_draft_permission(provider, &remembered) {
+                return self.decline_send(
+                    target,
+                    SendRefusal::PermissionModeChanged,
+                    CHOOSE_PERMISSION_MODE,
+                );
+            }
             if backend.is_some() {
                 let preview = &runtime.draft_permission;
                 if preview.checking_start.is_some() {
@@ -644,7 +651,7 @@ impl Cagents {
                     return self.decline_send(
                         target,
                         SendRefusal::DevicePermissionUnconfirmed,
-                        "Choose a permission mode before sending. The device couldn't confirm a fallback for this draft.",
+                        CHOOSE_PERMISSION_MODE,
                     );
                 }
                 clear_draft_permission_override(recipe, provider);
@@ -664,19 +671,15 @@ impl Cagents {
                         );
                     }
                     verify_route = Some((shown, account));
-                } else if allowed {
-                    if preview.mode.as_deref() != Some(remembered.as_str()) {
-                        return self.decline_send(target, SendRefusal::PermissionModeChanged, "The device's permission answer changed. Review the mode and send again.");
-                    }
-                    set_draft_permission_mode(recipe, provider, &remembered);
-                } else if provider == Provider::Claude
+                } else if (allowed || provider == Provider::Claude)
                     && let Some(mode) = preview.mode.as_deref()
                     && draft_permission_modes(provider)
                         .iter()
                         .any(|offered| offered == mode)
                 {
-                    // The print transport does not adopt every interactive
-                    // default. Pass the device's displayed choice explicitly.
+                    // The mode the device resolved, which can be stricter than
+                    // the one chosen. An older device answers with Claude's own
+                    // default, which the print transport doesn't always adopt.
                     set_draft_permission_mode(recipe, provider, mode);
                 }
                 expected_permission.clone_from(&preview.mode);
@@ -985,9 +988,7 @@ impl Cagents {
         };
         let provider = checkpoint.candidate.launch.provider;
         let effective = resolution.mode.as_deref();
-        if !draft_permission_preserves_authority(provider, Some(&shown), effective)
-            || (resolution.apply_remembered && effective != Some(shown.as_str()))
-        {
+        if !draft_permission_preserves_authority(provider, Some(&shown), effective) {
             return self.decline_send(target, SendRefusal::PermissionModeChanged, "The available account couldn't keep this draft's permission mode. Your message wasn't sent.");
         }
         if let Some(mode) = effective
@@ -1026,7 +1027,6 @@ impl Cagents {
             .unwrap_or(LocalDraftPermissionResolution {
                 mode: None,
                 apply_remembered: false,
-                claude_configured_default: None,
             });
             action(Action::LocalDraftStartPermissionChecked(
                 Box::new(LocalDraftStartPermission {
@@ -1116,9 +1116,7 @@ impl Cagents {
         let provider = checkpoint.candidate.launch.provider;
         let effective = resolution.mode.as_deref();
         if let Some(shown_mode) = shown.as_deref() {
-            if !draft_permission_preserves_authority(provider, Some(shown_mode), effective)
-                || (resolution.apply_remembered && effective != Some(shown_mode))
-            {
+            if !draft_permission_preserves_authority(provider, Some(shown_mode), effective) {
                 let note = if account.is_some() {
                     "The available account couldn't keep this draft's permission mode. Your message wasn’t sent."
                 } else {
@@ -1139,7 +1137,11 @@ impl Cagents {
             return self.decline_send(
                 target,
                 SendRefusal::PermissionModeChanged,
-                "The account's permission policy changed. Choose a permission mode, then send again.",
+                if resolution.mode.is_none() {
+                    CHOOSE_PERMISSION_MODE
+                } else {
+                    "The account's permission policy changed. Choose a permission mode, then send again."
+                },
             );
         }
         if resolution.apply_remembered
@@ -1150,12 +1152,9 @@ impl Cagents {
         {
             set_draft_permission_mode(&mut checkpoint.candidate.launch.recipe, provider, mode);
         } else {
+            // A mode read from the provider's configuration that a draft
+            // doesn't offer, which that configuration keeps.
             clear_draft_permission_override(&mut checkpoint.candidate.launch.recipe, provider);
-            if provider == Provider::Claude
-                && let Some(mode) = resolution.claude_configured_default.as_deref()
-            {
-                chat::apply_claude_permission_mode(&mut checkpoint.candidate.launch.recipe, mode);
-            }
         }
         if checkpoint.automatic_account
             && matches!(provider, Provider::Claude | Provider::Codex)

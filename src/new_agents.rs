@@ -549,6 +549,8 @@ impl Defaults {
             .choice(provider)
             .and_then(|choice| choice.permission_mode.as_deref())
             .filter(|mode| *mode != permission_mode::PLAN)
+            // A provider without modes to choose from has none to be held to.
+            .filter(|_| !permission_mode::draft_modes(provider).is_empty())
         else {
             return Permission {
                 mode: None,

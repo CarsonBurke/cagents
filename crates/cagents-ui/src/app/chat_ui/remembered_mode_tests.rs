@@ -214,22 +214,54 @@ fn plan_mode_and_leaving_it_are_not_remembered() {
 }
 
 #[test]
-fn a_remembered_mode_the_provider_does_not_offer_leaves_its_default() {
+fn a_mode_nothing_offered_is_as_strict_as_waits_for_the_person_to_choose() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
+    let storage = tempfile::tempdir().unwrap();
+    let (writer, _) = crate::session::SessionRuntime::open(
+        storage.path().join("state.sqlite3"),
+        crate::model::BootId::new("choose-permissions"),
+    )
+    .unwrap();
+    app.session = Some(writer);
     let untouched = draft_chat_for_provider(&mut app, Provider::Claude);
-    let default = chat_runtime(&app, untouched).session.launch.recipe.clone();
-    let default_mode = draft_mode(&app, untouched);
 
-    for retired in ["retiredMode", "yolo", ""] {
+    for retired in ["retiredMode", "yolo"] {
         app.settings
             .chat_permission_modes
             .insert(Provider::Claude.executable().into(), retired.into());
         let card = draft_chat_for_provider(&mut app, Provider::Claude);
-        let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.session.launch.recipe, default, "{retired:?}");
-        assert_eq!(draft_mode(&app, card), default_mode, "{retired:?}");
-        assert!(runtime.error.is_none());
+        // The provider's own default could allow more than was chosen.
+        assert_eq!(chat_runtime(&app, card).chosen_permission_mode(), None);
+        let target = chat_runtime(&app, card).target;
+        super::tests::assert_send_refusal(
+            target,
+            SendRefusal::PermissionModeChanged,
+            "Hello",
+            || {
+                app.chat_runtime_mut(target)
+                    .unwrap()
+                    .replace_draft(text_editor::Content::with_text("Hello"));
+                drop(app.start_chat_draft_on(target, None, None));
+            },
+        );
+        assert_eq!(
+            chat_runtime(&app, card).composer_note(),
+            Some(CHOOSE_PERMISSION_MODE)
+        );
+        choose_mode(&mut app, card, "manual");
+        assert_eq!(draft_mode(&app, card), both("manual"), "{retired:?}");
+        app.settings
+            .chat_permission_modes
+            .remove(Provider::Claude.executable());
     }
+
+    // An older name for a mode it offers is that mode.
+    app.settings
+        .chat_permission_modes
+        .insert(Provider::Claude.executable().into(), "default".into());
+    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    settle_draft_permission(&mut app, card);
+    assert_eq!(draft_mode(&app, card), both("manual"));
 
     // A provider without permission modes starts as it always does.
     app.settings
@@ -243,7 +275,7 @@ fn a_remembered_mode_the_provider_does_not_offer_leaves_its_default() {
 }
 
 #[test]
-fn a_blocked_remembered_mode_leaves_the_selected_accounts_default() {
+fn a_blocked_mode_gives_way_to_the_nearest_stricter_one() {
     use crate::account::{AccountHome, registry::Registry};
     use std::fs;
 
@@ -254,7 +286,7 @@ fn a_blocked_remembered_mode_leaves_the_selected_accounts_default() {
     let settings = path.join("settings.json");
     fs::write(
         &settings,
-        r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
+        r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"},"disableAutoMode":"disable"}"#,
     )
     .unwrap();
     let mut registry = Registry::default();
@@ -311,7 +343,7 @@ fn moving_a_claude_draft_rechecks_only_its_inherited_mode() {
     let available = account("available", "{}");
     let restricted = account(
         "restricted",
-        r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
+        r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"},"disableAutoMode":"disable"}"#,
     );
     registry.set_default(&available);
     app.account_ui.set_registry(registry);
@@ -617,7 +649,7 @@ async fn draft_permission_reads_stay_off_ui_thread_and_enforce_policy_on_send() 
     // the launch to the account's allowed fallback (`acceptEdits`).
     fs::write(
         &settings,
-        r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
+        r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"},"disableAutoMode":"disable"}"#,
     )
     .unwrap();
     app.chat_runtime_mut(target)
@@ -971,7 +1003,7 @@ async fn draft_permission_resolved_is_frozen_during_local_start_check_and_fallba
     // DraftPermissionResolved cannot overwrite the fallback.
     fs::write(
         &settings,
-        r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
+        r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"},"disableAutoMode":"disable"}"#,
     )
     .unwrap();
     let _opened2 = app.new_native_chat(provider, Some(root.clone()));
@@ -1017,7 +1049,7 @@ async fn draft_permission_resolved_is_frozen_during_local_start_check_and_fallba
 }
 
 #[tokio::test]
-async fn non_routed_send_preserves_project_claude_settings_when_remembered_mode_is_forbidden() {
+async fn a_forbidden_mode_s_stricter_stand_in_starts_whatever_the_project_sets() {
     use crate::account::{AccountHome, registry::Registry};
     use iced::futures::StreamExt;
     use std::fs;
@@ -1044,7 +1076,7 @@ async fn non_routed_send_preserves_project_claude_settings_when_remembered_mode_
     let settings = home.join("settings.json");
     fs::write(
         &settings,
-        r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+        r#"{"permissions":{"disableBypassPermissionsMode":"disable"},"disableAutoMode":"disable"}"#,
     )
     .unwrap();
     fs::write(
@@ -1089,14 +1121,14 @@ async fn non_routed_send_preserves_project_claude_settings_when_remembered_mode_
     }
     assert_eq!(
         chat_runtime(&app, card).chosen_permission_mode(),
-        Some("manual")
+        Some("acceptEdits")
     );
 
-    // Non-routed Send must leave --permission-mode unset so Claude honors
-    // project/.claude/settings.json ("plan") instead of pinning "default".
+    // What the composer shows is what runs, as it is for the mode the person
+    // chose where policy allows it.
     app.chat_runtime_mut(target)
         .unwrap()
-        .replace_draft(text_editor::Content::with_text("Honor project settings"));
+        .replace_draft(text_editor::Content::with_text("Start as shown"));
     let send_task = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
     for message in collect_messages(send_task).await {
         if matches!(
@@ -1110,25 +1142,15 @@ async fn non_routed_send_preserves_project_claude_settings_when_remembered_mode_
         .chat_ui
         .draft_checkpoints
         .get(&card)
-        .expect("project-configured fallback sends cleanly");
+        .expect("the stand-in sends cleanly");
     assert_eq!(
         recipe_permission_mode(&checkpoint.candidate.launch.recipe, provider),
-        PermissionPreview::ReadConfig,
-        "must not pass --permission-mode default over .claude/settings.json"
-    );
-    assert!(
-        !checkpoint
-            .candidate
-            .launch
-            .recipe
-            .arguments
-            .iter()
-            .any(|arg| arg == "--permission-mode" || arg.starts_with("--permission-mode="))
+        PermissionPreview::Known(Some("acceptEdits".into())),
     );
 
     // If policy later relaxes to allow bypassPermissions while another open
-    // draft still shows "manual", non-routed Send must decline instead of
-    // silently escalating from "manual" to "bypassPermissions".
+    // draft still shows "acceptEdits", non-routed Send must decline instead of
+    // silently escalating from "acceptEdits" to "bypassPermissions".
     let opened2 = app.new_native_chat(provider, Some(project));
     let card2 = app.workspace.focused().unwrap();
     let target2 = chat_runtime(&app, card2).target;
@@ -1142,7 +1164,7 @@ async fn non_routed_send_preserves_project_claude_settings_when_remembered_mode_
     }
     assert_eq!(
         chat_runtime(&app, card2).chosen_permission_mode(),
-        Some("manual")
+        Some("acceptEdits")
     );
     fs::write(&settings, r#"{}"#).unwrap();
     app.chat_runtime_mut(target2)

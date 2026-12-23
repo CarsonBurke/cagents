@@ -2535,11 +2535,19 @@ impl Cagents {
         let provider = runtime.session.launch.provider;
         let recipe = &runtime.session.launch.recipe;
         let device = crate::device::is_remote();
-        let inherited = matches!(provider, Provider::Claude | Provider::Codex)
-            .then(|| recipe.environment.get(REMEMBERED_DRAFT_PERMISSION))
-            .flatten()
+        let inherited = recipe
+            .environment
+            .get(REMEMBERED_DRAFT_PERMISSION)
             .cloned();
         let preview = &mut runtime.draft_permission;
+        if inherited
+            .as_deref()
+            .is_some_and(|mode| must_choose_draft_permission(provider, mode))
+        {
+            Arc::make_mut(&mut runtime.snapshot).permission_mode = None;
+            preview.select(provider, recipe, None);
+            return Task::none();
+        }
         let same_recipe = preview.matches(provider, recipe);
         if same_recipe && (!refresh || preview.pending.is_some()) {
             // A model choice can replace the draft snapshot without changing its recipe.
@@ -2828,12 +2836,11 @@ impl Cagents {
         if (provider == Provider::Antigravity
             || previous.launch.provider == Provider::Antigravity
             || runtime.inherits_remembered_draft_permission()
-            || (matches!(previous.launch.provider, Provider::Claude | Provider::Codex)
-                && previous
-                    .launch
-                    .recipe
-                    .environment
-                    .contains_key(REMEMBERED_DRAFT_PERMISSION)))
+            || previous
+                .launch
+                .recipe
+                .environment
+                .contains_key(REMEMBERED_DRAFT_PERMISSION))
             && previous.launch.recipe != session.launch.recipe
         {
             runtime.cancel_deferred_send();

@@ -2845,10 +2845,6 @@ impl Runtime {
 
     pub(in crate::app) fn inherits_remembered_draft_permission(&self) -> bool {
         self.is_draft()
-            && matches!(
-                self.session.launch.provider,
-                Provider::Claude | Provider::Codex
-            )
             && self
                 .session
                 .launch

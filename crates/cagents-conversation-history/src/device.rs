@@ -115,20 +115,13 @@ pub fn execute<Admitted>(
             )
         }
         Request::DraftPermission { launch, remembered } => {
-            use crate::chat::draft_permission::{draft, forbids_mode, verified_draft_mode};
+            use crate::chat::draft_permission::{chosen_or_stricter, draft};
             match remembered {
                 Some(mode) => {
-                    let apply_remembered = !forbids_mode(&launch.recipe, launch.provider, &mode);
-                    let mode = if apply_remembered {
-                        Some(mode)
-                    } else {
-                        verified_draft_mode(&launch.recipe, launch.provider).filter(|fallback| {
-                            !forbids_mode(&launch.recipe, launch.provider, fallback)
-                        })
-                    };
+                    let mode = chosen_or_stricter(&launch.recipe, launch.provider, &mode);
                     Reply::DraftPermissionResolved(wire::DraftPermissionResolution {
+                        apply_remembered: mode.is_some(),
                         mode,
-                        apply_remembered,
                     })
                 }
                 None => Reply::DraftPermission(draft(&launch.recipe, launch.provider)),

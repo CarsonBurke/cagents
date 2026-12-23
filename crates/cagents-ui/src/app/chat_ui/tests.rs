@@ -7711,14 +7711,14 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
             let allowed = linked("allowed", "{}");
             let restricted = linked(
                 "restricted",
-                r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
+                r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"},"disableAutoMode":"disable"}"#,
             );
             let (initial, alternate) = match mode {
                 "acceptEdits" => (restricted, allowed),
                 "manual" => (
                     linked(
                         "manual",
-                        r#"{"permissions":{"defaultMode":"default","disableBypassPermissionsMode":"disable"}}"#,
+                        r#"{"permissions":{"defaultMode":"default","disableBypassPermissionsMode":"disable"},"disableAutoMode":"disable"}"#,
                     ),
                     restricted,
                 ),
@@ -7733,8 +7733,12 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
                 account::UsageStatus::NeedsLogin,
             );
             observe_usage(&mut app, &initial.id(), account::UsageStatus::Ok);
-            app.settings
-                .set_chat_permission_mode(provider, "bypassPermissions");
+            // Where policy forbids skipping approvals, the nearest stricter
+            // mode stands in for it.
+            app.settings.set_chat_permission_mode(
+                provider,
+                if mode == "manual" { mode } else { "bypassPermissions" },
+            );
             (initial.id(), alternate.id())
         } else {
             (

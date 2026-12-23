@@ -887,9 +887,9 @@ pub struct LocalDraftStartPermission {
 
 #[derive(Clone, Debug)]
 pub struct LocalDraftPermissionResolution {
+    /// What the draft starts in, `None` where the person has to choose.
     mode: Option<String>,
     apply_remembered: bool,
-    claude_configured_default: Option<String>,
 }
 
 struct HeldChatTransition {
