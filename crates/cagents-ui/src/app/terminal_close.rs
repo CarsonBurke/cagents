@@ -2528,14 +2528,15 @@ fn revalidate_and_close(
                 crate::workspace_model::views::TerminalRemovalBasis::Absent { .. }
             ) {
                 return Ok(
-                    match super::daemon_recovery::prove_not_hosted_for(
+                    match super::daemon_recovery::prove_gone_or_end_held_agent(
                         endpoint,
                         source,
                         &intent.leave,
                         authority,
+                        allow_active,
                     ) {
                         Ok(basis) => CloseOutcome::NotHostedWithBasis(basis),
-                        Err(kept) => CloseOutcome::Kept(kept),
+                        Err(kept) => kept_or_active(kept, allow_active),
                     },
                 );
             }
@@ -2600,15 +2601,30 @@ fn revalidate_and_close(
             _ => close_hosted_terminal(endpoint, intent.terminal, &intent.proof, allow_active),
         },
         |source, leave| {
-            basis = Some(super::daemon_recovery::prove_not_hosted_for(
-                endpoint, source, leave, authority,
+            basis = Some(super::daemon_recovery::prove_gone_or_end_held_agent(
+                endpoint,
+                source,
+                leave,
+                authority,
+                allow_active,
             )?);
             Ok(())
         },
     );
     match (outcome, basis) {
         (CloseOutcome::NotHosted, Some(basis)) => CloseOutcome::NotHostedWithBasis(basis),
+        (CloseOutcome::Kept(kept), _) => kept_or_active(kept, allow_active),
         (outcome, _) => outcome,
+    }
+}
+
+/// A pane kept for its own agent, which runs on without its console, asks as
+/// any working agent's does before it ends the agent.
+fn kept_or_active(kept: KeptPane, allow_active: bool) -> CloseOutcome {
+    if !allow_active && crate::close_proof::kept_for_held_agent(&kept) {
+        CloseOutcome::Active
+    } else {
+        CloseOutcome::Kept(kept)
     }
 }
 
@@ -2645,9 +2661,17 @@ fn release_ended_terminal_with(
         crate::workspace_model::views::TerminalRemovalBasis::Absent { .. }
     ) {
         return Ok(
-            match super::daemon_recovery::prove_not_hosted_for(endpoint, &source, leave, authority)
-            {
+            match super::daemon_recovery::prove_gone_or_end_held_agent(
+                endpoint,
+                &source,
+                leave,
+                authority,
+                allow_active,
+            ) {
                 Ok(basis) => CompletedCloseOutcome::NotHostedWithBasis(basis),
+                Err(kept) if !allow_active && crate::close_proof::kept_for_held_agent(&kept) => {
+                    CompletedCloseOutcome::Active(client.proof().clone())
+                }
                 Err(kept) => CompletedCloseOutcome::Kept {
                     proof: client.proof().clone(),
                     kept,
@@ -2812,7 +2836,8 @@ pub(super) fn release_owed_terminal(
     let outcome = revalidate_and_close(
         endpoint,
         &intent,
-        release.allow_active,
+        // One that may only prove its terminal gone ends no agent either.
+        release.allow_active && !release.probe_only,
         authority,
         release.last_worker.as_ref(),
     );

@@ -148,6 +148,16 @@ fn closing_a_held_agent_ends_the_console_it_never_paired() {
     );
 }
 
+/// What its pane's Close submits once the person agreed to end the agent.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_the_pane_of_a_held_agent_ends_its_hold_and_its_provider() {
+    run_case(Some("unpair"), false, WayOut::ClosePane);
+}
+
 /// Its helper leaves no receipt when it is killed, so the Close settles what
 /// is left of it, and with that the hold.
 #[test]
@@ -263,6 +273,8 @@ enum WayOut {
         helper_died: bool,
         console: Console,
     },
+    /// From its pane rather than by its ID.
+    ClosePane,
 }
 
 /// What a Close of a held agent finds of its console.
@@ -987,6 +999,35 @@ while True:
                 .unwrap()
                 .closed
         );
+        drop((notifications, successor, lease));
+        return;
+    }
+    if way_out == WayOut::ClosePane {
+        let conversation = match registry
+            .lock()
+            .unwrap()
+            .agent(accepted.agent.id)
+            .unwrap()
+            .session
+        {
+            Some(HostedSession::Chat(conversation)) => conversation,
+            other => panic!("the agent has no conversation: {other:?}"),
+        };
+        super::close_retained_from_pane(&successor, &conversation).unwrap();
+        assert!(!successor.lock().unwrap().terminals.contains_key(&id));
+        assert!(successor.lock().unwrap().held_agent(id).is_none());
+        assert!(!successor.lifecycle().holds_originals());
+        wait(
+            || !identity.record.root.is_current(),
+            "closing the held agent's pane left its provider running",
+        );
+        let registry = registry.lock().unwrap();
+        assert!(registry.agent(accepted.agent.id).unwrap().closed);
+        assert_ne!(
+            registry.agent_run(accepted.run.id).unwrap().state,
+            State::Running
+        );
+        drop(registry);
         drop((notifications, successor, lease));
         return;
     }
