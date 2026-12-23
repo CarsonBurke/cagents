@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Contracts for scripts/rust-ci and the workflow that runs it; nothing here compiles Rust."""
 import contextlib
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import tempfile
 import tomllib
 import unittest
 from unittest import mock
+from urllib.parse import parse_qsl
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -119,30 +121,90 @@ class Planning(unittest.TestCase):
             self.assertNotEqual(ci.main(["plan", "cli", "--event", "e"]), 0)
             self.assertEqual(shown.getvalue(), "")
 
-    def request(self, *arguments, repository="CarsonBurke/cagents"):
-        """The dispatch `request` sends for a pull request at SHA, what it prints and its status."""
-        calls = []
+    def test_any_other_event_is_refused(self):
+        for event in ("push", "pull_request_target"):
+            with self.subTest(event=event), self.assertRaises(ci.Refused):
+                self.needed(event)
 
-        def gh(command, **_):
-            calls.append(command)
-            answer = {"head": {"ref": "fix/it", "repo": {"full_name": repository}}} if "/pulls/" in command[-1] \
-                else {"object": {"sha": SHA}}
-            return subprocess.CompletedProcess(command, 0, "https://run\nhint: advice\n" if "workflow" in command else json.dumps(answer), "")
 
-        with mock.patch.object(ci.subprocess, "run", gh), contextlib.redirect_stdout(io.StringIO()) as shown, \
-                contextlib.redirect_stderr(io.StringIO()) as error:
-            status = ci.main(["request", *arguments])
-        return [call for call in calls if "workflow" in call], shown.getvalue() + error.getvalue(), status
+class Requests(unittest.TestCase):
+    """`request`, against a GitHub that has RUNS of any workflow and one open pull request."""
+    OLD = "b" * 40
+
+    def setUp(self):
+        self.runs, self.draft, self.repository = [], True, "CarsonBurke/cagents"
+        self.sent, self.asked, self.now, self.arrive = [], [], 1_800_000_000, None
+        self.head, self.refuse = SHA, lambda path: None
+
+    def run(self, result=None):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as self.cache, \
+                mock.patch.object(ci.subprocess, "run", self.gh), mock.patch.object(ci.time, "sleep", self.sleep), \
+                mock.patch.object(ci.time, "time", lambda: self.now), \
+                mock.patch.dict(os.environ, {"XDG_CACHE_HOME": self.cache}):
+            return super().run(result)
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.arrive:
+            self.arrive()
+
+    def add(self, lanes, status="queued", conclusion=None, sha=SHA, branch="fix/it", event="workflow_dispatch",
+            age=600, did=(ci.PLAN_STEP, "Build and lint", "Test")):
+        """A run with a job for each of LANES, the first in STATUS and any others queued, AGE seconds old."""
+        created = datetime.fromtimestamp(self.now - age, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        run = {"id": len(self.runs) + 1, "event": event, "status": status, "head_sha": sha, "head_branch": branch,
+               "created_at": created, "html_url": f"https://runs/{len(self.runs) + 1}"}
+        run["jobs"] = [{"name": f"Rust {lane}", "status": status if lane == lanes[0] else "queued", "created_at": created,
+                        "conclusion": conclusion, "steps": [{"name": name, "conclusion": "success"} for name in did]}
+                       for lane in lanes]
+        self.runs.insert(0, run)
+        return run
+
+    def gh(self, command, **_):
+        path, _, query = command[-1].partition("?")
+        path = path.removeprefix("repos/CarsonBurke/cagents/")
+        asked = dict(parse_qsl(query))
+        self.asked.append(path)
+        if refusal := self.refuse(path):
+            return subprocess.CompletedProcess(command, 1, f"HTTP/2.0 403 Forbidden\r\n{refusal}\r\n\r\n{{}}", "gh: refused")
+        if command[1] == "workflow" or "POST" in command:
+            self.sent.append(command[1:])
+            return subprocess.CompletedProcess(command, 0, "https://new\nhint: advice\n", "")
+        if path == "pulls/7":
+            answer = {"head": {"ref": "fix/it", "repo": {"full_name": self.repository}}}
+        elif path == "pulls":
+            answer = [{"number": 7, "draft": self.draft, "head": {"sha": SHA}}]
+        elif path.startswith("git/ref/heads/"):
+            answer = {"object": {"sha": self.head}}
+        elif path.endswith("/jobs"):
+            answer = {"jobs": next(run["jobs"] for run in self.runs if str(run["id"]) == path.split("/")[-2])}
+        else:
+            self.assertIn(path, ("actions/runs", "actions/workflows/rust.yml/runs"))
+            asked.pop("per_page")
+            asked["head_branch"] = asked.pop("branch", None)
+            answer = {"workflow_runs": [run for run in self.runs if all(
+                run[name] == value for name, value in asked.items() if value)]}
+        self.assertIn("--include", command)
+        return subprocess.CompletedProcess(command, 0, f"HTTP/2.0 200 OK\r\nEtag: x\r\n\r\n{json.dumps(answer)}", "")
+
+    def request(self, *arguments):
+        """The lanes REQUEST dispatches, or None, and what it prints."""
+        self.sent.clear()
+        with contextlib.redirect_stdout(io.StringIO()) as shown, contextlib.redirect_stderr(shown):
+            self.status = ci.main(["request", *arguments])
+        lanes = [part.removeprefix("lanes=") for command in self.sent for part in command if part.startswith("lanes=")]
+        self.assertLessEqual(len(lanes), 1)
+        return (lanes or [None])[0], shown.getvalue()
+
+    def cancelled(self):
+        return [int(command[-1].split("/")[-2]) for command in self.sent if "POST" in command]
 
     def test_a_request_dispatches_the_lanes_at_the_pull_requests_head(self):
-        dispatched, shown, status = self.request("7")
-        self.assertEqual(status, 0)
-        self.assertEqual(dispatched, [["gh", "workflow", "run", "rust.yml", "-R", "CarsonBurke/cagents", "--ref", "fix/it",
-                                       "-f", "lanes=ui,host", "-f", f"sha={SHA}"]])
-        self.assertEqual(shown, f"ui,host at {SHA} (fix/it): https://run\n")
-        dispatched, _, _ = self.request("merge-train/9", "--lanes", "cli,editor,ui")
-        self.assertIn("merge-train/9", dispatched[0])
-        self.assertIn("lanes=cli,editor,ui", dispatched[0])
+        self.assertEqual(self.request("7"), ("ui,host", f"ui,host at {SHA} (fix/it): https://new\n"))
+        self.assertEqual(self.sent, [["workflow", "run", "rust.yml", "-R", "CarsonBurke/cagents", "--ref", "fix/it",
+                                      "-f", "lanes=ui,host", "-f", f"sha={SHA}"]])
+        self.assertEqual(self.request("merge-train/9", "--lanes", "cli,editor,ui")[0], "cli,editor,ui")
+        self.assertIn("merge-train/9", self.sent[0])
 
     def test_a_request_asks_github_about_the_branch_it_names_and_no_other(self):
         asked = []
@@ -153,16 +215,159 @@ class Planning(unittest.TestCase):
         self.assertEqual(asked, ["repos/CarsonBurke/cagents/git/ref/heads/fix/it%237%3F"])
 
     def test_a_request_that_cannot_run_dispatches_nothing(self):
-        for arguments, options in ((["7"], {"repository": "someone/cagents"}), (["7", "--lanes", "cef"], {}),
-                                   (["7", "--lanes", ""], {})):
-            with self.subTest(arguments=arguments, **options):
-                dispatched, shown, status = self.request(*arguments, **options)
-                self.assertEqual((dispatched, status), ([], 2), shown)
+        for repository, arguments in (("someone/cagents", ["7"]), (self.repository, ["7", "--lanes", "cef"]),
+                                      (self.repository, ["7", "--lanes", ""])):
+            with self.subTest(repository=repository, arguments=arguments):
+                self.repository = repository
+                self.request(*arguments)
+                self.assertEqual((self.sent, self.status), ([], 2))
 
-    def test_any_other_event_is_refused(self):
-        for event in ("push", "pull_request_target"):
-            with self.subTest(event=event), self.assertRaises(ci.Refused):
-                self.needed(event)
+    def test_a_lane_that_ran_at_the_head_or_is_going_to_is_not_started_again(self):
+        self.add(["cli"], "in_progress", event="pull_request")
+        self.add(["host"], "completed", "failure")
+        self.add(["ui"], "completed", "success", sha=self.OLD)
+        started, shown = self.request("7", "--lanes", "cli,ui,host")
+        self.assertEqual(started, "ui")
+        self.assertIn(f"cli at {SHA} (fix/it): https://runs/1 is already running or queued, for its pull request\n", shown)
+        self.assertIn("https://runs/2 already ended in failure; to repeat it, gh run rerun 2 --failed", shown)
+        self.add(["ui"], "completed", "success")
+        self.assertEqual(self.request("7")[0], None)
+        self.assertEqual((self.sent, self.status), ([], 0))
+
+    def test_a_lane_that_was_cancelled_or_found_nothing_to_do_is_started(self):
+        self.add(["cli"], "completed", "success", event="pull_request", did=(ci.PLAN_STEP,))
+        self.add(["ui"], "completed", "cancelled")
+        # Refused, as when the head moved before it started.
+        self.add(["host"], "completed", "failure", did=("Check out",))
+        self.assertEqual(self.request("7", "--lanes", "cli,ui,host")[0], "cli,ui,host")
+
+    def test_a_request_waits_while_a_merge_trains_lane_waits_for_a_runner(self):
+        # One lane of the pass has a runner and the other has none.
+        train = self.add(["host", "ui"], "in_progress", branch="merge-train/9", sha=self.OLD)
+        started = self.now
+
+        def arrive():
+            self.assertEqual(self.sent, [])
+            if self.now - started >= 600:
+                train["jobs"][1]["status"] = "in_progress"
+        self.arrive = arrive
+        lanes, shown = self.request("7")
+        self.assertEqual((lanes, self.now - started), ("ui,host", 600))
+        self.assertEqual(shown.count("merge-train/9's ui lane is waiting for a runner"), 1)
+
+    def test_a_request_waits_for_the_checks_of_a_pull_request_only_when_it_is_ready(self):
+        self.add(["x"], event="pull_request")
+        self.assertNotIn("holding", self.request("fix/other", "--lanes", "ui")[1])
+        self.draft = False
+        self.now += ci.HOLD_INTERVAL
+        started = self.now
+        lanes, shown = self.request("fix/other", "--lanes", "ui")
+        self.assertIn("a check of #7, which is ready to land, is waiting for a runner", shown)
+        # It is not held for ever.
+        self.assertEqual((lanes, self.now - started), ("ui", ci.HOLD))
+
+    def test_neither_a_merge_train_nor_a_job_just_created_holds_or_is_held(self):
+        self.add(["ui"], branch="merge-train/9", sha=self.OLD)
+        started = self.now
+        self.assertEqual(self.request("merge-train/10")[0], "ui,host")
+        self.runs.clear()
+        self.add(["ui"], branch="merge-train/9", sha=self.OLD, age=5)
+        self.assertEqual(self.request("7")[0], "ui,host")
+        self.assertEqual(self.now, started)
+
+    def test_a_request_replaces_only_its_own_branchs_older_ones_that_have_not_started(self):
+        self.add(["ui"], sha=self.OLD)                           # replaced
+        self.add(["ui"], sha=self.OLD, branch="fix/other")       # another branch's
+        self.add(["ui", "cli"], sha=self.OLD)                    # asks for more than this one
+        self.add(["ui", "host"], "in_progress", sha=self.OLD)    # started
+        self.add(["ui"], sha=self.OLD, event="pull_request")     # not a request
+        started, shown = self.request("7")
+        self.assertEqual((started, self.cancelled()), ("ui,host", [1]))
+        self.assertIn(f"cancelled https://runs/1, this branch's request at {self.OLD[:12]}", shown)
+
+    def test_a_request_that_could_not_replace_an_older_one_still_counts(self):
+        self.add(["ui"], sha=self.OLD)
+        self.refuse = lambda path: "X: y" if path.endswith("/cancel") else None
+        started, shown = self.request("7")
+        self.assertEqual((started, self.status), ("ui,host", 0))
+        self.assertIn("could not cancel https://runs/1", shown)
+
+    def test_a_branch_that_moves_during_a_hold_has_its_new_head_tested(self):
+        train = self.add(["ui"], branch="merge-train/9", sha=self.OLD)
+        self.add(["ui"])  # at the head this request started from
+        new = "c" * 40
+
+        def arrive():
+            train["jobs"][0]["status"], self.head = "in_progress", new
+            # Another request for the new head came first.
+            self.add(["ui"], sha=new)
+        self.arrive = arrive
+        started, shown = self.request("7")
+        # The one for the old head is replaced, and not the newer one.
+        self.assertEqual((started, self.cancelled()), ("host", [2]))
+        self.assertIn(f"sha={new}", self.sent[0])
+        self.assertIn(f"ui at {new} (fix/it): https://runs/3 is already running or queued", shown)
+
+    def test_a_branchs_own_checks_do_not_hold_its_request(self):
+        self.draft = False
+        self.add(["x"], event="pull_request")
+        started = self.now
+        self.assertEqual((self.request("7")[0], self.now), ("ui,host", started))
+
+    def test_requests_held_together_share_one_look_at_what_waits(self):
+        self.add(["ui"], branch="merge-train/9", sha=self.OLD)
+        ask = ci.Requests(ROOT)
+        first = ask.shared_waits(self.now + ci.HOLD)
+        self.assertEqual(first, ([("merge-train/9's ui lane", "merge-train/9")], self.now + ci.HOLD_INTERVAL))
+        self.asked.clear()
+        self.assertEqual(ci.Requests(ROOT).shared_waits(self.now + ci.HOLD), first)
+        self.assertEqual(self.asked, [])
+        self.now += ci.HOLD_INTERVAL
+        ask.shared_waits(self.now + ci.HOLD)
+        self.assertTrue(self.asked)
+        # A clock set back does not leave the look standing.
+        self.asked.clear()
+        self.now -= 10 * ci.HOLD_INTERVAL
+        ask.shared_waits(self.now + ci.HOLD)
+        self.assertTrue(self.asked)
+
+    def test_a_look_that_cannot_be_shared_is_made_or_given_up_at_the_limit(self):
+        self.add(["ui"], branch="merge-train/9", sha=self.OLD)
+        ask, folder, deadline = ci.Requests(ROOT), Path(self.cache, "cagents-rust-ci"), self.now + 5
+        seen = ([("merge-train/9's ui lane", "merge-train/9")], self.now + ci.HOLD_INTERVAL)
+        folder.write_text("")  # No folder can be made here.
+        self.assertEqual(ask.shared_waits(deadline), seen)
+        folder.unlink()
+        folder.mkdir()
+        for content in ("", "[]", '{"waiting": 5, "again": 9e9}', '{"waiting": null, "again": "x"}', '{"waiting": [["x"]]'):
+            with self.subTest(content=content):
+                (folder / "landing-waits.json").write_text(content)
+                self.assertEqual(ask.shared_waits(deadline), seen)
+        # Another request holds the lock and never lets go.
+        with open(folder / "landing-waits.json") as held:
+            ci.fcntl.flock(held, ci.fcntl.LOCK_EX)
+            self.assertEqual((ask.shared_waits(deadline), self.now), ((None, deadline), deadline))
+
+    def test_a_held_request_asks_again_only_when_github_allows_and_starts_at_its_limit(self):
+        begun = self.now
+        for refusal, looks in ((f"Retry-After: {ci.HOLD_INTERVAL * 5}", 3), ("Retry-After: 7200", 1), ("X: y", 15),
+                               (f"X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {begun + 10 ** 6}", 1)):
+            with self.subTest(refusal=refusal):
+                self.now, held = begun, []
+                Path(self.cache, "cagents-rust-ci/landing-waits.json").unlink(missing_ok=True)
+                # Everything but the first look at the branch's runs, and the start, is refused.
+                self.refuse = lambda path: refusal if path == "actions/workflows/rust.yml/runs" and len(
+                    held.append(self.now) or held) > 1 else None
+                started, shown = self.request("7")
+                self.assertEqual((started, self.now - begun, self.status), ("ui,host", ci.HOLD, 0))
+                self.assertIn("GitHub did not say", shown)
+                self.assertIn("starting without another look at GitHub: gh: refused", shown)
+                # The first look, those of the hold, and one before the start.
+                self.assertEqual(len(held), looks + 2)
+
+    def test_the_steps_a_request_judges_a_job_by_are_the_workflows(self):
+        for step in (ci.PLAN_STEP, *ci.landing().RUST_STEPS):
+            self.assertIn(f"- name: {step}\n", WORKFLOW)
 
 
 class Running(unittest.TestCase):
@@ -428,8 +633,9 @@ class Workflow(unittest.TestCase):
     def test_it_runs_for_pull_requests_and_dispatches_with_nothing_to_steal(self):
         triggers = WORKFLOW[WORKFLOW.index("\non:"):WORKFLOW.index("\npermissions:")]
         self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["pull_request", "workflow_dispatch"])
-        # A filter would leave some heads without a run, which land-pr refuses.
-        self.assertRegex(triggers, r"(?m)^  pull_request:\n(?:  #.*\n)*  workflow_dispatch:\n")
+        # Only by paths, which tests/lane_reads.py holds to the lanes: a filter on
+        # branches or activity would leave some heads without a run, which land-pr refuses.
+        self.assertRegex(triggers, r'(?m)^  pull_request:\n(?: +#.*\n)*    paths:\n(?:      (?:#.*|- ".*")\n)+(?:  #.*\n)*  workflow_dispatch:\n')
         self.assertEqual(re.findall(r"permissions:\n((?:  +.+\n)+)", WORKFLOW), ["  contents: read\n"])
         self.assertNotIn("secrets.", WORKFLOW)
         self.assertNotIn("actions/cache", WORKFLOW)

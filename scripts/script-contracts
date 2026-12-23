@@ -409,8 +409,12 @@ JOBS = (
         Suite("Android release packaging", "tests/package_android.py",
               sources=("scripts/package-android", "mobile/androidApp/build.gradle.kts")),
         # What every crate reads outside itself, by the repository's Rust.
-        Suite("lane reads", "tests/lane_reads.py", sources=(*LANDING, "Cargo.lock"),
-              reads=("crates/**.rs", "vendor/*/build.rs", *MANIFESTS)),
+        # And the paths that start a pull request's Rust lanes, by what they build.
+        Suite("lane reads", "tests/lane_reads.py",
+              sources=(*LANDING, "Cargo.lock", "scripts/script-contracts"),
+              reads=("crates/**.rs", "vendor/*/build.rs", ".github/workflows/*.yml", *MANIFESTS),
+              # Where script_reads finds the scripts that Rust uses:
+              scans=("**.rs", "tests/fixtures/**.py", "scripts/**")),
         Suite("scripts Rust uses", "tests/script_reads.py",
               sources=("scripts/script_reads.py", "scripts/cargo-lane", "scripts/cargo_warnings.py",
                        "scripts/lane_manifest.py", "scripts/cargo-host-test-helper.py"),
