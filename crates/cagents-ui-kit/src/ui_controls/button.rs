@@ -1053,6 +1053,72 @@ mod tests {
         );
     }
 
+    /// #2203: a button that only shows text is announced by it. A name it was
+    /// given wins, and a control inside it keeps its own.
+    #[test]
+    fn a_button_without_a_name_is_named_by_its_text() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+        use iced_accessibility::accesskit::Role;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let announced = |mut element: Element<'static, ()>| -> Vec<Option<String>> {
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(400.0, 80.0)),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .filter(|node| node.node().role() == Role::Button)
+                .map(|node| node.node().label().map(str::to_owned))
+                .collect()
+        };
+        let text = || widget::button::custom(crate::design::body("America/Vancouver"));
+        assert_eq!(
+            announced(text().on_press(()).into()),
+            [Some("America/Vancouver".to_owned())]
+        );
+        assert_eq!(
+            announced(text().name("Use America/Vancouver").on_press(()).into()),
+            [Some("Use America/Vancouver".to_owned())]
+        );
+        assert_eq!(
+            announced(
+                widget::button::custom(widget::row::with_children(vec![
+                    crate::design::body("Show full").into(),
+                    crate::design::caption("message").into(),
+                    widget::button::custom(crate::design::caption("Copy"))
+                        .on_press(())
+                        .into(),
+                ]))
+                .on_press(())
+                .into()
+            ),
+            [
+                Some("Show full message".to_owned()),
+                Some("Copy".to_owned())
+            ]
+        );
+        assert_eq!(
+            announced(
+                widget::button::custom(iced::widget::Space::new())
+                    .on_press(())
+                    .into()
+            ),
+            [None],
+            "a button that shows no text still needs a name of its own"
+        );
+    }
+
     /// A button taller than its content draws it on its middle, between its
     /// padding, so a label in a fixed-height row, tab or chip is centred
     /// without each caller stretching its content to the button (#7894). A

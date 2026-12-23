@@ -182,6 +182,21 @@ controls blue beside the application's neutral toolbar icons. A focused header
 now gives its icons the same ink as its text; an unfocused one still mutes
 both, and the controls' own hover fill is unchanged.
 
+# Buttons are named by the text they show
+
+`Button::a11y_nodes` labelled its node only when the caller set `.name(..)`, so
+assistive technology read a text-only button as "button" (#2203). A button with
+neither a name nor a `labelled_by` now takes the text in its content, in reading
+order, leaving out any control inside it. AccessKit's own name-from-contents
+rule doesn't apply, because iced's text reports itself as a paragraph rather
+than a label. The header bar's window controls, which show only icons, are named
+Minimize, Maximize or Restore, and Close.
+
+`a_button_without_a_name_is_named_by_its_text` in
+`crates/cagents-ui-kit/src/ui_controls/button.rs` and
+`the_window_controls_say_what_they_do` in
+`crates/cagents-ui/src/app/chrome_ui/tests.rs` check both.
+
 # Desktop portals through ashpd 0.13
 
 The portals use ashpd 0.13, which takes randomness from `getrandom` 0.4 rather
