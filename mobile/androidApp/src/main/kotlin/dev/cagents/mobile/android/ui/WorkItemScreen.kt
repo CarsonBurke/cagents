@@ -292,7 +292,16 @@ private fun Page(
     val files = remember(changes) { changes?.everyFile.orEmpty() }
 
     openFile?.let { open ->
-        val index = files.indexOfFirst(open::isOf)
+        // One committed while it is read goes on as the commits' change.
+        val index = files.indexOfFirst(open::isOf).takeIf { it >= 0 } ?: files.indexOfFirst { it.change.path == open.path }
+        LaunchedEffect(index, files) {
+            if (index >= 0) {
+                openFile = OpenFile.of(files[index])
+            } else if (changes != null) {
+                openFile = null
+                vm.tell("${open.path.substringAfterLast('/')} has no changes any more.")
+            }
+        }
         if (index >= 0) {
             WorkFileDialog(vm, item.id, files, index, onShow = { openFile = OpenFile.of(files[it]) }, onDismiss = { openFile = null })
         }
@@ -414,12 +423,13 @@ private fun PageHeading(item: WorkItem, page: PullRequestPage?, changes: WorkCha
     Column(Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Text(page?.title?.ifBlank { null } ?: item.title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
         Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(workMark(pullRequest), null, Modifier.size(18.dp), tint = workTint(pullRequest))
+            val tint = if (gone && pullRequest?.state == PullRequestState.Open) quiet else workTint(pullRequest)
+            Icon(workMark(pullRequest), null, Modifier.size(18.dp), tint = tint)
             Spacer(Modifier.width(6.dp))
             Text(
                 stateLabel(pullRequest, gone),
                 style = MaterialTheme.typography.labelLarge,
-                color = workTint(pullRequest),
+                color = tint,
             )
             // A branch no pull request names is known by its name.
             val branch = item.branch?.takeIf { pullRequest == null && it != item.title }
@@ -444,6 +454,8 @@ private fun stateLabel(pullRequest: WorkPullRequest?, gone: Boolean): String = w
     pullRequest == null -> if (gone) "Branch, no longer in progress" else "Branch"
     pullRequest.state == PullRequestState.Merged -> "Merged"
     pullRequest.state == PullRequestState.Closed -> "Closed"
+    // The list drops one once it is merged or closed; which, GitHub wasn't asked.
+    gone -> "No longer open"
     pullRequest.draft -> "Draft"
     pullRequest.review == ReviewState.Approved -> "Open, approved"
     else -> "Open"
