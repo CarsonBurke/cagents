@@ -48,6 +48,10 @@ name = "pane_downloads"
 required-features = ["engine"]
 
 [[test]]
+name = "popups"
+required-features = ["engine"]
+
+[[test]]
 name = "agent_pdfs"
 required-features = ["engine"]
 [dependencies]
