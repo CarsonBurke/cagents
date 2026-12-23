@@ -37,29 +37,7 @@ const MISSED: &str = "missed";
 /// Why Run now waits while the agent has exited.
 const RESUME_TO_RUN: &str = "Resume the agent to run it";
 
-use chat::schedule::ON_TIME_MS;
-
-/// Whether something set for `at` should have run by `now`.
-fn overdue(at: u64, now: u64) -> bool {
-    at.saturating_add(ON_TIME_MS) < now
-}
-
-/// A time on the reader's clock, with its day when it is not today's.
-fn when(at: u64, now: u64) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let local = |ms: u64| chat::local_time(i64::try_from(ms / 1000).unwrap_or(i64::MAX));
-    match (local(at), local(now)) {
-        (Some(time), Some(today))
-            if (time.year, time.day_of_year) != (today.year, today.day_of_year) =>
-        {
-            format!("{} {} {}", MONTHS[time.month], time.day, time.clock())
-        }
-        (Some(time), _) => time.clock(),
-        (None, _) => String::new(),
-    }
-}
+use chat::schedule::{ON_TIME_MS, overdue, when};
 
 /// What a recurring job whose cron has no short wording says of how often
 /// it runs, when the provider gave no words for it either; the expression

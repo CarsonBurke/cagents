@@ -439,7 +439,12 @@ impl Reservation {
         for home in &mut previous_homes {
             home.refresh_ancestors().map_err(refusal)?;
         }
-        let writer = gate.try_exclusive().ok_or_else(super::control_gate::busy)?;
+        // Any request inside for a moment, such as a window's poll, would
+        // refuse a try, and the person who asked is waiting. Still holding
+        // nothing, so waiting blocks nobody.
+        let writer = gate
+            .exclusive_when_free_until(std::time::Instant::now() + patience)
+            .ok_or_else(super::control_gate::busy)?;
         super::client::ensure_control_open(host)?;
         let mut entries = map.lock().unwrap_or_else(|p| p.into_inner());
         if !same_basis(&previous_basis, &entries) {
@@ -2180,6 +2185,48 @@ pub(crate) mod tests {
         assert!(host.lock().unwrap().chats.is_empty());
         assert!(host.lock().unwrap().chat_spawning.is_empty());
         assert!(std::fs::read_dir(selected).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn a_reservation_waits_out_a_request_inside_the_gate_for_only_its_patience() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("registry"));
+        let host = host();
+        let account = Account::linked(
+            Provider::Antigravity,
+            uuid::Uuid::new_v4(),
+            root.path().join("linked-account"),
+        );
+        let reserve = |patience| {
+            Reservation::install_with_store(
+                &host,
+                std::slice::from_ref(&account),
+                store.clone(),
+                None,
+                None,
+                false,
+                patience,
+            )
+        };
+        let gate = host.lock().unwrap().control_gate.clone();
+        let held = gate.shared();
+        let Err(refused) = reserve(std::time::Duration::from_millis(30)) else {
+            panic!("a held gate admitted a reservation");
+        };
+        assert!(refused.is_daemon_busy(), "{refused:?}");
+        std::thread::scope(|scope| {
+            let reserving = scope.spawn(|| reserve(std::time::Duration::from_secs(30)));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while gate.unqueued_waiters() == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline && !reserving.is_finished(),
+                    "the reservation never waited"
+                );
+                std::thread::yield_now();
+            }
+            drop(held);
+            assert!(reserving.join().unwrap().is_ok());
+        });
     }
 
     #[test]

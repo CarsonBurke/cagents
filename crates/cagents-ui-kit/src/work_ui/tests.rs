@@ -1307,7 +1307,68 @@ fn session(
         provider,
         title: None,
         state,
+        background: None,
     }
+}
+
+/// An agent whose build still runs is not idle on its card: the card is
+/// marked, and says which command it is. A server it left up does not hide
+/// the pull request, which is what is next for the card.
+#[test]
+fn a_card_says_which_command_its_agent_left_running() {
+    use crate::agent::background::{Background, Task, Tasks};
+    let agent = |command: &str, state| crate::work::Session {
+        background: Some(Background {
+            tasks: Tasks::new([Task::new(None, command, true)]),
+            ..Default::default()
+        }),
+        ..session(1, Some(crate::agent::Provider::Claude), state)
+    };
+    let build = agent("cargo build", ActivityState::Background);
+    assert_eq!(
+        session_state(&build, 0),
+        "Waiting for a background command: cargo build"
+    );
+    let server = agent("npm run dev", ActivityState::LeftRunning);
+    assert_eq!(
+        session_state(&server, 0),
+        "A background command is still running: npm run dev"
+    );
+
+    let mut card = item("feature", "atlas");
+    for sessions in [vec![build.clone()], vec![server.clone()]] {
+        card.sessions = sessions;
+        assert!(matches!(Leading::of(&card), Leading::Background));
+        assert!(
+            status_words(&card, Holds::at(0, None))
+                .starts_with("An agent is running something in the background")
+        );
+    }
+    card.pull_request = Some(PullRequest {
+        number: 212,
+        title: "Rank search results by recency".into(),
+        url: "https://github.com/o/atlas/pull/212".into(),
+        state: PullRequestState::Open,
+        draft: false,
+        head_oid: "a".into(),
+        contains_local_head: true,
+        checks: None,
+        review: None,
+        updated_at: "2026-10-21T00:00:00Z".into(),
+        read: None,
+        size: None,
+        created_at: None,
+        mergeable: None,
+    });
+    assert!(matches!(Leading::of(&card), Leading::PullRequest(_)));
+    card.sessions = vec![build];
+    assert!(matches!(Leading::of(&card), Leading::Background));
+    card.sessions.push(session(
+        2,
+        Some(crate::agent::Provider::Codex),
+        ActivityState::Approval,
+    ));
+    assert!(matches!(Leading::of(&card), Leading::Waiting(_)));
 }
 
 /// A checkout whose HEAD is detached is called by its folder, which says

@@ -886,18 +886,18 @@ impl Consent {
         self.conversations
     }
 
-    /// The agents among its panes that `state` shows in the middle of a turn,
-    /// working or waiting for the person. Read as the confirmation is drawn:
+    /// The agents among its panes that `state` shows in the middle of what
+    /// they were asked, waiting for the person or their own background work
+    /// included. Read as the confirmation is drawn:
     /// one can start or finish while it is open.
     pub(super) fn working_agents(&self, state: &crate::sidebar::SidebarState) -> Vec<CardId> {
         self.panes
             .iter()
             .map(|(card, _)| *card)
             .filter(|card| {
-                state.card_activity(*card).is_some_and(|activity| {
-                    activity.state == crate::agent::ActivityState::Working
-                        || activity.state.waits_on_user()
-                })
+                state
+                    .card_activity(*card)
+                    .is_some_and(|activity| activity.state.is_unfinished())
             })
             .collect()
     }
@@ -3728,6 +3728,7 @@ impl Cagents {
                 let mut members = sidebar::ChannelMembers::default();
                 let mut schedules = Vec::new();
                 let mut unfinished = Vec::new();
+                let mut backgrounds = Vec::new();
                 let mut notification_preview: Option<&super::notification_ui::Preview> = None;
                 let mut session_channel_title = None;
                 let panes = match &active_order {
@@ -3772,6 +3773,7 @@ impl Cagents {
                         chats += 1;
                     }
                     unfinished.extend(self.notification_ui.unfinished.fact(card));
+                    backgrounds.extend(state.card_background(*id));
                     let attention = state.card_attention(*id);
                     // Only a chat's connection reports a schedule, so one
                     // left from a chat since handed to a terminal is stale.
@@ -3847,6 +3849,7 @@ impl Cagents {
                 let activity = attention.activity();
                 let unread = attention.unread != 0;
                 let unfinished = sidebar::Unfinished::of(unfinished);
+                let background = sidebar::background_line(backgrounds, now);
                 let scheduled =
                     super::chat_ui::schedule_row_headline(schedules.iter().copied(), now);
                 if let Some(at) = schedules
@@ -3912,6 +3915,7 @@ impl Cagents {
                         && row.notification_preview.as_ref() == notification_preview
                         && row.scheduled == scheduled
                         && row.unfinished == unfinished
+                        && row.background == background
                         && row.branch.as_deref() == branch
                 });
                 if !unchanged {
@@ -3940,6 +3944,7 @@ impl Cagents {
                         .with_notification_preview(notification_preview.cloned())
                         .with_scheduled(scheduled)
                         .with_unfinished(unfinished)
+                        .with_background(background)
                         .with_branch(branch.map(str::to_owned));
                     changed_rows.push((position, index, row));
                 }
@@ -3973,7 +3978,8 @@ impl Cagents {
 
 impl Cagents {
     /// What the rows outside the channels say of the scheduled chats they
-    /// show, and of what stopped ones left unfinished, as a channel's row
+    /// show, of what resting ones left running and of what stopped ones left
+    /// unfinished, as a channel's row
     /// says of its own: a worktree's or checkout's, a pane's, and a folded
     /// header's. Where a chat shows depends on the pane checkouts and
     /// attention owners the worktree pass derives after the channels', so
@@ -4009,6 +4015,15 @@ impl Cagents {
             .filter_map(|(row, facts)| Some((row, sidebar::Unfinished::of(facts)?)))
             .collect();
         self.sidebar_state.set_row_unfinished(unfinished);
+        let backgrounds = self
+            .sidebar_state
+            .background_rows(&self.durable, &self.sidebar_model.projects)
+            .into_iter()
+            .filter_map(|(row, agents)| {
+                Some((row, Arc::from(sidebar::background_line(agents, now)?)))
+            })
+            .collect();
+        self.sidebar_state.set_row_backgrounds(backgrounds);
     }
 
     /// Folds attention into the rows the sidebar draws: counts first, then

@@ -2362,34 +2362,6 @@ impl HostState {
         self.model.as_ref().map(super::model::Registry::path)
     }
 
-    /// How many hosted agents are working, and how many are waiting on the
-    /// user, across running terminals and native conversations.
-    pub(super) fn agent_tally(&self) -> crate::tray::AgentTally {
-        use crate::agent::ActivityState;
-        let terminals = self
-            .terminals
-            .values()
-            .filter(|record| record.running)
-            .filter_map(|record| record.handle.agent_activity())
-            .map(|activity| activity.state);
-        let chats = self.chats.values().map(|record| record.handle().activity());
-        terminals
-            .chain(chats)
-            .fold(crate::tray::AgentTally::default(), |mut tally, state| {
-                match state {
-                    ActivityState::Working => tally.working += 1,
-                    ActivityState::Waiting
-                    | ActivityState::Approval
-                    | ActivityState::Question
-                    | ActivityState::Plan => {
-                        tally.waiting += 1;
-                    }
-                    ActivityState::Idle | ActivityState::Unknown => {}
-                }
-                tally
-            })
-    }
-
     pub(super) fn inventory_changed(&mut self) {
         self.inventory_generation += 1;
         self.tally_updates.notify_one();

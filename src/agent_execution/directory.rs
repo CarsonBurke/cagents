@@ -180,6 +180,15 @@ pub struct Member {
     /// its own screen.
     #[serde(default)]
     pub request: Option<crate::chat::RequestSummary>,
+    /// What goes on for an agent that does nothing itself: the commands it
+    /// left running, or when its next turn is due. Absent in every other
+    /// state.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_background_work",
+        deserialize_with = "crate::agent::background::since_background_work"
+    )]
+    pub background: Option<crate::agent::background::Background>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

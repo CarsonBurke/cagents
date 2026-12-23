@@ -1135,6 +1135,18 @@
         [
           "Plan",
           "Unit"
+        ],
+        [
+          "Background",
+          "Unit"
+        ],
+        [
+          "LeftRunning",
+          "Unit"
+        ],
+        [
+          "Scheduled",
+          "Unit"
         ]
       ]
     },
@@ -1159,6 +1171,60 @@
         [
           "Muse",
           "Unit"
+        ]
+      ]
+    },
+    "cagents::agent::background::Background": {
+      "Struct": [
+        [
+          "tasks",
+          {
+            "Container": "cagents::agent::background::Tasks"
+          }
+        ],
+        [
+          "subagents",
+          "U32"
+        ],
+        [
+          "wakes_at",
+          {
+            "Option": "U64"
+          }
+        ]
+      ]
+    },
+    "cagents::agent::background::Task": {
+      "Struct": [
+        [
+          "item",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "label",
+          "Str"
+        ],
+        [
+          "command",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::agent::background::Tasks": {
+      "Struct": [
+        [
+          "listed",
+          {
+            "Seq": {
+              "Container": "cagents::agent::background::Task"
+            }
+          }
+        ],
+        [
+          "more",
+          "U32"
         ]
       ]
     },
@@ -2591,6 +2657,14 @@
           {
             "Option": {
               "Container": "cagents::chat::request_summary::RequestSummary"
+            }
+          }
+        ],
+        [
+          "background",
+          {
+            "Option": {
+              "Container": "cagents::agent::background::Background"
             }
           }
         ]
@@ -7925,6 +7999,12 @@
           "plan_turn",
           {
             "Option": "U64"
+          }
+        ],
+        [
+          "left_running",
+          {
+            "Container": "cagents::agent::background::Tasks"
           }
         ]
       ]
@@ -14980,6 +15060,14 @@
               [
                 "generation",
                 "U64"
+              ],
+              [
+                "background",
+                {
+                  "Option": {
+                    "Container": "cagents::agent::background::Background"
+                  }
+                }
               ]
             ]
           }
@@ -19609,6 +19697,14 @@
           "state",
           {
             "Container": "cagents::agent::ActivityState"
+          }
+        ],
+        [
+          "background",
+          {
+            "Option": {
+              "Container": "cagents::agent::background::Background"
+            }
           }
         ]
       ]

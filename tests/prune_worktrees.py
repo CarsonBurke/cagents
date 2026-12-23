@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -20,6 +22,7 @@ def git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
         ["git", "-C", str(cwd), *args],
         capture_output=True,
         text=True,
+        errors="surrogateescape",
         stdin=subprocess.DEVNULL,
     )
     if result.returncode != 0:
@@ -216,6 +219,182 @@ class PruneWorktreesTest(unittest.TestCase):
         self.assertEqual([b for b in second_plan["branches"] if b["action"] == "delete"], [])
         self.assertEqual(second_plan["prunable_admin"], [])
 
+    def merged_worktree(self, name: str) -> Path:
+        """A worktree whose one commit is on main, which has moved on since."""
+        path = self.add_worktree(name, "-b", f"feat/{name}", "origin/main")
+        (path / f"{name}.txt").write_text("shipped\n")
+        git(path, "add", f"{name}.txt")
+        git(path, "commit", "-m", name)
+        git(self.repo, "merge", "--no-ff", "-m", f"merge {name}", f"feat/{name}")
+        git(self.repo, "push", "origin", "main")
+        git(self.repo, "fetch", "origin")
+        return path
+
+    def ignore(self, *patterns: str) -> None:
+        with (self.repo / ".git" / "info" / "exclude").open("a") as exclude:
+            exclude.write("".join(f"{pattern}\n" for pattern in patterns))
+
+    def decisions(self, *args: str) -> dict[str, tuple[str, str]]:
+        result = run_prune(self.repo, "--json", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return {
+            entry["path"]: (entry["action"], entry["reason"]) for entry in json.loads(result.stdout)["worktrees"]
+        }
+
+    def test_ignored_files_keep_a_worktree_unless_tools_recreate_them(self) -> None:
+        self.ignore(".env", "target", "/secrets/", "notes-*")
+        built = self.merged_worktree("built")
+        (built / "target" / "debug").mkdir(parents=True)
+        (built / "target" / "debug" / "app").write_text("binary\n")
+        env = self.merged_worktree("env")
+        (env / ".env").write_text("TOKEN=1\n")
+        # A file by a build directory's name is not one.
+        named = self.merged_worktree("named")
+        (named / "target").write_text("mine\n")
+        # Nor is a directory by such a name that no pattern ignores, whether or
+        # not Git tracks anything in it.
+        inside = self.merged_worktree("inside")
+        (inside / "build").mkdir()
+        (inside / "build" / ".env").write_text("TOKEN=1\n")
+        many = self.merged_worktree("many")
+        (many / "secrets").mkdir()
+        (many / "secrets" / "key").write_text("key\n")
+        for name in (b"notes-1", b"notes-2\n", b"notes-3", b"notes-\xff"):
+            Path(os.fsdecode(os.path.join(os.fsencode(many), name))).write_text("mine\n")
+
+        expected = {
+            str(built): ("remove", "merged into origin/main"),
+            str(env): ("keep", "ignored files (.env)"),
+            str(named): ("keep", "ignored files (target)"),
+            str(inside): ("keep", "ignored files (build/.env)"),
+            str(many): ("keep", "ignored files (notes-1, 'notes-2\\n', notes-3 and 2 more)"),
+        }
+        planned = self.decisions("--min-age-seconds", "0")
+        self.assertEqual({path: planned[path] for path in expected}, expected)
+        applied = self.decisions("--min-age-seconds", "0", "--apply")
+        self.assertEqual({path: applied[path] for path in expected}, expected)
+        self.assertFalse(built.exists())
+        for path in (env, named, inside, many):
+            self.assertTrue(path.exists(), path)
+        self.assertEqual((env / ".env").read_text(), "TOKEN=1\n")
+        self.assertIn("feat/env", git(self.repo, "branch", "--list", "feat/env").stdout)
+
+    def test_ignored_files_keep_a_squash_merged_worktree(self) -> None:
+        self.ignore(".env")
+        squashed = self.add_worktree("squashed", "-b", "feat/squashed", "origin/main")
+        (squashed / "change.txt").write_text("hello\n")
+        git(squashed, "add", "change.txt")
+        git(squashed, "commit", "-m", "squash candidate")
+        git(squashed, "push", "-u", "origin", "feat/squashed")
+        (self.repo / "change.txt").write_text("hello\n")
+        git(self.repo, "add", "change.txt")
+        git(self.repo, "commit", "-m", "squash candidate (#1)")
+        git(self.repo, "push", "origin", "main")
+        git(self.repo, "push", "origin", "--delete", "feat/squashed")
+        git(self.repo, "fetch", "--prune", "origin")
+        arguments = ("--include-gone", "--min-age-seconds", "0")
+        self.assertEqual(self.decisions(*arguments)[str(squashed)], ("remove", "upstream gone (squashed)"))
+        (squashed / ".env").write_text("TOKEN=1\n")
+        self.assertEqual(self.decisions(*arguments)[str(squashed)], ("keep", "ignored files (.env)"))
+
+    def test_work_that_status_leaves_out_keeps_a_worktree(self) -> None:
+        self.ignore("target/")
+        nested = self.merged_worktree("nested")
+        git(self.tmp, "init", str(nested / "target" / "debug" / "clone"))
+        assumed = self.merged_worktree("assumed")
+        git(assumed, "update-index", "--assume-unchanged", "README.md")
+        (assumed / "README.md").write_text("mine\n")
+        skipped = self.merged_worktree("skipped")
+        git(skipped, "update-index", "--skip-worktree", "README.md")
+        (skipped / "README.md").write_text("mine\n")
+        # What a sparse checkout leaves out has nothing to lose.
+        sparse = self.merged_worktree("sparse")
+        git(sparse, "update-index", "--skip-worktree", "README.md")
+        (sparse / "README.md").unlink()
+        saved = self.merged_worktree("saved")
+        git(saved, "update-ref", "refs/worktree/saved", "HEAD")
+        paused = self.merged_worktree("paused")
+        (Path(git(paused, "rev-parse", "--absolute-git-dir").stdout.strip()) / "sequencer").mkdir()
+
+        expected = {
+            str(nested): ("keep", "a repository inside (target/debug/clone)"),
+            str(assumed): ("keep", "files its status may hide edits to (README.md)"),
+            str(skipped): ("keep", "files its status may hide edits to (README.md)"),
+            str(sparse): ("remove", "merged into origin/main"),
+            str(saved): ("keep", "refs of its own (refs/worktree/saved)"),
+            str(paused): ("keep", "in-progress"),
+        }
+        applied = self.decisions("--min-age-seconds", "0", "--apply")
+        self.assertEqual({path: applied[path] for path in expected}, expected)
+        self.assertEqual([path for path in expected if not Path(path).exists()], [str(sparse)])
+
+    def test_a_path_that_is_no_utf8_is_reported_as_it_is(self) -> None:
+        path = self.merged_worktree("caf\udce9")
+        report = subprocess.run(
+            [str(SCRIPT), "--apply", "--min-age-seconds", "0"], cwd=self.repo, capture_output=True, check=True
+        )
+        self.assertIn(b"Removed worktree: " + os.fsencode(path), report.stdout)
+        self.assertFalse(path.exists())
+
+    def test_the_clones_own_list_says_which_ignored_directories_go(self) -> None:
+        self.ignore("cache/", "target/")
+        cached = self.merged_worktree("cached")
+        (cached / "cache").mkdir()
+        (cached / "cache" / "entry").write_text("cached\n")
+        self.assertEqual(self.decisions("--min-age-seconds", "0")[str(cached)], ("keep", "ignored files (cache/)"))
+        git(self.repo, "config", "cagents.cleanupDisposableDirectories", '["cache"]')
+        self.assertEqual(self.decisions("--min-age-seconds", "0")[str(cached)][0], "remove")
+        # The setting replaces the default list.
+        (cached / "target").mkdir()
+        (cached / "target" / "app").write_text("binary\n")
+        self.assertEqual(self.decisions("--min-age-seconds", "0")[str(cached)], ("keep", "ignored files (target/)"))
+        for invalid in ("cache", '"cache"', '["a/b"]', '[".."]', "[1]"):
+            git(self.repo, "config", "cagents.cleanupDisposableDirectories", invalid)
+            refused = run_prune(self.repo, "--apply", "--min-age-seconds", "0")
+            self.assertEqual(refused.returncode, 1, invalid)
+            self.assertIn("cagents.cleanupDisposableDirectories", refused.stderr)
+            self.assertTrue(cached.exists())
+
+    def test_the_default_list_is_the_apps(self) -> None:
+        source = (ROOT / "src" / "repository" / "ignored_worktree_files.rs").read_text()
+        function = source.split("pub fn default_disposable_ignored_directories()", 1)[1].split("]", 1)[0]
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', function)), self.script().DISPOSABLE_DIRECTORIES)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every directory")
+    def test_ignored_files_git_cannot_list_keep_a_worktree(self) -> None:
+        self.ignore("target/")
+        unreadable = self.merged_worktree("unreadable")
+        private = unreadable / "target"
+        private.mkdir()
+        (private / "key").write_text("key\n")
+        private.chmod(0o300)
+        try:
+            decision = self.decisions("--min-age-seconds", "0")[str(unreadable)]
+        finally:
+            private.chmod(0o700)
+        self.assertEqual(decision, ("keep", "ignored files unreadable"))
+
+    def test_a_finished_rebase_and_a_refreshed_index_are_not_work(self) -> None:
+        path = self.merged_worktree("quiet")
+        git_dir = Path(git(path, "rev-parse", "--absolute-git-dir").stdout.strip())
+        common = self.repo / ".git"
+        # Git leaves this behind once a rebase has finished.
+        (git_dir / "REBASE_HEAD").write_text(git(path, "rev-parse", "HEAD").stdout)
+        long_ago = time.time() - 86_400
+        for worked in (path, git_dir / "HEAD", git_dir / "logs" / "HEAD", common / "logs/refs/heads/feat/quiet"):
+            os.utime(worked, (long_ago, long_ago))
+        # As any program's `git status` does.
+        (git_dir / "index.lock").touch()
+        (git_dir / "index.lock").unlink()
+        os.utime(git_dir / "index")
+        self.assertEqual(self.decisions()[str(path)], ("remove", "merged into origin/main"))
+        # A commit or checkout there is work.
+        os.utime(git_dir / "logs" / "HEAD")
+        self.assertEqual(self.decisions()[str(path)], ("keep", "recent"))
+        # So is a rebase that has stopped.
+        (git_dir / "rebase-merge").mkdir()
+        self.assertEqual(self.decisions()[str(path)], ("keep", "in-progress"))
+
     def test_current_worktree_is_never_removed(self) -> None:
         current_wt = self.add_worktree("inside-me", "-b", "feat/inside", "origin/main")
         result = run_prune(current_wt, "--apply", "--json", "--min-age-seconds", "0", "--include-fresh")
@@ -346,13 +525,36 @@ class PruneWorktreesTest(unittest.TestCase):
         self.assertTrue(merge_wt.exists())
         self.assertTrue(empty_wt.exists())
 
-    def test_apply_refuses_if_worktree_or_branch_advances_after_planning(self) -> None:
+    def script(self):
         scripts_dir = str(ROOT / "scripts")
         if scripts_dir not in sys.path:
             sys.path.insert(0, scripts_dir)
         import script_loader
 
-        mod = script_loader.load_script("prune_worktrees_mod", SCRIPT)
+        return script_loader.load_script("prune_worktrees_mod", SCRIPT)
+
+    def test_apply_refuses_if_an_ignored_file_appears_after_planning(self) -> None:
+        mod = self.script()
+        self.ignore(".env")
+        path = self.merged_worktree("late")
+        worktrees, branches, prunable_admin = mod.plan_prune(
+            repo=self.repo,
+            base_ref="origin/main",
+            cwd=self.repo,
+            keep_paths=set(),
+            keep_branches=set(),
+            include_gone=False,
+            min_age_seconds=0,
+            process_cwds=set(),
+        )
+        self.assertEqual([item.path for item in worktrees if item.action == "remove"], [str(path)])
+        (path / ".env").write_text("TOKEN=1\n")
+        with self.assertRaisesRegex(RuntimeError, r"changed after planning: ignored files \(\.env\)"):
+            mod.apply_prune(self.repo, worktrees, branches, prunable_admin, base_ref="origin/main")
+        self.assertTrue((path / ".env").exists())
+
+    def test_apply_refuses_if_worktree_or_branch_advances_after_planning(self) -> None:
+        mod = self.script()
 
         wt = self.add_worktree("toctou", "-b", "feat/toctou", "origin/main")
         (wt / "shipped.txt").write_text("v1\n")

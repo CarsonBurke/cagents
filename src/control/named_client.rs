@@ -202,15 +202,22 @@ impl ControlClient {
         listed: crate::agent_execution::directory::Listed,
         answerers: bool,
     ) -> Result<Option<crate::agent_execution::directory::ListingWithAnswerers>, ControlError> {
-        use crate::terminal_ipc::named::SessionListing;
-        if !self.supports(SessionListing::CAPABILITY) {
+        use crate::terminal_ipc::named::{SessionListing, SessionListingV2};
+        let background = self.supports(SessionListingV2::CAPABILITY);
+        if !background && !self.supports(SessionListing::CAPABILITY) {
             return Ok(None);
         }
         let authority = self.device_authority(authority)?;
-        self.request_named(SessionListing {
+        let request = SessionListing {
             authority,
             listed,
             answerers,
+        };
+        Ok(if background {
+            self.request_named(SessionListingV2(request))?
+                .map(|reply| reply.0)
+        } else {
+            self.request_named(request)?.map(|reply| reply.0)
         })
     }
 

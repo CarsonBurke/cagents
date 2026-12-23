@@ -424,7 +424,7 @@ impl Load {
                 .entry(account.id())
                 .or_default()
                 .push(capacity::Session {
-                    working: handle.activity() == crate::agent::ActivityState::Working,
+                    working: handle.activity().goes_on(),
                     began_at: None,
                     finished_at: handle.finished_at(),
                     autonomous: autonomous.contains(&id),
