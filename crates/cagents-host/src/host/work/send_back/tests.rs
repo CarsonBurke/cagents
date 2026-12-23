@@ -1,0 +1,580 @@
+//! Whether and what an agent is told, on a real repository's board with the
+//! sessions, the mailbox and GitHub's answers a daemon would have.
+
+use super::{
+    super::{
+        forge,
+        holders::tests::{Daemon, FIRST, SECOND, append, at, printed, ran, sent},
+    },
+    *,
+};
+use crate::{
+    agent::Provider,
+    agent_execution::{Destination, ResultSummary, Spec, State, Submit, Surface, Target, Update},
+    chat::runtime::Handle as Chat,
+    github::GitHubRepoKey,
+    model::TerminalId,
+    repository::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput},
+    work::Read,
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+const START: u64 = 60;
+
+/// What GitHub says of every pull request, and how often it was asked.
+#[derive(Clone)]
+struct Facts {
+    pull_request: Value,
+    reviews: Vec<Value>,
+    /// The checks of the base branch's last commit.
+    base: Vec<Value>,
+    asked: usize,
+}
+
+struct Forge(Mutex<Facts>);
+
+impl ProcessExecutor for Forge {
+    fn execute(
+        &self,
+        command: &CommandSpec,
+        _: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        let mut facts = self.0.lock().unwrap();
+        facts.asked += 1;
+        let arguments: Vec<_> = command
+            .arguments
+            .iter()
+            .map(|argument| argument.to_string_lossy())
+            .collect();
+        let value = |name: &str| {
+            arguments
+                .iter()
+                .find_map(|argument| argument.strip_prefix(name)?.strip_prefix('='))
+        };
+        let query = value("query").unwrap();
+        let repository = if query.contains("CagentsBaseChecks") {
+            json!({
+                "ref": {"target": {"history": {"nodes": [checked(&facts.base)]}}},
+                "pullRequest": {"commits": {"nodes": []}},
+            })
+        } else if query.contains("latestOpinionatedReviews") {
+            json!({"pullRequest": {
+                "latestOpinionatedReviews": {
+                    "nodes": facts.reviews,
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                },
+                "recorded": {
+                    "nodes": [],
+                    "pageInfo": {"hasPreviousPage": false, "startCursor": null},
+                },
+                "history": {"nodes": []},
+            }})
+        } else {
+            let number: u64 = value("p0").unwrap().parse().unwrap();
+            let mut node = opened(number, "fix/login", &facts.pull_request);
+            node["__typename"] = "PullRequest".into();
+            let checks = node["statusCheckRollup"].take();
+            let checks = checks.as_array().cloned().unwrap_or_default();
+            node["commits"] = json!({"nodes": [{"commit": checked(&checks)}]});
+            json!({"p0": node})
+        };
+        Ok(ProcessOutput {
+            success: true,
+            exit_code: Some(0),
+            signal: None,
+            stdout: json!({"data": {"repository": repository}})
+                .to_string()
+                .into_bytes(),
+            stderr: Vec::new(),
+        })
+    }
+}
+
+/// A commit with `checks`, as GraphQL lists them.
+fn checked(checks: &[Value]) -> Value {
+    json!({"statusCheckRollup": {"contexts": {
+        "totalCount": checks.len(),
+        "pageInfo": {"hasNextPage": false, "endCursor": null},
+        "nodes": checks,
+    }}})
+}
+
+fn run(name: &str, conclusion: &str) -> Value {
+    json!({
+        "__typename": "CheckRun", "name": name, "status": "COMPLETED",
+        "conclusion": conclusion, "detailsUrl": null,
+        "startedAt": "2026-11-01T00:00:00Z", "completedAt": null,
+    })
+}
+
+/// My open pull request from `branch`, with `more` said of it.
+fn opened(number: u64, branch: &str, more: &Value) -> Value {
+    let mut value = printed(
+        number,
+        "me",
+        branch,
+        json!({"state": "OPEN", "mergeable": "MERGEABLE", "statusCheckRollup": []}),
+    );
+    value
+        .as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    value
+}
+
+/// A daemon whose board has pull request #7, the watcher and what GitHub says.
+struct Fixture {
+    daemon: Daemon,
+    forge: Arc<Forge>,
+    watcher: Watcher<Forge>,
+}
+
+impl Fixture {
+    /// GitHub says `more` of #7.
+    fn new(more: Value) -> Self {
+        let forge = Arc::new(Forge(Mutex::new(Facts {
+            pull_request: more,
+            reviews: Vec::new(),
+            base: Vec::new(),
+            asked: 0,
+        })));
+        let watcher = watcher(&forge);
+        let fixture = Self {
+            daemon: Daemon::new(),
+            forge,
+            watcher,
+        };
+        fixture.list(START);
+        fixture
+    }
+
+    /// The board reads GitHub at `minute`.
+    fn list(&self, minute: u64) {
+        let more = self.forge.0.lock().unwrap().pull_request.clone();
+        self.list_all(minute, vec![opened(7, "fix/login", &more)]);
+    }
+
+    fn list_all(&self, minute: u64, pull_requests: Vec<Value>) {
+        let ours = GitHubRepoKey::new("github.com", None, "me", "repo").unwrap();
+        let repository = self.daemon.repository();
+        let mut shared = self.daemon.work.shared();
+        let tracked = shared.projects.get_mut(&repository).unwrap();
+        tracked.snapshot = Some(Arc::new(forge::Snapshot {
+            repository: ours.clone(),
+            remotes: vec![ours],
+            pull_requests: pull_requests
+                .into_iter()
+                .map(|value| serde_json::from_value(value).unwrap())
+                .collect(),
+            others: BTreeMap::new(),
+            read: Some(Read {
+                at_unix_ms: at(minute),
+                reader: 1,
+            }),
+            others_read: BTreeMap::new(),
+            validator: None,
+        }));
+    }
+
+    fn says(&self, more: Value) {
+        self.forge.0.lock().unwrap().pull_request = more;
+    }
+
+    /// An agent that `origin` started and that finished its task and exited,
+    /// in `conversation`.
+    fn finished(&self, conversation: &str, origin: &Origin) -> (AgentId, TerminalId) {
+        self.agent(conversation, origin, Chat::fixture_ended_remote())
+    }
+
+    fn agent(&self, conversation: &str, origin: &Origin, chat: Chat) -> (AgentId, TerminalId) {
+        let daemon = &self.daemon;
+        let app = daemon.root.join("app");
+        let id = daemon.host_chat(Provider::Claude, conversation, &app, chat);
+        let session = daemon.host.lock().unwrap().chats[&id].current_session();
+        let session = HostedSession::Chat(session);
+        let registry = agent_execution::registry(&daemon.host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        let request = Submit {
+            name: None,
+            destination: Destination::New(Spec {
+                provider: Provider::Claude,
+                account: None,
+                target: Target {
+                    repository: daemon.repository(),
+                    directory: app,
+                    placement: None,
+                },
+                surface: Surface::Chat,
+                model: None,
+                permission_mode: Some("plan".into()),
+                reasoning_effort: None,
+            }),
+            prompt: "Fix the login".into(),
+            idempotency_key: conversation.into(),
+        };
+        let accepted = registry.submit_agent(origin, &request, 1).unwrap();
+        registry
+            .bind_agent(accepted.agent.id, None, session.clone())
+            .unwrap();
+        registry.register_agent_authority(&session).unwrap();
+        let started = Update::Started {
+            provider_key: conversation.into(),
+        };
+        let run = registry
+            .update_agent_run(accepted.run.id, accepted.run.revision, started, 2)
+            .unwrap();
+        let finished = Update::Finished {
+            state: State::Succeeded,
+            result: ResultSummary::default(),
+        };
+        registry
+            .update_agent_run(run.id, run.revision, finished, 3)
+            .unwrap();
+        (accepted.agent.id, id)
+    }
+
+    /// `session` of `conversation` pushes `branch` to `owner`'s repository.
+    fn pushes(&mut self, session: TerminalId, conversation: &str, owner: &str, branch: &str) {
+        let pushed = ran(
+            1,
+            &self.daemon.root.join("app"),
+            &format!("git push {owner} {branch}"),
+            &sent(owner, branch),
+        );
+        append(&self.daemon.claude(conversation), &pushed);
+        self.daemon.turn(session);
+    }
+
+    /// The agent the person gave #7 to, which pushed it and finished.
+    fn handed_over(&mut self) -> AgentId {
+        let (agent, session) = self.finished(FIRST, &Origin::User);
+        self.pushes(session, FIRST, "me", "fix/login");
+        self.daemon.work.handed_over(agent);
+        agent
+    }
+
+    /// The watcher looks twice, far enough apart that an agent that rested
+    /// all the while has finished.
+    fn look(&mut self, minute: u64) {
+        for now in [at(minute), at(minute + 1)] {
+            self.watcher
+                .pass(&self.daemon.work, &self.daemon.host, now)
+                .unwrap();
+        }
+    }
+
+    fn row(&self, number: u64) -> Option<SendBack> {
+        self.daemon
+            .work
+            .held(&self.daemon.host, &Scope::All)
+            .unwrap()
+            .sent_back(&self.daemon.repository(), number)
+            .cloned()
+    }
+
+    fn message(&self, number: u64, problem: Problem) -> Option<Message> {
+        let name = format!("github.com/me/repo#{number}");
+        let id = message_id(&name, "abc", &BTreeSet::from([problem]));
+        let registry = agent_execution::registry(&self.daemon.host).unwrap();
+        let message = registry.lock().unwrap().message(id);
+        message.unwrap()
+    }
+
+    fn agent_record(&self, id: AgentId) -> Agent {
+        let registry = agent_execution::registry(&self.daemon.host).unwrap();
+        let agent = registry.lock().unwrap().agent(id);
+        agent.unwrap()
+    }
+
+    fn asked(&self) -> usize {
+        self.forge.0.lock().unwrap().asked
+    }
+}
+
+fn watcher(forge: &Arc<Forge>) -> Watcher<Forge> {
+    Watcher::new(GitHubService::new("gh", forge.clone()), || Ok(true))
+}
+
+fn conflicting() -> Value {
+    json!({"mergeable": "CONFLICTING"})
+}
+
+fn check(name: &str) -> Problem {
+    Problem::Check {
+        workflow: String::new(),
+        name: name.into(),
+    }
+}
+
+#[test]
+fn an_agent_is_told_of_a_conflict_once_and_as_cagents() {
+    let mut fixture = Fixture::new(conflicting());
+    let agent = fixture.handed_over();
+    let before = fixture.agent_record(agent);
+    let pass = |fixture: &mut Fixture, now| {
+        let Fixture {
+            daemon, watcher, ..
+        } = fixture;
+        watcher.pass(&daemon.work, &daemon.host, now).unwrap()
+    };
+    // It has only just been seen at rest.
+    let again = pass(&mut fixture, at(61));
+    assert_eq!(again, Some(Duration::from_millis(QUIET)));
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+
+    pass(&mut fixture, at(61) + QUIET);
+    let message = fixture.message(7, Problem::Conflict).unwrap();
+    assert!(message.from.is_cagents());
+    assert_eq!(
+        message.body,
+        "Pull request #7 conflicts with main at abc. Bring the branch up to date and push."
+    );
+    assert_eq!(fixture.row(7), Some(SendBack::Sent));
+    // The message carries no settings, so the agent may do what it could.
+    assert_eq!(fixture.agent_record(agent), before);
+
+    let told = |fixture: &Fixture| {
+        let name = ["github.com/me/repo#7".to_owned()];
+        fixture
+            .daemon
+            .work
+            .store(|store| store.told(&name))
+            .unwrap()
+            .remove(&name[0])
+            .unwrap()
+            .len()
+    };
+    fixture.look(70);
+    assert_eq!(told(&fixture), 1);
+    fixture.daemon.restart();
+    fixture.watcher = watcher(&fixture.forge);
+    let session = message.to.lineage.unwrap().0;
+    fixture.daemon.turn(session);
+    fixture.list(80);
+    fixture.look(81);
+    assert_eq!(told(&fixture), 1);
+    assert_eq!(fixture.row(7), Some(SendBack::Sent));
+}
+
+#[test]
+fn a_send_that_a_restart_cut_short_is_posted_under_the_same_id() {
+    let mut fixture = Fixture::new(conflicting());
+    let agent = fixture.handed_over();
+    let recipient = Lineage(fixture.agent_record(agent).session.unwrap().id());
+    let problems = BTreeSet::from([Problem::Conflict]);
+    let sending = |head: &str| Sending {
+        message: message_id("github.com/me/repo#7", head, &problems),
+        pull_request: "github.com/me/repo#7".into(),
+        repository: "github.com/me/repo".into(),
+        recipient,
+        head: head.into(),
+        causes: BTreeSet::from([Problem::Conflict.key()]),
+        body: "Written before the restart".into(),
+        at_unix_ms: at(30),
+    };
+    for head in ["abc", "old"] {
+        let begun = fixture
+            .daemon
+            .work
+            .store(|store| store.begin_send(&sending(head)));
+        assert_eq!(begun, Some(true));
+    }
+    fixture.look(61);
+    let message = fixture.message(7, Problem::Conflict).unwrap();
+    assert_eq!(message.body, "Written before the restart");
+    let left = fixture.daemon.work.store(|store| store.unposted()).unwrap();
+    assert_eq!(left, []);
+    let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
+    let old = registry.lock().unwrap().message(sending("old").message);
+    assert_eq!(old.unwrap(), None, "that commit is no longer its head");
+}
+
+#[test]
+fn nobody_is_told_of_work_that_was_not_handed_over_or_with_the_setting_off() {
+    let mut fixture = Fixture::new(conflicting());
+    let (agent, session) = fixture.finished(FIRST, &Origin::User);
+    fixture.pushes(session, FIRST, "me", "fix/login");
+    fixture.look(61);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+
+    fixture.daemon.work.handed_over(agent);
+    fixture.watcher.enabled = || Ok(false);
+    fixture.look(63);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+    assert_eq!(fixture.row(7), None);
+    assert_eq!(fixture.asked(), 0);
+
+    fixture.watcher.enabled = || Ok(true);
+    fixture.look(65);
+    assert!(fixture.message(7, Problem::Conflict).is_some());
+}
+
+#[test]
+fn nobody_is_told_where_the_holder_is_in_doubt() {
+    // It pushed a branch of the same name to its own fork.
+    let mut fixture = Fixture::new(conflicting());
+    let (agent, session) = fixture.finished(FIRST, &Origin::User);
+    fixture.daemon.work.handed_over(agent);
+    fixture.pushes(session, FIRST, "someone", "fix/login");
+    fixture.look(61);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+
+    // Another agent, which only reviews, commits a scratch file after the
+    // one that pushed: it holds the branch, but it isn't its to finish.
+    let mut fixture = Fixture::new(conflicting());
+    fixture.handed_over();
+    let (reviewer, session) = fixture.finished(SECOND, &Origin::User);
+    fixture.daemon.work.handed_over(reviewer);
+    let committed = ran(
+        5,
+        &fixture.daemon.login(),
+        "git commit -m scratch",
+        "[fix/login 1234567] scratch\n 1 file changed, 1 insertion(+)\n",
+    );
+    append(&fixture.daemon.claude(SECOND), &committed);
+    fixture.daemon.turn(session);
+    fixture.look(61);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+}
+
+#[test]
+fn a_closed_agent_is_not_reopened() {
+    let mut fixture = Fixture::new(conflicting());
+    let agent = fixture.handed_over();
+    let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .close_agent(&Origin::User, agent)
+        .unwrap();
+    fixture.look(61);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+    let row = fixture.row(7).unwrap();
+    assert_eq!(row, SendBack::AgentClosed);
+    assert_eq!(row.label().unwrap(), "Needs you: its agent is closed");
+}
+
+#[test]
+fn what_someone_else_wrote_to_the_agent_goes_first() {
+    let mut fixture = Fixture::new(conflicting());
+    let agent = fixture.handed_over();
+    let session = fixture.agent_record(agent).session.unwrap().id();
+    let theirs = Message {
+        id: MessageId::new(),
+        from: Party::user(),
+        to: Party {
+            lineage: Some(Lineage(session)),
+            ..Party::user()
+        },
+        reply_to: None,
+        body: "Rename the button first".into(),
+        wait_until_ms: None,
+        state: MessageState::Pending,
+        created_ms: at(50),
+    };
+    let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
+    registry.lock().unwrap().post_message(&theirs).unwrap();
+    fixture.look(61);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+}
+
+#[test]
+fn an_agents_own_agent_is_told_once_the_one_above_it_has_finished_too() {
+    let mut fixture = Fixture::new(conflicting());
+    // It waits for the person's answer.
+    let (parent, above) = fixture.agent(SECOND, &Origin::User, Chat::fixture_waiting_remote());
+    fixture.daemon.work.handed_over(parent);
+    let origin = Origin::Child {
+        parent: Lineage(above),
+    };
+    let (_, session) = fixture.finished(FIRST, &origin);
+    fixture.pushes(session, FIRST, "me", "fix/login");
+    fixture.look(61);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+
+    fixture.daemon.close(above);
+    fixture.look(63);
+    let message = fixture.message(7, Problem::Conflict).unwrap();
+    assert_eq!(message.to.lineage, Some(Lineage(session)));
+}
+
+#[test]
+fn a_conflict_that_is_gone_by_then_is_not_sent() {
+    let mut fixture = Fixture::new(conflicting());
+    fixture.handed_over();
+    fixture.says(json!({}));
+    fixture.look(61);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+    // Nor of a commit the board has yet to hear of.
+    fixture.says(json!({"mergeable": "CONFLICTING", "headRefOid": "def"}));
+    fixture.watcher = watcher(&fixture.forge);
+    fixture.look(63);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+}
+
+#[test]
+fn a_check_that_fails_on_the_base_too_is_not_sent_until_it_passes_there() {
+    let mut fixture = Fixture::new(json!({"statusCheckRollup": [run("test", "FAILURE")]}));
+    fixture.handed_over();
+    fixture.forge.0.lock().unwrap().base = vec![run("test", "FAILURE")];
+    fixture.look(61);
+    assert_eq!(fixture.message(7, check("test")), None);
+    assert_eq!(
+        fixture.row(7).and_then(|row| row.label()).as_deref(),
+        Some("`test` fails on main too")
+    );
+
+    fixture.forge.0.lock().unwrap().base = vec![run("test", "SUCCESS")];
+    // What was read of the base stands for some minutes.
+    fixture.watcher = watcher(&fixture.forge);
+    fixture.look(70);
+    assert_eq!(
+        fixture.message(7, check("test")).unwrap().body,
+        "The check \"test\" failed on pull request #7 at abc. Find out why, fix it and push."
+    );
+}
+
+#[test]
+fn a_review_is_sent_without_its_text() {
+    let mut fixture = Fixture::new(json!({}));
+    fixture.handed_over();
+    fixture.forge.0.lock().unwrap().reviews = vec![json!({
+        "id": "PRR_1", "state": "CHANGES_REQUESTED", "author": {"login": "reviewer"},
+        "commit": {"oid": "abc"},
+    })];
+    fixture.look(61);
+    assert_eq!(
+        fixture
+            .message(7, Problem::Review("PRR_1".into()))
+            .unwrap()
+            .body,
+        "A reviewer asked for changes on pull request #7. Read the review, make the changes and push. Then ask the reviewer to look again."
+    );
+}
+
+#[test]
+fn branches_one_landing_put_in_conflict_are_sent_back_one_after_another() {
+    let mut fixture = Fixture::new(conflicting());
+    fixture.handed_over();
+    let (agent, session) = fixture.finished(SECOND, &Origin::User);
+    fixture.pushes(session, SECOND, "me", "fix/other");
+    fixture.daemon.work.handed_over(agent);
+    fixture.list_all(
+        START,
+        vec![
+            opened(7, "fix/login", &conflicting()),
+            opened(8, "fix/other", &conflicting()),
+        ],
+    );
+    let told = |fixture: &Fixture| {
+        [7, 8]
+            .into_iter()
+            .filter(|number| fixture.message(*number, Problem::Conflict).is_some())
+            .count()
+    };
+    fixture.look(61);
+    assert_eq!(told(&fixture), 1);
+    fixture.look(65);
+    assert_eq!(told(&fixture), 2);
+}

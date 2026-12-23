@@ -620,6 +620,12 @@ impl Handle {
         self.change(|record| record.stop(id, turn))
     }
 
+    /// Whether the chat's last turn ended because someone asked it to stop.
+    /// Not known of what was stopped before this daemon started.
+    pub(super) fn was_stopped(&self, id: TerminalId) -> bool {
+        self.lock().record.stopped.contains_key(&id)
+    }
+
     /// The chat's last turn failed.
     #[must_use = "a change is announced to the windows"]
     fn failed(&self, session: &Session) -> bool {

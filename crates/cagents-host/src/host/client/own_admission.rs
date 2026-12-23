@@ -225,6 +225,7 @@ pub(super) fn start_agent<'gate>(
         admit_shared_request(host, client_id, request)?;
         Ok(())
     })?;
+    crate::host::agent_execution::handed_over(host, authority, submit, &accepted);
     Ok((
         ServerResponse::Agent(crate::agent_execution::Reply::Accepted(accepted)).into(),
         Vec::new(),

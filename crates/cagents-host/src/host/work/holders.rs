@@ -32,13 +32,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) use lookup::Sessions;
+
 mod lookup;
 mod reading;
 mod show;
 mod touches;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// A turn's last lines are written after it is reported over.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -55,7 +57,7 @@ const TOLD: Duration = Duration::from_secs(5);
 pub(super) struct Holders {
     pub(super) signal: Signal,
     /// Whether there is a store to save to; without one nothing is read.
-    saved: bool,
+    pub(super) saved: bool,
     /// Sessions whose conversation may have more to read.
     woken: Mutex<BTreeSet<TerminalId>>,
     /// Holders whose state someone has asked for since it last changed.
@@ -95,6 +97,17 @@ impl Holders {
         if lock(&self.woken).insert(session) || named {
             self.signal.notify();
         }
+    }
+
+    /// Something shown beside holders changed.
+    pub(super) fn tell_again(&self) {
+        self.changed.store(true, Ordering::Release);
+        self.signal.notify();
+    }
+
+    /// Whether a holder may still be an earlier one.
+    pub(super) fn is_reading(&self) -> bool {
+        self.reading.load(Ordering::Acquire)
     }
 
     /// Which holders windows were last told of.

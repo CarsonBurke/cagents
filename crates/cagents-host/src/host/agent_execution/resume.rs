@@ -1367,6 +1367,28 @@ fn start_prepared(asked: &Session, prepared: Session) -> Result<Session, String>
     Ok(prepared)
 }
 
+/// Reopens the conversation of an agent a person talks to, which messages
+/// reach only while it runs, after its provider ended by itself. Does nothing
+/// while it runs. Its caller holds the daemon control gate.
+pub(in crate::host) fn reopen_ended(host: &SharedHost, agent: &Agent) -> Result<(), String> {
+    let gate = start_gate(host, agent.id);
+    let _start = gate.lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry(host)?;
+    let agent = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent(agent.id)?;
+    let Some(HostedSession::Chat(session)) = agent.session.as_ref().filter(|_| !agent.closed)
+    else {
+        return Err("The agent has no open conversation".into());
+    };
+    let Some(source) = descriptor(host, &registry, session.id, Some(&agent))? else {
+        return Ok(());
+    };
+    open_for_work(host)?;
+    super::resume(host, &registry, &agent, &source).map(drop)
+}
+
 /// Refuses new work while the daemon is closing or an update holds it back,
 /// as the courier's own starts are refused.
 fn open_for_work(host: &SharedHost) -> Result<(), String> {

@@ -1,0 +1,864 @@
+//! Sends the problems of a pull request back to the agent that holds it, for
+//! work the person handed over: a conflict, a failed check, or a review that
+//! asks for changes.
+//!
+//! Work is handed over when the person gives a new agent its task; what that
+//! agent starts, however deep, belongs to it. Nothing else counts, and a pull
+//! request whose holder is in any doubt is left alone. The agent is told as
+//! cagents, never as the person, by the mailbox every message goes through,
+//! once it and those that started it have been at rest for a moment. Whatever
+//! the agent may do it may do as before: a message carries no settings.
+//!
+//! One thread decides about every pull request in turn, from what the Work
+//! board read of it, and asks GitHub again before it sends. What was sent is
+//! in [`super::store`], so neither a restart nor a second look repeats it.
+
+use super::{
+    super::{
+        agent_execution::{self, SharedRegistry, mailbox},
+        model::Registry,
+        notifications,
+        state::SharedHost,
+    },
+    Handle, Signal,
+    holders::Sessions,
+    now_unix_ms,
+    store::{Sending, Told},
+};
+use crate::{
+    agent_execution::{
+        Agent, HostedSession, Lineage, Origin,
+        mailbox::{Message, Party, State as MessageState},
+    },
+    github::{BaseChecks, GitHubService, Numbered, Objection, OnBase, PullRequest, PullRequestKey},
+    model::{AgentId, MessageId},
+    repository::ProcessExecutor,
+    work::{
+        Scope,
+        holders::{SendBack, SentBack, Standing},
+    },
+};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::PathBuf,
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+mod decide;
+#[cfg(test)]
+mod tests;
+
+use decide::{Problem, body, decide, quotable, reading};
+
+/// Changes that arrive together are looked at once.
+const FLOOR: Duration = Duration::from_secs(10);
+/// How long an agent is at rest before it has finished, in milliseconds: one
+/// between two steps rests for less, and its last push is read by then.
+const QUIET: u64 = 30_000;
+/// How far apart agents are told of conflicts in one repository, in
+/// milliseconds: one landing can put every open branch in conflict.
+const SPREAD: u64 = 2 * 60 * 1_000;
+/// How soon what could not be read or sent is tried again.
+const RETRY: Duration = Duration::from_secs(60);
+/// How long what GitHub said of a base branch's checks stands, and how soon a
+/// problem nobody could be told of is looked at again.
+const AGAIN: Duration = Duration::from_secs(5 * 60);
+/// How soon an agent that could not be reopened is tried again.
+const REOPEN: Duration = Duration::from_secs(30 * 60);
+/// How long GitHub may take to answer.
+const TIMEOUT: Duration = Duration::from_secs(20);
+/// How long sends are remembered, in milliseconds.
+const KEPT: u64 = 180 * 24 * 60 * 60 * 1_000;
+/// How many agents may have started one another. More is a damaged record.
+const DEEPEST: usize = 32;
+
+/// What the service shares with the thread.
+#[derive(Default)]
+pub(super) struct Shared {
+    pub(super) signal: Signal,
+    shown: Mutex<Shown>,
+}
+
+/// What rows say, by project and pull request.
+type Shown = BTreeMap<(PathBuf, u64), SendBack>;
+
+impl Shared {
+    fn shown(&self) -> MutexGuard<'_, Shown> {
+        self.shown.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Handle {
+    /// The person gave `agent` its task.
+    pub(in crate::host) fn handed_over(&self, agent: AgentId) {
+        self.store(|store| store.hand_over(agent, now_unix_ms()));
+        self.0.send_back.signal.notify();
+    }
+
+    /// What became of the problems of the pull requests in `scope`.
+    pub(super) fn sent_back(
+        &self,
+        host: &SharedHost,
+        scope: &Scope,
+    ) -> Result<Vec<SentBack>, String> {
+        if self.0.send_back.shown().is_empty() {
+            return Ok(Vec::new());
+        }
+        let (projects, _) = self.known(host, scope)?;
+        Ok(self
+            .0
+            .send_back
+            .shown()
+            .iter()
+            .filter(|((shown, _), _)| projects.iter().any(|project| project.repository == *shown))
+            .map(|((project, number), state)| SentBack {
+                project: project.clone(),
+                number: *number,
+                state: state.clone(),
+            })
+            .collect())
+    }
+
+    pub(super) fn send_back_loop(&self) {
+        if !self.0.holders.saved {
+            return;
+        }
+        let mut watcher = Watcher::new(
+            GitHubService::system("gh"),
+            notifications::send_problems_back,
+        );
+        let signal = &self.0.send_back.signal;
+        while let Some(observed) = signal.observe() {
+            let Some(host) = self.0.host.upgrade() else {
+                break;
+            };
+            let started = Instant::now();
+            let wait = super::super::service::attempt("Sending problems back", || {
+                watcher.pass(self, &host, now_unix_ms())
+            })
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "problems with pull requests are not sent back for now");
+                Some(RETRY)
+            });
+            drop(host);
+            signal.wait_for_change(observed, wait);
+            signal.pause_until(started + FLOOR);
+        }
+    }
+
+    fn show(&self, shown: Shown) {
+        let mut before = self.0.send_back.shown();
+        if *before == shown {
+            return;
+        }
+        *before = shown;
+        drop(before);
+        self.0.holders.tell_again();
+    }
+}
+
+/// An open pull request that belongs to work the person handed over.
+struct Candidate {
+    project: PathBuf,
+    key: PullRequestKey,
+    pull_request: PullRequest,
+    /// When GitHub last said what `pull_request` is.
+    read_at_unix_ms: u64,
+    /// The agent that holds it, the one that started that, and so on up to
+    /// the one the person gave the work to.
+    chain: Vec<(Lineage, Agent)>,
+}
+
+impl Candidate {
+    /// What its sends are written down under.
+    fn name(&self) -> String {
+        self.key.canonical()
+    }
+}
+
+/// Whether a pull request's agent can be told something.
+#[derive(Debug, PartialEq)]
+enum Readiness {
+    /// It and those above it have been at rest since.
+    Ready {
+        since_unix_ms: u64,
+    },
+    /// Not yet: until then, or until something happens.
+    Wait(Option<u64>),
+    NeedsYou(SendBack),
+}
+
+/// What became of an attempt to send.
+enum Attempt {
+    Sent,
+    /// It has to be looked at again.
+    Later,
+    NeedsYou(SendBack),
+}
+
+/// State only the thread touches.
+struct Watcher<E> {
+    github: GitHubService<E>,
+    enabled: fn() -> Result<bool, String>,
+    started: bool,
+    /// Since when each agent has been seen at rest.
+    at_rest: HashMap<Lineage, u64>,
+    /// The reviews that ask for changes, with when the pull request was last
+    /// updated as they were read. `None` when they could not be.
+    reviews: HashMap<String, (String, Instant, Option<Vec<Objection>>)>,
+    /// How checks fare on the base of a pull request, by both.
+    bases: HashMap<(String, String), (Instant, Option<BaseChecks>)>,
+    /// Sends that came to nothing.
+    tried: HashMap<String, Tried>,
+}
+
+struct Tried {
+    /// When it may be tried again.
+    until: Instant,
+    /// What the row says until then, if the agent could not be reopened.
+    shown: Option<SendBack>,
+}
+
+impl<E: ProcessExecutor> Watcher<E> {
+    fn new(github: GitHubService<E>, enabled: fn() -> Result<bool, String>) -> Self {
+        Self {
+            github,
+            enabled,
+            started: false,
+            at_rest: HashMap::new(),
+            reviews: HashMap::new(),
+            bases: HashMap::new(),
+            tried: HashMap::new(),
+        }
+    }
+
+    /// Looks at every pull request once. Returns how long nothing more is to
+    /// be done unless something happens: for ever, for `None`.
+    fn pass(
+        &mut self,
+        work: &Handle,
+        host: &SharedHost,
+        now_unix_ms: u64,
+    ) -> Result<Option<Duration>, String> {
+        let handed_over = if (self.enabled)()? {
+            work.store(|store| store.handed_over())
+                .ok_or("what was handed over could not be read")?
+        } else {
+            BTreeSet::new()
+        };
+        if handed_over.is_empty() {
+            self.at_rest.clear();
+            work.show(Shown::new());
+            return Ok(None);
+        }
+        // Until then the holder may be an earlier one.
+        if work.0.holders.is_reading() {
+            return Ok(Some(RETRY));
+        }
+        if !self.started {
+            self.started = true;
+            work.store(|store| store.forget_sends(now_unix_ms.saturating_sub(KEPT)));
+        }
+        let registry = agent_execution::registry(host)?;
+        let candidates = candidates(work, host, &registry, &handed_over)?;
+        let names: BTreeSet<_> = candidates.iter().map(Candidate::name).collect();
+        self.reviews.retain(|name, _| names.contains(name));
+        self.bases.retain(|(name, _), _| names.contains(name));
+        self.tried.retain(|name, _| names.contains(name));
+        let names: Vec<_> = names.into_iter().collect();
+        let told = work
+            .store(|store| store.told(&names))
+            .ok_or("what was sent back could not be read")?;
+        let sessions = Sessions::read(host)?;
+        let agents = candidates.iter().flat_map(|candidate| &candidate.chain);
+        self.at_rest
+            .retain(|lineage, _| agents.clone().any(|(known, _)| known == lineage));
+        self.note_rest(host, &registry, &sessions, agents, now_unix_ms)?;
+        post_left(work, host, &registry, &candidates)?;
+        let mut shown = Shown::new();
+        let mut next = None;
+        for candidate in &candidates {
+            if work.0.send_back.signal.observe().is_none() {
+                return Ok(None);
+            }
+            let told = told
+                .get(&candidate.name())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let (state, again) = self.consider(
+                work,
+                host,
+                &registry,
+                &sessions,
+                candidate,
+                told,
+                now_unix_ms,
+            )?;
+            if let Some(state) = state {
+                let row = (candidate.project.clone(), candidate.key.number);
+                shown.insert(row, state);
+            }
+            next = [next, again].into_iter().flatten().min();
+        }
+        work.show(shown);
+        Ok(next)
+    }
+
+    /// Decides about one pull request and tells its agent what it is to be
+    /// told. Returns what its row says and when to look again.
+    fn consider(
+        &mut self,
+        work: &Handle,
+        host: &SharedHost,
+        registry: &SharedRegistry,
+        sessions: &Sessions<'_>,
+        candidate: &Candidate,
+        told: &[Told],
+        now_unix_ms: u64,
+    ) -> Result<(Option<SendBack>, Option<Duration>), String> {
+        let pull_request = &candidate.pull_request;
+        let (head, base) = (&pull_request.head_ref_oid, &pull_request.base_ref_name);
+        if head.is_empty() {
+            return Ok((None, None));
+        }
+        let objections = self.objections(work, candidate);
+        let mut read = reading(pull_request, objections.as_deref());
+        read.gone
+            .retain(|gone| told.iter().any(|told| !told.settled && told.cause == *gone));
+        if !read.gone.is_empty() {
+            work.store(|store| store.settle(&candidate.name(), &read.gone));
+        }
+        let mut again = None;
+        let on_base = self.leave_out_failures_of_base(work, candidate, told, &mut read.problems);
+        if read
+            .problems
+            .iter()
+            .any(|problem| !matches!(problem, Problem::Review(_)))
+            || on_base.is_some()
+        {
+            // The base may pass again, and GitHub may have changed its mind.
+            again = Some(AGAIN);
+        }
+        if read.problems.is_empty() {
+            return Ok((on_base, again));
+        }
+        let readiness = self.readiness(host, registry, sessions, &candidate.chain, now_unix_ms)?;
+        let settled = matches!(readiness, Readiness::Ready { since_unix_ms }
+            if candidate.read_at_unix_ms > since_unix_ms);
+        let step = decide(&read.problems, told, head, base, settled, now_unix_ms);
+        let shown = match (&readiness, step.shown) {
+            // Told, it will not get to it.
+            (Readiness::NeedsYou(why), Some(SendBack::Sent)) => Some(why.clone()),
+            (_, shown) => shown.or(on_base),
+        };
+        let wait = |until: u64| Duration::from_millis(until.saturating_sub(now_unix_ms));
+        let soonest = |at: Duration| Some(again.map_or(at, |again: Duration| again.min(at)));
+        if step.send.is_empty() {
+            return Ok((
+                shown,
+                match readiness {
+                    Readiness::Wait(Some(until)) => soonest(wait(until)),
+                    _ => again,
+                },
+            ));
+        }
+        match readiness {
+            Readiness::NeedsYou(why) => return Ok((Some(why), again)),
+            Readiness::Wait(until) => {
+                return Ok((shown, soonest(until.map_or(AGAIN, wait))));
+            }
+            Readiness::Ready { .. } => {}
+        }
+        if step.send.contains(&Problem::Conflict) {
+            let repository = candidate.key.repository.gh_selector();
+            let last = work
+                .store(|store| store.last_conflict_sent(&repository))
+                .ok_or("when a conflict was last sent could not be read")?;
+            if let Some(until) = last
+                .map(|last| last + SPREAD)
+                .filter(|at| *at > now_unix_ms)
+            {
+                return Ok((shown, soonest(wait(until))));
+            }
+        }
+        let name = candidate.name();
+        let ended = candidate
+            .chain
+            .first()
+            .is_some_and(|(holder, _)| sessions.standing_of(*holder) == Standing::Exited);
+        if let Some(tried) = self.tried.get(&name)
+            // The person may have reopened it since.
+            && (ended || tried.shown.is_none())
+            && let Some(left) = tried.until.checked_duration_since(Instant::now())
+        {
+            return Ok((tried.shown.clone().or(shown), soonest(left)));
+        }
+        self.tried.insert(
+            name.clone(),
+            Tried {
+                until: Instant::now() + RETRY,
+                shown: None,
+            },
+        );
+        match self.send(work, host, registry, candidate, &step.send, now_unix_ms) {
+            Ok(Attempt::Sent) => {
+                self.tried.remove(&name);
+                // It is about to be at work.
+                for (lineage, _) in &candidate.chain {
+                    self.at_rest.remove(lineage);
+                }
+                Ok((Some(SendBack::Sent), again))
+            }
+            Ok(Attempt::NeedsYou(why)) => {
+                let tried = Tried {
+                    until: Instant::now() + REOPEN,
+                    shown: Some(why.clone()),
+                };
+                self.tried.insert(name, tried);
+                Ok((Some(why), soonest(REOPEN)))
+            }
+            Ok(Attempt::Later) => Ok((shown, soonest(RETRY))),
+            Err(error) => {
+                tracing::warn!(%error, pull_request = %name, "a problem could not be sent back");
+                Ok((shown, soonest(RETRY)))
+            }
+        }
+    }
+
+    /// The reviews that ask for changes, read when the pull request changed.
+    fn objections(&mut self, work: &Handle, candidate: &Candidate) -> Option<Vec<Objection>> {
+        let updated = &candidate.pull_request.updated_at;
+        if let Some((at, read, objections)) = self.reviews.get(&candidate.name())
+            && at == updated
+            && (objections.is_some() || read.elapsed() < RETRY)
+        {
+            return objections.clone();
+        }
+        let objections = self
+            .github
+            .objections(&candidate.key, &work.0.cancellation)
+            .inspect_err(|error| tracing::debug!(%error, "reviews could not be read"))
+            .ok();
+        self.reviews.insert(
+            candidate.name(),
+            (updated.clone(), Instant::now(), objections.clone()),
+        );
+        objections
+    }
+
+    /// Takes the checks the agent was not told of from `problems` where they
+    /// fail without its changes too, or where nothing says whether they do.
+    /// Returns what a row says of the first that does.
+    fn leave_out_failures_of_base(
+        &mut self,
+        work: &Handle,
+        candidate: &Candidate,
+        told: &[Told],
+        problems: &mut BTreeSet<Problem>,
+    ) -> Option<SendBack> {
+        let head = &candidate.pull_request.head_ref_oid;
+        let base = &candidate.pull_request.base_ref_name;
+        let untold = |problem: &Problem| {
+            matches!(problem, Problem::Check { .. })
+                && !told
+                    .iter()
+                    .any(|told| told.cause == problem.key() && told.head == *head)
+        };
+        if !problems.iter().any(untold) {
+            return None;
+        }
+        let known = (candidate.name(), base.clone());
+        if self
+            .bases
+            .get(&known)
+            .is_none_or(|(read, _)| read.elapsed() >= AGAIN)
+        {
+            let checks = self
+                .github
+                .base_checks(&candidate.key, base, &work.0.cancellation)
+                .inspect_err(|error| tracing::debug!(%error, "the base's checks were not read"))
+                .ok();
+            self.bases.insert(known.clone(), (Instant::now(), checks));
+        }
+        let checks = self.bases.get(&known)?.1.as_ref();
+        let mut shown = None;
+        problems.retain(|problem| {
+            let Problem::Check { workflow, name } = problem else {
+                return true;
+            };
+            if !untold(problem) {
+                return true;
+            }
+            match checks.map(|checks| checks.of(workflow, name)) {
+                Some(OnBase::Passes | OnBase::Never) => true,
+                Some(OnBase::Fails) => {
+                    shown.get_or_insert_with(|| SendBack::FailsOnBase {
+                        check: quotable(name),
+                        base: quotable(base),
+                    });
+                    false
+                }
+                Some(OnBase::Unknown) | None => false,
+            }
+        });
+        shown
+    }
+
+    /// Notes which of `agents` have finished what they were doing, and since
+    /// when. Those that are gone do nothing.
+    fn note_rest<'a>(
+        &mut self,
+        host: &SharedHost,
+        registry: &SharedRegistry,
+        sessions: &Sessions<'_>,
+        agents: impl Iterator<Item = &'a (Lineage, Agent)>,
+        now_unix_ms: u64,
+    ) -> Result<(), String> {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        // What someone else wrote to one goes first.
+        let waiting = registry.pending_message_lineages_including_exact()?;
+        for (lineage, agent) in agents {
+            let standing = sessions.standing_of(*lineage);
+            let held = |session: &HostedSession| host.held_followups().is_held(session.id());
+            let rests = agent.closed
+                || standing == Standing::Closed
+                || matches!(
+                    standing,
+                    Standing::Idle | Standing::Scheduled | Standing::Exited
+                ) && !waiting.contains(lineage)
+                    && !agent.session.as_ref().is_some_and(held)
+                    && registry.unfinished_agent_runs(agent.id)?.is_empty();
+            if rests {
+                self.at_rest.entry(*lineage).or_insert(now_unix_ms);
+            } else {
+                self.at_rest.remove(lineage);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the first of `chain` can be told something: it and every agent
+    /// above it have finished.
+    fn readiness(
+        &self,
+        host: &SharedHost,
+        registry: &SharedRegistry,
+        sessions: &Sessions<'_>,
+        chain: &[(Lineage, Agent)],
+        now_unix_ms: u64,
+    ) -> Result<Readiness, String> {
+        let [(holder, agent), ..] = chain else {
+            return Ok(Readiness::Wait(None));
+        };
+        let session = match &agent.session {
+            _ if agent.closed || sessions.standing_of(*holder) == Standing::Closed => {
+                return Ok(Readiness::NeedsYou(SendBack::AgentClosed));
+            }
+            Some(HostedSession::Chat(session)) => session.id,
+            Some(HostedSession::Terminal(_)) => {
+                return Ok(Readiness::NeedsYou(SendBack::AgentInTerminal));
+            }
+            None => return Ok(Readiness::Wait(None)),
+        };
+        if host
+            .services()
+            .unfinished()
+            .is_some_and(|unfinished| unfinished.was_stopped(session))
+        {
+            return Ok(Readiness::NeedsYou(SendBack::AgentStopped));
+        }
+        if registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_has_unverified_run(agent.id)?
+        {
+            return Ok(Readiness::NeedsYou(SendBack::AgentCutOff));
+        }
+        // An older helper would show the message as the person's.
+        let shows_sender = host
+            .chat_presentation()
+            .handle(session)
+            .is_none_or(|chat| !chat.provider_running() || chat.accepts_cagents_frames());
+        let all_rest = chain
+            .iter()
+            .all(|(lineage, _)| self.at_rest.contains_key(lineage));
+        if !shows_sender || !all_rest {
+            return Ok(Readiness::Wait(None));
+        }
+        let since_unix_ms = chain
+            .iter()
+            .filter_map(|(lineage, _)| self.at_rest.get(lineage).copied())
+            .max()
+            .unwrap_or(now_unix_ms);
+        let ready = since_unix_ms.saturating_add(QUIET);
+        Ok(if now_unix_ms < ready {
+            Readiness::Wait(Some(ready))
+        } else {
+            Readiness::Ready { since_unix_ms }
+        })
+    }
+
+    /// Tells the agent of those of `problems` GitHub still has, at the same
+    /// commit, if the agent is still at rest.
+    fn send(
+        &mut self,
+        work: &Handle,
+        host: &SharedHost,
+        registry: &SharedRegistry,
+        candidate: &Candidate,
+        problems: &BTreeSet<Problem>,
+        now_unix_ms: u64,
+    ) -> Result<Attempt, String> {
+        let key = &candidate.key;
+        let cancellation = &work.0.cancellation;
+        let (answers, failure) = self.github.view_numbered_with_checks(
+            &key.repository,
+            &[key.number],
+            TIMEOUT,
+            cancellation,
+        );
+        if let Some(failure) = failure {
+            return Err(failure.to_string());
+        }
+        let Some(Numbered::PullRequest(now)) = answers.into_iter().next() else {
+            return Ok(Attempt::Later);
+        };
+        let head = &candidate.pull_request.head_ref_oid;
+        if now.state.0 != "OPEN" || now.head_ref_oid != *head {
+            return Ok(Attempt::Later);
+        }
+        let objections = if problems.iter().any(|one| matches!(one, Problem::Review(_))) {
+            let read = self.github.objections(key, cancellation);
+            Some(read.map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+        let still = reading(&now, objections.as_deref()).problems;
+        let problems: BTreeSet<_> = problems.intersection(&still).cloned().collect();
+        if problems.is_empty() {
+            return Ok(Attempt::Later);
+        }
+
+        let sessions = Sessions::read(host)?;
+        let Some(&(holder, _)) = candidate.chain.first() else {
+            return Ok(Attempt::Later);
+        };
+        // GitHub took its time: the agent may have begun something since, and
+        // the person may have turned this off.
+        if !(self.enabled)()? {
+            return Ok(Attempt::Later);
+        }
+        let handed_over = work
+            .store(|store| store.handed_over())
+            .ok_or("what was handed over could not be read")?;
+        let agents = chain(
+            &registry.lock().unwrap_or_else(|p| p.into_inner()),
+            &handed_over,
+            holder,
+        )?;
+        let Some((agents, (recipient, agent))) = agents
+            .as_deref()
+            .and_then(|agents| Some((agents, agents.first()?)))
+        else {
+            return Ok(Attempt::Later);
+        };
+        self.note_rest(host, registry, &sessions, agents.iter(), now_unix_ms)?;
+        match self.readiness(host, registry, &sessions, agents, now_unix_ms)? {
+            Readiness::Ready { .. } => {}
+            Readiness::Wait(_) => return Ok(Attempt::Later),
+            Readiness::NeedsYou(why) => return Ok(Attempt::NeedsYou(why)),
+        }
+        let sending = Sending {
+            message: message_id(&candidate.name(), head, &problems),
+            pull_request: candidate.name(),
+            repository: key.repository.gh_selector(),
+            recipient: *recipient,
+            head: head.clone(),
+            causes: problems.iter().map(Problem::key).collect(),
+            body: body(&problems, key.number, head, &now.base_ref_name),
+            at_unix_ms: now_unix_ms,
+        };
+        let takes_runs = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .takes_messages_as_runs(agent)?;
+        // An update holds new work, and what is sent now would start some.
+        mailbox::with_control(host, || -> Result<Attempt, String> {
+            // One a person talks to takes messages only while it runs.
+            if sessions.standing_of(*recipient) == Standing::Exited
+                && !takes_runs
+                && let Err(error) = agent_execution::reopen_ended(host, agent)
+            {
+                tracing::info!(%error, agent = %agent.id, "an agent was not reopened");
+                return Ok(Attempt::NeedsYou(SendBack::AgentCutOff));
+            }
+            let begun = work
+                .store(|store| store.begin_send(&sending))
+                .ok_or("a send could not be written down")?;
+            if begun {
+                post(work, host, registry, &sending)?;
+            }
+            Ok(Attempt::Sent)
+        })
+        .unwrap_or(Ok(Attempt::Later))
+    }
+}
+
+/// Posts what `sending` tells its agent, unless the mailbox has it already.
+fn post(
+    work: &Handle,
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    sending: &Sending,
+) -> Result<(), String> {
+    let message = Message {
+        id: sending.message,
+        from: Party::cagents(),
+        to: Party {
+            lineage: Some(sending.recipient),
+            ..Party::user()
+        },
+        reply_to: None,
+        body: sending.body.clone(),
+        wait_until_ms: None,
+        state: MessageState::Pending,
+        created_ms: sending.at_unix_ms,
+    };
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .keep_relayed_message(&message)
+        .map_err(|error| error.to_string())?;
+    work.store(|store| store.posted(sending.message));
+    mailbox::wake(host);
+    Ok(())
+}
+
+/// Posts what an earlier daemon wrote down and stopped before posting, if it
+/// still holds. What it was to say of another commit is withdrawn.
+fn post_left(
+    work: &Handle,
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    candidates: &[Candidate],
+) -> Result<(), String> {
+    let left = work
+        .store(|store| store.unposted())
+        .ok_or("what was not posted could not be read")?;
+    for sending in left {
+        let Some(candidate) = candidates
+            .iter()
+            .find(|candidate| candidate.name() == sending.pull_request)
+        else {
+            continue;
+        };
+        let holds = candidate.pull_request.head_ref_oid == sending.head
+            && candidate
+                .chain
+                .first()
+                .is_some_and(|(holder, agent)| *holder == sending.recipient && !agent.closed);
+        if !holds {
+            work.store(|store| store.withdraw(sending.message));
+        } else if let Some(Err(error)) =
+            mailbox::with_control(host, || post(work, host, registry, &sending))
+        {
+            tracing::warn!(%error, "what was to be sent back could not be posted");
+        }
+    }
+    Ok(())
+}
+
+/// The ID of the message that tells of `problems` at `head`: the same however
+/// often it is made, so that the mailbox keeps it once.
+fn message_id(pull_request: &str, head: &str, problems: &BTreeSet<Problem>) -> MessageId {
+    let mut hash = Sha256::new();
+    let keys = problems.iter().map(Problem::key);
+    for part in [pull_request.to_owned(), head.to_owned()]
+        .into_iter()
+        .chain(keys)
+    {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash.finalize()[..16]);
+    MessageId::from_uuid(uuid::Builder::from_custom_bytes(bytes).into_uuid())
+}
+
+/// The open pull requests whose holder is certain and works for the person on
+/// something they handed over.
+fn candidates(
+    work: &Handle,
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    handed_over: &BTreeSet<AgentId>,
+) -> Result<Vec<Candidate>, String> {
+    let (projects, known) = work.known(host, &Scope::All)?;
+    let mut candidates = Vec::new();
+    for project in projects {
+        let Some((known, snapshot)) = known
+            .get(&project.repository)
+            .and_then(|known| Some((known, known.snapshot.as_deref()?)))
+        else {
+            continue;
+        };
+        let open: Vec<_> = known
+            .listed()
+            .filter(|pull_request| pull_request.state.0 == "OPEN")
+            .collect();
+        let holders = work.surely_held(host, &project.repository, known, &open)?;
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        for (pull_request, holder) in open.into_iter().zip(holders) {
+            let Some(chain) = holder
+                .map(|holder| chain(&registry, handed_over, holder))
+                .transpose()?
+                .flatten()
+            else {
+                continue;
+            };
+            let Ok(key) = PullRequestKey::new(snapshot.repository.clone(), pull_request.number)
+            else {
+                continue;
+            };
+            candidates.push(Candidate {
+                project: project.repository.clone(),
+                key,
+                read_at_unix_ms: snapshot
+                    .read_of(pull_request)
+                    .map(|read| read.at_unix_ms)
+                    .unwrap_or_default(),
+                pull_request: pull_request.clone(),
+                chain,
+            });
+        }
+    }
+    Ok(candidates)
+}
+
+/// The agent of `lineage` and each that started the one before it, up to the
+/// first the person gave its task. `None` when there is none.
+fn chain(
+    registry: &Registry,
+    handed_over: &BTreeSet<AgentId>,
+    lineage: Lineage,
+) -> Result<Option<Vec<(Lineage, Agent)>>, String> {
+    let mut chain = Vec::new();
+    let mut next = lineage;
+    while chain.len() < DEEPEST {
+        let Some(agent) = registry.agent_of_lineage(next)? else {
+            return Ok(None);
+        };
+        let (id, origin) = (agent.id, agent.origin.clone());
+        chain.push((next, agent));
+        if handed_over.contains(&id) {
+            return Ok(Some(chain));
+        }
+        let Origin::Child { parent } = origin else {
+            return Ok(None);
+        };
+        next = parent;
+    }
+    Ok(None)
+}

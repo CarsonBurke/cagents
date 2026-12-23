@@ -114,6 +114,7 @@ pub(super) fn card(branch: &str, column: Column) -> Item {
 static NOBODY: Holders = Holders {
     cards: Vec::new(),
     reading: false,
+    sent_back: Vec::new(),
 };
 
 fn listing(limit: usize, placed: bool) -> Listing<'static> {
@@ -594,6 +595,7 @@ fn a_listing_names_the_session_that_holds_each_card() {
             })
             .collect(),
         reading: true,
+        sent_back: Vec::new(),
     };
     let held = Listing {
         holders: &holders,

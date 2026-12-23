@@ -271,6 +271,33 @@ impl Registry {
         lineage_agent_in(&self.db, lineage)
     }
 
+    /// The agent bound to a session of `lineage`, closed or not: an open one
+    /// before a closed one, and then the last started.
+    pub(in crate::host) fn agent_of_lineage(
+        &self,
+        lineage: Lineage,
+    ) -> Result<Option<Agent>, String> {
+        let mut members = self.lineage_members(lineage)?;
+        members.push(lineage.0);
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT record FROM agents WHERE session_id = ?1")
+            .map_err(|error| error.to_string())?;
+        let mut agents = Vec::new();
+        for member in members {
+            let record = statement
+                .query_row([member.to_string()], |row| row.get::<_, String>(0))
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if let Some(record) = record {
+                agents.push(super::execution::decode::<Agent>(&record)?);
+            }
+        }
+        Ok(agents
+            .into_iter()
+            .max_by_key(|agent| (!agent.closed, agent.created_ms)))
+    }
+
     /// Whether a message to `agent`'s conversation becomes one of its runs;
     /// see `takes_messages_as_runs_in`.
     pub(crate) fn takes_messages_as_runs(&self, agent: &Agent) -> Result<bool, String> {

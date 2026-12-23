@@ -1196,6 +1196,12 @@ fn preferences() -> Result<Preferences, String> {
     )
 }
 
+/// Reads `send_problems_back` from `settings.toml`.
+pub(super) fn send_problems_back() -> Result<bool, String> {
+    crate::instance::settings_path()
+        .map_or(Ok(true), |path| crate::settings::send_problems_back(&path))
+}
+
 /// Reads `notify_merged_worktrees` from `settings.toml`, honoring the legacy
 /// `auto_delete_merged_worktrees` key until the file is rewritten.
 pub(super) fn notify_merged_worktrees() -> Result<bool, String> {
