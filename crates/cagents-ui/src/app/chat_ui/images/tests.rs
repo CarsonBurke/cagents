@@ -22,6 +22,7 @@ fn image_item(path: String) -> chat::Item {
             path,
             description: "Fixture".into(),
             reference: None,
+            steered: false,
         },
     }
 }
@@ -875,6 +876,7 @@ fn a_stored_copy_that_could_not_be_read_is_not_offered_until_a_read_finds_it() {
                 path: format!("/fixture/{id}.png"),
                 description: String::new(),
                 reference: Some(reference.clone()),
+                steered: false,
             },
             started_at: None,
             at: None,
@@ -1026,6 +1028,7 @@ fn the_viewer_says_a_previewed_pictures_full_size_copy_is_unavailable() {
                 path: "/fixture/a.png".into(),
                 description: String::new(),
                 reference: None,
+                steered: false,
             },
             started_at: None,
             at: None,
@@ -1102,6 +1105,7 @@ fn the_viewer_keeps_only_the_shown_pictures_whole_read() {
                 path: format!("/fixture/{id}.png"),
                 description: String::new(),
                 reference: None,
+                steered: false,
             },
             started_at: None,
             at: None,

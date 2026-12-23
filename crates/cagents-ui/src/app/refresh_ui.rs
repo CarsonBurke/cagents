@@ -961,7 +961,6 @@ impl Cagents {
     fn main_window_focus_changed(&mut self, focused: bool) -> Task<Message> {
         let regained_focus = focused && !self.refresh_ui.focused;
         let was_watching = self.refresh_ui.watching();
-        let mut dictation = Task::none();
         let mut palette = Task::none();
         if !focused {
             // Opening the palette as a surface of its own takes the keyboard
@@ -976,7 +975,7 @@ impl Cagents {
             // release that would have made one never arrives.
             self.cancel_workspace_preview();
             // Nor does the release that would end push-to-talk.
-            dictation = self.dictation_unfocused();
+            self.dictation_unfocused();
         }
         self.refresh_ui.focused = focused;
         let now_watching = self.refresh_ui.watching();
@@ -988,7 +987,6 @@ impl Cagents {
         let mut tasks = Vec::new();
         if !focused {
             tasks.push(palette);
-            tasks.push(dictation);
             tasks.push(self.accounts_focus_changed(false, false));
         }
         if regained_focus {

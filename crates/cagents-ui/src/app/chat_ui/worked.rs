@@ -1,8 +1,9 @@
 //! A finished exchange's fold (#6937): once a later message follows it, the
 //! narration and groups between a prompt and the agent's answer go under one
 //! "Worked for" line that counts them, so a long conversation reads as what
-//! was asked and what came of it. The line opens the fold in place, and
-//! anything that needs a folded row, as Find does, opens it.
+//! was asked and what came of it. What the reader said to steer the work
+//! stays beneath the line. The line opens the fold in place, and anything
+//! that needs a folded row, as Find does, opens it.
 
 use super::*;
 
@@ -24,10 +25,7 @@ impl Runtime {
     /// Whether `turn` draws its prompt: it has one, and it is not another
     /// agent's message folded with the work.
     pub(super) fn prompt_shown(&self, turn: &turn::Turn) -> bool {
-        !turn.prompt.is_empty()
-            && !self
-                .closed_fold(turn)
-                .is_some_and(|fold| fold.line.is_none())
+        !turn.prompt.is_empty() && !self.closed_fold(turn).is_some_and(|fold| !fold.asked)
     }
 
     /// The items of `turn` out of view under its closed fold, if it is in one.
@@ -38,6 +36,84 @@ impl Runtime {
         self.closed_fold(turn)
             .into_iter()
             .flat_map(move |fold| foldable_items(fold, turn))
+    }
+
+    /// Keeps each exchange the reader has in view folded or open as it was,
+    /// whatever `turns`, grouped anew from `items`, would make of it.
+    ///
+    /// Exchanges fold and open by themselves as the conversation goes on: a
+    /// message follows one, its last helper finishes or is set to work again.
+    /// Done in view, that would take the rows being read away or push them
+    /// aside, so it waits for a later grouping that finds the exchange out of
+    /// view, where the transcript's anchoring keeps what the reader sees in
+    /// place. An exchange's answer, and what follows it, hold their place as
+    /// it folds, so seeing only those keeps nothing open. Nor does an
+    /// exchange only now loaded, which has no state to keep.
+    pub(super) fn keep_folds_in_view(&self, turns: &mut [turn::Turn], items: &[Arc<chat::Item>]) {
+        let before: HashMap<&str, &turn::Turn> = self
+            .turns
+            .iter()
+            .map(|turn| (turn.key.as_str(), turn))
+            .collect();
+        let was = |turn: &turn::Turn| before.get(turn.key.as_str()).copied();
+        let mut reading = None;
+        let mut end = 0;
+        while end < turns.len() {
+            // The groups one fold spans, as it was, with any shown anew among
+            // them, or as it would be.
+            let start = end;
+            let mut above = was(&turns[start]);
+            end += 1;
+            while end < turns.len()
+                && (same_fold(&turns[end - 1], &turns[end])
+                    || above.is_some_and(|above| {
+                        let below = turns[end..].iter().find_map(was);
+                        below.is_some_and(|below| same_fold(above, below))
+                    }))
+            {
+                above = was(&turns[end]).or(above);
+                end += 1;
+            }
+            let span = &turns[start..end];
+            let changes = span
+                .iter()
+                .any(|turn| was(turn).is_some_and(|old| fold_shape(old) != fold_shape(turn)));
+            if !changes || !keeps_folds(span, was) {
+                continue;
+            }
+            let reading = reading.get_or_insert_with(|| self.scroll_memory.reading_rows(None));
+            let in_view = span.iter().any(|turn| {
+                let fold = turn.fold.as_ref();
+                fold.or_else(|| was(turn)?.fold.as_ref())
+                    .is_some_and(|fold| {
+                        above_answer(fold, turn).any(|index| {
+                            items
+                                .get(index)
+                                .is_some_and(|item| reading.contains(&item.id))
+                        })
+                    })
+            });
+            if in_view {
+                // A group shown anew among those of a kept fold, as one whose
+                // first step was in the pinned plan, joins them. One above
+                // the fold's line was only now loaded, and has no state to
+                // keep.
+                let mut around: Option<turn::Fold> = None;
+                for turn in turns[start..end].iter_mut().rev() {
+                    if let Some(old) = was(turn) {
+                        turn.fold.clone_from(&old.fold);
+                        around.clone_from(&old.fold);
+                    } else if around.as_ref().is_none_or(|fold| fold.line.is_none()) {
+                        let asked = turn.fold.as_ref().is_some_and(|fold| fold.asked);
+                        turn.fold = around.clone().map(|fold| turn::Fold {
+                            asked,
+                            answer: None,
+                            ..fold
+                        });
+                    }
+                }
+            }
+        }
     }
 
     /// Opens or closes the fold keyed `key`, as the reader chose.
@@ -120,12 +196,79 @@ impl Runtime {
     }
 }
 
+/// Whether two groups are parts of one fold.
+fn same_fold(above: &turn::Turn, below: &turn::Turn) -> bool {
+    above
+        .fold
+        .as_ref()
+        .zip(below.fold.as_ref())
+        .is_some_and(|(above, below)| above.key == below.key)
+}
+
+/// What of `turn` its fold takes, rather than what its line says.
+fn fold_shape(turn: &turn::Turn) -> Option<(bool, Option<usize>)> {
+    turn.fold
+        .as_ref()
+        .map(|fold| (fold.line.is_some(), fold.answer))
+}
+
+/// Whether the folds the groups of `span` had, as `was` finds them, still
+/// fit: a fold keeps its line, which opens it, and what stays in view. Every
+/// step folds, so those can come and go, as a plan's do with its card. So can
+/// the words between them, which join the group above when such a step goes,
+/// where the answer is still known to be elsewhere: in its own group, or in
+/// none of the folded ones.
+fn keeps_folds<'t>(
+    span: &[turn::Turn],
+    was: impl Fn(&turn::Turn) -> Option<&'t turn::Turn>,
+) -> bool {
+    let folded = |turn| was(turn).and_then(|old| Some((old, old.fold.as_ref()?)));
+    let answer_stays = |key: &str| {
+        span.iter().any(|turn| {
+            folded(turn).is_some_and(|(old, fold)| {
+                fold.key == key && fold.answer.is_some() && old.prose.len() == turn.prose.len()
+            })
+        })
+    };
+    let mut lined = false;
+    span.iter().all(|turn| {
+        let Some((old, fold)) = folded(turn) else {
+            return true;
+        };
+        lined |= fold.line.is_some();
+        let work_alone = || {
+            fold.answer.is_none()
+                && (answer_stays(&fold.key)
+                    || turn.fold.as_ref().is_some_and(|now| now.answer.is_none()))
+        };
+        lined
+            && old.prompt.len() == turn.prompt.len()
+            && (old.prose.len() == turn.prose.len() || work_alone())
+    })
+}
+
+/// The items of `turn` drawn above its exchange's answer: the prompt and the
+/// work `fold` takes, whose folding or opening the reader would see.
+fn above_answer<'t>(fold: &turn::Fold, turn: &'t turn::Turn) -> impl Iterator<Item = usize> + 't {
+    let answer = fold
+        .answer
+        .unwrap_or(turn.prose.len())
+        .min(turn.prose.len());
+    turn.prompt.iter().copied().chain(
+        turn.steps
+            .iter()
+            .chain(&turn.prose[..answer])
+            .map(|placed| placed.index),
+    )
+}
+
 /// Whether the item at `index` of `turn` goes out of view while `fold`, the
-/// fold `turn` belongs to, is closed: anything but its prompt and its answer.
+/// fold `turn` belongs to, is closed: anything but what the reader said and
+/// the answer.
 fn hidden_by(fold: &turn::Fold, turn: &turn::Turn, index: usize) -> bool {
-    // The exchange's prompt stays, and what other agents sent folds.
+    // What the reader said stays, and what other agents sent folds.
     if turn.prompt.contains(&index) {
-        return fold.line.is_none();
+        return !fold.asked;
     }
     !fold.answer.is_some_and(|answer| {
         turn.prose

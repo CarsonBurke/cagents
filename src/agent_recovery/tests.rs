@@ -1095,6 +1095,36 @@ fn interpreted_controlling_agents_keep_their_session_over_agent_tool_children() 
 
 #[cfg(feature = "host")]
 #[test]
+fn a_launcher_is_one_agent_with_the_child_it_outlives() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut base = launch("node", &["/opt/node_modules/@openai/codex/bin/codex.js"]);
+    let home = directory.path().to_str().unwrap();
+    base.environment.insert("HOME".into(), home.into());
+    let process = || {
+        walk_foreground(
+            &|pid| ProcessView::Proc(directory.path().join(pid.to_string())),
+            100,
+            100,
+            &mut 64,
+            ForegroundRequest {
+                hint: Some(&base),
+                agent: true,
+                reports: &[],
+            },
+        )
+        .hint_source
+        .map(|source| source.process)
+    };
+    process_fixture(directory.path(), 101, &launch("codex", &[]), &[]);
+    process_fixture(directory.path(), 100, &base, &[101]);
+    let with_its_child = process();
+    assert_eq!(with_its_child.map(|process| process.pid), Some(100));
+    fs::write(directory.path().join("100/task/100/children"), "").unwrap();
+    assert_eq!(process(), with_its_child);
+}
+
+#[cfg(feature = "host")]
+#[test]
 fn ambiguous_or_incomplete_native_child_blocks_launcher_resume_fallback() {
     use std::os::unix::fs::symlink;
     let directory = tempfile::tempdir().unwrap();
@@ -2281,7 +2311,7 @@ fn foreground_launcher_recovers_the_native_childs_exact_identity() {
     let deadline = Instant::now() + Duration::from_secs(2);
     let recipe = loop {
         let pid = child.0.id() as libc::pid_t;
-        let observation = foreground_observation(pid, &base, &[]);
+        let (observation, _) = foreground_observation(pid, &base, &[]);
         if let Some(recipe) = observation.hint.as_deref().and_then(recipe_from_hint) {
             let agent = foreground_agent(pid).expect("the foreground agent is inspectable");
             assert_eq!(agent.provider, Provider::Codex);
@@ -2301,5 +2331,5 @@ fn foreground_launcher_recovers_the_native_childs_exact_identity() {
         directory.path().canonicalize().unwrap()
     );
     drop(child);
-    assert!(foreground_observation(0, &base, &[]).hint.is_none());
+    assert!(foreground_observation(0, &base, &[]).0.hint.is_none());
 }

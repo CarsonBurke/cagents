@@ -20,7 +20,8 @@ Further capabilities are optional, and a computer lists those it serves in
 its [features](#features). On computers with `conversation_details`, a client
 can also read saved command and tool output, reported file diffs and stored
 images, and send an image with a message; with `multiple_images`, several
-images with one message.
+images with one message. With `terminal_history`, it can read what a terminal
+agent printed above its screen.
 
 ## Connecting
 
@@ -29,11 +30,13 @@ Restrict the phone's key to that command in `~/.ssh/authorized_keys`, so the
 key can do nothing else:
 
 ```text
-command="/home/person/.local/bin/cagents daemon bridge --mobile --start-work",restrict ssh-ed25519 AAAA... phone
+command="/home/person/.local/bin/cagents daemon bridge --mobile --phone SHA256:...",restrict ssh-ed25519 AAAA... phone
 ```
 
 Use the absolute path of the installed `cagents`. `restrict` disables port,
 agent and X11 forwarding and the terminal; the bridge needs none of them.
+`--phone` names the phone by its key's fingerprint, as `ssh-keygen -lf` prints
+it.
 
 The bridge acts with the person's own authority, like the desktop app: anyone
 holding the key can read the person's conversations, answer approvals and send
@@ -41,17 +44,65 @@ messages. It exposes only this API, never the daemon's internal protocol. It
 refuses to run inside an agent's shell, and starts the daemon if it isn't
 running.
 
-What else the key may do is what the person agreed to, written into its
-forced command, which only the computer's own user can change:
-`--start-work` lets it also start work, as [Starting work](#starting-work)
-describes. A key without it can't, whatever its phone sends; its welcome lists
-`start_work` in `withheld` instead (see [Features](#features)). `--start-work`
-is accepted only with `--mobile`.
+### What a phone may do
 
-A cagents from before `--start-work` refuses the flag, so after a downgrade
-a phone paired with it can't connect, and the older desktop doesn't list it
-to remove: remove the phone before downgrading, or remove its line from
-`authorized_keys` by hand.
+That line lets the key run the bridge; it doesn't allow the phone anything.
+The daemon keeps which phones the person allowed, by key fingerprint, and how
+much: to follow and answer agents, or also to start work, as [Starting
+work](#starting-work) describes. It changes that only for the person: when
+they pair a phone, answer for one in the desktop's phone menu, or run one of
+these in their own terminal:
+
+```sh
+cagents mobile phones                          # each phone and what it may do
+cagents mobile allow PHONE [--follow-only]     # by key fingerprint, or name once allowed
+cagents mobile remove PHONE
+```
+
+A phone nobody allowed gets a `not_allowed` error (without an `id`) in answer
+to its `hello`, and the bridge exits. So does one whose line in
+`authorized_keys` names another phone. A phone that may not start work is served without it: its welcome lists
+`start_work` in `withheld` (see [Features](#features)). When the person allows
+a phone more or less, or removes it, the bridges it has open say goodbye and
+exit; the next connection is served what the person allows by then.
+
+The record is `phone-access.json` in the data directory. It names each thing a
+phone may do beyond following and answering, such as `start_work`, and has
+only what the question the person answered told them of: when cagents learns to
+let phones do more, no phone may until the person is asked again. A name this
+cagents doesn't know is kept and allows nothing. The daemon reads the record
+as it starts and goes by its own copy from then on. While it can't read the
+record it serves no phone, and it tries again when a phone connects or the
+person looks. A record that is damaged is set aside as
+`phone-access.damaged.json`, and no phone is allowed until the person allows it
+again. When there is no record, the daemon starts one with the phones in
+`authorized_keys` whose lines don't name them, from before there was a record,
+each allowed what its line says.
+
+Removing a phone, or allowing it less, takes effect at once. When that can't be
+saved, the answer says so: it then holds only until the daemon restarts, so do
+it again.
+
+A line without `--phone`, from an earlier cagents or written by hand, still
+works once the person allows its phone. It says the most the phone may do:
+only following with `--mobile` alone, starting work too with `--mobile
+--start-work`. Because such bridges can't be told apart, one is served only
+while every phone whose line says the same is allowed. `cagents mobile allow`
+adds `--phone` to the line, and so does **Allow…** in the phone menu, shown for
+a phone that isn't allowed all it could be.
+
+A cagents from before `--phone` refuses the flag, so after a downgrade a phone
+paired with it can't connect, and the older desktop doesn't list it to remove:
+remove the phone before downgrading, or remove its line from
+`authorized_keys` by hand. Taking out the line alone leaves the phone in the
+record, still allowed if its key is ever added back. `cagents mobile remove`
+takes it out of both, by its fingerprint if the line is already gone.
+
+So a line in `authorized_keys` isn't enough to be served, and cagents refuses
+to change the record for an agent's session. This isn't a boundary against a program with the
+person's full access to their files and processes: a line says which phone it
+is for without proving it, the record is an ordinary file while no daemon runs,
+and SSH itself offers such a program other ways in.
 
 The bridge exits, closing the connection, whenever its daemon stops or is
 replaced; after an update, the next connection runs the updated bridge. A
@@ -131,14 +182,13 @@ the person. After `paired`, connect again with the phone's own key and run the
 bridge as described above: the computer has added
 
 ```text
-command="…/current/bin/cagents daemon bridge --mobile --start-work",restrict ssh-ed25519 AAAA… Pixel 9
+command="…/current/bin/cagents daemon bridge --mobile --phone SHA256:…",restrict ssh-ed25519 AAAA… Pixel 9
 ```
 
 and removed the one-time key. Pairing a phone the computer already lists
-again, with the same key, gives its line what the person allowed this time,
-keeping its name and the notifications it was set up for: this is how a
-phone paired before `--start-work` existed comes to start work. Closing the connection before the answer
-withdraws the request. The definitions are in
+again, with the same key, allows it what the person agreed to this time,
+keeping its name and the notifications it was set up for. Closing the
+connection before the answer withdraws the request. The definitions are in
 `cagents_mobile_api::pairing`.
 
 ## Framing
@@ -193,7 +243,9 @@ Decide by features, never by comparing `server_version`.
 | `answer_unwatched` | A session `request`'s `id`, `token` and `quick` answers, and `request.answer`, which answers it without watching the conversation, with its `outcome_unknown` error. See [Answering from the session list](#answering-from-the-session-list). |
 | `multiple_images` | `conversation.send_images`: up to 5 images with one message. See [Transcript details and images](#transcript-details-and-images). |
 | `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. Only for a phone paired to allow it; see [Starting work](#starting-work). |
+| `start_choices` | With `start_work`, what the person can choose for a new agent beyond its provider and permission mode: a provider's `models`, `default_model`, `accounts`, `default_account` and `preferred_account` in `work.options`, and `session.start`'s `account`. See [Starting work](#starting-work). |
 | `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
+| `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -216,8 +268,8 @@ Decide by features, never by comparing `server_version`.
   doesn't allow, so they aren't in `features`: today only `start_work`, for
   a phone paired before the person was asked about starting work. Its ops
   are refused with `not_allowed`. Where the person would look for the
-  control, say that pairing the phone again on the computer allows it. An
-  absent `withheld` withholds nothing.
+  control, say that the computer's phone menu allows it, as does pairing the
+  phone again. An absent `withheld` withholds nothing.
 
 A change that adds a feature adds its name to `Feature` in
 `crates/mobile-api`, to the bridge's list once it serves all of it, to this
@@ -272,6 +324,7 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.unwatch` | `session` | Stops following it. |
 | `terminal.watch` | `session` | Follows a listed terminal agent's live screen. Starting a watch replaces the previous terminal watch on this connection. |
 | `terminal.unwatch` | `session` | Stops following that terminal if it is the current watch. |
+| `terminal.history` | `session`, `above` | Reads the watched terminal's newest rows or, with `above`, those above a page read before. See [What is above the screen](#what-is-above-the-screen). |
 | `conversation.read_checkpoint` | `session` | Captures attention for the current watch and sends a fresh `conversation` reset with its checkpoint. Commands on the watch can continue. |
 | `conversation.read` | `session`, `checkpoint` | Acknowledges attention after the phone displays the conversation. The checkpoint comes from its reset or a refresh on that watch. Older presentations and background watches leave attention unread. |
 | `conversation.load_earlier` | `session` | Extends the window to older items. |
@@ -295,7 +348,7 @@ Detail requests return one page in the request's `ok` reply.
 | `work.options` | `project`, `worktree` | Answers with `start`: what a new agent in the project, or in that worktree of it, can start on, and the project's worktrees. See [Starting work](#starting-work). |
 | `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
 | `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
-| `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
+| `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `account`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
 the composing ops after `interrupt`, need the conversation to be watched.
@@ -805,8 +858,40 @@ shell text during that transition.
 `terminal_ended` means the terminal can no longer be followed. Show its
 `message` alongside the last received screen. If the provider leaves the
 terminal, the watch can end before the daemon observes an exit status.
-The API offers no terminal input, resizing or scrollback operations.
-Conversation commands still apply only to watched native chats.
+The API offers no terminal input or resizing. Conversation commands still apply
+only to watched native chats.
+
+#### What is above the screen
+
+On a computer with the `terminal_history` feature, `earlier` on a
+`terminal_screen` says that the terminal keeps rows above it. A program that
+draws the whole screen itself, as an editor does, keeps none.
+
+`terminal.history` answers with a `history`: its `columns`, its `lines` as a
+screen's and, while there are more above them, `above`. The first request,
+without `above`, reads the newest rows, the screen's own included and up to a
+screen more. To read on, send the `above` of the page on top: the answer has the
+rows directly above that page, some 200 of them. Treat `above` as opaque. A row
+longer than 2 KiB is cut there, without saying so. Reading moves neither the
+live screens nor any window on the computer.
+
+The rows are a copy from when they were read, so show them in place of the live
+screen, which still changes, rather than above it, with a way back to it. An
+`above` stays good while output arrives, and on a later watch or connection,
+so what was read can stay on the phone while it is locked or offline. The
+terminal has to be watched, and its first screen received, before a request.
+When a page can't be read, it fails with `unavailable` and the `message` says
+why; the same request can be sent again. It fails with `not_found` once the rows
+it names are gone, because the output was cleared, the terminal dropped them as
+its oldest or its width changed: start again without `above`. The same goes for
+rows that moved by more than some 4,000 while a full terminal dropped its
+oldest.
+
+```json
+{"type":"request","id":67,"op":"terminal.history","params":{"session":"0b5f…"}}
+{"type":"ok","id":67,"history":{"columns":80,"lines":["Running tests","  3 passed"],"above":"412-80-8-9f86d081884c7d65"}}
+{"type":"request","id":68,"op":"terminal.history","params":{"session":"0b5f…","above":"412-80-8-9f86d081884c7d65"}}
+```
 
 ### Starting work
 
@@ -829,7 +914,7 @@ make, and can do nothing the person couldn't do there:
   `work.options` offers: one the person hasn't turned off in Settings and
   whose command the computer doesn't report missing, in a mode its picker
   on the desktop offers and that policy on the computer allows, on a model
-  the provider lists.
+  the provider lists and on one of the person's own accounts.
 - A phone whose pairing doesn't allow starting work gets `not_allowed` for
   each of these requests, before the computer is asked anything.
 
@@ -837,22 +922,36 @@ make, and can do nothing the person couldn't do there:
 
 | Field | Meaning |
 | --- | --- |
-| `providers` | What a new agent can start on, in the desktop's order. Each has an `id` (as a session's `provider`), a `label`, the `surfaces` it starts on, its `permission_modes` (each with `id`, `label` and `description`, as in a conversation's catalog; absent when the provider takes none), and what the desktop's new conversation would start with, each when there is one: `default_permission_mode`, `model` (a model ID) and `reasoning` (an effort, such as `high`). Empty when no provider can start. |
+| `providers` | What a new agent can start on, in the desktop's order. Each has an `id` (as a session's `provider`), a `label`, the `surfaces` it starts on, its `permission_modes` (each with `id`, `label` and `description`, as in a conversation's catalog; absent when the provider takes none), and what the desktop's new conversation would start with, each when there is one: `default_permission_mode`, `model` (a model ID) and `reasoning` (an effort, such as `high`). With `start_choices`, also its `models`, `default_model`, `accounts` and `default_account`, below. Empty when no provider can start. |
 | `default_provider` | The provider the desktop would start on. |
 | `can_create_worktrees` | Whether `worktree.create` can make the project a worktree: it is a Git repository with a main checkout. |
 | `worktrees` | The names of the project's worktrees on the computer, which `channel.create` takes. |
+
+With the `start_choices` feature, a provider also says what the person can
+choose for the agent, as the desktop's new conversation offers it:
+
+| Field | Meaning |
+| --- | --- |
+| `models` | The models it lists, as a conversation's catalog has them: `id`, `label`, and `reasoning`, the efforts the model takes. `default_reasoning` is the effort it uses when none is chosen. Absent while the computer doesn't know the list, which it learns as the provider runs; `model` is then the only one to offer beside the provider's default. |
+| `default_model` | The `id` in `models` of the one the provider uses when none is chosen. |
+| `accounts` | The person's accounts with the provider, when it has more than one to choose from. Each has an `id`, a `label` (the name the person gave it, else the address it is signed in as), and, when known, its `plan` and an `allowance`: the `label` of the limit nearest to stopping it, `left_percent`, and `resets_at` in milliseconds. `limited` says it can't take work until a limit resets and `signed_out` that it needs signing in on the computer; the person may still choose either. |
+| `default_account` | The `id` in `accounts` of the one the agent runs and stays on when `session.start` names none: the one the person chose for the project. Absent when the computer picks one as the agent starts; it may then move a Claude or Codex agent to another between turns. |
+| `preferred_account` | When `default_account` is absent, the `id` in `accounts` of the one the computer picks while that account is signed in and has usage left: the person's default for the provider. Absent when they have none and the computer compares the accounts. |
+
+Accounts can differ in the models they list and the modes policy allows them.
+An account whose choices aren't the provider's own has them in its `offer`,
+which has the same `permission_modes`, `default_permission_mode`, `models`,
+`default_model`, `model` and `reasoning`: use all of an `offer` in place of the
+provider's. An account without one takes what the provider says.
 
 Policy can differ between checkouts, so give the `worktree` the agent will
 work in, by its name in `worktrees`, to have the permission modes allowed
 there; without it, they are those of the main checkout. It can differ
 between the provider's accounts too, so the modes are those allowed for the
-account the agent would run on, as the desktop's new conversation chooses
-it: the account chosen for the project, else the one chosen for every
-project. When the person leaves the choice to automatic switching, which
-picks the account as the agent starts, they are the modes every account it
-could pick allows. Ask for it each
-time the person starts something, since what is installed, turned off or
-allowed can change.
+account the agent would run on: the one chosen for the project, or, when the
+computer picks the account as the agent starts, those that every account it
+could pick allows. Ask for it each time the person starts something, since
+what is installed, turned off or allowed can change.
 
 `worktree.create` makes a worktree on a new `branch`, as the desktop's New
 worktree does, in the project's managed worktree folder (`.worktrees` in its
@@ -879,8 +978,11 @@ checkout. An ID that is another channel, in another project or checkout, is
 with the person's first message as `prompt` (at most 256 KiB). It works in
 the channel's worktree, or the project's main checkout; a channel whose
 worktree is gone, or whose project has no main checkout, is `not_found`.
-It runs on the account `work.options` describes. `permission_mode`, `model`
-and `reasoning` are what the phone showed the person, normally the
+`account` is the `id` of one of the provider's `accounts`, which the agent
+then stays on, and `bad_request` if the person no longer has it; without it,
+it runs on the account `work.options` describes. The checks below are made for
+the account it runs on.
+`permission_mode`, `model` and `reasoning` are what the phone showed the person, normally the
 provider's `default_permission_mode`, `model` and `reasoning`, or what the
 person chose instead; each one absent is the provider's own default, never
 what the computer remembers, so send what was shown. `permission_mode` must

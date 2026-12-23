@@ -16,6 +16,9 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import rust_modules
+
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 PROTECTED = ("HOME", "CODEX_HOME", "CAGENTS_AGENT_AUTHORITY")
 # Bounds only a hang: every wait it guards returns as soon as its event happens.
@@ -186,6 +189,7 @@ class TestLib(unittest.TestCase):
             "cargo-gate-command.py",
             "cargo_build_layout.py",
             "lane_manifest.py",
+            "rust_modules.py",
             "build-host",
         ):
             shutil.copy2(ROOT / "scripts" / name, scripts / name)
@@ -535,14 +539,53 @@ class TestLib(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.events("test")[-1]["metadata"]["CAGENTS_BUILD_METADATA"], "own")
 
-    def test_missing_exact_name_is_refused_instead_of_running_zero_tests(self):
-        for names in (("missing::name",), ("module::one", "missing::name")):
-            with self.subTest(names=names):
+    def test_a_selection_of_no_test_at_all_is_refused_instead_of_running_none(self):
+        result = self.invoke("cli", "missing::name", "--prefix", "absent::")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("these select no tests: missing::name, absent::", result.stderr)
+        self.assert_no_test()
+
+    def test_what_selects_no_test_fails_the_command_after_the_rest_ran(self):
+        for test_exit, status in ((0, 2), (101, 101)):
+            with self.subTest(test_exit=test_exit):
                 self.clear()
-                result = self.invoke("cli", *names)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("exact tests not found: missing::name", result.stderr)
-                self.assert_no_test()
+                self.configure(test_exit=test_exit)
+                result = self.invoke("cli", "module::one", "missing::name", "--prefix", "absent::",
+                                     "--prefix", "other::", "--prefix", "absent::")
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(self.events("test")[0]["arguments"], ["--exact", "module::one", "other::three"])
+                last = result.stderr.splitlines()[-1]
+                self.assertTrue(last.endswith("these select no tests: missing::name, absent::"), result.stderr)
+
+    def test_a_signal_reaches_the_harness_of_a_partly_empty_selection(self):
+        for number in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=number):
+                self.clear()
+                self.configure(hold="test")
+                process = self.start("cli", "module::one", "--prefix", "absent::")
+                self.wait_for(lambda: (self.root / "test.ready").exists(), "the harness")
+                process.send_signal(number)
+                self.wait_for(lambda: (self.root / "test.signalled").exists(), "the signal")
+                (self.root / "release").touch()
+                _stdout, stderr = process.communicate("", timeout=HANG_GUARD)
+                self.assertNotEqual(process.returncode, 0, stderr)
+                self.assertFalse(self.held())
+
+    def test_what_the_source_shows_to_be_empty_is_refused_before_the_build(self):
+        source = self.root / "crates/cagents-host/src"
+        (source / "host").mkdir(parents=True)
+        (source / "lib.rs").write_text("mod host;\n")
+        (source / "host.rs").write_text("mod quiet { fn helper() {} }\n#[cfg(test)]\nmod tests;\n")
+        (source / "host/tests.rs").write_text("#[tokio::test(start_paused = true)]\nasync fn waits() {}\n")
+        result = self.invoke("host", "host::tests::waits", "host::tests::gone", "--prefix", "host::",
+                             "--prefix", "host::quiet::", "--prefix", "host::absent::deep::")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(self.events(), [])
+        for reason in ("host::tests::gone (host::tests has no function gone)", "host::quiet:: (host::quiet has no tests)",
+                       "host::absent::deep:: (host has no module absent)"):
+            self.assertIn(reason, result.stderr)
+        self.assertNotIn("host::tests::waits (", result.stderr)
+        self.assertNotIn("host:: (", result.stderr)
 
     def test_invalid_selections_are_refused_before_compile(self):
         for arguments in (("cli",), ("cli", "module::one", "module::one"),
@@ -586,7 +629,8 @@ class TestLib(unittest.TestCase):
     def test_ignored_explicit_empty_prefix_and_ignored_only_are_refused(self):
         for names, config, message in (
             (("module::ignored",), {}, "explicit ignored tests"),
-            (("--prefix", "absent::"), {}, "selects no tests"),
+            (("module::ignored", "module::absent"), {}, "these select no tests: module::absent"),
+            (("--prefix", "absent::"), {}, "these select no tests: absent::"),
             (("--prefix", "module::"), {"available": ["module::ignored"]}, "no ordinary tests"),
             (("--prefix", "module::"), {"available": [], "ignored": []},
              "lane compiled no library tests"),
@@ -1134,6 +1178,77 @@ json.dump(dict(stopped=stopped, shell=os.getpgrp(), job=job.pid, resumed=resumed
                                  128 + number if number == signal.SIGINT else -number, stderr)
                 self.assertIn(number, [event["signal"] for event in self.events("test")
                                        if "signal" in event])
+
+class WithoutTests(unittest.TestCase):
+    """What the source can show, and what it leaves to the harness's own listing."""
+
+    def empty(self, files, *prefixes, names=()):
+        with tempfile.TemporaryDirectory(prefix="cagents-rust-modules-") as directory:
+            for path, text in files.items():
+                (Path(directory) / path).parent.mkdir(parents=True, exist_ok=True)
+                (Path(directory) / path).write_text(text)
+            return rust_modules.without_tests(Path(directory, "src/lib.rs"), prefixes, names)
+
+    def test_modules_behind_a_path_an_include_and_the_older_layout_are_read(self):
+        files = {"src/lib.rs": 'include!("parts.rs");\n#[path = "elsewhere/odd.rs"]\nmod named;\nmod old;\n',
+                 "src/parts.rs": "mod included { #[test] fn one() {} }\nmod bare {}\n",
+                 "src/elsewhere/odd.rs": "mod beside;\n", "src/elsewhere/beside.rs": "#[test]\nfn two() {}\n",
+                 "src/old/mod.rs": "mod tests { use x as test; }\n"}
+        self.assertEqual(self.empty(files, "included::", "named::beside::", "named::", names=["included::one"]), {})
+        self.assertEqual(self.empty(files, "bare::", "old::", "old::tests::", "beside::"),
+                         {"bare::": "bare has no tests", "old::": "old has no tests",
+                          "old::tests::": "old::tests has no tests", "beside::": "the crate has no module beside"})
+
+    def test_a_module_a_macro_may_write_or_a_source_that_cannot_be_read_is_not_judged(self):
+        for source in ("cases! { one, two }\n", "#[cfg(test)]\ncases!(one);\n", "fn f() {}\ncrate::cases![one];\n",
+                       'include!(concat!(env!("OUT_DIR"), "/made.rs"));\n', 'include!{"gone.rs"}\n', "mod lost;\n",
+                       "mod open {\n", "::krate::cases!(one);\n"):
+            with self.subTest(source=source):
+                self.assertEqual(self.empty({"src/lib.rs": source}, "lost::", names=["one"]), {})
+        # None of these writes an item; a call in a function or a constant is an expression.
+        for source in ("thread_local! { static A: u8 = 0; }\n", "fn f() { cases!(one); }\n",
+                       "macro_rules! cases { () => {} }\n", 'const A: &str = concat!("a");\n', "// mod lost {}\n"):
+            with self.subTest(source=source):
+                self.assertEqual(self.empty({"src/lib.rs": source}, "lost::"), {"lost::": "the crate has no module lost"})
+
+    def test_a_module_whose_tests_a_macro_or_cfg_may_make_is_not_judged(self):
+        for body in ("cases!(one);", "mod inner { cases!(one); }", "#[cfg_attr(unix, test)] fn f() {}",
+                     "#[tokio::test] async fn f() {}", "#[::tokio::test] async fn f() {}", "#[quickcheck] fn f() {}",
+                     "#[suite] mod inner {}", "#[cfg(feature = \"never\")] #[test] fn f() {}"):
+            with self.subTest(body=body):
+                self.assertEqual(self.empty({"src/lib.rs": f"mod some {{ {body} }}\n"}, "some::"), {})
+        self.assertEqual(self.empty({"src/lib.rs": "mod some { #[cfg(test)] fn f() {} }\n"}, "some::"),
+                         {"some::": "some has no tests"})
+
+    def test_modules_an_attribute_may_make_are_not_judged(self):
+        source = "mod a { #[test_case(1)] fn f() {} fn g() {} }\n#[suite]\nmod b {}\n#[cfg(test)]\nmod c {}\n"
+        self.assertEqual(self.empty({"src/lib.rs": source}, "a::f::", "a::h::", "b::", "b::made::", "c::made::",
+                                    names=["a::f::case_1", "b::made"]),
+                         {"a::h::": "a has no module h", "c::made::": "c has no module made"})
+
+    def test_a_conditional_attribute_is_judged_by_what_it_holds(self):
+        source = "mod a {\n    #[cfg_attr(all(test, unix), %s)]\n    fn f() {}\n}\n"
+        self.assertEqual(self.empty({"src/lib.rs": source % 'allow(dead_code, reason = "a, test"), inline'}, "a::"),
+                         {"a::": "a has no tests"})
+        self.assertEqual(self.empty({"src/lib.rs": source % "inline, test"}, "a::"), {})
+        moved = '#[cfg_attr(unix, path = "unix.rs")]\nmod a;\n'
+        self.assertEqual(self.empty({"src/lib.rs": moved, "src/a.rs": "mod b {}\n"}, "a::", "a::b::", "a::c::"), {})
+        self.assertEqual(self.empty({"src/lib.rs": "#[suite]\nmod a { mod b {} }\n"}, "a::b::", names=["a::b::f"]), {})
+        self.assertEqual(self.empty({"src/lib.rs": "mod a { #[allow( fn f() {} }\n"}, "a::"), {})
+
+    def test_a_module_in_the_definition_of_a_macro_is_not_judged(self):
+        source = "macro_rules! cases { ($($t:tt)*) => { mod made { $($t)* } } }\ncases!(#[test] fn f() {});\n"
+        self.assertEqual(self.empty({"src/lib.rs": source}, "made::", names=["made::f"]), {})
+
+    def test_a_raw_name_is_the_same_module(self):
+        files = {"src/lib.rs": "mod r#type;\n", "src/type.rs": "#[test]\nfn r#move() {}\n"}
+        self.assertEqual(self.empty(files, "r#type::", names=["r#type::r#move", "r#type::r#loop"]),
+                         {"r#type::r#loop": "type has no function loop"})
+
+    def test_either_of_two_modules_of_one_name_may_have_the_tests(self):
+        source = "#[cfg(unix)]\nmod os { #[test] fn f() {} }\n#[cfg(windows)]\nmod os {}\n"
+        self.assertEqual(self.empty({"src/lib.rs": source}, "os::", names=["os::f"]), {})
+
 
 if __name__ == "__main__":
     unittest.main()

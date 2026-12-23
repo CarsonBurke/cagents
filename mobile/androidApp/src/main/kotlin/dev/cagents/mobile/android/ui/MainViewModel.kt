@@ -6,7 +6,9 @@ import androidx.lifecycle.viewModelScope
 import dev.cagents.mobile.android.data.CollapsedGroups
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.DismissedProblems
+import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.android.data.PreferencesSetStore
+import dev.cagents.mobile.android.data.PreferencesStartStore
 import dev.cagents.mobile.android.data.PreferencesTextStore
 import dev.cagents.mobile.android.data.SettledRequests
 import dev.cagents.mobile.android.data.StartsUnderWay
@@ -41,6 +43,7 @@ import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.SendMode
+import dev.cagents.mobile.protocol.TerminalHistory
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -438,6 +441,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Stops following [session]'s terminal, unless another has taken its place. */
     fun unwatchTerminal(session: String) = controller.unwatchTerminal(session)
 
+    /**
+     * Reads the newest rows of the terminal followed or those [above] a page
+     * read before. One of [read] and [refused] hears of it: with why, and
+     * whether those rows are gone from the terminal for good.
+     */
+    fun readTerminalHistory(session: String, above: String?, read: (TerminalHistory) -> Unit, refused: (String, gone: Boolean) -> Unit) {
+        viewModelScope.launch {
+            var gone = false
+            failureOf({ e ->
+                gone = e is RequestFailed && e.code == ErrorCode.NotFound
+                explain(e)
+            }) { read(controller.readTerminalHistory(session, above)) }?.let { refused(it, gone) }
+        }
+    }
+
     suspend fun refreshConversationForRead(session: String) = controller.refreshConversationForRead(session)
     suspend fun readConversation(session: String, checkpoint: String) =
         controller.readConversation(session, checkpoint)
@@ -540,47 +558,42 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** The New channel or New tab sheet showing, by its sheet's ID, kept across rotation. */
-    private var newWork: NewWorkRun? = null
+    /** The New chat sheets' runs, kept across rotation; what their starts hold also outlives the app. */
+    private val newWork = NewWorkRuns(
+        StartsUnderWay(PreferencesStartStore(app.getSharedPreferences("starts", android.content.Context.MODE_PRIVATE))),
+    ) { target, kept, finished, keep ->
+        NewWorkRun(
+            sheet = target.sheet,
+            keeper = DraftKeeper(drafts, settings.value.computer, target.draft, viewModelScope),
+            scope = viewModelScope,
+            starter = WorkStarter(controller, { UUID.randomUUID().toString() }, kept?.memory ?: StartMemory()),
+            restoredError = kept?.error,
+            finished = finished,
+            options = StartOptions(viewModelScope, controller::workOptions, ::optionsFailure),
+            describe = { failure -> failure.describe(computer(), withheld = remote.value.withholds(Feature.StartWork)) },
+            onStarted = ::followStart,
+            keep = keep,
+        )
+    }
 
-    /** What each sheet's start holds, outliving the app. */
-    private val startsUnderWay = StartsUnderWay(app.getSharedPreferences("starts", android.content.Context.MODE_PRIVATE))
+    /** What [target]'s sheet has loaded and started; see [NewWorkRuns.open]. */
+    internal fun newWork(target: NewWorkTarget): NewWorkRun = newWork.open(target, settings.value.computerId)
+
+    internal fun closeNewWork(sheet: String) = newWork.close(sheet)
+
+    /** The project a chat was last started in from this phone, by computer. */
+    private val startedIn = PreferencesTextStore(app.getSharedPreferences("started-in", android.content.Context.MODE_PRIVATE))
 
     /**
-     * What [sheet] has loaded and started; the same run while the sheet stays
-     * open. A sheet back after the app was ended carries on from what its
-     * start kept, and the [prompt] the sheet kept.
+     * Where a chat not asked for in any one project starts: the project the
+     * phone last started one in, or the computer's only one. Otherwise null,
+     * for the person to choose.
      */
-    internal fun newWork(sheet: String, prompt: String): NewWorkRun =
-        newWork?.takeIf { it.sheet == sheet } ?: run {
-            val (memory, error) = startsUnderWay.read(sheet) ?: (StartMemory() to null)
-            NewWorkRun(
-                sheet = sheet,
-                scope = viewModelScope,
-                starter = WorkStarter(controller, { UUID.randomUUID().toString() }, memory),
-                restoredError = error,
-                restoredPrompt = prompt,
-                loadOptions = controller::workOptions,
-                describe = { failure -> failure.describe(computer(), withheld = remote.value.withholds(Feature.StartWork)) },
-                describeLoad = { e -> optionsFailure(e) },
-                onStarted = ::followStart,
-                keep = { kept, error -> startsUnderWay.write(sheet, kept, error) },
-            )
-        }.also {
-            if (it !== newWork) {
-                newWork?.close()
-                newWork = it
-            }
-        }
+    internal fun projectToStartIn(): String? =
+        projectToStartIn(startedIn.read(settings.value.computerId), remote.value.projects.orEmpty().map { it.id })
 
-    /** [sheet] closed: what it loaded is let go. A start under way still finishes. */
-    internal fun closeNewWork(sheet: String) {
-        startsUnderWay.forget(sheet)
-        newWork?.takeIf { it.sheet == sheet }?.let {
-            it.close()
-            newWork = null
-        }
-    }
+    /** A chat was started in [project]; see [projectToStartIn]. */
+    internal fun startedIn(project: String) = startedIn.write(settings.value.computerId, project)
 
     private val _starting = MutableStateFlow<Map<String, PendingStart>>(emptyMap())
 

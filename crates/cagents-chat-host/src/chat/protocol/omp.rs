@@ -230,7 +230,7 @@ struct Omp {
     stop_requested: bool,
     turn_error: TurnError,
     // An exact prompt failure survives later model loops in this parent turn.
-    failed_prompt: Option<String>,
+    failed_prompt: Option<FailedPrompt>,
     confirm_session_settled: bool,
     expected_session: Option<String>,
     session_id: Option<String>,
@@ -415,6 +415,12 @@ struct Execution {
 enum AsyncSlashCommand {
     Extension,
     CustomOrMcp,
+}
+
+/// A prompt known to have failed while its parent turn still ran.
+struct FailedPrompt {
+    request: String,
+    reason: String,
 }
 
 struct DetachedFailure {
@@ -978,7 +984,7 @@ impl Omp {
                 outcome,
                 exact
                     .and_then(|result| result.reason.as_deref())
-                    .or(failed_prompt.as_deref()),
+                    .or(failed_prompt.as_ref().map(|failed| failed.reason.as_str())),
                 step,
             );
         }
@@ -1117,8 +1123,10 @@ impl Omp {
             } => {
                 if outcome == Kind::Failed {
                     let reason = prompt_failure_reason(receipt_reason, error.reply.as_deref());
-                    self.failed_prompt =
-                        Some(reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].into());
+                    self.failed_prompt = Some(FailedPrompt {
+                        request: execution.request.clone(),
+                        reason: reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].into(),
+                    });
                 }
                 if !error.stale {
                     self.loop_end = Some(LoopEnd::Finished(outcome));
@@ -1205,6 +1213,19 @@ impl Omp {
     }
 
     fn settle_switched_run(&mut self, legacy_peer: bool, step: &mut Step) {
+        // The parent turn whose end would have announced this failure belongs
+        // to the conversation being left, so it's announced here.
+        if let Some(failed) = self.failed_prompt.take() {
+            step.events.push(Event::Error {
+                message: failed.reason,
+                fatal: false,
+            });
+            TurnBoundary::Finished {
+                key: Some(format!("omp-request:{}", failed.request)),
+                outcome: crate::notifications::Kind::Failed,
+            }
+            .publish(&mut step.events);
+        }
         let Some(execution) = self.execution.take() else {
             return;
         };
@@ -1822,6 +1843,7 @@ impl Omp {
                                 description: reference
                                     .map(|reference| reference.label())
                                     .unwrap_or_default(),
+                                steered: false,
                             },
                         )
                     }

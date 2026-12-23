@@ -153,7 +153,7 @@ determine which models and permission modes are available.
   program. Other shell keys reach the program unless you bind them to
   workspace actions.
   **Ctrl+F** finds in the focused terminal,
-  chat transcript or editor, and otherwise searches projects. The
+  chat transcript, editor or web page, in settings, and on a board. The
   review chords act in pull request and local diff panes.
   `Ctrl+PageUp`/`Ctrl+PageDown` and configured `Ctrl+Shift` letters
   also belong to the workspace.
@@ -704,23 +704,47 @@ out first.
 
 ### Candidates
 
-The Work pane's fourth view lists the work agents filed for review with
-`cagents candidates create`. The **Candidates** button at the top right of the
-tab bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the command palette's
-**Open candidates** open the pane on it, and a worktree or pull request
-conversation with a candidate links to it.
+The Work pane's fourth view is one list of the work there is to go through:
+your open pull requests, drafts too, and every branch with commits of its own
+or uncommitted changes, in every open project. It opens on the pull requests.
+The two buttons at the right above the list, each with a count, show branches
+that have none yet or pull requests; press the one that is on for both. Your
+choice is remembered. The **Candidates** button at the top right of the tab
+bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the command palette's **Open
+candidates** open the pane on it.
 
-The view keeps itself current: while it is on screen in the focused window it
-reads the list again every 15 seconds and an open candidate every 5, and when
-the window regains focus or the pane comes back into view it reads a list
-older than that at once. When the list can't be read, the reason shows with
-**Try again**, beside the candidates read earlier if there are any.
+Each row names the work as its card on the board does and says when it last
+changed. Beneath are the first sentence of its description, the lines it adds
+and removes, how many files it changes and how its checks went. When an agent
+there waits for you, or something keeps the work from landing, such as a
+failing check or a merge conflict, that takes the description's place. A branch
+counts its commits since it left the default branch; hover its marks to see how
+much is not committed yet. Work nobody touched for as long as makes a card
+**Stale** waits behind one line at the end of the list.
+
+`↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
+its worktree when it has none. `Space` selects the row, holding `Shift` selects
+as you move, and `Ctrl+A` selects every row listed. With the mouse, press the
+mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows you select
+stay selected when a filter hides them, but are left alone until they are
+listed again. Rows keep their places while you go through them, and are put in
+order when you come back to the view.
+
+The filter finds rows that have every word you type in their title, description,
+project, branch, pull request number, Linear ticket or the agents working
+there. **Working** keeps only what an agent is on.
+
+An agent can file its branch for review with `cagents candidates create`, which
+gives the row a title and description of its own and a page to read them on.
+Until it has a pull request, press the branches button to list it. A worktree
+or conversation whose work was filed links to that page. A selection of filed
+work can be dismissed together.
 
 Candidates are on by default. To remove them, turn off **Show candidates**
 under **Settings → General → Work**. The view, its button, links, palette
 entry and shortcut then go away, and the window stops checking the daemon for
-candidates. Agents can still file them with the `cagents` CLI, and turning the
-setting back on lists them again.
+candidates. Agents can still file work with the `cagents` CLI, and it is there
+when you turn the setting back on.
 
 ### Preparing a worktree (`.cagents/worktree.toml`)
 
@@ -771,6 +795,32 @@ cagents work rm fix/login --delete-branch --yes  # landed work only
 cagents work rm fix/login --fetch --dry-run  # fetch remotes before judging
 cagents work snapshots                       # what earlier removals kept
 ```
+
+`cagents work rm --landed` clears a project's landed worktrees together:
+
+```sh
+cagents work rm --landed --dry-run               # what would go, and why the rest stays
+cagents work rm --landed --yes                   # remove them, keeping their branches
+cagents work rm --landed --delete-branch --yes   # delete their branches too
+```
+
+It never saves or discards anything. A worktree stays if:
+
+- removing it would lose something, including ignored files outside folders
+  that tools recreate, such as `node_modules` and `target`
+  ([the list](configuration.md#merged-worktree-notices-and-ignored-files) can be changed per project)
+- a terminal, chat or process is in it, or a run is about to start there
+- its work landed in a branch other than the default one, such as that of
+  another pull request
+- it was worked in within the last 3 hours, since an agent may still be using
+  it from another directory. Such an agent shows only through its last commit
+  and its uncommitted files, not through what it reads
+
+Each worktree is removed on its own plan, so one that changes in the meantime
+is left alone. If any can't be removed, the others still are, and the command
+names those and fails. Remove a worktree that stays by naming its branch.
+Commits only its own reflog still reaches, such as those a `git reset --hard`
+left behind, go with a worktree, as they do when Git removes one.
 
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. Restore
 one with `git stash apply --index REF` in any worktree of the project. The
@@ -1046,15 +1096,24 @@ and when that project closes it moves to another open one and keeps answering.
 It turns off only when you close the last open project, and moves to the next
 project you open, still off until you turn it on.
 
-They never race you. If you answer first, the automation's answer is dropped,
-and a prompt it hasn't decided within about a minute stays for you, as does
-whatever was already waiting when you turned it on. Each decision appears in the
-session's transcript, such as "Approved by Permission reviewer: …", and under
-**Decisions** on the automation's page, where selecting one opens its
-session. A waiting prompt says whether an automation is still deciding it or has
-left it for you, and offers **Turn off for this session**, which holds for the
-sessions that resume it; the session's permissions menu has the same switch.
-Only you can change these settings; an agent's request is refused.
+They never race you. You can answer a prompt at any time, and if you answer
+first, the automation's answer is dropped. A prompt has no time limit: when many
+arrive at once, they wait their turn. One is left for you when the automation
+can't tell what you'd want, and when it was already waiting as you turned the
+automation on. When a run fails, or is ended because it made no progress for six
+minutes, its prompts wait a minute and are then tried one at a time in a new
+conversation, taking turns with new prompts. While runs keep failing, as in an
+outage, the wait grows to 25 minutes and stays there until one works; you are
+notified of the first failure only. A prompt whose runs keep failing while
+others are decided is left for you. Prompts still undecided when cagents
+restarts are decided afterwards. Each decision appears in the session's
+transcript, such as "Approved by Permission reviewer: …", and under
+**Decisions** on the automation's page, where selecting one opens its session. A
+waiting prompt says whether an automation is deciding it, will decide it, will
+try it again or has left it for you, and offers **Turn off for this session**,
+which holds for the sessions that resume it; the session's permissions menu has
+the same switch. Only you can change these settings; an agent's request is
+refused.
 
 ```sh
 cagents automation session SESSION_ID off
@@ -1290,6 +1349,13 @@ The address bar keeps the complete URL and accepts local addresses such as
 **Ctrl+L** focuses the address bar; **Ctrl+R** or **F5** reloads, and **Alt+Left**
 and **Alt+Right** navigate history. The loading indicator reserves its space,
 and Stop cancels navigation. Search input uses the configured search URL.
+
+**Ctrl+F** finds text in the page: **Enter** and **Shift+Enter** go to the next
+and previous match, and **Escape** closes the find bar with the match still
+selected. Reloading the page or opening another also closes the bar.
+**Ctrl++** and **Ctrl+-** zoom the page and **Ctrl+0** puts it back to its own
+size, as does the percentage the toolbar shows while a page is zoomed. Each
+site keeps its zoom.
 
 ## Native agent chat
 

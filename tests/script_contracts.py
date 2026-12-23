@@ -280,7 +280,7 @@ class RepositoryManifest(unittest.TestCase):
     def test_a_change_runs_the_suites_that_read_it(self):
         fixture = self.selected("crates/cagents-fixture-workspace/src/lib.rs")
         text = {"provider credential guard", "lane reads", "scripts Rust uses"}
-        self.assertEqual(fixture, {*text, "fixture workspace generator"})
+        self.assertEqual(fixture, {*text, "fixture workspace generator", "cli-only library tests"})
         self.assertIn("cli-only library tests", self.selected("src/modules.rs"))
         self.assertEqual(self.selected("crates/cagents-ui/src/app.rs"), text)
         self.assertEqual(self.selected("docs/installation.md"), {"macOS installer publication"})
@@ -299,7 +299,7 @@ class RepositoryManifest(unittest.TestCase):
         for path in ("tests/protocol_contract.py", "scripts/script-contracts-durations.json"):
             with self.subTest(path=path):
                 self.assertLessEqual(self.selected(path), {"script loader", "provider credential guard",
-                                                             "scripts Rust uses", "pull request landing"})
+                                                             "scripts Rust uses", "lane reads", "pull request landing"})
 
 
 class Verification(Tree):
