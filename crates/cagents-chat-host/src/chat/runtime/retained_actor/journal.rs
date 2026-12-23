@@ -59,6 +59,12 @@ pub struct OutboxEntry {
     /// and the daemon then requires the helper's current conversation instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed_session: Option<String>,
+    /// The helper's [turn count](crate::chat::Snapshot::turn_generation) when
+    /// it journaled what happened to a run, since the provider can begin the
+    /// next turn before the daemon reads this. A helper that predates it
+    /// reports none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,7 +181,7 @@ impl Journal {
         // into this file after its drained disposition records the file's
         // size and mtime, so the cache could never reclaim it.
         db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF;
-            CREATE TABLE outcomes(sequence INTEGER PRIMARY KEY AUTOINCREMENT,payload BLOB NOT NULL,confirmed_session TEXT);
+            CREATE TABLE outcomes(sequence INTEGER PRIMARY KEY AUTOINCREMENT,payload BLOB NOT NULL,confirmed_session TEXT,turn INTEGER);
             CREATE TABLE retained_runs(run TEXT PRIMARY KEY,finished INTEGER);
             CREATE TABLE inputs(sequence INTEGER PRIMARY KEY,id TEXT UNIQUE NOT NULL,hash BLOB NOT NULL,state BLOB NOT NULL);
             CREATE TABLE metadata(key TEXT PRIMARY KEY,value BLOB NOT NULL);
@@ -322,11 +328,21 @@ impl Journal {
             .loss = None;
         Ok(())
     }
-    /// Journal `update`, which followed the provider's `confirmed_session`.
+    #[cfg(test)]
     pub fn append(
         &mut self,
         update: &Update,
         confirmed_session: Option<&str>,
+    ) -> Result<(), String> {
+        self.record(update, confirmed_session, None)
+    }
+    /// Journal `update`, which followed the provider's `confirmed_session`
+    /// and, where it is about a run, happened in `turn`.
+    pub fn record(
+        &mut self,
+        update: &Update,
+        confirmed_session: Option<&str>,
+        turn: Option<u64>,
     ) -> Result<(), String> {
         if let Update::TurnStarted { generation } = update {
             self.attention_turn = Some((*generation, self.outcome_latest));
@@ -412,8 +428,8 @@ impl Journal {
         }
         let tx = self.db.transaction().map_err(|error| error.to_string())?;
         tx.execute(
-            "INSERT INTO outcomes(payload,confirmed_session) VALUES(?1,?2)",
-            params![bytes, confirmed_session],
+            "INSERT INTO outcomes(payload,confirmed_session,turn) VALUES(?1,?2,?3)",
+            params![bytes, confirmed_session, turn],
         )
         .map_err(|error| error.to_string())?;
         let sequence = tx.last_insert_rowid() as u64;
@@ -450,7 +466,7 @@ impl Journal {
             return Err("Outcome cursor predates already committed updates".into());
         }
         let after = i64::try_from(after).map_err(|_| "Outcome cursor is out of range")?;
-        let mut query=self.db.prepare("SELECT sequence,payload,confirmed_session FROM outcomes WHERE sequence>?1 ORDER BY sequence LIMIT 64")
+        let mut query=self.db.prepare("SELECT sequence,payload,confirmed_session,turn FROM outcomes WHERE sequence>?1 ORDER BY sequence LIMIT 64")
             .map_err(|error|error.to_string())?;
         let rows = query
             .query_map([after], |row| {
@@ -458,13 +474,15 @@ impl Journal {
                     row.get::<_, u64>(0)?,
                     row.get::<_, Vec<u8>>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<u64>>(3)?,
                 ))
             })
             .map_err(|error| error.to_string())?;
         let mut result = Vec::new();
         let mut bytes = 0usize;
         for row in rows {
-            let (sequence, payload, confirmed_session) = row.map_err(|error| error.to_string())?;
+            let (sequence, payload, confirmed_session, turn) =
+                row.map_err(|error| error.to_string())?;
             if !result.is_empty() && bytes.saturating_add(payload.len()) > 1024 * 1024 {
                 break;
             }
@@ -473,6 +491,7 @@ impl Journal {
                 sequence,
                 update: serde_json::from_slice(&payload).map_err(|error| error.to_string())?,
                 confirmed_session,
+                turn,
             });
         }
         Ok(result)
@@ -901,6 +920,7 @@ mod tests {
         let older = serde_json::json!({ "sequence": 1, "update": &update });
         let entry: OutboxEntry = serde_json::from_value(older.clone()).unwrap();
         assert_eq!(entry.confirmed_session, None);
+        assert_eq!(entry.turn, None);
         assert_eq!(serde_json::to_value(&entry).unwrap(), older);
     }
 
@@ -923,12 +943,13 @@ mod tests {
         journal
             .append(&Update::TurnStarted { generation: 2 }, None)
             .unwrap();
-        journal.append(&outcome("current"), None).unwrap();
+        journal.record(&outcome("current"), None, Some(2)).unwrap();
         assert_eq!(journal.attention_turn(), Some((2, 1)));
         let page = journal.page(0).unwrap();
         assert_eq!(page.len(), 2);
         assert_eq!(page[0].update, outcome("earlier"));
         assert_eq!(page[1].update, outcome("current"));
+        assert_eq!([page[0].turn, page[1].turn], [None, Some(2)]);
     }
 
     #[test]

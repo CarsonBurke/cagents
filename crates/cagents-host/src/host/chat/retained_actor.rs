@@ -822,6 +822,7 @@ fn commit_semantic_entry(
         sequence,
         update,
         confirmed_session: followed,
+        turn,
     } = entry;
     let semantic = match update {
         Update::Execution { run, update } => NativeActorEvent::Execution { run, update },
@@ -869,7 +870,11 @@ fn commit_semantic_entry(
                 *run,
                 update,
                 target.source.id,
-                Turn::new(target.identity.instance, target.handle.turn_generation()),
+                Turn::new(
+                    target.identity.instance,
+                    // The provider can have begun another since.
+                    turn.unwrap_or_else(|| target.handle.turn_generation()),
+                ),
             );
         }
         let automation = registry

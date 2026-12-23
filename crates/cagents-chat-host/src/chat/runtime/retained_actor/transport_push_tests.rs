@@ -634,7 +634,7 @@ fn semantic_metadata_wakes_after_confirmation_without_hidden_body_ticks() {
             connected: Box::new(|| true),
         }),
         Default::default(),
-        |_| {},
+        |_, _| {},
     )
     .unwrap();
     watched.set(Arc::downgrade(&handle.0)).unwrap();
