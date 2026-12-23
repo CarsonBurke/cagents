@@ -734,12 +734,12 @@ impl Cagents {
             || runtime.queued.is_some()
             || !runtime.can_page()
             || runtime.snapshot.history_loading
-            || runtime.sought == Some(at)
         {
             return Task::none();
         }
         // One that has arrived since the window was last searched has moved
-        // the match too.
+        // the match too, so that where it was asked for before says nothing
+        // until then.
         let (window, places) = find_places(runtime);
         let whole = &mut runtime.find_navigation.whole;
         let behind = whole.align(&places);
