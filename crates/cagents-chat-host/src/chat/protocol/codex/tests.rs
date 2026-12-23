@@ -6873,6 +6873,38 @@ fn assert_deleted_child_refusal(step: &Step, id: Value) {
     );
 }
 
+/// A field a later Codex adds may widen what accepting does, so the card
+/// shows it, says so and leads with no answer.
+#[test]
+fn a_command_approval_shows_fields_this_version_does_not_know() {
+    let mut frame = command_approval(1, "thread-exact");
+    let ask = |frame: &Value| {
+        let step = adapter().receive(frame.clone()).unwrap();
+        let mut events = step.events.into_iter();
+        events
+            .find_map(|event| match event {
+                Event::Request(request) => Some(request),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(ask(&frame).main_answer().is_some());
+    frame["params"]["reach"] = json!("whole-disk");
+    let request = ask(&frame);
+    let subject = request.subject.as_ref().unwrap();
+    let sent = subject
+        .details
+        .iter()
+        .find(|detail| detail.label == "Also sent");
+    assert!(sent.unwrap().value.contains("whole-disk"), "{subject:?}");
+    assert!(
+        subject.unshown.contains("also sent something"),
+        "{subject:?}"
+    );
+    assert!(request.description.contains("whole-disk"), "{request:?}");
+    assert!(request.main_answer().is_none());
+}
+
 #[test]
 fn child_deletion_refuses_late_requests_before_and_after_its_resume_ack() {
     for response in [

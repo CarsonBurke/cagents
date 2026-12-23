@@ -1888,16 +1888,13 @@ fn permission_subject(name: &str, request: &Value, sentences: &[&str]) -> chat::
     subject.reason = reason.join("\n");
     subject.detail("Needs access to", unnamed_path(request).unwrap_or_default());
     if let Some(unknown) = unknown_fields(request) {
-        subject.detail("Also sent", unknown);
-        if !subject.unshown.is_empty() {
-            subject.unshown.push(' ');
-        }
-        subject.unshown.push_str(UNKNOWN_FIELDS);
+        subject.also_sent("Claude", unknown);
     }
     subject
 }
 
-/// Said of a request that carries something [`unknown_fields`] found.
+/// Said of a request that carries something [`unknown_fields`] found, as
+/// [`chat::Subject::also_sent`] says it.
 const UNKNOWN_FIELDS: &str =
     "Claude also sent something this version of cagents doesn\u{2019}t know.";
 

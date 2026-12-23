@@ -351,6 +351,7 @@ impl Acp {
             refuses,
             ..calls.subject(&call_id, &asker)
         };
+        subject.also_sent(self.profile.label, unknown_fields(params));
         match offered - options.len() {
             0 => {}
             1 => subject.notes.push(format!(
@@ -1083,6 +1084,63 @@ impl Acp {
                 at: None,
             })
         });
+    }
+}
+
+/// What a permission request carries that the protocol doesn't name, as lines
+/// to read: beside its call, in the call, or in an answer it offers. `_meta`
+/// is the protocol's own place for what a client may ignore.
+fn unknown_fields(params: &Value) -> String {
+    fn beyond(value: &Value, known: &[&str]) -> serde_json::Map<String, Value> {
+        value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, value)| {
+                !value.is_null() && *key != "_meta" && !known.contains(&key.as_str())
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+    let mut unknown = beyond(params, &["sessionId", "toolCall", "options"]);
+    let call = beyond(
+        &params["toolCall"],
+        &[
+            "sessionUpdate",
+            "toolCallId",
+            "title",
+            "name",
+            "kind",
+            "status",
+            "content",
+            "locations",
+            "rawInput",
+            "rawOutput",
+        ],
+    );
+    if !call.is_empty() {
+        unknown.insert("toolCall".into(), Value::Object(call));
+    }
+    let answers: Vec<_> = params["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|option| {
+            let mut terms = beyond(option, &["optionId", "name", "kind"]);
+            if terms.is_empty() {
+                return None;
+            }
+            terms.insert("name".into(), option["name"].clone());
+            Some(Value::Object(terms))
+        })
+        .collect();
+    if !answers.is_empty() {
+        unknown.insert("options".into(), Value::Array(answers));
+    }
+    if unknown.is_empty() {
+        String::new()
+    } else {
+        crate::chat::readable::value(&Value::Object(unknown))
     }
 }
 

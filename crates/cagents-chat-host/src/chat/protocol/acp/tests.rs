@@ -1263,6 +1263,55 @@ fn an_update_before_its_call_or_a_late_copy_cannot_reopen_a_finished_step() {
     } if output == "done" && command == "Search" && label.is_empty()));
 }
 
+/// What the protocol doesn't name may widen what allowing does, so the card
+/// shows it, says so and leads with no answer. `_meta` is only for agents.
+#[test]
+fn a_permission_shows_fields_this_version_does_not_know() {
+    let ask = |extra: &dyn Fn(&mut Value)| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "permission");
+        let mut frame = json!({"jsonrpc": "2.0", "id": 9, "method": "session/request_permission",
+            "params": {"sessionId": session, "_meta": {"trace": 1},
+                "toolCall": {"toolCallId": "run", "title": "make", "kind": "execute",
+                    "status": "pending", "rawInput": {"command": "make"}},
+                "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"}]}});
+        extra(&mut frame["params"]);
+        acp.receive(frame)
+            .unwrap()
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                Event::Request(request) => Some(request),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let plain = ask(&|_| {});
+    assert_eq!(plain.subject.as_ref().unwrap().unshown, "");
+    assert!(plain.main_answer().is_some());
+    let places: [&dyn Fn(&mut Value); 3] = [
+        &|params| params["reach"] = json!("whole-disk"),
+        &|params| params["toolCall"]["reach"] = json!("whole-disk"),
+        &|params| params["options"][0]["reach"] = json!("whole-disk"),
+    ];
+    for place in places {
+        let request = ask(place);
+        let subject = request.subject.as_ref().unwrap();
+        let sent = subject
+            .details
+            .iter()
+            .find(|detail| detail.label == "Also sent");
+        assert!(sent.unwrap().value.contains("whole-disk"), "{subject:?}");
+        assert!(
+            subject.unshown.contains("also sent something"),
+            "{subject:?}"
+        );
+        assert!(request.description.contains("whole-disk"), "{request:?}");
+        assert!(request.main_answer().is_none());
+    }
+}
+
 #[test]
 fn a_permission_is_declined_by_its_kind_never_its_label() {
     let mut acp = adapter(&[], None);

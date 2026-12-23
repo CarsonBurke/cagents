@@ -259,6 +259,7 @@ pub(super) fn subject_details(
     details: serde_json::Map<String, Value>,
     subject: &mut chat::Subject,
 ) {
+    let mut unknown = serde_json::Map::new();
     for (key, value) in details {
         match key.as_str() {
             "networkApprovalContext" => match network_access(&value) {
@@ -276,8 +277,18 @@ pub(super) fn subject_details(
             "kind" if value == "humanCommand" => subject
                 .notes
                 .push("Managed checkpoint: a person has to decide each time.".into()),
-            _ => subject.detail(&words(&key), crate::chat::readable::value(&value)),
+            // A later Codex's kind of request, which its card says it is.
+            "kind" => subject.detail("Kind", crate::chat::readable::value(&value)),
+            _ => {
+                unknown.insert(key, value);
+            }
         }
+    }
+    if !unknown.is_empty() {
+        subject.also_sent(
+            "Codex",
+            crate::chat::readable::value(&Value::Object(unknown)),
+        );
     }
 }
 

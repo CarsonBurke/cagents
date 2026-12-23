@@ -119,6 +119,22 @@ impl Subject {
         }
     }
 
+    /// Shows what `agent` sent with a request that this version doesn't know.
+    /// It may widen what allowing the request does, so no answer leads then.
+    pub fn also_sent(&mut self, agent: &str, unknown: impl Into<String>) {
+        let unknown = unknown.into();
+        if unknown.trim().is_empty() {
+            return;
+        }
+        self.detail("Also sent", unknown);
+        if !self.unshown.is_empty() {
+            self.unshown.push(' ');
+        }
+        self.unshown.push_str(&format!(
+            "{agent} also sent something this version of cagents doesn\u{2019}t know."
+        ));
+    }
+
     /// "Codex wants to edit a file", for the changes it asks to make.
     pub fn wants_changes(agent: &str, changes: &[FileChange]) -> String {
         match changes {
