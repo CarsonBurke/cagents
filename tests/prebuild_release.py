@@ -143,8 +143,9 @@ class Prebuild(unittest.TestCase):
     def compiled(self, sha):
         (self.sentinel / "state.json").write_text(json.dumps({"compiled": sha, "checked": sha}))
 
-    def verdict(self, sha, passed):
-        (self.sentinel / "verdicts" / f"{sha}.json").write_text(json.dumps({"sha": sha, "passed": passed}))
+    def verdict(self, sha, passed, hours=0):
+        (self.sentinel / "verdicts" / f"{sha}.json").write_text(
+            json.dumps({"sha": sha, "passed": passed, "finished": time.time() - hours * 3600}))
 
     def version(self, value):
         (self.repository / "Cargo.toml").write_text(f'[package]\nname = "cagents"\nversion = "{value}"\n')
@@ -393,6 +394,7 @@ class Prebuild(unittest.TestCase):
         unrelated = self.store.failures / "notes.log"
         unrelated.write_text("operator notes")
 
+        recorded = verdict.read_text()
         with patch.multiple(prebuild, FAILURE_LOG_BYTES=7, FAILURE_LOG_COUNT=2):
             self.assertEqual(self.run_once(), 0)
         self.assertEqual(self.builds(), [])
@@ -402,7 +404,7 @@ class Prebuild(unittest.TestCase):
         self.assertEqual(recent.read_bytes(), b"xxx")
         self.assertEqual(newest.read_bytes(), b"xxx")
         self.assertEqual(json.loads(failure_record.read_text()), {"attempts": 2, "log_tail": "details"})
-        self.assertEqual(json.loads(verdict.read_text()), {"sha": self.first, "passed": True})
+        self.assertEqual(verdict.read_text(), recorded)
         self.assertEqual(symlink.readlink(), outside)
         self.assertEqual(hardlink.stat().st_ino, outside.stat().st_ino)
         self.assertEqual(outside.read_text(), "outside log")
@@ -671,6 +673,27 @@ class Prebuild(unittest.TestCase):
         self.assertIsNone(self.health())
         # Each new tip is untested at first, which reports nothing either.
         self.compiled(self.commit("untested too"))
+        self.assertIsNone(self.health())
+
+    def test_a_tested_commit_owes_a_bundle_whatever_fails_later(self):
+        self.compiled(self.first)
+        self.assertEqual(self.run_once(), 0)
+        tested = self.old_commit("tested", 72)
+        self.verdict(self.old_commit("failing", 60), False, hours=59)
+        tip = self.commit("failing too")
+        self.compiled(tip)
+        self.verdict(tip, False)
+        self.assertIsNone(self.health())
+        # It could be built in place of the failing tip only once it passed.
+        self.verdict(tested, True, hours=47)
+        self.assertIsNone(self.health())
+        self.verdict(tested, True, hours=49)
+        self.problem()
+        self.compiled(self.commit("untested"))
+        self.problem()
+        # It is of a version since released.
+        self.version("0.2.5")
+        self.compiled(self.commit("bump"))
         self.assertIsNone(self.health())
 
     def test_a_host_that_never_made_a_bundle_says_so(self):

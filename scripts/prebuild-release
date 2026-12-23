@@ -580,19 +580,25 @@ def unbundled_since(repository, store, sha):
 
 
 def owed_since(repository, sentinel, bundle, tip):
-    """Since when main has had commits that `bundle`, if any, leaves out and
-    that nothing but the prebuild kept from being bundled: of the version
-    `tip` declares, as an earlier one was released, and after the last one
-    whose tests failed. None if there are none."""
+    """Since when main has had a commit that `bundle`, if any, leaves out and
+    that nothing but the prebuild kept from being bundled. Such a commit is of
+    the version `tip` declares, as an earlier one was released, and either
+    passed its tests, whatever failed later, or follows the last one that
+    failed them. None if there is none."""
     owed = git(repository, "rev-list", "--first-parent", "--reverse",
                f"{bundle}..{tip}" if bundle else tip, check=False).split()
     bump = git(repository, "log", "-1", "--first-parent", "--format=%H", "-G", '^version = "', tip,
                "--", "Cargo.toml", check=False)
     if bump in owed:
         owed = owed[owed.index(bump):]
+    # A bisection can pass an old commit late, and only then can it be built
+    # in place of a failing tip.
+    since = [verdict["finished"] for sha in owed
+             if (verdict := sentinel_verdict(sentinel, sha)).get("passed") is True and verdict.get("finished")]
     failed = next((index for index in reversed(range(len(owed))) if verdict_failed(sentinel, owed[index])), -1)
-    owed = owed[failed + 1:]
-    return commit_time(repository, owed[0]) if owed else None
+    if owed[failed + 1:]:
+        since.append(commit_time(repository, owed[failed + 1]))
+    return min(filter(None, since), default=None)
 
 
 def health(repository, store, sentinel):
