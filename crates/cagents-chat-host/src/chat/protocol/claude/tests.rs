@@ -12626,6 +12626,48 @@ fn correlated_run_keeps_its_identity_when_interrupt_ack_follows_the_next_prompt(
 }
 
 #[test]
+fn a_result_that_names_an_error_fails_its_run_without_an_error_flag() {
+    use crate::{agent_execution::ProviderEvent, notifications::Kind};
+
+    for (subtype, expected) in [
+        ("success", Kind::Succeeded),
+        ("error_during_execution", Kind::Failed),
+        ("error_max_turns", Kind::Failed),
+    ] {
+        let mut adapter = Claude {
+            ready: true,
+            ..Claude::default()
+        };
+        let run = crate::model::RunId::new();
+        adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Work".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let ended = adapter
+            .receive(json!({"type":"result","uuid":"end","subtype":subtype,"is_error":false}))
+            .unwrap();
+        let outcomes: Vec<_> = ended
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Execution {
+                    run: finished,
+                    event: ProviderEvent::Finished { outcome },
+                } if *finished == run => Some(*outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outcomes, [expected], "{subtype}");
+    }
+}
+
+#[test]
 fn a_previous_result_or_stop_cannot_retire_the_next_turns_courier_message() {
     use crate::{agent_execution::ProviderEvent, notifications::Kind};
 
