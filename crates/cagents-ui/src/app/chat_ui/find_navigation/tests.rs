@@ -1708,7 +1708,7 @@ fn landing(app: &mut Cagents, target: Target) -> Option<(u64, usize)> {
     let Action::FindIndexed(_, _, _, _, result) = finish_indexing_for_test(app, task) else {
         panic!("the catalog's reply")
     };
-    let hit = result.take().unwrap().unwrap()?;
+    let hit = result.unwrap().take().unwrap().unwrap()?;
     Some((hit.identity, hit.byte))
 }
 
