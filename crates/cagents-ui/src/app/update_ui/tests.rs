@@ -487,6 +487,37 @@ fn a_failure_told_in_the_machinerys_words_is_said_plainly() {
     assert_eq!(failure.notice.message, rolled_back);
 }
 
+/// An update that left an agent without its console names that agent and the
+/// way back, and counts what else wasn't found.
+#[test]
+fn an_update_that_lost_a_console_names_its_agent() {
+    let failure = |missing: usize| {
+        notice::present_update_failure(&failed_job(&format!(
+            "Update recovery is unverified: 1 of 4 original terminals were verified; missing {missing}, unexpected 0, changed 0. Couldn't reconnect the console of “Fix sign-in”, which is still running. Why: it did not start. Press Retry in the pane to reconnect. The daemon is Ready and answering. Keep the checkpoint and saved panes."
+        )))
+    };
+    let one = failure(1);
+    assert_eq!(
+        one.summary,
+        "Update to 9.8.7 needs attention — couldn't reconnect the console of “Fix sign-in”, which is still running"
+    );
+    assert_eq!(
+        one.notice.message,
+        "Update to 9.8.7 needs attention — couldn't reconnect the console of “Fix sign-in”, which is still running. Press Retry in the pane to reconnect."
+    );
+    assert!(
+        one.record
+            .technical_details
+            .contains("Why: it did not start.")
+    );
+    assert!(
+        failure(3)
+            .notice
+            .message
+            .ends_with(" In all, 3 saved sessions couldn't be verified.")
+    );
+}
+
 #[test]
 fn a_reconciled_historical_failure_clears_the_live_warning() {
     let mut app = crate::app::tests::context_inspector_test_app(false);

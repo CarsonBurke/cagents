@@ -514,6 +514,27 @@ impl Client {
             .collect()
     }
 
+    /// The agents that run on without the consoles their panes show, for a
+    /// failed verification to name. It fails either way, so a source that
+    /// cannot say names none.
+    pub(crate) fn disconnected_consoles(&mut self) -> Vec<crate::chat::unfinished::Chat> {
+        use crate::chat::unfinished::{CONSOLE_DISCONNECTED, Request};
+        self.verified()
+            .and_then(|client| {
+                client
+                    .chat_unfinished(Request::Read)
+                    .map_err(|error| invalid(error.to_string()))
+            })
+            .inspect_err(|error| tracing::warn!(%error, "disconnected consoles were not read"))
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .chats
+            .into_iter()
+            .filter(|chat| chat.fact.kind == CONSOLE_DISCONNECTED)
+            .collect()
+    }
+
     pub(crate) fn prepare_confirmed_upgrade(
         &mut self,
         impact: impact::DaemonImpact,
