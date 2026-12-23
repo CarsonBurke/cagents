@@ -1,29 +1,26 @@
 #!/usr/bin/python3
 """Plan, run and report the Rust lanes GitHub CI covers, on hosted runners.
 
-  scripts/rust-ci plan LANE --event pull_request
+  scripts/rust-ci plan LANE --event push
   scripts/rust-ci plan LANE --event workflow_dispatch --lanes LANE,... --sha SHA
-        print `true` when LANE has to run, else `false`. A pull request needs
-        the lanes its merge result changes something in, judged as
-        scripts/land-pr judges them, of those every pull request runs; one that
-        changes how the lanes run needs all of those. A dispatch needs the lanes
-        it names, and is refused unless it runs on a branch at exactly SHA
+        print `true` when LANE has to run, else `false`. A push to main needs
+        every lane. A dispatch needs the lanes it names, and is refused unless
+        it runs on a branch at exactly SHA
   scripts/rust-ci request NUMBER|BRANCH [--lanes LANE,...]
         start that dispatch, for the `ui` and `host` lanes unless --lanes says
         otherwise, and print the run's address. It tests the head the pull request or
         branch has now, not its merge with main, and the head must have this
         command's version of the workflow. A lane that already ran at that head,
-        or is going to, as a request or for the pull request, is named and not
-        started again. While a merge train's lane or a check of a pull request
-        that is not a draft waits for a runner, this waits too, half an hour at
-        most, unless the branch is a merge train's or its own. Requests for the
-        branch's older heads that have not started are cancelled if this one has
-        all their lanes. Nothing that lands a pull request looks at a requested run, so
-        read its verdict
+        or is going to, is named and not started again. While a merge train's
+        lane waits for a runner, this waits too, half an hour at most, unless
+        the branch is a merge train's. Requests for the branch's older heads
+        that have not started are cancelled if this one has all their lanes.
+        Nothing that lands a pull request looks at a run, so read its verdict
   scripts/rust-ci hide-scripts LANE
         take the files under scripts/ that LANE is not known to use out of this
-        checkout, which must be a throwaway one. A pull request that changes
-        only those does not run the lane, so it must not come to need one unseen
+        checkout, which must be a throwaway one. scripts/land-pr and the main
+        sentinel say a change to those cannot affect the lane, so it must not
+        come to need one unseen
   scripts/rust-ci build LANE
   scripts/rust-ci test LANE
         what `mise run test:LANE` runs, in two steps and with this machine's
@@ -76,11 +73,11 @@ sys.dont_write_bytecode = True
 import lane_manifest
 import script_reads
 
-# Those a pull request runs whenever its change needs them, and those too long
-# for that, which run when asked for: before a merge train or a review.
-PULL_REQUEST_LANES = ("cli", "editor")
+# Every push to main runs them all; a request names some.
+LANES = ("cli", "editor", "ui", "host")
 REQUESTED_LANES = ("ui", "host")
-LANES = (*PULL_REQUEST_LANES, *REQUESTED_LANES)
+# The steps that judge a lane.
+RUST_STEPS = {"Build and lint", "Test"}
 # What a lane's mise task adds to its selection when it tests every target.
 FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture", "host": "cagents-host/qualification"}
 # Compilers at once, for a lane whose largest crates would not fit in the
@@ -122,17 +119,6 @@ def landing():
     return script_loader.load_sibling(__file__, "land_pr", "land-pr", register=False)
 
 
-def changed_lanes(root):
-    """The lanes of every pull request that this one's merge result changes, against main.
-    scripts/land-pr refuses a head one of these never ran on, so its
-    `lanes_needed` has to follow the same rule."""
-    land = landing()
-    changed = git(root, "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD").split("\0")
-    if land.RUST_CI_FILES & set(changed):
-        return set(PULL_REQUEST_LANES)
-    return land.touched_lanes(root, "HEAD^1", "HEAD") & set(PULL_REQUEST_LANES)
-
-
 def dispatched_lanes(names, sha, environment):
     lanes = {name.strip() for name in names.split(",") if name.strip()}
     if not lanes or lanes - set(LANES):
@@ -144,10 +130,10 @@ def dispatched_lanes(names, sha, environment):
     return lanes
 
 
-def needed(root, lane, event, names, sha, environment):
+def needed(lane, event, names, sha, environment):
     """Whether the event calls for LANE."""
-    if event == "pull_request":
-        return lane in changed_lanes(root)
+    if event == "push":
+        return True
     if event == "workflow_dispatch":
         return lane in dispatched_lanes(names, sha, environment)
     raise Refused(f"no plan for the event {event!r}")
@@ -224,11 +210,11 @@ class Requests:
     def judged(self, sha):
         """The lanes that have run at SHA, or are going to, each with its run and job.
         One that was refused, or found nothing to do, has not run."""
-        found, both = {}, landing().RUST_STEPS
+        found = {}
         for run in self.runs(head_sha=sha):
             for lane, job in self.jobs(run).items():
                 passed = {step["name"] for step in job.get("steps") or [] if step["conclusion"] == "success"}
-                ran = passed >= both if job["conclusion"] == "success" else PLAN_STEP in passed
+                ran = passed >= RUST_STEPS if job["conclusion"] == "success" else PLAN_STEP in passed
                 if job["status"] != "completed" or job["conclusion"] not in ("cancelled", "skipped") and ran:
                     found.setdefault(lane, (run, job))
         return found
@@ -244,23 +230,14 @@ class Requests:
             pass  # It has started, and that is what was asked.
 
     def landing_waits(self):
-        """What is about to land and has waited for a runner, each with its
-        branch: a merge train's lanes, and the workflows of pull requests that
-        are ready, where no job has started."""
+        """The merge train's lanes that have waited for a runner, each with its branch."""
         def waits(entry):
             return entry["status"] in WAITING and time.time() - timestamp(entry["created_at"]) > SETTLING
 
-        waiting = [(f"{run['head_branch']}'s {lane} lane", run["head_branch"])
-                   for status in ("queued", "in_progress") for run in self.runs(event="workflow_dispatch", status=status)
-                   if run["head_branch"].startswith(MERGE_TRAIN)
-                   for lane, job in self.jobs(run).items() if waits(job)]
-        queued = self.read("actions/runs?per_page=100&event=pull_request&status=queued")["workflow_runs"]
-        if queued := [run for run in queued if waits(run)]:
-            ready = {pull["head"]["sha"]: pull["number"] for pull in self.read("pulls?state=open&per_page=100")
-                     if not pull["draft"]}
-            waiting += [(f"a check of #{ready[run['head_sha']]}, which is ready to land,", run["head_branch"])
-                        for run in queued if run["head_sha"] in ready]
-        return waiting
+        return [(f"{run['head_branch']}'s {lane} lane", run["head_branch"])
+                for status in ("queued", "in_progress") for run in self.runs(event="workflow_dispatch", status=status)
+                if run["head_branch"].startswith(MERGE_TRAIN)
+                for lane, job in self.jobs(run).items() if waits(job)]
 
     def look(self):
         """`landing_waits`, or None where GitHub did not say, and when to look again."""
@@ -367,8 +344,7 @@ def request(root, target, names):
             state = {None: "is already running or queued", "success": "already passed"}.get(
                 job["conclusion"], f"already ended in {job['conclusion']}; to repeat it, "
                                    f"gh run rerun {run['id']} --failed -R {REPOSITORY}")
-            by = "for its pull request" if run["event"] == "pull_request" else "as requested"
-            print(f"{lane} at {sha} ({branch}): {run['html_url']} {state}, {by}")
+            print(f"{lane} at {sha} ({branch}): {run['html_url']} {state}")
     if not wanted:
         return
     chosen = ",".join(wanted)
@@ -564,7 +540,7 @@ def main(arguments=None):
             request(ROOT, options.target, options.lanes)
             return 0
         if options.command == "plan":
-            wanted = needed(ROOT, options.lane, options.event, options.lanes, options.sha, os.environ)
+            wanted = needed(options.lane, options.event, options.lanes, options.sha, os.environ)
             print("true" if wanted else "false")
             return 0
         out = Path(os.environ["RUST_CI_OUT"])

@@ -54,37 +54,10 @@ class Planning(unittest.TestCase):
         self.git("commit", "-q", "-m", message)
 
     def needed(self, event, lanes="", sha="", **environment):
-        return [lane for lane in ci.LANES if ci.needed(self.repo, lane, event, lanes, sha, environment)]
+        return [lane for lane in ci.LANES if ci.needed(lane, event, lanes, sha, environment)]
 
-    def lanes(self, *changed):
-        """The lanes a pull request changing CHANGED needs, judged from its merge result."""
-        self.git("checkout", "-q", "-B", "change", "main")
-        for path in changed:
-            (self.repo / path).write_text("changed = 1\n" if path.endswith(".lock") else "// changed\n")
-        self.commit("change")
-        self.git("checkout", "-q", "-B", "merge", "main")
-        self.git("merge", "-q", "--no-ff", "-m", "merge", "change")
-        return self.needed("pull_request")
-
-    def test_a_pull_request_gets_the_lanes_its_change_reaches(self):
-        self.assertEqual(self.lanes("crates/cagents-cli/src/lib.rs"), ["cli"])
-        self.assertEqual(self.lanes("crates/ceditor/src/lib.rs"), ["editor"])
-        self.assertEqual(self.lanes("src/lib.rs"), ["cli", "editor"])
-        self.assertEqual(self.lanes("Cargo.lock"), ["cli", "editor"])
-
-    def test_a_change_no_covered_lane_builds_plans_nothing(self):
-        self.assertEqual(self.lanes("docs/guide.md"), [])
-        # The UI's own lane runs only when asked for.
-        self.assertEqual(self.lanes("crates/cagents-ui/src/lib.rs"), [])
-
-    def test_a_change_to_how_the_lanes_run_runs_them_all(self):
-        for path in (".github/workflows/rust.yml", "scripts/rust-ci", "scripts/script_reads.py", "scripts/cargo-lane"):
-            with self.subTest(path=path):
-                self.assertEqual(self.lanes(path), list(ci.PULL_REQUEST_LANES))
-
-    def test_a_script_runs_only_the_lanes_of_the_rust_that_uses_it(self):
-        self.assertEqual(self.lanes("scripts/release"), [])
-        self.assertEqual(self.lanes("scripts/install-ceditor"), ["cli"])
+    def test_a_push_to_main_runs_every_lane(self):
+        self.assertEqual(self.needed("push"), list(ci.LANES))
 
     def test_only_scripts_the_lane_is_known_to_use_stay_in_its_checkout(self):
         self.assertEqual(ci.hide_scripts(self.repo, "editor"), ["scripts/install-ceditor", "scripts/release"])
@@ -115,14 +88,14 @@ class Planning(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()) as shown:
                 self.assertEqual(ci.main(["plan", "cli", "--event", "e", "--lanes", "l", "--sha", SHA]), 0)
                 self.assertEqual(shown.getvalue(), printed)
-                asked.assert_called_once_with(ci.ROOT, "cli", "e", "l", SHA, os.environ)
+                asked.assert_called_once_with("cli", "e", "l", SHA, os.environ)
         with mock.patch.object(ci, "needed", side_effect=ci.Refused("no")), \
                 contextlib.redirect_stdout(io.StringIO()) as shown, contextlib.redirect_stderr(io.StringIO()):
             self.assertNotEqual(ci.main(["plan", "cli", "--event", "e"]), 0)
             self.assertEqual(shown.getvalue(), "")
 
     def test_any_other_event_is_refused(self):
-        for event in ("push", "pull_request_target"):
+        for event in ("pull_request", "pull_request_target"):
             with self.subTest(event=event), self.assertRaises(ci.Refused):
                 self.needed(event)
 
@@ -223,19 +196,19 @@ class Requests(unittest.TestCase):
                 self.assertEqual((self.sent, self.status), ([], 2))
 
     def test_a_lane_that_ran_at_the_head_or_is_going_to_is_not_started_again(self):
-        self.add(["cli"], "in_progress", event="pull_request")
+        self.add(["cli"], "in_progress", event="push")
         self.add(["host"], "completed", "failure")
         self.add(["ui"], "completed", "success", sha=self.OLD)
         started, shown = self.request("7", "--lanes", "cli,ui,host")
         self.assertEqual(started, "ui")
-        self.assertIn(f"cli at {SHA} (fix/it): https://runs/1 is already running or queued, for its pull request\n", shown)
+        self.assertIn(f"cli at {SHA} (fix/it): https://runs/1 is already running or queued\n", shown)
         self.assertIn("https://runs/2 already ended in failure; to repeat it, gh run rerun 2 --failed", shown)
         self.add(["ui"], "completed", "success")
         self.assertEqual(self.request("7")[0], None)
         self.assertEqual((self.sent, self.status), ([], 0))
 
     def test_a_lane_that_was_cancelled_or_found_nothing_to_do_is_started(self):
-        self.add(["cli"], "completed", "success", event="pull_request", did=(ci.PLAN_STEP,))
+        self.add(["cli"], "completed", "success", did=(ci.PLAN_STEP,))
         self.add(["ui"], "completed", "cancelled")
         # Refused, as when the head moved before it started.
         self.add(["host"], "completed", "failure", did=("Check out",))
@@ -255,17 +228,6 @@ class Requests(unittest.TestCase):
         self.assertEqual((lanes, self.now - started), ("ui,host", 600))
         self.assertEqual(shown.count("merge-train/9's ui lane is waiting for a runner"), 1)
 
-    def test_a_request_waits_for_the_checks_of_a_pull_request_only_when_it_is_ready(self):
-        self.add(["x"], event="pull_request")
-        self.assertNotIn("holding", self.request("fix/other", "--lanes", "ui")[1])
-        self.draft = False
-        self.now += ci.HOLD_INTERVAL
-        started = self.now
-        lanes, shown = self.request("fix/other", "--lanes", "ui")
-        self.assertIn("a check of #7, which is ready to land, is waiting for a runner", shown)
-        # It is not held for ever.
-        self.assertEqual((lanes, self.now - started), ("ui", ci.HOLD))
-
     def test_neither_a_merge_train_nor_a_job_just_created_holds_or_is_held(self):
         self.add(["ui"], branch="merge-train/9", sha=self.OLD)
         started = self.now
@@ -280,7 +242,7 @@ class Requests(unittest.TestCase):
         self.add(["ui"], sha=self.OLD, branch="fix/other")       # another branch's
         self.add(["ui", "cli"], sha=self.OLD)                    # asks for more than this one
         self.add(["ui", "host"], "in_progress", sha=self.OLD)    # started
-        self.add(["ui"], sha=self.OLD, event="pull_request")     # not a request
+        self.add(["ui"], sha=self.OLD, event="push")             # not a request
         started, shown = self.request("7")
         self.assertEqual((started, self.cancelled()), ("ui,host", [1]))
         self.assertIn(f"cancelled https://runs/1, this branch's request at {self.OLD[:12]}", shown)
@@ -330,12 +292,6 @@ class Requests(unittest.TestCase):
         self.assertEqual((started, self.cancelled()), ("host", [2]))
         self.assertIn(f"sha={new}", self.sent[0])
         self.assertIn(f"ui at {new} (fix/it): https://runs/3 is already running or queued", shown)
-
-    def test_a_branchs_own_checks_do_not_hold_its_request(self):
-        self.draft = False
-        self.add(["x"], event="pull_request")
-        started = self.now
-        self.assertEqual((self.request("7")[0], self.now), ("ui,host", started))
 
     def test_requests_held_together_share_one_look_at_what_waits(self):
         self.add(["ui"], branch="merge-train/9", sha=self.OLD)
@@ -389,7 +345,7 @@ class Requests(unittest.TestCase):
                 self.assertEqual(len(held), looks + 3)
 
     def test_the_steps_a_request_judges_a_job_by_are_the_workflows(self):
-        for step in (ci.PLAN_STEP, *ci.landing().RUST_STEPS):
+        for step in (ci.PLAN_STEP, *ci.RUST_STEPS):
             self.assertIn(f"- name: {step}\n", WORKFLOW)
 
 
@@ -653,12 +609,10 @@ def step_script(name):
 
 
 class Workflow(unittest.TestCase):
-    def test_it_runs_for_pull_requests_and_dispatches_with_nothing_to_steal(self):
+    def test_it_runs_for_main_and_dispatches_with_nothing_to_steal(self):
         triggers = WORKFLOW[WORKFLOW.index("\non:"):WORKFLOW.index("\npermissions:")]
-        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["pull_request", "workflow_dispatch"])
-        # Only by paths, which tests/lane_reads.py holds to the lanes: a filter on
-        # branches or activity would leave some heads without a run, which land-pr refuses.
-        self.assertRegex(triggers, r'(?m)^  pull_request:\n(?: +#.*\n)*    paths:\n(?:      (?:#.*|- ".*")\n)+(?:  #.*\n)*  workflow_dispatch:\n')
+        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["push", "workflow_dispatch"])
+        self.assertIn("  push:\n    branches:\n      - main\n    paths-ignore:\n", triggers)
         self.assertEqual(re.findall(r"permissions:\n((?:  +.+\n)+)", WORKFLOW), ["  contents: read\n"])
         self.assertNotIn("secrets.", WORKFLOW)
         self.assertNotIn("actions/cache", WORKFLOW)
@@ -678,18 +632,12 @@ class Workflow(unittest.TestCase):
     def test_every_covered_lane_has_a_job(self):
         self.assertEqual(re.findall(r"^  (\w+):\n    name:", WORKFLOW, re.MULTILINE), ["lane"])
         self.assertIn("    strategy:\n      fail-fast: false\n      matrix:\n"
-                      f"        lane: [{', '.join(ci.PULL_REQUEST_LANES)}]\n"
+                      f"        lane: [{', '.join(ci.LANES)}]\n"
                       "        # A dispatch has", WORKFLOW)
         dispatched = WORKFLOW[WORKFLOW.index("        exclude:\n"):WORKFLOW.index("    steps:\n")]
-        for lane in ci.PULL_REQUEST_LANES:
+        for lane in ci.LANES:
             self.assertIn(f"          - lane: ${{{{ inputs.lanes && !contains(inputs.lanes, '{lane}') && '{lane}' || 'none' }}}}\n",
                           dispatched)
-        # The first of these whose lanes are all named holds, so more lanes come before fewer.
-        choices = [(set(re.findall(r"contains\(inputs\.lanes, '(\w+)'\)", names)), {entry["lane"] for entry in json.loads(jobs)})
-                   for names, jobs in re.findall(r"^          (contains.+) && '(\[.*?\])'", dispatched, re.MULTILINE)]
-        self.assertTrue(all(named == given for named, given in choices), choices)
-        self.assertEqual([named for named, _ in choices], [{"ui", "host"}, {"ui"}, {"host"}])
-        self.assertEqual({"ui", "host"}, set(ci.REQUESTED_LANES))
         self.assertIn("    name: Rust ${{ matrix.lane }}\n    runs-on: ", WORKFLOW)
 
     def test_the_host_lane_gets_the_zig_the_repository_pins(self):
@@ -771,9 +719,9 @@ class Workflow(unittest.TestCase):
         self.assertIn("          LANES: ${{ inputs.lanes }}\n          SHA: ${{ inputs.sha }}\n",
                       steps()["Decide whether the lane has to run"])
 
-    def test_a_push_supersedes_the_older_run(self):
-        self.assertIn("  group: rust-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}\n", WORKFLOW)
-        self.assertIn("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n", WORKFLOW)
+    def test_landings_made_while_main_is_tested_share_the_next_run(self):
+        self.assertIn("  group: rust-${{ github.event_name == 'push' && 'main' || github.run_id }}\n", WORKFLOW)
+        self.assertNotIn("cancel-in-progress", WORKFLOW)
 
     def test_a_job_waits_only_for_a_runner(self):
         # A group for the jobs would have them wait for one another first.
