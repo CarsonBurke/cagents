@@ -2092,7 +2092,13 @@ fn labelled(
                 if from < range.start {
                     shown.push(&text[from..range.start], run);
                 }
-                let end = echoed(range.end, &key, run.attributes).unwrap_or(range.end);
+                // An address after a number nothing here knows says more
+                // than the number does, so both show.
+                let end = labels
+                    .knows(&key)
+                    .then(|| echoed(range.end, &key, run.attributes))
+                    .flatten()
+                    .unwrap_or(range.end);
                 let copy = Uri::from(&text[range.start..end]);
                 let label = labels.reference_label(&key, &text[range]);
                 let tip = labels.link_tip(key, &label, &address);

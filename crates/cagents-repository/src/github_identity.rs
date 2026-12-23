@@ -141,6 +141,18 @@ impl PullRequestKey {
         Self::from_numbered_url(value, "issues")
     }
 
+    /// The address [`Self::from_issue_url`] reads. GitHub sends it on to the
+    /// pull request when the number is one.
+    pub fn issue_url(&self) -> String {
+        format!(
+            "https://{}/{}/{}/issues/{}",
+            self.repository.authority(),
+            self.repository.owner,
+            self.repository.name,
+            self.number
+        )
+    }
+
     fn from_numbered_url(value: &str, kind: &str) -> Result<Self, String> {
         let url =
             url::Url::parse(value).map_err(|_| "Expected an HTTPS pull request URL".to_owned())?;
