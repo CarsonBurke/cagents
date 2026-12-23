@@ -2966,6 +2966,14 @@ pub(crate) fn has_tooltip(tree: &tree::Tree) -> bool {
     tree.tag == tree::Tag::of::<TooltipTag>() || tree.children.iter().any(has_tooltip)
 }
 
+/// How many tooltips under `tree` are open.
+#[cfg(test)]
+pub(crate) fn open_tooltips(tree: &tree::Tree) -> usize {
+    let open = tree.tag == tree::Tag::of::<TooltipTag>()
+        && tree.state.downcast_ref::<State>().tooltip.value();
+    usize::from(open) + tree.children.iter().map(open_tooltips).sum::<usize>()
+}
+
 struct AnimationDriverTag;
 struct OpaqueTag;
 struct PressedTag;
