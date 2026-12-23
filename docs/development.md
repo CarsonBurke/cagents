@@ -2637,6 +2637,17 @@ starts, and its log says `needed=false`. A newer push cancels the older run.
 `scripts/land-pr` also waits for a run that has listed no check yet, as one does
 while the run it supersedes is ending.
 
+GitHub keeps a cancelled run's checks beside those of the run that replaced it,
+and its overall state for the pull request stays `FAILURE`, which is what
+`scripts/gh-pr-status` shows. `scripts/land-pr` looks further when nothing worse
+than a cancelled check is listed: it ignores a cancelled run once another run of
+the same workflow, for the same head and branch and into `main`, has passed as a
+whole and began all its jobs after the cancelled one ended. The base is in the
+run's title, so a new workflow for pull requests needs the same `run-name`. A job of the cancelled run that the
+newer one skipped or renamed needs nothing more. It waits for a newer run that is
+still going, and refuses when there is none, when any check or job failed, and when a
+list is longer than one page or can't be read.
+
 The `ui` and `host` lanes hold a runner for much longer, so they run only when
 asked for: once for the head that goes to review, or for a merge train's union.
 Ask with a pull request's number, or a branch:
