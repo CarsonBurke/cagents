@@ -416,11 +416,12 @@ pub(super) fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool
         .unwrap_or(width < 640.0 && pane.review.selected().is_some())
 }
 
-/// What a pull request pane with no file selected says in place of the
-/// diff, and the page it offers. With `explain`, a pane that can't list pull
-/// requests says why here, since the side panel that says so is folded away.
-/// Without a stated reason (a restored pane whose source is still being
-/// found) it keeps the ordinary prompt.
+/// What a pull request pane with no file selected, and nothing still
+/// opening, says in place of the diff, and the page it offers. With
+/// `explain`, a pane that can't list pull requests says why here, since the
+/// side panel that says so is folded away. Without a stated reason (a
+/// restored pane whose source is still being found) it keeps the ordinary
+/// prompt.
 pub(super) fn review_placeholder(
     review: &pull_request_review::State,
     explain: bool,

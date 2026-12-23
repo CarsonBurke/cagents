@@ -1015,13 +1015,7 @@ impl ConversationPullRequest {
     pub fn url(&self) -> String {
         match &self.pull_request {
             Some(pull_request) => pull_request.url.clone(),
-            None => format!(
-                "https://{}/{}/{}/pull/{}",
-                self.repository.authority(),
-                self.repository.owner,
-                self.repository.name,
-                self.number
-            ),
+            None => self.repository.pull_request_url(self.number),
         }
     }
 }

@@ -63,8 +63,13 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
                 command.arguments.iter().any(|arg| arg == argument),
                 "{command:?}"
             );
-            if argument.starts_with("+refs/") {
-                assert!(command.arguments.iter().any(|arg| arg == "origin"));
+            if argument.starts_with('+') {
+                for expected in ["origin", "+refs/pull/1/head:refs/cagents/pull/1/head"] {
+                    assert!(
+                        command.arguments.iter().any(|arg| arg == expected),
+                        "{command:?}"
+                    );
+                }
             }
             Ok(ProcessOutput {
                 success: true,
@@ -114,20 +119,16 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
             "--git-common-dir",
             "/fixture/review-remote-casing/.git\n".into(),
         ),
+        // The base is GitHub's `baseRefOid`, not wherever `main` now points.
         (
             "git",
-            "+refs/pull/1/head:refs/cagents/pull/1/head",
+            "+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:refs/cagents/pull/1/base",
             String::new(),
         ),
         (
             "git",
             "refs/cagents/pull/1/head^{commit}",
             format!("{}\n", "a".repeat(40)),
-        ),
-        (
-            "git",
-            "+refs/heads/main:refs/cagents/pull/1/base",
-            String::new(),
         ),
         (
             "git",
@@ -2193,6 +2194,197 @@ fn browser_credential_scoped_observation_extends_state_without_extending_checks(
         later_read.at_unix_ms
     );
     assert_eq!(state.browser_matches()[0].read_at, browser_read.at_unix_ms);
+}
+
+/// A pull request opened by its number has the pane from the moment it is
+/// asked for: its number shows while it is looked up, not the list it may
+/// not be on. Asked for again it keeps its place, unless it couldn't be
+/// read. One that can't be found, or is closed first, gives the list back.
+#[test]
+fn a_pull_request_opened_by_number_has_the_pane_while_it_is_looked_up() {
+    let (mut state, _) = state();
+    let repository = target(35).repository;
+    drop(state.set_source(Some(ReviewSource {
+        repository: repository.clone(),
+        worktree: "/repo".into(),
+    })));
+    assert!(!state.is_open());
+
+    drop(state.update(Action::OpenNumber(35)));
+    assert!(state.shows(&repository, 35) && state.target().is_none());
+    assert!(!state.shows(&repository, 36));
+    let header = element_texts(state.header(false, false));
+    assert!(header.iter().any(|text| text == "#35"), "{header:?}");
+    assert_eq!(
+        element_texts(state.summary(false)),
+        ["Loading pull request"]
+    );
+    let close = press_named(|| state.header(false, false), "Close review").unwrap();
+    assert!(matches!(close.as_slice(), [Action::Close]), "{close:?}");
+
+    let asked = state.generation;
+    drop(state.update(Action::OpenNumber(35)));
+    assert_eq!(state.generation, asked, "the lookup under way goes on");
+    drop(state.update(Action::TargetLoaded {
+        generation: asked,
+        number: 35,
+        result: Ok(target(35)),
+    }));
+    assert!(state.shows(&repository, 35) && state.target().is_some());
+    let read = state.generation;
+    drop(state.update(Action::OpenNumber(35)));
+    assert_eq!(state.generation, read, "the open review keeps its place");
+    state.load = LoadState::Failed("Offline.".into());
+    drop(state.update(Action::OpenNumber(35)));
+    assert!(state.shows(&repository, 35) && state.target().is_none());
+
+    drop(state.update(Action::TargetLoaded {
+        generation: state.generation,
+        number: 35,
+        result: Err("Not found.".into()),
+    }));
+    assert!(!state.is_open());
+    drop(state.update(Action::OpenNumber(36)));
+    drop(state.update(Action::Close));
+    assert!(!state.is_open());
+}
+
+/// A list's copy of a pull request says less than the review's own, once it
+/// has loaded. Pressing its row again still keeps the reader's place, and
+/// reads it anew only when it couldn't be read.
+#[test]
+fn a_listed_pull_request_opened_again_keeps_its_place() {
+    let (mut state, _) = state();
+    drop(state.update(Action::Open(target(35))));
+    let mut read = target(35);
+    Arc::make_mut(&mut read.pull_request).body = Some("Why it changed.".into());
+    state.target = Some(read.clone());
+    state.load = LoadState::Ready;
+
+    let generation = state.generation;
+    drop(state.update(Action::Open(target(35))));
+    assert_eq!(state.generation, generation);
+    assert_eq!(state.target(), Some(&read));
+    assert!(!state.refreshing);
+
+    // What it read before stays, and is read again once that failed.
+    state.read_error = Some("Offline.".into());
+    drop(state.update(Action::Open(target(35))));
+    assert_eq!(state.generation, generation);
+    assert!(state.refreshing);
+    state.refreshing = false;
+
+    state.load = LoadState::Failed("Offline.".into());
+    drop(state.update(Action::Open(target(35))));
+    assert_ne!(state.generation, generation);
+    assert_eq!(state.load, LoadState::Loading);
+
+    let elsewhere = ReviewTarget {
+        worktree: "/elsewhere".into(),
+        ..target(35)
+    };
+    drop(state.update(Action::Open(elsewhere.clone())));
+    assert_eq!(state.target(), Some(&elsewhere));
+}
+
+/// A remote can name a repository in another case than GitHub, whose own
+/// spelling comes later. The review and the lookup under way stay.
+#[test]
+fn github_spelling_the_repository_differently_closes_nothing() {
+    let (mut state, _) = state();
+    let named = target(35).repository;
+    let spelled = GitHubRepoKey::new(
+        named.host.clone(),
+        named.port,
+        named.owner.to_uppercase(),
+        named.name.to_uppercase(),
+    )
+    .unwrap();
+    assert_ne!(named, spelled);
+    let source = |repository: &GitHubRepoKey, worktree: &str| {
+        Some(ReviewSource {
+            repository: repository.clone(),
+            worktree: worktree.into(),
+        })
+    };
+    let worktree = target(35).worktree.display().to_string();
+    drop(state.set_source(source(&spelled, &worktree)));
+    drop(state.update(Action::OpenNumber(35)));
+    drop(state.set_source(source(&named, &worktree)));
+    assert_eq!(state.opening, Some(35));
+    assert_eq!(state.source(), source(&named, &worktree).as_ref());
+
+    drop(state.update(Action::Open(target(35))));
+    drop(state.set_source(source(&spelled, &worktree)));
+    assert!(state.shows(&named, 35));
+    drop(state.set_source(source(&spelled, "/elsewhere")));
+    assert!(!state.is_open());
+}
+
+/// With the side panel hidden, the pane's main area is all there is to say
+/// which pull request is opening, and why one didn't.
+#[test]
+fn the_main_area_says_what_is_opening_and_why_it_failed() {
+    let (mut state, _) = state();
+    let repository = target(35).repository;
+    drop(state.set_source(Some(ReviewSource {
+        repository: repository.clone(),
+        worktree: "/repo".into(),
+    })));
+    let says = |state: &State, hidden| {
+        state
+            .opening_page(hidden, false)
+            .map(element_texts)
+            .unwrap_or_default()
+            .join(" ")
+    };
+    let page = |state: &State, name| press_named(|| state.opening_page(true, false).unwrap(), name);
+    let on_github = Url::parse(&repository.pull_request_url(35)).unwrap();
+    assert_eq!(says(&state, true), "");
+
+    drop(state.update(Action::OpenNumber(35)));
+    assert!(says(&state, false).contains("Loading #35"));
+    let header = press_named(|| state.header(false, false), "Open on GitHub").unwrap();
+    assert!(
+        matches!(header.as_slice(), [Action::OpenUrl(url)] if *url == on_github),
+        "{header:?}"
+    );
+    drop(state.update(Action::TargetLoaded {
+        generation: state.generation,
+        number: 35,
+        result: Err("Not found.".into()),
+    }));
+    assert_eq!(says(&state, false), "", "the side panel says so");
+    let failed = says(&state, true);
+    assert!(
+        failed.contains("Couldn’t open #35") && failed.contains("Not found."),
+        "{failed}"
+    );
+    let elsewhere = page(&state, "Open on GitHub").unwrap();
+    assert!(
+        matches!(elsewhere.as_slice(), [Action::OpenUrl(url)] if *url == on_github),
+        "{elsewhere:?}"
+    );
+    for action in page(&state, "Try again").unwrap() {
+        drop(state.update(action));
+    }
+    assert!(state.shows(&repository, 35));
+
+    drop(state.update(Action::TargetLoaded {
+        generation: state.generation,
+        number: 35,
+        result: Ok(target(35)),
+    }));
+    assert!(says(&state, true).contains("Loading #35"));
+    state.load = LoadState::Failed("Offline.".into());
+    let failed = says(&state, true);
+    assert!(
+        failed.contains("Couldn’t load #35") && failed.contains("Offline."),
+        "{failed}"
+    );
+    assert_eq!(says(&state, false), "");
+    state.load = LoadState::Ready;
+    assert_eq!(says(&state, true), "", "its files take over");
 }
 
 #[test]
