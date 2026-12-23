@@ -50,6 +50,7 @@ pub struct Button<'a, Message> {
     disabled_reason: Option<Cow<'a, str>>,
     icon: Option<widget::icon::Handle>,
     on_press: Option<Message>,
+    focus_stop: bool,
     width: Length,
     id: Option<widget::Id>,
 }
@@ -109,6 +110,7 @@ impl<'a, Message> Button<'a, Message> {
             disabled_reason: None,
             icon: None,
             on_press: None,
+            focus_stop: false,
             width: Length::Shrink,
             id: None,
         }
@@ -146,6 +148,13 @@ impl<'a, Message> Button<'a, Message> {
     /// [`IconButton`](super::IconButton).
     pub fn disabled_reason(mut self, reason: impl Into<Cow<'a, str>>) -> Self {
         self.disabled_reason = Some(reason.into());
+        self
+    }
+
+    /// Keeps the button a Tab stop while it can't be pressed, for one that
+    /// only waits for an answer, so the keyboard can rest on it until then.
+    pub fn focus_stop(mut self, focus_stop: bool) -> Self {
+        self.focus_stop = focus_stop;
         self
     }
 
@@ -214,6 +223,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             disabled_reason,
             icon,
             on_press,
+            focus_stop,
             width,
             id,
         } = button;
@@ -270,7 +280,8 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
         .padding([0.0, padding])
         .width(width)
         .height(design::DENSE_ROW_HEIGHT)
-        .on_press_maybe(on_press);
+        .on_press_maybe(on_press)
+        .focus_stop(focus_stop);
         if let Some(id) = id {
             button = button.id(id);
         }
