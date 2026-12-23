@@ -2307,6 +2307,10 @@ impl Codex {
                     subject.notes.push(beyond.into());
                     subject.detail("Asks to write in", root);
                 }
+                if let Some(note) = may_replace(&changes) {
+                    description = format!("{description}\n{note}");
+                    subject.notes.push(note.into());
+                }
                 let details = details_beyond(&FILE_APPROVAL_CONVEYED, params);
                 terms::subject_details(details.clone(), &mut subject);
                 if !details.is_empty() {

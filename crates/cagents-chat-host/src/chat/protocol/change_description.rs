@@ -2,6 +2,18 @@
 
 use crate::chat::{self, ChangeKind, FileChange};
 
+/// What asking to write a whole file leaves open: an agent calls the file new
+/// without saying whether there is one at its path already.
+pub(super) fn may_replace(changes: &[FileChange]) -> Option<&'static str> {
+    changes
+        .iter()
+        .any(|change| change.kind == ChangeKind::Added)
+        .then_some(match changes {
+            [_] => "If the file already exists, this replaces all of it.",
+            _ => "A new file here replaces any file already at its path.",
+        })
+}
+
 /// What a file change approval asks, in the shape every surface reads a
 /// patch from: why, the root it asks to write under and the files, then the
 /// patch as one fenced block. In the block a file is named above its hunks

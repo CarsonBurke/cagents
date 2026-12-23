@@ -510,6 +510,9 @@ impl Calls {
         if let Some(diffs) = &body.diffs {
             subject.heading = chat::Subject::wants_changes(agent, diffs);
             subject.changes = diffs.clone();
+            subject
+                .notes
+                .extend(change_description::may_replace(diffs).map(str::to_owned));
             // A command may come with the changes it is expected to make.
             subject.literal = command.map(|(line, _)| line).unwrap_or_default();
             subject.detail(

@@ -11731,6 +11731,7 @@ fn a_file_change_approval_shows_the_patch_it_asks_about() {
             json!({"grantRoot":"/work"})
         ),
         "Codex also asks to write anywhere in the folder it names, until this chat closes.\n\
+         A new file here replaces any file already at its path.\n\
          Requested root: /work\n/work/a.rs\n/work/b.rs\n/work/d.rs\n\n```diff\n\
          /work/a.rs\n@@ -1 +1 @@\n-old\n+new\n\
          /work/b.rs (new file)\n@@ -0,0 +1,1 @@\n+added\n\

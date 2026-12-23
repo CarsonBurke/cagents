@@ -6191,6 +6191,11 @@ fn an_approval_says_what_the_agent_left_out() {
         "status": "pending", "content": many}),
     );
     assert_eq!(many.changes.len(), 64);
+    // Nothing says whether a file it calls new is there already.
+    assert_eq!(
+        many.notes,
+        ["A new file here replaces any file already at its path."]
+    );
     assert_eq!(
         many.unshown,
         "6 more of its changes can\u{2019}t be shown here."
