@@ -16133,12 +16133,15 @@ pub(in crate::app) fn starting_chat_in(
     let card = draft_chat_in(app, provider, directory);
     write(app, card, "hello");
     submit(app, card);
-    let target = app
-        .chat_ui
-        .attempt(card)
-        .expect("the first message starts the conversation")
-        .target;
-    (card, target)
+    let Some(attempt) = app.chat_ui.attempt(card) else {
+        panic!(
+            "the first message starts the conversation, rather than wait ({}) or fail: {:?} {:?}",
+            chat_runtime(app, card).queued.is_some(),
+            chat_runtime(app, card).composer_note(),
+            chat_runtime(app, card).error,
+        );
+    };
+    (card, attempt.target)
 }
 
 #[test]

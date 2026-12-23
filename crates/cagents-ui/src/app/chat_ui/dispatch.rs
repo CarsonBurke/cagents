@@ -218,6 +218,7 @@ impl Cagents {
         if let Some(target) = restore
             && let Some(runtime) = self.chat_runtime_mut(target)
             && !runtime.account_picker
+            && runtime.scope_picker.is_none()
             && !runtime.permission_picker
             && runtime.model_picker.is_none()
         {
@@ -762,6 +763,7 @@ impl Cagents {
                 runtime.picker_opener = None;
                 runtime.account_picker = listed.is_some() && runtime.choosing();
                 runtime.model_picker = None;
+                runtime.close_scope_picker();
                 runtime.permission_picker = false;
                 // A reopened search starts empty, as the model picker's does.
                 runtime.account_query = listed
@@ -779,6 +781,26 @@ impl Cagents {
                     .map(cosmic::Action::App);
                 }
             }
+            Action::ScopePicker(target, kind, open) => {
+                return self.open_scope_picker(target, kind, open);
+            }
+            Action::ScopeQuery(target, query) => return self.search_scope(target, query),
+            Action::ChooseProject(target, project) => {
+                return self.choose_chat_project(target, project);
+            }
+            Action::OpenProjectFolder(target) => return self.open_folder_for_chat(target),
+            Action::ChooseDevice(target, device) => {
+                return self.place_new_chat_on_device(target, device);
+            }
+            Action::ConnectDevice(target) => return self.connect_device_for_chat(target),
+            Action::DeviceWindowOpened(target, device, window) => {
+                return self.hand_chat_to_window(target, device, window);
+            }
+            Action::ChatHandedOver(target, device, sent, result) => {
+                return self.settle_handover(target, device, &sent, result);
+            }
+            Action::KeepChatHere(target) => return self.keep_new_chat_here(target),
+            Action::ReceiveNewChat => return self.receive_new_chat(),
             Action::AccountQuery(target, query) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && runtime.account_picker
@@ -1773,9 +1795,11 @@ impl Cagents {
                     return Task::none();
                 };
                 let open = runtime.account_picker
+                    || runtime.scope_picker.is_some()
                     || runtime.permission_picker
                     || runtime.model_picker.is_some();
                 runtime.close_account_picker();
+                runtime.close_scope_picker();
                 runtime.permission_picker = false;
                 runtime.model_picker = None;
                 runtime.picker_keyboard = false;
@@ -1794,6 +1818,7 @@ impl Cagents {
                     if open {
                         runtime.model_picker = None;
                         runtime.close_account_picker();
+                        runtime.close_scope_picker();
                         runtime.permissions_form.page = permissions::Page::Blocked;
                         if runtime.reads_permission_settings() {
                             return self.chat_send(target, Command::RefreshPermissions, false);
@@ -3117,6 +3142,11 @@ impl Cagents {
                         .as_deref()
                         .filter(|_| runtime.account_picker)
                         .map(|query| Action::AccountQuery(target, extended(query))),
+                    SearchPicker::Scope => runtime
+                        .scope_picker
+                        .as_ref()
+                        .and_then(|picker| picker.query.as_deref())
+                        .map(|query| Action::ScopeQuery(target, extended(query))),
                 };
                 let Some(query) = query else {
                     return Task::none();
@@ -3133,7 +3163,7 @@ impl Cagents {
             }
             Action::SearchFocused(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
-                    && runtime.account_picker
+                    && (runtime.account_picker || runtime.scope_picker.is_some())
                 {
                     runtime.picker_focus = 0;
                 }
@@ -4347,6 +4377,7 @@ impl Cagents {
                 // last time is not the model they are looking for now.
                 runtime.model_picker = open.then(ModelPicker::default);
                 runtime.close_account_picker();
+                runtime.close_scope_picker();
                 runtime.permission_picker = false;
                 if open {
                     // The field takes focus with the popup, so opening the
