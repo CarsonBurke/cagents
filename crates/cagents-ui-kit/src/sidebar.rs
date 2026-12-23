@@ -775,6 +775,9 @@ pub enum RowDeletion {
         reason: Box<str>,
         /// The user may keep this row only while its parent remains open.
         can_keep: bool,
+        /// Nothing went wrong: what was there is no longer what the user
+        /// confirmed, so it was kept, and trying again asks them first.
+        review: bool,
     },
 }
 

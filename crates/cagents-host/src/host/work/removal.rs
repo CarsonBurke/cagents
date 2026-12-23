@@ -9,13 +9,13 @@ pub(in crate::host) mod deletion;
 
 use std::path::{Path, PathBuf};
 
-use analysis::{ContentError, SNAPSHOT_REFS};
+use analysis::ContentError;
 
 use super::{Handle, SharedHost, agent_execution};
 use crate::{
     repository::CancellationToken,
     work::{Item, Keep, Removal, RemovalPlan, Removed, SavedSnapshot, Scope},
-    worktree_content::{self, Inspection, Verdict},
+    worktree_content::{self, Inspection, SNAPSHOT_REFS, Verdict},
 };
 
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);

@@ -382,7 +382,7 @@ if [ "${1:-}" = worktrees ]; then
     printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
     "$ne" cli project open "$fixture/home/project" >/dev/null 2>&1 || log "project open failed"
     sleep 2
-    press 'Show checkouts'
+    press 'Show worktrees'
     wait_for 'Open worktree' 10
     # The checkout's row opens a channel for it, with an empty chat; deleting
     # that channel leaves the project none, and the checkout's own view.
@@ -406,7 +406,7 @@ EOF
     # these rows says the chat will run again.
     shot worktree-loop-sidebar
     hover_end 'Open worktree [^,]*, main,' worktree-loop-checkout-tooltip 35
-    press 'Show checkouts'
+    press 'Show worktrees'
     wait_for 'Open pane Check CI' 10
     shot worktree-loop-panes
     hover_end 'Open pane Check CI' worktree-loop-pane-tooltip || exit 1

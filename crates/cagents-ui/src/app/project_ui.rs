@@ -9,6 +9,7 @@ use crate::{
     model::{ChannelId, WorktreeId},
     sidebar::ProjectCommand,
     worktree_cleanup::is_worktree_changed,
+    worktree_content::SNAPSHOT_REFS,
 };
 use std::{
     cell::OnceCell,
@@ -379,8 +380,9 @@ impl State {
             .map(|deletion| match &deletion.failure {
                 None => crate::sidebar::RowDeletion::Deleting,
                 Some(failure) => crate::sidebar::RowDeletion::Failed {
-                    reason: failure.described().into(),
+                    reason: failure.reason.as_str().into(),
                     can_keep: true,
+                    review: failure.reconfirm,
                 },
             })
     }
@@ -433,10 +435,15 @@ pub enum ProjectRemovalError {
     Failed(String),
 }
 
+/// How many rows a question's list shows without scrolling, with what each
+/// loses and keeps.
+const LISTED_WHOLE: usize = 2;
+
 /// What deleting worktrees loses, keeps and closes, as sentences.
 struct Costs {
+    /// What the worktrees' own reviews say; for several, how many of them.
+    reviewed: worktree_deletion::Consequences,
     lost: Vec<String>,
-    kept: Vec<String>,
     closed: Option<String>,
 }
 
@@ -1553,14 +1560,12 @@ impl Cagents {
                     }
                     if running.started_at.elapsed() > Duration::from_secs(45) {
                         let reason = "A terminal or chat did not finish starting; close or retry its card, then retry deletion.".to_owned();
-                        self.status = Some(TransientNotice::error(
-                            Raised::Asked,
-                            format!("Could not delete {}: {reason}", target.label),
-                        ));
+                        let failure = Failure::retry(reason);
+                        self.status = Some(deletion_notice(&target, &failure));
                         if let Some(id) = target.worktree
                             && let Some(deletion) = self.project_ui.deletions.get_mut(&id)
                         {
-                            deletion.failure = Some(Failure::retry(reason));
+                            deletion.failure = Some(failure);
                         }
                         self.sync_worktree_operation_rows();
                         return Task::none();
@@ -2101,20 +2106,17 @@ impl Cagents {
                 // The row may have been read again since; retry what it lists
                 // now, and let a row that is gone take its failure with it.
                 let Some(target) = self.project_target(project, Some(id)) else {
-                    self.project_ui.deletions.remove(&id);
-                    self.sync_worktree_operation_rows();
+                    self.dismiss_failed_worktree_deletion(id);
                     return Task::none();
                 };
                 if reconfirm {
                     return self.ask_worktree_deletion(target);
                 }
                 if let Some(blocker) = self.worktree_deletion_blocker(&target) {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        format!("Could not delete {}: {blocker}", target.label),
-                    ));
+                    let failure = Failure::retry(blocker);
+                    self.status = Some(deletion_notice(&target, &failure));
                     if let Some(deletion) = self.project_ui.deletions.get_mut(&id) {
-                        deletion.failure = Some(Failure::retry(blocker));
+                        deletion.failure = Some(failure);
                     }
                     self.sync_worktree_operation_rows();
                     return Task::none();
@@ -2141,14 +2143,7 @@ impl Cagents {
                         };
                         let reconfirm = failure.reconfirm;
                         self.status = Some(worktree_deletion::with_retrieval(
-                            TransientNotice::error(
-                                Raised::Asked,
-                                format!(
-                                    "Could not delete {}: {}",
-                                    target.label,
-                                    failure.described()
-                                ),
-                            ),
+                            deletion_notice(&target, &failure),
                             &self.project_ui.saved_work,
                         ));
                         if let Some(deletion) = target
@@ -2338,6 +2333,7 @@ impl Cagents {
             .is_some_and(|deletion| deletion.failure.is_some())
         {
             self.project_ui.deletions.remove(&id);
+            self.resolve_notice(NoticeKey::WorktreeDelete(id));
             self.sync_worktree_operation_rows();
         }
     }
@@ -2394,6 +2390,7 @@ impl Cagents {
         if self.refuse_project_elsewhere(target.project) {
             return Task::none();
         }
+        self.resolve_notice(NoticeKey::WorktreeDelete(id));
         let capture = self.capture_worktree_removal(&target);
         if !self.project_ui.deletion_running() {
             self.project_ui.saved_work.clear();
@@ -2544,7 +2541,7 @@ impl Cagents {
             };
             let deletion = self.project_ui.deletions.get_mut(&id).unwrap();
             if let Some(failure) = refusal {
-                self.status = Some(TransientNotice::warning(Raised::Asked, failure.described()));
+                self.status = Some(deletion_notice(&held.target, &failure));
                 deletion.failure = Some(failure);
                 self.sync_worktree_operation_rows();
                 continue;
@@ -2873,18 +2870,26 @@ impl Cagents {
     /// worktree the read no longer lists has nothing left to retry.
     pub(super) fn sync_worktree_deletion_rows(&mut self) {
         let projects = &mut self.sidebar_model.projects;
+        let mut gone = Vec::new();
         self.project_ui.deletions.retain(|id, deletion| {
-            deletion.failure.is_none()
+            let kept = deletion.failure.is_none()
                 || projects
                     .iter()
                     .flat_map(|project| &project.worktrees)
-                    .any(|worktree| worktree.id == *id)
+                    .any(|worktree| worktree.id == *id);
+            if !kept {
+                gone.push(*id);
+            }
+            kept
         });
         for worktree in projects
             .iter_mut()
             .flat_map(|project| &mut project.worktrees)
         {
             worktree.deletion = self.project_ui.row_deletion(worktree.id);
+        }
+        for id in gone {
+            self.resolve_notice(NoticeKey::WorktreeDelete(id));
         }
     }
 
@@ -2977,7 +2982,7 @@ impl Cagents {
             .filter_map(|answer| answer.review())
             .collect::<Vec<_>>();
         let paths = worktrees.iter().map(|(_, path)| *path).collect::<Vec<_>>();
-        let (mut said, place) = match reviews.as_slice() {
+        let (reviewed, place) = match reviews.as_slice() {
             [review] if worktrees.len() == 1 => (
                 worktree_deletion::consequences(review, branch_offered),
                 "this worktree",
@@ -2991,41 +2996,64 @@ impl Cagents {
                 },
             ),
         };
+        let mut lost = Vec::new();
         if answers
             .iter()
             .any(|answer| matches!(answer, Answer::DeviceRemovable(_)))
         {
-            said.lost
-                .push(worktree_deletion::older_device_note(worktrees.len() > 1));
+            lost.push(worktree_deletion::older_device_note(worktrees.len() > 1));
         }
         if self.unsaved_editors_in(&paths) {
-            said.lost
-                .push("Unsaved edits in open editors will be lost.".into());
+            lost.push("Unsaved edits in open editors will be lost.".into());
         }
         let sessions = self.deletion_sessions(&paths, &reviews, place);
-        said.lost.extend(sessions.stopped);
+        lost.extend(sessions.stopped);
         Some(Costs {
-            lost: said.lost,
-            kept: said.kept,
+            reviewed,
+            lost,
             closed: sessions.closed,
         })
     }
 
-    /// [`Self::worktree_deletion_costs`], as a confirmation shows them.
-    pub(super) fn worktree_deletion_rows(
+    /// [`Self::worktree_deletion_costs`], as the question about one worktree
+    /// shows them.
+    fn worktree_deletion_rows(
         &self,
-        worktrees: &[(WorktreeId, &Path)],
+        worktree: (WorktreeId, &Path),
         branch_offered: bool,
     ) -> Vec<Element<'_, Message>> {
-        let Some(costs) = self.worktree_deletion_costs(worktrees, branch_offered) else {
+        Self::cost_rows(self.worktree_deletion_costs(&[worktree], branch_offered))
+    }
+
+    /// [`Self::worktree_deletion_costs`], beneath a list that says of each
+    /// worktree what its review found. The totals add to that only once the
+    /// list, of `listed` rows, is too long to show whole.
+    pub(super) fn listed_worktree_deletion_rows(
+        &self,
+        worktrees: &[(WorktreeId, &Path)],
+        listed: usize,
+    ) -> Vec<Element<'_, Message>> {
+        let mut costs = self.worktree_deletion_costs(worktrees, false);
+        if let Some(costs) = &mut costs
+            && listed <= LISTED_WHOLE
+        {
+            costs.reviewed = Default::default();
+        }
+        Self::cost_rows(costs)
+    }
+
+    fn cost_rows<'a>(costs: Option<Costs>) -> Vec<Element<'a, Message>> {
+        let Some(costs) = costs else {
             return vec![super::notice_detail("Checking what would be lost…")];
         };
         // What can't be undone comes first.
-        costs
+        let reviewed = costs.reviewed;
+        reviewed
             .lost
             .into_iter()
+            .chain(costs.lost)
             .map(super::notice_warning)
-            .chain(costs.kept.into_iter().map(super::notice_detail))
+            .chain(reviewed.kept.into_iter().map(super::notice_detail))
             .chain(costs.closed.map(super::notice_body))
             .collect()
     }
@@ -3037,7 +3065,7 @@ impl Cagents {
         !self.worktree_deletion_refused(worktrees.iter().map(|(id, _)| *id))
             && self
                 .worktree_deletion_costs(worktrees, false)
-                .is_none_or(|costs| costs.lost.is_empty())
+                .is_none_or(|costs| costs.reviewed.lost.is_empty() && costs.lost.is_empty())
     }
 
     /// Whether a review of `worktrees` is still on its way.
@@ -3186,10 +3214,7 @@ impl Cagents {
                 .and_then(Answer::review)
                 .and_then(|review| Some((worktree_deletion::landed_branch(review)?, review)));
             rows.extend(
-                self.worktree_deletion_rows(
-                    &[(worktree, target.path.as_path())],
-                    offered.is_some(),
-                ),
+                self.worktree_deletion_rows((worktree, target.path.as_path()), offered.is_some()),
             );
             if let Some((branch, review)) = offered {
                 rows.push(delete_branch_control(branch, dialog.deletes_branch(review)));
@@ -3751,6 +3776,31 @@ pub(super) fn worktree_is_listed(subject: &Subject) -> Result<bool, String> {
 /// The device a device window shows, by name.
 pub(super) fn device_label() -> &'static str {
     crate::device::selected().map_or("the device", |device| device.name.as_str())
+}
+
+/// What the notices say once deleting `target` stopped on `failure`. Only what
+/// went wrong is an error: a worktree that changed was kept on purpose.
+fn deletion_notice(target: &Target, failure: &Failure) -> TransientNotice {
+    let Target { label, .. } = target;
+    let notice = if failure.reconfirm {
+        TransientNotice::warning(
+            Raised::Asked,
+            format!("{label} was kept. {}", failure.reason),
+        )
+    } else {
+        TransientNotice::error(
+            Raised::Asked,
+            format!("Could not delete {label}: {}", failure.reason),
+        )
+    };
+    match target.worktree {
+        // The reason may be all that names where the unsaved work went, which
+        // trying again doesn't change.
+        Some(id) if !failure.reason.contains(SNAPSHOT_REFS) => {
+            notice.with_key(NoticeKey::WorktreeDelete(id))
+        }
+        _ => notice,
+    }
 }
 
 /// `reason` as a sentence of its own: refusals are worded to follow

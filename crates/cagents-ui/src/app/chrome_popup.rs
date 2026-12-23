@@ -711,7 +711,12 @@ impl Cagents {
             (240.0 * ui_scale).ceil() as u32,
         ));
         let action = cosmic::surface::action::app_popup::<Cagents>(
-            |_| Default::default(),
+            // A dialog's surface is as large as the window, which has to stay
+            // readable behind the question it asks.
+            move |_| cosmic::surface::action::LiveSettings {
+                blur: (shows == Shows::Modal).then_some(false),
+                ..Default::default()
+            },
             move |_| SctkPopupSettings {
                 parent,
                 id: surface,
