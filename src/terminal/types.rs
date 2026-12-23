@@ -131,6 +131,20 @@ pub enum TerminalEvent {
         matches: Vec<super::SearchMatch>,
         truncated: bool,
     },
+    /// The program put text on the clipboard, as OSC 52 asks. It is never told
+    /// what the clipboard holds.
+    ClipboardWrite {
+        clipboard: ProgramClipboard,
+        text: String,
+    },
+}
+
+/// The clipboard a program writes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProgramClipboard {
+    Standard,
+    /// What a middle click pastes.
+    Primary,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

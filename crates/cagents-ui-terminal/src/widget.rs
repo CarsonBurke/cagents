@@ -724,8 +724,8 @@ impl TerminalScrollbar {
     }
 }
 
-/// One cell in scrollback coordinates: an absolute row of the child's history
-/// and a grid column.
+/// One cell in scrollback coordinates: an absolute row of the child's history,
+/// counting those it has dropped, and a grid column.
 ///
 /// The viewport moves under a selection - a drag past the edge scrolls it, and
 /// so does the child's own output - so a viewport row would silently come to
@@ -759,6 +759,20 @@ impl Selection {
             head: cell,
             mode,
         }
+    }
+
+    /// What is left of the selection once the first `pruned` rows of the
+    /// history are gone, or `None` when all of it is.
+    fn among_kept(self, pruned: u64) -> Option<Self> {
+        let first = SelectionCell {
+            row: pruned,
+            column: 0,
+        };
+        (self.anchor.row.max(self.head.row) >= pruned).then(|| Self {
+            anchor: self.anchor.max(first),
+            head: self.head.max(first),
+            mode: self.mode,
+        })
     }
 
     /// The first and last cell the selection covers, inclusive, in reading
@@ -1121,7 +1135,8 @@ struct WidgetState {
     link_hover_spans: Vec<(usize, u16, u16)>,
     observed_review_revision: Option<u64>,
     observed_review_identity: Option<cagents::model::TerminalId>,
-    history_total: u64,
+    history_pruned: u64,
+    history_end: u64,
     completed_read_only: bool,
     shortcut_keys: Vec<keyboard::key::Physical>,
     select_all_request: u64,
@@ -2199,7 +2214,7 @@ impl<Message> TerminalWidget<Message> {
     fn selection_grid(snapshot: &RenderSnapshot) -> SelectionGrid<'_> {
         SelectionGrid {
             rows: &snapshot.lines,
-            offset: snapshot.scroll.offset,
+            offset: snapshot.scroll.top(),
             columns: snapshot.columns,
         }
     }
@@ -2208,7 +2223,7 @@ impl<Message> TerminalWidget<Message> {
     /// keeps meaning the same text once the viewport moves under it.
     fn selection_cell(snapshot: &RenderSnapshot, (column, row): (u16, u16)) -> SelectionCell {
         SelectionCell {
-            row: snapshot.scroll.offset + u64::from(row),
+            row: snapshot.scroll.top() + u64::from(row),
             column,
         }
     }
@@ -2403,7 +2418,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             a11y.grid_selection(
                 (start.row, start.column),
                 (end.row, end.column),
-                snapshot.scroll.offset,
+                snapshot.scroll.top(),
             )
         });
         if let Some(selection) = a11y
@@ -2656,7 +2671,11 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         {
             state.pending_paste = None;
         }
-        if snapshot.scroll.total < state.history_total
+        // Rows keep their names while the history only grows and drops its
+        // oldest. Anything else is another grid, whose rows the selection
+        // doesn't name.
+        if snapshot.scroll.pruned < state.history_pruned
+            || snapshot.scroll.end() < state.history_end
             || (self.read_only && !state.completed_read_only)
             || self.selection_reset != state.selection_reset
         {
@@ -2665,15 +2684,26 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             state.selection_click = None;
         }
         state.selection_reset = self.selection_reset;
-        state.history_total = snapshot.scroll.total;
+        state.history_pruned = snapshot.scroll.pruned;
+        state.history_end = snapshot.scroll.end();
         state.completed_read_only = self.read_only;
+        if let Some(selection) = state.selection {
+            state.selection = selection.among_kept(snapshot.scroll.pruned);
+            if state.selection.is_none() {
+                state.selecting = false;
+                state.selection_click = None;
+            }
+        }
         self.synchronize_size(state, geometry, shell);
         if state.select_all_request != self.select_all_request {
             state.select_all_request = self.select_all_request;
             state.selection = Some(Selection {
-                anchor: SelectionCell { row: 0, column: 0 },
+                anchor: SelectionCell {
+                    row: snapshot.scroll.pruned,
+                    column: 0,
+                },
                 head: SelectionCell {
-                    row: snapshot.scroll.total.saturating_sub(1),
+                    row: snapshot.scroll.end().saturating_sub(1),
                     column: snapshot.columns.saturating_sub(1),
                 },
                 mode: SelectionMode::Line,
@@ -3438,7 +3468,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // glyphs, so selected text keeps every colour it had and only
                 // gains the accent behind it.
                 if let Some((matches, selected)) = &self.find_matches {
-                    let offset = snapshot.scroll.offset;
+                    let offset = snapshot.scroll.top();
                     let first = matches.partition_point(|hit| hit.end_row < offset);
                     for (index, hit) in matches
                         .iter()
@@ -3486,7 +3516,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         Color::from(*theme.cosmic().accent_color()).scale_alpha(SELECTION_ALPHA);
                     for row_index in 0..rows.len() {
                         let row = row_index as u16;
-                        let absolute = snapshot.scroll.offset + u64::from(row);
+                        let absolute = snapshot.scroll.top() + u64::from(row);
                         let Some((first, last)) = grid
                             .selected_columns(span, absolute)
                             .map(|(first, last)| (first, last.min(columns.saturating_sub(1))))
@@ -3512,7 +3542,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // Reuse glyph buffers for overlapping content after scrolling;
                 // only newly exposed or rewritten rows need shaping.
                 let mut shaped = state.shaped.borrow_mut();
-                shaped.scroll_to(snapshot.scroll.offset);
+                shaped.scroll_to(snapshot.scroll.top());
                 shaped.refresh(&geometry, self.font_size, rows, column_limit);
                 let default_foreground = color(snapshot.foreground);
                 for (row_index, cached) in shaped.rows.iter().enumerate() {

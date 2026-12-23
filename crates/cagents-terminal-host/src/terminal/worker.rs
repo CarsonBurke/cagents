@@ -15,6 +15,7 @@ mod input_queue;
 mod joins;
 mod last_agent;
 mod manager_environment;
+mod pruned_rows;
 mod pty_reader;
 #[cfg(test)]
 mod pty_reader_tests;
@@ -55,7 +56,7 @@ use ghostty_vt::{
     key::{self, Encoder as KeyEncoder},
     mouse::{self, Encoder as MouseEncoder},
     style::{PaletteIndex, RgbColor},
-    terminal::{ColorScheme, CompressionMode, CompressionResult, Mode, ScrollViewport},
+    terminal::{Clipboard, ColorScheme, CompressionMode, CompressionResult, Mode, ScrollViewport},
 };
 use holder::CommandBuilder;
 use portable_pty::{ExitStatus, PtySize};
@@ -71,9 +72,9 @@ use crate::{
 
 use super::{
     KeyAction, KeyInput, KeyModifiers, KeypadKey, ModifierKey, MouseAction, MouseButton,
-    MouseInput, PasteOrigin, RenderSnapshot, TRANSCRIPT_TRUNCATED_MARKER, TerminalConfig,
-    TerminalEvent, TerminalKey, TerminalSendError, TerminalSize, TerminalTheme, TerminalWake,
-    service_init::ServiceInit,
+    MouseInput, PasteOrigin, ProgramClipboard, RenderSnapshot, TRANSCRIPT_TRUNCATED_MARKER,
+    TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError, TerminalSize, TerminalTheme,
+    TerminalWake, service_init::ServiceInit,
 };
 use visual::VisualResources;
 
@@ -93,6 +94,10 @@ pub enum TerminalStartError {
 }
 
 const PTY_READ_SIZE: usize = 16 * 1024;
+/// The most text a program may put on the clipboard at once. It is refused
+/// more, since cutting a copy short would lose the rest unseen.
+const PROGRAM_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const PROGRAM_CLIPBOARD_INTERVAL: Duration = Duration::from_millis(250);
 const PTY_BATCH_LIMIT: usize = 256 * 1024;
 /// Encoded ordinary input plus pre-reserved physical-release capacity.
 const PTY_WRITE_CAPACITY: usize = admission::ORDINARY_BYTES + admission::CLEANUP_LIMIT * 512 + 128;
@@ -475,6 +480,7 @@ enum Effect {
     Bell,
     Title(String),
     WorkingDirectoryChanged,
+    ClipboardWrite(crate::terminal::ProgramClipboard, String),
 }
 
 /// Collapse parser metadata before it can allocate one effect per escape or
@@ -545,6 +551,38 @@ impl Bell {
         self.pending.then(|| {
             self.next.map_or(Duration::ZERO, |next| {
                 next.saturating_duration_since(std::time::Instant::now())
+            })
+        })
+    }
+}
+
+/// What programs copied, on its way to the clipboard. Only what a clipboard
+/// ends up holding matters, so a program that copies faster than
+/// `PROGRAM_CLIPBOARD_INTERVAL` has the copies in between left out.
+#[derive(Default)]
+struct ProgramCopies {
+    pending: Vec<(ProgramClipboard, String)>,
+    next: Option<Instant>,
+}
+
+impl ProgramCopies {
+    fn push(&mut self, clipboard: ProgramClipboard, text: String) {
+        self.pending.retain(|(waiting, _)| *waiting != clipboard);
+        self.pending.push((clipboard, text));
+    }
+
+    fn take_ready(&mut self, now: Instant) -> Vec<(ProgramClipboard, String)> {
+        if self.pending.is_empty() || self.next.is_some_and(|next| now < next) {
+            return Vec::new();
+        }
+        self.next = Some(now + PROGRAM_CLIPBOARD_INTERVAL);
+        std::mem::take(&mut self.pending)
+    }
+
+    fn release_after(&self) -> Option<Duration> {
+        (!self.pending.is_empty()).then(|| {
+            self.next.map_or(Duration::ZERO, |next| {
+                next.saturating_duration_since(Instant::now())
             })
         })
     }
@@ -1788,12 +1826,14 @@ struct Worker {
     mouse_encoder: MouseEncoder,
     effects: Rc<RefCell<Effects>>,
     bell: Bell,
+    program_copies: ProgramCopies,
     visual: Option<VisualResources>,
     visibility: Visibility,
     generation: u64,
     capture_dirty: bool,
     viewport_cache: visual::ViewportCache,
     viewport_anchors: ViewportAnchors,
+    pruned_rows: pruned_rows::PrunedRows,
     viewport_reads: Vec<ViewportRead>,
     force_capture: bool,
     /// When a capture was first withheld for the synchronized update still in

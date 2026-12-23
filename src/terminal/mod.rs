@@ -61,6 +61,6 @@ pub use startup::{
 };
 pub use types::{
     KeyAction, KeyInput, KeyModifiers, KeypadKey, ModifierKey, MouseAction, MouseButton,
-    MouseInput, PasteOrigin, TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError,
-    TerminalSize, TerminalWake,
+    MouseInput, PasteOrigin, ProgramClipboard, TerminalConfig, TerminalEvent, TerminalKey,
+    TerminalSendError, TerminalSize, TerminalWake,
 };

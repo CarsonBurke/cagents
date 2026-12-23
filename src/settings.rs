@@ -341,6 +341,10 @@ const fn default_terminal_scroll_on_input() -> bool {
     true
 }
 
+const fn default_terminal_clipboard_write() -> bool {
+    true
+}
+
 const fn default_confirm_terminal_close() -> bool {
     true
 }
@@ -1018,6 +1022,10 @@ pub struct AppSettings {
     /// the prompt.
     #[serde(default = "default_terminal_scroll_on_input")]
     pub terminal_scroll_on_input: bool,
+    /// Whether a program in the focused terminal may put text on the
+    /// clipboard. None may read it, whatever this says.
+    #[serde(default = "default_terminal_clipboard_write")]
+    pub terminal_clipboard_write: bool,
     #[serde(default = "default_terminal_padding")]
     pub terminal_padding: f32,
     #[serde(default = "default_terminal_scroll_size")]
@@ -1460,6 +1468,7 @@ impl Default for AppSettings {
             app_theme: AppTheme::default(),
             terminal_scroll_speed: default_terminal_scroll_speed(),
             terminal_scroll_on_input: default_terminal_scroll_on_input(),
+            terminal_clipboard_write: default_terminal_clipboard_write(),
             ui_scale: default_ui_scale(),
             terminal_line_height: default_terminal_line_height(),
             terminal_padding: default_terminal_padding(),

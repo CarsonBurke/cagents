@@ -17,6 +17,7 @@ fn scrollbar_requires_history_and_drag_clamps_to_real_offsets() {
         alternate_screen: false,
         mouse_tracking: false,
         bracketed_paste: false,
+        pruned: 0,
     };
     assert!(
         TerminalScrollbar::new(
@@ -694,6 +695,7 @@ fn scrollbar_gutter_never_overlaps_drawn_or_addressable_cells() {
                 alternate_screen: false,
                 mouse_tracking: false,
                 bracketed_paste: false,
+                pruned: 0,
             };
             let bar = TerminalScrollbar::new(bounds, scroll).unwrap();
             assert!(geometry.content_bounds.x + geometry.content_bounds.width <= bar.track.x);
@@ -738,6 +740,7 @@ fn scrollbar_tiny_viewport_keeps_thumb_and_drag_inside_track() {
         alternate_screen: false,
         mouse_tracking: false,
         bracketed_paste: false,
+        pruned: 0,
     };
     for width in [1.0, 4.0, 14.0] {
         let bounds = Rectangle {
@@ -2370,6 +2373,22 @@ fn copying_cursor_addressed_output_preserves_unwritten_spaces() {
 }
 
 #[test]
+fn a_selection_keeps_what_is_left_of_it_as_the_history_drops_rows() {
+    let selection = |anchor, head| Selection {
+        anchor,
+        head,
+        mode: SelectionMode::Character,
+    };
+    let dragged_up = selection(at(9, 3), at(6, 4));
+    assert_eq!(dragged_up.among_kept(6), Some(dragged_up));
+    assert_eq!(
+        dragged_up.among_kept(8),
+        Some(selection(at(9, 3), at(8, 0)))
+    );
+    assert_eq!(dragged_up.among_kept(10), None);
+}
+
+#[test]
 fn blank_terminal_rows_and_right_padding_do_not_start_selection() {
     let rows = vec![
         row("  prompt   "),
@@ -2674,6 +2693,7 @@ const SCROLLBACK: ScrollSnapshot = ScrollSnapshot {
     alternate_screen: false,
     mouse_tracking: false,
     bracketed_paste: false,
+    pruned: 0,
 };
 
 #[test]
