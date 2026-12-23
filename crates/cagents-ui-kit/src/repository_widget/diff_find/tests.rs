@@ -270,3 +270,51 @@ fn stepping_scrolls_sideways_no_further_than_the_match_needs() {
     let back = horizontal(Some(false));
     assert!((back - far).abs() <= 1.0, "{back} is not {far}");
 }
+
+/// A comparison too long to read between two frames is read by the worker
+/// that searches it, once for every search of it.
+#[test]
+fn a_long_comparison_is_read_away_from_the_interface() {
+    let after: String = (0..5_000)
+        .map(|line| format!("line number {line}\n"))
+        .collect();
+    let mut pane = Pane::new("", &after);
+    let card = pane.card;
+    let read = |pane: &Pane| {
+        let corpus = &pane.runtime.diff_find.corpus;
+        corpus
+            .as_ref()
+            .is_some_and(|(_, corpus)| corpus.get().is_some())
+    };
+    send(&mut pane, RepositoryAction::OpenFind { card });
+    let query = "number".to_owned();
+    let task = pane
+        .runtime
+        .update(RepositoryAction::FindQueryChanged { card, query });
+    assert!(!read(&pane));
+    settle_find_tasks(&mut pane.runtime, task);
+    assert!(read(&pane));
+    assert_eq!(position(&pane), (0, 5_000));
+}
+
+#[test]
+#[ignore = "explicit measurement of opening Find on 100,000 lines"]
+fn opening_find_on_a_very_large_comparison() {
+    let line = "    let total = items.iter().map(|item| item.price * item.count).sum();\n";
+    let mut pane = Pane::new("", &line.repeat(100_000));
+    let model = Arc::clone(pane.runtime.shared_diff_model().unwrap());
+    let started = std::time::Instant::now();
+    drop(Corpus::new(&model));
+    let copy = started.elapsed();
+    let card = pane.card;
+    let query = "total".to_owned();
+    drop(pane.runtime.update(RepositoryAction::OpenFind { card }));
+    let started = std::time::Instant::now();
+    let task = pane
+        .runtime
+        .update(RepositoryAction::FindQueryChanged { card, query });
+    let update = started.elapsed();
+    settle_find_tasks(&mut pane.runtime, task);
+    eprintln!("copy, before on the update thread: {copy:?}; the update now: {update:?}");
+    assert_eq!(pane.runtime.diff_find.total(), 100_000);
+}
