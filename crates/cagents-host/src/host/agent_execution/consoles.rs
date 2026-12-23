@@ -108,7 +108,8 @@ pub(super) fn put_away(
     // Nothing is sent to the agent, and it isn't closed, meanwhile.
     let gate = agent_gate(host, agent);
     let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
-    let (session, Some((console, worker))) = paired()? else {
+    let (session, pair) = paired()?;
+    let Some((console, worker)) = pair else {
         return Ok(session);
     };
     let registry = registry(host)?;
