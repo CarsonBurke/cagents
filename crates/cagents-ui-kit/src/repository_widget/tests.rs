@@ -14534,6 +14534,11 @@ fn the_toolbar_overflow_takes_the_keyboard_and_gives_it_back() {
         &toolbar_overflow_content_id(card)
     ));
 
+    // The comparison it shows is read on a worker.
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
     let more = toolbar_overflow_id(card);
     let diff = RepositoryAction::ApplySourceSurface { card, diff: true };
     let task = runtime.update(diff.clone());
