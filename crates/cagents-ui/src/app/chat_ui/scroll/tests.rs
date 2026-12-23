@@ -690,25 +690,32 @@ fn cold_pending_reader_is_unpainted_without_spinning_but_find_and_empty_settle()
         &viewport,
     );
     assert!(draws.borrow().is_empty());
+    // It asks for one more frame, to say it is loading, and then for none.
     let mut messages = vec![];
-    let mut shell = Shell::new(&mut messages);
-    pending.as_widget_mut().update(
-        &mut tree,
-        &Event::Window(iced::window::Event::RedrawRequested(
-            iced::time::Instant::now(),
-        )),
-        Layout::new(&node),
-        mouse::Cursor::Unavailable,
-        &renderer,
-        &mut iced::advanced::clipboard::Null,
-        &mut shell,
-        &viewport,
-    );
-    assert!(
-        !shell.is_layout_invalid(),
-        "source-pending alone cannot spin native layouts"
-    );
-    assert_eq!(shell.redraw_request(), iced::window::RedrawRequest::Wait);
+    let opened = iced::time::Instant::now();
+    let due = opened + LOADING_LABEL_DELAY;
+    for (now, next) in [
+        (opened, iced::window::RedrawRequest::At(due)),
+        (due, iced::window::RedrawRequest::Wait),
+        (opened, iced::window::RedrawRequest::At(due)),
+    ] {
+        let mut shell = Shell::new(&mut messages);
+        pending.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(iced::window::Event::RedrawRequested(now)),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        assert!(
+            !shell.is_layout_invalid(),
+            "source-pending alone cannot spin native layouts"
+        );
+        assert_eq!(shell.redraw_request(), next);
+    }
     operated(
         &mut pending,
         &mut tree,
