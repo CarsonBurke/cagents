@@ -1132,7 +1132,7 @@ fn a_deferred_reopen_refuses_another_request_and_remains_pending() {
         .push((closed, Some(WorkspaceDestination::Channel(fixture.channel))));
 
     let refusal = TransientNotice::error(
-        Raised::Background,
+        Raised::Asked,
         "A conversation is already opening. Wait for it to open, then try again.",
     );
     fixture.reopen_pane();

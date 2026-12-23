@@ -136,7 +136,6 @@ impl Runtime {
             .filter(|_| self.composer_is_untouched())
             .map(|message| {
                 crate::app::notice_surface_action(
-                    severity,
                     label,
                     name,
                     card_control_id(self.target.card, "send-again"),

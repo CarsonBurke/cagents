@@ -2651,7 +2651,7 @@ fn the_window_leaves_a_worktree_being_deleted_and_stays_where_the_user_went() {
     );
     let sidebar_view = serde_json::to_value(app.sidebar_state.saved_view()).unwrap();
     let panel_worktree = app.sidebar_state.active_worktree().cloned();
-    let warning = TransientNotice::warning(Raised::Background, "That worktree is being deleted.");
+    let warning = TransientNotice::warning(Raised::Asked, "That worktree is being deleted.");
     assert!(!app.notices.recent().any(|entry| entry.notice == warning));
     let _ = app.update(Message::Sidebar(open));
     assert_eq!(app.active_workspace.as_ref(), Some(&repository));

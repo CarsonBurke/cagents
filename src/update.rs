@@ -136,7 +136,6 @@ const REPOSITORY: &str = "CarsonBurke/cagents";
 const METADATA_LIMIT: u64 = 4 * 1024 * 1024;
 const SMALL_ASSET_LIMIT: u64 = 1024 * 1024;
 /// Names the failed job whose report someone has put away.
-#[cfg(any(feature = "ui", target_os = "linux"))]
 const PUT_ASIDE: &str = "put-aside.json";
 const JOB_STATE_LIMIT: u64 = crate::terminal_ipc::MAX_FRAME_BYTES as u64;
 const ARCHIVE_LIMIT: u64 = 4 * 1024 * 1024 * 1024;

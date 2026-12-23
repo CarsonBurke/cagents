@@ -36998,7 +36998,7 @@ fn a_refused_background_close_is_reported_with_a_way_back() {
     );
     assert_eq!(
         background_close::close_failure_message("Plan the release"),
-        "“Plan the release” is still running: its pane closed, but Cagents couldn't stop it."
+        "Couldn't stop “Plan the release”. It may still be running."
     );
 
     let _ = app.update(Message::ChatUi(Action::DismissCloseFailure(source.id)));

@@ -2824,12 +2824,10 @@ async fn close_observer<T: Send + 'static>(
 
 /// What a refused close's notice says.
 pub(in crate::app) fn close_failure_message(title: &str) -> String {
-    let name = if title.is_empty() {
-        "A closed chat".to_owned()
-    } else {
-        format!("“{title}”")
-    };
-    format!("{name} is still running: its pane closed, but Cagents couldn't stop it.")
+    format!(
+        "Couldn't stop {}. It may still be running.",
+        named(title, "a closed chat")
+    )
 }
 
 #[cfg(test)]

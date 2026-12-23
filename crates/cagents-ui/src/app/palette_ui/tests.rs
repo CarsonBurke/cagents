@@ -1428,7 +1428,7 @@ fn held_palette_pane_action_refuses_deleting_workspaces_and_closing_projects() {
                 before
             );
             let warning = TransientNotice::warning(
-                Raised::Background,
+                Raised::Asked,
                 if closing {
                     "That project is being removed."
                 } else {

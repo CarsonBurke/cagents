@@ -755,12 +755,10 @@ impl Cagents {
                 .conversation(card)
                 .and_then(|conversation| conversation.worktree_label(&path))
                 .unwrap_or_else(|| path.display().to_string());
-            self.status = Some(
-                TransientNotice::warning(format!(
-                    "{label} isn't in Projects, so its changes can't be shown here"
-                ))
-                .answering_gesture(),
-            );
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                format!("{label} isn't in Projects, so its changes can't be shown here"),
+            ));
             return Task::none();
         };
         let show = self.show_worktree_changes(card, path);

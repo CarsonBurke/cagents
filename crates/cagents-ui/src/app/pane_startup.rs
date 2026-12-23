@@ -1452,7 +1452,7 @@ impl Cagents {
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card)
             && let Some(reason) = pane.review.refused(number)
         {
-            self.status = Some(TransientNotice::warning(reason.to_owned()).answering_gesture());
+            self.status = Some(TransientNotice::warning(Raised::Asked, reason.to_owned()));
         }
         // One that was open already may be on any of its files.
         let page = if changes {
