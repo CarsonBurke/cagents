@@ -134,7 +134,7 @@ pub enum Operation {
         #[command(subcommand)]
         command: RelationCommand,
     },
-    /// Save a validated issue UUID and credential alias for this checkout.
+    /// Save a validated issue UUID and credential alias for this worktree.
     Link {
         #[arg(help = "The stable resource ID.")]
         id: String,
