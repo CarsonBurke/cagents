@@ -64,10 +64,15 @@ pub struct Issues {
 }
 
 impl Issues {
-    /// How many there are, or which one it is.
+    /// How many there are, or which one it is, and whose when they are on
+    /// another host than github.com.
     pub fn name(&self) -> String {
+        let repository = &self.attached.repository;
+        let elsewhere = repository.split('/').count() > 2;
         match &*self.attached.issues {
+            [issue] if elsewhere => format!("{repository}#{} {}", issue.number, issue.title),
             [issue] => format!("#{} {}", issue.number, issue.title),
+            issues if elsewhere => format!("{} issues of {repository}", issues.len()),
             issues => format!("{} issues", issues.len()),
         }
     }
@@ -599,9 +604,12 @@ mod tests {
             Some((1, &issues(&[840])))
         );
         let mut others = issues(&[1]);
-        others.repository = "octo-org/other".into();
+        others.repository = "github.example.com/octo-org/atlas".into();
+        others.issues[0].url = attached_issues::address(&others.repository, 1);
         assert!(composer.attach_issues(&others));
         assert_eq!(composer.quotes().len(), 4);
+        let name = "github.example.com/octo-org/atlas#1 About 1:";
+        assert_eq!(composer.quotes()[3].name(), name);
         let text = composer.text();
         assert_eq!(Composer::from(Content::with_text(&text)).text(), text);
     }

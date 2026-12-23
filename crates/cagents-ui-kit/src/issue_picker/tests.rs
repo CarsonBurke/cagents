@@ -190,6 +190,28 @@ fn a_paste_waits_for_the_pages_its_issues_may_be_on() {
 }
 
 #[test]
+fn a_paste_names_what_a_page_that_failed_kept_from_it() {
+    let mut state = State::new(atlas(), "test".into(), None);
+    state.add(page(vec![issue(9, "I", &[])], Some("next")), |_| None);
+    state.update(Action::Paste("9 8 7 octo-org/other#6".into()));
+    state.fail(Some("next".into()), "Offline.".into());
+    assert_eq!(
+        state.left_out(),
+        ["Not open here: octo-org/other#6", "Not read yet: #8, #7"]
+    );
+    // What was read can go without them, now that it says so.
+    assert!(state.can_attach());
+    state.update(Action::Retry);
+    assert!(!state.can_attach());
+    state.add(
+        page(vec![issue(8, "H", &[]), issue(7, "G", &[])], None),
+        |_| None,
+    );
+    assert_eq!(state.left_out(), ["Not open here: octo-org/other#6"]);
+    assert_eq!(attached(&mut state), [9, 8, 7]);
+}
+
+#[test]
 fn choosing_again_starts_from_what_is_attached() {
     let mut state = picker();
     state.update(Action::Toggle(97));

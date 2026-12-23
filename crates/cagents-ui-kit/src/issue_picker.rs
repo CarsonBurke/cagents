@@ -16,7 +16,7 @@ use cosmic::{
 };
 
 use crate::{
-    chat::attached_issues::{Attached, Issue},
+    chat::attached_issues::{Attached, Issue, address},
     design::{self, list, space},
     github::{GitHubRepoKey, LinkedPullRequest, OpenIssuePage},
     interaction::{self, KeyChord},
@@ -178,6 +178,7 @@ impl State {
         page: OpenIssuePage,
         holder: impl Fn(&LinkedPullRequest) -> Option<String>,
     ) -> Option<Effect> {
+        let repository = name(&self.repository);
         for issue in page.issues {
             let taken = issue.taken_by.as_ref().map(|linked| {
                 let number = linked.number;
@@ -191,7 +192,9 @@ impl State {
             });
             let found = Issue {
                 number: issue.number,
-                url: issue.url,
+                // Of the name the list goes by, which a rename may have left
+                // behind; GitHub leads on from there.
+                url: address(&repository, issue.number),
                 title: issue.title,
             };
             self.put(Row::new(found, issue.labels, taken));
@@ -230,7 +233,7 @@ impl State {
     }
 
     fn paste(&mut self, text: &str) {
-        let here = name(&self.repository);
+        let here = format!("{}/{}", self.repository.owner, self.repository.name);
         self.wanted.clear();
         self.elsewhere.clear();
         self.held.clear();
@@ -367,28 +370,34 @@ impl State {
         }
     }
 
-    /// What of a paste can't be attached, in a sentence each.
+    /// What of a paste would not be attached now, in a sentence each. While
+    /// pages are being read, what is on none so far may still turn up.
     fn left_out(&self) -> Vec<String> {
+        let numbered = |issues: &[u64]| -> Vec<String> {
+            issues.iter().map(|number| format!("#{number}")).collect()
+        };
         let mut missing = self.elsewhere.clone();
-        if matches!(self.reading, Reading::Done) {
-            missing.extend(self.wanted.iter().map(|number| format!("#{number}")));
+        let mut unread = Vec::new();
+        match self.reading {
+            Reading::Page => {}
+            Reading::Done => missing.extend(numbered(&self.wanted)),
+            Reading::Failed { .. } => unread = numbered(&self.wanted),
         }
-        let held = self
-            .held
-            .iter()
-            .map(|number| format!("#{number}"))
-            .collect();
-        [("Not open here", missing), ("Already taken", held)]
-            .into_iter()
-            .filter(|(_, issues)| !issues.is_empty())
-            .map(|(why, issues): (_, Vec<String>)| {
-                let named = issues[..issues.len().min(NAMED)].join(", ");
-                match issues.len().saturating_sub(NAMED) {
-                    0 => format!("{why}: {named}"),
-                    more => format!("{why}: {named} and {more} more"),
-                }
-            })
-            .collect()
+        [
+            ("Not open here", missing),
+            ("Already taken", numbered(&self.held)),
+            ("Not read yet", unread),
+        ]
+        .into_iter()
+        .filter(|(_, issues)| !issues.is_empty())
+        .map(|(why, issues): (_, Vec<String>)| {
+            let named = issues[..issues.len().min(NAMED)].join(", ");
+            match issues.len().saturating_sub(NAMED) {
+                0 => format!("{why}: {named}"),
+                more => format!("{why}: {named} and {more} more"),
+            }
+        })
+        .collect()
     }
 
     pub fn view(&self) -> Element<'_, Action> {
@@ -563,9 +572,14 @@ fn said<'a>(words: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Action> {
         .into()
 }
 
-/// `owner/name`, as GitHub writes a repository.
+/// `owner/name`, as GitHub writes a repository, after its host unless that is
+/// github.com.
 pub fn name(repository: &GitHubRepoKey) -> String {
-    format!("{}/{}", repository.owner, repository.name)
+    let named = repository.gh_selector();
+    match named.strip_prefix("github.com/") {
+        Some(name) => name.to_owned(),
+        None => named,
+    }
 }
 
 #[cfg(test)]

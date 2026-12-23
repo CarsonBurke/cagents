@@ -24,7 +24,7 @@
 //! A short form only examines a bounded prompt when conversation content
 //! changes; it does not run inference or read history.
 
-use crate::github_identity::PullRequestKey;
+use crate::{chat::attached_issues, github_identity::PullRequestKey};
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::{borrow::Cow, ops::Range};
 
@@ -113,9 +113,12 @@ pub fn request_title(prompt: &str) -> Option<String> {
 
 /// [`request_title`] for a prompt with independently known image attachments.
 pub fn request_title_with_images(prompt: &str, has_image: bool) -> Option<String> {
-    let mut lines = candidates(prompt, has_image).peekable();
+    // The issues attached to it name the chat only when nothing else does:
+    // their titles are other people's words.
+    let (prompt, issues) = attached_issues::set_apart(prompt);
+    let mut lines = candidates(&prompt, has_image).peekable();
     let first = lines.peek().map(|(_, title)| title.clone());
-    best_task(lines).or(first)
+    best_task(lines).or(first).or(issues)
 }
 
 /// Whether a request's short form names a task, so no later message of the
@@ -145,7 +148,8 @@ pub fn channel_title_from_prompt(prompt: &str) -> Option<String> {
 
 /// Name a submitted or saved prompt with independently known image attachments.
 pub fn channel_title_from_prompt_with_images(prompt: &str, has_image: bool) -> Option<String> {
-    best_task(candidates(prompt, has_image))
+    let (prompt, _) = attached_issues::set_apart(prompt);
+    best_task(candidates(&prompt, has_image))
 }
 
 /// What a task the person wrote themselves scores: no later line beats it.
@@ -967,6 +971,47 @@ mod tests {
             ("...", None),
         ] {
             assert_eq!(request_title(prompt).as_deref(), title, "{prompt:?}");
+        }
+    }
+
+    #[test]
+    fn attached_issues_leave_the_name_to_the_persons_words() {
+        let list = |count: u64| {
+            let issue = |number: u64| attached_issues::Issue {
+                number,
+                url: format!("https://github.com/octo-org/atlas/issues/{number}"),
+                title: "Fix the legend".into(),
+            };
+            attached_issues::Attached {
+                repository: "octo-org/atlas".into(),
+                issues: (1..=count).map(issue).collect(),
+            }
+            .render()
+        };
+        let command = format!(
+            "<command-message>fix</command-message>\n<command-name>/fix</command-name>\n\
+             <command-args>{}Work through these in order</command-args>",
+            list(2)
+        );
+        for (prompt, title) in [
+            (
+                format!("{}Work through these in order", list(2)),
+                "Work through these in order",
+            ),
+            // More lines, and more text, than a title is looked for in.
+            (
+                format!("{}Work through these in order", list(600)),
+                "Work through these in order",
+            ),
+            (
+                format!("/fix these in order\n\n{}", list(2)),
+                "these in order",
+            ),
+            (command, "fix Work through these in order"),
+            (list(33), "33 issues of octo-org/atlas"),
+            (list(1), "1 issue of octo-org/atlas"),
+        ] {
+            assert_eq!(request_title(&prompt).as_deref(), Some(title));
         }
     }
 
