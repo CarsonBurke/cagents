@@ -43,7 +43,7 @@ const PILL_HEIGHT: f32 = 14.0;
 /// it.
 pub(super) const RING: f32 = 2.0;
 /// Unread news, ring included.
-const DOT: f32 = 10.0;
+pub(super) const DOT: f32 = 10.0;
 /// A status glyph's backing disc, ring included: the warning triangle, the
 /// error mark and the spinner.
 pub(super) const DISC: f32 = 14.0;
