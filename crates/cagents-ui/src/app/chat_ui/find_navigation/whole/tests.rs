@@ -12,7 +12,7 @@ fn answer(start: u64, end: u64, at: &[u64], done: bool) -> Found {
         start,
         end,
         next: place(end as i64),
-        newest: Some(place(start as i64)),
+        newest: Some(place(start as i64 - 1)),
         since: None,
         done,
         earlier: Earlier::None,
@@ -180,10 +180,11 @@ fn additions_outside_the_window_are_searched_for_at_most_every_two_seconds() {
     let ask = whole.ask(EPOCH, 5, None, now).unwrap();
     assert_eq!(
         (ask.from, ask.after),
-        (Start::After(place(100)), Duration::ZERO)
+        (Start::After(place(99)), Duration::ZERO),
+        "the last item may have grown since"
     );
-    let mut more = answer(100, 103, &[101], true);
-    more.newest = Some(place(103));
+    let mut more = answer(99, 103, &[101], true);
+    more.newest = Some(place(102));
     whole.answer(EPOCH, EPOCH, ask, Some(Ok(Some(more))), now);
     assert_eq!(whole.len(), 2);
     assert!(whole.settled());
@@ -193,10 +194,14 @@ fn additions_outside_the_window_are_searched_for_at_most_every_two_seconds() {
     );
     let ask = whole.ask(EPOCH, 6, None, now).unwrap();
     assert_eq!(ask.after, NEWER_PAUSE);
+    assert_eq!(ask.from, Start::After(place(102)));
+    // An answer that ran out goes on at once from where it ended.
+    let part = answer(102, 110, &[], false);
+    whole.answer(EPOCH, EPOCH, ask, Some(Ok(Some(part))), now);
+    let ask = whole.ask(EPOCH, 6, None, now).unwrap();
     assert_eq!(
-        ask.from,
-        Start::After(place(100)),
-        "the last item may have grown since"
+        (ask.from, ask.after),
+        (Start::After(place(110)), Duration::ZERO)
     );
 }
 

@@ -215,7 +215,10 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
             inside: None,
         };
         if newer || found.newest.is_none() {
-            found.newest = Some(found.next);
+            found.newest = Some(Place {
+                item: ordinal - 1,
+                inside: None,
+            });
         }
     }
 }
@@ -456,8 +459,14 @@ mod tests {
         );
         assert_eq!((whole.start, whole.end), (40, 0));
         let newest = whole.newest.unwrap();
-        let after = within(&store, "bold word", Start::After(newest), 1);
-        assert!(after.done && after.matches.is_empty());
+        let after = store
+            .reader()
+            .find(&request("nothing", Start::After(newest)))
+            .unwrap();
+        assert!(after.done);
+        assert_eq!(ids(&after), [("item-39", 39)], "it may have grown");
+        assert_eq!((after.start, after.end), (39, 40));
+        assert_eq!(after.newest, Some(newest));
 
         let (mut from, mut matches, mut answers) = (Start::Newest, Vec::new(), 0);
         loop {

@@ -112,9 +112,9 @@ pub(in crate::app::chat_ui) struct Whole {
     /// How far back the daemon has searched, as a count of the items before.
     searched: Option<u64>,
     since: Option<u64>,
-    /// The two newest places the daemon has searched to, older first, with
-    /// the count of the items up to and including each.
-    newest: [Option<(Place, u64)>; 2],
+    /// Where what has been added is searched from, with the count of the
+    /// items before it.
+    newest: Option<(Place, u64)>,
     /// What the conversation's generation was when its end was last asked for.
     newer: Option<(u64, Instant)>,
     retry: bool,
@@ -232,7 +232,7 @@ impl Whole {
         if let Some(Some((first, last))) = &mut self.origin {
             (*first, *last) = (move_(*first), move_(*last));
         }
-        for (_, count) in self.newest.iter_mut().flatten() {
+        if let Some((_, count)) = &mut self.newest {
             *count = move_(*count);
         }
         for at in self.places.values_mut() {
@@ -283,7 +283,7 @@ impl Whole {
             }
             // The window finds what is added at its own end.
             Progress::Done(..) if !self.window.newest => {
-                let (place, _) = self.newest[0].or(self.newest[1])?;
+                let (place, _) = self.newest?;
                 let (seen, at) = self.newer.unwrap_or((generation.wrapping_add(1), now));
                 if seen == generation {
                     return None;
@@ -337,10 +337,8 @@ impl Whole {
             Start::Before(_) => self.searched,
             Start::After(place) => self
                 .newest
-                .iter()
-                .flatten()
-                .find(|(known, _)| *known == place)
-                .map(|(_, count)| *count),
+                .filter(|(known, _)| *known == place)
+                .map(|(_, count)| count),
         };
         if let Some(expected) = expected {
             if found.start < expected {
@@ -365,18 +363,17 @@ impl Whole {
             };
             self.hits.insert(found.index, hit);
         }
-        if let Some(place) = found.newest {
-            let count = if newer { found.end } else { found.start };
-            if newer || self.newest[1].is_none() {
-                self.newest = [self.newest[1], Some((place, count))];
-            }
+        if newer && !found.done {
+            // The rest of what was added is searched at once.
+            self.newest = Some((found.next, found.end));
+            self.newer = None;
+        } else if let Some(place) = found.newest
+            && (newer || self.newest.is_none())
+        {
+            let after = if newer { found.end } else { found.start };
+            self.newest = Some((place, after.saturating_sub(1)));
         }
-        if newer {
-            if !found.done {
-                self.newer = None;
-                self.newest[0] = self.newest[1];
-            }
-        } else {
+        if !newer {
             self.searched = Some(found.end);
             self.since = match (self.since, found.since) {
                 (Some(known), Some(since)) => Some(known.min(since)),

@@ -100,8 +100,9 @@ pub struct Found {
     /// as a place.
     pub end: u64,
     pub next: Place,
-    /// The newest item this answer covered. Asking for what comes after it
-    /// finds what has been added since.
+    /// The place before the newest item this answer covered. Asking for what
+    /// comes after it finds what has been added since, that item's own
+    /// growth among it.
     #[serde(default)]
     pub newest: Option<Place>,
     /// When the oldest item this answer covered that has a time was written,
