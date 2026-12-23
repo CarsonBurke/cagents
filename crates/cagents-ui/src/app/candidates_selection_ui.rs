@@ -260,7 +260,7 @@ impl Cagents {
             return Task::none();
         };
         match action {
-            Action::Dismiss => Task::none(),
+            Action::Dismiss => self.focus_after_dialog(),
             Action::DeleteWorktrees(delete) => {
                 dialog.delete_worktrees = delete;
                 let check = if delete {
@@ -333,10 +333,12 @@ impl Cagents {
                     };
                 }
                 let ids = dialog.members.iter().map(|member| member.id).collect();
-                self.update_candidates_ui(crate::candidates_ui::Action::DismissConfirmed {
-                    ids,
-                    delete_worktrees: dialog.delete_worktrees,
-                })
+                let dismissal =
+                    self.update_candidates_ui(crate::candidates_ui::Action::DismissConfirmed {
+                        ids,
+                        delete_worktrees: dialog.delete_worktrees,
+                    });
+                Task::batch([self.focus_after_dialog(), dismissal])
             }
         }
     }

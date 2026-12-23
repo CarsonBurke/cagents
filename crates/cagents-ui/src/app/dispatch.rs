@@ -1533,23 +1533,17 @@ impl Cagents {
             Message::CancelTransientWorkClose => {
                 self.dialogs.transient_work_close = None;
                 let target = if self.automation_ui.draft_dialog_open() {
-                    Some(crate::automation_ui::draft_dialog_focus_id())
+                    crate::automation_ui::draft_dialog_focus_id()
                 } else if self.automation_ui.draft_close_blocker().is_some() {
-                    Some(crate::automation_ui::draft_editor_focus_id())
+                    crate::automation_ui::draft_editor_focus_id()
                 } else if self.commands.pane.draft_close_blocker().is_some() {
-                    Some(crate::command_ui::name_id())
+                    crate::command_ui::name_id()
                 } else if self.device_ui.open && self.device_ui.dirty() {
-                    Some(device_ui::file_editor_id())
+                    device_ui::file_editor_id()
                 } else {
-                    self.nested_modal_focus_target().or_else(|| {
-                        self.workspace
-                            .focused()
-                            .map(|card| self.card_keyboard_focus(card))
-                    })
+                    return self.focus_after_dialog();
                 };
-                target.map_or_else(Task::none, |target| {
-                    iced::widget::operation::focus(target).map(cosmic::Action::App)
-                })
+                iced::widget::operation::focus(target).map(cosmic::Action::App)
             }
             Message::ReturnToAutomationBeforeClose => {
                 if self.dialogs.transient_work_close.is_none()

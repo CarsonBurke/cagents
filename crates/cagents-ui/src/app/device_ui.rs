@@ -1850,6 +1850,7 @@ impl Cagents {
         ) {
             self.device_ui.comparison = None;
         }
+        let opens = matches!(action, Action::Open) && !self.device_ui.open;
         let operation = match action {
             Action::Menu(_) | Action::RelayStatusesLoaded { .. } => {
                 unreachable!("device menu handled above")
@@ -1909,7 +1910,8 @@ impl Cagents {
                 self.device_ui.config_name.clear();
                 self.device_ui.config_host.clear();
                 self.device_ui.config_executable = DEFAULT_EXECUTABLE.into();
-                return Task::none();
+                return iced::widget::operation::focus(self.device_dialog_focus())
+                    .map(cosmic::Action::App);
             }
             Action::ConfigName(value) => {
                 self.device_ui.config_name = value;
@@ -1962,14 +1964,16 @@ impl Cagents {
                             }
                         }
                         self.device_ui.open = false;
+                        let focus = self.focus_after_dialog();
                         if let Some(index) = self
                             .device_ui
                             .devices
                             .iter()
                             .position(|name| name == &self.device_ui.config_name)
                         {
-                            return self.update_device(Action::Device(index));
+                            return Task::batch([focus, self.update_device(Action::Device(index))]);
                         }
+                        return focus;
                     }
                     Err(error) => self.device_ui.notice = Some(error),
                 }
@@ -2276,8 +2280,8 @@ impl Cagents {
                     self.device_ui.worktree_source = None;
                     self.device_ui.open = false;
                     self.device_ui.file_list.reset_view();
-                    if was_open && self.daemon_health_ui.confirmation {
-                        return self.focus_daemon_health_after_cover();
+                    if was_open {
+                        return self.focus_after_dialog();
                     }
                 }
                 return Task::none();
@@ -2707,6 +2711,7 @@ impl Cagents {
                             return Task::none();
                         };
                         self.device_ui.open = false;
+                        let focus = self.focus_after_dialog();
                         self.status =
                             Some(TransientNotice::success("Worktree created on the device."));
                         if let Some(project) = self
@@ -2727,12 +2732,14 @@ impl Cagents {
                                     .workspace_write_held()
                                     .then_some(self.workspace_model.identity),
                             });
-                            return self.repository_load_task(
+                            let load = self.repository_load_task(
                                 source.repository,
                                 Some(source.project_id),
                                 false,
                             );
+                            return Task::batch([focus, load]);
                         }
+                        return focus;
                     }
                     Ok(Reply::Text(text)) => {
                         if matches!(
@@ -2845,16 +2852,23 @@ impl Cagents {
                     }
                     Err(error) => self.device_ui.notice = Some(error),
                 }
-                return Task::none();
+                // The Cancel the keyboard was on went with the wait.
+                return self.focus_after_dialog();
             }
         };
         let Some(operation) = operation else {
             return Task::none();
         };
-        if self.device_ui.busy {
-            return Task::none();
+        let started = if self.device_ui.busy {
+            Task::none()
+        } else {
+            self.start_device_operation(operation, DirectoryRead::default())
+        };
+        if opens {
+            Task::batch([self.focus_after_dialog(), started])
+        } else {
+            started
         }
-        self.start_device_operation(operation, DirectoryRead::default())
     }
 
     pub(super) fn check_device_project_pick_registry(&mut self) -> Task<Message> {
@@ -2973,7 +2987,7 @@ impl Cagents {
             self.enter_chosen_device_project()
         };
         if chose {
-            return loaded;
+            return Task::batch([self.focus_after_dialog(), loaded]);
         }
         let path = queued_browse.unwrap_or_else(|| self.device_ui.directory.clone());
         Task::batch([
@@ -3354,7 +3368,10 @@ impl Cagents {
             entry,
             task: handle.abort_on_drop(),
         });
-        task
+        Task::batch([
+            iced::widget::operation::focus(self.device_dialog_focus()).map(cosmic::Action::App),
+            task,
+        ])
     }
     pub(super) fn device_status_control(&self) -> Element<'_, Message> {
         let selected = crate::device::selected()
@@ -3586,6 +3603,25 @@ impl Cagents {
         ))
     }
 
+    /// Where the keyboard starts in the open device dialog, whichever page
+    /// of it shows, in the order [`Self::device_dialog_layout`] picks one.
+    pub(super) fn device_dialog_focus(&self) -> widget::Id {
+        let state = &self.device_ui;
+        if state.worktree_source.is_some() {
+            widget::Id::new(WORKTREE_BRANCH_ID)
+        } else if self.device_copy_comparison_shown() {
+            super::device_copy::comparison_focus()
+        } else if state.image.is_some() {
+            widget::Id::new(IMAGE_CANCEL_ID)
+        } else if state.configure {
+            widget::Id::new(CONFIG_NAME_ID)
+        } else if state.choosing {
+            widget::Id::new(CHOOSER_FOLDER_ID)
+        } else {
+            widget::Id::new(DIRECTORY_ID)
+        }
+    }
+
     /// Opens the device dialog on what it shows in place of its tools, such
     /// as a device copy's comparison.
     pub(in crate::app) fn open_device_page(&mut self) {
@@ -3613,6 +3649,7 @@ impl Cagents {
                 ])
                 .spacing(space::M),
                 crate::ui_controls::button::secondary("Cancel")
+                    .id(widget::Id::new(IMAGE_CANCEL_ID))
                     .on_press(Message::Device(Action::Close)),
                 600.0,
                 dialog_ui::MAX_HEIGHT,
@@ -3635,6 +3672,7 @@ impl Cagents {
                 design::title("Connect to a device").into(),
                 design::body("Use an SSH host alias already configured on this computer. If the device doesn't have this computer's cagents, connecting offers to install or update it there.").into(),
                 crate::ui_controls::field::text("Device name", &state.config_name)
+                    .id(widget::Id::new(CONFIG_NAME_ID))
                     .on_input(|value| Message::Device(Action::ConfigName(value)))
                     .into(),
                 crate::ui_controls::field::text(
@@ -4342,6 +4380,8 @@ impl Cagents {
 const WORKTREE_BRANCH_ID: &str = "device.worktree.branch";
 /// The focus identity of the field naming the directory the dialog lists.
 pub(super) const DIRECTORY_ID: &str = "device.directory";
+const IMAGE_CANCEL_ID: &str = "device.image.cancel";
+const CONFIG_NAME_ID: &str = "device.config.name";
 const CHOOSER_FOLDER_ID: &str = "device.project-chooser.folder";
 
 fn relay_state_caption(state: &crate::device_trust::RelayState) -> &'static str {

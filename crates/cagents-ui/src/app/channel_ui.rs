@@ -1299,13 +1299,7 @@ impl Cagents {
                 {
                     self.refresh_sidebar_channels();
                 }
-                let focus = self.nested_modal_focus_target().unwrap_or_else(|| {
-                    self.workspace
-                        .focused()
-                        .map(|card| self.card_keyboard_focus(card))
-                        .unwrap_or_else(|| widget::Id::new(TOOLBAR_FOCUS_ID))
-                });
-                iced::widget::operation::focus(focus).map(cosmic::Action::App)
+                self.focus_after_dialog()
             }
         }
     }

@@ -1066,14 +1066,14 @@ impl Cagents {
             if let Some(confirmation) = confirmation {
                 self.dismiss_confirmation(confirmation);
             }
-            return dialog
-                .targets
-                .first()
-                .filter(|target| self.visible_sidebar_rows().contains(&target.row))
-                .map_or_else(Task::none, |target| {
-                    iced::widget::operation::focus(sidebar::selection_row_focus_id(target.row))
+            let visible = self.visible_sidebar_rows();
+            return match dialog.targets.first().map(|target| target.row) {
+                Some(row) if visible.contains(&row) => {
+                    iced::widget::operation::focus(sidebar::selection_row_focus_id(row))
                         .map(cosmic::Action::App)
-                });
+                }
+                _ => self.focus_after_dialog(),
+            };
         }
         // Revalidate every target before starting any operation. A reload may
         // have changed a path, removed a row, or dirtied a worktree while
@@ -1139,7 +1139,8 @@ impl Cagents {
             }
         }
         self.sidebar_state.clear_row_selection();
-        Task::batch(tasks)
+        // First, so a deletion that asks something keeps the keyboard.
+        Task::batch([self.focus_after_dialog(), Task::batch(tasks)])
     }
 
     /// The consequences of the whole group, in the terms each kind's own
