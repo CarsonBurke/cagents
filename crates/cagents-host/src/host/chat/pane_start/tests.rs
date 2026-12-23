@@ -264,6 +264,41 @@ fn real_provider_admission(local: bool) {
 }
 
 #[test]
+fn a_draft_whose_project_is_still_to_be_chosen_is_not_started() {
+    let fixture = Fixture::new();
+    let mut unchosen = fixture.candidate();
+    unchosen
+        .launch
+        .recipe
+        .environment
+        .insert(chat::PROJECT_UNCHOSEN.into(), "1".into());
+    let shown = fixture.model().views[0].panes[0].kind.clone();
+    for request in [
+        ClientRequest::ChatStartInPane {
+            pane: fixture.request.clone(),
+            session: unchosen.clone(),
+            execution_environment: Default::default(),
+        },
+        ClientRequest::ChatStart {
+            session: unchosen.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    ] {
+        let failure = super::super::process(&fixture.host, 1, request).unwrap_err();
+        assert_eq!(failure.message, publish::PROJECT_NOT_CHOSEN);
+    }
+    // The refused send left the pane its draft.
+    assert_eq!(fixture.model().views[0].panes[0].kind, shown);
+
+    // One that already ran, sent by an older window to an older daemon, can
+    // still be reopened.
+    unchosen.launch.session_id = Some("started".into());
+    assert!(!unchosen.awaits_project());
+}
+
+#[test]
 fn a_peer_cannot_start_a_distinct_provider_in_the_unproved_candidate_gap() {
     let fixture = Fixture::new();
     let first = fixture.candidate();

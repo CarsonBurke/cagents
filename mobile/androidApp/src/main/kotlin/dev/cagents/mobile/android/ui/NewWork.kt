@@ -244,6 +244,12 @@ internal class StartOptions(
         }
     }
 
+    /** Asks afresh for what was last loaded, whose choices the computer may have changed since. */
+    fun reload() {
+        val place = _state.value.place ?: return
+        load(place.project, place.worktree, again = true)
+    }
+
     fun close() {
         loading?.cancel()
     }
@@ -352,6 +358,8 @@ internal class NewWorkRun(
                 // Refused now, an agent asked for before may still have started.
                 val stillUnsure = !e.uncertain && e.step == StartStep.Agent && starter.memory.agentFixed
                 failed(if (stillUnsure) "${describe(e)} $EARLIER_MAY_HAVE_STARTED" else describe(e))
+                // Refused for what the sheet showed, such as a default set since it opened.
+                if (!e.uncertain && e.step == StartStep.Agent) options.reload()
             } catch (e: CancellationException) {
                 _progress.update { it.copy(busy = false, memory = starter.memory) }
                 throw e

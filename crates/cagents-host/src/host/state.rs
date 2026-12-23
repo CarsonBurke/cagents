@@ -516,7 +516,12 @@ pub(super) struct StartupCustody {
 #[derive(Debug, Clone)]
 pub(super) struct HeldAgent {
     pub agent: Option<crate::model::AgentId>,
+    /// What its pane was called when the console failed.
+    pub title: Option<String>,
     pub reason: String,
+    /// The helper that owns its provider. While it runs, the agent keeps its
+    /// place under the chat limit.
+    pub helper: crate::daemon::holder_registry::Process,
     /// Every descriptor the helper authenticated for its conversation.
     pub sources: Vec<crate::chat::Session>,
     /// The runs its helper says it owns, or `None` when it could not be asked.
@@ -527,7 +532,9 @@ impl HeldAgent {
     /// Takes the newer failure, keeping what an earlier one established.
     fn supersede(&mut self, newer: Self) {
         self.reason = newer.reason;
+        self.helper = newer.helper;
         self.agent = newer.agent.or(self.agent);
+        self.title = newer.title.or(self.title.take());
         for source in newer.sources {
             if !self.sources.contains(&source) {
                 self.sources.push(source);
@@ -2917,21 +2924,27 @@ impl HostState {
     }
 
     pub(crate) fn list(&self, client_id: ClientId) -> Vec<TerminalDescriptor> {
-        self.list_descriptors(|id| self.descriptor(client_id, id))
-    }
-
-    pub(crate) fn list_with_lineage(&self, client_id: ClientId) -> Vec<TerminalDescriptor> {
-        self.list_descriptors(|id| self.descriptor_with_lineage(client_id, id))
-    }
-
-    fn list_descriptors(
-        &self,
-        project: impl Fn(TerminalId) -> Result<TerminalDescriptor, ProtocolError>,
-    ) -> Vec<TerminalDescriptor> {
         self.terminals
             .keys()
-            .filter_map(|&terminal_id| project(terminal_id).ok())
+            .filter_map(|&id| self.descriptor(client_id, id).ok())
             .collect()
+    }
+
+    /// The terminals a client is shown, with what each descends from. The
+    /// daemon's records of a recovery name these, as the updater compares them
+    /// with the list it reads as a client.
+    pub(crate) fn list_with_lineage(&self, client_id: ClientId) -> Vec<TerminalDescriptor> {
+        self.listed_terminals()
+            .filter_map(|id| self.descriptor_with_lineage(client_id, id).ok())
+            .collect()
+    }
+
+    /// Every terminal but what is left of a held agent's console.
+    pub(super) fn listed_terminals(&self) -> impl Iterator<Item = TerminalId> {
+        self.terminals
+            .keys()
+            .copied()
+            .filter(|&id| self.awaiting_console(id).is_none())
     }
 
     /// Every terminal or conversation identity this daemon holds, is starting,
@@ -4338,6 +4351,8 @@ impl HostState {
         self.startup_custody.hold_agent(id, held);
         // Its console leaves the list until it reconnects.
         self.inventory_changed();
+        // Windows are told of it with what other chats left unfinished.
+        self.watchers_state.notifications_changed();
         self.held_by_itself();
     }
 
@@ -4352,10 +4367,10 @@ impl HostState {
             // removal would forget what it was doing.
             if !self.chats.contains_key(&id)
                 && let Some(unfinished) = self.services.unfinished()
-                && unfinished.removed(id)
             {
-                self.watchers_state.notifications_changed();
+                let _ = unfinished.removed(id);
             }
+            self.watchers_state.notifications_changed();
             // What was sent to it meanwhile is still queued.
             if let Some(courier) = self.services.mailbox() {
                 courier.wake();
@@ -4380,7 +4395,13 @@ impl HostState {
     }
 
     pub(in crate::host) fn pause_update_terminals(&mut self, ids: &[TerminalId]) {
-        self.paused_update_terminals.extend(ids.iter().copied());
+        // A held agent still runs, and Retry starts it another console.
+        let paused: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|&id| self.held_agent(id).is_none())
+            .collect();
+        self.paused_update_terminals.extend(paused);
     }
 
     /// A retained failure outranks custody still awaiting its outcome: it is

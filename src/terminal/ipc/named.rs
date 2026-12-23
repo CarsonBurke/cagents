@@ -1464,6 +1464,7 @@ mod tests {
                 session,
                 provider: crate::agent::Provider::Claude,
                 conversation: Some("conversation".into()),
+                title: None,
                 fact: Fact {
                     kind: CUT_OFF.into(),
                     words: "cut off".into(),

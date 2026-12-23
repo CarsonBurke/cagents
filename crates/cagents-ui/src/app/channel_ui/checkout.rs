@@ -324,9 +324,7 @@ impl Cagents {
             && self
                 .sidebar_model
                 .project(project_id)
-                .is_some_and(|project| {
-                    project.kind == ProjectKind::Git && project.device_primary.is_none()
-                })
+                .is_some_and(|project| project.awaits_device_checkouts())
     }
 
     /// Resolves a legacy strip whose worktree row disappeared before startup.

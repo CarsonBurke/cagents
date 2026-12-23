@@ -204,6 +204,29 @@ def say(text, *, error=False):
     print('{"_end":true}')
 
 
+def unanswered(history):
+    """What the agent was told since it last replied. A turn cut off by a usage limit leaves
+    its message open, and the one it goes on with elsewhere says only to carry on."""
+    told = []
+    for line in Path(history).read_text().splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:  # Cut short as its writer was killed.
+            continue
+        if record.get("isApiErrorMessage"):  # The provider's own words, not a reply.
+            continue
+        message = record.get("message") or {}
+        content = message.get("content") or []
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        text = "\n".join(block["text"] for block in content if block.get("type") == "text")
+        if text and message.get("role") == "assistant":
+            told = []
+        elif text:
+            told.append(text)
+    return "\n".join(told)
+
+
 def work(history, turn, step):
     config = require_fixture_home("CLAUDE_CONFIG_DIR")
     root = next(parent for parent in config.parents if (parent / "ledger.jsonl").exists())
@@ -277,7 +300,8 @@ def work(history, turn, step):
 
     # Told what is wrong with it, an agent mends it once.
     mended = f"Mend {thing}"
-    asked_to_mend = re.search(r"conflict|check|asked for changes", prompt)
+    asked_to_mend = re.search(r"conflicts? with|\bchecks? .*failed|asked for changes",
+                              f"{unanswered(history)}\n{prompt}")
     subjects = git(checkout, "log", "--format=%s", "origin/main..HEAD").splitlines()
     pull_request = next((row for row in seeds(root) if row["headRefName"] == thing), None)
     if pull_request and asked_to_mend and mended not in subjects:
@@ -311,8 +335,10 @@ def work(history, turn, step):
         if opened.returncode:
             fail(opened.stderr)
         note(root, event="pull_request", thing=thing, session=session)
+        # Its files are there to read, or the forge has no reviews of it either.
         change_pull_request(root, thing, statusCheckRollup=check("SUCCESS"),
-                            mergeable="MERGEABLE", mergeStateStatus="CLEAN", reviewDecision="")
+                            mergeable="MERGEABLE", mergeStateStatus="CLEAN", reviewDecision="",
+                            fixtureReviewFiles=[])
         tool(step, f"cd .worktrees/{thing} && gh pr create --base main --head {thing} "
              f"--title '{title}' --body '{title}.'", opened.stdout.strip())
         return
@@ -355,10 +381,13 @@ class Day:
                 "GIT_CONFIG_NOSYSTEM": "1", "CAGENTS_DEVELOPMENT_INSTANCE": "factory-day"}
 
     def cagents(self, *arguments, check=True):
-        # Every command sees the boot this day says it is, as its daemon does.
-        done = subprocess.run(["bwrap", "--dev-bind", "/", "/", "--ro-bind", self.root / "boot_id",
-                               "/proc/sys/kernel/random/boot_id",
-                               self.binaries / "cagents", *arguments], text=True,
+        # After the reboot, every command sees the new boot, as its daemon does. Not before
+        # it: bwrap gives each command a user namespace of its own, from which agents that
+        # outlive their daemon can't tell that the next one holds its lock.
+        rebooted = self.root / "boot_id"
+        boot = ["bwrap", "--dev-bind", "/", "/", "--ro-bind", rebooted,
+                "/proc/sys/kernel/random/boot_id"] if rebooted.exists() else []
+        done = subprocess.run([*boot, self.binaries / "cagents", *arguments], text=True,
                               capture_output=True, env=self.environment(), cwd=self.project,
                               timeout=120)
         with open(self.root / "commands.log", "a") as log:
@@ -404,7 +433,6 @@ class Day:
             (self.root / name).mkdir(parents=True, exist_ok=True)
         (self.root / "run").chmod(0o700)
         (self.root / "ledger.jsonl").touch()
-        self.boot()
         for source, target in (("chat-composer-claude.sh", "claude"), ("fixture-gh.sh", "gh")):
             shutil.copy(fixtures / source, self.root / "bin" / target)
             (self.root / "bin" / target).chmod(0o755)
@@ -414,6 +442,9 @@ class Day:
         curl.write_text('#!/bin/sh\necho "curl: (7) the fixture has no network access" >&2\nexit 7\n')
         curl.chmod(0o755)
         (self.home / ".config/fixture-forge").touch()
+        # Main fails lint by itself, so main-red's failing check isn't its own.
+        (self.home / ".config/fixture-forge-base-checks.json").write_text(
+            json.dumps(check("SUCCESS") + check("FAILURE", "lint")))
         for name, email in ((".claude", "first"), (".claude-second", "second")):
             config = self.home / name
             config.mkdir(mode=0o700)
@@ -439,9 +470,6 @@ class Day:
         git(self.project, "config", "remote.origin-push.url", f"file://{bare}")
         git(self.project, "push", "-q", "origin", "main")
         self.fetch()
-
-    def boot(self):
-        (self.root / "boot_id").write_text(f"{uuid.uuid4()}\n")
 
     def everything(self):
         """Every process this day started, known by its private runtime directory."""
@@ -611,7 +639,7 @@ class Day:
                 os.kill(process, signal.SIGKILL)
             self.wait("everything ends", lambda: not list(self.everything()), 30)
             if self.options.restart == "reboot":
-                self.boot()
+                (self.root / "boot_id").write_text(f"{uuid.uuid4()}\n")
                 # The runtime directory is a tmpfs, which a boot begins empty.
                 shutil.rmtree(self.root / "run")
                 (self.root / "run").mkdir(mode=0o700)
@@ -815,6 +843,8 @@ def main():
     parser.add_argument("--root")
     parser.add_argument("--keep", action="store_true")
     options = parser.parse_args()
+    # Told to end, as by timeout(1), it still ends what it started.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     day = Day(options)
     print(f"factory-day: {day.root}", file=sys.stderr)
     day.build()
@@ -829,6 +859,8 @@ def main():
         day.morning()
         print(json.dumps(day.report(), indent=1))
     finally:
+        # A second one, as timeout(1) can send, doesn't cut the cleanup short.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         day.stop()
         if not options.keep:
             shutil.rmtree(day.root)

@@ -157,6 +157,11 @@ pub(super) fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:chat_draft_deliveries"),
         &ordered_map_json(&state.chat_draft_deliveries)?,
     )?;
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:chat_drafts_sending"),
+        &ordered_map_json(&state.chat_drafts_sending)?,
+    )?;
     // Only an open chat can come back to show what its provider held.
     let open_chats = open_chat_sessions(&state.cards);
     let models = state
@@ -224,6 +229,11 @@ pub(super) fn save_workspace_transaction(
         .map(|(id, draft)| (*id, draft.clone()))
         .collect::<HashMap<_, _>>();
     crate::model::KeptChatDraft::retain_recent(&mut kept_drafts, timestamp);
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:kept_chat_unconfirmed"),
+        &ordered_map_json(&StoredKeptUnconfirmed::for_save(&kept_drafts))?,
+    )?;
     let kept_drafts: HashMap<_, _> = kept_drafts
         .into_iter()
         .map(|(card, draft)| (card, StoredKeptChatDraft::for_save(draft)))
@@ -233,6 +243,15 @@ pub(super) fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:kept_chat_drafts"),
         &ordered_map_json(&kept_drafts)?,
     )?;
+    let unsent_text = unsent_text_key(&workspace_id);
+    // What a newer build wrote stays for it until there is other text to keep.
+    let unread = state.unsent_text.is_empty()
+        && metadata(transaction, &unsent_text)?.is_some_and(|value| {
+            from_json::<crate::model::UnsentText>("workspace unsent text", &value).is_err()
+        });
+    if !unread {
+        set_metadata(transaction, &unsent_text, &to_json(&state.unsent_text)?)?;
+    }
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:stopping_chats"),

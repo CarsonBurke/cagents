@@ -45,7 +45,10 @@ use crate::{
     chat::{
         Session,
         runtime::Rejection,
-        unfinished::{CRASHED, CUT_OFF, Chat, FAILED, Fact, Reply, Request, Seen, still_running},
+        unfinished::{
+            CONSOLE_DISCONNECTED, CRASHED, CUT_OFF, Chat, FAILED, Fact, Reply, Request, Seen,
+            still_running,
+        },
     },
     model::TerminalId,
 };
@@ -811,9 +814,10 @@ impl Handle {
             && self.change_chat(id, |record| record.ended(id, asked, at_exit, now()))
     }
 
-    /// Every chat that left something unfinished, hosted or not, newest
-    /// first. A chat another agent started is left out while that agent is
-    /// at work: what becomes of it is still that agent's to say.
+    /// Every agent whose console is disconnected, then every other chat that
+    /// left something unfinished, hosted or not, newest first. A chat another
+    /// agent started is left out while that agent is at work: what becomes of
+    /// it is still that agent's to say.
     pub(super) fn chats(&self, host: &SharedHost) -> Vec<Chat> {
         let mut chats: Vec<Chat> = self
             .lock()
@@ -825,6 +829,7 @@ impl Handle {
                     session,
                     provider: entry.provider,
                     conversation: entry.conversation.clone(),
+                    title: None,
                     fact: entry.fact()?,
                 })
             })
@@ -838,7 +843,13 @@ impl Handle {
                 .get(&chat.session)
                 .is_none_or(|sessions| !sessions.iter().any(|&id| inner.record.at_work(id)))
         });
-        chats
+        drop(inner);
+        // That an agent can't be reached matters more than how its last turn
+        // ended.
+        let mut all = disconnected(host);
+        chats.retain(|chat| all.iter().all(|held| held.session != chat.session));
+        all.append(&mut chats);
+        all
     }
 
     pub(super) fn serve(&self, host: &SharedHost, request: Request) -> Reply {
@@ -872,6 +883,33 @@ impl Handle {
                 .collect(),
         }
     }
+}
+
+/// The agents that still run but whose consoles could not reconnect. Nobody
+/// can settle that: it ends once the console reconnects or the agent closes.
+fn disconnected(host: &SharedHost) -> Vec<Chat> {
+    let state = host.lock().unwrap_or_else(PoisonError::into_inner);
+    state
+        .held_agents()
+        .filter(|(id, held)| state.awaiting_console(*id).is_some() && held.helper.is_current())
+        .filter_map(|(session, held)| {
+            let source = held.sources.last()?;
+            Some(Chat {
+                session,
+                provider: source.launch.provider,
+                conversation: source.launch.session_id.clone(),
+                title: held.title.clone(),
+                fact: Fact {
+                    kind: CONSOLE_DISCONNECTED.into(),
+                    words: "console disconnected".into(),
+                    unfinished: false,
+                    at_ms: None,
+                    detail: Some(held.reason.clone()),
+                    pull_request: None,
+                },
+            })
+        })
+        .collect()
 }
 
 /// The sessions of the conversation that started each of `chats`, for those

@@ -24,6 +24,9 @@ use super::ipc::{PROTOCOL_VERSION, client_session::connect_until, daemon_socket_
 
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_READY_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// How long a listener that closes connections unanswered is looked at again.
+/// A killed daemon's descriptors close within moments of each other.
+const DAEMON_LEAVING_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Why the daemon couldn't be started or reached. Apps show this text to the
 /// person, so a variant they can meet leads with what happened and what to do,
@@ -222,7 +225,7 @@ fn ensure_daemon_ready_at(
     socket: &Path,
     application: crate::notifications::Application,
 ) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
-    match connect_existing_daemon(socket, Instant::now()) {
+    match connect_remaining_daemon(socket) {
         Ok(Some(client)) => return Ok(client),
         Ok(None) => {}
         Err(error) => {
@@ -293,6 +296,27 @@ fn refuse_state_served_elsewhere(socket: &Path) -> Result<(), HostedTerminalStar
         Err(error) => {
             tracing::warn!(target: "cagents::terminal::hosted",%error, "could not read which daemon serves this instance's data");
             Ok(())
+        }
+    }
+}
+
+/// [`connect_existing_daemon`], unless that daemon is just ending. Its socket
+/// can still take a connection, which then closes unanswered. That daemon is
+/// not there to join, so the caller may start the next one.
+fn connect_remaining_daemon(
+    socket: &Path,
+) -> Result<Option<crate::control::ControlClient>, HostedTerminalStartError> {
+    let mut leaving_since = None;
+    loop {
+        match connect_existing_daemon(socket, Instant::now()) {
+            Err(HostedTerminalStartError::HostProtocol(error))
+                if error.is_connection_closed()
+                    && leaving_since.get_or_insert_with(Instant::now).elapsed()
+                        < DAEMON_LEAVING_TIMEOUT =>
+            {
+                thread::sleep(DAEMON_READY_POLL_INTERVAL);
+            }
+            result => return result,
         }
     }
 }

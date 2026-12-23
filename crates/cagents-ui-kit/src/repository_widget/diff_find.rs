@@ -8,9 +8,10 @@ use super::*;
 use crate::editor_search::{FindOptions, find_in_lines};
 use crate::text_selection::Marks;
 use crate::text_selection::document::{At, Document as _, Selection, Side};
+use std::sync::OnceLock;
 
-/// The text searched at once, on the update thread. More than this, or an
-/// expression, is searched on a worker.
+/// The text read and searched at once, on the update thread. More than this,
+/// or an expression, is left to a worker.
 const IMMEDIATE_BYTES: usize = 64 * 1024;
 
 /// A comparison's lines, and where the split layout draws each.
@@ -170,9 +171,12 @@ impl Drop for Job {
 
 #[derive(Default)]
 pub(super) struct DiffFind {
-    corpus: Option<(Texts, Arc<Corpus>)>,
+    /// The comparison searched, whose lines its first search reads.
+    corpus: Option<(Texts, Arc<OnceLock<Corpus>>)>,
     /// The query `matches` answers, or `error` does.
     query: Option<Query>,
+    /// The comparison changed since `query` was answered.
+    stale: bool,
     matches: Arc<DiffMatches>,
     error: Option<String>,
     current: usize,
@@ -287,7 +291,7 @@ impl RepositoryRuntime {
             self.diff_find.active = None;
             return Task::none();
         }
-        let Some(model) = self.diff_model() else {
+        let Some(model) = self.shared_diff_model().map(Arc::clone) else {
             return Task::none();
         };
         let query = Query {
@@ -298,15 +302,18 @@ impl RepositoryRuntime {
             .diff_find
             .corpus
             .as_ref()
-            .is_none_or(|(texts, _)| !texts.are_of(model));
+            .is_none_or(|(texts, _)| !texts.are_of(&model));
         if rebuilt {
-            let corpus = (Texts::of(model), Arc::new(Corpus::new(model)));
             let find = &mut self.diff_find;
-            find.corpus = Some(corpus);
+            find.corpus = Some((Texts::of(&model), Arc::default()));
+            // Another comparison has other rows, so the next search starts at
+            // what is on screen.
+            find.origin = None;
             find.active = None;
+            find.stale = true;
             // The rows it names are gone.
             find.matches = Arc::default();
-        } else if self.diff_find.query.as_ref() == Some(&query) {
+        } else if !self.diff_find.stale && self.diff_find.query.as_ref() == Some(&query) {
             self.diff_find.active = None;
             if std::mem::take(&mut self.diff_find.stepped) {
                 return self.show_diff_match();
@@ -323,8 +330,16 @@ impl RepositoryRuntime {
             .as_ref()
             .expect("the comparison was just read")
             .1;
-        if query.text.is_empty() || (!query.options.regex && corpus.text.len() <= IMMEDIATE_BYTES) {
-            let result = corpus.search(&query.text, query.options, || false);
+        if query.text.is_empty() {
+            find.active = None;
+            return self.take_diff_matches(query, Ok(Arc::default()));
+        }
+        if !query.options.regex && model.before.len() + model.after.len() <= IMMEDIATE_BYTES {
+            let result = corpus.get_or_init(|| Corpus::new(&model)).search(
+                &query.text,
+                query.options,
+                || false,
+            );
             find.active = None;
             return self
                 .take_diff_matches(query, result.map(Option::unwrap_or_default).map(Arc::new));
@@ -339,7 +354,11 @@ impl RepositoryRuntime {
         });
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                corpus.search(&query.text, query.options, || cancellation.is_cancelled())
+                corpus.get_or_init(|| Corpus::new(&model)).search(
+                    &query.text,
+                    query.options,
+                    || cancellation.is_cancelled(),
+                )
             })
             .await
             .map_err(|error| format!("Find worker failed: {error}"))
@@ -389,6 +408,7 @@ impl RepositoryRuntime {
         }
         let find = &mut self.diff_find;
         find.query = Some(query);
+        find.stale = false;
         (find.matches, find.error) = match result {
             Ok(matches) => (matches, None),
             Err(error) => (Arc::default(), Some(error)),

@@ -668,3 +668,48 @@ fn a_stop_outlives_the_daemon_until_the_chat_goes_on() {
     let (handle, _writer) = Handle::at(&path).unwrap();
     assert!(!halted(&handle, chat.id));
 }
+
+/// An agent whose console is disconnected is told of once, by that, until it
+/// reconnects; marking it as done changes nothing. One whose helper is gone
+/// has nothing to reconnect to.
+#[test]
+fn an_agent_without_its_console_is_told_of_until_it_reconnects() {
+    use crate::daemon::holder_registry::Process;
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, _writer) = Handle::at(&directory.path().join("chats.sqlite3")).unwrap();
+    let (failed, gone) = (session(Some("failed")), session(None));
+    let _ = handle.observe(&failed, Some(true), None);
+    assert!(handle.failed(&failed));
+    let _ = handle.observe(&failed, Some(false), None);
+    let host = crate::host::service::test_host();
+    let running = Process::read(std::process::id() as i32).unwrap();
+    let ended = Process {
+        pid: i32::MAX - 1,
+        start: 1,
+    };
+    for (source, helper) in [(&failed, running), (&gone, ended)] {
+        host.lock().unwrap().hold_agent(
+            source.id,
+            crate::host::state::HeldAgent {
+                agent: None,
+                title: Some("Fix sign-in".into()),
+                reason: "the console did not start".into(),
+                helper,
+                sources: vec![source.clone()],
+                runs: None,
+            },
+        );
+    }
+    let told = handle.serve(&host, Request::Settle(vec![failed.id])).chats;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].session, failed.id);
+    assert_eq!(told[0].conversation.as_deref(), Some("failed"));
+    assert_eq!(told[0].title.as_deref(), Some("Fix sign-in"));
+    assert_eq!(told[0].fact.kind, CONSOLE_DISCONNECTED);
+    assert_eq!(
+        told[0].fact.detail.as_deref(),
+        Some("the console did not start")
+    );
+    host.lock().unwrap().settle_native_adoption(failed.id);
+    assert!(handle.chats(&host).is_empty());
+}

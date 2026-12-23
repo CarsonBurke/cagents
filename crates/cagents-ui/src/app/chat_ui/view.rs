@@ -3481,7 +3481,7 @@ struct Offer<'a> {
 /// What a provider is called where its models are listed.
 pub(super) fn family_label(provider: Provider) -> &'static str {
     match provider {
-        Provider::Codex => "ChatGPT",
+        Provider::Codex => "Codex",
         Provider::Claude => "Claude",
         Provider::Omp => "Other models",
         Provider::Antigravity => "Antigravity",

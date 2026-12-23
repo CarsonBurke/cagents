@@ -875,6 +875,7 @@ pub(super) fn commit_completed_queue(
                     == identity
             })
     });
+    let execution = resident.as_ref().map(|(instance, _)| *instance);
     if let Some((instance, handle)) = resident {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.chats.get(&source.id).is_some_and(|record| {
@@ -889,7 +890,7 @@ pub(super) fn commit_completed_queue(
     }
     // A predecessor's acknowledgement is still idempotent after its exact
     // receipt has already been unlinked. It can never mark a resident owner.
-    archive.commit(source, identity)
+    archive.commit(source, execution, identity)
 }
 
 pub(super) fn completed_queue_page(
