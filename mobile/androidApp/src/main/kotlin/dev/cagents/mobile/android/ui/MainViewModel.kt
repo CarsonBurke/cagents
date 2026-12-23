@@ -504,6 +504,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         controller.readConversation(session, checkpoint)
     fun rewatch(session: String) = controller.rewatch(session)
 
+    /** What is being sent to each conversation, outliving its screens. */
+    internal val outgoing = OutgoingMessages()
+
     /** Sends a message; [done] says whether the computer took it. */
     fun send(session: String, text: String, mode: SendMode, images: List<ImageAttachment>, done: (Boolean) -> Unit) =
         act(onSuccess = { done(true) }, onFailure = { done(false) }, explain = ::explainUnsent) { controller.send(session, text, mode, images) }

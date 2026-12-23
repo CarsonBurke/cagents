@@ -14,13 +14,13 @@ import androidx.lifecycle.viewModelScope
 import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftFile
 import dev.cagents.mobile.android.data.DraftKeeper
+import dev.cagents.mobile.android.data.FileNotKept
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.MAX_STAGED_BYTES
 import dev.cagents.mobile.protocol.MAX_UPLOAD_FILES
 import dev.cagents.mobile.protocol.MAX_UPLOAD_FILE_BYTES
 import dev.cagents.mobile.protocol.SendMode
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -43,13 +43,12 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     /** The files going with it, in the order they were added. */
     var files by mutableStateOf<List<DraftFile>>(emptyList())
         private set
-    var sending by mutableStateOf(false)
-        private set
+
+    /** Whether a message is on its way, from here or from a screen of this conversation gone since. */
+    val sending: Boolean get() = vm.outgoing.sending(session)
 
     /** How much of the message's files the computer has, from 0 to 1, while they go ahead of the message. */
-    var filesSent by mutableStateOf<Float?>(null)
-        private set
-    private var sendingFiles: Job? = null
+    val filesSent: Float? get() = vm.outgoing.filesSent(session)
 
     private val draft: Draft get() = Draft(text, images, files = files)
 
@@ -60,8 +59,11 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     /** For the computer it was opened on, even if the phone is set up for another meanwhile. */
     private val keeper = DraftKeeper(vm.drafts, vm.settings.value.computer, session, viewModelScope)
 
+    private val delivered: (Draft) -> Unit = { takeOff(it) }
+
     init {
         vm.openConversation(session)
+        vm.outgoing.opened(session, delivered)
         // Sent from a screen of this conversation gone since: no longer a draft here either.
         viewModelScope.launch {
             keeper.deliveries.collect { sent -> if (draft == sent) cleared() }
@@ -203,6 +205,8 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
             null
         } catch (e: CancellationException) {
             throw e
+        } catch (_: FileNotKept) {
+            "$name couldn’t be kept on this phone, which may be full. Free some space and try again."
         } catch (_: Exception) {
             "$name couldn’t be read. Try choosing it again."
         }
@@ -225,33 +229,32 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
      */
     fun send(mode: SendMode, done: (Boolean) -> Unit) {
         val draft = this.draft
-        sending = true
+        if (!vm.outgoing.begin(session, draft)) return done(false)
         val sent = { delivered: Boolean ->
-            sending = false
-            filesSent = null
-            sendingFiles = null
-            if (delivered) {
-                // Also once this screen has gone: the draft kept as it went is forgotten.
-                keeper.delivered(draft)
-                if (this.text == draft.text) input = TextFieldValue()
-                // Photos added while it was sending stay for the next message.
-                images = images.filterNot { image -> draft.images.any { it === image } }
-                files = files - draft.files.toSet()
-                // Now, so neither an earlier pause's write nor one due lingers as the draft.
-                keep()
-            }
+            // Also once this screen has gone: the draft kept as it went is forgotten.
+            if (delivered) keeper.delivered(draft)
+            vm.outgoing.ended(session, delivered)
             done(delivered)
         }
         if (draft.files.isEmpty()) {
             vm.send(session, draft.text.trim(), mode, draft.images, sent)
         } else {
-            sendingFiles = vm.sendFiles(session, draft.text.trim(), mode, draft.images, draft.files, { filesSent = it }, sent)
+            val progress = { filesSent: Float? -> vm.outgoing.progress(session, filesSent) }
+            vm.outgoing.stoppedBy(session, vm.sendFiles(session, draft.text.trim(), mode, draft.images, draft.files, progress, sent))
         }
     }
 
     /** Stops sending while the files are still on their way, before the message goes; the draft stays. */
-    fun cancelSending() {
-        if (filesSent != null) sendingFiles?.cancel()
+    fun cancelSending() = vm.outgoing.cancel(session)
+
+    /** Takes [sent], which the computer has, off the draft. What was written or added since stays for the next message. */
+    private fun takeOff(sent: Draft) {
+        if (text == sent.text) input = TextFieldValue()
+        // Each once: the same photo may have been added again since.
+        images = sent.images.fold(images) { left, image -> left - image }
+        files = files - sent.files.toSet()
+        // Now, so neither an earlier pause's write nor one due lingers as the draft.
+        keep()
     }
 
     private fun cleared() {
@@ -266,6 +269,7 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
 
     override fun onCleared() {
         keep()
+        vm.outgoing.closed(session, delivered)
         vm.closeConversation(session)
     }
 }

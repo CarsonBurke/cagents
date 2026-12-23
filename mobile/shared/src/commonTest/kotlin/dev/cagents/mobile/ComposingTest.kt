@@ -2,6 +2,7 @@ package dev.cagents.mobile
 
 import dev.cagents.mobile.client.busyModes
 import dev.cagents.mobile.client.reasoningFor
+import dev.cagents.mobile.client.runsCommand
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendLabel
 import dev.cagents.mobile.client.sendModeDetail
@@ -17,6 +18,7 @@ import dev.cagents.mobile.protocol.Skill
 import dev.cagents.mobile.protocol.SlashCommand
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -68,6 +70,18 @@ class ComposingTest {
         val offered = suggestions("/", catalog, everything, commands = true, busy = true)
         assertEquals(listOf("release", "review"), offered.map { it.name })
         assertTrue(offered.all { it.skill })
+    }
+
+    @Test
+    fun aCommandIsToldFromAMessageAsTheComputerDoes() {
+        for (command in listOf("/review", " /Review the parser", "/release-notes\nshort", "/compact")) {
+            assertTrue(runsCommand(command, catalog, everything, commands = true), command)
+        }
+        for (message in listOf("review", "//review", "/ review", "/", "/release", "/reviews", "/tmp/build.log", "")) {
+            assertFalse(runsCommand(message, catalog, everything, commands = true), message)
+        }
+        assertFalse(runsCommand("/compact", catalog, Controls(), commands = true))
+        assertFalse(runsCommand("/review", catalog, everything, commands = false))
     }
 
     @Test

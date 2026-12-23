@@ -3,6 +3,7 @@ package dev.cagents.mobile.android
 import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftStore
 import dev.cagents.mobile.android.data.Drafts
+import dev.cagents.mobile.android.data.FileNotKept
 import dev.cagents.mobile.protocol.ImageAttachment
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -10,6 +11,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.nio.file.Files
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -74,6 +76,16 @@ class DraftStoreTest {
 
     private fun DraftStore.takes(name: String, content: String, limit: Long = 1000) =
         take(name, limit, content.byteInputStream())
+
+    @Test
+    fun aPhoneThatCantKeepAFileIsToldFromAFileThatCantBeRead() {
+        val unwritable = DraftStore(File(dir, "taken").apply { writeText("not a folder") })
+        assertFailsWith<FileNotKept> { unwritable.takes("build.log", "warning: unused") }
+        val unreadable = object : InputStream() {
+            override fun read(): Int = throw IOException("gone")
+        }
+        assertEquals("gone", assertFailsWith<IOException> { store().take("build.log", 1000, unreadable) }.message)
+    }
 
     @Test
     fun aPickedFileIsReadInPartsUntilNoDraftNamesIt() {

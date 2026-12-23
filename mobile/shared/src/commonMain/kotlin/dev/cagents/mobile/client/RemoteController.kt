@@ -60,6 +60,7 @@ import kotlinx.atomicfu.locks.synchronized
 import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
@@ -186,6 +187,8 @@ data class ControllerConfig(
     val backoffMax: Duration = 30.seconds,
     /** How long we keep an existing connection if the network stays available in the background. */
     val backgroundGrace: Duration = 30.seconds,
+    /** How much longer we keep it for a message whose files are still on their way. */
+    val uploadGrace: Duration = 10.minutes,
     /** A connection that lasted this long starts the backoff over when it drops. */
     val stableAfter: Duration = 10.seconds,
     /** How long after the computer couldn't list its work to ask again. */
@@ -387,8 +390,9 @@ class RemoteController(
      * Follows the app going to the background and back. In the background
      * overview watches stop at once, and open conversations stop once their
      * requests are answered. An existing connection can stay open for
-     * [ControllerConfig.backgroundGrace]. Coming back resumes the watches
-     * and, if [connect], starts or wakes the connection loop.
+     * [ControllerConfig.backgroundGrace], and longer while files go to the
+     * computer. Coming back resumes the watches and, if [connect], starts or
+     * wakes the connection loop.
      */
     fun setForeground(foreground: Boolean, connect: Boolean = true) {
         locked {
@@ -403,6 +407,7 @@ class RemoteController(
                 backgroundStop?.cancel()
                 backgroundStop = scope.launch {
                     delay(config.backgroundGrace)
+                    withTimeoutOrNull(config.uploadGrace) { uploading.first { it == 0 } }
                     val self = coroutineContext.job
                     // A newer lifecycle event may have already superseded this timer.
                     stopping.withLock {
@@ -550,6 +555,7 @@ class RemoteController(
         // Fresh each time: what an earlier try left on the computer is dropped there.
         val uploads = files.map { Uuid.random().toString() }
         holding(session) {
+            uploading.update { it + 1 }
             try {
                 try {
                     stageFiles(files, uploads, timeSource, { bridge.call(it) }, progress)
@@ -562,6 +568,8 @@ class RemoteController(
                 // Those the message took are no longer the computer's to drop.
                 scope.launch { runCatching { bridge.call(Call.DiscardFiles(uploads)) } }
                 throw e
+            } finally {
+                uploading.update { it - 1 }
             }
         }
     }
@@ -688,7 +696,10 @@ class RemoteController(
         return holding(call.session) { bridge.call(call) }
     }
 
-    /** Runs [block], keeping [session]'s conversation watched meanwhile, also in the background. */
+    /** How many messages with files are being sent. */
+    private val uploading = MutableStateFlow(0)
+
+    /** Runs [block], keeping [session]'s conversation watched meanwhile, also in the background or once closed. */
     private suspend fun <T> holding(session: String, block: suspend () -> T): T {
         locked { inFlight[session] = (inFlight[session] ?: 0) + 1 }
         try {
@@ -699,7 +710,7 @@ class RemoteController(
                 if (left == 0) inFlight -= session else inFlight[session] = left
                 left == 0
             }
-            if (last && !foreground.value) sync(session, SyncKind.Settle)
+            if (last && (!foreground.value || session !in _state.value.conversations)) sync(session, SyncKind.Settle)
         }
     }
 
@@ -950,9 +961,12 @@ class RemoteController(
                 }
             }
             // An ended conversation, whose updates stopped or can't be read, is
-            // let go unless asked for again; in the background, every one is
-            // once its requests are answered.
-            val wanted = held != null && looking && (force || held.ended == null)
+            // let go unless asked for again; in the background or closed, every
+            // one is once its requests are answered, which need its watch.
+            val wanted = when (held) {
+                null -> session in watched && locked { session in inFlight }
+                else -> looking && (force || held.ended == null)
+            }
             val call = when {
                 wanted && (force || session !in watched) -> {
                     watched += session

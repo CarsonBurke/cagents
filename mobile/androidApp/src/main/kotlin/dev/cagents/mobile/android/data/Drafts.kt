@@ -29,6 +29,9 @@ import kotlin.time.Duration.Companion.days
 @Serializable
 data class DraftFile(val id: String, val name: String, val size: Long, val sha256: String)
 
+/** The phone couldn't keep a picked file's copy, as when it is full. */
+class FileNotKept(cause: IOException?) : IOException("The phone couldn't keep a copy of the file", cause)
+
 /** What the person was writing to a conversation and hasn't sent: its words and the photos and files going with them. */
 data class Draft(
     val text: String = "",
@@ -150,6 +153,8 @@ class DraftStore(
      * Copies [input], a file called [name], for a draft to keep, without
      * holding it in memory. Null once it proves larger than [limit]; an empty
      * one has a size of 0 and leaves no copy. [active] throws to stop it.
+     * Throws [FileNotKept] when the copy can't be written, unlike a file that
+     * can't be read.
      */
     fun take(name: String, limit: Long, input: InputStream, active: () -> Unit = {}): DraftFile? {
         dir.mkdirs()
@@ -158,7 +163,7 @@ class DraftStore(
         try {
             val digest = MessageDigest.getInstance("SHA-256")
             var size = 0L
-            FileOutputStream(partial).use { out ->
+            keeping { FileOutputStream(partial) }.use { out ->
                 val buffer = ByteArray(64 * 1024)
                 while (true) {
                     active()
@@ -167,18 +172,25 @@ class DraftStore(
                     size += read
                     if (size > limit) return null
                     digest.update(buffer, 0, read)
-                    out.write(buffer, 0, read)
+                    keeping { out.write(buffer, 0, read) }
                 }
-                out.fd.sync()
+                keeping { out.fd.sync() }
             }
             if (size > 0) {
                 partial.setLastModified(now())
-                if (!partial.renameTo(copyOf(id))) throw IOException("Couldn't move the file into place")
+                if (!partial.renameTo(copyOf(id))) throw FileNotKept(null)
             }
             return DraftFile(id, name, size, hex(digest.digest()))
         } finally {
             partial.delete()
         }
+    }
+
+    /** Runs [write], a step of writing a copy. */
+    private inline fun <T> keeping(write: () -> T): T = try {
+        write()
+    } catch (e: IOException) {
+        throw FileNotKept(e)
     }
 
     /** The [count] bytes from [offset] of the copy of [file]; throws when they are no longer there. */

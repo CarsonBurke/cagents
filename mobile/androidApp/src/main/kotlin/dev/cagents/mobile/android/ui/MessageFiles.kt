@@ -65,7 +65,6 @@ internal fun rememberFilePicker(watch: ConversationWatch, photoLimit: Int, tell:
     return remember(watch) {
         {
             runCatching { picker.launch(arrayOf("*/*")) }.onFailure { tell("This phone has no app to choose files with.") }
-            Unit
         }
     }
 }

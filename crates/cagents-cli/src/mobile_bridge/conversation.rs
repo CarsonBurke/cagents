@@ -334,13 +334,20 @@ enum Pending {
     },
     Chat {
         id: u64,
-        _upload_slot: Option<Arc<()>>,
+        attached: Option<Attached>,
     },
     Detail {
         id: u64,
         read: details::Read,
         slot: Arc<()>,
     },
+}
+
+/// What a message sent with photos or files holds until it is answered.
+struct Attached {
+    /// Lets the next such message go.
+    _slot: Arc<()>,
+    files: files::Sent,
 }
 
 struct ReadCheckpoint {
@@ -522,8 +529,11 @@ impl Connection {
                     let staged = files.attachments();
                     match details::upload(&followed.snapshot, text, images, staged, mode) {
                         Ok(command) => {
-                            files.sent();
-                            self.command(&mut followed, id, command, Some(slot))
+                            let attached = Attached {
+                                _slot: slot,
+                                files: files.sent(),
+                            };
+                            self.command(&mut followed, id, command, Some(attached))
                         }
                         Err(error) => {
                             // Staged again before the phone hears, so it can
@@ -660,11 +670,14 @@ impl Connection {
         followed: &mut Followed,
         id: u64,
         command: chat::Command,
-        upload_slot: Option<Arc<()>>,
+        attached: Option<Attached>,
     ) -> Result<(), End> {
         let command = match admissible(&followed.snapshot, followed.provider, command) {
             Ok(command) => command,
             Err(error) => {
+                if let Some(attached) = attached {
+                    attached.files.refused();
+                }
                 self.outbox.error(Some(id), error);
                 return Ok(());
             }
@@ -674,13 +687,8 @@ impl Connection {
             command,
         }) {
             Ok(request_id) => {
-                self.pending.insert(
-                    request_id,
-                    Pending::Chat {
-                        id,
-                        _upload_slot: upload_slot,
-                    },
-                );
+                self.pending
+                    .insert(request_id, Pending::Chat { id, attached });
                 Ok(())
             }
             Err(error) => {
@@ -931,13 +939,8 @@ impl Connection {
                     if let Some(notice) = notice {
                         match self.request(ClientRequest::AcknowledgeNotification { id: notice }) {
                             Ok(request) => {
-                                self.pending.insert(
-                                    request,
-                                    Pending::Chat {
-                                        id,
-                                        _upload_slot: None,
-                                    },
-                                );
+                                self.pending
+                                    .insert(request, Pending::Chat { id, attached: None });
                             }
                             Err(error) => {
                                 self.outbox.error(Some(id), unavailable(&error));
@@ -954,9 +957,22 @@ impl Connection {
                     internal("The daemon answered a read unexpectedly."),
                 ),
             },
-            Some(Pending::Chat { id, _upload_slot }) => match envelope.message {
+            Some(Pending::Chat { id, attached }) => match envelope.message {
                 ServerMessage::Response { .. } => self.outbox.ok(id),
-                ServerMessage::Error(error) => self.outbox.error(Some(id), refused(&error)),
+                ServerMessage::Error(error) => {
+                    // Staged again before the phone hears, so it can drop
+                    // them. Any other failure leaves it open whether the
+                    // agent has the message, and with it the files.
+                    if let Some(attached) = attached
+                        && matches!(
+                            error.code,
+                            ProtocolErrorCode::NotAdmitted | ProtocolErrorCode::InvalidRequest
+                        )
+                    {
+                        attached.files.refused();
+                    }
+                    self.outbox.error(Some(id), refused(&error));
+                }
                 _ => self
                     .outbox
                     .error(Some(id), internal("The daemon answered unexpectedly.")),

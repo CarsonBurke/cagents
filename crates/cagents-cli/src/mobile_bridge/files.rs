@@ -43,8 +43,20 @@ const WAITING_PARTS: usize = 2;
 const INTERRUPTED: &str = "The file didn't arrive whole. Send it again.";
 
 /// The files staged on one connection and not sent.
-#[derive(Default)]
-pub struct Ledger(Mutex<Held>);
+pub struct Ledger {
+    held: Mutex<Held>,
+    /// Where the daemon keeps them, from which it removes the unsent.
+    store: Option<PathBuf>,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self {
+            held: Mutex::default(),
+            store: file_upload::store_directory(),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Held {
@@ -54,7 +66,7 @@ struct Held {
 }
 
 struct File {
-    /// Names the file's folder in the store.
+    /// Names its transfer to the store, which picks the file's folder itself.
     stored: Uuid,
     name: String,
     total: u64,
@@ -64,23 +76,23 @@ struct File {
     path: Option<PathBuf>,
 }
 
-impl File {
-    /// Removes it from the store, which removes a partial one itself.
-    fn remove(self) {
-        if let Some(path) = self.path
-            && let Err(error) = file_upload::remove(&path, self.stored)
+impl Ledger {
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Removes the file the store keeps at `path`. It removes a partial one
+    /// itself.
+    fn remove(&self, path: Option<&Path>) {
+        if let Some((store, path)) = self.store.as_deref().zip(path)
+            && let Err(error) = file_upload::remove(store, path)
         {
             eprintln!("cagents daemon bridge --mobile: could not remove an unsent file: {error}");
         }
     }
-}
 
-impl Ledger {
-    fn held(&self) -> MutexGuard<'_, Held> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Admits `part`, `bytes` long, and answers the folder its file goes in.
+    /// Admits `part`, `bytes` long, and answers what its file's transfer to
+    /// the store is called.
     fn admit(&self, upload: Uuid, part: &api::FilePart, bytes: u64) -> Result<Uuid, api::Error> {
         let mut held = self.held();
         if held.closed {
@@ -136,7 +148,6 @@ impl Ledger {
     fn advance(
         &self,
         upload: Uuid,
-        stored: Uuid,
         received: u64,
         path: Option<PathBuf>,
     ) -> Result<(), api::Error> {
@@ -147,9 +158,7 @@ impl Ledger {
             return Ok(());
         }
         drop(held);
-        if let Some(path) = path {
-            let _ = file_upload::remove(&path, stored);
-        }
+        self.remove(path.as_deref());
         Err(error(api::ErrorCode::Unavailable, INTERRUPTED))
     }
 
@@ -157,7 +166,7 @@ impl Ledger {
     fn discard(&self, upload: Uuid) {
         let file = self.held().files.remove(&upload);
         if let Some(file) = file {
-            file.remove();
+            self.remove(file.path.as_deref());
         }
     }
 
@@ -220,7 +229,9 @@ impl Ledger {
             held.closed = true;
             std::mem::take(&mut held.files)
         };
-        files.into_values().for_each(File::remove);
+        for file in files.values() {
+            self.remove(file.path.as_deref());
+        }
     }
 }
 
@@ -244,8 +255,28 @@ impl Taken {
     /// The daemon is being given the message. From here they are the
     /// conversation's, whatever comes of it: a message whose fate isn't known
     /// may name them.
-    pub fn sent(mut self) {
-        self.files.clear();
+    pub fn sent(mut self) -> Sent {
+        Sent {
+            ledger: self.ledger.clone(),
+            files: std::mem::take(&mut self.files),
+        }
+    }
+}
+
+/// Files given to the daemon with a message it hasn't answered.
+pub struct Sent {
+    ledger: Arc<Ledger>,
+    files: Vec<(Uuid, File)>,
+}
+
+impl Sent {
+    /// The conversation didn't take the message, so they are staged as
+    /// before it.
+    pub fn refused(self) {
+        drop(Taken {
+            ledger: self.ledger,
+            files: self.files,
+        });
     }
 }
 
@@ -257,7 +288,9 @@ impl Drop for Taken {
         let mut held = self.ledger.held();
         if held.closed {
             drop(held);
-            self.files.drain(..).for_each(|(_, file)| file.remove());
+            for (_, file) in self.files.drain(..) {
+                self.ledger.remove(file.path.as_deref());
+            }
         } else {
             held.files.extend(self.files.drain(..));
         }
@@ -439,12 +472,10 @@ fn store_admitted(
     };
     let path = attachment.map(|attachment| attachment.path);
     if held != received || path.is_some() != (received == part.total) {
-        if let Some(path) = path {
-            let _ = file_upload::remove(&path, stored);
-        }
+        ledger.remove(path.as_deref());
         return Err(error(api::ErrorCode::Internal, INTERRUPTED));
     }
-    ledger.advance(upload, stored, received, path)
+    ledger.advance(upload, received, path)
 }
 
 /// Why the store refused a part. It speaks of itself as the device, which to

@@ -1,6 +1,7 @@
 package dev.cagents.mobile
 
 import dev.cagents.mobile.client.ConnectionLost
+import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.ControllerConfig
 import dev.cagents.mobile.client.OutgoingFile
 import dev.cagents.mobile.client.RemoteController
@@ -11,7 +12,9 @@ import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.SendMode
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
@@ -27,6 +30,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
 
 private const val S = "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10"
 
@@ -105,6 +109,38 @@ class FileUploadTest {
         connection.expect("file.stage")
         sending.cancel()
         assertEquals("file.discard", connection.nextRequest().op)
+    }
+
+    /** The message at the end needs the watch: the computer refuses one to a conversation nobody follows. */
+    @Test
+    fun aConversationLeftWhileFilesGoIsWatchedUntilTheMessageIsAnswered() = runTest {
+        val controller = controller()
+        val connection = opened(controller, "conversation_details", "attach_files")
+        val sending = async { controller.sendFiles(S, "Look", SendMode.Send, emptyList(), listOf(file("a.txt", 3)), {}) }
+        val part = connection.expect("file.stage")
+        controller.close(S)
+        runCurrent()
+        connection.ok(part)
+        val message = connection.nextRequest()
+        assertEquals("conversation.send_files", message.op)
+        runCurrent()
+        assertTrue(connection.isQuiet())
+        connection.ok(message)
+        sending.await()
+        assertEquals("conversation.unwatch", connection.nextRequest().op)
+    }
+
+    @Test
+    fun puttingTheAppAwayWaitsForTheFilesOnTheirWayButNotForever() = runTest {
+        val controller = controller()
+        val connection = opened(controller, "conversation_details", "attach_files")
+        val sending = async { runCatching { controller.sendFiles(S, "Look", SendMode.Send, emptyList(), listOf(file("a.txt", 3)), {}) } }
+        connection.expect("file.stage")
+        controller.setForeground(false)
+        advanceTimeBy(5.minutes)
+        assertEquals(ConnectionState.Connected, controller.state.value.connection)
+        controller.state.first { it.connection == ConnectionState.Offline }
+        assertTrue(assertIs<ConnectionLost>(sending.await().exceptionOrNull()).unsent)
     }
 
     @Test

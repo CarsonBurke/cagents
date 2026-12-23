@@ -16,6 +16,14 @@ impl Store {
         }
     }
 
+    /// A connection's files, kept in this store.
+    fn ledger(&self) -> Ledger {
+        Ledger {
+            held: Mutex::default(),
+            store: Some(self.root.path().into()),
+        }
+    }
+
     fn receive(&mut self, operation: Operation) -> Reply {
         let Operation::StageFilePart(part) = operation else {
             panic!("a file is staged in parts");
@@ -24,7 +32,8 @@ impl Store {
         self.arriving.extend(part.bytes);
         let received = self.arriving.len() as u64;
         let attachment = (received == part.total).then(|| {
-            let folder = self.root.path().join(part.upload.simple().to_string());
+            // Not named after the transfer, which only the phone's bridge knows.
+            let folder = self.root.path().join(Uuid::new_v4().simple().to_string());
             std::fs::create_dir(&folder).unwrap();
             let path = folder.join("file");
             std::fs::write(&path, std::mem::take(&mut self.arriving)).unwrap();
@@ -69,7 +78,7 @@ fn refused(result: Result<(), api::Error>) -> String {
 #[test]
 fn a_file_goes_with_one_message() {
     let mut store = Store::new();
-    let ledger = Arc::new(Ledger::default());
+    let ledger = Arc::new(store.ledger());
     let upload = Uuid::new_v4();
     for (offset, bytes) in [(0, b"abc"), (3, b"def")] {
         // Half a file goes with none.
@@ -86,16 +95,31 @@ fn a_file_goes_with_one_message() {
     let [attachment] = taken.attachments().try_into().unwrap();
     assert_eq!(std::fs::read(&attachment.path).unwrap(), b"abcdef");
     assert!(ledger.take(&ids).is_err());
-    taken.sent();
+    drop(taken.sent());
     assert!(ledger.take(&ids).is_err());
     ledger.close();
     assert_eq!(store.files(), 1, "a sent file is the conversation's");
 }
 
+/// Until the daemon answers, a file may be the conversation's. Refused, it is
+/// the phone's to send again or drop.
+#[test]
+fn a_refused_message_leaves_its_files_to_be_dropped() {
+    let mut store = Store::new();
+    let ledger = Arc::new(store.ledger());
+    let upload = stage(&ledger, &mut store);
+    let sent = ledger.take(&[upload.to_string()]).unwrap().sent();
+    ledger.discard(upload);
+    assert_eq!(store.files(), 1);
+    sent.refused();
+    ledger.discard(upload);
+    assert_eq!(store.files(), 0);
+}
+
 #[test]
 fn naming_a_file_twice_or_one_unknown_takes_none() {
     let mut store = Store::new();
-    let ledger = Arc::new(Ledger::default());
+    let ledger = Arc::new(store.ledger());
     let known = stage(&ledger, &mut store).to_string();
     assert!(ledger.take(&[known.clone(), known.clone()]).is_err());
     assert!(
@@ -110,7 +134,7 @@ fn naming_a_file_twice_or_one_unknown_takes_none() {
 #[test]
 fn what_no_message_took_goes_with_the_connection() {
     let mut store = Store::new();
-    let ledger = Arc::new(Ledger::default());
+    let ledger = Arc::new(store.ledger());
     let dropped = stage(&ledger, &mut store);
     let taken = stage(&ledger, &mut store).to_string();
     stage(&ledger, &mut store);
@@ -132,7 +156,7 @@ fn what_no_message_took_goes_with_the_connection() {
 #[test]
 fn a_file_dropped_while_its_last_part_is_stored_is_removed() {
     let mut store = Store::new();
-    let ledger = Ledger::default();
+    let ledger = store.ledger();
     let upload = Uuid::new_v4();
     let stored = store_part(part(upload, 3, 0, b"abc"), &ledger, |operation| {
         let reply = store.receive(operation);
@@ -146,7 +170,7 @@ fn a_file_dropped_while_its_last_part_is_stored_is_removed() {
 #[test]
 fn a_part_out_of_place_ends_its_file() {
     let mut store = Store::new();
-    let ledger = Ledger::default();
+    let ledger = store.ledger();
     let upload = Uuid::new_v4();
     let mut send = |part| store_part(part, &ledger, |operation| Ok(store.receive(operation)));
     send(part(upload, 9, 0, b"abc")).unwrap();

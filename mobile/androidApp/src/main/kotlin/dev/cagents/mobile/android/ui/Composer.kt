@@ -60,6 +60,7 @@ import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.busyModes
 import dev.cagents.mobile.client.fileHint
 import dev.cagents.mobile.client.photoHint
+import dev.cagents.mobile.client.runsCommand
 import dev.cagents.mobile.client.sendLabel
 import dev.cagents.mobile.client.sendModeDetail
 import dev.cagents.mobile.client.sendModeHint
@@ -123,14 +124,17 @@ internal fun Composer(
     val canAttach = caps.can(Feature.ConversationDetails) && state.canAttachImage
     val canAttachFiles = caps.can(Feature.AttachFiles) && state.canAttachImage
     val photosOn = caps.updateFor(Feature.ConversationDetails)
+    // A reply while the agent waits on a decision goes the default way.
+    val mode = if (busy) modes.first() else SendMode.Send
+    // The computer refuses it, but only once the files have gone there.
+    val loadedCommand = mode == SendMode.Send && (images.isNotEmpty() || files.isNotEmpty()) &&
+        runsCommand(text, conversation.catalog, controls, commands)
     val canSend = connected && hasDraft && !sending && !preparing && !readingFiles && watch.restored && (state.ready || busy) &&
-        (images.isEmpty() || canAttach) && (files.isEmpty() || canAttachFiles)
+        (images.isEmpty() || canAttach) && (files.isEmpty() || canAttachFiles) && !loadedCommand
     val offered = remember(text, conversation.catalog, controls, commands, busy) {
         suggestions(text, conversation.catalog, controls, commands, busy)
     }
     val more = SheetOffer(conversation, caps).any
-    // A reply while the agent waits on a decision goes the default way.
-    val mode = if (busy) modes.first() else SendMode.Send
 
     fun send(how: SendMode) {
         // What was heard so far goes with it, as on the desktop.
@@ -208,6 +212,7 @@ internal fun Composer(
                 },
             )
         }
+        if (loadedCommand && !sending) Hint("Send photos and files with a message, not a command.")
         watch.filesSent?.let { SendingFiles(it, onCancel = watch::cancelSending) }
         watch.attachError?.let { Note(it, error = true, onDismiss = watch::dismissAttachError) }
         DictationStatus(dictating)
