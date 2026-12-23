@@ -2051,6 +2051,38 @@ fn native_addition_guard_preserves_ignored_data_and_refuses_file_to_directory() 
 }
 
 #[test]
+fn hooks_turned_off_leave_a_checkout_updatable() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(hooks_turned_off_leave_a_checkout_updatable)
+    )) {
+        return;
+    }
+    for hooks in ["/dev/null", ""] {
+        let fixture = Fixture::new(true);
+        let new = fixture.advance(|root| fs::write(root.join("file"), "new\n").unwrap());
+        run_git(&fixture.root, &["config", "core.hooksPath", hooks]);
+        fixture
+            .apply(&fixture.prepare(&fixture.request(new.clone())))
+            .unwrap();
+        assert_eq!(
+            git_text(&fixture.root, &["rev-parse", "HEAD"]),
+            new.as_str(),
+            "{hooks:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("file")).unwrap(),
+            "new\n"
+        );
+        assert_eq!(
+            git_text(&fixture.root, &["config", "core.hooksPath"]),
+            hooks
+        );
+    }
+}
+
+#[test]
 fn new_paths_with_newlines_and_globs_are_checked_and_installed_literally() {
     if isolated_fixture_case(concat!(
         module_path!(),
