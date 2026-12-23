@@ -2460,7 +2460,21 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
         ),
         "answers it",
     )]));
-    lines.join("\n")
+    printable_lines(&lines.join("\n"))
+}
+
+/// What a request asks, as a terminal may print it. A model or a file it
+/// changes wrote the text, and someone decides by what they see of it.
+fn printable_lines(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            line.split('\t')
+                .map(printable)
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `--field` values grouped by field, each in the order given.
