@@ -240,6 +240,12 @@ the workspace each pane's share by kind, such as `pane chat` or
 and `bars and overlays`, and `subscription` into the application's domain
 subscriptions, such as `chat` or `conversation pull request`. Each call that
 takes 50 ms or more is logged as it returns, as `ui-trace slow PHASE LABEL MS`.
+A frame that took the thread 100 ms or more is logged as `ui-trace frame MS in MS cpu MS`
+with each phase's share and how many calls it was, since several shorter calls can
+fill one frame. It counts all that was done since the previous frame, so a window
+that handles events without drawing can log one though nothing blocked that long:
+`in` is the time since that frame. CPU time far below the frame's means the
+thread waited or was preempted.
 A nested `update` counts toward the outermost one. The `dispatch` lines show
 each forwarded handler's inclusive share of that time. Overlays' own layout and
 drawing, the libcosmic chrome around the application view, and the renderer's
