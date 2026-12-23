@@ -56,6 +56,17 @@ struct Limited {
     courier: Option<Courier>,
 }
 
+/// Whether a limit stopped the turn. The failure is on record before the turn
+/// has ended, and until then no limit stops the conversation. One with a
+/// subagent at work has no end until that is done.
+fn ran_out(handle: &runtime::Handle) -> bool {
+    handle
+        .failure()
+        .is_some_and(|failure| failure.contains("limit"))
+        && !handle.turn_accepted()
+        && (handle.finished_at().is_some() || !handle.background_subagents().is_empty())
+}
+
 impl Drop for Limited {
     fn drop(&mut self) {
         self.courier = None;
@@ -176,15 +187,7 @@ impl Limited {
         std::fs::create_dir_all(history.parent().unwrap()).unwrap();
         std::fs::write(history, TOOL_RAN).unwrap();
         self.prompt(self.chat.id, prompt);
-        // The failure is on record before the turn has ended, and until then
-        // no limit stops the conversation.
-        eventually("the account running out", || {
-            handle
-                .failure()
-                .is_some_and(|failure| failure.contains("limit"))
-                && !handle.turn_accepted()
-                && handle.finished_at().is_some()
-        });
+        eventually("the account running out", || ran_out(&handle));
     }
 
     /// The conversation's transcript under `account`.
@@ -641,11 +644,7 @@ fn a_limited_conversation_goes_on_under_an_account_with_room_once() {
         .keep(&chat.accounts.default, UsageStatus::Ok, 0.0);
     chat.show(successor);
     chat.prompt(successor, "USAGE_LIMIT");
-    eventually("the second account running out", || {
-        handle
-            .failure()
-            .is_some_and(|failure| failure.contains("limit"))
-    });
+    eventually("the second account running out", || ran_out(&handle));
     for _ in 0..3 {
         chat.scan();
     }
