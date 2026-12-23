@@ -91,7 +91,7 @@ internal fun markdownBlocks(text: String, finished: Boolean = false): List<Markd
  */
 internal fun wholeMarkdown(text: String): List<MarkdownBlock>? {
     // Stars alone on a line, or in a quote or list, are a bullet or a rule to Markdown, and may be a glob.
-    if (text.lineSequence().any { '*' in it && onlyMarkers.matches(it) }) return null
+    if (text.lineSequence().any { '*' in it && it.onlyMarks() }) return null
     val blocks = markdownBlocks(text, finished = true)
     if (!blocks.all { it.drawsAll() }) return null
     val drawn = buildString { blocks.forEach { said(it) } }
@@ -99,7 +99,9 @@ internal fun wholeMarkdown(text: String): List<MarkdownBlock>? {
 }
 
 /** A line of nothing but marks that open a quote, a list item or a rule. */
-private val onlyMarkers = Regex("""(?:[\s>*+-]|\d+[.)](?=\s))+""")
+private fun String.onlyMarks(): Boolean = replace(itemNumber, "").all { it.isWhitespace() || it in ">*+-" }
+
+private val itemNumber = Regex("""\d+[.)](?=\s)""")
 
 /** What [text] says, without the marks that only set it. */
 private fun said(text: String): String = text.filterNot { it.isWhitespace() || it in MARKS }

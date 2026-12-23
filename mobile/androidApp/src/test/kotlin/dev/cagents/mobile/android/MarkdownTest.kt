@@ -58,6 +58,7 @@ class MarkdownTest {
             "> > *\n> > and the rest",
             "- Delete\n- *",
             "1. *\n2. Read",
+            "> " + "* ".repeat(20_000),
             "```rm *\nls\n```",
             "> ```rm *\n> ls\n> ```",
             "```sh{*}\nls\n```",
