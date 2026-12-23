@@ -2098,7 +2098,7 @@ fn a_new_chat_says_why_it_leaves_the_default() {
                 environment: Default::default(),
                 unset_environment: Default::default(),
             };
-            account(app, id).bind_launch(&mut recipe).unwrap();
+            account(app, id).bind_home(&mut recipe).unwrap();
             hold.record(&mut recipe);
             let accounts = app.chat_accounts(provider, &recipe).unwrap();
             assert!(

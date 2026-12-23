@@ -16,6 +16,26 @@ fn remembered_model<'a>(
         })
 }
 
+impl Runtime {
+    /// Whether this draft starts on the account it shows even while that one
+    /// is out. The skills and commands it can name were read from that
+    /// account, and another may not have them.
+    fn starts_where_shown(&self) -> bool {
+        let text = self.composer.text();
+        crate::chat::compose::names_skill(&text, &self.snapshot.skills)
+            || slash_invocation(&text, &self.snapshot).is_some()
+            || resume_invocation(&text).is_some()
+    }
+
+    /// Why Send starts this draft on another account than the reader's
+    /// default, where it does.
+    pub(super) fn rerouted(&self, accounts: &ChatAccounts<'_>) -> Option<&'static str> {
+        accounts
+            .rerouted
+            .filter(|_| self.is_draft() && !self.starts_where_shown())
+    }
+}
+
 impl Cagents {
     /// Whether the focused chat has a menu or picker open; see
     /// [`Runtime::has_open_menu`]. Only the focused pane counts: a menu is
@@ -1481,18 +1501,13 @@ impl Cagents {
         }
         let launch = &runtime.session.launch;
         let provider = launch.provider;
-        let text = runtime.composer.text();
-        // The skills a draft names were read from the account it shows, and
-        // another account may not have them.
-        if crate::chat::compose::names_skill(&text, &runtime.snapshot.skills)
+        if runtime.starts_where_shown()
             || !self.routes_new_chat(provider, &launch.recipe)
             || draft_start_backend().is_some()
             || self.card_device(target.card) != crate::device::DeviceKey::Primary
             || self
                 .card_endpoint(target.card)
                 .is_ok_and(|endpoint| endpoint.is_remote())
-            || slash_invocation(&text, &runtime.snapshot).is_some()
-            || resume_invocation(&text).is_some()
         {
             return false;
         }
