@@ -325,7 +325,9 @@ pub fn field_edge_hovered(theme: &Theme) -> Color {
 }
 
 /// The edge of a checkbox's empty tile, on a theme whose surfaces are too
-/// light for the tile's soft fill to show where it is.
+/// light for the tile's soft fill to show where it is. The tile has no
+/// outline by design (#8851), but on white its fill alone is at 1.3:1, and an
+/// empty checkbox that can't be found is worse than a line around it.
 pub fn tile_edge(theme: &Theme) -> Option<Color> {
     control_edge(theme)
 }
@@ -512,8 +514,9 @@ pub fn soft_lift_pressed(theme: &Theme) -> Color {
 }
 
 /// How strongly a checkbox's empty tile is tinted with its surface's ink. The
-/// tile has no outline, so this alone sets it apart: a step past the tint of
-/// a selected row, which it may lie on.
+/// tile has no outline outside the light theme (see [`tile_edge`]), so this
+/// alone sets it apart: a step past the tint of a selected row, which it may
+/// lie on.
 const TILE_TINT: f32 = 0.14;
 /// An empty tile under the pointer.
 const TILE_TINT_HOVERED: f32 = 0.26;
@@ -763,6 +766,23 @@ pub fn disabled_color(theme: &Theme) -> Color {
         container.on.into(),
         strengths(theme).disabled,
     )
+}
+
+/// The glyph of an icon button that cannot be used now, on the component it
+/// sits in. A symbolic SVG takes no alpha, so it is mixed as well.
+pub fn disabled_icon_color(theme: &Theme) -> Color {
+    let component = &theme.current_container().component;
+    mix(
+        component.base.into(),
+        component.on.into(),
+        strengths(theme).disabled_icon,
+    )
+}
+
+/// The share of an editor's ink its Markdown marks and addresses are drawn
+/// at.
+pub fn markup_share(theme: &Theme) -> f32 {
+    strengths(theme).markup
 }
 
 fn ink(color: Color) -> text::Style {

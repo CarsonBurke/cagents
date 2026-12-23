@@ -186,8 +186,8 @@ fn desktop_theme_builder(dark: bool) -> Option<cosmic::cosmic_theme::ThemeBuilde
 
 /// The warning tone on a dark surface: COSMIC's own yellow.
 const ATTENTION_ON_DARK: (u8, u8, u8) = (0xF7, 0xE0, 0x62);
-/// The warning tone on a desktop's own light surface: an amber, since a bright
-/// yellow vanishes into white.
+/// The warning tone on a light surface: an amber, since a bright yellow
+/// vanishes into white.
 const ATTENTION_ON_LIGHT: (u8, u8, u8) = (0x8E, 0x5F, 0x00);
 
 /// Every theme the shell applies: COSMIC's, as the shell adjusts it.
@@ -207,8 +207,6 @@ fn warning_in_yellow(mut theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_t
     use cosmic::cosmic_theme::palette::Srgba;
     let (r, g, b) = if theme.is_dark {
         ATTENTION_ON_DARK
-    } else if crate::design::light::is_own(&theme) {
-        crate::design::light::ATTENTION
     } else {
         ATTENTION_ON_LIGHT
     };
@@ -659,8 +657,17 @@ mod tests {
                 );
             }
             if !cosmic.is_dark {
+                // A list's current row is the darkest a mark is set on.
+                let current = |surface| {
+                    crate::design::mix(
+                        surface,
+                        cosmic.accent.base.into(),
+                        crate::design::CURRENT_ROW_ACCENT,
+                    )
+                };
                 let least = selected_grounds(cosmic)
                     .into_iter()
+                    .map(current)
                     .map(|surface| contrast(mark, surface))
                     .fold(f32::INFINITY, f32::min);
                 assert!(

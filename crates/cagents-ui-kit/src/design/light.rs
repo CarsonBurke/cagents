@@ -36,9 +36,6 @@ const INK: (u8, u8, u8) = (0x24, 0x26, 0x2D);
 const SUCCESS: (u8, u8, u8) = (0x11, 0x6B, 0x30);
 /// Removed, failed, about to be lost.
 const DESTRUCTIVE: (u8, u8, u8) = (0xB5, 0x1B, 0x26);
-/// Waiting for a person. A mark's strength: text takes it through
-/// [`tone_text_color`](crate::design::tone_text_color).
-pub(crate) const ATTENTION: (u8, u8, u8) = (0x94, 0x63, 0x00);
 /// Merged.
 pub(crate) const MERGED: (u8, u8, u8) = (0x6F, 0x42, 0xC1);
 
@@ -56,10 +53,15 @@ pub(crate) struct Strengths {
     pub(crate) placeholder: f32,
     /// A control that can't be used now.
     pub(crate) disabled: f32,
+    /// The glyph of an icon button that can't be used now.
+    pub(crate) disabled_icon: f32,
+    /// Markdown's own marks and addresses in the editor, beside its words.
+    pub(crate) markup: f32,
     /// A diff's line numbers.
     pub(crate) gutter: f32,
     /// The edge of a control a person types or chooses in, where it is drawn
-    /// at a control's contrast. `None` leaves each control the edge it had.
+    /// at a control's contrast. `None` leaves each control the edge it had,
+    /// which for a checkbox's tile is none (#8851).
     pub(crate) control_edge: Option<f32>,
     /// The tone under a changed line.
     pub(crate) diff_row: f32,
@@ -75,6 +77,8 @@ const STOCK: Strengths = Strengths {
     faint: 0.62,
     placeholder: 0.5,
     disabled: 0.42,
+    disabled_icon: 0.38,
+    markup: 0.55,
     gutter: 0.48,
     control_edge: None,
     diff_row: 0.22,
@@ -86,6 +90,8 @@ const LIGHT: Strengths = Strengths {
     faint: 0.73,
     placeholder: 0.72,
     disabled: 0.56,
+    disabled_icon: 0.6,
+    markup: 0.73,
     gutter: 0.74,
     control_edge: Some(0.56),
     diff_row: 0.15,
@@ -228,12 +234,15 @@ mod tests {
             ("a find match", design::find_match_wash),
             ("the current find match", design::find_current_wash),
         ];
-        let words: [Role; 9] = [
+        let words: [Role; 10] = [
             ("text", ink),
             ("muted text", design::muted_color),
             ("timeline text", design::timeline_color),
             ("faint text", design::faint_color),
             ("a placeholder", design::field_placeholder_color),
+            ("Markdown's marks", |theme| {
+                design::mix(design::base(theme), ink(theme), design::markup_share(theme))
+            }),
             ("a link", design::accent_color),
             ("added text", design::success_color),
             ("removed text", design::destructive_color),
@@ -275,7 +284,7 @@ mod tests {
                 measure(&words, &grounds, TEXT);
                 measure(&words[..3], &chosen, TEXT);
                 measure(&words[..1], &washes, TEXT);
-                measure(&words[5..6], &washes[2..3], SHAPE);
+                measure(&words[6..7], &washes[2..3], SHAPE);
                 measure(&shapes, &grounds, SHAPE);
                 measure(&shapes, &chosen, SHAPE);
                 measure(
@@ -301,6 +310,7 @@ mod tests {
                             design::tile_edge(theme).expect("a light checkbox has an edge")
                         }),
                         ("a disabled control", design::disabled_color),
+                        ("a disabled icon", design::disabled_icon_color),
                     ],
                     &grounds[..1],
                     SHAPE,
@@ -387,13 +397,17 @@ mod tests {
         );
 
         let mut own = ThemeBuilder::light().accent(purple.color);
+        // In whole bytes, which is how a theme is kept.
+        let [red, green, blue] = [230.0, 217.0, 204.0].map(|byte: f32| byte / 255.0);
         own.bg_color = Some(cosmic::cosmic_theme::palette::Srgba::new(
-            0.9, 0.85, 0.8, 1.0,
+            red, green, blue, 1.0,
         ));
         let own = own.build();
         let shown = crate::theme::shell_palette(own.clone());
         assert!(!is_own(&shown));
-        assert_eq!(shown.background(false).base, own.background(false).base);
+        let [kept, chosen] =
+            [&shown, &own].map(|theme| Color::from(theme.background(false).base).into_rgba8());
+        assert_eq!(kept, chosen);
     }
 
     /// Dark, the terminal palettes and a desktop's own surfaces are drawn at
