@@ -89,6 +89,15 @@ pub(in crate::host) fn interactive<R: From<ServerResponse>>(
     }
     let gate = agent_gate(host, agent.id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    // A setting that is refused doesn't take the agent over, which would end
+    // the run its conversation moves with.
+    if claims
+        && let ClientRequest::ChatCommand { command, .. }
+        | ClientRequest::ChatDeliver { command, .. } = &request
+        && super::continuation::settings_on_the_way(host, id, command)
+    {
+        return Err(unavailable(super::continuation::SETTINGS_ON_THE_WAY.into()));
+    }
     if claims {
         // Read under the gate: an adoption may have moved the agent since.
         let agent = registry

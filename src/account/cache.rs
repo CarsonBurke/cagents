@@ -80,6 +80,7 @@ impl Entry {
 }
 
 /// Cached usage and any validated evidence for explicit model routing.
+#[derive(Clone)]
 pub struct RoutingEntry {
     pub(super) entry: Entry,
     antigravity_quota: Option<CompleteAntigravityQuota>,
@@ -88,6 +89,16 @@ pub struct RoutingEntry {
 }
 
 impl RoutingEntry {
+    /// What `entry` says of an account whose models nothing is known of.
+    #[cfg(feature = "host")]
+    pub(super) fn of(entry: Entry) -> Self {
+        Self {
+            entry,
+            antigravity_quota: None,
+            catalog: None,
+        }
+    }
+
     pub fn snapshot(&self) -> &super::UsageSnapshot {
         &self.entry.snapshot
     }

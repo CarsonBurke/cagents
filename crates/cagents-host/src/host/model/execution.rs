@@ -4324,13 +4324,10 @@ fn apply_run_update(
             let suspension = update_suspension(tx, id)?;
             // A run that was to go on past a usage limit ends as that stopped
             // it, not as an update did.
-            let limited = if run.state == State::Accepted {
-                limits::stopped(tx, id)?
-            } else {
-                None
-            };
+            let mut left = limits::stopped(tx, id)?;
+            let limited = run.state == State::Accepted && left.is_some();
             let carrying_on =
-                run.state == State::Accepted && limited.is_none() && resumes_after_update(tx, id)?;
+                run.state == State::Accepted && !limited && resumes_after_update(tx, id)?;
             let forgone = continuation_forgone(tx, id)?;
             let reported = matches!(settler, Settler::Provider | Settler::Lost { .. });
             // The turn a confirmed update stopped goes on after the update,
@@ -4388,8 +4385,8 @@ fn apply_run_update(
                 STOPPED_FOR_UPDATE
             };
             let (state, mut result) = match state {
-                State::Failed | State::Cancelled if limited.is_some() => match limited {
-                    Some(limited) => limited.end(state, result),
+                State::Failed | State::Cancelled if limited => match left.take() {
+                    Some(left) => left.end(state, result),
                     None => (state, result),
                 },
                 // The turn a confirmed update stopped says why it stopped,
@@ -4430,6 +4427,10 @@ fn apply_run_update(
                 }
                 _ => (state, result),
             };
+            if let Some(left) = left {
+                let provider = read_agent(tx, run.agent)?.spec.provider;
+                result = left.followed_by(provider, result);
+            }
             result.bound();
             run.result = result;
             run.state = state;

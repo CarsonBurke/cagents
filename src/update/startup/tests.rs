@@ -191,7 +191,7 @@ fn failed_or_terminal_status_does_not_override_real_held_or_unknown_ownership() 
     assert!(
         failed
             .explanation()
-            .contains("daemon did not finish starting")
+            .contains("background service did not finish starting")
     );
     let mut refused = projected(UpdatePhase::Failed, LockState::Free, LockState::Free);
     refused.job.as_mut().unwrap().refused = true;
@@ -329,7 +329,7 @@ fn awaiting_approval_and_idle_blockers_use_counts_without_session_names_or_capab
         LockState::Held,
     );
     snapshot.job.as_mut().unwrap().waiting = 2;
-    assert!(snapshot.explanation().contains("2 conversations"));
+    assert!(snapshot.explanation().contains("2 chats"));
     snapshot.job.as_mut().unwrap().blocked = 1;
     assert!(
         snapshot

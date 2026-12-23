@@ -68,8 +68,8 @@ val Context.graph: AppGraph get() = (applicationContext as CagentsApplication).g
 /** The app's long-lived objects. */
 class AppGraph(private val app: Application) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    val settings = SettingsStore(app)
     val hostKeys = HostKeyStore(app)
+    val settings = SettingsStore(app, hostKeys::typedKey)
     val drafts = Drafts(DraftStore(File(app.filesDir, "drafts")), scope, current = { settings.settings.value.computer }) {
         Log.w("cagents", "Couldn't keep a draft", it)
     }
