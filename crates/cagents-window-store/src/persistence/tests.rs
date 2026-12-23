@@ -2134,7 +2134,11 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
                 prepared: None,
             },
         )]),
-        device_commit: "Tune the kernel".into(),
+        device_commits: vec![crate::model::UnsentDeviceCommit {
+            device: Some("workstation".into()),
+            directory: "/remote/kernel".into(),
+            message: "Tune the kernel".into(),
+        }],
     };
     workspace.unsent_text = unsent.clone();
     let mut lane = SaveLane::default();

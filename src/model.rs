@@ -2514,9 +2514,9 @@ pub struct UnsentText {
     /// Commit messages, by the checkout each was written for.
     #[serde(default)]
     pub commits: BTreeMap<PathBuf, UnsentCommit>,
-    /// The commit message in the device's files.
+    /// Commit messages typed in a device's files.
     #[serde(default)]
-    pub device_commit: String,
+    pub device_commits: Vec<UnsentDeviceCommit>,
 }
 
 impl UnsentText {
@@ -2524,7 +2524,7 @@ impl UnsentText {
         self.feedback.is_empty()
             && self.runs.is_empty()
             && self.commits.is_empty()
-            && self.device_commit.is_empty()
+            && self.device_commits.is_empty()
     }
 }
 
@@ -2541,6 +2541,17 @@ pub struct UnsentCommit {
     /// offered again.
     #[serde(default)]
     pub prepared: Option<String>,
+}
+
+/// A commit message a person typed in a device's files and has not committed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentDeviceCommit {
+    /// The device it was typed for, or `None` for this computer.
+    #[serde(default)]
+    pub device: Option<String>,
+    /// The folder that was open there, the only one it is put back in.
+    pub directory: PathBuf,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

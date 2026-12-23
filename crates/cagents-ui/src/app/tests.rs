@@ -13873,7 +13873,7 @@ fn a_commit_message_that_is_not_committed_is_saved_with_the_window() {
     assert_eq!(app.window_close_transient_blocker(), None);
     let saved = app.persistent_workspace().unsent_text.clone();
     assert_eq!(saved.commits[&key.canonical_path].message, "Fix startup");
-    assert_eq!(saved.device_commit, "Tune the kernel");
+    assert_eq!(saved.device_commits[0].message, "Tune the kernel");
 
     let mut back = context_inspector_test_app(false);
     let key = install_panel(&mut back);

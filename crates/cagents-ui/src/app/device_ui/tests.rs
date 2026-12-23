@@ -3799,6 +3799,64 @@ fn changes_keeps_drafts_typed_while_loading_the_root_and_git_status() {
     assert_eq!(app.device_ui.commit_message, "Fix startup ordering");
 }
 
+/// A saved commit message comes back in the folder it was typed for, and in no
+/// other, where it could be committed to the wrong repository.
+#[test]
+fn a_saved_commit_message_comes_back_only_in_its_folder() {
+    let open = |app: &mut Cagents, asked: &str, path: &str| {
+        drop(app.update_device(Action::OpenIn {
+            path: Some(asked.into()),
+            panel: Panel::Files,
+        }));
+        path.to_owned()
+    };
+    let listed = |app: &mut Cagents, path: String| {
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                path: path.into(),
+                entries: Vec::new(),
+            }),
+        }));
+    };
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let path = open(&mut app, "/remote/link", "/remote/project");
+    drop(app.update_device(Action::CommitMessage("Fix startup".into())));
+    listed(&mut app, path);
+    let saved = app.device_ui.unsent_commits();
+    assert_eq!(
+        saved,
+        [crate::model::UnsentDeviceCommit {
+            device: None,
+            directory: "/remote/project".into(),
+            message: "Fix startup".into(),
+        }]
+    );
+
+    let mut back = super::super::tests::context_inspector_test_app(false);
+    let mut elsewhere = saved.clone();
+    elsewhere[0].device = Some("workstation".into());
+    elsewhere.extend(saved);
+    back.device_ui.restore_unsent_commits(elsewhere.clone());
+    let path = open(&mut back, "/remote/other", "/remote/other");
+    listed(&mut back, path);
+    assert_eq!(back.device_ui.commit_message, "");
+    assert_eq!(back.device_ui.unsent_commits(), elsewhere, "still saved");
+
+    // One being written here isn't replaced, and neither is lost.
+    drop(back.update_device(Action::CommitMessage("Other".into())));
+    let path = open(&mut back, "/remote/project", "/remote/project");
+    listed(&mut back, path);
+    assert_eq!(back.device_ui.commit_message, "Other");
+    assert_eq!(back.device_ui.unsent_commits().len(), 3);
+
+    drop(back.update_device(Action::CommitMessage(String::new())));
+    let path = open(&mut back, "/remote/project", "/remote/project");
+    listed(&mut back, path);
+    assert_eq!(back.device_ui.commit_message, "Fix startup");
+    assert_eq!(back.device_ui.unsent_commits(), elsewhere);
+}
+
 #[test]
 fn committing_clears_only_an_unedited_message_on_success() {
     let mut app = super::super::tests::context_inspector_test_app(false);
