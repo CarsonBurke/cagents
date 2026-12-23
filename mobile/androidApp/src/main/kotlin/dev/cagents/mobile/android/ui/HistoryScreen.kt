@@ -1,5 +1,6 @@
 package dev.cagents.mobile.android.ui
 
+import android.content.ClipData
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -62,6 +63,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -69,6 +71,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -78,6 +82,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -90,6 +95,8 @@ import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.protocol.SavedConversation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 
 /**
@@ -126,6 +133,7 @@ internal fun HistoryScreen(
     val agents by vm.agents.collectAsStateWithLifecycle()
     var chosen by rememberSaveable(stateSaver = ChosenSaver) { mutableStateOf<SavedConversation?>(null) }
     val focus = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
     chosen?.let { kept ->
         SavedConversationSheet(
             vm = vm,
@@ -233,11 +241,17 @@ internal fun HistoryScreen(
                 onChoose = { conversation ->
                     focus.clearFocus()
                     val open = conversation.session?.takeIf { agents?.tree?.placeOf(it) != null }
-                    if (open != null) {
-                        vm.resumeMessages.opened(conversation.id, open)
-                        onOpen(open)
-                    } else {
+                    if (open == null) {
                         chosen = conversation
+                    } else {
+                        scope.launch {
+                            // The sheet shows a message that can't go along.
+                            if (vm.resumeMessages.staysBehind(conversation.id, open)) {
+                                chosen = conversation
+                            } else {
+                                onOpen(open)
+                            }
+                        }
                     }
                 },
             )
@@ -504,6 +518,7 @@ private fun SavedConversationSheet(
                 !link.startWork -> if (link.startWorkWithheld) pairAgainToStartWork(computer) else "Resume it on $computer."
                 else -> null
             }
+            if ((open != null || cant != null || conversation.session != null) && !busy) WrittenBefore(message)
             when {
                 open != null -> GoOnButton("Open", "Opening…", busy, enabled = true) { opened(open) }
                 cant != null -> SheetNote(cant)
@@ -539,6 +554,42 @@ private fun SavedConversationSheet(
                     }
                 }
             }
+        }
+    }
+}
+
+/** The message written to resume a conversation that can't be resumed with it now, to take elsewhere or let go. */
+@Composable
+private fun WrittenBefore(message: ResumeMessage) {
+    if (message.text.isBlank()) return
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+    Column(Modifier.padding(horizontal = 16.dp)) {
+        Text(
+            if (message.mayBeSent) "Your message, which may have been sent" else "Your message, not sent",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Text(
+            message.text,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState()),
+        )
+        Row {
+            TextButton(onClick = {
+                scope.launch {
+                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Message", message.text)))
+                    copied = true
+                }
+            }) { Text(if (copied) "Copied" else "Copy") }
+            TextButton(onClick = { message.input = TextFieldValue() }) { Text("Discard") }
         }
     }
 }

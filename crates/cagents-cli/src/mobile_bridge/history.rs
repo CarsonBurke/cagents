@@ -267,8 +267,8 @@ fn open_sessions(model: &WorkspaceModel) -> HashMap<(Provider, String), Open> {
             };
             // Closing a project takes its channels and panes with it, and
             // leaves an agent only the project it was started for.
-            let project = project_of(model, &agent.placement)
-                .unwrap_or(&agent.spec.target.repository);
+            let project =
+                project_of(model, &agent.placement).unwrap_or(&agent.spec.target.repository);
             Some((kind, closed_project(model, project)))
         });
     let mut open = HashMap::new();

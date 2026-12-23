@@ -9,6 +9,10 @@ import androidx.compose.ui.text.input.TextFieldValue
 import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.android.data.Drafts
+import dev.cagents.mobile.client.ConnectionLost
+import dev.cagents.mobile.client.RequestFailed
+import dev.cagents.mobile.protocol.ErrorCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
@@ -20,9 +24,19 @@ import kotlinx.coroutines.launch
  * the phone as a conversation's draft is, so that closing its sheet, or
  * Android ending the app, loses nothing.
  */
-internal class ResumeMessage(drafts: Drafts, val computer: String, val conversation: String, scope: CoroutineScope) {
+internal class ResumeMessage(
+    drafts: Drafts,
+    val computer: String,
+    val conversation: String,
+    scope: CoroutineScope,
+    /** By computer and conversation, what went out and may have arrived. */
+    private val sent: MutableMap<Pair<String, String>, Draft>,
+) {
     var input by mutableStateOf(TextFieldValue())
     val text: String get() = input.text
+
+    /** Whether the message as it stands went out and may have arrived. */
+    val mayBeSent: Boolean get() = draft().sentAs != null
 
     /** Whether the message kept before has been read back. Until then the field waits, so nothing typed is lost to it. */
     var restored by mutableStateOf(false)
@@ -33,19 +47,20 @@ internal class ResumeMessage(drafts: Drafts, val computer: String, val conversat
     private val keeper = DraftKeeper(drafts, computer, draftOf(conversation), scope, listening = sheet)
 
     init {
-        // It started the agent: no longer a message to send, though the sheet is still open.
-        sheet.launch { keeper.deliveries.collect { sent -> if (Draft(text) == sent) input = TextFieldValue() } }
         sheet.launch {
             val kept = keeper.restore()
+            if (kept.sentAs != null) sent.getOrPut(computer to conversation) { kept }
             input = TextFieldValue(kept.text, TextRange(kept.text.length))
             restored = true
-            snapshotFlow { Draft(text) }.collect(keeper::edited)
+            snapshotFlow { text }.collect { keeper.edited(draft()) }
         }
     }
 
+    private fun draft() = sent[computer to conversation]?.takeIf { it.text == text } ?: Draft(text)
+
     /** Writes the message now rather than once typing pauses. */
     fun keep() {
-        if (restored) keeper.keep(Draft(text))
+        if (restored) keeper.keep(draft())
     }
 
     fun close() {
@@ -57,23 +72,28 @@ internal class ResumeMessage(drafts: Drafts, val computer: String, val conversat
 /** What a message to go on with a saved conversation is kept as, beside the conversations' own drafts. */
 private fun draftOf(conversation: String) = "saved/$conversation"
 
+/** Whether what was asked for may have been done, its answer lost. */
+internal fun mayHaveStarted(e: Exception): Boolean =
+    (e is ConnectionLost && !e.unsent) || (e is RequestFailed && e.code == ErrorCode.OutcomeUnknown)
+
 /** The messages written to go on with saved conversations and not sent. Call it from one thread, the main one. */
 internal class ResumeMessages(
     private val drafts: Drafts,
     private val scope: CoroutineScope,
+    private val newKey: () -> String,
     /** The computer the phone is set up for. */
     private val computer: () -> String,
 ) {
     private var shown: ResumeMessage? = null
 
-    /** By conversation, the message whose answer was lost, so that it may have started an agent. */
-    private val unanswered = mutableMapOf<String, String>()
+    /** By computer and conversation, what went out and may have started an agent, with the key it went out under. */
+    private val sent = mutableMapOf<Pair<String, String>, Draft>()
 
     /** The message to go on with [conversation]: the same one until its sheet closes. */
     fun open(conversation: String): ResumeMessage {
         shown?.takeIf { it.conversation == conversation && it.computer == computer() }?.let { return it }
         close()
-        return ResumeMessage(drafts, computer(), conversation, scope).also { shown = it }
+        return ResumeMessage(drafts, computer(), conversation, scope, sent).also { shown = it }
     }
 
     /** The sheet closed: a message not sent is there the next time. */
@@ -89,17 +109,48 @@ internal class ResumeMessages(
      */
     fun opened(conversation: String, session: String) {
         close()
-        drafts.move(computer(), draftOf(conversation), session, except = unanswered[conversation]?.let { Draft(it) })
+        drafts.move(computer(), draftOf(conversation), session)
     }
 
-    /** [message] started an agent on [computer] that goes on with [conversation]. */
-    fun delivered(computer: String, conversation: String, message: String) {
-        unanswered -= conversation
-        drafts.delivered(computer, draftOf(conversation), Draft(message))
+    /** As [opened]; whether a message stayed behind, for the person to read before they go there. */
+    suspend fun staysBehind(conversation: String, session: String): Boolean {
+        opened(conversation, session)
+        return drafts.load(computer(), draftOf(conversation)) != null
     }
 
-    /** The answer to [message] was lost: it may have started an agent. */
-    fun unsure(conversation: String, message: String) {
-        unanswered[conversation] = message
+    /**
+     * Has [start] go on with [conversation] from [message]. The key it goes
+     * out under is kept with it first, so that while its answer is missing,
+     * the app being ended included, the same message goes out again only
+     * under the same key, and the computer answers for the agent it may have
+     * started then. Refused, or started and failed, the next is another start.
+     */
+    suspend fun <T> send(conversation: String, message: String, start: suspend (key: String) -> T): T {
+        val computer = computer()
+        val of = computer to conversation
+        val earlier = sent[of]?.takeIf { it.text == message }
+        val key = earlier?.sentAs ?: newKey()
+        val going = Draft(message, sentAs = key)
+        sent[of] = going
+        drafts.save(computer, draftOf(conversation), going)
+        drafts.written()
+        val answer = try {
+            start(key)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // A refusal says nothing about an earlier try whose answer was lost.
+            val refused = earlier == null && !mayHaveStarted(e)
+            if (refused || (e is RequestFailed && e.code == ErrorCode.StartFailed)) {
+                sent -= of
+                drafts.save(computer, draftOf(conversation), Draft(message))
+            }
+            throw e
+        }
+        sent -= of
+        // No longer a message to send, though its sheet may still be open.
+        shown?.takeIf { it.computer == computer && it.conversation == conversation && it.text == message }?.input = TextFieldValue()
+        drafts.delivered(computer, draftOf(conversation), going)
+        return answer
     }
 }

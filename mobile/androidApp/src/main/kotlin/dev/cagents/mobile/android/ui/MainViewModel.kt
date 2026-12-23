@@ -28,7 +28,6 @@ import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.HistorySearch
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
-import dev.cagents.mobile.client.ResumeKey
 import dev.cagents.mobile.client.SettledRequest
 import dev.cagents.mobile.client.StartMemory
 import dev.cagents.mobile.client.Started
@@ -693,24 +692,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** The saved conversation the person is going on with, until it shows or they leave it. */
     internal val goingOn: StateFlow<GoingOn?> = _goingOn.asStateFlow()
 
-    private val resumeKey = ResumeKey { UUID.randomUUID().toString() }
-
     /** What was written to go on with saved conversations and not sent. */
-    internal val resumeMessages = ResumeMessages(drafts, viewModelScope) { settings.value.computer }
+    internal val resumeMessages = ResumeMessages(drafts, viewModelScope, { UUID.randomUUID().toString() }) { settings.value.computer }
 
     /** Starts an agent that goes on with [conversation] from [prompt]. */
     internal fun goOn(conversation: SavedConversation, prompt: String) {
-        val asked = settings.value.computer
         goOnWith(conversation.id) {
-            val started = try {
-                resumeKey.under(conversation.id, prompt) { key ->
-                    controller.resumeConversation(Call.ResumeConversation(conversation.id, prompt, key))
-                }
-            } catch (e: Exception) {
-                if (mayHaveStarted(e)) resumeMessages.unsure(conversation.id, prompt)
-                throw e
+            val started = resumeMessages.send(conversation.id, prompt) { key ->
+                controller.resumeConversation(Call.ResumeConversation(conversation.id, prompt, key))
             }
-            resumeMessages.delivered(asked, conversation.id, prompt)
             listed { it.id == started.session || it.agent?.id == started.agent }
         }
     }
@@ -753,9 +743,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun goOnFailure(e: Exception): String =
         if (mayHaveStarted(e)) "The answer was lost, so it may have started. Try again to find out; it won't start twice." else explain(e)
-
-    private fun mayHaveStarted(e: Exception): Boolean =
-        (e is ConnectionLost && !e.unsent) || (e is RequestFailed && e.code == ErrorCode.OutcomeUnknown)
 
     private fun computer(): String = settings.value.let { computerName(it.name, remote.value.welcome?.host, it.host) }
 
