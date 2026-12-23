@@ -122,7 +122,11 @@ pub(super) fn begin_chat_command(
 ) -> Result<Begun, ProtocolError> {
     let reads_cache = reads_chat_cache(&command);
     let gives_work = command.gives_work();
-    let writes = gives_work && !matches!(command, chat::Command::Compact);
+    // Whether the person says something with it. Send now does, though the
+    // messages it hurries were given earlier: a Stop holds those back.
+    let writes = gives_work && !matches!(command, chat::Command::Compact)
+        || matches!(command, chat::Command::SendQueuedNow);
+    let stops = unfinished::stops(host);
     let delivery = delivery.filter(|_| gives_work);
     if host.lifecycle().shutting_down() {
         return Err(unavailable("Daemon is shutting down"));
@@ -286,7 +290,7 @@ pub(super) fn begin_chat_command(
             begin().map(|work| move |accepted| work.finish(accepted))
         }) {
             chat::runtime::Delivery::Unanswered(unanswered) if aside => {
-                unfinished::wrote(host, chat_id, unfinished::Who::Person);
+                unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
                 return Ok(Begun::Unanswered(Unanswered(unanswered)));
             }
             delivery => delivery.settle(),
@@ -317,7 +321,7 @@ pub(super) fn begin_chat_command(
         )
     })?;
     if writes {
-        unfinished::wrote(host, chat_id, unfinished::Who::Person);
+        unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
     }
     if let Some(mode) = set_mode {
         super::super::agent_execution::continuation::mode_chosen(host, chat_id, &handle, mode);
@@ -376,6 +380,7 @@ pub(in crate::host) fn answer_pending(
             false,
         ));
     }
+    let stops = unfinished::stops(host);
     let gone = || {
         pending_refusal(chat::runtime::Rejection::Refused(
             chat::REVIEW_SUPERSEDED.into(),
@@ -428,7 +433,7 @@ pub(in crate::host) fn answer_pending(
         handle.answer_pending(pending)
     })
     .map_err(pending_refusal)?;
-    unfinished::wrote(host, chat_id, unfinished::Who::Person);
+    unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
     Ok(())
 }
 

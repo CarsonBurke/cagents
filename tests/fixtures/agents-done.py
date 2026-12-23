@@ -2,7 +2,7 @@
 """See a chat carry on by itself when the agents it started end, exactly once.
 
     tests/fixtures/agents-done.py run --binaries DIR [--scene NAME]... \\
-        [--quiet SECONDS] [--root DIR] [--keep]
+        [--quiet SECONDS] [--root DIR] [--keep] [--window COMMAND]
     tests/fixtures/agents-done.py run --session --channel ID --binaries DIR --scene NAME
     tests/fixtures/agents-done.py prepare --live CLAUDE --root DIR
     tests/fixtures/agents-done.py run --live CLAUDE --root DIR --binaries DIR [--scene NAME]...
@@ -22,6 +22,16 @@ three agents, with its own authority, says so and rests. The scenes:
            nothing may come. Once the person writes to it, it is told
   mixed    one finishes, one fails and one asks; the chat answers, and is told once
            more when that one finishes
+  send-now the person queues a message, then stops the chat, and the agents finish.
+           Once Send now lets the message go, it is told
+  reopen   the person closes the chat, the agents finish, and the person opens it again:
+           nothing may come. Once they write to it, it is told
+
+The last two take what only a window does, so they need --window: a command that does
+in one what AGENTS_DONE_ACTION says (queue, stop, send-now, write, close, reopen), to the
+chat AGENTS_DONE_CHAT of the daemon at AGENTS_DONE_SOCKET. It keeps the chat's session in
+the file AGENTS_DONE_SESSION, and AGENTS_DONE_TEXT is what to write. The host lane's
+agents_done_contract is that command.
 
 After the last one the daemon is killed and started again, and nothing told may be
 told again. The daemon's own records decide: what it noted as told (work.sqlite3), its
@@ -79,6 +89,7 @@ SAYS = {"finished": "finished", "failed": "failed", "asks": "asks something"}
 AGENTS = {"reader": "Read the release notes", "tester": "Run the test suite",
           "checker": "Check the links in the docs"}
 SCENES = ("three", "restart", "down", "stop", "mixed")
+WINDOW_SCENES = ("send-now", "reopen")
 LIVE_SCENES = ("three", "down", "stop")
 ENDS = {"mixed": {"tester": "failed", "checker": "asks"}}
 QUESTION = {"question": "Two links redirect. Update them?", "header": "Links",
@@ -462,6 +473,31 @@ class Proof(factory.Day):
         said = conversation(self.config, f"[agent: {self.key(scene)}/{name}]")
         return bool(said) and (said[-1].get("message") or {}).get("stop_reason") == "end_turn"
 
+    def window(self, scene, chat, action, text=""):
+        """What the person does in a window."""
+        session = self.desk / f"{scene}-session.json"
+        if not session.exists():
+            hosted = self.read("agent", "status", chat)["data"]["agent"]["session"]["Chat"]
+            session.write_text(json.dumps(hosted))
+        done = subprocess.run(shlex.split(self.options.window), text=True, capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=90, env={
+            **self.environment(), "AGENTS_DONE_ACTION": action, "AGENTS_DONE_TEXT": text,
+            "AGENTS_DONE_CHAT": json.loads(session.read_text())["id"],
+            "AGENTS_DONE_SESSION": str(session),
+            "AGENTS_DONE_SOCKET": self.read("daemon", "status")["data"]["socket"]})
+        if done.returncode:
+            raise Stuck(f"{scene}: the window's {action}: {(done.stderr or done.stdout).strip()}")
+
+    def told_in_window(self, scene, count):
+        """Until a chat the person took over went on `count` times by itself."""
+        self.must(f"{scene}: message {count}", lambda: self.look(scene)["woken"] >= count, 120)
+
+    def nothing_told(self, scene, since):
+        time.sleep(self.options.quiet)
+        problems = judge(self.look(scene), [])
+        if problems:
+            raise Stuck(f"after {since}: " + "; ".join(problems))
+
     def told(self, scene, chat, count):
         """Until the chat went on `count` times by itself and rests again."""
         self.must(f"{scene}: message {count}", lambda: len(self.look(scene)["told"]) >= count, 120)
@@ -497,16 +533,33 @@ class Proof(factory.Day):
                 return [{first: "finished"}, {name: "finished" for name in others}]
             self.told(scene, chat, 1)
             return [FINISHED]
+        if scene == "reopen":
+            chat = self.begin(scene)
+            self.rested(chat)
+            self.window(scene, chat, "close")
+            self.finish(scene, *AGENTS)
+            self.window(scene, chat, "reopen")
+            self.nothing_told(scene, "closing it and opening it again")
+            self.window(scene, chat, "write", "Thanks. Say when they are done.")
+            self.told_in_window(scene, 1)
+            return [FINISHED]
         chat = self.begin(scene, "chat")
+        if scene == "send-now":
+            self.window(scene, chat, "queue", "Then draft the announcement.")
+            self.window(scene, chat, "stop")
+            time.sleep(2)
+            self.release("chat")
+            self.finish(scene, *AGENTS)
+            self.nothing_told(scene, "Stop")
+            self.window(scene, chat, "send-now")
+            self.told_in_window(scene, 1)
+            return [FINISHED]
         if scene == "stop":
             self.cagents("agent", "interrupt", chat)
             self.must("the chat stops", lambda: self.state(chat) not in ("running", "accepted"))
             self.release("chat")
             self.finish(scene, *AGENTS)
-            time.sleep(self.options.quiet)
-            problems = judge(self.look(scene), [])
-            if problems:
-                raise Stuck("after Stop: " + "; ".join(problems))
+            self.nothing_told(scene, "Stop")
             self.cagents("agent", "send", chat, "Thanks, I had a look. Say when they are done.")
             self.told(scene, chat, 1)
             return [FINISHED]
@@ -573,12 +626,15 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["run", "prepare"])
     parser.add_argument("--binaries")
-    parser.add_argument("--scene", dest="scenes", action="append", choices=SCENES)
+    parser.add_argument("--scene", dest="scenes", action="append",
+                        choices=(*SCENES, *WINDOW_SCENES))
     parser.add_argument("--quiet", type=float, default=40, metavar="SECONDS",
                         help="how long nothing more may come (default: 40)")
     parser.add_argument("--live", metavar="CLAUDE", help="run this Claude Code instead of the offline one")
     parser.add_argument("--session", action="store_true",
                         help="play the scene in the running native-evidence session")
+    parser.add_argument("--window", metavar="COMMAND",
+                        help="does what a person does in a window, for " + " and ".join(WINDOW_SCENES))
     parser.add_argument("--channel", help="the channel the chat opens in")
     parser.add_argument("--root")
     parser.add_argument("--keep", action="store_true")
@@ -594,7 +650,11 @@ def main():
     if options.session and (options.live or options.root or len(options.scenes or ()) != 1
                             or options.scenes[0] in ("restart", "down")):
         parser.error("--session plays one of three, stop and mixed, offline")
-    options.scenes = options.scenes or list(LIVE_SCENES if options.live else SCENES)
+    if set(WINDOW_SCENES) & set(options.scenes or ()) and (
+            not options.window or options.live or options.session):
+        parser.error(f"{' and '.join(WINDOW_SCENES)} need --window, offline and without --session")
+    options.scenes = options.scenes or list(
+        LIVE_SCENES if options.live else (*SCENES, *(WINDOW_SCENES if options.window else ())))
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     proof = Proof(options)
     if options.command == "prepare":

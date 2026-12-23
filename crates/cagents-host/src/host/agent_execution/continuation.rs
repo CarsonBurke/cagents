@@ -1892,6 +1892,16 @@ pub(super) fn interrupted_by(host: &SharedHost, chat: TerminalId, who: Who) {
     }
 }
 
+/// `chat` was closed for good, rather than parked, replaced or ended with the
+/// daemon. That counts as the person's Stop, so opening it again just to read
+/// it doesn't set it to work. The caller holds neither the host nor the
+/// registry.
+pub(in crate::host) fn closed_for_good(host: &SharedHost, chat: TerminalId) {
+    unfinished::closed(host, chat);
+    unfinished::interrupted(host, chat, Who::Person);
+    mailbox::interrupted(host, chat);
+}
+
 /// The person closes `chat`. Returns where to close it, if it is on its way to
 /// another account or has arrived there since the close was asked for.
 pub(in crate::host) fn closed(host: &SharedHost, chat: TerminalId) -> Option<Whereabouts> {
@@ -2027,7 +2037,7 @@ fn close_there(host: &SharedHost, session: &chat::Session) -> Result<(), Protoco
     }?;
     super::super::chat::close_captured(host, target)?;
     super::super::schedules::closed(host, session.id);
-    super::super::unfinished::closed(host, session.id);
+    closed_for_good(host, session.id);
     Ok(())
 }
 

@@ -222,6 +222,11 @@ class Refusals(unittest.TestCase):
         refused = self.run_scene("run", "--binaries", "/nowhere", CAGENTS_AGENT_AUTHORITY="invalid")
         self.assertEqual(refused.returncode, 77)
 
+    def test_what_only_a_window_does_needs_one(self):
+        for scene in proof.WINDOW_SCENES:
+            refused = self.run_scene("run", "--binaries", "/nowhere", "--scene", scene)
+            self.assertIn("need --window", refused.stderr)
+
     def test_live_needs_a_root_that_was_prepared_and_signed_in_to(self):
         with tempfile.TemporaryDirectory(prefix="agents-done-", dir="/var/tmp") as directory:
             for name in ("cagents", "cagentsd"):

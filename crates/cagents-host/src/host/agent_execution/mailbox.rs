@@ -515,8 +515,8 @@ impl AgentDelivery {
     }
 }
 
-/// The person interrupted `chat`: whatever cagents itself wrote to it that no
-/// provider has is never said.
+/// The person interrupted or closed `chat`: whatever cagents itself wrote to it
+/// that no provider has is never said.
 pub(super) fn interrupted(host: &SharedHost, chat: TerminalId) {
     let Some(registry) = host.services().execution_registry() else {
         return;
@@ -1063,6 +1063,7 @@ fn leave_as(
     }: Sender,
     outgoing: Outgoing,
 ) -> Result<(Delivery, Vec<Member>), AcceptanceError> {
+    let stops = crate::host::unfinished::stops(host);
     // Read first, as the listing takes the registry lock itself.
     let listing = directory::list(
         host,
@@ -1179,7 +1180,7 @@ fn leave_as(
         (message, reach, recipient, wrote)
     };
     if let Some((chat, who)) = wrote {
-        crate::host::unfinished::wrote(host, chat, who);
+        crate::host::unfinished::wrote(host, chat, who, stops);
     }
     let members = message.to.lineage.map_or_else(Vec::new, |lineage| {
         listing

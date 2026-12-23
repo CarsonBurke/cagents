@@ -940,6 +940,32 @@ fn a_waiting_conversation_is_tried_at_once_when_the_person_asks() {
     chat.assert_goes_on_where_it_is();
 }
 
+/// Either is the person's word to go on, so their earlier Stop stands no more.
+#[test]
+fn having_a_conversation_go_on_lifts_the_stop() {
+    if isolated(
+        "host::agent_execution::continuation::tests::having_a_conversation_go_on_lifts_the_stop",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting();
+    let (chats, _writer) = unfinished::Handle::at(&chat.root.join("chats.sqlite3")).unwrap();
+    chat.host.services().set_unfinished(Some(chats));
+    let halted = || {
+        with_registry(&chat.host, |registry| {
+            unfinished::is_halted(&chat.host, registry, chat.chat.id)
+        })
+    };
+    for change in [LimitWaitChange::Again, LimitWaitChange::Start] {
+        chat.plan(Some(LimitWaitChange::Stop));
+        assert_eq!(halted(), Ok(Some(true)));
+        chat.plan(Some(change));
+        assert_eq!(halted(), Ok(Some(false)), "{change:?}");
+    }
+}
+
 /// Work whose usage has long been back would surprise the person, so they
 /// start it.
 #[test]
