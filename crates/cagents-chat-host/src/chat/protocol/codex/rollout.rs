@@ -15,7 +15,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{File, Metadata},
     io::{BufRead, BufReader, Read},
     ops::Range,
@@ -794,8 +794,8 @@ pub(super) fn opening_title(home: &Path, id: &str) -> Option<crate::chat::Openin
     }
 }
 
-/// Tail window scanned for the latest `update_plan` call when a rollout is large.
-const PLAN_TAIL_BYTES: u64 = 8 * 1024 * 1024;
+/// Tail window scanned for what the last turn did when a rollout is large.
+const TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Recovers the plan Codex last published in the rollout for `id`, when its
 /// last turn changed it. Used when reopening or resuming a conversation,
@@ -814,6 +814,118 @@ pub(super) fn last_turn_plan_at(
     path: &Path,
     expected_id: Option<&str>,
 ) -> Option<Vec<crate::chat::PlanStep>> {
+    let mut plan = super::super::saved_plan::SavedPlan::default();
+    scan_tail(path, expected_id, |line| {
+        if starts_turn(line) {
+            plan.turn_started();
+        } else if [b"\"update_plan\"".as_slice(), b"\"plan_update\"".as_slice()]
+            .iter()
+            .any(|needle| line.windows(needle.len()).any(|w| w == *needle))
+            && let Ok(record) = serde_json::from_slice::<Value>(line)
+            && let Some(steps) = plan_from_record(&record)
+        {
+            plan.publish(steps);
+        }
+    })?;
+    plan.pinned()
+}
+
+/// Brings what the model knows of each command it left running up to the end
+/// of `turn`: by the session ID it polls a command with, whether the last it
+/// was told is that the command runs. `None` where the rollout does not show
+/// all of that turn.
+pub(super) fn turn_sessions(
+    home: &Path,
+    id: &str,
+    turn: &str,
+    sessions: &mut BTreeMap<u64, bool>,
+) -> Option<()> {
+    let path = crate::agent::codex_rollout(home, id).ok()?;
+    let mut within = false;
+    let mut found = false;
+    scan_tail(&path, Some(id), |line| {
+        let Ok(line) = std::str::from_utf8(line) else {
+            return;
+        };
+        if line.contains("\"task_started\"")
+            && let Ok(record) = serde_json::from_str::<Value>(line)
+            && record["type"] == "event_msg"
+            && record["payload"]["type"] == "task_started"
+        {
+            within = record["payload"]["turn_id"] == turn;
+            found |= within;
+        } else if within
+            && (line.contains("session ID")
+                || line.contains("session_id")
+                || line.contains("write_stdin"))
+            && let Ok(record) = serde_json::from_str::<Value>(line)
+            && record["type"] == "response_item"
+        {
+            note_sessions(&record["payload"], sessions);
+        }
+    })?;
+    found.then_some(())
+}
+
+/// What one record tells the model of the commands in `sessions`. A poll
+/// counts as having read an end until its output says the command runs.
+fn note_sessions(payload: &Value, sessions: &mut BTreeMap<u64, bool>) {
+    match payload["type"].as_str() {
+        Some("function_call") if payload["name"] == "write_stdin" => {
+            for id in session_ids(payload["arguments"].as_str().unwrap_or_default()) {
+                sessions.entry(id).and_modify(|runs| *runs = false);
+            }
+        }
+        // A script of tool calls, which can hold a session ID in a variable.
+        Some("custom_tool_call") => {
+            let script = payload["input"].as_str().unwrap_or_default();
+            if script.contains("write_stdin") {
+                let named = session_ids(script).collect::<Vec<_>>();
+                for (id, runs) in sessions {
+                    *runs &= !named.is_empty() && !named.contains(id);
+                }
+            }
+        }
+        Some(kind @ ("function_call_output" | "custom_tool_call_output")) => {
+            let output = &payload["output"];
+            let texts = output.as_str().into_iter().chain(
+                output
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| part["text"].as_str()),
+            );
+            for text in texts {
+                // What the command itself wrote follows the header.
+                let told = match text.split_once("\nOutput:") {
+                    Some((header, _)) if kind == "function_call_output" => header,
+                    _ => text,
+                };
+                for id in session_ids(told) {
+                    sessions.entry(id).and_modify(|runs| *runs = true);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The session IDs `text` names, in Codex's words or as a field.
+fn session_ids(text: &str) -> impl Iterator<Item = u64> + '_ {
+    ["session ID", "session_id"]
+        .into_iter()
+        .flat_map(move |name| text.split(name).skip(1))
+        .filter_map(|rest| {
+            let rest =
+                rest.trim_start_matches(|c: char| c.is_whitespace() || "\\\"':=".contains(c));
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            rest[..digits].parse().ok()
+        })
+}
+
+/// Visits each line at the end of the rollout at `path`, newest last. `None`
+/// when it cannot be read or is not the conversation `expected_id` names.
+fn scan_tail(path: &Path, expected_id: Option<&str>, mut visit: impl FnMut(&[u8])) -> Option<()> {
     use std::io::Seek;
 
     let (mut file, metadata) = open(path).ok()?;
@@ -858,7 +970,7 @@ pub(super) fn last_turn_plan_at(
         return None;
     }
 
-    let start = len.saturating_sub(PLAN_TAIL_BYTES);
+    let start = len.saturating_sub(TAIL_BYTES);
     file.seek(std::io::SeekFrom::Start(start)).ok()?;
     let mut scan = BufReader::new(file.take(len - start));
     if start > 0 {
@@ -866,7 +978,6 @@ pub(super) fn last_turn_plan_at(
         scan.skip_until(b'\n').ok()?;
     }
 
-    let mut plan = super::super::saved_plan::SavedPlan::default();
     loop {
         line.clear();
         let read = (&mut scan)
@@ -874,28 +985,13 @@ pub(super) fn last_turn_plan_at(
             .read_until(b'\n', &mut line)
             .ok()?;
         if read == 0 {
-            return plan.pinned();
+            return Some(());
         }
         if !line.ends_with(b"\n") && read as u64 >= OPENING_RECORD_BYTES {
             scan.skip_until(b'\n').ok()?;
             continue;
         }
-        if starts_turn(&line) {
-            plan.turn_started();
-            continue;
-        }
-        if ![b"\"update_plan\"".as_slice(), b"\"plan_update\"".as_slice()]
-            .iter()
-            .any(|needle| line.windows(needle.len()).any(|w| w == *needle))
-        {
-            continue;
-        }
-        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
-            continue;
-        };
-        if let Some(steps) = plan_from_record(&record) {
-            plan.publish(steps);
-        }
+        visit(&line);
     }
 }
 

@@ -1426,6 +1426,14 @@ impl Handle {
             Owner::Remote(remote) => remote.state().background_commands.clone(),
         }
     }
+    /// See [`chat::Snapshot::background_ends`]. A helper that predates
+    /// reporting them reports none.
+    pub fn background_ends(&self) -> Vec<crate::agent::background::End> {
+        match &self.0 {
+            Owner::Local(local) => local.background_ends(),
+            Owner::Remote(remote) => remote.state().background_ends.clone(),
+        }
+    }
     /// See [`chat::Snapshot::worked_at_exit`]. A helper that predates
     /// reporting it reports `None` of an ended provider too.
     pub fn worked_at_exit(&self) -> Option<bool> {
