@@ -606,6 +606,7 @@ wrap_display_handler! {
             if frame.is_some_and(|frame| frame.is_main() == 1)
                 && let Some(url) = text(url)
             {
+                host::address_changed(self.pane.0, &url);
                 host::send(Event::Address { pane: self.pane.0, url }, Vec::new());
                 // A page's `history.pushState`, which changes no loading
                 // state, has a new entry to report. Cross-document loads
