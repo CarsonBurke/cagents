@@ -3156,6 +3156,59 @@ pub(super) fn begin_admitted(
         }
         request => request,
     };
+    begin_claimed(host, client, request, |request| {
+        begin_inner(host, client, request)
+    })
+}
+
+/// Stops `chat_id` for a person who saw its publication `seen`. A Stop for a
+/// turn that has ended leaves the later one that started since alone, and
+/// leaves no mark: that turn was not stopped, and what follows it still does.
+/// Between here and the provider a turn can still end; one the provider then
+/// starts is stopped, as by any Stop.
+pub(super) fn stop_seen(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: TerminalId,
+    seen: u64,
+) -> Result<ServerResponse, ProtocolError> {
+    let came_late = || {
+        let (handle, provider) = host
+            .chat_presentation()
+            .command_target(client, chat_id, false)?;
+        // OMP can report one prompt as several turns, and older versions
+        // don't say that they belong together.
+        Ok::<_, ProtocolError>(provider != Provider::Omp && handle.stop_came_late(seen))
+    };
+    if came_late()? {
+        return Ok(ServerResponse::Accepted);
+    }
+    let request = ClientRequest::ChatCommand {
+        chat_id,
+        command: crate::chat::Command::Interrupt,
+    };
+    begin_claimed(host, client, request, |request| {
+        // The agent's gate can be held while its next turn is given.
+        if came_late()? {
+            Ok(Begun::Done(ServerResponse::Accepted))
+        } else {
+            begin_inner(host, client, request)
+        }
+    })
+    .and_then(|begun| match begun {
+        Begun::Done(response) => Ok(response),
+        Begun::Unanswered(unanswered) => unanswered.settle(),
+    })
+}
+
+/// Runs `apply` once `request` holds what a person's request to an agent
+/// takes.
+fn begin_claimed(
+    host: &SharedHost,
+    client: ClientId,
+    request: ClientRequest,
+    apply: impl FnOnce(ClientRequest) -> Result<Begun, ProtocolError>,
+) -> Result<Begun, ProtocolError> {
     #[cfg(target_os = "linux")]
     if let ClientRequest::ChatCommand { chat_id, command }
     | ClientRequest::ChatDeliver {
@@ -3163,11 +3216,9 @@ pub(super) fn begin_admitted(
     } = &request
         && defer_interactive_claim(host, client, *chat_id, command)
     {
-        return begin_inner(host, client, request);
+        return apply(request);
     }
-    super::agent_execution::interactive(host, client, request, |request| {
-        begin_inner(host, client, request)
-    })
+    super::agent_execution::interactive(host, client, request, apply)
 }
 
 fn begin_inner(

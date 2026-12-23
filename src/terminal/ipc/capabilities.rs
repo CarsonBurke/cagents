@@ -72,6 +72,7 @@ pub enum Capability {
     StartAgent,
     ChatSettle,
     ChatFind,
+    ChatStop,
 }
 
 impl Capability {
@@ -135,6 +136,7 @@ impl Capability {
         Self::StartAgent,
         Self::ChatSettle,
         Self::ChatFind,
+        Self::ChatStop,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -198,6 +200,7 @@ impl Capability {
             Self::StartAgent => "agent.start.v1",
             Self::ChatSettle => "chat.settle.v1",
             Self::ChatFind => "chat.find.v1",
+            Self::ChatStop => "chat.stop.v1",
         }
     }
 
