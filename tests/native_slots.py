@@ -213,6 +213,41 @@ class NativeSlots(unittest.TestCase):
             os.close(queue)
             os.close(slot)
 
+    def tool(self, *arguments: str, slots: int = 1, **options) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), *arguments], capture_output=True, text=True,
+                              env={**os.environ, "CAGENTS_EVIDENCE_NATIVE_SLOTS": str(slots)}, timeout=HANG_GUARD, **options)
+
+    def test_a_command_keeps_one_slot_until_everything_it_started_ends(self) -> None:
+        first = self.take(2)
+        self.assertEqual(self.outcome(first), "slot 0")
+        # What the command leaves behind has the descriptor, so the slot too.
+        script = (f"{sys.executable} -I {SCRIPT} owns {self.lock} $CAGENTS_EVIDENCE_SLOT_FD; "
+                  "sleep 600 >/dev/null 2>&1 & echo $!")
+        done = self.tool("run", str(self.lock), "--", "sh", "-c", script, slots=2)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        index, child = done.stdout.split()
+        self.assertEqual(index, "1")
+        self.assertTrue(held(self.slot(1)))
+        os.kill(int(child), signal.SIGKILL)
+        deadline = time.monotonic() + HANG_GUARD
+        while held(self.slot(1)):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+
+    def test_a_command_that_gets_no_slot_never_runs(self) -> None:
+        self.assertEqual(self.outcome(self.take(1)), "slot 0")
+        done = self.tool("run", "--wait", "0", str(self.lock), "--", "echo", "ran")
+        self.assertEqual((done.returncode, done.stdout), (69, ""))
+        self.assertIn("stayed busy", done.stderr)
+
+    def test_only_the_open_file_that_holds_a_slot_owns_it(self) -> None:
+        self.assertEqual(self.outcome(self.take(1)), "slot 0")
+        with self.slot(0).open("a") as other, (self.lock.parent / "unrelated").open("a") as unrelated:
+            for descriptor in (other.fileno(), unrelated.fileno()):
+                done = self.tool("owns", str(self.lock), str(descriptor), pass_fds=(descriptor,))
+                self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertEqual(self.tool("owns", str(self.lock), "77").returncode, 1)
+
     def test_the_slot_count_is_bounded(self) -> None:
         for value, status in (("", 0), ("1", 0), ("8", 0), ("0", 2), ("9", 2), ("03", 2), ("x", 2)):
             result = subprocess.run([sys.executable, "-I", str(SCRIPT), "count"], capture_output=True, text=True,

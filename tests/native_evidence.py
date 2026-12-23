@@ -2019,6 +2019,21 @@ class Evidence(unittest.TestCase):
         self.assertIn("WAYLAND_DISPLAY=evidence\n", runner)
         self.assertIn(f"CARGO_HOME={self.root}/real-home/.cargo\n", runner)
 
+    def test_a_session_shows_neither_this_machines_name_nor_its_load(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        name = ("import os, socket; print(socket.gethostname(), 'LD_PRELOAD' in os.environ, "
+                "os.environ['CAGENTS_DEVELOPMENT_DEVICE_STATS'])")
+        python = "/usr/bin/python3"
+        self.assertEqual(self.run_tool("env", python, "-Ic", name).stdout,
+                         "workstation True cpu=18,memory=42,disk=57\n")
+        # The app's own programs drop the variable, which a provider would inherit.
+        fixture = self.task / "fixture"
+        (fixture / "bin/cagentsd").symlink_to(python)
+        (fixture / "device-stats").write_text("cpu=1,memory=2,disk=3\n")
+        self.assertEqual(self.run_tool("env", str(fixture / "bin/cagentsd"), "-Ic", name).stdout,
+                         "workstation False cpu=1,memory=2,disk=3\n")
+
     def test_account_alias_key_is_private_and_matches_across_sides(self) -> None:
         self.built("before")
         self.built("after")
@@ -3753,7 +3768,8 @@ REMOTE_TOOL = """
         exit 0
     fi
     [ "$1" = --task ] && task=$2 && shift 2
-    printf '%s\\t%s\\n' "$task" "$*" >> "$STUB_LOG/remote-tool"
+    calls=$*
+    printf '%s\\t%s\\n' "$task" "${calls//$'\\n'/ }" >> "$STUB_LOG/remote-tool"
     env > "$STUB_LOG/remote-env"
     # As the real one: a task directory holds only its own files.
     if [ -d "$task" ] && [ ! -e "$task/.native-evidence" ] && [ -n "$(ls -A "$task")" ]; then

@@ -1,0 +1,537 @@
+#!/usr/bin/python3
+"""Take the before and after pictures of several changes from one build, with one command.
+
+  scripts/evidence-batch run BATCH CHANGE... --after REV [--after-from TASK] [--before REV]
+                             [--tool REV] [--at-once N] [--again] [--host HOST]
+  scripts/evidence-batch register CHANGE FILE...
+  scripts/evidence-batch steps CHANGE...
+  scripts/evidence-batch cancel BATCH
+
+A CHANGE is a pull request's number or a branch. Its steps are what its owner
+registered, or else every steps file its branch changes. A steps file is what
+`native-evidence pair --steps` takes, with these comment lines in it:
+
+  # evidence options: --width 1200 --codex tool-rows   (required; may be empty)
+  # evidence after-only: undone undone-new             pictures Before can't have
+  # evidence before-only: old-notice                   and those After can't
+  # evidence optional: tooltip                         fine to miss on either side
+  # evidence before: REV                               a Before of its own
+
+Its options are those of `native-evidence start`. A change may have several
+files, and changes with the same file share its pictures.
+
+run captures every file with `native-evidence pair --together`: both sides in
+one native slot, unless the file's --limit is over 900 seconds. A step that
+fails ends its side alone. AFTER is usually the union a train built into the
+evidence task TASK, and Before is where it left origin/main. The fixtures come
+from AFTER too, or from --tool. Each change is reported as soon as it is done:
+what stopped a side and at which control, any picture one side lacks, pairs
+with no difference, and pictures that may show an identity. It gets one
+contact sheet, Before left and After right, here and on HOST. The same command
+again takes only what wasn't complete; --again takes everything.
+
+BATCH is 1-8 letters, digits or hyphens. Everything is under
+~/.local/state/cev-batch/BATCH: report.txt, the sheets and each pair's log.
+The pairs themselves are in ~/.local/state/cev/BATCH-CHANGE/shots. Stopping
+run leaves its running pairs going, and the same command follows them; cancel
+ends them.
+
+register keeps copies of a change's files, replacing those it had. steps
+prints what run would use.
+
+Exit status: 0 every change is complete, though a pair may be identical; 1
+something is missing, failed or may show an identity; 2 a usage error.
+"""
+import argparse
+from concurrent import futures
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+
+ROOT = Path(__file__).resolve().parents[1]
+STATE = Path(os.environ.get("CAGENTS_EVIDENCE_BATCH_STATE") or Path.home() / ".local/state")
+REGISTERED = STATE / "cev-steps" / "batch"
+KEYS = ("options", "after-only", "before-only", "optional", "before")
+HEADER = re.compile(r"^#\s*evidence ([a-z-]+):[ \t]*(.*?)\s*$", re.MULTILINE)
+SHOT = re.compile(r"(before|after)-(.+)\.webp")
+STOPPED = "steps-stopped"
+TASK_LENGTH = 18  # What native-evidence-remote accepts.
+SHEET_HEIGHT = 16000  # WebP holds at most 16383 pixels a side.
+FEW = 200  # Pixels: a caret or a digit rather than a change.
+
+
+class Refused(Exception):
+    """A request that can't be carried out as given."""
+
+
+@dataclass
+class Steps:
+    """One steps file, and the changes it is for."""
+    name: str
+    body: str
+    keys: dict[str, str]
+    changes: list[str] = field(default_factory=list)
+
+    def names(self, key: str) -> set[str]:
+        return set(self.keys.get(key, "").split())
+
+
+def git(*arguments: str, check: bool = True) -> str:
+    done = subprocess.run(["git", "-C", str(ROOT), *arguments], capture_output=True, text=True)
+    if check and done.returncode:
+        raise Refused(f"git {' '.join(arguments[:2])}: {done.stderr.strip() or done.returncode}")
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def commit(revision: str) -> str:
+    found = git("rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}", check=False)
+    if not found:
+        raise Refused(f"no commit {revision} here")
+    return found
+
+
+def slug(change: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "-", change).strip("-")
+
+
+def title(change: str) -> str:
+    return f"#{change}" if change.isdigit() else change
+
+
+def read_steps(name: str, body: str) -> Steps:
+    """The file's steps, or why they can't be run."""
+    keys = {}
+    for key, value in HEADER.findall(body):
+        if key not in KEYS:
+            raise Refused(f"{name}: unknown line `# evidence {key}:`; the keys are {', '.join(KEYS)}")
+        if key in keys:
+            raise Refused(f"{name}: `# evidence {key}:` is there twice")
+        keys[key] = value
+    if "options" not in keys:
+        raise Refused(f"{name} has no `# evidence options:` line; add one with its `native-evidence start` "
+                      "options, such as `# evidence options: --width 1200`, or with none")
+    try:
+        shlex.split(keys["options"])
+    except ValueError as error:
+        raise Refused(f"{name}: its options don't parse: {error}") from error
+    parsed = subprocess.run(["bash", "-n"], input=body, capture_output=True, text=True)
+    if parsed.returncode:
+        raise Refused(f"{name} doesn't parse: {parsed.stderr.strip()}")
+    return Steps(name, body, keys)
+
+
+def head_of(change: str) -> str:
+    if change.isdigit():
+        reference = f"refs/evidence-batch/{change}"
+        git("fetch", "--quiet", "--no-tags", "origin", f"+refs/pull/{change}/head:{reference}")
+        return commit(reference)
+    for reference in (f"refs/heads/{change}", f"refs/remotes/origin/{change}"):
+        if git("rev-parse", "--verify", "--quiet", reference, check=False):
+            return commit(reference)
+    raise Refused(f"{change} is neither a pull request's number nor a branch here")
+
+
+def carried(head: str) -> list[Steps]:
+    """The steps files a branch changes, at its head."""
+    base = git("merge-base", "origin/main", head)
+    found = []
+    for path in git("diff", "--name-only", "--diff-filter=d", "-z", f"{base}...{head}").split("\0"):
+        if path.endswith(".sh"):
+            body = git("show", f"{head}:{path}") + "\n"
+            if any(key == "options" for key, _ in HEADER.findall(body)):
+                found.append(read_steps(path, body))
+    return found
+
+
+def steps_of(change: str, head: str) -> list[Steps]:
+    directory = REGISTERED / slug(change)
+    if directory.is_dir():
+        found = [read_steps(str(path), path.read_text()) for path in sorted(directory.glob("*.sh"))]
+        if found:
+            return found
+    found = carried(head)
+    if not found:
+        raise Refused(f"{title(change)} has no steps: its branch changes no .sh file with an `# evidence options:` "
+                      f"line, and none is registered. Register one with: scripts/evidence-batch register {change} FILE")
+    return found
+
+
+def register(change: str, files: list[Path]) -> None:
+    for file in files:
+        if not file.is_file():
+            raise Refused(f"no steps file: {file}")
+        read_steps(str(file), file.read_text())
+    if len({file.stem for file in files}) < len(files):
+        raise Refused("two of the files have the same name")
+    REGISTERED.mkdir(parents=True, exist_ok=True)
+    incoming = Path(tempfile.mkdtemp(prefix=".new-", dir=REGISTERED))
+    for file in files:
+        shutil.copyfile(file, incoming / f"{file.stem}.sh")
+    directory = REGISTERED / slug(change)
+    shutil.rmtree(directory, ignore_errors=True)
+    incoming.rename(directory)
+    print(f"registered {', '.join(file.name for file in files)} for {title(change)}")
+
+
+def gather(changes: list[str], after: str | None = None) -> list[Steps]:
+    """Every file to run, once each, with the changes it is for."""
+    files: dict[str, Steps] = {}
+    refused = []
+    for change in changes:
+        try:
+            head = head_of(change)
+            if after and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", head, after],
+                                        capture_output=True).returncode:
+                raise Refused(f"{title(change)} is at {head[:12]}, which After ({after[:12]}) doesn't contain")
+            for steps in steps_of(change, head):
+                files.setdefault(steps.body, steps).changes.append(change)
+        except Refused as error:
+            refused.append(str(error))
+    if refused:
+        raise Refused("\n".join(refused))
+    return list(files.values())
+
+
+def task_names(batch: str, files: list[Steps]) -> list[str]:
+    names: list[str] = []
+    for steps in files:
+        last = slug(steps.changes[0].rsplit("/", 1)[-1])
+        name = f"{batch}-{last}"[:TASK_LENGTH].rstrip("-")
+        number = 1
+        while name in names:
+            number += 1
+            name = f"{f'{batch}-{last}'[:TASK_LENGTH - 2].rstrip('-')}-{number}"
+        names.append(name)
+    return names
+
+
+class Pair:
+    """One steps file's two sides: their capture, and what came of it."""
+
+    def __init__(self, steps: Steps, name: str, directory: Path, settings: argparse.Namespace, after: str,
+                 before: str, tool: str):
+        self.steps, self.name, self.directory, self.settings = steps, name, directory, settings
+        self.after, self.tool = after, tool
+        self.before = commit(steps.keys["before"]) if steps.keys.get("before") else before
+        self.task = STATE / "cev" / name
+        self.log = directory / f"{name}.log"
+        self.receipt = directory / f"{name}.json"
+        self.key = hashlib.sha256("\0".join((self.before, after, tool, steps.body)).encode()).hexdigest()
+        self.problems: list[str] = []
+        self.notes: list[str] = []
+        self.sheets: list[Path] = []
+        self.pictures = 0
+
+    @property
+    def title(self) -> str:
+        return " ".join(map(title, self.steps.changes))
+
+    def complete(self) -> bool:
+        try:
+            return json.loads(self.receipt.read_text()) == {"key": self.key, "complete": True}
+        except (OSError, ValueError):
+            return False
+
+    def capture(self) -> int:
+        body = self.directory / f"{self.name}.sh"
+        body.write_text(self.steps.body)
+        command = [str(ROOT / "scripts/native-evidence"), "--remote", self.settings.host, "--task", str(self.task),
+                   "pair", "--together", "--before", self.before, "--after", self.after]
+        if self.settings.after_from:
+            command += ["--after-from", self.settings.after_from]
+        command += ["--steps", str(body), *shlex.split(self.steps.keys["options"])]
+        with self.log.open("w") as log:
+            return subprocess.run(
+                command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                env={**os.environ, "CAGENTS_EVIDENCE_REMOTE_TOOL_COMMIT": self.tool}).returncode
+
+    def take(self) -> "Pair":
+        kept = not self.settings.again and self.complete()
+        status = 0
+        if not kept:
+            self.receipt.unlink(missing_ok=True)
+            # What an earlier run took says nothing about this one.
+            for name in ("manifest.tsv", "steps.tsv"):
+                (self.task / "shots" / name).unlink(missing_ok=True)
+            status = self.capture()
+        self.judge(status)
+        if not self.problems:
+            self.receipt.write_text(json.dumps({"key": self.key, "complete": True}))
+        return self
+
+    def judge(self, status: int) -> None:
+        shots = self.task / "shots"
+        stopped = {}
+        with contextlib.suppress(OSError):
+            for line in (shots / "steps.tsv").read_text().splitlines():
+                side, result, where = line.split("\t")
+                if result != "0":
+                    stopped[side] = where
+                    self.problems.append(f"the {side} side stopped" + (f" at: {where}" if where else
+                                         " at a command of its own, not a `drive`; see the log"))
+        taken: dict[str, dict[str, Path]] = {}
+        revisions = {}
+        with contextlib.suppress(OSError):
+            for line in (shots / "manifest.tsv").read_text().splitlines():
+                image, revision = line.split("\t")[:2]
+                if (match := SHOT.fullmatch(image)) and (shots / image).is_file():
+                    revisions[match[1]] = revision
+                    taken.setdefault(match[2], {})[match[1]] = shots / image
+        if status and not stopped:
+            self.problems.append(f"the capture failed with status {status}: {last_line(self.log)}")
+        only = {"after": self.steps.names("after-only"), "before": self.steps.names("before-only")}
+        optional = self.steps.names("optional")
+        for name in sorted((only["after"] | only["before"]) - taken.keys()):
+            taken[name] = {}
+        # In the order After took them, which is the order of its steps.
+        rows = []
+        for name in sorted(taken, key=lambda name: ("after" not in taken[name], name == STOPPED)):
+            sides = taken[name]
+            row = Row(name, sides)
+            rows.append(row)
+            if name == STOPPED:
+                row.text = {side: f"{side} did not stop" for side in ("before", "after")}
+                continue
+            for side, other in (("before", "after"), ("after", "before")):
+                if side in sides:
+                    continue
+                if name in only[other]:
+                    row.text[side] = f"{other.capitalize()} only"
+                elif name in optional:
+                    row.text[side] = "Not taken; optional"
+                    self.notes.append(f"{side}-{name} was not taken; the file calls it optional")
+                else:
+                    row.text[side] = "MISSING"
+                    self.problems.append(f"{side}-{name} is missing")
+            if len(sides) == 2:
+                row.compare()
+                if row.same:
+                    self.notes.append(f"{name} is {row.note}")
+        self.pictures = sum(len(row.sides) for row in rows)
+        if not self.pictures:
+            return
+        self.problems += self.identities([path for row in rows for path in row.sides.values()])
+        self.sheets = sheets(self.directory / f"{self.name}.webp", self.heading(revisions), rows)
+
+    def heading(self, revisions: dict[str, str]) -> str:
+        sides = (f"{side.capitalize()}: {revisions[side][:10]}" for side in ("before", "after") if side in revisions)
+        return "   ".join((self.title, *sides))
+
+    def identities(self, images: list[Path]) -> list[str]:
+        """Pictures that may show whose machine or account this is."""
+        host = self.settings.host.rsplit("@", 1)[-1]
+        done = subprocess.run([str(ROOT / "scripts/pr-screenshots"), "scan", "--evidence-host", self.settings.host,
+                               "--identity", host, *map(str, images)], cwd=ROOT, capture_output=True, text=True)
+        if done.returncode == 0:
+            return []
+        if done.returncode != 1:
+            return [f"the pictures were not checked for identities: {done.stderr.strip()}"]
+        found = re.findall(r"([^/\s]+\.webp) shows (.*)", done.stderr)
+        return [f"{image} may show {finding}; look before publishing it" for image, finding in found]
+
+    def report(self) -> str:
+        lines = [f"{self.title}: {'NOT COMPLETE' if self.problems else 'complete'}, {self.pictures} pictures"]
+        lines += [f"  ! {problem}" for problem in self.problems]
+        lines += [f"  - {note}" for note in self.notes]
+        lines += [f"  sheet: {sheet}" for sheet in self.sheets]
+        lines += [f"  pairs: {self.task}/shots", f"  log: {self.log}"]
+        return "\n".join(lines)
+
+
+def last_line(path: Path) -> str:
+    with contextlib.suppress(OSError):
+        lines = path.read_text().strip().splitlines()
+        if lines:
+            return lines[-1]
+    return "no output"
+
+
+def magick(*arguments: str) -> str:
+    done = subprocess.run(["magick", *arguments], capture_output=True, text=True)
+    if done.returncode:
+        raise RuntimeError(f"magick: {done.stderr.strip()}")
+    return done.stdout
+
+
+class Row:
+    """One picture's two sides on a sheet."""
+
+    def __init__(self, name: str, sides: dict[str, Path]):
+        self.name, self.sides = name, sides
+        self.text: dict[str, str] = {}
+        self.note = ""
+        self.same = False
+
+    def compare(self) -> None:
+        before, after = (magick("identify", "-format", "%wx%h", str(self.sides[side])) for side in ("before", "after"))
+        if before != after:
+            self.note = f"sizes differ: {before} and {after}"
+            return
+        # Over what lossy compression changes by itself.
+        count, area = magick(str(self.sides["before"]), str(self.sides["after"]), "-compose", "difference",
+                             "-composite", "-alpha", "off", "-grayscale", "Rec709Luma", "-threshold", "5%", "-format",
+                             "%[fx:round(mean*w*h)]|%@", "info:").split("|")
+        pixels = int(float(count))
+        self.same = pixels < FEW
+        self.note = ("identical on both sides" if not pixels else
+                     f"almost identical: {pixels} pixels differ, at {area}" if self.same else f"differs within {area}")
+
+
+def font() -> list[str]:
+    with contextlib.suppress(OSError):
+        found = subprocess.run(["fc-match", "-f", "%{file}", "sans"], capture_output=True, text=True).stdout
+        if found:
+            return ["-font", found]
+    return []
+
+
+def sheets(target: Path, heading: str, rows: list[Row]) -> list[Path]:
+    """The rows at full size under each other, on as many sheets as they need."""
+    for old in target.parent.glob(f"{target.stem}*.webp"):
+        if re.fullmatch(rf"{re.escape(target.stem)}(-sheet\d+)?", old.stem):
+            old.unlink()
+    sizes = {path: tuple(map(int, magick("identify", "-format", "%w %h", str(path)).split()))
+             for row in rows for path in row.sides.values()}
+    width = max(size[0] for size in sizes.values())
+    face = font()
+
+    def strip(text: str, size: int, colour: str = "#202124") -> list[str]:
+        # Never first in the text, where @ would name a file to read.
+        shown = text.replace("\\", "\\\\").replace("%", "%%")
+        return ["(", "-size", f"{2 * width + 36}x{2 * size}", f"xc:{colour}", *face, "-fill", "white", "-pointsize",
+                str(size), "-gravity", "west", "-annotate", "+12+0", f" {shown}", ")"]
+
+    def panel(row: Row, side: str, height: int) -> list[str]:
+        place = ["-background", "#202124", "-gravity", "northwest"]
+        if side in row.sides:
+            return ["(", str(row.sides[side]), "-alpha", "off", *place, "-extent", f"{width}x{height}", ")"]
+        text = row.text.get(side, "")
+        return ["(", "-size", f"{width}x{height}", f"xc:{'#7a1f1f' if text == 'MISSING' else '#3c4043'}", *face,
+                "-fill", "white", "-pointsize", "36", "-gravity", "center", "-annotate", "0", f" {text}", ")"]
+
+    pages: list[list[Row]] = [[]]
+    used = 0
+    for row in rows:
+        height = max((sizes[path][1] for path in row.sides.values()), default=120) + 60
+        if pages[-1] and used + height > SHEET_HEIGHT - 80:
+            pages.append([])
+            used = 0
+        pages[-1].append(row)
+        used += height
+    made = []
+    for number, page in enumerate(pages, 1):
+        command = ["-background", "#202124", *strip(f"{heading}   Before left, After right", 28)]
+        for row in page:
+            height = max((sizes[path][1] for path in row.sides.values()), default=120)
+            command += [*strip(f"{row.name}   {row.note}", 22),
+                        "(", *panel(row, "before", height), "-size", f"36x{height}", "xc:#202124",
+                        *panel(row, "after", height), "+append", ")"]
+        path = target if len(pages) == 1 else target.with_name(f"{target.stem}-sheet{number}.webp")
+        magick(*command, "-append", "-quality", "90", str(path))
+        made.append(path)
+    return made
+
+
+def send(host: str, batch: str, paths: list[Path]) -> str | None:
+    """Puts the sheets on the host too; returns where, or None."""
+    directory = f".local/state/cev-batch/{batch}"
+    options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    made = subprocess.run(["ssh", *options, host, f"mkdir -p {directory}"], stdin=subprocess.DEVNULL)
+    if made.returncode or subprocess.run(["scp", "-q", *options, *map(str, paths), f"{host}:{directory}/"],
+                                         stdin=subprocess.DEVNULL).returncode:
+        return None
+    return f"{host}:~/{directory}"
+
+
+def run(options: argparse.Namespace) -> int:
+    git("fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    after = commit(options.after)
+    before = commit(options.before) if options.before else git("merge-base", "origin/main", after)
+    tool = commit(options.tool) if options.tool else after
+    if "with-slot)" not in git("show", f"{tool}:scripts/native-evidence", check=False):
+        raise Refused(f"{tool[:12]} has no `native-evidence with-slot`, which captures both sides in one slot; "
+                      "name a commit that has it, and After's fixtures, with --tool")
+    files = gather(options.changes, after)
+    directory = STATE / "cev-batch" / options.batch
+    directory.mkdir(parents=True, exist_ok=True)
+    pairs = [Pair(steps, name, directory, options, after, before, tool)
+             for steps, name in zip(files, task_names(options.batch, files))]
+    (directory / "tasks").write_text("".join(f"{options.host}\t{pair.task}\n" for pair in pairs))
+    print(f"{len(pairs)} to take for {len(options.changes)} changes: before {before[:12]}, after {after[:12]}", flush=True)
+    finished = {}
+    with futures.ThreadPoolExecutor(options.at_once) as pool:
+        for done in futures.as_completed([pool.submit(pair.take) for pair in pairs]):
+            pair = done.result()
+            finished[pair.name] = pair.report()
+            print(finished[pair.name], flush=True)
+    (directory / "report.txt").write_text("\n".join(finished[pair.name] for pair in pairs) + "\n")
+    made = [sheet for pair in pairs for sheet in pair.sheets]
+    if made:
+        where = send(options.host, options.batch, made)
+        print(f"sheets on the host: {where}" if where else f"the sheets could not be copied to {options.host}")
+    incomplete = [pair.title for pair in pairs if pair.problems]
+    print(f"not complete: {', '.join(incomplete)}" if incomplete else "every change is complete")
+    return 1 if incomplete else 0
+
+
+def cancel(batch: str) -> int:
+    try:
+        tasks = (STATE / "cev-batch" / batch / "tasks").read_text().splitlines()
+    except OSError:
+        raise Refused(f"no batch {batch} has run here") from None
+    results = [subprocess.run([str(ROOT / "scripts/native-evidence"), "--remote", host, "--task", task, "cancel"]).returncode
+               for host, task in (line.split("\t") for line in tasks) if Path(task).is_dir()]
+    return 1 if any(results) else 0
+
+
+def main(arguments: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="evidence-batch", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    take = commands.add_parser("run", help="capture and compare every change's pictures")
+    take.add_argument("batch")
+    take.add_argument("changes", nargs="+", metavar="CHANGE")
+    take.add_argument("--after", required=True, metavar="REV")
+    take.add_argument("--after-from", metavar="TASK", help="the evidence task on HOST that holds After's build")
+    take.add_argument("--before", metavar="REV", help="where After left origin/main by default")
+    take.add_argument("--tool", metavar="REV", help="where the fixtures and native-evidence come from; After by default")
+    take.add_argument("--at-once", type=int, default=2, choices=range(1, 9), metavar="N",
+                      help="pairs at once, each in a native slot (default 2)")
+    take.add_argument("--again", action="store_true", help="take complete pairs again too")
+    take.add_argument("--host", default=os.environ.get("CAGENTS_EVIDENCE_REMOTE") or "fw16")
+    keep = commands.add_parser("register", help="keep a change's steps files")
+    keep.add_argument("change")
+    keep.add_argument("files", nargs="+", type=Path)
+    show = commands.add_parser("steps", help="print the steps files run would use")
+    show.add_argument("changes", nargs="+", metavar="CHANGE")
+    commands.add_parser("cancel", help="end a batch's running pairs").add_argument("batch")
+    options = parser.parse_args(arguments)
+    if hasattr(options, "batch") and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,7}", options.batch):
+        parser.error("BATCH is 1-8 letters, digits or hyphens")
+    try:
+        if options.command == "run":
+            return run(options)
+        if options.command == "cancel":
+            return cancel(options.batch)
+        if options.command == "register":
+            register(options.change, options.files)
+        else:
+            for steps in gather(options.changes):
+                print(f"{' '.join(map(title, steps.changes))}: {steps.name}  {steps.keys['options']}")
+        return 0
+    except Refused as error:
+        print(f"evidence-batch: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

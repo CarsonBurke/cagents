@@ -3258,12 +3258,11 @@ script, the module's tests for a contained edit, another train for the rest.
 `main` moves as they land, so build the next train rather than adding to this
 one.
 
-`--evidence TASK` also builds the union as that task's after side. Each change
-then captures its own states from it, in its own task:
+`--evidence TASK` also builds the union as that task's after side. One command
+then captures [every change's pictures](#pictures-for-several-changes) from it:
 
 ```sh
-scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs \
-    pair --before origin/main --after UNION --after-from train --steps pr1234-prs.sh
+scripts/evidence-batch run b7 1234 1240 --after UNION --after-from train
 ```
 
 One train runs at a time per repository, and a full one can take hours in the
@@ -3797,6 +3796,15 @@ session too. With `--keep-state`,
 which carries the fixture's state from one session to the next, the before
 side runs first.
 
+With `--together`, both sides are built first and then take their pictures in
+one native slot, one session after the other, so the pair waits for a slot
+once. A step that fails ends its own side only: the other still runs, the
+pictures taken so far come back, and `SIDE-steps-stopped.webp` shows what was on
+screen. `shots/steps.tsv` gives each side's exit status and the `drive` command
+that failed. Each session may use half the slot's 30 minutes. With a `--limit`
+over 900 seconds, each side takes a slot of its own. A hand-written script gets
+the same with `native-evidence with-slot COMMAND`, whose sessions share a slot.
+
 To fix a failed step against the app as the steps left it, add
 `--keep-on-failure SECONDS`: the side whose steps failed keeps its session,
 and its native slot, for up to that long, never past its `--limit`. The
@@ -4002,6 +4010,37 @@ To mask an identity, edit the copy in `shots/` and publish that; the tool's
 original stays in `raw/`, which `publish` refuses. OCR misses tiny, faint or
 stylized text and avatars, so look at each image too: a clean
 check does not prove an image is safe. Prefer fixture accounts to masking.
+
+### Pictures for several changes
+
+`scripts/evidence-batch run BATCH CHANGE... --after UNION --after-from TASK`
+takes the pictures of every pull request or branch in a batch from one build,
+with `pair --together` for each. A change brings its own steps: a file its
+branch adds or edits, or one registered with
+`scripts/evidence-batch register CHANGE FILE...`, which wins. The file is an
+ordinary steps file with its session's options in a comment:
+
+```sh
+# evidence options: --width 1200 --codex tool-rows
+# evidence after-only: undone
+```
+
+`after-only` and `before-only` name the pictures the other side can't have, so
+that any other missing picture counts as missing. `optional` names pictures that
+may be missing, and `before: REV` gives the file a before revision of its own.
+`scripts/evidence-batch steps CHANGE...` prints what a run would use.
+
+Before anything runs, the command refuses a change with no steps, or whose head
+isn't in the union. It reports each change as it finishes: where a side
+stopped, which pictures are missing, which pairs show no difference, and
+which may show an identity. It makes a contact sheet for each, Before left and
+After right, in `~/.local/state/cev-batch/BATCH` here and on the build host.
+Running it again takes only what wasn't complete. Look at every sheet before
+publishing: the command can't tell whether a picture shows the change.
+Say in each pull request that its After images show the union, and what is in it.
+
+The fixtures and `native-evidence` come from the union, or from the commit
+`--tool` names. Offline coverage: `python3 -I -B tests/evidence_batch.py`.
 
 ## Installer and package checks
 

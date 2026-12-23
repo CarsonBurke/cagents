@@ -517,13 +517,19 @@ that amount in each direction, in order. For example, `150` adds at least
 300 ms to a round trip. The relay bounds its queues, so a slow receiver still
 applies backpressure. The delay and bandwidth settings can be used together.
 
-The status bar shows the build host's real processor, memory and disk load
-unless `$CAGENTS_EVIDENCE_FIXTURE/device-stats` names fixed figures, such as
-`cpu=18,memory=42,disk=57` (each a whole percent, every part once); the
-website scene writes that file. The session passes it to the daemon, and to the fixture
-device's daemon, as `CAGENTS_DEVELOPMENT_DEVICE_STATS`, which only development
-builds read; a daemon given a malformed value refuses to start and says why in
-its log.
+The status bar shows a fixed processor, memory and disk load, so a machine's
+own doesn't make the two sides' pictures differ: `cpu=18,memory=42,disk=57`,
+or what `$CAGENTS_EVIDENCE_FIXTURE/device-stats` holds in that form (each a
+whole percent, every part once). The session passes it to the daemon, and to
+the fixture device's daemon, as `CAGENTS_DEVELOPMENT_DEVICE_STATS`, which only
+development builds read; a daemon given a malformed value refuses to start and
+says why in its log.
+
+The app calls the computer `workstation`, not by the build host's name, which
+pull requests must not show. `tests/fixtures/neutral-host-name.c`, compiled and
+preloaded by the session, answers `gethostname` for the app, its command and
+its daemon. Programs those start, such as a shell in a terminal, still get the
+real name, so a scene must not show a prompt or command that prints it.
 
 To lose the device, create `devices/fixture-device/unreachable`: from the next
 connection on, `ssh` refuses it as it would a computer gone off the network,

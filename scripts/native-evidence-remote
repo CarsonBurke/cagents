@@ -1147,7 +1147,7 @@ cmd_pair() {
     local before_checkout=$source_checkout before_head=$source_head before_commit=$source_commit
     # The tool as the pair started, even if its checkout changes meanwhile.
     local pair_tool_commit
-    pair_tool_commit=$(snapshot "$tool_source")
+    pair_tool_commit=${CAGENTS_EVIDENCE_REMOTE_TOOL_COMMIT:-$(snapshot "$tool_source")}
     # The after side, the change under review, runs first, so steps that
     # fail on it end the pair before the before side is built or takes a
     # native slot. A state kept for the next session goes from before to after.
