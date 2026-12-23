@@ -175,6 +175,8 @@ pub(super) struct DiffFind {
     corpus: Option<(Texts, Arc<OnceLock<Corpus>>)>,
     /// The query `matches` answers, or `error` does.
     query: Option<Query>,
+    /// The comparison changed since `query` was answered.
+    stale: bool,
     matches: Arc<DiffMatches>,
     error: Option<String>,
     current: usize,
@@ -308,9 +310,10 @@ impl RepositoryRuntime {
             // what is on screen.
             find.origin = None;
             find.active = None;
+            find.stale = true;
             // The rows it names are gone.
             find.matches = Arc::default();
-        } else if self.diff_find.query.as_ref() == Some(&query) {
+        } else if !self.diff_find.stale && self.diff_find.query.as_ref() == Some(&query) {
             self.diff_find.active = None;
             if std::mem::take(&mut self.diff_find.stepped) {
                 return self.show_diff_match();
@@ -405,6 +408,7 @@ impl RepositoryRuntime {
         }
         let find = &mut self.diff_find;
         find.query = Some(query);
+        find.stale = false;
         (find.matches, find.error) = match result {
             Ok(matches) => (matches, None),
             Err(error) => (Arc::default(), Some(error)),

@@ -297,6 +297,26 @@ fn a_long_comparison_is_read_away_from_the_interface() {
     assert_eq!(position(&pane), (0, 5_000));
 }
 
+/// Whatever else happens while a long comparison that changed is read again,
+/// its matches still arrive, and the one Find was on stays the one.
+#[test]
+fn a_long_comparison_that_changed_is_searched_to_the_end() {
+    let text = "line number\n".repeat(8_000);
+    let mut pane = Pane::new("", &text);
+    find(&mut pane, "number");
+    step(&mut pane, true);
+    let model = build_diff("", &format!("{text}one more number\n"));
+    pane.runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(super::super::tests::staged_text_diff(model)),
+    );
+    let search = pane.runtime.sync_diff_find(pane.card);
+    let meanwhile = pane.runtime.sync_diff_find(pane.card);
+    assert!(pane.runtime.diff_find.searching());
+    settle_find_tasks(&mut pane.runtime, Task::batch([search, meanwhile]));
+    assert_eq!(position(&pane), (1, 8_001));
+}
+
 #[test]
 #[ignore = "explicit measurement of opening Find on 100,000 lines"]
 fn opening_find_on_a_very_large_comparison() {
