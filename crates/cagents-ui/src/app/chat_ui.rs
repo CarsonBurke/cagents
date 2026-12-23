@@ -189,6 +189,9 @@ mod held_first_send;
 mod history_resume;
 mod literal_content;
 mod logical_prose;
+mod new_chat_scope;
+use new_chat_scope::carry_project_unchosen;
+pub use new_chat_scope::{DeviceWindow, ScopeKind};
 mod opening_name;
 mod page_previews;
 mod pending_admission;
@@ -221,6 +224,7 @@ mod thumbnails;
 mod tool_text;
 mod turn;
 mod unanswered;
+pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
 mod view;
@@ -511,6 +515,8 @@ pub enum Removal {
 pub enum SearchPicker {
     Model,
     Account,
+    /// A new chat's project or device, whichever is open.
+    Scope,
 }
 
 impl SearchPicker {
@@ -519,6 +525,7 @@ impl SearchPicker {
         match self {
             Self::Model => "chat-model-search",
             Self::Account => ACCOUNT_SEARCH_CONTROL,
+            Self::Scope => new_chat_scope::SCOPE_SEARCH_CONTROL,
         }
     }
 }
@@ -1162,6 +1169,8 @@ pub(super) struct State {
     /// The model and effort of drafts whose runtime has been dropped, and what
     /// the saved window held, until their draft opens again.
     draft_models: HashMap<CardId, ChatDraftModel>,
+    /// The new chat a project folder is being opened for.
+    pub(in crate::app) awaiting_folder: Option<Target>,
     /// The conversation each card attached to when another window started its
     /// draft. If that window's start fails, the shared pane goes back to the
     /// same conversation as a draft, and so does this card.
@@ -1280,6 +1289,7 @@ impl Default for State {
             recovered_draft_selections: HashMap::new(),
             restored_draft_queues: HashMap::new(),
             draft_models: HashMap::new(),
+            awaiting_folder: None,
             peer_started: HashMap::new(),
             waiting: HashMap::new(),
             restored_queues: HashMap::new(),
@@ -1416,6 +1426,7 @@ impl State {
             held_workspace_forks: _,
             held_background_reopens: _,
             rejected_draft_models: _,
+            awaiting_folder: _,
             copied_images: _,
             dictation: _,
         } = self;
@@ -4355,6 +4366,10 @@ pub(super) struct Runtime {
     /// What the open account choice's search holds, or `None` when it lists
     /// few enough accounts to show without one. Set as it opens.
     account_query: Option<String>,
+    /// A new chat's open project or device choice.
+    scope_picker: Option<new_chat_scope::ScopePicker>,
+    /// The device whose window this new chat is on its way to.
+    placing: Option<new_chat_scope::Placing>,
     picker_focus: usize,
     picker_keyboard: bool,
     /// Where the open picker returns the keyboard on Escape, when that is
@@ -4890,6 +4905,7 @@ fn local_return_launch(
         fresh.reset_owned_codex_listener();
         let mut recipe = fresh.launch.recipe;
         recipe.environment.remove(REMEMBERED_DRAFT_PERMISSION);
+        recipe.environment.remove(new_chat_scope::PROJECT_UNCHOSEN);
         if session.launch.provider == Provider::Codex {
             // The native launch reserves a local server before one exists.
             // An interactive fresh CLI creates its own managed server.
@@ -4986,6 +5002,10 @@ mod remembered_mode_tests;
 #[cfg(test)]
 #[path = "chat_ui/draft_images_tests.rs"]
 mod draft_images_tests;
+
+#[cfg(test)]
+#[path = "chat_ui/new_chat_scope_tests.rs"]
+mod new_chat_scope_tests;
 
 #[cfg(test)]
 #[path = "chat_ui/startup_restore_tests.rs"]

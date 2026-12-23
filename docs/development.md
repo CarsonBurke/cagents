@@ -2659,7 +2659,11 @@ for integration targets, broader suites and explicit ignored-test workflows.
 and `host` lanes on GitHub's hosted runners, taking no build slot on fw16. The
 `dictate` and `cef` lanes, native evidence and every measurement still need
 fw16. Each lane is one job, `Rust LANE`, that runs what `mise run test:LANE`
-runs, so it also fails on a warning from the workspace's crates.
+runs, so it also fails on a warning from the workspace's crates. The `host` lane
+runs the daemon's own unit tests beside its other test programs, which take about
+as long together. Those tests must not share a port, a fixed path or other machine
+state with another program's. The artifact described below has a log for each part,
+`test.log` and `test-others.log`.
 
 Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
 changes only guides, the website or the mobile clients, which no lane builds or

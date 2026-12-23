@@ -2021,33 +2021,26 @@ impl Runtime {
                 false,
             );
         }
-        let mut rows = vec![
-            widget::row::with_children(vec![
-                heading_mark(
-                    incident.kind,
-                    incident.current() && !cleared,
-                    blocked_start.is_some(),
-                )
-                .view(),
-                design::transcript(if let Some(reopen) = blocked_start {
-                    if self.is_draft() {
-                        reopen.draft_headline()
-                    } else {
-                        reopen.headline()
-                    }
-                    .to_owned()
-                } else {
-                    summary
-                })
-                .width(Length::Fill)
-                .into(),
-            ])
-            .spacing(space::S)
-            .align_y(Alignment::Start)
-            .into(),
-        ];
+        let mark = heading_mark(
+            incident.kind,
+            incident.current() && !cleared,
+            blocked_start.is_some(),
+        )
+        .view();
+        let heading = if let Some(reopen) = blocked_start {
+            if self.is_draft() {
+                reopen.draft_headline()
+            } else {
+                reopen.headline()
+            }
+            .to_owned()
+        } else {
+            summary
+        };
+        let mut body = Vec::new();
+        let mut controls = Vec::new();
         if let Some(reason) = incident.reason.as_ref().filter(|_| blocked_start.is_none()) {
-            rows.push(design::caption(reason.clone()).width(Length::Fill).into());
+            body.push(card_text(reason.clone()));
         }
         if !cleared && blocked_start.is_none() {
             let guidance = reset_controls.as_ref().map_or_else(
@@ -2055,11 +2048,11 @@ impl Runtime {
                 |controls| controls.limit_guidance(&incident.summary, incident.guidance),
             );
             if !guidance.is_empty() {
-                rows.push(design::caption(guidance).width(Length::Fill).into());
+                body.push(card_text(guidance));
             }
         }
         if incident.kind == Some(FailureKind::NoAllowance) && blocked_start.is_none() {
-            rows.push(
+            controls.push(
                 crate::ui_controls::button::secondary("Open accounts")
                     .on_press(Message::AccountUi(crate::app::account_ui::Action::OpenPane))
                     .into(),
@@ -2070,30 +2063,63 @@ impl Runtime {
                 .as_ref()
                 .and_then(|controls| controls.for_limit(&incident.summary))
         {
-            rows.push(
+            body.push(
                 controls
                     .on_surface(format!("chat/{}/{}", self.target.card, incident.key))
                     .view(),
             );
         }
-        if !incident.explained {
-            rows.push(self.failure_diagnostics(incident, design::sunken));
-        }
-        let card = widget::container(
-            widget::column::with_children(rows)
-                .spacing(space::S)
-                .width(Length::Fill),
+        (
+            self.failure_card(
+                mark,
+                heading,
+                body,
+                controls,
+                (!incident.explained).then_some(incident),
+            ),
+            true,
         )
-        .class(design::surface(
-            Some(design::sunken),
-            [design::RADIUS_M; 4],
-            false,
-        ))
-        .padding([space::S, space::M])
-        .width(Length::Fill)
-        .max_width(design::READABLE_MEASURE)
-        .into();
-        (card, true)
+    }
+
+    /// The one card for a failure that needs the reader: what happened beside
+    /// its `mark`, then `body`, what is kept and what to do, then a row with
+    /// the card's own `controls`, the main one first, and the Details of
+    /// `incident`, which open beneath it.
+    pub(super) fn failure_card(
+        &self,
+        mark: Element<'static, Message>,
+        heading: String,
+        body: Vec<Element<'static, Message>>,
+        mut controls: Vec<Element<'static, Message>>,
+        incident: Option<&Incident>,
+    ) -> Element<'static, Message> {
+        let mut rows = vec![
+            widget::row::with_children(vec![
+                mark,
+                design::transcript(heading).width(Length::Fill).into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Start)
+            .into(),
+        ];
+        rows.extend(body);
+        controls.extend(incident.map(|incident| self.diagnostics_toggle(incident)));
+        if !controls.is_empty() {
+            let controls: Element<'static, Message> = widget::flex_row(controls)
+                .spacing(step::GAP_S as u16)
+                .into();
+            rows.push(match incident {
+                Some(incident) => crate::interaction::keyed_list_rows(vec![(
+                    self.failure_controls_owner(incident),
+                    controls,
+                )]),
+                None => controls,
+            });
+        }
+        rows.extend(
+            incident.and_then(|incident| self.opened_diagnostics(incident, design::sunken)),
+        );
+        notice_card(rows)
     }
 
     fn timeline_notice_mark(&self, incident: &Incident, cleared: bool) -> HeadingMark {
@@ -2275,6 +2301,7 @@ impl Runtime {
     /// An incident's Copy details action, with what its last copy said.
     fn details_copy(&self, incident: &Incident) -> Element<'static, Message> {
         let copy = crate::ui_controls::button::quiet("Copy details")
+            .outdent()
             .name(format!(
                 "Copy original diagnostics for {}",
                 incident.summary
@@ -2347,42 +2374,69 @@ impl Runtime {
         Some(rows)
     }
 
-    /// An incident's disclosure, copy action and, when expanded, its
-    /// diagnostic preview. `surface` is the fill it is drawn on, which the
-    /// scrolling preview fades into.
-    pub(super) fn failure_diagnostics(
-        &self,
-        incident: &Incident,
-        surface: fn(&cosmic::Theme) -> iced::Color,
-    ) -> Element<'static, Message> {
-        let target = self.target;
+    /// A button that opens and closes an incident's
+    /// [`Self::opened_diagnostics`], for a card with a row of its own.
+    pub(super) fn diagnostics_toggle(&self, incident: &Incident) -> Element<'static, Message> {
         let open = self.failure_ui.expanded.contains(&incident.key);
-        let mut rows = Vec::new();
-        // The notice's heading already marks the failure; a second failure
-        // glyph here would read as another problem.
-        rows.push(disclosure::row(
-            if open { "Hide details" } else { "Details" }.to_owned(),
-            format!(
+        crate::ui_controls::button::quiet(if open { "Hide details" } else { "Details" })
+            .name(format!(
                 "{} technical details for {}",
                 if open { "Hide" } else { "Show" },
                 incident.summary
-            ),
-            Icon::Info,
-            None,
-            None,
-            Some(open),
-            Some(Action::ToggleFailure(target, incident.key.clone())),
-        ));
-        rows.push(self.details_copy(incident));
-        if open && let Some(preview) = self.diagnostic_preview(incident, surface) {
-            rows.extend(preview);
+            ))
+            .keep_room_for(["Details", "Hide details"])
+            .on_press(action(Action::ToggleFailure(
+                self.target,
+                incident.key.clone(),
+            )))
+            .into()
+    }
+
+    /// An incident's diagnostic preview and copy action, once opened.
+    pub(super) fn opened_diagnostics(
+        &self,
+        incident: &Incident,
+        surface: fn(&cosmic::Theme) -> iced::Color,
+    ) -> Option<Element<'static, Message>> {
+        if !self.failure_ui.expanded.contains(&incident.key) {
+            return None;
         }
+        let mut rows = self
+            .diagnostic_preview(incident, surface)
+            .unwrap_or_default();
+        rows.push(self.details_copy(incident));
         let body: Element<'static, Message> = widget::column::with_children(rows)
             .spacing(space::S)
             .width(Length::Fill)
             .into();
-        crate::interaction::keyed_list_rows(vec![(self.failure_controls_owner(incident), body)])
+        Some(crate::interaction::keyed_list_rows(vec![(
+            self.failure_controls_owner(incident),
+            body,
+        )]))
     }
+}
+
+/// A line of a [`Runtime::failure_card`]'s body.
+pub(super) fn card_text(text: String) -> Element<'static, Message> {
+    design::caption(text).width(Length::Fill).into()
+}
+
+/// A notice set apart from the timeline, holding `rows`.
+pub(super) fn notice_card(rows: Vec<Element<'static, Message>>) -> Element<'static, Message> {
+    widget::container(
+        widget::column::with_children(rows)
+            .spacing(space::S)
+            .width(Length::Fill),
+    )
+    .class(design::surface(
+        Some(design::sunken),
+        [design::RADIUS_M; 4],
+        false,
+    ))
+    .padding([space::S, space::M])
+    .width(Length::Fill)
+    .max_width(design::READABLE_MEASURE)
+    .into()
 }
 
 /// What a notice drawn as a line of the timeline speaks for.

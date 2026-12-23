@@ -31,9 +31,8 @@ pub fn default_disposable_ignored_directories() -> Vec<String> {
 
 /// The ignored entries of a removal's inspection that a person may have made,
 /// and how many of the `total` the inspection counted without listing. Only a
-/// wholly ignored directory by a `disposable` name is left out. An ignored
-/// file listed by itself, such as `build/.env`, is in a directory that also
-/// holds something Git doesn't ignore, so no tool is known to fill it.
+/// directory by a `disposable` name is left out. Git lists the files in one by
+/// themselves, such as `build/.env`, unless it ignores that directory.
 pub fn ignored_beyond<'a>(
     disposable: &[String],
     ignored: &'a [crate::worktree_content::IgnoredEntry],
@@ -109,23 +108,21 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     /// Enumerate ignored files, never collapsed directories: matching a known
     /// build directory must not accidentally permit a similarly named file.
+    ///
+    /// A build directory's name leaves out its content only where Git ignores
+    /// the directory as a whole. Otherwise a pattern picked out single files,
+    /// such as `build/.env`, and those are user data.
     pub fn notable_ignored_files(
         &self,
         worktree: &Path,
         cancellation: &CancellationToken,
     ) -> Result<Vec<RepoPath>, RepositoryError> {
-        let directories = self.disposable_ignored_directories(worktree, cancellation)?;
-        let names: HashSet<_> = directories.iter().map(OsStr::new).collect();
-        let disposable = |path: &RepoPath, directory: bool| {
-            let path = Path::new(path.as_os_str());
-            let directory = if directory { Some(path) } else { path.parent() };
-            directory
-                .into_iter()
-                .flat_map(Path::components)
-                .any(|component| names.contains(component.as_os_str()))
-        };
-        // Collapse wholly ignored directories first, so target/node_modules
-        // need not enumerate hundreds of thousands of disposable artifacts.
+        let names = self.disposable_ignored_directories(worktree, cancellation)?;
+        let names: HashSet<_> = names.iter().map(OsStr::new).collect();
+        // Collapse ignored directories first, so target/node_modules need not
+        // enumerate hundreds of thousands of disposable artifacts. Without
+        // empty directories, Git would leave out an ignored file beside an
+        // untracked one.
         let command = self.git_read(
             worktree,
             [
@@ -134,33 +131,18 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 "--ignored",
                 "--exclude-standard",
                 "--directory",
-                "--no-empty-directory",
                 "-z",
             ],
         );
-        let output = self.run_checked(&command, cancellation)?;
-        require_complete_inventory(&output)?;
-        let mut notable = std::collections::BTreeSet::new();
-        let mut directories = Vec::new();
-        for (index, raw) in nul_fields(&output.stdout, "ignored worktree files")?
+        let listed = self.ignored_records(&command, cancellation)?;
+        let (directories, mut files): (Vec<_>, Vec<_>) = self
+            .without_disposable(worktree, listed, &names, cancellation)?
             .into_iter()
-            .filter(|raw| !raw.is_empty())
-            .enumerate()
-        {
-            let directory = raw.ends_with(b"/");
-            let path = repo_path_field(raw, "ignored worktree files", index)?;
-            if disposable(&path, directory) {
-                continue;
-            }
-            if directory {
-                directories.push(path);
-            } else {
-                notable.insert(path);
-            }
-        }
+            .partition(|(_, directory)| *directory);
         // Expand only non-disposable directories, keeping exact file counts
         // and fingerprints rather than treating a whole folder as one file.
         // Small batches also keep ignored-prefix queries below argv limits.
+        let mut expanded = Vec::new();
         for batch in directories.chunks(64) {
             let mut arguments: Vec<OsString> = [
                 "ls-files",
@@ -173,32 +155,131 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .into_iter()
             .map(OsString::from)
             .collect();
-            arguments.extend(batch.iter().map(|path| path.as_os_str().to_owned()));
-            let output =
-                self.run_checked(&self.git_literal_read(worktree, arguments), cancellation)?;
-            require_complete_inventory(&output)?;
-            for (index, raw) in nul_fields(&output.stdout, "ignored worktree files")?
-                .into_iter()
-                .filter(|raw| !raw.is_empty())
-                .enumerate()
-            {
-                let directory = raw.ends_with(b"/");
-                let path = repo_path_field(raw, "ignored worktree files", index)?;
-                if disposable(&path, directory) {
-                    continue;
-                }
-                if directory {
-                    return Err(RepositoryError::InvalidOutput {
-                        field: "worktree_safety",
-                        reason: format!(
-                            "Cannot inspect all files inside ignored directory {path}; worktree was kept"
-                        ),
-                    });
-                }
-                notable.insert(path);
-            }
+            arguments.extend(batch.iter().map(|(path, _)| path.as_os_str().to_owned()));
+            expanded.extend(
+                self.ignored_records(&self.git_literal_read(worktree, arguments), cancellation)?,
+            );
         }
+        let expanded = self.without_disposable(worktree, expanded, &names, cancellation)?;
+        if let Some((path, _)) = expanded.iter().find(|(_, directory)| *directory) {
+            return Err(RepositoryError::InvalidOutput {
+                field: "worktree_safety",
+                reason: format!(
+                    "Cannot inspect all files inside ignored directory {path}; worktree was kept"
+                ),
+            });
+        }
+        files.extend(expanded);
+        let notable: std::collections::BTreeSet<_> =
+            files.into_iter().map(|(path, _)| path).collect();
         Ok(notable.into_iter().collect())
+    }
+
+    /// The paths an ignored-file listing names, and whether each is a directory.
+    fn ignored_records(
+        &self,
+        command: &CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<(RepoPath, bool)>, RepositoryError> {
+        let output = self.run_checked(command, cancellation)?;
+        require_complete_inventory(&output)?;
+        nul_fields(&output.stdout, "ignored worktree files")?
+            .into_iter()
+            .enumerate()
+            .filter(|(_, raw)| !raw.is_empty())
+            .map(|(index, raw)| {
+                let path = repo_path_field(raw, "ignored worktree files", index)?;
+                Ok((path, raw.ends_with(b"/")))
+            })
+            .collect()
+    }
+
+    /// `records` without what tools make again: the content of directories by
+    /// a disposable name that Git ignores as a whole, and the bytecode Python
+    /// keeps in `__pycache__`, which many projects ignore only as `*.pyc`.
+    fn without_disposable(
+        &self,
+        worktree: &Path,
+        mut records: Vec<(RepoPath, bool)>,
+        names: &HashSet<&OsStr>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<(RepoPath, bool)>, RepositoryError> {
+        /// The directories a record is in, innermost first, itself included.
+        fn within((path, directory): &(RepoPath, bool)) -> impl Iterator<Item = &Path> {
+            path.as_path().ancestors().skip(usize::from(!directory))
+        }
+        let disposable = |path: &Path| path.file_name().is_some_and(|name| names.contains(name));
+        let candidates: HashSet<PathBuf> = records
+            .iter()
+            .filter(|record| within(record).any(disposable))
+            .flat_map(within)
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(Path::to_owned)
+            .collect();
+        let whole = self.ignored_as_a_whole(worktree, candidates, cancellation)?;
+        records.retain(|record| {
+            let path = record.0.as_path();
+            let bytecode = !record.1
+                && path.extension() == Some(OsStr::new("pyc"))
+                && path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == "__pycache__" && names.contains(name));
+            // A pattern can take a folder back out of an ignored one, as
+            // `!build/icons/` does after `build/*`, so every directory up to
+            // the disposable one counts.
+            !bytecode
+                && !within(record)
+                    .take_while(|path| whole.contains(*path))
+                    .any(disposable)
+        });
+        Ok(records)
+    }
+
+    /// Which `directories` Git ignores whatever is in them: by a pattern for
+    /// the directory, for everything in it, or by its own `.gitignore`, as
+    /// virtual environments have. Git answers for files that need not exist.
+    fn ignored_as_a_whole(
+        &self,
+        worktree: &Path,
+        mut directories: HashSet<PathBuf>,
+        cancellation: &CancellationToken,
+    ) -> Result<HashSet<PathBuf>, RepositoryError> {
+        // Patterns for single files, such as `.*` or `*.log`, don't fit both:
+        // some ignore every name without an extension.
+        const ANY_FILES: [&str; 2] = ["cagents-any-file", "cagents-any.file"];
+        if directories.is_empty() {
+            return Ok(directories);
+        }
+        // `./` keeps a leading `:` from reading as pathspec magic.
+        let probes = |directory: &Path| {
+            let directory = Path::new(".").join(directory);
+            ANY_FILES.map(|name| directory.join(name).into_os_string().into_encoded_bytes())
+        };
+        let mut input = Vec::new();
+        for probe in directories.iter().flat_map(|directory| probes(directory)) {
+            input.extend(probe);
+            input.push(0);
+        }
+        // The index has no say in it, and reading a sparse one prints hints.
+        let command = self
+            .git_read(worktree, ["check-ignore", "--no-index", "-z", "--stdin"])
+            .stdin(input);
+        let output = self.run(&command, cancellation)?;
+        // Exit status 1 means that none is ignored.
+        if !output.success && output.exit_code != Some(1) {
+            return Err(git_failure(&command, output).into());
+        }
+        require_complete_inventory(&output)?;
+        let ignored: HashSet<_> = nul_fields(&output.stdout, "git check-ignore")?
+            .into_iter()
+            .collect();
+        directories.retain(|directory| {
+            probes(directory)
+                .iter()
+                .all(|probe| ignored.contains(probe.as_slice()))
+        });
+        Ok(directories)
     }
 }
 
@@ -316,6 +397,86 @@ mod tests {
                 .set_disposable_ignored_directories(root, &["../secret".into()], &cancellation)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_build_folders_name_covers_only_what_git_ignores_as_a_whole() {
+        let Some(_git_fixture) = isolated_git_test(concat!(
+            module_path!(),
+            "::a_build_folders_name_covers_only_what_git_ignores_as_a_whole"
+        )) else {
+            return;
+        };
+        let fixture = super::super::retained_managed_fixture_directory();
+        let root = fixture.path();
+        let write = |path: &str, content: &str| {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        git(root, &["init", "-b", "main"]);
+        write(
+            ".gitignore",
+            ".env\n.*.local\ntarget/\n/dist/*\n*.pyc\n\
+             /assets/build/*\n!/assets/build/icons/\n!/assets/build/keep/\n\
+             /programs/**\n!/programs/**/\n!/programs/**/*.*\n",
+        );
+        write("tracked/build/kept.txt", "tracked");
+        write("assets/build/icons/a.png", "tracked");
+        write("outside/file", "tracked");
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "initial"]);
+        // Ignored as a whole: by name, by everything in it, by itself.
+        write("target/.env", "generated");
+        write("dist/.env", "generated");
+        write(".venv/.gitignore", "*\n");
+        write(".venv/bin/python", "generated");
+        write("tools/__pycache__/a.pyc", "generated");
+        let service = RepositoryService::system("git");
+        let notable = || {
+            service
+                .notable_ignored_files(root, &CancellationToken::new())
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(notable(), Vec::<String>::new());
+        // Only the file is ignored: alone in the folder, deeper, beside a
+        // tracked or an untracked file, in a folder taken back out of an
+        // ignored one, and by a pattern for hidden files or for names without
+        // an extension.
+        write("notes/build/untracked.txt", "untracked");
+        let made = [
+            ":build/build/.env",
+            "assets/build/icons/.env",
+            "assets/build/keep/.env",
+            "build/.env",
+            "coverage/.secrets.local",
+            "notes/build/.env",
+            "programs/build/tool",
+            "src/build/deep/.env",
+            "tools/__pycache__/.env",
+            "tracked/build/.env",
+        ];
+        for path in made {
+            write(path, "secret");
+        }
+        assert_eq!(notable(), made);
+        // Git prints hints when it has to expand a sparse index.
+        git(
+            root,
+            &[
+                "sparse-checkout",
+                "set",
+                "--cone",
+                "--sparse-index",
+                "assets",
+                "tracked",
+            ],
+        );
+        assert!(!root.join("outside").exists());
+        assert_eq!(notable(), made);
     }
 
     #[test]

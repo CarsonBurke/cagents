@@ -208,6 +208,18 @@ pub(super) fn exit_notice(
     notice.with_key(key(card, TerminalTopic::Runtime))
 }
 
+/// Says that a sign-in out of view didn't finish.
+pub(super) fn sign_in_notice(card: CardId, provider: crate::agent::Provider) -> TransientNotice {
+    TransientNotice::error(
+        Raised::Asked,
+        format!(
+            "Signing in to {} didn't finish. Try again from its tab.",
+            super::account_ui::sign_in_name(provider)
+        ),
+    )
+    .with_key(key(card, TerminalTopic::Runtime))
+}
+
 fn details(operation: &str, message: &str) -> String {
     format!("{operation}: {message}")
 }

@@ -3371,6 +3371,37 @@ impl ControlClient {
         }
     }
 
+    /// Has the daemon reconnect `terminal_id` if it is the console of an agent
+    /// it holds, which it lists only from then on. A terminal the daemon does
+    /// not have is left alone.
+    pub fn reconnect_held_console(&mut self, terminal_id: TerminalId) -> Result<(), ControlError> {
+        // It starts the console, so it can take as long as a spawn.
+        let deadline = Instant::now() + TERMINAL_SPAWN_REPLY_TIMEOUT;
+        let response = match self.request_attached_before(
+            ClientRequest::Attach {
+                terminal_id,
+                after_generation: 0,
+                after_event_sequence: 0,
+            },
+            terminal_id,
+            Some(RequestDeadline::Request(deadline)),
+        ) {
+            Err(ControlError::Remote {
+                code: ProtocolErrorCode::TerminalNotFound,
+                ..
+            }) => return Ok(()),
+            response => response?,
+        };
+        let ServerResponse::Attached { .. } = response else {
+            return Err(unexpected_response("a terminal attachment", &response));
+        };
+        self.terminal_streams.insert(terminal_id);
+        let replayed = self
+            .read_attachment_replay_before(terminal_id, Some(deadline))
+            .and_then(|_| self.restore_read_timeout());
+        self.finish_attachment(terminal_id, replayed)
+    }
+
     fn finish_attachment<T>(
         &mut self,
         terminal_id: TerminalId,

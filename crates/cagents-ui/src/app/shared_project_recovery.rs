@@ -57,6 +57,12 @@ impl Checkout {
 }
 
 impl State {
+    /// Whether a project the registry names is still being read, for the first
+    /// time or again.
+    pub(super) fn is_loading(&self) -> bool {
+        !self.loads.is_empty()
+    }
+
     #[cfg(test)]
     pub(super) fn loading_paths(&self) -> impl Iterator<Item = &PathBuf> {
         self.loads.values()

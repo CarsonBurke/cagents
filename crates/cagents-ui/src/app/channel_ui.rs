@@ -1122,6 +1122,74 @@ impl Cagents {
         })
     }
 
+    /// The conversation that opening channel `id` goes to instead of `front`:
+    /// a pane that holds no conversation of its own, as a shell, a page or a
+    /// sign-in does. `None` where `front` is a conversation, or the channel
+    /// shows none.
+    fn chat_behind(&self, id: ChannelId, front: Option<CardId>) -> Option<CardId> {
+        let front = front?;
+        let state = self.card_state(front)?;
+        let converses = match &state.kind {
+            CardKind::Chat(_) => true,
+            CardKind::Terminal(_) if self.card_signs_in_to(front).is_some() => false,
+            // An agent the reader started in a shell is one too.
+            CardKind::Terminal(session) => {
+                crate::agent::Provider::recognize_launch(&session.launch).is_some()
+                    || self.sidebar_state.card_activity(front).is_some()
+            }
+            _ => false,
+        };
+        if converses {
+            return None;
+        }
+        let channel = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)?;
+        let there = |chat: &CardId| {
+            self.workspace.order().any(|card| card == *chat) && !self.closes_out_of_sight(*chat)
+        };
+        // The one they came from, which needn't be the channel's first.
+        let came_from = self
+            .workspace
+            .arrived_from(front)
+            .filter(|card| self.is_chat_card(*card));
+        [self.sign_in_origin_chat(front), came_from]
+            .into_iter()
+            .flatten()
+            .find(|chat| channel.cards.contains(chat))
+            .or_else(|| self.channel_primary_chat(channel))
+            .filter(there)
+    }
+
+    /// Has channel `id` open on its conversation rather than on a finished
+    /// sign-in left in front of it, which is an errand and not where the
+    /// reader was. One still running is what they come back to.
+    fn set_aside_sign_in(&mut self, id: ChannelId) {
+        let Some(index) = self
+            .durable
+            .channels
+            .iter()
+            .position(|channel| channel.id == id)
+        else {
+            return;
+        };
+        let channel = &self.durable.channels[index];
+        let Some(sign_in) = channel.focused.filter(|card| {
+            self.card_signs_in_to(*card).is_some() && self.ended_terminal(*card).is_some()
+        }) else {
+            return;
+        };
+        let chat = self
+            .sign_in_started_in(sign_in)
+            .filter(|chat| channel.cards.contains(chat) && self.is_chat_card(*chat))
+            .or_else(|| self.channel_primary_chat(channel));
+        if let Some(chat) = chat {
+            Arc::make_mut(&mut self.durable).channels[index].focused = Some(chat);
+        }
+    }
+
     /// Shows channel `id` with a default pane when it holds none, recording
     /// the switch as `change`. Only a newly created channel is known to be
     /// empty before its shared view loads.
@@ -1346,6 +1414,16 @@ impl Cagents {
             // nothing, and this refuses anything that raced it.
             Action::Open(id) if self.channel_ui.is_deleting(id) => Task::none(),
             Action::Open(id) => {
+                let shown = self.durable.active_channel == Some(id) && !self.slots_shown();
+                // The row is the conversation's, so choosing it while a pane
+                // that only stands beside that conversation is in front goes
+                // to the conversation.
+                if shown && let Some(chat) = self.chat_behind(id, self.remembered_focus()) {
+                    return self.choose_workspace_card(chat);
+                }
+                if !shown {
+                    self.set_aside_sign_in(id);
+                }
                 // Going to the channel already open goes back to the pane
                 // last chosen there, not one the pointer crossed on its way
                 // to the sidebar. Callers going to a pane of their own focus

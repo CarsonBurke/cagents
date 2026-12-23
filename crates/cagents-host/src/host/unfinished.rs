@@ -699,10 +699,12 @@ pub(super) fn restored(host: &SharedHost) {
         }
     }
     unfinished.restored(|id| {
-        state.chats.get(&id).is_some_and(|record| {
-            let handle = record.handle();
-            !handle.is_ending() && !handle.is_read_only_history() && !handle.lost_helper()
-        })
+        // A held agent only lacks its console: its provider still works.
+        state.held_agent(id).is_some()
+            || state.chats.get(&id).is_some_and(|record| {
+                let handle = record.handle();
+                !handle.is_ending() && !handle.is_read_only_history() && !handle.lost_helper()
+            })
     });
 }
 
