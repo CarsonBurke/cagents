@@ -543,7 +543,7 @@ review_read() {
         def connection($nodes; $next):
             {nodes: $nodes, pageInfo: {hasNextPage: ($next != null), endCursor: $next}};
         def reviews(of_kind): .fixtureReviews // []
-            | map({authorCanPushToRepository: true, viewerDidAuthor: false} + . | select(of_kind));
+            | map({authorCanPushToRepository: true} + . | select(of_kind));
         def files: .fixtureReviewFiles
             | connection(.[$offset:$offset + 100];
                 if length > $offset + 100 then ($offset + 100 | tostring) else null end);

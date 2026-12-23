@@ -14,9 +14,9 @@ use super::*;
 
 /// What [`GitHubService::standing_objections`] reads of a `pullRequest`, for a
 /// query that spreads `...Reviewed` in it.
-pub(super) const FRAGMENT: &str = "fragment Reviewed on PullRequest{latestOpinionatedReviews(first:100,writersOnly:true){nodes{id url state author{login} commit{oid}} pageInfo{hasNextPage endCursor}} recorded:reviews(last:100,states:[COMMENTED]){nodes{id url body authorCanPushToRepository viewerDidAuthor commit{oid}} pageInfo{hasPreviousPage startCursor}} history:commits(last:100){nodes{commit{oid}}}}";
+pub(super) const FRAGMENT: &str = "fragment Reviewed on PullRequest{latestOpinionatedReviews(first:100,writersOnly:true){nodes{id url state author{login} commit{oid}} pageInfo{hasNextPage endCursor}} recorded:reviews(last:100,states:[COMMENTED]){nodes{id url body authorCanPushToRepository commit{oid}} pageInfo{hasPreviousPage startCursor}} history:commits(last:100){nodes{commit{oid}}}}";
 const ONLY_REVIEWED: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){...Reviewed}}}";
-const OLDER: &str = "query($owner:String!,$name:String!,$number:Int!,$before:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){recorded:reviews(last:100,before:$before,states:[COMMENTED]){nodes{id url body authorCanPushToRepository viewerDidAuthor commit{oid}} pageInfo{hasPreviousPage startCursor}}}}}";
+const OLDER: &str = "query($owner:String!,$name:String!,$number:Int!,$before:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){recorded:reviews(last:100,before:$before,states:[COMMENTED]){nodes{id url body authorCanPushToRepository commit{oid}} pageInfo{hasPreviousPage startCursor}}}}}";
 
 /// A review written down by a reviewer who may only comment: the commit it
 /// read, its verdict, and who it is by. One of only the change since another
@@ -109,7 +109,6 @@ struct Comment {
     url: Option<String>,
     body: String,
     author_can_push_to_repository: bool,
-    viewer_did_author: bool,
     commit: Option<Commit>,
 }
 
@@ -217,7 +216,7 @@ struct Record<'a> {
 
 impl<'a> Record<'a> {
     fn read(comment: &'a Comment) -> Option<Self> {
-        if !comment.author_can_push_to_repository && !comment.viewer_did_author {
+        if !comment.author_can_push_to_repository {
             return None;
         }
         let said = RECORD.captures(&comment.body)?;

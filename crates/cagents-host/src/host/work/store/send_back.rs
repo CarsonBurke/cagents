@@ -196,14 +196,19 @@ impl Store {
     }
 
     /// The sends the mailbox may not have, as when the daemon stopped while
-    /// posting one. A damaged row is skipped.
-    pub(in crate::host::work) fn unposted(&mut self) -> Result<Vec<MessageId>, String> {
+    /// posting one, each with its pull request. A damaged row is skipped.
+    pub(in crate::host::work) fn unposted(&mut self) -> Result<Vec<(MessageId, String)>, String> {
         let mut statement = self
             .0
-            .prepare_cached("SELECT message FROM sent_back WHERE posted = 0 ORDER BY at_unix_ms")
+            .prepare_cached(
+                "SELECT message, pull_request FROM sent_back WHERE posted = 0 ORDER BY at_unix_ms",
+            )
             .map_err(failed)?;
         let rows = statement
-            .query_map([], |row| Ok(row.get::<_, String>(0)?.parse().ok()))
+            .query_map([], |row| {
+                let message = row.get::<_, String>(0)?.parse().ok();
+                Ok(message.zip(Some(row.get(1)?)))
+            })
             .map_err(failed)?;
         rows.filter_map(Result::transpose)
             .collect::<rusqlite::Result<_>>()
@@ -312,7 +317,10 @@ mod tests {
         assert!(!store.was_told(PULL_REQUEST, "check:CI/test").unwrap());
 
         // Its message may not have been posted before the daemon stopped.
-        assert_eq!(store.unposted().unwrap(), [first.message]);
+        assert_eq!(
+            store.unposted().unwrap(),
+            [(first.message, first.pull_request.clone())]
+        );
         store.posted(first.message).unwrap();
         assert!(store.unposted().unwrap().is_empty());
 

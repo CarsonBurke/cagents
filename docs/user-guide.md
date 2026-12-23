@@ -935,14 +935,16 @@ turn:
   newest finished run on the base branch failed too. The row then says so, and the
   agent is told if it still fails after the base passes again.
 - For a review that asks for changes, once for each review, and only from someone
-  who can push to the repository or from your own account.
+  who can push to the repository.
 
 An agent hears of a problem once at each commit. After two tries at the same
 problem, or six messages about one pull request within 24 hours, it needs you.
 A message of yours waiting for the agent goes first, and so does a question it
 asked you. An agent at its usage limit is told once the limit is over. One you
-closed is left as it is, one you stopped is left until it works again, as when
-you write to it, and one that runs in a terminal is never told. When cagents
+closed is left as it is, and one that runs in a terminal is never told. One you
+stopped is left until it works again, as when you write to it, and so are the
+agents it started. A message cagents left it that it had not begun on when you
+stopped it is never given to it, and still counts as sent. When cagents
 can't tell for certain which agent a pull request belongs to, it tells nobody.
 Each computer counts its own messages, so two computers with agents on the same
 pull request can each send that many.

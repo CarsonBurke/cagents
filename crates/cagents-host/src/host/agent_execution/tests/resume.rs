@@ -334,6 +334,95 @@ fn a_prompt_reopens_a_conversation_an_earlier_boot_ran() {
     assert_eq!(after.proof.as_ref(), Some(host.lock().unwrap().proof()));
 }
 
+/// A message from cagents itself reopens the agent, and the person stops it by `stop`
+/// before its provider can take the message: the courier gives it to nobody
+/// afterwards, not even once the person has the agent carry on.
+fn stopped_while_it_starts_for_cagents(stop: impl FnOnce(&SharedHost, AgentId)) {
+    let (host, accepted, _) = stopped_agent(BootId::new("a-later-boot"));
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    let agent = accepted.agent.id;
+    let _chats = records_chats(&host, &root);
+    hold_provider_initialization(&root);
+    let message = cagents_says(&host, agent);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let gate = agent_gate(&host, agent);
+    let starting = || {
+        gate.lock()
+            .unwrap()
+            .as_ref()
+            .filter(|claim| claim.admission.is_some())
+            .map(|claim| claim.run)
+    };
+    eventually(
+        || starting().is_some(),
+        "the message never reopened the agent",
+    );
+    let run = starting().unwrap();
+
+    stop(&host, agent);
+    assert_withdrawn(&host, run);
+    courier.wake_and_wait_for_scan();
+    std::fs::write(root.join("initialize-release"), "").unwrap();
+    eventually(|| gate.lock().unwrap().is_none(), "dispatch never settled");
+    courier.wake_and_wait_for_scan();
+    assert_eq!(prompts(&root), 1, "the provider never got it");
+    assert_stays_stopped(&host, agent, message);
+
+    let session = session_of(&host, agent);
+    let id = session.id;
+    crate::host::chat::process(&host, 7, ClientRequest::ChatAttach { session }).unwrap();
+    idle(&host, id);
+    crate::host::chat::process(&host, 7, send(id, "Carry on")).unwrap();
+    eventually(|| prompts(&root) == 2, "the person's prompt never went");
+    idle(&host, id);
+    courier.wake_and_wait_for_scan();
+    assert_eq!(prompts(&root), 2, "only the person's prompt went");
+}
+
+#[test]
+fn stopping_an_agent_from_its_chat_while_it_starts_for_cagents_stands() {
+    if in_child("stopping_an_agent_from_its_chat_while_it_starts_for_cagents_stands") {
+        return;
+    }
+    stopped_while_it_starts_for_cagents(|host, agent| {
+        let session = session_of(host, agent);
+        let chat_id = session.id;
+        crate::host::chat::process(host, 17, ClientRequest::ChatAttach { session }).unwrap();
+        let stopped = crate::host::chat::process(
+            host,
+            17,
+            ClientRequest::ChatCommand {
+                chat_id,
+                command: Command::Interrupt,
+            },
+        );
+        assert!(
+            matches!(stopped, Ok(ServerResponse::Accepted)),
+            "{stopped:?}"
+        );
+    });
+}
+
+#[test]
+fn interrupting_an_agent_while_it_starts_for_cagents_stands() {
+    if in_child("interrupting_an_agent_while_it_starts_for_cagents_stands") {
+        return;
+    }
+    stopped_while_it_starts_for_cagents(|host, agent| {
+        process(
+            host,
+            Authority::default(),
+            Operation::Control {
+                agent,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        )
+        .unwrap();
+    });
+}
+
 /// Resuming names exactly one stopped conversation, and says what to do when
 /// it cannot.
 #[test]
