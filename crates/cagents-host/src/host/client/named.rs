@@ -9,12 +9,12 @@ use crate::terminal_ipc::named::{
     CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
     ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatLatest,
     ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
-    ChatPendingRequestsReply, ChatUnfinished, ChatUnfinishedReply, MobileSession, MobileSessions,
-    MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
-    PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, SessionListingV2, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
-    UsageReportReply, WorkspaceSequence, WorkspaceSequenceReply,
+    ChatPendingRequestsReply, ChatSent, ChatSentReply, ChatUnfinished, ChatUnfinishedReply,
+    MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine,
+    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal,
+    RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
+    RoutingUsage, SessionListing, SessionListingV2, TerminalHookActivity, UpdateInterruptionImpact,
+    UsageReport, UsageReportReply, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 mod accounts;
@@ -180,6 +180,7 @@ fn dispatch(
         Some(RemoveAgentName::CAPABILITY) => agents::remove_name(host, client_id, frame, proof),
         Some(ChatUnfinished::CAPABILITY) => chats::unfinished(host, client_id, frame, proof),
         Some(ChatLatest::CAPABILITY) => chats::latest(host, client_id, frame, proof),
+        Some(ChatSent::CAPABILITY) => chats::sent(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)
         }

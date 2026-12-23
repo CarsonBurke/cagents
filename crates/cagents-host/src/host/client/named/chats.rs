@@ -51,6 +51,26 @@ pub(super) fn latest(
     reply::<ChatLatest>(frame, proof, ChatLatestReply(answer), Vec::new())
 }
 
+pub(super) fn sent(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatSent(question) = payload::<ChatSent>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Only the person's windows, which sent it, settle what became of it.
+    admit_shared_request(host, client_id, &ClientRequest::ReadNotifications)?;
+    let became = host
+        .services()
+        .chat_deliveries()
+        .map_or(crate::chat::sent::Became::Unknown, |deliveries| {
+            deliveries.became(question.key, question.service == *proof)
+        });
+    reply::<ChatSent>(frame, proof, ChatSentReply(became), Vec::new())
+}
+
 pub(super) fn open_history(
     host: &SharedHost,
     client_id: ClientId,

@@ -4,6 +4,10 @@
 //! acknowledgement. That key can never prove that its work was refused.
 //! If the file is unavailable, the daemon can still remember keys in memory
 //! until it can open the file again.
+//!
+//! The file forgets old keys to stay small. The daemon that settled a key
+//! remembers it for as long as it runs, so a message that is late, or asked
+//! after, is never mistaken for a new one.
 
 use super::Rejection;
 use crate::{
@@ -12,6 +16,7 @@ use crate::{
         failure::delivery::{
             DELIVERY_HISTORY_UNAVAILABLE, DELIVERY_NOT_SENT, LOST_DELIVERY_OUTCOME,
         },
+        sent::Became,
     },
     instance::OwnedLock,
     model::TerminalId,
@@ -20,7 +25,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
     collections::{HashMap, hash_map::Entry},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -49,6 +54,23 @@ enum Pending {
     Settled(Outcome),
 }
 
+/// What this daemon knows of a key it is no longer working on.
+enum Known {
+    /// Taken, or possibly taken. A refusal is not kept: its key may be sent
+    /// again.
+    Settled(Outcome),
+    /// Its sender was told that it was not sent, so it never may be.
+    Closed,
+}
+
+#[derive(Default)]
+struct Claims {
+    pending: HashMap<Key, Pending>,
+    /// By the key alone, which names one message whichever chat it was for:
+    /// a chat can join another's lineage between a send and the question.
+    known: HashMap<DeliveryKey, Known>,
+}
+
 struct Ledger {
     db: Connection,
     _lock: Option<OwnedLock>,
@@ -56,7 +78,7 @@ struct Ledger {
 
 pub struct Deliveries {
     ledger: Mutex<Ledger>,
-    pending: Mutex<HashMap<Key, Pending>>,
+    claims: Mutex<Claims>,
 }
 
 /// What became of a message given under its key.
@@ -122,9 +144,8 @@ impl Drop for Unanswered {
             settled(true);
         }
         self.deliveries
+            .claims()
             .pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .insert(self.key, Pending::Waiting(reply, self.unknown));
     }
 }
@@ -147,7 +168,7 @@ impl Deliveries {
     fn new(ledger: Ledger) -> Self {
         Self {
             ledger: Mutex::new(ledger),
-            pending: Mutex::new(HashMap::new()),
+            claims: Mutex::default(),
         }
     }
 
@@ -200,7 +221,8 @@ impl Deliveries {
         let key = Key(chat, key);
         self.collect_replies();
         let earlier = {
-            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let mut claims = self.claims();
+            let Claims { pending, known } = &mut *claims;
             match pending.entry(key) {
                 Entry::Occupied(mut entry) => match entry.get() {
                     Pending::Sending => return Delivery::Settled(Err(unknown())),
@@ -214,6 +236,17 @@ impl Deliveries {
                     }
                 },
                 Entry::Vacant(entry) => {
+                    match known.get(&key.1) {
+                        Some(Known::Settled(outcome)) => {
+                            return Delivery::Settled(outcome.clone());
+                        }
+                        Some(Known::Closed) => {
+                            return Delivery::Settled(Err(Rejection::Refused(
+                                DELIVERY_NOT_SENT.into(),
+                            )));
+                        }
+                        None => {}
+                    }
                     entry.insert(Pending::Sending);
                     None
                 }
@@ -261,6 +294,62 @@ impl Deliveries {
         }
     }
 
+    /// What became of the message sent under `key`. `sent_here` says that it
+    /// was sent to this daemon, whose memory reaches back to its start: a key
+    /// it doesn't know then never arrived. It is closed before that is
+    /// answered, so the message can't still arrive afterwards.
+    pub fn became(&self, key: DeliveryKey, sent_here: bool) -> Became {
+        self.collect_replies();
+        // The ledger is only ever locked inside the claims here, so a send
+        // under this key either is seen or finds it closed.
+        let mut claims = self.claims();
+        let pending = claims
+            .pending
+            .iter()
+            .find_map(|(pending, state)| (pending.1 == key).then_some(state));
+        match pending {
+            Some(Pending::Settled(Ok(()))) => return Became::Taken,
+            Some(Pending::Settled(Err(Rejection::Unacknowledged(_)))) => return Became::Unknown,
+            // Refused, but its record could not be written.
+            Some(Pending::Settled(Err(Rejection::Refused(_)))) if !sent_here => {
+                return Became::Unknown;
+            }
+            Some(Pending::Settled(Err(Rejection::Refused(_)))) | None => {}
+            Some(Pending::Sending | Pending::Waiting(..) | Pending::Saving) => {
+                return Became::Pending;
+            }
+        }
+        let refused = pending.is_some();
+        match claims.known.get(&key) {
+            Some(Known::Closed) => return Became::NotSent,
+            Some(Known::Settled(Ok(()))) => return Became::Taken,
+            Some(Known::Settled(Err(_))) => return Became::Unknown,
+            None => {}
+        }
+        if !refused {
+            let recorded = self
+                .ledger
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .recorded(key);
+            match recorded {
+                Ok(None) if sent_here => {}
+                Ok(Some(Ok(()))) => return Became::Taken,
+                Ok(_) => return Became::Unknown,
+                Err(error) => {
+                    tracing::error!(%error, "cannot read what became of a message");
+                    return Became::Unknown;
+                }
+            }
+        }
+        claims.known.insert(key, Known::Closed);
+        Became::NotSent
+    }
+
+    fn claims(&self) -> MutexGuard<'_, Claims> {
+        self.claims.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn reserve(&self, key: Key, retry: bool) -> Option<Outcome> {
         let reservation = self
             .ledger
@@ -276,7 +365,7 @@ impl Deliveries {
                 (Err(Rejection::Refused(DELIVERY_NOT_SENT.into())), retry)
             }
         };
-        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let pending = &mut self.claims().pending;
         if retry_settlement {
             // The old attempt was refused. Release its existing reservation
             // once the ledger can be written again.
@@ -290,9 +379,8 @@ impl Deliveries {
     /// Keep each ready key claimed while saving it outside the pending lock.
     fn collect_replies(&self) {
         let ready: Vec<_> = self
+            .claims()
             .pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .iter_mut()
             .filter_map(|(&key, pending)| {
                 let result = match pending {
@@ -325,16 +413,20 @@ impl Deliveries {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .save_outcome(key, &result);
-        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let mut claims = self.claims();
         match saved {
             Ok(prior) => {
-                pending.remove(&key);
-                prior.unwrap_or(result)
+                claims.pending.remove(&key);
+                let outcome = prior.unwrap_or(result);
+                if !matches!(outcome, Err(Rejection::Refused(_))) {
+                    claims.known.insert(key.1, Known::Settled(outcome.clone()));
+                }
+                outcome
             }
             Err(error) => {
                 // Retry on the next request. The reservation prevents replay.
-                pending.insert(key, Pending::Settled(result));
-                drop(pending);
+                claims.pending.insert(key, Pending::Settled(result));
+                drop(claims);
                 tracing::error!(chat = %key.0, %error, "cannot save a message acknowledgement");
                 Err(history_unavailable())
             }
@@ -547,6 +639,27 @@ impl Ledger {
         Ok(Reservation::New)
     }
 
+    /// What is recorded of `key`, whichever chat it was for. A reservation
+    /// without an outcome may have been taken.
+    fn recorded(&self, key: DeliveryKey) -> rusqlite::Result<Option<Outcome>> {
+        self.db
+            .query_row(
+                "SELECT settled, error FROM chat_deliveries WHERE key=?1",
+                [key.to_string()],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map(|row| {
+                row.map(|(settled, error)| {
+                    if settled {
+                        stored_outcome(error)
+                    } else {
+                        Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into()))
+                    }
+                })
+            })
+    }
+
     fn save_outcome(&self, key: Key, result: &Outcome) -> rusqlite::Result<Option<Outcome>> {
         let (chat, delivery) = key.sql();
         let error = match result {
@@ -665,7 +778,7 @@ mod tests {
             acknowledge.send(answer.clone()).unwrap();
             assert_eq!(unanswered.settle(), answer);
             assert_eq!(heard.try_recv(), Ok(answer.is_ok()));
-            assert!(deliveries.pending.lock().unwrap().is_empty());
+            assert!(deliveries.claims().pending.is_empty());
         }
 
         // Nobody waits for this answer: the next to ask has it, without
@@ -773,11 +886,101 @@ mod tests {
                 .unwrap(),
             KEPT_PER_CHAT,
         );
-        let (acknowledge, admit) = admitted();
-        acknowledge.send(Ok(())).unwrap();
+        // The file forgot the first, but the daemon that took it has not.
+        let twice = || -> Result<Reply, Rejection> { panic!("sent twice") };
         assert_eq!(
-            deliveries.deliver(chat, first, WAIT, unknown, admit),
+            deliveries.deliver(chat, first, WAIT, unknown, twice),
             Ok(())
+        );
+        assert_eq!(deliveries.became(first, true), Became::Taken);
+    }
+
+    #[test]
+    fn a_message_said_not_to_be_sent_can_no_longer_arrive() {
+        let deliveries = Arc::new(Deliveries::in_memory().unwrap());
+        let chat = TerminalId::new();
+        let late = || -> Result<Reply, Rejection> { panic!("it arrived after all") };
+
+        // Another daemon may have been given it.
+        let key = DeliveryKey::new_v4();
+        assert_eq!(deliveries.became(key, false), Became::Unknown);
+        assert_eq!(deliveries.became(key, true), Became::NotSent);
+        assert_eq!(
+            deliveries.deliver(chat, key, WAIT, unknown, late),
+            Err(Rejection::Refused(DELIVERY_NOT_SENT.into())),
+        );
+        assert_eq!(deliveries.became(key, false), Became::NotSent);
+
+        // So can one the provider refused, whose key was free to send again.
+        let key = DeliveryKey::new_v4();
+        let refuse = || Err(Rejection::Refused("busy".into()));
+        assert!(
+            deliveries
+                .deliver(chat, key, WAIT, unknown, refuse)
+                .is_err()
+        );
+        assert_eq!(deliveries.became(key, true), Became::NotSent);
+        assert!(deliveries.deliver(chat, key, WAIT, unknown, late).is_err());
+    }
+
+    #[test]
+    fn a_message_asked_after_follows_the_providers_answer() {
+        let deliveries = Arc::new(Deliveries::in_memory().unwrap());
+        let chat = TerminalId::new();
+        for (answer, became) in [
+            (Some(Ok(())), Became::Taken),
+            (Some(Err(unknown())), Became::Unknown),
+            (
+                Some(Err(Rejection::Refused("the turn ended".into()))),
+                Became::NotSent,
+            ),
+            (None, Became::Unknown),
+        ] {
+            let key = DeliveryKey::new_v4();
+            let (acknowledge, admit) = admitted();
+            assert_eq!(
+                deliveries.deliver(chat, key, Duration::ZERO, unknown, admit),
+                Err(unknown())
+            );
+            assert_eq!(deliveries.became(key, true), Became::Pending);
+            match answer {
+                Some(answer) => acknowledge.send(answer).unwrap(),
+                None => drop(acknowledge),
+            }
+            assert_eq!(deliveries.became(key, true), became);
+            assert_eq!(deliveries.became(key, true), became, "asked again");
+        }
+    }
+
+    #[test]
+    fn a_later_daemon_says_only_what_the_file_does() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deliveries.sqlite3");
+        let chat = TerminalId::new();
+        let taken = DeliveryKey::new_v4();
+        let unanswered = DeliveryKey::new_v4();
+        {
+            let deliveries = Arc::new(Deliveries::at(&path).unwrap());
+            let (acknowledge, admit) = admitted();
+            acknowledge.send(Ok(())).unwrap();
+            assert_eq!(
+                deliveries.deliver(chat, taken, WAIT, unknown, admit),
+                Ok(())
+            );
+            let (_acknowledge, admit) = admitted();
+            assert!(
+                deliveries
+                    .deliver(chat, unanswered, Duration::ZERO, unknown, admit)
+                    .is_err()
+            );
+        }
+        let deliveries = Deliveries::at(&path).unwrap();
+        assert_eq!(deliveries.became(taken, false), Became::Taken);
+        assert_eq!(deliveries.became(unanswered, false), Became::Unknown);
+        assert_eq!(
+            deliveries.became(DeliveryKey::new_v4(), false),
+            Became::Unknown,
+            "the file may have forgotten it",
         );
     }
 
