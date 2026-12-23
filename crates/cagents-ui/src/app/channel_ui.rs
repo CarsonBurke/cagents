@@ -886,18 +886,18 @@ impl Consent {
         self.conversations
     }
 
-    /// The agents among its panes that `state` shows in the middle of a turn,
-    /// working or waiting for the person. Read as the confirmation is drawn:
+    /// The agents among its panes that `state` shows in the middle of what
+    /// they were asked, waiting for the person or their own background work
+    /// included. Read as the confirmation is drawn:
     /// one can start or finish while it is open.
     pub(super) fn working_agents(&self, state: &crate::sidebar::SidebarState) -> Vec<CardId> {
         self.panes
             .iter()
             .map(|(card, _)| *card)
             .filter(|card| {
-                state.card_activity(*card).is_some_and(|activity| {
-                    activity.state == crate::agent::ActivityState::Working
-                        || activity.state.waits_on_user()
-                })
+                state
+                    .card_activity(*card)
+                    .is_some_and(|activity| activity.state.is_unfinished())
             })
             .collect()
     }
