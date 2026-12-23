@@ -532,11 +532,12 @@ state. On a listed terminal agent, `terminal_watchable: true` advertises
 `conversation.watch`.
 
 An agent that does nothing itself while a command or other task it left
-running goes on has `background`, which says so for a person: `Waiting for a
-background command: cargo build`. Its `activity` is `working` while its own
+running goes on, or that is set to run again by itself, has `background`,
+which says so for a person: `Waiting for a background command: cargo build`, or
+`Runs again by itself`. Its `activity` is `working` while its own
 work waits for that, and `idle` once it finished otherwise. A conversation's
 `state` has the same field. Computers from before it leave it out, and so does
-an agent with nothing running.
+an agent with nothing running or scheduled; some leave it out of a scheduled one.
 
 On a computer with the `sidebar` feature, a session also says where it is: `project_id`, the project it works in;
 `channel`, the channel it is shown in; and `worktree`, the linked worktree
@@ -716,6 +717,23 @@ update it sent.
 `state.requests` holds what the conversation waits for the person to decide.
 Each request has a `kind` (`approval`, `question` or `consent`), a `title` and
 `description`, its `fields` and its `actions`.
+
+An approval's `description` says all it asks in one text, with the patch as a
+fenced block. A computer that can tell the rest of it apart also
+sends `parts`, each plain text:
+
+| Field | Meaning |
+| --- | --- |
+| `heading` | Who asks and what for, as `Codex wants to run a command`. |
+| `reason` | Why, in the agent's own words. |
+| `literal` | The command to run, or a tool's input, exactly as asked. |
+| `files` | The path of each file it would change, in the patch's order. |
+| `notes` | What else would happen that the command or the patch doesn't show, a sentence each. |
+| `details` | Facts with a `label` and a `value` of one line or more, such as where a command runs. |
+| `unshown` | What of the request can't be shown, as a sentence. Show it with the request. |
+| `allows` | The action that allows the least. Offer it first. |
+| `main` | The same action, when it may be drawn as the main answer. Draw no other as that, and none when this is absent. |
+| `refuses` | The action that refuses this request and nothing more. |
 
 A field with `choices` takes one of them, or several when `multiple` is set.
 With `typed_answers`, a field whose `choices_only` is false also takes an
@@ -1221,12 +1239,16 @@ How to go on with one depends on `session`:
 - **Nothing has it open.** `history.resume` starts a chat agent with
   `prompt` as the person's next message, in the folder and on the account
   the conversation was in. In a worktree it works in that worktree's channel;
-  in the main checkout it gets a channel of its own.
+  in the main checkout it gets a channel of its own. One that `unavailable`
+  explains can't go on from the phone: its folder is gone, for example, or it
+  is open in a project that is closed on the computer. `history.resume` is a
+  `bad_request` for it.
 
 `history.reopen` and `history.resume` need the phone to be paired to start
 work, and are `not_allowed` otherwise. `prompt`, `idempotency_key`, the
-answer, `outcome_unknown` and the limit of one change at a time are as for
-[`session.start`](#starting-work). The computer never opens a conversation
+answer and `outcome_unknown` are as for [`session.start`](#starting-work).
+One of the two is carried out at a time on a connection, beside whatever else
+is being started. The computer never opens a conversation
 twice: a `history.resume` for one that has been opened since is refused, and
 `history.search` then says which session has it.
 

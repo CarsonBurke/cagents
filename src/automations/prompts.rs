@@ -25,6 +25,11 @@ use crate::{
 
 /// Prompts one run decides at most.
 pub const MAX_PROMPTS_PER_TURN: usize = 8;
+/// The most of what prompts ask that one turn reads, so its text stays
+/// within what a run may be given: a file change shows its whole patch. A
+/// turn takes no further prompt past it, and one longer by itself is cut
+/// and may only be refused or left for the person.
+pub const MAX_DETAILS_BYTES: usize = 160 * 1024;
 /// Decisions one history reply holds at most.
 pub const MAX_HISTORY: usize = 200;
 /// A reason longer than this is clipped where it is stored and shown.
@@ -424,7 +429,18 @@ pub fn input(prompts: &[PromptContext]) -> String {
         // none can pass for a section of this prompt.
         let _ = write!(text, "Kind: {kind}\nTitle: {}\n", one_line(&request.title));
         if !request.description.trim().is_empty() {
-            let _ = write!(text, "Details:\n{}\n", fenced(&request.description));
+            let mut details = request.description.clone();
+            if crate::agent_execution::truncate(&mut details, MAX_DETAILS_BYTES) {
+                let _ = write!(
+                    text,
+                    "Details (too long: only the first {} of {} bytes are here, so refuse or defer this prompt, never approve or answer it):\n{}\n",
+                    details.len(),
+                    request.description.len(),
+                    fenced(&details)
+                );
+            } else {
+                let _ = write!(text, "Details:\n{}\n", fenced(&details));
+            }
         }
         text.push_str("Actions (choose one id):\n");
         for action in request
@@ -580,7 +596,9 @@ pub struct Resolution {
 /// Checks `verdict` against exactly the prompt it answers: the action must
 /// be one the prompt offers, each answer must name one of its fields and,
 /// for a field with fixed choices, only those choices. A secret is never
-/// filled in. Anything else is refused, and the prompt stays.
+/// filled in. Anything else is refused, and the prompt stays. A prompt too
+/// long to be read whole can only be declined; granting it leaves it for the
+/// person instead.
 pub fn resolve(request: &chat::Request, verdict: &Verdict) -> Result<Resolution, String> {
     let mut reason = one_line(&verdict.reason);
     crate::agent_execution::truncate(&mut reason, MAX_REASON_BYTES);
@@ -653,6 +671,15 @@ pub fn resolve(request: &chat::Request, verdict: &Verdict) -> Result<Resolution,
         chat::RequestKind::Approval | chat::RequestKind::Plan => Outcome::Approved,
         chat::RequestKind::Question | chat::RequestKind::Consent => Outcome::Answered,
     };
+    // It read only the beginning of what this asks.
+    if outcome != Outcome::Denied && request.description.len() > MAX_DETAILS_BYTES {
+        return Ok(Resolution {
+            outcome: Outcome::Deferred,
+            answer: None,
+            action: None,
+            reason: "This asks about more than it could read.".into(),
+        });
+    }
     Ok(Resolution {
         outcome,
         answer: Some(chat::Command::Answer {
@@ -680,8 +707,13 @@ const LASTING_ACTIONS: &[&str] = &[
 const LASTING_WORDS: &[&str] = &[
     "Allow for session",
     "Grant for session",
+    "Allow in this chat",
     chat::ALLOW_AND_REMEMBER,
     chat::DENY_AND_REMEMBER,
+    chat::ACP_LASTING_DESCRIPTION,
+    // As conversations from before an update still word them.
+    "Allow and remember",
+    "Deny and remember",
     "Allow from now on",
     "Refuse from now on",
 ];
@@ -694,11 +726,12 @@ pub fn may_choose(request: &chat::Request, action: &chat::Choice) -> bool {
     if LASTING_ACTIONS.contains(&action.id.as_str())
         || LASTING_WORDS
             .iter()
-            .any(|words| action.label.starts_with(words) || action.description == *words)
+            .any(|words| action.label.starts_with(words) || action.description.starts_with(words))
     {
         return false;
     }
-    if chat::decides_with_terms(action) {
+    // "Allow these 3 files in this chat" names what it covers first.
+    if chat::decides_with_terms(action) || action.label.ends_with(chat::FOR_THIS_CHAT) {
         return false;
     }
     match chat::plan_approval_mode(&action.id) {

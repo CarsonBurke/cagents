@@ -115,7 +115,7 @@ impl Prepared {
     /// as `view` says, which `on_event` changes.
     pub(in crate::app) fn view<'a>(
         &'a self,
-        view: &patch_view::ViewState,
+        view: &'a patch_view::ViewState,
         width: f32,
         theme: crate::settings::SyntaxTheme,
         sides: patch_view::Sides,
@@ -136,11 +136,11 @@ impl Prepared {
                     view,
                     patch_view::Options {
                         width,
+                        wrap: false,
                         theme,
                         sides,
                     },
                     on_event,
-                    patch_view::plain,
                 )
                 .unwrap_or_else(|| {
                     widget::text(text.as_ref())

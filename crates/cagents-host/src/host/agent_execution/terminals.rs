@@ -469,6 +469,7 @@ fn chat_command(command: &crate::chat::Command) -> Access<'static> {
     use crate::chat::Command as C;
     match command {
         C::Answer { .. }
+        | C::RevisePlan { .. }
         | C::SetPermissionMode { .. }
         | C::UpdatePermissionSettings { .. }
         | C::DismissPermissionDenial { .. } => Access::Person(Guardrail::Permissions),

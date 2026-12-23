@@ -21,12 +21,15 @@ use cosmic::iced::{self, Event, Font, Length, Pixels, Point, Rectangle, Size, Ve
 use cosmic::{Element, Renderer, Theme};
 use unicode_segmentation::UnicodeSegmentation;
 
+pub mod document;
+
 /// The shaped text a selection is hit-tested and painted against.
 pub type Paragraph = <Renderer as iced::advanced::text::Renderer>::Paragraph;
 
 /// How far a press may move and still count as a click on a link rather
 /// than the start of a selection.
 const CLICK_SLOP: f32 = 3.0;
+const CARET_WIDTH: f32 = 1.5;
 
 /// Rich text a surrounding [`scope`] can select.
 pub struct Rich<'a, Link, Message> {
@@ -36,6 +39,13 @@ pub struct Rich<'a, Link, Message> {
     wrapping: Wrapping,
     on_link_click: Option<Box<dyn Fn(Link) -> Message + 'a>>,
     marks: Option<Marks<'a>>,
+    line_height: LineHeight,
+    /// The document this text is a row of, and which.
+    row: Option<(
+        std::rc::Rc<dyn document::Document + 'a>,
+        document::Side,
+        usize,
+    )>,
 }
 
 /// Find matches a [`rich`] text paints over its spans, as sorted,
@@ -79,6 +89,8 @@ where
         wrapping: Wrapping::default(),
         on_link_click: None,
         marks: None,
+        line_height: LineHeight::default(),
+        row: None,
     }
 }
 
@@ -95,6 +107,23 @@ impl<'a, Link, Message> Rich<'a, Link, Message> {
 
     pub fn wrapping(mut self, wrapping: Wrapping) -> Self {
         self.wrapping = wrapping;
+        self
+    }
+
+    pub fn line_height(mut self, line_height: impl Into<LineHeight>) -> Self {
+        self.line_height = line_height.into();
+        self
+    }
+
+    /// Makes this text `side` of row `row` of `document`, which says what is
+    /// selected in it. A surrounding [`scope`] selects it no longer.
+    pub fn row(
+        mut self,
+        document: std::rc::Rc<dyn document::Document + 'a>,
+        side: document::Side,
+        row: usize,
+    ) -> Self {
+        self.row = Some((document, side, row));
         self
     }
 
@@ -123,9 +152,16 @@ pub struct Selectable {
     /// Whether `plain` has changed since the scope last read it, which
     /// moves whatever a selection's byte offsets pointed at.
     edited: bool,
+    /// Which row of a [`document`](document::Document) this is, if any.
+    row: Option<(document::Side, usize)>,
 }
 
 impl Selectable {
+    /// All of its text, as it is drawn.
+    pub fn plain(&self) -> &str {
+        &self.plain
+    }
+
     /// The byte of `plain` nearest `position`, in the text's own frame.
     fn hit(&self, position: Point) -> usize {
         hit(&self.paragraph, &self.plain, position)
@@ -191,11 +227,13 @@ where
         let size = self.size.unwrap_or_else(|| renderer.default_size());
         let font = self.font.unwrap_or_else(|| renderer.default_font());
         let wrapping = self.wrapping;
+        let line_height = self.line_height;
+        state.text.row = self.row.as_ref().map(|(_, side, row)| (*side, *row));
         layout::sized(limits, Length::Shrink, Length::Shrink, |limits| {
             let bounds = limits.max();
             if state.spans.as_slice() != spans {
                 state.text.paragraph =
-                    Paragraph::with_spans(text(spans, bounds, size, font, wrapping));
+                    Paragraph::with_spans(text(spans, bounds, size, font, wrapping, line_height));
                 state.spans = spans.iter().cloned().map(Span::to_static).collect();
                 let plain: String = spans.iter().map(|span| span.text.as_ref()).collect();
                 // Highlighting that arrives late recolors the spans but
@@ -207,18 +245,27 @@ where
                 let selection = state.text.selection.clone();
                 state.text.select(selection);
             } else {
-                match state
-                    .text
-                    .paragraph
-                    .compare(text((), bounds, size, font, wrapping))
-                {
+                match state.text.paragraph.compare(text(
+                    (),
+                    bounds,
+                    size,
+                    font,
+                    wrapping,
+                    line_height,
+                )) {
                     iced::advanced::text::Difference::None => {}
                     iced::advanced::text::Difference::Bounds => {
                         state.text.paragraph.resize(bounds);
                     }
                     iced::advanced::text::Difference::Shape => {
-                        state.text.paragraph =
-                            Paragraph::with_spans(text(spans, bounds, size, font, wrapping));
+                        state.text.paragraph = Paragraph::with_spans(text(
+                            spans,
+                            bounds,
+                            size,
+                            font,
+                            wrapping,
+                            line_height,
+                        ));
                     }
                 }
             }
@@ -246,7 +293,15 @@ where
         let translation = bounds.position() - Point::ORIGIN;
         let style = theme.style(&<Theme as iced::widget::text::Catalog>::default());
         let ink = style.color.unwrap_or(defaults.text_color);
-        let selected = !state.text.selection.is_empty();
+        let mark = self
+            .row
+            .as_ref()
+            .map(|(document, side, row)| document.mark(*side, *row));
+        let selection = mark
+            .as_ref()
+            .map_or(&state.text.selection, |mark| &mark.selected);
+        let selected = !selection.is_empty();
+        let washed_chips = selected && mark.is_none();
         let mut chips = Vec::new();
         for (index, span) in spans.iter().enumerate() {
             let Some(highlight) = span.highlight else {
@@ -265,7 +320,7 @@ where
                     },
                     highlight.background,
                 );
-                if selected {
+                if washed_chips {
                     chips.push(Chip {
                         bounds,
                         radius: highlight.border.radius,
@@ -273,24 +328,22 @@ where
                 }
             }
         }
+        // Only the rows on screen: a whole file drawn as one text would
+        // otherwise be walked glyph by glyph on every frame.
+        let rows = (
+            viewport.y - bounds.y,
+            viewport.y + viewport.height - bounds.y,
+        );
         if let Some(marks) = self.marks {
-            // Only the rows on screen: a whole file drawn as one text would
-            // otherwise be walked glyph by glyph on every frame.
-            let rows = (
-                viewport.y - bounds.y,
-                viewport.y + viewport.height - bounds.y,
-            );
             paint_marks(renderer, theme, paragraph, marks, translation, rows);
         }
         if selected {
             // The kit's Markdown highlights only inline code, so a selected
             // highlight is a chip taken from the wash.
             let mut runs = Vec::new();
-            visit_range_bounds(
-                paragraph,
-                std::slice::from_ref(&state.text.selection),
-                |run| runs.push(run + translation),
-            );
+            visit_range_bounds(paragraph, std::slice::from_ref(selection), |run| {
+                runs.push(run + translation)
+            });
             let wash = crate::design::selection_wash(theme);
             paint_wash(
                 renderer,
@@ -299,6 +352,40 @@ where
                 &chips,
                 crate::design::code_chip_over(wash, theme),
             );
+        }
+        // Stepping selects the match it lands on, whose wash would hide this.
+        if let Some(marks) = self.marks {
+            paint_current_mark(renderer, theme, paragraph, marks, translation, rows);
+        }
+        if let Some(mark) = &mark {
+            let length = state.text.plain.len();
+            if mark.line_end {
+                let size = self.size.unwrap_or_else(|| renderer.default_size());
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle::new(
+                            bounds.position()
+                                + Vector::new(caret_x(paragraph, &state.text.plain, length), 0.0),
+                            Size::new(size.0 / 2.0, bounds.height),
+                        ),
+                        ..Default::default()
+                    },
+                    crate::design::selection_wash(theme),
+                );
+            }
+            if let Some(caret) = mark.caret {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle::new(
+                            bounds.position()
+                                + Vector::new(caret_x(paragraph, &state.text.plain, caret), 0.0),
+                            Size::new(CARET_WIDTH, bounds.height),
+                        ),
+                        ..Default::default()
+                    },
+                    ink,
+                );
+            }
         }
         // Decorations stay visible over the selection's wash.
         for (index, span) in spans.iter().enumerate() {
@@ -448,12 +535,13 @@ fn text<Content>(
     size: Pixels,
     font: Font,
     wrapping: Wrapping,
+    line_height: LineHeight,
 ) -> iced::advanced::Text<Content, Font> {
     iced::advanced::Text {
         content,
         bounds,
         size,
-        line_height: LineHeight::default(),
+        line_height,
         font,
         align_x: Default::default(),
         align_y: iced::alignment::Vertical::Top,
@@ -1127,7 +1215,10 @@ impl Operation for Locate {
     }
 
     fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
-        let Some(text) = state.downcast_mut::<Selectable>() else {
+        let Some(text) = state
+            .downcast_mut::<Selectable>()
+            .filter(|text| text.row.is_none())
+        else {
             return;
         };
         let block = self.block;
@@ -1184,7 +1275,10 @@ impl<F: FnMut(usize, &mut Selectable) -> bool + Send> Operation for Visit<F> {
     }
 
     fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
-        if let Some(text) = state.downcast_mut::<Selectable>() {
+        if let Some(text) = state
+            .downcast_mut::<Selectable>()
+            .filter(|text| text.row.is_none())
+        {
             self.changed |= (self.visit)(self.block, text);
             self.block += 1;
         }
@@ -1212,6 +1306,35 @@ pub fn hit(paragraph: &Paragraph, plain: &str, position: Point) -> usize {
         .map(|line| line.text().len() + line.ending().as_str().len())
         .sum();
     (prefix + cursor.index).min(plain.len())
+}
+
+/// How far along the one line of `paragraph`, shaped from `plain`, the caret
+/// before `byte` stands.
+fn caret_x(paragraph: &Paragraph, plain: &str, byte: usize) -> f32 {
+    let byte = byte.min(plain.len());
+    let mut x = 0.0_f32;
+    let mut found = false;
+    if let Some(grapheme) = plain
+        .get(byte..)
+        .and_then(|rest| rest.graphemes(true).next())
+    {
+        let after = byte..byte + grapheme.len();
+        visit_range_bounds(paragraph, std::slice::from_ref(&after), |bounds| {
+            x = bounds.x;
+            found = true;
+        });
+    }
+    if !found
+        && let Some((start, _)) = plain
+            .get(..byte)
+            .and_then(|before| before.grapheme_indices(true).next_back())
+    {
+        let before = start..byte;
+        visit_range_bounds(paragraph, std::slice::from_ref(&before), |bounds| {
+            x = bounds.x + bounds.width;
+        });
+    }
+    x
 }
 
 /// The span whose glyph is under `position`. Unlike iced's `hit_span`, this
@@ -1414,9 +1537,8 @@ fn visit_ranges(
     }
 }
 
-/// Paints every find match in `marks` with the accent's wash, and the
-/// current one stronger and outlined, so it reads apart from both the other
-/// matches and a selection.
+/// Paints the find matches in `marks` with the accent's wash, but for the
+/// current one, which [`paint_current_mark`] draws over a selection.
 fn paint_marks(
     renderer: &mut Renderer,
     theme: &Theme,
@@ -1426,27 +1548,53 @@ fn paint_marks(
     rows: (f32, f32),
 ) {
     let wash = crate::design::find_match_wash(theme);
-    let accent = crate::design::accent_color(theme);
-    let fill = crate::design::find_current_wash(theme);
     visit_ranges(paragraph, marks.ranges, Some(rows), |index, run| {
-        let current = marks.current == Some(index);
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds: run + translation,
-                border: if current {
-                    iced::Border {
-                        color: accent,
-                        width: 1.0,
-                        radius: 2.0.into(),
-                    }
-                } else {
-                    iced::Border::default()
+        if marks.current != Some(index) {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: run + translation,
+                    ..Default::default()
                 },
-                ..Default::default()
-            },
-            if current { fill } else { wash },
-        );
+                wash,
+            );
+        }
     });
+}
+
+/// Paints the current find match stronger than the others and outlined, so it
+/// reads apart from both them and a selection.
+fn paint_current_mark(
+    renderer: &mut Renderer,
+    theme: &Theme,
+    paragraph: &Paragraph,
+    marks: Marks<'_>,
+    translation: Vector,
+    rows: (f32, f32),
+) {
+    let Some(current) = marks.current.and_then(|index| marks.ranges.get(index)) else {
+        return;
+    };
+    let fill = crate::design::find_current_wash(theme);
+    let outline = iced::Border {
+        color: crate::design::accent_color(theme),
+        width: 1.0,
+        radius: 2.0.into(),
+    };
+    visit_ranges(
+        paragraph,
+        std::slice::from_ref(current),
+        Some(rows),
+        |_, run| {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: run + translation,
+                    border: outline,
+                    ..Default::default()
+                },
+                fill,
+            );
+        },
+    );
 }
 
 /// Which selection Ctrl+A and Ctrl+C belong to: the one a press or focus

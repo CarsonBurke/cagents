@@ -71,6 +71,7 @@ fn request(id: &str) -> chat::Request {
         description: String::new(),
         fields: Vec::new(),
         actions: Vec::new(),
+        subject: None,
     }
 }
 

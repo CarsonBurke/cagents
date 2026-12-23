@@ -69,11 +69,40 @@ impl Exchanges {
     }
 
     /// What `id`'s provider process says. What one read back from its history
-    /// stands in for an exchange nobody saw, and leaves one that was saved.
+    /// stands in for an exchange nobody saw. It leaves one that was saved,
+    /// except that it gives the answer of one the daemon was lost in.
     pub(super) fn observe(&mut self, id: TerminalId, latest: &Latest) {
-        let seen = latest.started_at.is_some();
-        if seen || !(latest.is_empty() || self.entries.contains_key(&id)) {
+        if latest.started_at.is_some() {
             self.put(id, latest.clone());
+            return;
+        }
+        if latest.is_empty() {
+            return;
+        }
+        let Some((_, saved)) = self.entries.get(&id) else {
+            self.put(id, latest.clone());
+            return;
+        };
+        let unanswered = saved.said.is_empty() && saved.finished_at.is_none();
+        let same = saved.asked == latest.asked
+            && latest
+                .finished_at
+                .is_none_or(|finished| saved.started_at.is_none_or(|started| started <= finished));
+        if unanswered && same && !latest.said.is_empty() {
+            let answered = Latest {
+                asked: saved.asked.clone(),
+                started_at: saved.started_at,
+                ..latest.clone()
+            };
+            self.put(id, answered);
+            // Nothing says it again until its history is read again.
+            self.unwritten.insert(id);
+        }
+    }
+
+    pub(super) fn forget(&mut self, id: TerminalId) {
+        if self.entries.remove(&id).is_some() {
+            self.unwritten.insert(id);
         }
     }
 
@@ -126,10 +155,11 @@ impl Exchanges {
         !self.unwritten.is_empty()
     }
 
-    pub(super) fn take_unwritten(&mut self) -> Vec<(TerminalId, Latest)> {
+    /// Each exchange to save, or `None` for one to delete.
+    pub(super) fn take_unwritten(&mut self) -> Vec<(TerminalId, Option<Latest>)> {
         std::mem::take(&mut self.unwritten)
             .into_iter()
-            .filter_map(|id| Some((id, self.entries.get(&id)?.1.clone())))
+            .map(|id| (id, self.entries.get(&id).map(|(_, latest)| latest.clone())))
             .collect()
     }
 
@@ -222,7 +252,47 @@ mod tests {
         latest.finished_at = Some(2);
         latest.said = "Read.".into();
         exchanges.observe(id(1), &latest);
-        assert_eq!(exchanges.take_unwritten(), [(id(1), latest)]);
+        assert_eq!(exchanges.take_unwritten(), [(id(1), Some(latest))]);
+    }
+
+    #[test]
+    fn history_gives_the_answer_of_an_exchange_the_daemon_was_lost_in() {
+        let read_back = |asked: &str, finished_at| Latest {
+            asked: asked.into(),
+            said: "Reading.".into(),
+            started_at: None,
+            finished_at,
+        };
+        let restored = || Exchanges::restored(vec![(id(1), asked("One", 5))]);
+        let said = |exchanges: &Exchanges| exchanges.since(None).chats[0].latest.clone();
+        for finished_at in [None, Some(7)] {
+            let mut exchanges = restored();
+            exchanges.observe(id(1), &read_back("One", finished_at));
+            let answered = Latest {
+                said: "Reading.".into(),
+                finished_at,
+                ..asked("One", 5)
+            };
+            assert_eq!(said(&exchanges), answered);
+            assert_eq!(exchanges.take_unwritten(), [(id(1), Some(answered))]);
+        }
+        // An earlier exchange answers nothing, even one asked the same.
+        for earlier in [read_back("Zero", None), read_back("One", Some(4))] {
+            let mut exchanges = restored();
+            exchanges.observe(id(1), &earlier);
+            assert_eq!(said(&exchanges), asked("One", 5));
+            assert!(!exchanges.has_unwritten());
+        }
+    }
+
+    #[test]
+    fn a_closed_chats_exchange_is_deleted() {
+        let mut exchanges = Exchanges::restored(vec![(id(1), asked("One", 1))]);
+        exchanges.forget(id(2));
+        assert!(!exchanges.has_unwritten());
+        exchanges.forget(id(1));
+        assert!(exchanges.since(None).chats.is_empty());
+        assert_eq!(exchanges.take_unwritten(), [(id(1), None)]);
     }
 
     #[test]

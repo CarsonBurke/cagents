@@ -455,6 +455,7 @@ fn range_bounds_cover_a_bold_span_within_plain_text() {
         14.0.into(),
         Font::default(),
         Wrapping::Word,
+        cosmic::iced::advanced::text::LineHeight::default(),
     ));
     let start = "Before tagging, confirm the ".len();
     let mut runs = Vec::new();
@@ -485,6 +486,7 @@ fn clipped_marks_visit_only_the_rows_in_view() {
         14.0.into(),
         Font::default(),
         Wrapping::Word,
+        cosmic::iced::advanced::text::LineHeight::default(),
     ));
     let at = |n: usize| {
         let start = content.find(&format!("line {n}\n")).unwrap();

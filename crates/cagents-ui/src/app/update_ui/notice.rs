@@ -577,8 +577,15 @@ impl Cagents {
                 format!("Try again to update to {}", release.version),
                 Action::Apply,
             )
-        } else {
+        } else if state.checking {
             return None;
+        } else {
+            // No release is known to try again with, so a check finds one.
+            (
+                "Check for updates",
+                "Check for an update to try again with".to_owned(),
+                Action::CheckNow,
+            )
         };
         Some(NoticeAction::new(
             label,

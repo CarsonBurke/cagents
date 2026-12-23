@@ -240,11 +240,15 @@ impl Request {
     /// a conversation needs no turn: the daemon itself lets one agent have
     /// it, and it may take a while to find.
     pub fn takes_turns(&self) -> bool {
-        self.changes()
-            && !matches!(
-                self,
-                Self::ReopenConversation(_) | Self::ResumeConversation(_)
-            )
+        self.changes() && !self.goes_on()
+    }
+
+    /// Whether it goes on with a saved conversation.
+    pub fn goes_on(&self) -> bool {
+        matches!(
+            self,
+            Self::ReopenConversation(_) | Self::ResumeConversation(_)
+        )
     }
 
     /// Whether it waits for provider CLIs, which can take most of a minute.

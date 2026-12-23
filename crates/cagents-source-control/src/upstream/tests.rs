@@ -481,6 +481,40 @@ fn a_pull_does_not_replace_an_ignored_file() {
     }
 }
 
+/// A merge keeps a file untracked that only this side stopped tracking, so the
+/// copy left on disk is safe, unless the remote changed the file meanwhile.
+#[test]
+fn a_merge_asks_about_an_untracked_file_only_where_it_would_write_it() {
+    for changed in [false, true] {
+        let fixture = Fixture::new();
+        fixture.advance(".env", "shared\n");
+        assert!(matches!(
+            fixture.pull(PullHow::FastForward),
+            MutationOutcome::Applied { .. }
+        ));
+        git(&fixture.work, &["rm", "-q", "--cached", ".env"]);
+        git(&fixture.work, &["commit", "-qm", "untrack"]);
+        std::fs::write(fixture.work.join(".git/info/exclude"), ".env\n").unwrap();
+        std::fs::write(fixture.work.join(".env"), "mine\n").unwrap();
+        fixture.advance(if changed { ".env" } else { "theirs" }, "theirs\n");
+        let outcome = fixture.pull(PullHow::Merge);
+        if changed {
+            let MutationOutcome::NotApplied { failure } = outcome else {
+                panic!("{outcome:?}");
+            };
+            assert!(failure.to_string().contains(".env"), "{failure}");
+        } else {
+            assert!(
+                matches!(outcome, MutationOutcome::Applied { .. }),
+                "{outcome:?}"
+            );
+            assert!(fixture.work.join("theirs").exists());
+        }
+        let kept = std::fs::read_to_string(fixture.work.join(".env")).unwrap();
+        assert_eq!(kept, "mine\n");
+    }
+}
+
 /// A rebase writes the file again for the commit that added it, and removes
 /// it with the one that stopped tracking it.
 #[test]

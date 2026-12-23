@@ -1335,18 +1335,35 @@ pub struct InspectorFit {
     /// In a pane about 1270 pixels wide.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wide_width: Option<f32>,
+    /// In a pane about 1600 pixels wide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wider_width: Option<f32>,
     /// Floating over a pane too narrow to dock it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub floating_width: Option<f32>,
 }
 
 impl InspectorFit {
+    /// These widths, none of them over `widest`.
+    #[must_use]
+    pub fn at_most(self, widest: f32) -> Self {
+        let within = |width: Option<f32>| width.map(|width| width.min(widest));
+        Self {
+            narrow_width: within(self.narrow_width),
+            medium_width: within(self.medium_width),
+            wide_width: within(self.wide_width),
+            wider_width: within(self.wider_width),
+            floating_width: within(self.floating_width),
+        }
+    }
+
     /// Whether every width is one an inspector can have.
     pub fn is_valid(&self) -> bool {
         [
             self.narrow_width,
             self.medium_width,
             self.wide_width,
+            self.wider_width,
             self.floating_width,
         ]
         .into_iter()
@@ -2080,7 +2097,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 55] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 57] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -2136,6 +2153,8 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 55] = [
     "new_editor",
     "toggle_tab_focus",
     "next_decision",
+    "end_chat",
+    "previous_decision",
 ];
 
 /// Introduced actions that every build writing a table at the paired

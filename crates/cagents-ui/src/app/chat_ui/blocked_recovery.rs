@@ -644,7 +644,7 @@ impl Cagents {
                 )
                 .id(crate::app::card_control_id(card, "failed.close"))
                 .name(copy.close_name)
-                .on_press_maybe((!closing).then_some(Message::CloseCard(card)))
+                .on_press_maybe((!closing).then_some(Message::EndCard(card)))
                 .into(),
         );
         if let Some(error) = &liveness.end_error {

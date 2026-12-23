@@ -30,6 +30,7 @@ impl RepositoryRuntime {
         {
             // What the reader unfolded survives whatever the viewport awaits.
             layout.carry_reveals(model, (previous, previous_layout));
+            self.carry_diff_selection(previous, model);
             // A pending anchor is logical and is applied below as it stands.
             if self.pending_diff_anchor.is_none() {
                 let mut anchor = self.current_diff_viewport();
@@ -1214,6 +1215,12 @@ impl RepositoryRuntime {
             return false;
         };
         self.diff_change = target;
+        if let Some(row) = self
+            .diff_model()
+            .and_then(|model| model.change_starts(self.diff_mode).get(target).copied())
+        {
+            self.bring_diff_caret(row);
+        }
         true
     }
 

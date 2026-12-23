@@ -7247,6 +7247,7 @@ fn busy_chat_snapshot() -> crate::chat::Snapshot {
                     description: String::new(),
                 },
             ],
+            subject: None,
         }],
         ..Snapshot::default()
     }
@@ -7538,7 +7539,8 @@ fn context_inspector_resize_persists_only_when_the_gesture_finishes() {
     let path = writable_settings(&mut app, directory.path());
 
     let card = app.workspace.focused().unwrap();
-    drop(app.workspace.resize_viewport(1600.0));
+    // Wide enough for the drag to set the widest an inspector gets.
+    drop(app.workspace.resize_viewport(2400.0));
     let _live_resize = app.update(Message::ContextInspector(InspectorAction::Resize {
         card,
         width: 384.0,
@@ -15124,6 +15126,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         update_ui: update_ui::State::default(),
         update_resume: update_resume::State::default(),
         pane_follow: None,
+        put_away: Default::default(),
         chrome_ui: chrome_ui::State::default(),
         pull_request_inspector: pull_request_ui::State::default(),
         pull_request_memory: Default::default(),
@@ -15139,7 +15142,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         device_update_ui: device_update_ui::State::default(),
         device_github: device_github::State::default(),
         phone_ui: phone_ui::State::default(),
-        start_ui: start_ui::State::default(),
+        start_ui: start_ui::State::seen(),
         account_ui: account_ui::Accounts::default(),
         sign_ins: account_ui::SignIns::default(),
         automation_ui: crate::automation_ui::State::default(),

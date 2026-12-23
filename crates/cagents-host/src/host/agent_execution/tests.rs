@@ -342,6 +342,20 @@ while IFS= read -r frame; do
             # As Codex reports a turn it refused before it began.
             *USAGE_LIMIT_BEFORE_TURN*) limit='Codex RPC error: usage limit reached' ;;
           esac
+          case "$frame" in
+            # Names its conversation only once it is told to.
+            *LIMIT_BEFORE_SESSION*)
+              printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":true,"result":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$n" "$limit"
+              attempts=0
+              while [ ! -e "$HOME/../name-session" ]; do
+                attempts=$((attempts + 1))
+                [ "$attempts" -lt 1000 ] || exit 1
+                sleep 0.01
+              done
+              printf '{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"%s"}\n' "$session"
+              continue
+              ;;
+          esac
           printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":true,"result":"%s","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$n" "$limit" "$session"
           case "$frame" in
             *LIMIT_BEHIND_SUBAGENT*)

@@ -168,6 +168,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::CyclePaneWidth
         | Message::FitPanes
         | Message::CloseCard(_)
+        | Message::EndCard(_)
         | Message::Slots(_)
         | Message::OpenBrowserFromPage(_)
         | Message::OpenBrowserInSystem(_)
@@ -491,7 +492,11 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::NextFailed
             )
             | Message::AgentsUi(crate::agents_ui::Action::Open)
-            | Message::DecisionInbox(decision_inbox::Action::Next | decision_inbox::Action::Return)
+            | Message::DecisionInbox(
+                decision_inbox::Action::Next
+                    | decision_inbox::Action::Go(_)
+                    | decision_inbox::Action::Return
+            )
     )
 }
 

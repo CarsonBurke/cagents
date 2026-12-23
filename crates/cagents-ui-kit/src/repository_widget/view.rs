@@ -1,4 +1,5 @@
 use super::*;
+use crate::text_selection::document::Document as _;
 
 pub fn view(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
     view_with_review(card, runtime, None, TabFocus::default())
@@ -61,6 +62,11 @@ pub fn editor_focus_id(card: CardId) -> widget::Id {
 /// Focus target of the rendered preview, which pages from the keyboard.
 pub fn preview_focus_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.preview"))
+}
+
+/// The focus target of the comparison's text.
+pub fn diff_focus_id(card: CardId) -> widget::Id {
+    widget::Id::new(format!("repository.diff-text.{card}"))
 }
 
 /// Focus target of the find strip's query input, derived from the card for
@@ -744,26 +750,28 @@ pub(super) fn find_strip<'a>(
     if !runtime.find_open || !runtime.find_available() {
         return None;
     }
-    // Over the preview, Find reads the rendered text: there is nothing there
-    // to replace, and no buffer selection to search within.
-    let preview = runtime.preview_surface_visible();
-    let (index, total, error) = if preview {
-        (
-            runtime.preview_find.current(),
-            runtime.preview_find.total(),
-            runtime.preview_find.error(),
-        )
+    // Over the preview or a comparison there is nothing to replace, and no
+    // buffer selection to search within.
+    let diff = runtime.diff_text_visible();
+    let buffer = !diff && !runtime.preview_surface_visible();
+    let (index, total, error, searching) = if diff {
+        let find = &runtime.diff_find;
+        (find.current(), find.total(), find.error(), find.searching())
+    } else if !buffer {
+        let find = &runtime.preview_find;
+        (find.current(), find.total(), find.error(), false)
     } else {
         (
             runtime.find_index,
             runtime.find_total,
             runtime.find_error.as_deref(),
+            runtime.find_cache.as_ref() != runtime.wanted_find().as_ref(),
         )
     };
     let matched = total != 0;
     let has_editor_results = runtime.has_editor_results();
     let mut row: Vec<Element<'a, RepositoryAction>> = Vec::new();
-    if !preview {
+    if buffer {
         row.push(
             icon_button(Icon::Search, "Find and replace")
                 .selected(runtime.replace_open)
@@ -772,18 +780,25 @@ pub(super) fn find_strip<'a>(
         );
     }
     row.push(crate::interaction::focused_key(
-        crate::ui_controls::field::search("Find in file", &runtime.find_query)
-            .id(find_focus_id(card))
-            .on_input(move |query| RepositoryAction::FindQueryChanged { card, query })
-            .on_focus(RepositoryAction::FindInputFocus {
-                card,
-                focused: true,
-            })
-            .on_unfocus(RepositoryAction::FindInputFocus {
-                card,
-                focused: false,
-            })
-            .width(Length::Fill),
+        crate::ui_controls::field::search(
+            if diff {
+                "Find in changes"
+            } else {
+                "Find in file"
+            },
+            &runtime.find_query,
+        )
+        .id(find_focus_id(card))
+        .on_input(move |query| RepositoryAction::FindQueryChanged { card, query })
+        .on_focus(RepositoryAction::FindInputFocus {
+            card,
+            focused: true,
+        })
+        .on_unfocus(RepositoryAction::FindInputFocus {
+            card,
+            focused: false,
+        })
+        .width(Length::Fill),
         move |event| {
             let keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(key),
@@ -821,7 +836,7 @@ pub(super) fn find_strip<'a>(
         row.push(
             crate::design::caption(if error.is_some() {
                 "Invalid expression".into()
-            } else if !preview && runtime.find_cache.as_ref() != runtime.wanted_find().as_ref() {
+            } else if searching {
                 "Searching…".to_owned()
             } else if matched {
                 format!("{} of {}", index + 1, total)
@@ -869,7 +884,7 @@ pub(super) fn find_strip<'a>(
             enabled,
         },
     )];
-    if preview {
+    if !buffer {
         strips.push(
             widget::row::with_children(options)
                 .spacing(space::S)
@@ -1802,6 +1817,7 @@ fn disk_comparison_view<'a>(
                 DiffMode::Inline => inline_diff_row_with_review(
                     model,
                     &model.inline_rows[row],
+                    None,
                     &palette,
                     gutter,
                     code_width,
@@ -1812,6 +1828,7 @@ fn disk_comparison_view<'a>(
                 DiffMode::Split => split_diff_row_with_review(
                     model,
                     &model.split_rows[row],
+                    None,
                     &palette,
                     gutter,
                     code_width,
@@ -2792,18 +2809,24 @@ pub(super) fn diff_model_view<'a>(
                                 first.1.unwrap_or(0)..=last.1.unwrap_or(0),
                             )
                         });
-                        children.push(diff_fold_row(
+                        let wash = crate::text_selection::document::wash(
+                            std::rc::Rc::new(runtime),
+                            hidden.clone(),
+                        );
+                        let row = diff_fold_row(
                             card,
                             runtime,
                             model,
                             DiffFold {
                                 fold,
+                                matches: runtime.matches_in_fold(fold, &hidden),
                                 hidden,
                                 discussions,
                             },
                             gutter,
                             viewport_width,
-                        ));
+                        );
+                        children.push(iced::widget::stack([row, wash]).into());
                         continue;
                     }
                 };
@@ -2812,6 +2835,7 @@ pub(super) fn diff_model_view<'a>(
                     DiffMode::Inline => inline_diff_row_with_review(
                         model,
                         &model.inline_rows[row],
+                        Some((runtime, row)),
                         &palette,
                         gutter,
                         code_width,
@@ -2822,6 +2846,7 @@ pub(super) fn diff_model_view<'a>(
                     DiffMode::Split => split_diff_row_with_review(
                         model,
                         &model.split_rows[row],
+                        Some((runtime, row)),
                         &palette,
                         gutter,
                         code_width,
@@ -2913,7 +2938,7 @@ pub(super) fn diff_model_view<'a>(
                 .iter()
                 .map(|row| rows.offset(folded.display(*row)))
                 .collect();
-            Element::new(DiffScrollObserver {
+            let observed = Element::new(DiffScrollObserver {
                 content: scrollable,
                 policy: Some(DiffScrollPolicy::new(
                     &runtime.diff_scroll_seen,
@@ -2931,11 +2956,35 @@ pub(super) fn diff_model_view<'a>(
                         change_offsets,
                     }),
                 )),
-            })
+            });
+            let body = crate::text_selection::document::document(
+                observed,
+                std::rc::Rc::new(runtime),
+                diff_focus_id(card),
+                format!("Changes from {old_label} to {new_label}"),
+                diff_selection::columns(
+                    runtime.diff_mode,
+                    viewport_width,
+                    gutter,
+                    geometry.code_viewport,
+                ),
+            );
+            crate::interaction::context_menu_lazy(body, move || runtime.diff_text_menu(card))
         })
         .into()
     };
     rows
+}
+
+/// How much of a hunk's first row [`hunk_controls`] covers.
+pub(super) fn hunk_controls_width(offers: HunkOffers) -> f32 {
+    let buttons = usize::from(offers.revert) + usize::from(offers.stage.is_some());
+    if buttons == 0 {
+        return 0.0;
+    }
+    buttons as f32 * crate::design::COMPACT_CONTROL_SIZE
+        + space::XXS * (buttons + 1) as f32
+        + space::S
 }
 
 /// The first row of a hunk, with the hunk's own actions at the viewport's
@@ -3129,6 +3178,8 @@ pub(super) struct DiffFold {
     pub(super) hidden: Range<usize>,
     /// Review discussions anchored to hidden lines.
     pub(super) discussions: usize,
+    /// Find's matches in them.
+    pub(super) matches: usize,
 }
 
 /// The row that stands in for folded unchanged lines.
@@ -3213,6 +3264,10 @@ pub(super) fn diff_fold_row<'a>(
             .class(cosmic::theme::Text::Custom(crate::design::muted_text))
             .into(),
     ];
+    let accent = |theme: &cosmic::Theme| iced::widget::text::Style {
+        color: Some(crate::design::accent_color(theme)),
+        ..Default::default()
+    };
     if fold.discussions > 0 {
         label.push(
             line(if fold.discussions == 1 {
@@ -3220,12 +3275,18 @@ pub(super) fn diff_fold_row<'a>(
             } else {
                 format!("· {} comments", fold.discussions)
             })
-            .class(cosmic::theme::Text::Custom(|theme| {
-                iced::widget::text::Style {
-                    color: Some(crate::design::accent_color(theme)),
-                    ..Default::default()
-                }
-            }))
+            .class(cosmic::theme::Text::Custom(accent))
+            .into(),
+        );
+    }
+    if fold.matches > 0 {
+        label.push(
+            line(if fold.matches == 1 {
+                "· 1 match".to_owned()
+            } else {
+                format!("· {} matches", fold.matches)
+            })
+            .class(cosmic::theme::Text::Custom(accent))
             .into(),
         );
     }
@@ -3376,6 +3437,7 @@ pub(super) fn inline_diff_row<'a>(
     inline_diff_row_with_review(
         model,
         row,
+        None,
         &palette,
         gutter,
         code_width,
@@ -3389,6 +3451,7 @@ pub(super) fn inline_diff_row<'a>(
 pub(super) fn inline_diff_row_with_review<'a>(
     model: &'a DiffModel,
     row: &'a InlineDiffRow,
+    document: Option<(&'a RepositoryRuntime, usize)>,
     palette: &DiffPalette,
     gutter: f32,
     code_width: f32,
@@ -3438,6 +3501,7 @@ pub(super) fn inline_diff_row_with_review<'a>(
                 code_width,
                 horizontal,
                 (row.old_line, row.new_line),
+                document.map(|(document, row)| (document, diff_selection::UNIFIED, row)),
                 typography,
             ),
         ])
@@ -3460,6 +3524,7 @@ pub(super) fn split_diff_row<'a>(
     split_diff_row_with_review(
         model,
         row,
+        None,
         &palette,
         gutter,
         code_width,
@@ -3473,6 +3538,7 @@ pub(super) fn split_diff_row<'a>(
 pub(super) fn split_diff_row_with_review<'a>(
     model: &'a DiffModel,
     row: &'a SplitDiffRow,
+    document: Option<(&'a RepositoryRuntime, usize)>,
     palette: &DiffPalette,
     gutter: f32,
     code_width: f32,
@@ -3503,6 +3569,9 @@ pub(super) fn split_diff_row_with_review<'a>(
             code_width,
             horizontal,
             old_action,
+            document
+                .filter(|_| row.old_text.is_some())
+                .map(|(document, row)| (document, diff_selection::OLD, row)),
             typography,
         ),
         widget::container(iced::widget::Space::new())
@@ -3528,6 +3597,9 @@ pub(super) fn split_diff_row_with_review<'a>(
             code_width,
             horizontal,
             new_action,
+            document
+                .filter(|_| row.new_text.is_some())
+                .map(|(document, row)| (document, diff_selection::NEW, row)),
             typography,
         ),
     ])
@@ -3547,13 +3619,15 @@ fn diff_half<'a>(
     code_width: f32,
     horizontal: f32,
     action: Option<RepositoryAction>,
+    document: DiffRowPlace<'a>,
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
     diff_container(
         widget::row::with_children(vec![
             diff_review_gutter(lines.0.or(lines.1), gutter, action, typography),
             diff_text(
-                text, changed, syntax, kind, palette, code_width, horizontal, lines, typography,
+                text, changed, syntax, kind, palette, code_width, horizontal, lines, document,
+                typography,
             ),
         ])
         .align_y(Alignment::Center),
@@ -3603,6 +3677,13 @@ fn diff_gutter(
     .into()
 }
 
+/// The comparison a drawn text belongs to, with its side and row there.
+type DiffRowPlace<'a> = Option<(
+    &'a RepositoryRuntime,
+    crate::text_selection::document::Side,
+    usize,
+)>;
+
 #[allow(clippy::too_many_arguments)]
 fn diff_text<'a>(
     text: &'a str,
@@ -3613,6 +3694,7 @@ fn diff_text<'a>(
     code_width: f32,
     horizontal: f32,
     lines: (Option<u32>, Option<u32>),
+    document: DiffRowPlace<'a>,
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
     let spans = styled_line_spans::<()>(
@@ -3623,21 +3705,29 @@ fn diff_text<'a>(
         palette,
         Some(typography.font.family),
     );
+    let mut code = crate::text_selection::rich(spans)
+        .size(typography.size)
+        .font(typography.font)
+        .line_height(typography.line_box())
+        .wrapping(iced::widget::text::Wrapping::None);
+    if let Some((document, side, row)) = document {
+        code = code
+            .row(std::rc::Rc::new(document), side, row)
+            .marks(document.diff_marks(side, row));
+    }
     Element::new(DiffHorizontalContent {
-        content: widget::container(
-            iced::widget::rich_text(spans)
-                .size(typography.size)
-                .font(typography.font)
-                .line_height(typography.line_box())
-                .wrapping(iced::widget::text::Wrapping::None)
-                .width(code_width),
-        )
-        .padding([0.0, DIFF_ROW_PADDING])
-        .into(),
+        content: widget::container(code)
+            .width(code_width + 2.0 * DIFF_ROW_PADDING)
+            .padding([0.0, DIFF_ROW_PADDING])
+            .into(),
         width: Length::Fill,
         content_width: code_width + 2.0 * DIFF_ROW_PADDING,
         offset: horizontal,
-        accessible_text: Some(DiffAccessibleText { text, lines }),
+        accessible_text: Some(DiffAccessibleText {
+            text,
+            lines,
+            place: document,
+        }),
         viewport: None,
     })
 }
@@ -3669,6 +3759,7 @@ fn diff_container<'a>(
 pub(super) struct DiffAccessibleText<'a> {
     text: &'a str,
     lines: (Option<u32>, Option<u32>),
+    place: DiffRowPlace<'a>,
 }
 
 /// Controls when [`DiffScrollObserver`] triggers a local relayout or emits a
@@ -4474,13 +4565,16 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffHorizonta
                 f64::from(bounds.x + bounds.width),
                 f64::from(bounds.y + bounds.height),
             ));
-            A11yTree::leaf(
-                node,
-                tree.state
-                    .downcast_ref::<DiffHorizontalState>()
-                    .a11y_id
-                    .clone(),
-            )
+            let id = text.place.map_or_else(
+                || {
+                    tree.state
+                        .downcast_ref::<DiffHorizontalState>()
+                        .a11y_id
+                        .clone()
+                },
+                |(document, side, row)| document.row_id(side, row),
+            );
+            A11yTree::leaf(node, id)
         } else {
             self.content
                 .as_widget()

@@ -327,8 +327,15 @@ fn a_refused_update_shows_its_reasons_not_a_cancellation() {
     assert_eq!(entry(&app).unwrap().repeats, 1);
     // The header is for what there is to do, not for what went wrong.
     assert!(!app.has_update_control());
-    // Nothing is on offer to try again.
-    assert!(app.logged_actions(&told).is_empty());
+    // With no release known to try again with, a check finds one.
+    let [check] = &app.logged_actions(&told)[..] else {
+        panic!("one way on");
+    };
+    assert_eq!(check.label, "Check for updates");
+    assert!(matches!(check.message, Message::UpdateUi(Action::CheckNow)));
+    app.update_ui.checking = true;
+    assert!(app.logged_actions(&told).is_empty(), "it is checking");
+    app.update_ui.checking = false;
     let digest = [0u8; 32];
     let asset = |name| serde_json::json!({"name": name, "size": 1, "sha256": digest});
     let release = serde_json::from_value(serde_json::json!({

@@ -196,6 +196,8 @@ class TaskReceiptContracts(unittest.TestCase):
                     self.assertEqual(saved.pop("sessionId"), SESSION)
                     self.assertEqual(saved.pop("parentUuid"), previous)
                     self.assertEqual(saved.pop("cwd"), str(fixture.project.resolve()))
+                    # Claude dates what it writes down, and not what it says.
+                    self.assertRegex(saved.pop("timestamp"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
                     self.assertEqual(saved, emitted)
                     previous = saved["uuid"]
 

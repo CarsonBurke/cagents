@@ -227,7 +227,8 @@ pub(super) fn update_terminal_source(
     Ok(())
 }
 
-fn exists(db: &Connection, scope: &Scope) -> Result<bool, String> {
+/// Whether the channel or the project of `scope` is still open.
+pub(super) fn exists(db: &Connection, scope: &Scope) -> Result<bool, String> {
     match scope {
         Scope::Channel(id) => db.query_row(
             "SELECT EXISTS(SELECT 1 FROM channels WHERE id=?1)",

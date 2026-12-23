@@ -1025,10 +1025,13 @@ impl Cagents {
             Some(CardRuntime::Repository(runtime)) => match runtime
                 .editor_focus_target(card)
                 .or_else(|| runtime.preview_focus_target(card))
+                .or_else(|| runtime.diff_focus_target(card))
             {
                 Some(_) if runtime.find_is_open() => repository_widget::find_focus_id(card),
                 Some(target) => target,
-                None => self.card_header_widget_id(card),
+                None => runtime
+                    .diff_focus_target(card)
+                    .unwrap_or_else(|| self.card_header_widget_id(card)),
             },
             // A page that waits on a dialog takes no typing, and its dialog
             // the keys that answer it.

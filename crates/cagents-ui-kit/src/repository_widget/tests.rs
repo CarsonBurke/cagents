@@ -791,7 +791,7 @@ use crate::model::ProjectId;
 /// The file is open for editing and the index baseline is known, which is
 /// what keeps that comparison in step with unsaved edits and what lets the
 /// editor tint the lines the author added.
-fn working_diff_runtime(
+pub(super) fn working_diff_runtime(
     card: CardId,
     before: &str,
     after: &str,
@@ -2035,7 +2035,8 @@ fn diff_scroll_range_matches_shaped_content_and_real_split_half_layout() {
                         (shaped.bounds().x - code.bounds().x + offset - DIFF_ROW_PADDING).abs()
                             < 0.01
                     );
-                    assert!((shaped.bounds().width - code_width).abs() < 0.01);
+                    // The text is as wide as itself; its box holds the widest line.
+                    assert!(shaped.bounds().width <= code_width + 0.01);
                 }
             }
         }
@@ -6694,6 +6695,7 @@ fn diff_rows_lay_out_at_the_editor_size_and_line_height() {
             DiffMode::Inline => inline_diff_row_with_review(
                 &model,
                 model.inline_rows.last().unwrap(),
+                None,
                 &palette,
                 44.0,
                 code_width,
@@ -6704,6 +6706,7 @@ fn diff_rows_lay_out_at_the_editor_size_and_line_height() {
             DiffMode::Split => split_diff_row_with_review(
                 &model,
                 model.split_rows.last().unwrap(),
+                None,
                 &palette,
                 44.0,
                 code_width,
@@ -9846,7 +9849,7 @@ fn diff_runtime(card: CardId) -> (RepositoryRuntime, AsyncIdentity) {
 }
 
 /// A ready text diff carrying the labels the staged basis produces.
-fn staged_text_diff(model: DiffModel) -> RenderedDiff {
+pub(super) fn staged_text_diff(model: DiffModel) -> RenderedDiff {
     RenderedDiff::Text {
         model,
         old_label: "HEAD".into(),
@@ -13342,7 +13345,7 @@ fn find_navigation_reuses_cached_match_storage_and_open_starts_from_selection() 
     }
 }
 
-fn settle_find_tasks(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) {
+pub(super) fn settle_find_tasks(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) {
     use cosmic::iced::futures::StreamExt;
     tokio::runtime::Builder::new_current_thread()
         .build()
@@ -13358,6 +13361,7 @@ fn settle_find_tasks(runtime: &mut RepositoryRuntime, task: Task<RepositoryActio
                         assert!(matches!(
                             &action,
                             RepositoryAction::FindLoaded { .. }
+                                | RepositoryAction::DiffFindLoaded { .. }
                                 | RepositoryAction::FindReplacementLoaded { .. }
                         ));
                         pending.push(runtime.update(action));
@@ -15378,6 +15382,7 @@ fn fold_label_ink(font_size: f32, line_height: f32) -> (f32, (usize, usize)) {
             fold,
             hidden: rows,
             discussions: 1,
+            matches: 0,
         },
         gutter,
         width as f32,
@@ -15460,7 +15465,7 @@ fn a_diff_rows_line_number_is_centred_in_its_row() {
         let ink = |action: Option<RepositoryAction>| {
             ink_rows(
                 inline_diff_row_with_review(
-                    &model, row, &palette, gutter, 200.0, 0.0, action, typography,
+                    &model, row, None, &palette, gutter, 200.0, 0.0, action, typography,
                 ),
                 (2 * gutter as u32 + 260, height),
                 // The new side's number: a context row takes comments there.

@@ -99,6 +99,9 @@ struct Entry {
     /// The last turn failed and no other has started, in a chat that is
     /// [`State::Underway`].
     failed: bool,
+    /// The person settled what the chat had left and no turn has started
+    /// since, in a chat that is [`State::Underway`] and not `failed`.
+    settled: bool,
     /// Those running, or that were when the chat stopped.
     commands: Vec<String>,
     /// When the turn failed, for one that did.
@@ -117,7 +120,7 @@ impl Entry {
     }
 
     fn remembered(&self) -> bool {
-        self.has_work() || self.left_something()
+        self.has_work() || self.left_something() || self.settled
     }
 
     /// Whether there is a [`Self::fact`] to show.
@@ -190,7 +193,7 @@ impl Record {
     }
 
     /// The chat does nothing any more, and lost nothing by it. That its last
-    /// turn failed stands.
+    /// turn failed stands, and so does that the person settled it.
     fn rest(&mut self, id: TerminalId) {
         let Some(entry) = self.entries.get_mut(&id) else {
             return;
@@ -198,7 +201,7 @@ impl Record {
         let State::Underway { working, stopping } = &mut entry.state else {
             return;
         };
-        if !entry.failed {
+        if !(entry.failed || entry.settled) {
             self.forget(id);
         } else if *working || !entry.commands.is_empty() {
             (*working, *stopping) = (false, false);
@@ -253,35 +256,36 @@ impl Record {
         }
         let id = session.id;
         let starts = working == Some(true);
-        let (was_working, was_stopping, had_commands, was_named, failed_at) =
-            match self.entries.get(&id) {
-                Some(Entry {
-                    state: State::Underway { working, stopping },
-                    failed,
-                    commands,
-                    conversation,
-                    changed_at,
-                    ..
-                }) => (
-                    *working,
-                    *stopping,
-                    commands.clone(),
-                    conversation.clone(),
-                    failed.then_some(*changed_at),
-                ),
-                _ => Default::default(),
-            };
+        let before = self
+            .entries
+            .get(&id)
+            .filter(|entry| matches!(entry.state, State::Underway { .. }));
+        let (was_working, was_stopping) = match before.map(|entry| entry.state) {
+            Some(State::Underway { working, stopping }) => (working, stopping),
+            _ => (false, false),
+        };
+        let failed = before.is_some_and(|entry| entry.failed);
+        let settled = before.is_some_and(|entry| entry.settled);
         let working = working.unwrap_or(was_working);
         let entry = Entry {
             provider: session.launch.provider,
-            conversation: session.launch.session_id.clone().or(was_named),
+            conversation: session
+                .launch
+                .session_id
+                .clone()
+                .or_else(|| before?.conversation.clone()),
             state: State::Underway {
                 working,
                 stopping: working && was_stopping,
             },
-            failed: failed_at.is_some(),
-            commands: commands.unwrap_or(had_commands),
-            changed_at: failed_at.unwrap_or(now),
+            failed,
+            settled,
+            commands: commands
+                .or_else(|| Some(before?.commands.clone()))
+                .unwrap_or_default(),
+            changed_at: before
+                .filter(|_| failed || settled)
+                .map_or(now, |entry| entry.changed_at),
         };
         if !working && entry.commands.is_empty() {
             // At rest, which settles nothing it had left.
@@ -324,6 +328,7 @@ impl Record {
                 stopping: false,
             },
             failed: false,
+            settled: false,
             commands: Vec::new(),
             changed_at: now,
         });
@@ -332,13 +337,15 @@ impl Record {
             return false;
         }
         entry.failed = true;
+        entry.settled = false;
         entry.changed_at = now;
         self.unwritten.insert(id);
         true
     }
 
-    /// The chat started `turn`, which takes up one that failed. A daemon on
-    /// its way out hears of it too, or the next would show the failure.
+    /// The chat started `turn`, which takes up one that failed or was
+    /// settled. A daemon on its way out hears of it too, or the next would
+    /// show the failure.
     fn turn_started(&mut self, id: TerminalId, turn: u64) -> bool {
         // It can be told after the person has stopped that same turn.
         if self.stopped.get(&id).is_none_or(|stopped| *stopped < turn) {
@@ -348,10 +355,14 @@ impl Record {
     }
 
     fn take_up_failure(&mut self, id: TerminalId) -> bool {
-        let Some(entry) = self.entries.get_mut(&id).filter(|entry| entry.failed) else {
+        let Some(entry) = self
+            .entries
+            .get_mut(&id)
+            .filter(|entry| entry.failed || entry.settled)
+        else {
             return false;
         };
-        entry.failed = false;
+        (entry.failed, entry.settled) = (false, false);
         let at_rest = !entry.has_work();
         self.unwritten.insert(id);
         if at_rest {
@@ -439,7 +450,7 @@ impl Record {
             self.rest(id);
             return false;
         }
-        entry.failed = false;
+        (entry.failed, entry.settled) = (false, false);
         entry.state = State::Left(if crashed { Left::Crashed } else { Left::CutOff });
         entry.changed_at = now;
         self.unwritten.insert(id);
@@ -467,12 +478,13 @@ impl Record {
     /// Settles what an earlier daemon left at work: `hosted` survived it.
     fn restored(&mut self, hosted: impl Fn(TerminalId) -> bool) {
         for (id, entry) in &mut self.entries {
-            // One whose turn had failed lost only what it left running.
+            // One whose turn had failed, or that was settled, lost only what
+            // it left running.
             if matches!(entry.state, State::Underway { .. })
-                && (!entry.failed || entry.has_work())
+                && (!(entry.failed || entry.settled) || entry.has_work())
                 && !hosted(*id)
             {
-                entry.failed = false;
+                (entry.failed, entry.settled) = (false, false);
                 // Its time stays that of the last change before the end.
                 entry.state = State::Left(Left::CutOff);
                 self.unwritten.insert(*id);
@@ -490,11 +502,15 @@ impl Record {
                 continue;
             }
             shown = true;
-            entry.failed = false;
-            self.unwritten.insert(*id);
-            if !entry.has_work() {
-                self.forget(*id);
+            if matches!(entry.state, State::Left(_)) {
+                entry.state = State::Underway {
+                    working: false,
+                    stopping: false,
+                };
+                entry.commands.clear();
             }
+            (entry.failed, entry.settled) = (false, true);
+            self.unwritten.insert(*id);
         }
         shown
     }
@@ -742,6 +758,11 @@ impl Handle {
         self.lock().latest.since(request.since)
     }
 
+    /// `id` was closed for good, and what it was asked and said goes with it.
+    pub(super) fn closed(&self, id: TerminalId) {
+        self.exchange(|exchanges| exchanges.forget(id));
+    }
+
     /// The chat left the daemon's list.
     #[must_use = "a change is announced to the windows"]
     pub(super) fn removed(&self, id: TerminalId) -> bool {
@@ -774,8 +795,9 @@ impl Handle {
     }
 
     /// Every agent whose console is disconnected, then every other chat that
-    /// left something unfinished, hosted or not, newest first. A chat another agent started is left out while that agent is
-    /// at work: what becomes of it is still that agent's to say.
+    /// left something unfinished, hosted or not, newest first. A chat another
+    /// agent started is left out while that agent is at work: what becomes of
+    /// it is still that agent's to say.
     pub(super) fn chats(&self, host: &SharedHost) -> Vec<Chat> {
         let mut chats: Vec<Chat> = self
             .lock()
@@ -819,6 +841,14 @@ impl Handle {
         Reply {
             chats: self.chats(host),
             unchecked: Vec::new(),
+            settled: self
+                .lock()
+                .record
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.settled)
+                .map(|(&session, _)| session)
+                .collect(),
         }
     }
 }
@@ -907,6 +937,14 @@ pub(super) fn turn_started(
         && unfinished.turn_started(id, turn, predecessors)
     {
         host.watchers().notifications_changed();
+    }
+}
+
+/// Chat `id` was closed for good, rather than parked, replaced or ended with
+/// the daemon.
+pub(super) fn closed(host: &SharedHost, id: TerminalId) {
+    if let Some(record) = host.services().unfinished() {
+        record.closed(id);
     }
 }
 

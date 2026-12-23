@@ -103,8 +103,10 @@ pub enum GlobalShortcut {
     /// Opens the Work pane on the work agents filed for review, while the
     /// settings offer candidates.
     OpenCandidates,
-    /// Opens the next chat or terminal waiting for the user.
+    /// Opens the next agent to look at: waiting, failed, then unread.
     NextDecision,
+    EndChat,
+    PreviousDecision,
     MovePaneLeft,
     MovePaneRight,
     ReopenPane,
@@ -432,7 +434,19 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
     ShortcutDescriptor {
         action: GlobalShortcut::NextDecision,
-        label: "Next decision",
+        label: "Next agent to look at",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::PreviousDecision,
+        label: "Previous agent to look at",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::EndChat,
+        label: "End chat",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },
@@ -720,6 +734,8 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::OpenWorktrees => &shortcuts.open_worktrees,
         GlobalShortcut::OpenCandidates => &shortcuts.open_candidates,
         GlobalShortcut::NextDecision => &shortcuts.next_decision,
+        GlobalShortcut::EndChat => &shortcuts.end_chat,
+        GlobalShortcut::PreviousDecision => &shortcuts.previous_decision,
         GlobalShortcut::MovePaneLeft => &shortcuts.move_pane_left,
         GlobalShortcut::MovePaneRight => &shortcuts.move_pane_right,
         GlobalShortcut::ReopenPane => &shortcuts.reopen_pane,

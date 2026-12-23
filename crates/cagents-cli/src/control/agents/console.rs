@@ -430,7 +430,7 @@ fn console_request(request: &cagents::chat::Request) -> String {
     if !example.is_empty() {
         let _ = write!(text, " {}", serde_json::Value::Array(example));
     }
-    text
+    super::printable_lines(&text)
 }
 
 /// Why the daemon refused what was typed, without the protocol's framing.

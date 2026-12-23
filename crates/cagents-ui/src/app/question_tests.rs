@@ -349,7 +349,7 @@ fn existing_checkout_ids(app: &Cagents, card: CardId) -> (widget::Id, widget::Id
 fn stop_working_chat() -> Opened {
     let mut app = tests::context_inspector_test_app(false);
     let card = chat_ui::tests::working_chat(&mut app, "working");
-    let opening = app.update(Message::CloseCard(card));
+    let opening = app.update(Message::EndCard(card));
     opened(
         app,
         opening,
@@ -365,7 +365,7 @@ fn stop_first_message() -> Opened {
     // not to be asked before stopping a working chat.
     app.settings
         .set_asks(settings::Confirmation::StopWorkingChat, false);
-    let opening = app.update(Message::CloseCard(card));
+    let opening = app.update(Message::EndCard(card));
     opened(
         app,
         opening,

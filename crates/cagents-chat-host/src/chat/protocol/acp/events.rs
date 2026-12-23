@@ -252,7 +252,9 @@ impl Acp {
                 None
             }
         };
-        let options = params["options"]
+        const MAX_ANSWERS: usize = 16;
+        let offered = params["options"].as_array().map_or(0, Vec::len);
+        let mut options = params["options"]
             .as_array()
             .into_iter()
             .flatten()
@@ -263,8 +265,16 @@ impl Acp {
                     option["kind"].as_str().unwrap_or_default().to_owned(),
                 ))
             })
-            .take(16)
             .collect::<Vec<_>>();
+        // Among all that are offered: one that isn't listed can still make
+        // it unclear which allows the least.
+        let (allows, refuses) = (
+            narrowest(&options, "allow_once"),
+            narrowest(&options, "reject_once"),
+        );
+        options.truncate(MAX_ANSWERS);
+        let listed = |answer: &String| options.iter().any(|(option, _, _)| option == answer);
+        let (allows, refuses) = (allows.filter(listed), refuses.filter(listed));
         let background = self.background_request(subagent.as_deref());
         // Explicit Stop takes background requests with it when the
         // profile's session cancellation also stops background work.
@@ -296,19 +306,31 @@ impl Acp {
             .iter()
             .map(|(option, name, kind)| Choice {
                 id: option.clone(),
-                label: if name.is_empty() {
-                    option.clone()
-                } else {
-                    name.clone()
-                },
+                label: option_label(name, kind)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if name.is_empty() {
+                            option.clone()
+                        } else {
+                            name.clone()
+                        }
+                    }),
                 description: match kind.as_str() {
-                    "allow_once" => chat::ACP_ALLOW_ONCE_DESCRIPTION,
-                    "allow_always" => "Allow from now on",
-                    "reject_once" => chat::ACP_REJECT_ONCE_DESCRIPTION,
-                    "reject_always" => "Refuse from now on",
-                    _ => "",
-                }
-                .into(),
+                    "allow_once" => chat::ACP_ALLOW_ONCE_DESCRIPTION.into(),
+                    "reject_once" => chat::ACP_REJECT_ONCE_DESCRIPTION.into(),
+                    // The protocol says only that the agent keeps the
+                    // answer. What it covers is the agent's to say in the
+                    // option's name.
+                    "allow_always" | "reject_always" if option_label(name, kind).is_some() => {
+                        format!(
+                            "{}. {} doesn\u{2019}t say what this covers or how long it lasts.",
+                            chat::ACP_LASTING_DESCRIPTION,
+                            self.profile.label
+                        )
+                    }
+                    "allow_always" | "reject_always" => chat::ACP_LASTING_DESCRIPTION.into(),
+                    _ => String::new(),
+                },
             })
             .collect();
         let calls = self.subagents.calls(&call_id).unwrap_or(&self.calls);
@@ -320,13 +342,35 @@ impl Acp {
             (None, Some(title)) => title.to_owned(),
             (None, None) => format!("{} asks to continue", self.profile.label),
         };
+        let asker = subagent.as_ref().map_or_else(
+            || self.profile.label.to_string(),
+            |subagent| self.subagents.name(subagent).to_string(),
+        );
+        let mut subject = chat::Subject {
+            allows,
+            refuses,
+            ..calls.subject(&call_id, &asker)
+        };
+        subject.also_sent(self.profile.label, unknown_fields(params));
+        match offered - options.len() {
+            0 => {}
+            1 => subject.notes.push(format!(
+                "{} offers one more answer, which can\u{2019}t be shown here.",
+                self.profile.label
+            )),
+            more => subject.notes.push(format!(
+                "{} offers {more} more answers, which can\u{2019}t be shown here.",
+                self.profile.label
+            )),
+        }
         step.events.push(Event::Request(Request {
             kind: RequestKind::Approval,
             id: id.clone(),
             title,
-            description: calls.summary(&call_id),
+            description: calls.summary(&call_id, &subject),
             fields: Vec::new(),
             actions,
+            subject: Some(Box::new(subject)),
         }));
         step.events.push(Event::Waiting(true));
         if let Some(subagent) = &subagent {
@@ -508,6 +552,7 @@ impl Acp {
             description,
             fields,
             actions,
+            subject: None,
         }));
         step.events.push(Event::Waiting(true));
         if let Some(subagent) = subagent {
@@ -1039,5 +1084,205 @@ impl Acp {
                 at: None,
             })
         });
+    }
+}
+
+/// What a permission request carries that the protocol doesn't name, as lines
+/// to read: beside its call, in the call, or in an answer it offers. `_meta`
+/// is the protocol's own place for what a client may ignore.
+fn unknown_fields(params: &Value) -> String {
+    fn beyond(value: &Value, known: &[&str]) -> serde_json::Map<String, Value> {
+        value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, value)| {
+                !value.is_null() && *key != "_meta" && !known.contains(&key.as_str())
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+    let mut unknown = beyond(params, &["sessionId", "toolCall", "options"]);
+    let call = beyond(
+        &params["toolCall"],
+        &[
+            "sessionUpdate",
+            "toolCallId",
+            "title",
+            "name",
+            "kind",
+            "status",
+            "content",
+            "locations",
+            "rawInput",
+            "rawOutput",
+        ],
+    );
+    if !call.is_empty() {
+        unknown.insert("toolCall".into(), Value::Object(call));
+    }
+    // Each part of a list that has more than is read of it, by the field that
+    // tells it apart.
+    let mut parts =
+        |list: &Value, name: &str, by: &str, known: &dyn Fn(&Value) -> &'static [&'static str]| {
+            let parts: Vec<_> = list
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|part| {
+                    let mut terms = beyond(part, known(part));
+                    if terms.is_empty() {
+                        return None;
+                    }
+                    terms.insert(by.into(), part[by].clone());
+                    Some(Value::Object(terms))
+                })
+                .collect();
+            if !parts.is_empty() {
+                unknown.insert(name.into(), Value::Array(parts));
+            }
+        };
+    parts(&params["options"], "options", "name", &|_| {
+        &["optionId", "name", "kind"]
+    });
+    let call = &params["toolCall"];
+    parts(&call["locations"], "locations", "path", &|_| {
+        &["path", "line"]
+    });
+    parts(&call["content"], "content", "type", &|block| {
+        match block["type"].as_str() {
+            Some("diff") => &["type", "path", "oldText", "newText"],
+            Some("content") => &["type", "content"],
+            // Its request says that it can't be shown.
+            _ => &["type"],
+        }
+    });
+    if unknown.is_empty() {
+        String::new()
+    } else {
+        crate::chat::readable::value(&Value::Object(unknown))
+    }
+}
+
+/// The option of `kind` that answers this request and nothing more, out of
+/// each option's ID, name and kind. An agent may offer several of a kind,
+/// apart only by their names: then it is the one plainly named, since the
+/// others may cover more. One named as another kind of answer is none.
+fn narrowest(options: &[(String, String, String)], kind: &str) -> Option<String> {
+    const KINDS: [&str; 4] = ["allow_once", "reject_once", "allow_always", "reject_always"];
+    let mut of_kind = options.iter().filter(|(_, _, of)| of == kind);
+    let named = |(_, name, _): &&(String, String, String)| option_label(name, kind).is_some();
+    let one = match of_kind.clone().find(named) {
+        Some(plain) => plain,
+        None => of_kind.next().filter(|_| of_kind.next().is_none())?,
+    };
+    let (id, name, _) = one;
+    let otherwise = !name.trim().is_empty()
+        && KINDS
+            .iter()
+            .any(|other| *other != kind && option_label(name, other).is_some());
+    (!otherwise).then(|| id.clone())
+}
+
+/// What an option is called when its own name says no more than its kind
+/// does. Agents name the same answer Allow, Approve or Yes, and Reject,
+/// Decline or No; it reads the same whoever asks. A name that says more,
+/// such as what a lasting answer covers, is the agent's to keep.
+fn option_label(name: &str, kind: &str) -> Option<&'static str> {
+    let name = name.trim().trim_end_matches(['.', '!']).to_lowercase();
+    let (label, bare): (_, &[&str]) = match kind {
+        "allow_once" => (
+            "Allow once",
+            &[
+                "",
+                "allow",
+                "allow once",
+                "approve",
+                "accept",
+                "yes",
+                "ok",
+                "proceed",
+            ],
+        ),
+        "reject_once" => (
+            "Deny",
+            &[
+                "",
+                "reject",
+                "reject once",
+                "deny",
+                "deny once",
+                "decline",
+                "no",
+            ],
+        ),
+        "allow_always" => (
+            chat::ALLOW_AND_REMEMBER,
+            &[
+                "",
+                "always",
+                "always allow",
+                "allow always",
+                "always approve",
+                "always accept",
+            ],
+        ),
+        "reject_always" => (
+            chat::DENY_AND_REMEMBER,
+            &[
+                "",
+                "never",
+                "always reject",
+                "reject always",
+                "always deny",
+                "deny always",
+                "never allow",
+            ],
+        ),
+        _ => return None,
+    };
+    bare.contains(&name.as_str()).then_some(label)
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    #[test]
+    fn an_option_keeps_its_name_only_when_that_says_more_than_its_kind() {
+        assert_eq!(option_label("Approve", "allow_once"), Some("Allow once"));
+        assert_eq!(option_label("Reject", "reject_once"), Some("Deny"));
+        assert_eq!(
+            option_label("Allow Always", "allow_always"),
+            Some("Always allow")
+        );
+        assert_eq!(option_label("Allow for this session", "allow_always"), None);
+        // A name is never replaced by one that says the opposite of its kind.
+        assert_eq!(option_label("Allow", "reject_once"), None);
+        assert_eq!(option_label("Reject", "allow_once"), None);
+        assert_eq!(option_label("Allow", "unknown"), None);
+    }
+
+    /// The narrowest yes is what the card leads with, so it is never one
+    /// whose name says no, or says that it lasts.
+    #[test]
+    fn an_answer_is_the_narrowest_only_when_its_name_agrees() {
+        let of = |options: &[(&str, &str, &str)]| {
+            let options: Vec<_> = options
+                .iter()
+                .map(|(id, name, kind)| (id.to_string(), name.to_string(), kind.to_string()))
+                .collect();
+            narrowest(&options, "allow_once")
+        };
+        assert_eq!(of(&[("a", "Allow", "allow_once")]).as_deref(), Some("a"));
+        assert_eq!(of(&[("a", "Run it", "allow_once")]).as_deref(), Some("a"));
+        for contrary in ["Reject", "Always allow", "Never"] {
+            assert_eq!(of(&[("a", contrary, "allow_once")]), None, "{contrary}");
+        }
+        // Of several, the plainly named one; of several others, none.
+        let wide = ("wide", "Yes, and allow all edits", "allow_once");
+        let plain = ("plain", "Yes", "allow_once");
+        assert_eq!(of(&[wide, plain]).as_deref(), Some("plain"));
+        assert_eq!(of(&[wide, ("b", "Yes, in /tmp", "allow_once")]), None);
     }
 }

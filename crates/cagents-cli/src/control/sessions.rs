@@ -482,13 +482,17 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
         flags.push(format!("{} limited", topology.rate_limited_sessions));
     }
     let mut lines = vec![format!(
-        "Sessions: {} total ({} working, {} waiting, {}{}{} idle, {} exited; {})",
+        "Sessions: {} total ({} working, {} waiting, {}{}{}{} idle, {} exited; {})",
         topology.total_sessions,
         topology.active_sessions,
         topology.waiting_sessions,
         match topology.background_sessions {
             0 => String::new(),
             count => format!("{count} background, "),
+        },
+        match topology.left_running_sessions {
+            0 => String::new(),
+            count => format!("{count} left running, "),
         },
         match topology.scheduled_sessions {
             0 => String::new(),
@@ -529,6 +533,9 @@ fn format_scope_summary(rollup: &cagents::agent_execution::topology::ScopeRollup
     }
     if rollup.background_sessions > 0 {
         states.push(format!("{} background", rollup.background_sessions));
+    }
+    if rollup.left_running_sessions > 0 {
+        states.push(format!("{} left running", rollup.left_running_sessions));
     }
     if rollup.scheduled_sessions > 0 {
         states.push(format!("{} scheduled", rollup.scheduled_sessions));
@@ -942,7 +949,10 @@ pub(super) fn session_row(
             entry.provider.map(|provider| provider.executable()),
         )
         .put_unless("surface", surface, entry.surface == Surface::Chat)
-        .put("state", member.state_label())
+        .put(
+            "state",
+            member.state_label().map(|state| state.replace(' ', "_")),
+        )
         .put("background", left_going(member, now))
         .put("title", &entry.title)
         .put("project", &entry.project_name)

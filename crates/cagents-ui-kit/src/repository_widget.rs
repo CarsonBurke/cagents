@@ -13,7 +13,10 @@ use std::{
 pub mod text_editor;
 
 mod device_host;
+mod diff_find;
 mod diff_layout;
+mod diff_quote;
+mod diff_selection;
 mod diff_viewport;
 mod document;
 mod document_watch;
@@ -39,8 +42,8 @@ use view::{
     review_begin_anchor,
 };
 pub use view::{
-    editor_focus_id, find_focus_id, focus_restore_id, no_text_summary, preview_focus_id,
-    replace_focus_id, selected_file_toolbar, selected_file_toolbar_mapped_with,
+    diff_focus_id, editor_focus_id, find_focus_id, focus_restore_id, no_text_summary,
+    preview_focus_id, replace_focus_id, selected_file_toolbar, selected_file_toolbar_mapped_with,
     selected_file_toolbar_with, toolbar_overflow_content_id, toolbar_overflow_id, view,
     view_with_review,
 };
@@ -828,6 +831,11 @@ pub enum RepositoryAction {
         card: CardId,
         action: EditorLspAction,
     },
+    /// A command of the comparison's own menu, on the text selected in it.
+    DiffText {
+        card: CardId,
+        command: DiffTextCommand,
+    },
     /// Records the buffer position where the editor context menu opened.
     ContextMenuAt {
         card: CardId,
@@ -1071,6 +1079,12 @@ pub enum RepositoryAction {
         ticket: uuid::Uuid,
         result: Result<Option<text_editor::MatchIndex>, String>,
     },
+    /// What a search of the comparison on screen found.
+    DiffFindLoaded {
+        card: CardId,
+        ticket: uuid::Uuid,
+        result: Result<Option<Arc<diff_find::DiffMatches>>, String>,
+    },
     /// The preview match a search starting from the viewport lands on, for
     /// the search numbered `revision`.
     PreviewFindAnchored {
@@ -1122,6 +1136,19 @@ pub enum RepositoryAction {
     },
 }
 
+/// What the comparison's menu does with the lines selected in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffTextCommand {
+    Copy,
+    /// The new version alone, of a selection that has both.
+    CopyWithoutRemoved,
+    CopyPatch,
+    CopyReference,
+    OpenInEditor,
+    SelectAll,
+    Find,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardOp {
     Cut,
@@ -1162,6 +1189,7 @@ impl RepositoryAction {
             | Self::EditorAction { card, .. }
             | Self::Language { card, .. }
             | Self::ContextMenuAt { card, .. }
+            | Self::DiffText { card, .. }
             | Self::Clipboard { card, .. }
             | Self::Save { card, .. }
             | Self::RetryDocumentWatch { card }
@@ -1206,6 +1234,7 @@ impl RepositoryAction {
             | Self::FindInputFocus { card, .. }
             | Self::ReplaceInputFocus { card }
             | Self::FindLoaded { card, .. }
+            | Self::DiffFindLoaded { card, .. }
             | Self::PreviewFindAnchored { card, .. }
             | Self::FindReplacementLoaded { card, .. }
             | Self::ReplaceQueryChanged { card, .. }
@@ -1276,6 +1305,7 @@ impl RepositoryAction {
                 | Self::WorkingDiffLoaded { .. }
                 | Self::DiskComparisonLoaded { .. }
                 | Self::FindLoaded { .. }
+                | Self::DiffFindLoaded { .. }
                 | Self::FindReplacementLoaded { .. }
                 | Self::AutoSaveDue { .. }
                 | Self::ReadingDue { .. }
@@ -3020,6 +3050,9 @@ pub struct RepositoryRuntime {
     /// Latest finite viewport height observed by `Responsive` or `DiffScrollObserver`,
     /// preserved across scroll resets so clamping always uses the real height.
     diff_viewport_height: Cell<f32>,
+    /// The selection and caret in the comparison's text, which the text itself
+    /// changes and draws without a message or a rebuilt view.
+    diff_text: std::cell::RefCell<diff_selection::DiffTextState>,
     preview_scroll_id: widget::Id,
     /// Where the rendered preview was last seen scrolled, written directly by
     /// the scroll tracker without emitting a message on every scroll step.
@@ -3035,6 +3068,8 @@ pub struct RepositoryRuntime {
     /// so Preview -> Edit switches can align synchronously to the top visible
     /// block's source line (#7819).
     preview_block_bounds: std::cell::RefCell<Vec<(f32, f32)>>,
+    /// Find over the comparison, while that is what is on screen.
+    diff_find: diff_find::DiffFind,
     /// Find over the rendered preview, while the preview is what Find
     /// searches: the text on screen, not the Markdown behind it.
     preview_find: preview_find::PreviewFind,

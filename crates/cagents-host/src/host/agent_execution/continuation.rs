@@ -640,11 +640,17 @@ impl Continuations {
         else {
             return Ok(Verdict::Leave);
         };
-        if availability != Availability::Running
-            || handle.is_read_only_history()
-            || handle.confirmed_session_id().is_none()
-        {
+        if availability != Availability::Running || handle.is_read_only_history() {
             return Ok(Verdict::Leave);
+        }
+        if handle.confirmed_session_id().is_none() {
+            // Its first turn confirms the conversation, just after the limit
+            // that stopped that turn can be seen.
+            return Ok(if now < after(stop.at, RETRY) {
+                Verdict::Wait(after(now, SETTLING))
+            } else {
+                Verdict::Leave
+            });
         }
         // A run it refused is sent its own prompt, and one refused as it was
         // asked to go on still has what it was to go on with.

@@ -1825,7 +1825,7 @@ impl Cagents {
     /// any in `detached`, whose surfaces are already gone. The panes come
     /// first, in their order, followed by the other cards it keeps, in theirs.
     /// The whole edit is one [`crate::workspace::Workspace::arrange`].
-    pub(super) fn project_shared_strip(
+    pub(in crate::app) fn project_shared_strip(
         &mut self,
         panes: &[Pane],
         visible: &[CardId],
@@ -1945,6 +1945,9 @@ impl Cagents {
         if let Some(card) = successor {
             let _ = self.workspace.focus_without_scrolling(card);
         }
+        // A pane another window put in this strip comes with a tab, which the
+        // person may have closed here.
+        self.rehide_put_away();
         if let Some(card) = self.workspace.focused()
             && previous_focus != Some(card)
             && (withdrawn_automation.is_some()

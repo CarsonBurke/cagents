@@ -74,6 +74,10 @@ pub struct Reply {
     /// Any other chat missing from `chats` left nothing unfinished.
     #[serde(default)]
     pub unchecked: Vec<TerminalId>,
+    /// Chats the person settled whose next turn has not started. A session
+    /// listing still names the failure of one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled: Vec<TerminalId>,
 }
 
 /// Says that `commands` were still running, each by what it does where the

@@ -1,6 +1,6 @@
 //! Project, worktree, and file context-menu command definitions and builders.
 
-use super::project_list::{MARK_DONE_LABEL, folder_root_of};
+use super::project_list::{MARK_DONE_LABEL, MARK_READ_LABEL, folder_root_of};
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +30,17 @@ pub(super) enum ContextCommand<'a> {
     /// to the default, and a Hidden default is shown in every project, since
     /// it overrides each project's own mode.
     ShowCheckouts(ProjectId, crate::settings::SidebarWorktrees),
+    MarkRead(ProjectId, WorktreeId),
     MarkDone(SelectionRow),
+}
+
+/// What a worktree's chats leave its row to offer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct RowOffers {
+    /// Marking their news as read.
+    pub(super) unread: bool,
+    /// Marking what they left unfinished as done.
+    pub(super) unfinished: bool,
 }
 
 impl widget::menu::Action for ContextCommand<'_> {
@@ -48,6 +58,9 @@ impl widget::menu::Action for ContextCommand<'_> {
                 project_id: *project,
                 mode: *mode,
             },
+            Self::MarkRead(project, worktree) => {
+                SidebarAction::MarkWorktreeRead(*project, *worktree)
+            }
             Self::MarkDone(row) => SidebarAction::MarkDone(*row),
             Self::ShowCheckouts(_, global) if !global.shows_checkouts() => {
                 SidebarAction::ToggleCheckouts
@@ -247,7 +260,7 @@ pub(super) fn context_controls<'a>(
     github_ready: bool,
     menus: ProjectMenus<'_>,
     selection_count: Option<usize>,
-    unfinished: bool,
+    offers: RowOffers,
 ) -> Element<'a, SidebarAction> {
     context_controls_with_display(
         content,
@@ -260,7 +273,7 @@ pub(super) fn context_controls<'a>(
         menus,
         selection_count,
         None,
-        unfinished,
+        offers,
     )
 }
 
@@ -278,7 +291,7 @@ pub(super) fn context_controls_with_display<'a>(
         crate::settings::SidebarWorktrees,
         Option<crate::settings::SidebarWorktrees>,
     )>,
-    unfinished: bool,
+    offers: RowOffers,
 ) -> Element<'a, SidebarAction> {
     use widget::menu::{Item, items};
     let editors = menus.editors.to_vec();
@@ -303,14 +316,23 @@ pub(super) fn context_controls_with_display<'a>(
         commands.sort_by_key(|(_, _, command)| project_menu_group(command));
         let mut previous_group = None;
         let mut entries = Vec::new();
-        if unfinished && selection_count == Some(1) {
-            // A header without a worktree settles its Folder's root.
+        if offers != RowOffers::default() && selection_count == Some(1) {
+            // A header without a worktree speaks for its Folder's root.
             let worktree = worktree_id.unwrap_or_else(|| folder_root_of(project_id));
-            entries.push(Item::Button(
-                MARK_DONE_LABEL.into(),
-                Some(Icon::CompletedIssue.handle()),
-                ContextCommand::MarkDone(SelectionRow::Worktree(project_id, worktree)),
-            ));
+            if offers.unread {
+                entries.push(Item::Button(
+                    MARK_READ_LABEL.into(),
+                    Some(Icon::Check.handle()),
+                    ContextCommand::MarkRead(project_id, worktree),
+                ));
+            }
+            if offers.unfinished {
+                entries.push(Item::Button(
+                    MARK_DONE_LABEL.into(),
+                    Some(Icon::CompletedIssue.handle()),
+                    ContextCommand::MarkDone(SelectionRow::Worktree(project_id, worktree)),
+                ));
+            }
             entries.push(Item::Divider);
         }
         for (label, icon, command) in &commands {

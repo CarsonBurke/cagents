@@ -34,6 +34,8 @@ mod raised;
 pub(crate) use raised::Raised;
 pub(crate) use raised::closed_beneath_front;
 pub use raised::dismissing_backdrop;
+mod more_below;
+pub use more_below::{more_below, more_below_until_read};
 mod list_navigation;
 pub use list_navigation::{
     ListScroll, ScrollYCell, UniformRows, report_scroll_when, reveal_list_selection,
@@ -207,6 +209,43 @@ impl Operation for ChildFocus {
         state: &mut dyn operation::Focusable,
     ) {
         self.0 |= state.is_focused();
+    }
+}
+
+/// What a control says of the menu a key is about to open on it. A control
+/// offers one from its `operate`, and answers where it was wanted.
+#[derive(Default)]
+pub(crate) struct MenuPlace {
+    pub(crate) wanted: bool,
+    /// Where the menu opens: at the caret of a text, say.
+    pub(crate) at: Option<Point>,
+}
+
+/// Finds whether a control beneath has keyboard focus, and where it wants a
+/// menu opened by a key.
+#[derive(Default)]
+struct KeyboardMenu {
+    focus: ChildFocus,
+    at: Option<Point>,
+}
+
+impl Operation for KeyboardMenu {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        self.focus.focusable(id, bounds, state);
+    }
+    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if let Some(place) = state.downcast_mut::<MenuPlace>() {
+            place.wanted = true;
+            self.at = self.at.or(place.at);
+        }
     }
 }
 
@@ -3485,15 +3524,16 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 _ => false,
             }
         {
-            let mut focus = ChildFocus::default();
+            let mut menu = KeyboardMenu::default();
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
                 layout,
                 renderer,
-                &mut focus,
+                &mut menu,
             );
-            if focus.0 {
-                let at = mouse::Cursor::Available(layout.bounds().center());
+            if menu.focus.0 {
+                let at =
+                    mouse::Cursor::Available(menu.at.unwrap_or_else(|| layout.bounds().center()));
                 for click in [
                     mouse::Event::ButtonPressed(mouse::Button::Right),
                     mouse::Event::ButtonReleased(mouse::Button::Right),

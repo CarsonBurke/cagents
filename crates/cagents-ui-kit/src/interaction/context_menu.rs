@@ -145,7 +145,8 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
     }
 
     fn diff(&mut self, tree: &mut Tree) {
-        if tree.state.downcast_ref::<MenuItems>().count > 0 {
+        // A closed menu is built as it opens, so it costs a rebuild nothing.
+        if tree.state.downcast_ref::<MenuItems>().open {
             self.build_menu();
         }
         // An open menu measures its items once, at the click that opens it, and
@@ -234,6 +235,11 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
             shell.invalidate_layout();
             shell.request_redraw();
         }
+        // An action or a press outside closes the native menu without a word.
+        if tree.state.downcast_ref::<MenuItems>().open && !self.menu_open(tree, renderer, viewport)
+        {
+            tree.state.downcast_mut::<MenuItems>().open = false;
+        }
         // A freshly mounted row may be right-clicked before a view diff. The
         // native widget initializes its *real* menu item tree only in diff(),
         // not in state()/children(); opening first otherwise leaves an empty
@@ -247,7 +253,8 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
             .intersection(viewport)
             .is_some_and(|bounds| cursor.is_over(bounds));
         if opening {
-            if self.builder.is_some() && self.items == 0 {
+            // Built for what the press before this may have selected.
+            if self.builder.is_some() {
                 self.build_menu();
                 tree.state.downcast_mut::<MenuItems>().count = self.items;
                 tree.state.downcast_mut::<MenuItems>().width = self.width;

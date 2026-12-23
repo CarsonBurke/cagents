@@ -1792,13 +1792,21 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
         .filter(|sentence| !sentence.is_empty())
         .collect();
     let changes = super::claude_edits::changes(name, input);
-    let bash_notes = if name == "Bash" {
+    let notes = if changes.is_some() {
+        let mut notes = edit_notes(name, input);
+        let others = edit_others(name, input);
+        if !others.is_empty() {
+            notes.push(format!("Also asks for:\n{others}"));
+        }
+        notes
+    } else if name == "Bash" {
         bash_notes(input)
     } else {
         Vec::new()
     };
     let (language, payload) = match (&changes, name) {
         (Some(changes), _) => {
+            question.extend(notes.iter().map(String::as_str));
             // A patch does not say which file it is for.
             question.extend(changes.iter().map(|change| change.path.as_str()));
             (
@@ -1813,7 +1821,7 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
             // Claude's own account of the command, where it gave one, then
             // what else the command is asked with.
             question.push(string(input, "description").trim());
-            question.extend(bash_notes.iter().map(String::as_str));
+            question.extend(notes.iter().map(String::as_str));
             question.retain(|sentence| !sentence.is_empty());
             ("sh", string(input, "command").to_owned())
         }
@@ -1833,6 +1841,208 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
         question.join("\n"),
         payload.trim_end_matches('\n')
     )
+}
+
+/// What a permission request asks, in the parts its card lays out: the same
+/// as [`permission_description`] says in one text.
+fn permission_subject(name: &str, request: &Value, sentences: &[&str]) -> chat::Subject {
+    let input = &request["input"];
+    let agent = if string(request, "agent_id").is_empty() {
+        "Claude"
+    } else {
+        "A Claude subagent"
+    };
+    let mut reason: Vec<&str> = sentences
+        .iter()
+        .map(|sentence| sentence.trim())
+        .filter(|sentence| !sentence.is_empty())
+        .collect();
+    let mut subject = chat::Subject {
+        allows: Some("allow".into()),
+        refuses: Some(chat::DENY.into()),
+        ..chat::Subject::default()
+    };
+    if let Some(changes) = super::claude_edits::changes(name, input) {
+        subject.heading = chat::Subject::wants_changes(agent, &changes);
+        subject.changes = changes;
+        if name == "Write" {
+            subject.heading = format!("{agent} wants to write a file");
+        }
+        subject.notes = edit_notes(name, input);
+        subject.detail("Also asks for", edit_others(name, input));
+    } else if name == "Bash" && !string(input, "command").trim().is_empty() {
+        subject.heading = format!("{agent} wants to run a command");
+        subject.literal = string(input, "command").to_owned();
+        subject.notes = bash_notes(input);
+        reason.push(string(input, "description").trim());
+        reason.retain(|sentence| !sentence.is_empty());
+    } else {
+        subject.heading = format!("{agent} wants to use {name}");
+        if !crate::chat::readable::is_empty(&input.to_string()) {
+            subject.literal = crate::chat::readable::value(input);
+        }
+        if name == "Bash" {
+            subject.unshown = "Claude didn\u{2019}t say which command it wants to run.".into();
+        }
+    }
+    subject.reason = reason.join("\n");
+    subject.detail("Needs access to", unnamed_path(request).unwrap_or_default());
+    if let Some(unknown) = unknown_fields(request) {
+        subject.also_sent("Claude", unknown);
+    }
+    subject
+}
+
+/// Said of a request that carries something [`unknown_fields`] found, as
+/// [`chat::Subject::also_sent`] says it.
+const UNKNOWN_FIELDS: &str =
+    "Claude also sent something this version of cagents doesn\u{2019}t know.";
+
+/// What Claude Code's permission request carries beside the tool's input that
+/// this version doesn't know, one field to a line. It may widen what allowing
+/// the request does, so a card that holds any recommends no answer.
+fn unknown_fields(request: &Value) -> Option<String> {
+    const KNOWN: [&str; 14] = [
+        "subtype",
+        "tool_name",
+        "display_name",
+        "tool_use_id",
+        "input",
+        "description",
+        "permission_suggestions",
+        "blocked_path",
+        "decision_reason",
+        "decision_reason_type",
+        "decision_reason_code",
+        "agent_id",
+        "requires_user_interaction",
+        // It only narrows: no answer that lasts is offered then.
+        "suppress_always_allow_rule",
+    ];
+    let unknown: serde_json::Map<String, Value> = request
+        .as_object()?
+        .iter()
+        .filter(|(key, value)| !KNOWN.contains(&key.as_str()) && !value.is_null())
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    (!unknown.is_empty()).then(|| crate::chat::readable::value(&Value::Object(unknown)))
+}
+
+/// The path outside the project that Claude Code asks about, when the call
+/// itself doesn't name it: a command can reach a file through a link or a
+/// variable, and only Claude Code says where that leads.
+fn unnamed_path(request: &Value) -> Option<&str> {
+    fn names(value: &Value, path: &str) -> bool {
+        match value {
+            Value::String(text) => {
+                text == path
+                    || text
+                        .split(|character: char| {
+                            character.is_whitespace() || "'\"=;|&<>()".contains(character)
+                        })
+                        .any(|word| word == path)
+            }
+            Value::Array(values) => values.iter().any(|value| names(value, path)),
+            Value::Object(values) => values
+                .iter()
+                // Claude's own account of a call is not what it would do.
+                .any(|(key, value)| key != "description" && names(value, path)),
+            _ => false,
+        }
+    }
+    let path = string(request, "blocked_path");
+    (!path.trim().is_empty() && !names(&request["input"], path)).then_some(path)
+}
+
+/// Each edit of a call that makes changes: the call itself, or every entry
+/// of its `edits`.
+fn each_edit<'a>(name: &str, input: &'a Value) -> impl Iterator<Item = &'a Value> {
+    let listed = (name == "MultiEdit").then(|| input["edits"].as_array().into_iter().flatten());
+    let alone = (name == "Edit").then_some(input);
+    listed.into_iter().flatten().chain(alone)
+}
+
+/// What a call that changes a file does beyond what its patch shows, a
+/// sentence each. The patch is made from the call alone, which doesn't say
+/// what the file holds now.
+fn edit_notes(name: &str, input: &Value) -> Vec<String> {
+    let mut notes = Vec::new();
+    if name == "Write" {
+        notes.push("If the file already exists, this replaces all of it.".to_owned());
+    }
+    if each_edit(name, input).any(|edit| edit["replace_all"].as_bool() == Some(true)) {
+        notes.push(
+            "A change marked \u{201c}every occurrence\u{201d} is made everywhere its text \
+             appears in the file."
+                .into(),
+        );
+    }
+    // A patch is made of lines, so it can't show how the last one ends.
+    let unseen = |edit: &Value| {
+        let (old, new) = (string(edit, "old_string"), string(edit, "new_string"));
+        !old.is_empty()
+            && !new.is_empty()
+            && (old.ends_with('\n') != new.ends_with('\n')
+                || old.contains('\r') != new.contains('\r'))
+    };
+    if each_edit(name, input).any(unseen) {
+        notes.push("This also changes line breaks, which the patch doesn\u{2019}t show.".into());
+    }
+    notes
+}
+
+/// The arguments of a call that changes a file which neither its patch nor
+/// [`edit_notes`] states, one to a line: any this version doesn't know.
+fn edit_others(name: &str, input: &Value) -> String {
+    let left = |value: &Value, stated: &[&str]| -> serde_json::Map<String, Value> {
+        value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, value)| {
+                let stated =
+                    stated.contains(&key.as_str()) && (*key != "replace_all" || value.is_boolean());
+                !stated && !value.is_null()
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+    const EDIT: [&str; 3] = ["old_string", "new_string", "replace_all"];
+    let mut others = match name {
+        "Edit" => left(input, &[&EDIT[..], &["file_path"]].concat()),
+        "MultiEdit" => left(input, &["file_path", "edits"]),
+        _ => left(input, &["file_path", "content"]),
+    };
+    if name == "MultiEdit" {
+        let edits: Vec<Value> = each_edit(name, input)
+            .map(|edit| left(edit, &EDIT))
+            .filter(|others| !others.is_empty())
+            .map(Value::Object)
+            .collect();
+        if !edits.is_empty() {
+            others.insert("edits".into(), Value::Array(edits));
+        }
+    }
+    if others.is_empty() {
+        String::new()
+    } else {
+        crate::chat::readable::value(&Value::Object(others))
+    }
+}
+
+/// What a rule Claude Code would add allows, in words where its form is one
+/// this knows and otherwise as Claude Code writes it in settings.
+fn rule_words(rule: &Value, command: &str) -> String {
+    let (tool, content) = (string(rule, "toolName"), string(rule, "ruleContent").trim());
+    match content.strip_suffix(":*") {
+        Some(start) if tool == "Bash" && !start.is_empty() && !start.contains('*') => {
+            format!("every command that starts with {start}")
+        }
+        None if tool == "Bash" && content == command.trim() && !content.contains('*') => {
+            "this exact command".into()
+        }
+        _ => format!("{tool}({content})"),
+    }
 }
 
 /// What a tool call would do, as the line that summarizes its approval:

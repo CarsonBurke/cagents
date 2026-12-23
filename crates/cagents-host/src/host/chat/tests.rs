@@ -4903,6 +4903,7 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
             description: "Waiting for approval".into(),
             fields: Vec::new(),
             actions: Vec::new(),
+            subject: None,
         }));
     }
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
