@@ -99,7 +99,8 @@ mod request;
 mod review;
 pub use crate::git_lock::GitFileLock;
 pub use request::{
-    GitHubRead, RepositoryReply, RepositoryRequest, UNREADABLE_REQUEST, predates_request,
+    Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, UNREADABLE_REQUEST,
+    predates_request,
 };
 pub use review::{PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
@@ -1915,6 +1916,16 @@ pub enum MutationOutcome {
     OutcomeUnknown {
         failure: MutationFailure,
     },
+}
+
+impl MutationOutcome {
+    /// The paths Git is known to have acted on.
+    pub fn applied_paths(&self) -> &[RepoPath] {
+        match self {
+            Self::Applied { paths } | Self::PartiallyApplied { paths, .. } => paths,
+            Self::NotApplied { .. } | Self::OutcomeUnknown { .. } => &[],
+        }
+    }
 }
 
 /// What a Git command's own non-zero exit says about how much of a multi-path
