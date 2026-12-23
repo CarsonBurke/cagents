@@ -82,10 +82,14 @@ fn entry_row_id(name: &str) -> widget::Id {
     widget::Id::new(format!("device.entry-row.{name}"))
 }
 
-/// How a device is named to the person: this computer is "This device",
-/// a saved one goes by its own name.
+/// How a device is named to the person: this computer is just that, a saved
+/// one goes by its own name.
 pub(super) fn device_label(name: &str) -> &str {
-    if name == "local" { "This device" } else { name }
+    if name == "local" {
+        "This computer"
+    } else {
+        name
+    }
 }
 
 pub(super) fn file_editor_id() -> widget::Id {
@@ -3523,7 +3527,7 @@ impl Cagents {
                 let label = device_label(name);
                 let current = name == selected;
                 let (icon, detail, relay_note, relay_tip) = if name == "local" {
-                    (Icon::Display, "This computer".to_owned(), None, None)
+                    (Icon::Display, None, None, None)
                 } else {
                     let host = self
                         .device_ui
@@ -3539,7 +3543,7 @@ impl Cagents {
                         Some(note) => format!("{note} · {host}"),
                         None => host.to_owned(),
                     };
-                    (Icon::Server, detail, relay_note, relay_tip)
+                    (Icon::Server, Some(detail), relay_note, relay_tip)
                 };
                 // A menu's row: filled where the keyboard is, and marked
                 // current by its check.
@@ -3549,8 +3553,11 @@ impl Cagents {
                     (false, Some(note)) => format!("Switch this window to {label}, {note}"),
                     (false, None) => format!("Switch this window to {label}"),
                 };
-                let mut row = crate::ui_controls::list_row(Some(icon), label)
-                    .caption(detail)
+                let mut row = crate::ui_controls::list_row(Some(icon), label);
+                if let Some(detail) = detail {
+                    row = row.caption(detail);
+                }
+                let mut row = row
                     .menu()
                     .selected(current)
                     .name(row_name)
@@ -3589,6 +3596,9 @@ impl Cagents {
             widget::container(design::heading("Devices"))
                 .padding(Padding::from([space::XXS, design::list::INSET]))
                 .into(),
+            // How loaded the one this window works on is. A narrow window's
+            // status bar has room only for a figure that is high.
+            self.device_load_figures(),
         ];
         if !enabled {
             rows.push(
@@ -3669,7 +3679,7 @@ impl Cagents {
                 widget::column::with_children(vec![
                     design::heading("Opening image").into(),
                     design::body(image.path.display().to_string()).into(),
-                    design::caption(image.device.as_deref().unwrap_or("This device")).into(),
+                    design::caption(image.device.as_deref().unwrap_or("This computer")).into(),
                 ])
                 .spacing(space::M),
                 crate::ui_controls::button::secondary("Cancel")

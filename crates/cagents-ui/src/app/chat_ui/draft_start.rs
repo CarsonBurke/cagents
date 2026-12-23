@@ -118,8 +118,9 @@ impl Cagents {
         let Some(handle) = runtime.handle() else {
             return;
         };
-        let activity = Activity::new(runtime.session.launch.provider, handle.take_activity());
-        self.observe_agent_activity_for_card(target.card, Some(activity));
+        let (state, background) = handle.take_activity();
+        let activity = Activity::new(runtime.session.launch.provider, state);
+        self.observe_agent_status_for_card(target.card, Some(activity), background);
     }
     /// The chat runtime the card `target` names shows, never one parked
     /// behind the terminal it went back to, whose card is that terminal now.
@@ -3444,8 +3445,13 @@ impl Cagents {
         {
             return open;
         }
+        let changed = action.mutation_target();
         let task = self.apply_chat_ui_action(action);
         self.unfold_emptied_queues();
+        // Its account may be pinned now, or what it says keep it there.
+        if let Some(target) = changed {
+            self.note_unlisted_models(Some(target.card));
+        }
         task
     }
 

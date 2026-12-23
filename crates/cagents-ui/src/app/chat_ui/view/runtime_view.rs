@@ -514,13 +514,19 @@ impl Runtime {
             {
                 Some((glyph, label))
             }
-            // The turn stays open on its background commands alone.
-            Some(Icon::AgentBackground) if snapshot.busy => Some((Icon::AgentBackground, label)),
+            // Commands go on in the background, with the turn open for them
+            // or beside the finished stamp, which alone would read as all
+            // being done.
+            Some(Icon::AgentBackground) => Some((Icon::AgentBackground, label)),
             // A recent failed task stays actionable even after the lead finishes.
             Some(Icon::Error) if children.failed > 0 => Some((Icon::Error, label)),
             // Nothing is asked of the reader, but the finished stamp alone
             // would read as everything being done.
             _ if children.on_background_work > 0 => Some((Icon::AgentBackground, label)),
+            // The turn's own failure is told by its notice.
+            Some(Icon::Error | Icon::UsageLimit) => self
+                .status_background()
+                .map(|background| (Icon::AgentBackground, background)),
             _ => None,
         }
     }
@@ -730,7 +736,7 @@ impl Runtime {
             None if plain == "Working"
                 && !self.snapshot.compacting
                 && !self.snapshot.stopping()
-                && self.snapshot.detail != chat::WAITING_ON_BACKGROUND_WORK
+                && !self.snapshot.waits_on_background_work()
                 && !self.snapshot.detail.is_empty() =>
             {
                 Some(self.snapshot.detail.as_str())
@@ -1166,7 +1172,8 @@ impl Runtime {
     /// Whether the newest turn has ended with nothing sent since.
     pub(in crate::app::chat_ui) fn settled(&self) -> bool {
         let snapshot = &self.snapshot;
-        let idle = snapshot.activity() == crate::agent::ActivityState::Idle
+        // What a finished agent left running is said beside this.
+        let idle = snapshot.has_finished()
             || (self.silently_parked()
                 && !snapshot.busy
                 && !snapshot.waiting

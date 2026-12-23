@@ -50,7 +50,8 @@ suspend fun readWork(
         }
     }
     val range = if (item.pullRequest == null) null else now.pullRequest?.range
-    if (range != null || item.pullRequest == null || (item.branch != null && now.changes == null)) {
+    val unanswered = now.pullRequest == null || now.changes == null
+    if (range != null || item.pullRequest == null || (item.branch != null && unanswered)) {
         try {
             step(now.copy(changes = readChanges(item.id, range), changesFailure = null))
         } catch (e: CancellationException) {

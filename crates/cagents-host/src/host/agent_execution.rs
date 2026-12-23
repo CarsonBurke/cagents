@@ -28,7 +28,7 @@ pub(super) use account_selection::selected_account;
 mod commands;
 pub(super) use commands::{command_recipient_mode, submit_command};
 mod directory;
-pub(super) use directory::{live_sessions, named};
+pub(super) use directory::{live_sessions, named, tally};
 pub(super) mod mailbox;
 pub(super) mod observations;
 mod ownership;
@@ -36,6 +36,7 @@ pub(super) mod presenter;
 pub(super) use observations::{flush_observations, observed};
 pub(super) mod prompt_cache;
 mod resume;
+mod saved_conversation;
 pub(in crate::host) mod settings;
 pub(super) use resume::{resume_after_boot, stage_stopped_login_prompt};
 pub(super) mod terminals;
@@ -397,7 +398,7 @@ pub(super) fn submit(
     authority: &Authority,
     request: Submit,
 ) -> Result<Accepted, crate::agent_execution::AcceptanceError> {
-    if let Destination::New(spec) = &request.destination {
+    if let Some(spec) = request.destination.launch() {
         return spawn(host, authority, &request, spec, |refresh| {
             refresh
                 .run(host)
@@ -474,6 +475,11 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     let invalid = |message| E::from(AcceptanceError::Invalid(message));
     request.validate_client().map_err(invalid)?;
     let owner = origin(host, authority).map_err(invalid)?;
+    if matches!(request.destination, Destination::Saved(..)) && owner != Origin::User {
+        return Err(invalid(
+            "Only the person can go on with a saved conversation".into(),
+        ));
+    }
     ensure_spawn_open(host)?;
     let mut execution_registry = registry(host).map_err(invalid)?;
     if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
@@ -483,6 +489,9 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     let (mut selected, directory, inherit_sandbox) =
         spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
     let recorded = working_directory::identity(&directory).map_err(invalid)?;
+    if let Destination::Saved(_, saved) = &request.destination {
+        saved_conversation::require_transcript(saved).map_err(invalid)?;
+    }
     // Choosing and reserving an account is one step, so launches made
     // together see each other's reservations. Even an explicit account is
     // reserved: its work counts against the account's other launches.
@@ -1217,8 +1226,9 @@ fn interrupt_ahead(
                 };
             };
             let chat = record.session.as_ref().map(HostedSession::id);
-            let interrupted = super::unfinished::stopping(host, chat, || handle.interrupt_run(run))
-                .map_err(String::from);
+            let interrupted =
+                super::unfinished::stopping(host, chat, &handle, || handle.interrupt_run(run))
+                    .map_err(String::from);
             match interrupted {
                 Err(error) if error == chat::runtime::RUN_NO_LONGER_ACTIVE && settled()? => Ok(()),
                 interrupted => interrupted,
@@ -1724,6 +1734,17 @@ fn dispatch(
                 .map_err(before)?
         {
             hold.record(&mut session.launch.recipe);
+        }
+        // Every launch of an agent started on a saved conversation resumes
+        // it, a prompt after one that failed included.
+        let saved = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_saved_conversation(accepted.agent.id)
+            .map_err(before)?;
+        if let Some(saved) = saved {
+            saved_conversation::require_transcript(&saved).map_err(before)?;
+            session = saved_conversation::session(&session, &saved).map_err(before)?;
         }
         // Use each provider's existing launch policy before it can receive a
         // prompt. Post-start settings controls are unsupported by some adapters
@@ -3322,6 +3343,14 @@ pub(super) fn process(
             }
             Ok(Reply::Status { agent, run })
         }
+        Operation::Submitted(key) => {
+            let origin = origin(host, &authority)?;
+            let registry = registry(host)?;
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            Ok(Reply::Submitted(
+                registry.submitted(&origin, &key)?.map(Box::new),
+            ))
+        }
         Operation::List => {
             let origin = origin(host, &authority)?;
             let registry = registry(host)?;
@@ -3473,8 +3502,9 @@ fn suspend_for_update(
     if run.is_none() && handle.is_idle() {
         return Ok(());
     }
-    let interrupted =
-        super::unfinished::stopping(host, Some(chat), || handle.interrupt_owned(run, false));
+    let interrupted = super::unfinished::stopping(host, Some(chat), &handle, || {
+        handle.interrupt_owned(run, false)
+    });
     let Err(refusal) = interrupted.map_err(String::from) else {
         return Ok(());
     };
@@ -3709,7 +3739,7 @@ fn control(
                         let handle = handle
                             .as_ref()
                             .ok_or_else(|| stopped(NO_LIVE_PROVIDER.into()))?;
-                        let interrupted = super::unfinished::stopping(host, chat, || {
+                        let interrupted = super::unfinished::stopping(host, chat, handle, || {
                             handle.interrupt_owned(Some(active), including_subagents)
                         })
                         .map_err(String::from);
@@ -3730,7 +3760,7 @@ fn control(
                 }
                 // The withdrawn prompts waited on a turn no run started.
                 (None, Some(handle)) if !handle.is_idle() => {
-                    super::unfinished::stopping(host, chat, || {
+                    super::unfinished::stopping(host, chat, handle, || {
                         handle.interrupt_owned(None, including_subagents)
                     })
                     .map_err(|error| stopped(error.into()))?;
@@ -4110,7 +4140,7 @@ fn console(
             if !withdraw_undelivered(host, &mut dispatch, None)?
                 && !(forgone.any() && handle.is_idle())
             {
-                super::unfinished::stopping(host, Some(terminal.id), || {
+                super::unfinished::stopping(host, Some(terminal.id), &handle, || {
                     handle.interrupt_owned(None, including_subagents)
                 })
                 .map_err(String::from)?;

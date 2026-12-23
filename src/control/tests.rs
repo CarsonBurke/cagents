@@ -1818,6 +1818,7 @@ fn closing_a_chat_survives_its_own_notifications_but_no_one_elses() {
             chat_id,
             state,
             generation: 1,
+            background: None,
         };
         let _: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
         write_frame(

@@ -241,23 +241,13 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
         });
     }
     if snapshot.summary_status(now) == UsageStatus::Limited {
-        let now_seconds = unix_seconds(now);
-        let back = snapshot
-            .binding_window()
-            .or_else(|| account.headline(now))
-            .and_then(|window| window.resets_at)
-            .filter(|reset| *reset > now_seconds)
-            .map(|reset| account::format_local_moment(reset, now_seconds));
-        let used_up = if account::reports_usage_limits(account.account.provider) {
-            "Used up"
-        } else {
-            "No allowance"
-        };
+        let limit = snapshot.binding_window().or_else(|| account.headline(now));
         return Some(Problem {
             icon: Icon::UsageLimit,
-            text: match back {
-                Some(back) => format!("{used_up} · back {back}"),
-                None => used_up.to_owned(),
+            text: if account::reports_usage_limits(account.account.provider) {
+                out_of_usage(snapshot, limit, now)
+            } else {
+                "No allowance".to_owned()
             },
             tip: snapshot.detail.clone(),
             remedy: None,

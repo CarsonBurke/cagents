@@ -239,8 +239,8 @@ pub enum Popup {
     Device,
     /// The status bar's phone pairing and connections.
     Phone,
-    /// The status bar's usage and accounts for a provider, from its chip.
-    Account(crate::agent::Provider),
+    /// The status bar's list of accounts, and the details of one of them.
+    Accounts,
 }
 
 impl Popup {
@@ -252,7 +252,7 @@ impl Popup {
             Self::Update => super::update_ui::WAITING_CONTROL_ID,
             Self::Device => super::device_ui::MENU_CONTROL_ID,
             Self::Phone => super::phone_ui::CONTROL_ID,
-            Self::Account(provider) => return super::account_ui::chip_id(provider),
+            Self::Accounts => super::account_ui::BAR_CONTROL_ID,
         })
     }
 
@@ -267,30 +267,27 @@ impl Popup {
             Self::NewTab => Some(widget::Id::new("chrome.new-tab.menu")),
             Self::Device => Some(widget::Id::new("device.menu.popover")),
             Self::Phone => Some(widget::Id::new("phone.popover")),
-            Self::Account(provider) => Some(widget::Id::new(format!(
-                "account.popover.{}",
-                provider.executable()
-            ))),
+            Self::Accounts => Some(widget::Id::new("account.popover")),
         }
     }
 
     /// Which side of its opener the popup opens on: above the status bar's
     /// controls, below the title bar's.
     pub(super) fn opens_above(self) -> bool {
-        matches!(self, Self::Device | Self::Phone | Self::Account(_))
+        matches!(self, Self::Device | Self::Phone | Self::Accounts)
     }
 
     /// Whether the popup's body scrolls as a whole, in a
     /// [`crate::ui_controls::scrolling_popover`]'s frame.
     pub(super) fn scrolls(self) -> bool {
-        matches!(self, Self::Phone | Self::Account(_))
+        matches!(self, Self::Phone | Self::Accounts)
     }
 
     /// How the popup closes: see [`crate::ui_controls::Close`]. An account
     /// popover's Escape first withdraws a question it asks.
     pub(super) fn close(self) -> crate::ui_controls::Close<Message> {
         let dismiss: fn(widget::Id) -> Message = match self {
-            Self::Account(_) => {
+            Self::Accounts => {
                 |opener| Message::AccountUi(super::account_ui::Action::Escape(opener))
             }
             _ => |opener| Message::ChromeUi(Action::Dismiss(opener)),
@@ -650,7 +647,7 @@ impl Cagents {
         }
         if is_escape_press(event) {
             let task = match popup {
-                Popup::Account(_) => self.escape_account_popup(popup.opener()),
+                Popup::Accounts => self.escape_account_popup(popup.opener()),
                 _ => self.update_chrome(Action::Dismiss(popup.opener())),
             };
             return Some((task, Projection::Full));
@@ -755,7 +752,7 @@ impl Cagents {
             }
             Popup::Update => self.waiting_focus_ring(),
             // Their Tab walks what they draw: see `Popup::focus_scope`.
-            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Account(_) => Vec::new(),
+            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Accounts => Vec::new(),
         }
     }
 
@@ -995,6 +992,15 @@ impl Cagents {
         })
     }
 
+    /// Folds the projects pane to its rail, or unfolds it. The caller saves
+    /// it.
+    pub(super) fn set_projects_collapsed(&mut self, collapsed: bool) {
+        self.chrome_ui.projects_collapsed = collapsed;
+        // The list is drawn afresh in its other form, which holds rows of
+        // its own once the pointer is over it.
+        self.sidebar_state.release_list_hold();
+    }
+
     pub(super) fn update_chrome(&mut self, action: Action) -> Task<Message> {
         // Ending a hover is never refused: a dialog that opens while a tab is
         // hovered would otherwise leave it drawn hovered once it closes. Nor
@@ -1212,10 +1218,7 @@ impl Cagents {
             // Whether the projects sidebar is folded belongs to the window's
             // view, saved with its settings, not to the workspace.
             Action::ToggleProjects => {
-                self.chrome_ui.projects_collapsed = !self.chrome_ui.projects_collapsed;
-                // The list is drawn afresh in its other form, which holds
-                // rows of its own once the pointer is over it.
-                self.sidebar_state.release_list_hold();
+                self.set_projects_collapsed(!self.chrome_ui.projects_collapsed);
                 self.save_settings_task(false)
             }
             Action::MergedWorktreeNoticeVisible(id) => {
@@ -1449,7 +1452,7 @@ impl Cagents {
         // first stop when "Dismiss all" precedes it.
         let ring = self.popup_focus_ring(popup);
         self.chrome_ui.focus_index = match popup {
-            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Account(_) => 0,
+            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Accounts => 0,
             Popup::Notices => ring
                 .iter()
                 .position(|id| id == NOTICES_CLOSE_ID)
@@ -1514,12 +1517,11 @@ impl Cagents {
                     .focus_scope()
                     .expect("the phone popover has a scope"))
                 .into(),
-            Popup::Account(provider) => widget::container(
-                self.account_popover_content(provider)
-                    .unwrap_or_else(|| iced::widget::Space::new().into()),
-            )
-            .id(popup.focus_scope().expect("an account popover has a scope"))
-            .into(),
+            Popup::Accounts => widget::container(self.account_popover_content())
+                .id(Popup::Accounts
+                    .focus_scope()
+                    .expect("the accounts popup has a scope"))
+                .into(),
         }
     }
 
@@ -2996,11 +2998,12 @@ impl Cagents {
                 self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into()
             }
         };
+        let attention = self.sidebar_state.card_attention(id);
         let mut title_children = vec![
             widget::container(mark)
                 .center_x(f32::from(design::ROW_ICON_SIZE))
                 .into(),
-            crate::ui_controls::fade_text(visible_title)
+            sidebar::news_title(visible_title, attention.unread != 0)
                 .width(Length::Fill)
                 .into(),
         ];
@@ -3043,7 +3046,6 @@ impl Cagents {
             },
             |chrome| Cow::Borrowed(chrome.tooltip.as_str()),
         );
-        let attention = self.sidebar_state.card_attention(id);
         let tip = if attention != sidebar::AttentionSummary::default() {
             let mut tip = format!("{tip}\n{}", attention.description());
             if attention.unread != 0

@@ -275,7 +275,7 @@ fn a_dispatched_notice_survives_notices_raised_by_its_caller() {
         notices,
         [
             "An earlier worktree notice",
-            "The file could not be revealed",
+            "Couldn't show that in your file manager.",
             "A later worktree notice",
         ]
     );

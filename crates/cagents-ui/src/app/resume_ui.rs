@@ -7,7 +7,10 @@ use crate::agent::Provider;
 use crate::chat;
 use crate::model::{ConfirmedQueueSource, ExitedQueueKey};
 use crate::persistence::SavedConversation;
-use cagents_conversation_history::{self as history, catalog, scan};
+use cagents_conversation_history::{
+    self as history, catalog, scan,
+    search::{Keys, Query},
+};
 use cosmic::iced::futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -233,13 +236,7 @@ struct Row {
     /// What its transcript says, once read.
     summary: Option<Arc<scan::Summary>>,
     bytes: Option<u64>,
-    /// What a query is matched against, lowercased once: the title and
-    /// place first, each on its own so that where a word falls in one does
-    /// not depend on the other, then everything else a reader may remember
-    /// it by.
-    title_key: String,
-    place_key: String,
-    content_key: String,
+    keys: Keys,
     /// What makes it the conversation it is, for one cagents saved, so a
     /// listing of the same conversation is matched to it.
     identity: Option<Identity>,
@@ -270,9 +267,7 @@ impl Row {
             place,
             summary: None,
             bytes: None,
-            title_key: String::new(),
-            place_key: String::new(),
-            content_key: String::new(),
+            keys: Keys::default(),
             identity: None,
             source: Source::Saved(Box::new(entry)),
         };
@@ -293,9 +288,7 @@ impl Row {
             place,
             summary: Some(found.summary.clone()),
             bytes: Some(found.bytes),
-            title_key: String::new(),
-            place_key: String::new(),
-            content_key: String::new(),
+            keys: Keys::default(),
             identity: None,
             source: Source::Found(found),
         };
@@ -326,9 +319,7 @@ impl Row {
             place,
             summary: None,
             bytes: None,
-            title_key: String::new(),
-            place_key: String::new(),
-            content_key: String::new(),
+            keys: Keys::default(),
             identity: None,
             source: Source::Listed {
                 seed,
@@ -340,26 +331,14 @@ impl Row {
     }
 
     fn index(&mut self) {
-        self.title_key = self.title.to_lowercase();
-        self.place_key = self.place.to_lowercase();
-        let summary = self.summary.as_deref();
-        self.content_key = [
-            self.provider.label(),
-            summary
-                .and_then(|summary| summary.model.as_deref())
-                .unwrap_or_default(),
-            summary
-                .and_then(|summary| summary.branch.as_deref())
-                .unwrap_or_default(),
+        self.keys = Keys::new(
+            &self.title,
+            &self.place,
+            self.provider,
             &self.account,
-            &self.directory.to_string_lossy(),
-            summary.map_or("", |summary| summary.asked.as_str()),
-            summary
-                .and_then(|summary| summary.last_reply.as_deref())
-                .unwrap_or_default(),
-        ]
-        .join("\n")
-        .to_lowercase();
+            &self.directory,
+            self.summary.as_deref(),
+        );
     }
 
     fn model(&self) -> Option<&str> {
@@ -3888,38 +3867,16 @@ fn missing_transcript_withdrawn(title: &str) -> String {
     format!("“{title}” can't be resumed because its saved Claude transcript is missing.")
 }
 
-/// Indices of the rows matching `query` within `scope`.
 /// The rows `query` matches, best first, among those `scope` admits, and how
-/// many it matches at each reach. Every word is looked for on its own: in
-/// the title and place, where a loose match counts, or anywhere in what was
-/// said, where it must appear whole.
+/// many it matches at each reach.
 fn resume_matches(rows: &[Row], query: &str, scope: Option<&Scope>) -> (Vec<usize>, [usize; 3]) {
-    let query = query.trim().to_lowercase();
-    let words = query.split_whitespace().collect::<Vec<_>>();
+    let query = Query::new(query);
     let mut counts = [0; 3];
     let mut ranked = rows
         .iter()
         .enumerate()
         .filter_map(|(index, row)| {
-            let score = words.iter().try_fold(0, |total, word| {
-                let named = [&row.title_key, &row.place_key]
-                    .into_iter()
-                    .filter_map(|key| crate::search_match::score(key, word))
-                    .min();
-                let score = match named {
-                    // A loose title match is weaker than the word itself
-                    // anywhere in the conversation.
-                    Some(score) if score < 4_000 => score,
-                    loose => {
-                        if row.content_key.contains(word) {
-                            3_999
-                        } else {
-                            loose? + 1_000
-                        }
-                    }
-                };
-                Some(total + score)
-            })?;
+            let score = query.score(&row.keys)?;
             let Some(scope) = scope else {
                 counts[Reach::Everywhere.index()] += 1;
                 return Some((score, index));

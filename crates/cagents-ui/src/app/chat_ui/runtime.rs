@@ -1653,6 +1653,7 @@ impl Runtime {
             draft_permission: DraftPermissionPreview::default(),
             draft_model_chosen: false,
             unlisted_preference: None,
+            moved_with_model: None,
             target,
             session,
             snapshot: Arc::new(Snapshot {

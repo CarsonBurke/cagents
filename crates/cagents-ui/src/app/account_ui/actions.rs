@@ -257,7 +257,11 @@ impl Cagents {
                 // cannot be found, which would take every added account for
                 // one since removed.
                 if let (Some(cache), Ok(_), Some(_)) = (&cache, &registry, &homes) {
-                    let keep = accounts.iter().filter_map(Account::cache_key).collect();
+                    let keep = accounts
+                        .iter()
+                        .filter_map(Account::cache_key)
+                        .chain(Account::system(Provider::Omp).models_key())
+                        .collect();
                     if let Err(error) = cache.prune(&keep, now) {
                         tracing::debug!(%error, "the account usage cache could not be pruned");
                     }
@@ -449,7 +453,7 @@ impl Cagents {
     /// may have grown, and a reading ages into staleness by itself.
     pub(super) fn refresh_forecasts(&mut self) -> Task<Message> {
         let shown =
-            self.utility_card(&CardKind::Accounts).is_some() || self.account_ui.popover.is_some();
+            self.utility_card(&CardKind::Accounts).is_some() || self.accounts_popup_is_open();
         if !shown {
             return Task::none();
         }
@@ -591,56 +595,59 @@ impl Cagents {
         }
     }
 
-    /// Whether an account's popover is open from the status bar.
-    pub(in crate::app) fn account_popover_is_open(&self) -> bool {
-        self.account_popover().is_some()
+    /// Whether the status bar's accounts popup is open: a chrome popup, open
+    /// from the bar's account control.
+    pub(in crate::app) fn accounts_popup_is_open(&self) -> bool {
+        self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Accounts)
     }
 
-    /// The account the open status bar popover shows: a chrome popup, open
-    /// from its provider's chip.
+    /// The account whose details the open accounts popup shows, or None
+    /// while it lists them all.
     pub(super) fn account_popover(&self) -> Option<&AccountState> {
-        let Some(chrome_ui::Popup::Account(provider)) = self.chrome_ui.open_popup() else {
+        if !self.accounts_popup_is_open() {
             return None;
-        };
+        }
         self.account_ui
             .popover
             .as_ref()
             .and_then(|id| self.account_ui.account(id))
-            .filter(|account| account.account.provider == provider)
     }
 
-    /// Closes the status bar's account popover; whether it was open.
+    /// Closes the status bar's accounts popup; whether it was open.
     pub(super) fn close_account_popover(&mut self) -> bool {
-        let open = self.account_popover().is_some();
-        if let Some(popup @ chrome_ui::Popup::Account(_)) = self.chrome_ui.open_popup() {
-            self.chrome_ui.close_popup(popup);
+        let open = self.accounts_popup_is_open();
+        if open {
+            self.chrome_ui.close_popup(chrome_ui::Popup::Accounts);
         }
         self.account_ui.popover = None;
         open
     }
 
-    /// Keeps the account popover's chrome popup and the account it shows
-    /// together, however either went: the popup closing, or another taking
-    /// its place, forgets the account; the account going, or its provider
-    /// being turned off, closes the popup.
+    /// Keeps the accounts popup and what it shows together, however either
+    /// went: the popup closing, or another taking its place, forgets the
+    /// account; the account going, or its agent being turned off, goes back
+    /// to the list; and with nothing left to list, the popup closes.
     pub(in crate::app) fn reconcile_account_popover(&mut self) {
-        let popup_open = matches!(
-            self.chrome_ui.open_popup(),
-            Some(chrome_ui::Popup::Account(_))
-        );
-        // As long as it has something to show: see `account_popover_content`.
-        let shown = self
-            .account_popover()
-            .is_some_and(|account| self.chip_lead(account.account.provider).is_some());
-        if (popup_open && !shown) || (!popup_open && self.account_ui.popover.is_some()) {
-            self.close_account_popover();
+        if self.accounts_popup_is_open() {
+            if self.popup_accounts().next().is_none() {
+                self.close_account_popover();
+            } else if self
+                .account_ui
+                .popover
+                .as_ref()
+                .is_some_and(|id| !self.popup_accounts().any(|account| &account.id == id))
+            {
+                self.account_ui.popover = None;
+            }
+        } else if self.account_ui.popover.is_some() {
+            self.account_ui.popover = None;
         }
     }
 
     /// Escape in the open account popover or menu: withdraws the question
     /// it asks, else dismisses it back to `opener`.
     pub(in crate::app) fn escape_account_popup(&mut self, opener: widget::Id) -> Task<Message> {
-        if self.account_popover().is_some() {
+        if self.accounts_popup_is_open() {
             if let Some(id) = self.usage_reset_asked(true) {
                 return self.update_account_ui(Action::ResetCancel(id));
             }
@@ -657,8 +664,8 @@ impl Cagents {
     /// to, when one is open.
     pub(super) fn account_escape_opener(&self) -> Option<widget::Id> {
         let state = &self.account_ui;
-        if let Some(account) = self.account_popover() {
-            return Some(chip_id(account.account.provider));
+        if self.accounts_popup_is_open() {
+            return Some(widget::Id::new(BAR_CONTROL_ID));
         }
         if state.table.add_menu {
             return Some(table::add_id());
@@ -678,7 +685,7 @@ impl Cagents {
                 state.reset.confirmation = None;
             }
         }
-        if self.account_popover().is_none() && !self.account_ui.table.has_popup() {
+        if !self.accounts_popup_is_open() && !self.account_ui.table.has_popup() {
             return None;
         }
         if self.modal_is_open() {
@@ -1243,16 +1250,13 @@ impl Cagents {
 
     /// Looks up what `account` can choose from now, for a draft about to
     /// choose. The cache answers while its list is recent and came from the
-    /// CLI now installed; otherwise the CLI is asked.
+    /// CLI now installed; otherwise the CLI is asked. A device's daemon does
+    /// the same with its own cache and CLIs.
     pub(in crate::app) fn read_account_models(&mut self, account: Account) -> Task<Message> {
         let id = account.id();
         let provider = account.provider;
         let now = now_ms();
-        // Omp has no probe: its conversations report its models.
-        if provider == Provider::Omp
-            || !self.account_ui.uses(provider)
-            || self.account_ui.cli_missing(provider)
-        {
+        if !self.account_ui.uses(provider) || self.account_ui.cli_missing(provider) {
             return Task::none();
         }
         if self
@@ -1264,48 +1268,25 @@ impl Cagents {
             return Task::none();
         }
         let device = crate::device::is_remote();
-        if device
-            && self
-                .account_ui
-                .account_catalogs
-                .get(&provider)
-                .and_then(|catalogs| catalogs.get(&id))
-                .is_some_and(|catalog| {
-                    now.saturating_sub(catalog.observed_at) < schedule::STALE_AFTER
-                })
-        {
-            return Task::none();
-        }
         let cache = self.account_ui.cache.clone();
         if !device && cache.is_none() || !self.account_ui.models_reading.insert(id.clone()) {
             return Task::none();
         }
         cosmic::task::future(async move {
             let listed = if device {
+                let id = id.clone();
                 tokio::task::spawn_blocking(move || {
-                    match crate::device_service::request(
-                        crate::device_service::Operation::AccountProbe {
-                            account,
-                            force: false,
-                        },
-                    ) {
-                        Ok(crate::device_service::Reply::AccountProbe(value)) => {
-                            match serde_json::from_value(value) {
-                                Ok(Outcome::Answered { catalog, .. }) => catalog,
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    }
+                    crate::device_service::request_account_models(&id)
                 })
                 .await
-                .unwrap_or_default()
+                .map_err(|error| error.to_string())
+                .and_then(|listed| listed)
             } else {
-                probe::read_models(account, cache)
-                    .await
-                    .inspect_err(|error| tracing::debug!(%error, "account models not read"))
-                    .ok()
+                probe::read_models(account, cache).await.map(Some)
             };
+            let listed = listed
+                .inspect_err(|error| tracing::debug!(%error, "account models not read"))
+                .unwrap_or_default();
             Message::AccountUi(Action::ModelsRead(id, provider, listed))
         })
     }
@@ -1839,21 +1820,31 @@ impl Cagents {
                 let shown = self.account_popover().map(|account| account.id.clone());
                 let opening = id
                     .filter(|id| shown.as_ref() != Some(id))
-                    .and_then(|id| Some((self.account_ui.account(&id)?.account.provider, id)));
-                let Some((provider, id)) =
-                    opening.filter(|_| self.settings.show_status_bar && !self.modal_is_open())
-                else {
+                    .filter(|id| self.account_ui.account(id).is_some())
+                    .filter(|_| self.settings.show_status_bar && !self.modal_is_open());
+                let Some(id) = opening else {
                     self.close_account_popover();
                     return Task::none();
                 };
                 self.account_ui.popover = Some(id.clone());
-                let open = self.open_chrome_popup(chrome_ui::Popup::Account(provider));
+                // Already open on the list, it moves the keyboard to the
+                // details that took the list's place.
+                let open = self.open_chrome_popup(chrome_ui::Popup::Accounts);
                 let now = now_ms();
                 self.account_ui.now_ms = now;
                 // Opening the popover is the reader looking at the figures.
                 let probe = self
                     .probe_account(&id, Trigger::Focus, now)
                     .unwrap_or_else(Task::none);
+                Task::batch([open, probe, self.refresh_forecasts()])
+            }
+            Action::AccountList => {
+                if !self.settings.show_status_bar || self.modal_is_open() {
+                    return Task::none();
+                }
+                self.account_ui.popover = None;
+                let open = self.open_chrome_popup(chrome_ui::Popup::Accounts);
+                let probe = self.probe_accounts(Trigger::Focus);
                 Task::batch([open, probe, self.refresh_forecasts()])
             }
             Action::PreviewRow { id, key, included } => {
@@ -1887,34 +1878,6 @@ impl Cagents {
                     rows.push(key);
                 }
                 self.save_settings_task(false)
-            }
-            Action::ShowAccount(id) => {
-                let Some(account) = self
-                    .account_ui
-                    .account(&id)
-                    .map(|state| state.account.clone())
-                else {
-                    return Task::none();
-                };
-                self.account_ui.popover = Some(id.clone());
-                let now = now_ms();
-                self.account_ui.now_ms = now;
-                let probe = self
-                    .probe_account(&id, Trigger::Focus, now)
-                    .unwrap_or_else(Task::none);
-                let conflict = self
-                    .account_ui
-                    .account(&id)
-                    .and_then(|state| self.account_ui.login_conflict(state));
-                let save = if account.is_brokered() || conflict.is_some() {
-                    // Omp chooses its own account for new conversations.
-                    Task::none()
-                } else {
-                    self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
-                        registry.set_default(&account)
-                    })
-                };
-                Task::batch([probe, save])
             }
             Action::OpenPane => {
                 self.close_account_popover();
@@ -2618,7 +2581,8 @@ impl Cagents {
             self.refresh_chat_drafts();
         }
         if !present && self.account_ui.popover.as_ref() == Some(&id) {
-            self.close_account_popover();
+            // Back to the list, which closes once it has nothing left.
+            self.account_ui.popover = None;
         }
         let remember = registry_key
             .zip(effects.learned_identity)
@@ -4291,8 +4255,31 @@ impl Cagents {
         self.account_ui.routing_blocked(current, now_ms())
     }
 
-    pub(in crate::app) fn available_routing_account(&self, current: &Account) -> Option<Account> {
-        self.account_ui.available_alternate(current, now_ms())
+    /// The account a conversation on `model` moves to from `current`.
+    pub(in crate::app) fn available_routing_account(
+        &self,
+        current: &Account,
+        model: Option<&str>,
+    ) -> Option<Account> {
+        self.account_ui
+            .available_alternate(current, model, now_ms())
+    }
+
+    /// Why a conversation on `model` can't leave `current`, once no account
+    /// was found for it.
+    pub(in crate::app) fn no_alternate_note(
+        &self,
+        current: &Account,
+        model: Option<&str>,
+    ) -> &'static str {
+        if model.is_some_and(|model| {
+            self.account_ui
+                .passed_over_for_model(current, model, now_ms())
+        }) {
+            account::routing::NO_ALTERNATE_LISTS_MODEL
+        } else {
+            account::routing::NO_ALTERNATE
+        }
     }
 
     pub(in crate::app) fn routing_account_available(&self, account: &Account) -> bool {
@@ -4333,12 +4320,13 @@ impl Cagents {
     pub(in crate::app) fn routing_alternate_in_order(
         &self,
         current: &Account,
+        model: Option<&str>,
         remaining: &BTreeSet<AccountId>,
         confirmed_before_timeout: Option<&BTreeSet<AccountId>>,
     ) -> Option<(Account, bool)> {
         let now = now_ms();
         let mut earlier_pending = false;
-        for candidate in self.account_ui.alternate_accounts(current) {
+        for candidate in self.account_ui.alternates_offering(current, model, now) {
             if confirmed_before_timeout.is_none_or(|ids| ids.contains(&candidate.id))
                 && self.account_ui.usage_available_for_routing(candidate, now)
             {

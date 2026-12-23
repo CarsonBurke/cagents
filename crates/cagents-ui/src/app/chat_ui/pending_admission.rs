@@ -591,7 +591,8 @@ impl Cagents {
             return Task::none();
         };
         let replacement = recovery.replacement().clone();
-        let activity = Activity::new(replacement.launch.provider, handle.take_activity());
+        let (state, background) = handle.take_activity();
+        let activity = Activity::new(replacement.launch.provider, state);
         let visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();
@@ -629,7 +630,7 @@ impl Cagents {
         self.lifecycle.remove(card);
         self.set_residency(card, Residency::Hot);
         self.resolve_notice(NoticeKey::ChatAttach(card));
-        self.observe_agent_activity_for_card(card, Some(activity));
+        self.observe_agent_status_for_card(card, Some(activity), background);
         Task::none()
     }
 

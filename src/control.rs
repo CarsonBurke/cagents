@@ -704,6 +704,12 @@ impl ControlClient {
         self.protocol
     }
 
+    /// Whether the daemon searches its providers' histories and goes on with
+    /// a conversation in one ([`crate::agent_execution::Destination::Saved`]).
+    pub fn continues_saved_conversations(&self) -> bool {
+        self.protocol >= terminal::ipc::SAVED_CONVERSATIONS
+    }
+
     /// Whether the daemon shows a pane or agent in another project's channel
     /// than the one it works in; an older one refuses such a placement.
     pub fn places_across_projects(&self) -> bool {
@@ -1361,17 +1367,22 @@ impl ControlClient {
     pub fn mobile_sessions_with_requests(
         &mut self,
     ) -> Result<Option<Vec<crate::agent_execution::directory::Member>>, ControlError> {
-        use terminal::ipc::capabilities::Capability;
-        if !self.supports(Capability::ChatAnswerPending)
-            || !self.supports(Capability::MobileSessions)
-        {
+        use terminal::ipc::{
+            capabilities::Capability,
+            named::{MobileSessions, MobileSessionsV2},
+        };
+        if !self.supports(Capability::ChatAnswerPending) {
             return Ok(None);
         }
         self.stream
             .set_read_timeout(Some(io_timeout()))
             .map_err(ControlError::Configure)?;
-        Ok(self
-            .request_named(terminal::ipc::named::MobileSessions)?
+        let sessions = if self.supports(Capability::MobileSessionsV2) {
+            self.request_named(MobileSessionsV2)?.map(|reply| reply.0)
+        } else {
+            self.request_named(MobileSessions)?.map(|reply| reply.0)
+        };
+        Ok(sessions
             .flatten()
             .map(|sessions| sessions.into_iter().map(Into::into).collect()))
     }
@@ -1532,7 +1543,8 @@ impl ControlClient {
     pub fn answers_pending(&self) -> bool {
         use terminal::ipc::capabilities::Capability;
         self.supports(Capability::ChatAnswerPending)
-            && (self.supports(Capability::MobileSessions)
+            && (self.supports(Capability::MobileSessionsV2)
+                || self.supports(Capability::MobileSessions)
                 || self.supports(Capability::ChatPendingRequests))
     }
 

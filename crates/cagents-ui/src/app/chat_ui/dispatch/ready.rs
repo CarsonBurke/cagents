@@ -368,7 +368,8 @@ impl Cagents {
                 };
                 let channel_name = self.observe_channel_name(target, &snapshot);
                 let title = channel_name.as_ref().map(|(title, _)| title.clone());
-                let activity = Activity::new(session.launch.provider, handle.take_activity());
+                let (state, background) = handle.take_activity();
+                let activity = Activity::new(session.launch.provider, state);
                 handle.take_observed();
                 let visible =
                     self.workspace.visibility(target.card) == Some(VisibilityClass::Visible);
@@ -606,7 +607,7 @@ impl Cagents {
                     Some(CardRuntime::Chat(runtime)) => runtime.observed_activity(activity.state),
                     _ => activity,
                 };
-                self.observe_agent_activity_for_card(target.card, Some(activity));
+                self.observe_agent_status_for_card(target.card, Some(activity), background);
                 // The client may have cached a limit or agent addresses
                 // before it attached, or their wakes were discarded while
                 // startup was pending. Read both from the installed handle

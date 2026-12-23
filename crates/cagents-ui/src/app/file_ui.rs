@@ -1244,7 +1244,7 @@ mod tests {
         assert_eq!(app.workspace.focused(), Some(source));
         assert!(app.status.as_ref().is_some_and(|notice| {
             notice.message.contains("image.png")
-                && notice.message.contains("verified working directory")
+                && notice.message.contains("doesn't say which folder it's in")
         }));
         let absolute = directory.path().join("absolute.txt");
         std::fs::write(&absolute, "explicit child artifact").unwrap();

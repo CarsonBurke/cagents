@@ -281,6 +281,7 @@ impl Cagents {
             projects_sidebar_collapsed: self.chrome_ui.projects_collapsed,
             sidebar_width: self.settings.sidebar_width,
             inspector_width: self.settings.inspector_width,
+            inspector_fit: self.settings.inspector_fit,
             context_inspector_open: self
                 .workspace
                 .focused()

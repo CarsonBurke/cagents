@@ -132,6 +132,7 @@ fn state() -> ConversationState {
         permission_mode: None,
         fast_mode: None,
         finished: None,
+        background: None,
     }
 }
 
@@ -685,6 +686,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     directory: Some("/home/person/cagents".into()),
                     activity: Activity::Working,
                     waiting_for: None,
+                    background: None,
                     request: None,
                     exited: false,
                     failure: Some("Usage limit reached".into()),
@@ -1083,6 +1085,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     directory: None,
                     activity: Activity::Working,
                     waiting_for: None,
+                    background: None,
                     request: None,
                     exited: false,
                     failure: None,
@@ -1090,6 +1093,35 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     agent: None,
                     watchable: false,
                     terminal_watchable: true,
+                }],
+                projects: None,
+            })),
+        ),
+        (
+            "event sessions with a command left running",
+            event(Event::Sessions(Sessions {
+                sessions: vec![Session {
+                    id: session(),
+                    lineage: session(),
+                    surface: Surface::Chat,
+                    provider: Some("claude".into()),
+                    provider_label: Some("Claude Code".into()),
+                    title: Some("Fix the build".into()),
+                    project: None,
+                    project_id: None,
+                    channel: None,
+                    worktree: None,
+                    directory: None,
+                    activity: Activity::Working,
+                    waiting_for: None,
+                    background: Some("Waiting for a background command: cargo build".into()),
+                    request: None,
+                    exited: false,
+                    failure: None,
+                    active_at: None,
+                    agent: None,
+                    watchable: true,
+                    terminal_watchable: false,
                 }],
                 projects: None,
             })),
@@ -1111,6 +1143,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     directory: Some("/home/person/cagents-fix-migration".into()),
                     activity: Activity::Waiting,
                     waiting_for: Some(WaitingFor::Approval),
+                    background: None,
                     request: None,
                     exited: false,
                     failure: None,
@@ -1155,6 +1188,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         directory: Some("/home/person/shop".into()),
                         activity: Activity::Waiting,
                         waiting_for: Some(WaitingFor::Approval),
+                        background: None,
                         request: Some(RequestSummary {
                             kind: RequestKind::Approval,
                             summary: "Bash: rm -rf target/snapshots && cargo test".into(),
@@ -1183,6 +1217,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         directory: Some("/home/person/shop".into()),
                         activity: Activity::Waiting,
                         waiting_for: Some(WaitingFor::Question),
+                        background: None,
                         request: Some(RequestSummary {
                             kind: RequestKind::Question,
                             summary: "Which registry should I publish to? (+1 more)".into(),
@@ -1234,6 +1269,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     directory: Some("/home/person/shop".into()),
                     activity: Activity::Waiting,
                     waiting_for: Some(WaitingFor::Approval),
+                    background: None,
                     request: Some(RequestSummary {
                         kind: RequestKind::Approval,
                         summary: "Bash: cargo test -p shop".into(),
@@ -1341,6 +1377,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 Call::WorkOptions {
                     project: "/home/person/shop/.git".into(),
                     worktree: None,
+                    fresh: false,
                 },
             ),
         ),
@@ -1351,6 +1388,18 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 Call::WorkOptions {
                     project: "/home/person/shop/.git".into(),
                     worktree: Some("feature/invoices".into()),
+                    fresh: false,
+                },
+            ),
+        ),
+        (
+            "work.options with the current models",
+            request(
+                70,
+                Call::WorkOptions {
+                    project: "/home/person/shop/.git".into(),
+                    worktree: None,
+                    fresh: true,
                 },
             ),
         ),
@@ -2152,6 +2201,117 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     },
                 ],
             })),
+        ),
+        (
+            "welcome history",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.2.21".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::History],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "history.search",
+            request(
+                69,
+                Call::SearchHistory {
+                    query: "invoice rounding".into(),
+                    project: Some("/work/shop/.git".into()),
+                    from: 30,
+                },
+            ),
+        ),
+        (
+            "history.search newest",
+            request(
+                70,
+                Call::SearchHistory {
+                    query: String::new(),
+                    project: None,
+                    from: 0,
+                },
+            ),
+        ),
+        (
+            "error history.resume start failed",
+            server(ServerLine::Error {
+                id: Some(72),
+                error: Error {
+                    code: ErrorCode::StartFailed,
+                    message: "The agent couldn't start: Claude Code isn't signed in.".into(),
+                    open_url: None,
+                },
+            }),
+        ),
+        (
+            "ok saved conversations",
+            server(ServerLine::Ok {
+                id: 69,
+                reply: Reply {
+                    saved: Some(Box::new(SavedConversations {
+                        conversations: vec![
+                            SavedConversation {
+                                id: "claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea".into(),
+                                provider: "claude".into(),
+                                provider_label: "Claude Code".into(),
+                                title: "Fix the invoice totals".into(),
+                                project: "shop".into(),
+                                project_id: "/work/shop/.git".into(),
+                                worktree: Some("fix/totals".into()),
+                                branch: Some("fix/totals".into()),
+                                updated_at: 1_700_000_000_000,
+                                messages: 24,
+                                last_prompt: Some("Does it round half up?".into()),
+                                last_reply: Some("It does now, in both places.".into()),
+                                passage: Some("…the invoice rounding differs by a cent".into()),
+                                session: Some(session()),
+                                unavailable: None,
+                            },
+                            SavedConversation {
+                                id: "codex/system:0199a1b2-7c3d-7e4f-8a5b-6c7d8e9f0a1b".into(),
+                                provider: "codex".into(),
+                                provider_label: "Codex".into(),
+                                title: "Invoice rounding".into(),
+                                project: "shop".into(),
+                                project_id: "/work/shop/.git".into(),
+                                worktree: None,
+                                branch: None,
+                                updated_at: 1_690_000_000_000,
+                                messages: 2,
+                                last_prompt: None,
+                                last_reply: None,
+                                passage: None,
+                                session: None,
+                                unavailable: Some(
+                                    "Its folder no longer exists. Restore the folder to resume it.".into(),
+                                ),
+                            },
+                        ],
+                        more: true,
+                        reading: true,
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "history.reopen",
+            request(71, Call::ReopenConversation { session: session() }),
+        ),
+        (
+            "history.resume",
+            request(
+                72,
+                Call::ResumeConversation {
+                    conversation: "claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea".into(),
+                    prompt: "Now round the shipping too.".into(),
+                    idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95".into(),
+                },
+            ),
         ),
         (
             "event closing",

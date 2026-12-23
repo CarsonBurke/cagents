@@ -18,6 +18,13 @@ use cosmic::iced::{
 use cosmic::widget;
 use cosmic::{Element, Renderer, Theme};
 
+/// Widget-operation context around the members of a group whose header pins
+/// over them, with the header's height. The header does not inherit its own.
+pub(crate) enum RevealInset {
+    Enter(f32),
+    Exit,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Viewport(Rc<Cell<f32>>);
 
@@ -239,19 +246,29 @@ impl<Message> Widget<Message, Theme, Renderer> for StickyTree<'_, Message> {
         }
         operation.container(None, layout.bounds());
         operation.traverse(&mut |operation| {
-            for ((child, child_tree), child_layout) in self
+            let state = tree.state.downcast_ref::<State>();
+            let header = state
+                .header
+                .as_ref()
+                .filter(|_| matches!(self.kind, Kind::Group { .. }))
+                .map(|header| header.size().height);
+            for (index, ((child, child_tree), child_layout)) in self
                 .children
                 .iter_mut()
                 .zip(&mut tree.children)
-                .zip(child_layouts(
-                    &self.kind,
-                    tree.state.downcast_ref::<State>(),
-                    layout,
-                ))
+                .zip(child_layouts(&self.kind, state, layout))
+                .enumerate()
             {
+                let inset = header.filter(|_| index == 1);
+                if let Some(height) = inset {
+                    operation.custom(None, layout.bounds(), &mut RevealInset::Enter(height));
+                }
                 child
                     .as_widget_mut()
                     .operate(child_tree, child_layout, renderer, operation);
+                if inset.is_some() {
+                    operation.custom(None, layout.bounds(), &mut RevealInset::Exit);
+                }
             }
         });
     }

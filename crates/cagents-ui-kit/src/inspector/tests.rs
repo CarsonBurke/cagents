@@ -97,6 +97,7 @@ fn inspector_collapses_and_switches_between_docked_and_overlay_mounts() {
 
 #[test]
 fn modal_overlay_exposes_only_its_foreground_accessibility_tree() {
+    let card = CardId::new();
     let splitter = |id, label| -> Element<'static, InspectorAction> {
         Splitter::new(
             Id::new(id),
@@ -106,7 +107,7 @@ fn modal_overlay_exposes_only_its_foreground_accessibility_tree() {
             420.0,
             SplitterEdge::Leading,
             false,
-            |width| InspectorAction::Resize { width },
+            move |width| InspectorAction::Resize { card, width },
             || InspectorAction::ResizeFinished,
         )
         .into()

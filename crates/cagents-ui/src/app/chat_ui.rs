@@ -569,9 +569,9 @@ pub(super) struct ProjectionInputs {
     activity: Option<crate::agent::Activity>,
     attention: sidebar::AttentionSummary,
     decisions: sidebar::DecisionSummary,
-    /// The revision of what panes' agents will run by themselves, which
-    /// their channels' rows mark.
-    schedules: u64,
+    /// The revision of what panes' agents will run by themselves and left
+    /// running, which their channels' rows mark.
+    resting: u64,
     attention_stale: bool,
     update: bool,
     preview: Option<usize>,
@@ -615,7 +615,7 @@ impl ProjectionInputs {
                 app.sidebar_state.card_attention(card)
             }),
             decisions: app.sidebar_state.decisions(),
-            schedules: app.sidebar_state.schedules_revision(),
+            resting: app.sidebar_state.resting_revision(),
             // Attention can change owner without changing its summary.
             attention_stale: app.sidebar_state.attention_projection_stale(),
             update: card.is_some_and(|card| app.sidebar_state.has_card_update(card)),
@@ -651,7 +651,7 @@ impl ProjectionInputs {
             && self.activity == after.activity
             && self.attention == after.attention
             && self.decisions == after.decisions
-            && self.schedules == after.schedules
+            && self.resting == after.resting
             && self.attention_stale == after.attention_stale
             && self.update == after.update
             && self.preview == after.preview
@@ -3990,6 +3990,9 @@ pub(super) struct Runtime {
     /// its account listed the model. Kept so that a list that arrives later,
     /// or the account it came from, brings the choice back.
     unlisted_preference: Option<(Provider, String, Option<String>)>,
+    /// The account the reader last moved this draft to, and the model it
+    /// showed then, so that the composer can say when that one is replaced.
+    moved_with_model: Option<(AccountId, String)>,
     preparation: preparation::State,
     find: Option<String>,
     /// The groups Find matched, in transcript order. Every turn asks whether

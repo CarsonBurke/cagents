@@ -99,6 +99,7 @@ icons! {
     ExpandDown => "expand-down",
     ExpandUp => "expand-up",
     Experiment => "experiment",
+    Fetch => "fetch",
     Files => "files",
     Filter => "filter",
     First => "first",

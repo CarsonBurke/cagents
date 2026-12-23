@@ -186,8 +186,9 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `editor_font_size` | optional float | absent | Follows the terminal size when absent; otherwise `8.0` through `40.0` logical pixels |
 | `confirm_multiline_paste` | boolean | `true` | Confirm multiline terminal paste when bracketed paste is unavailable |
 | `browser_search_url` | string | `"https://duckduckgo.com/?q={query}"` | HTTP(S) search URL containing `{query}` |
-| `sidebar_width` | float | `260.0` | `220.0` through `420.0` |
-| `inspector_width` | float | `380.0` | `320.0` through `480.0` |
+| `sidebar_width` | float | `260.0` | `180.0` through `420.0` |
+| `inspector_width` | float | `380.0` | `200.0` through `480.0`. The widest an inspector gets, in a pane with room for it; see [Inspector width](#inspector-width) |
+| `inspector_fit` | table | empty | Widths chosen by dragging an inspector in a narrower pane; see [Inspector width](#inspector-width) |
 | `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace every new pane takes beside others (Settings → Appearance → **New pane width**) |
 | `panes_side_by_side` | integer | `6` | `2` through `8`. The most panes **Fit panes to window** lays out across the workspace, and the narrowest **Cycle pane width** preset, one of this many. Fewer fit where a pane would be narrower than 480 logical pixels, so a 2560 px window with the sidebar open fits four |
 | `terminal_scrollback_mib` | integer | `16` | `0` through `1024` MiB, allocated lazily. Applies to terminals started after the change. Legacy line preferences migrate at 1 KiB per requested line, rounded up to MiB; an explicit MiB value wins |
@@ -211,7 +212,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `chat_enter_sends` | boolean | `true` | When on, Enter sends a chat message and Shift+Enter starts a new line. When off, Enter starts a new line and Ctrl+Enter sends |
 | `dictation_model` | optional string | absent (`"parakeet-tdt-0.6b-v3"`) | Catalog ID of the local speech model for [dictation](user-guide.md#dictation) (`"parakeet-tdt-0.6b-v3"` for 25 European languages, or `"parakeet-tdt-0.6b-v2"` for English). Set under **Settings → Native chat → Dictation** |
 | `dictation_sends` | boolean | `false` | When on, stopping dictation with the microphone button or `dictate` shortcut sends the message once final words arrive. **Done** and **Escape** always leave the text in the draft. Set under **Settings → Native chat → Dictation** |
-| `show_status_bar` | boolean | `true` | Shows the bottom status bar with the usage limits left on each signed-in provider account. Hiding it also stops the usage checks that feed it, unless the Accounts pane is open |
+| `show_status_bar` | boolean | `true` | Shows the bar at the bottom of the window: what is left on the account the agent in front runs on, any other account in use that is nearly out, and how loaded the device is. Hiding it also stops the usage checks that feed it, unless the Accounts pane is open |
 | `relaunch_agents_on_upgrade` | boolean | `true` | When a daemon upgrade finds an agent whose conversation cannot be resumed exactly, relaunches it into its provider's resume picker (or a fresh conversation, when it had none yet) instead of refusing the upgrade. Other running jobs still block the upgrade. `cagents daemon prepare-upgrade` and `install.sh --restart-daemon` follow this unless told otherwise; see [Daemon and upgrades](daemon.md#full-daemon-upgrades) |
 | `resume_sessions_after_reboot` | boolean | `false` | After this computer restarts, the first daemon to run, at boot or the first time the app or a `cagents` command starts it, reopens every stopped chat and agent that an earlier boot ran, as `cagents resume --all` would, without waiting for a window; that includes ones already stopped before the restart. Each waits idle for its next message. One that cannot resume, such as one whose provider's sign-in needs attention, gets a **Did not resume when this computer started** notification naming `cagents resume ID`; the ones it leaves untried, such as chats paired with their provider's terminal, share one. Both follow the **Failure or cancellation** notification setting. `cagents resume` lists the ones still stopped, and counts those only the app can resume, which is how to see them on a computer with no window; the app resumes each. Once it has run, a daemon restarted within the same boot, as by an update, resumes nothing by itself; one held back for recovery, or interrupted, leaves it to the next daemon of that boot. Set it under **Settings → Terminal → Restarts** for the computer the window runs on, or with `cagents daemon boot enable --resume-sessions` (`--no-resume-sessions` turns it off) on the computer it applies to, for example over SSH; the daemon reads it from this file. See [Resume a saved conversation](user-guide.md#resume-a-saved-conversation) |
 | `work_stale_after_days` | integer | `7` | Days without a commit, a file change, agent activity or a change to its pull request after which a [Work board](user-guide.md#work-board) card moves to **Stale**. Between 1 and 365; set it under **Settings → General → Work**. The daemon reads it from this file too |
@@ -263,7 +264,8 @@ modifiers, joined by `+`. Names are case-insensitive.
   act only in a pull request pane. The chords reach terminals outside that scope.
 - `chat_account`, `chat_model`, and `chat_permissions` apply only to the
   focused native chat. `chat_account`'s **Ctrl+E** opens the account
-  picker; a terminal keeps it as end of line. Account selection is available
+  picker, or, where the agent has one account, shows that account in the
+  status bar; a terminal keeps it as end of line. Account selection is available
   before the conversation starts. Up/Down or Tab/Shift+Tab choose an account
   or permission mode, and Enter confirms it. The model picker, and an account picker listing more
   than three accounts, accept a search followed by Enter.
@@ -276,6 +278,31 @@ modifiers, joined by `+`. Names are case-insensitive.
   including the command palette, pane actions and the six `review_*` actions
   can be empty lists (`[]`), which leaves
   them unbound.
+
+## Inspector width
+
+A pane gives its inspector 30% of its width, but at least 240 pixels and at
+most `inspector_width`, so a narrow pane has a narrow inspector. A docked
+inspector always leaves its pane's content 400 pixels, and one floating over a
+pane too narrow to dock it is 300 wide.
+
+Dragging an inspector's edge sets its width in panes of about that size only. In
+a wide pane that is `inspector_width`, also in **Settings → Inspector**. The
+widths for narrower panes are kept here, each from `200.0` through `480.0` and
+absent until you drag one there:
+
+```toml
+inspector_width = 380.0
+
+[inspector_fit]
+narrow_width = 220.0    # panes up to 800 pixels wide
+medium_width = 260.0    # about 1000 pixels
+wide_width = 320.0      # about 1270 pixels
+floating_width = 280.0  # floating over a pane too narrow to dock it
+```
+
+A pane between two of these sizes gets a width between theirs. Double-clicking
+the edge removes what was chosen for panes of that size.
 
 ## Terminal themes
 
@@ -395,7 +422,7 @@ cagents upgrades version 1 and version 2 files when it loads them. It writes
 them back as version 3 the next time it saves.
 
 - **Version 1:** a `sidebar_width` from 180 through 480 is clamped to the
-  current range of 220 through 420. Other values are kept as written.
+  current range of 180 through 420. Other values are kept as written.
 - **Version 2:** these files get the default `inspector_width` and the built-in
   language servers. A shortcut written as a single string becomes a list with
   one chord.
@@ -526,7 +553,8 @@ is reported. A regular file with a listed name is reported too, and so is other
 ignored content, such as `.env`. The notice leaves out `.pyc` files in
 `__pycache__`. `cagents work rm --landed` also reads this list: it leaves a
 worktree that holds any other ignored content, and one with an ignored file in
-a listed directory that Git doesn't ignore as a whole. The list never deletes
+a listed directory that Git doesn't ignore as a whole. This repository's
+`mise run prune:worktrees` reads it too. The list never deletes
 anything by itself.
 
 There is no settings control for this list. To change it for one clone, set its
