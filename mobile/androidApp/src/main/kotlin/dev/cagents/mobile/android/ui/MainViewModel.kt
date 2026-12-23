@@ -139,6 +139,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** What writes the draft of each conversation open now, by session. */
     internal val openDrafts = mutableListOf<Pair<String, () -> Unit>>()
 
+    /** What is being sent to each conversation, outliving its screens. Made before moves are followed, which it follows too. */
+    internal val outgoing = OutgoingMessages()
+
     /** The id [session] goes by now; null when it hasn't changed. */
     internal fun wentTo(session: String): String? = generateSequence(moved.value[session]) { moved.value[it] }.lastOrNull()
 
@@ -157,6 +160,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // What was typed a moment ago goes along.
                 openDrafts.filter { it.first == from }.forEach { (_, keep) -> keep() }
                 drafts.move(settings.value.computer, from, to)
+                outgoing.moved(from, to)
             }
             // One that is back under an earlier id is there, so following never leads round in a circle.
             if (gone.isNotEmpty()) _moved.update { it - gone.values.toSet() + gone }
@@ -573,9 +577,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         controller.readConversation(session, checkpoint)
     fun rewatch(session: String) = controller.rewatch(session)
 
-    /** What is being sent to each conversation, outliving its screens. */
-    internal val outgoing = OutgoingMessages()
-
     /** Sends a message; [done] says whether the computer took it. */
     fun send(session: String, text: String, mode: SendMode, images: List<ImageAttachment>, done: (Boolean) -> Unit) =
         act(onSuccess = { done(true) }, onFailure = { done(false) }, explain = ::explainUnsent) { controller.send(session, text, mode, images) }
@@ -589,7 +590,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         files: List<DraftFile>,
         progress: (Float?) -> Unit,
         done: (Boolean) -> Unit,
-    ) = act(onSuccess = { done(true) }, onFailure = { done(false) }, explain = ::explainUnsent) {
+    ) = act(
+        onSuccess = { done(true) },
+        onFailure = { done(false) },
+        explain = { e ->
+            if (e is RequestFailed && !mayHaveBeenDone(e) && wentTo(session) != null) {
+                "The chat moved while your files were on their way, so your message wasn’t sent. Send it again."
+            } else {
+                explainUnsent(e)
+            }
+        },
+    ) {
         controller.sendFiles(session, text, mode, images, files.map(drafts::outgoing), progress)
     }
 
