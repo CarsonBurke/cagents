@@ -3460,6 +3460,7 @@ fn run_chat_command(
         id,
         command,
         delivery,
+        saw,
         ..
     } = dispatch;
     let handle = handle.map(|handle| (handle.place(), handle));
@@ -3477,7 +3478,10 @@ fn run_chat_command(
                     if let Some(saved) = saved {
                         saved.landed()?;
                     }
-                    handle.send_from(place, command, delivery)
+                    match saw {
+                        Some(seen) => handle.stop_from(place, seen),
+                        None => handle.send_from(place, command, delivery),
+                    }
                 })
                 .await
                 .unwrap_or_else(|error| {
