@@ -23,10 +23,9 @@ fn used(id: u64, at_ms: i64, output: u64) -> Used {
 }
 
 fn place(offset: u64) -> Place {
-    Place {
-        offset,
-        ..Place::default()
-    }
+    let mut place = Place::default();
+    place.offset = offset;
+    place
 }
 
 fn open() -> (tempfile::TempDir, Store) {
