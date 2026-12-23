@@ -3090,6 +3090,7 @@ impl CachedItem {
 
 /// Provider snapshots also cover restored chats and prompts sent through the
 /// paired CLI. Never infer a conversation from another process in the same cwd.
+#[cfg(test)]
 fn snapshot_channel_name(
     snapshot: &Snapshot,
 ) -> Option<(String, crate::model::ChannelTitleSource)> {

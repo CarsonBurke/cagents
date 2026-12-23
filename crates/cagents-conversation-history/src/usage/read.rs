@@ -197,6 +197,10 @@ impl Reader for Records {
 }
 
 /// How each provider's transcript is read.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one is made for each file read, and never moved into a collection"
+)]
 enum Parser {
     Claude {
         usage: memmem::Finder<'static>,
