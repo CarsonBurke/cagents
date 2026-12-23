@@ -275,6 +275,167 @@ fn an_existing_pull_request_reported_by_create_is_the_branch_s_not_a_new_one() {
     assert_eq!(of(&signals), vec![(key("o", "r", 9), Relation::Pushed)]);
 }
 
+/// What `gh pr create` 2.106.0 prints to stderr beside the address of `url`.
+fn waiting_hint(url: &str) -> String {
+    format!(
+        "hint: if you need to wait for this pull request to be reviewed, merged, or closed before continuing, use this instead of polling:\n    \
+         gh event listen --resource {url} --event com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1\n  \
+         - It prints the first event as a JSON line on stdout and exits; run it again to wait for the next one.\n  \
+         - Add `--timeout` to stop waiting after a while, for example `--timeout 30m`; it then exits with status 8.\n  \
+         - Events carry no details; read the pull request to see what changed.\n  \
+         - It misses changes made before it starts, so read the pull request once it is running.\n  \
+         - See `gh event listen --help` for other event types.\n  \
+         - Event subscriptions are in preview and may not be enabled for your account.\n"
+    )
+}
+
+#[test]
+fn the_created_pull_request_is_found_around_the_hint_gh_prints() {
+    let url = "https://github.com/o/r/pull/42";
+    let hint = waiting_hint(url);
+    let other = waiting_hint("https://github.com/o/r/pull/5");
+    let push = "remote: Create a pull request for 'feat' on GitHub by visiting:\n\
+        remote:      https://github.com/o/r/pull/new/feat\n";
+    let created = (key("o", "r", 42), Relation::Created);
+    let signals_of =
+        |script: &str, output: &str, succeeded| of(&command(script, output, succeeded));
+
+    for (script, output, succeeded) in [
+        // As the last command, with and without the hint, in either order.
+        ("gh pr create --fill", format!("{url}\n"), Some(true)),
+        ("gh pr create --fill", format!("{url}\n{hint}"), Some(true)),
+        ("gh pr create --fill", format!("{hint}{url}\n"), Some(true)),
+        (
+            "gh pr create --fill",
+            format!("{url}\n{hint}Process exited with code 0\n"),
+            None,
+        ),
+        (
+            "git push -q; gh pr create --fill",
+            format!("{push}{url}\n{hint}"),
+            Some(true),
+        ),
+        (
+            "gh pr view 5 && gh pr create --fill",
+            format!("title:\tEarlier\n{other}{url}\n{hint}"),
+            Some(true),
+        ),
+        // Among other commands, whose exit status says nothing of it.
+        (
+            "gh pr create --fill; git rev-parse HEAD",
+            format!("{url}\n{hint}7f31bb3d04d22ffc6f9d72957f87d881f0a2099f\n"),
+            Some(true),
+        ),
+        (
+            "gh pr create --fill; ps -e | grep -c editor",
+            format!("{url}\n{hint}0\n"),
+            Some(false),
+        ),
+        (
+            "gh pr create --fill | tail -1",
+            format!("{hint}{url}\n"),
+            Some(true),
+        ),
+        (
+            "gh pr create --fill 2>&1 | grep http",
+            format!(
+                "{url}\n{}\n",
+                hint.lines().nth(1).expect("the hint's command")
+            ),
+            Some(true),
+        ),
+        (
+            "bash -c 'gh pr create --fill; date'",
+            format!("{url}\n{hint}Tue Dec  1 10:00:00 UTC 2026\n"),
+            Some(true),
+        ),
+    ] {
+        assert!(
+            signals_of(script, &output, succeeded).contains(&created),
+            "{script}\n{output}"
+        );
+    }
+
+    for (script, output, succeeded) in [
+        // The hint alone, or a different address on its own line.
+        ("gh pr create --fill", hint.clone(), Some(true)),
+        ("gh pr create --fill; date", hint.clone(), Some(true)),
+        (
+            "gh pr create --fill; cat notes",
+            format!("{other}{url}\n"),
+            Some(true),
+        ),
+        // A log holds another create's output.
+        (
+            "tail other.log; gh pr create --fill; date",
+            format!("https://github.com/o/r/pull/5\n{other}{url}\n{hint}"),
+            Some(true),
+        ),
+        (
+            "gh pr create --fill; tail other.log",
+            format!("{url}\n{hint}https://github.com/o/r/pull/5\n{other}"),
+            Some(true),
+        ),
+        // Another `gh` could have printed both, or the create never run.
+        (
+            "gh pr create --fill; url=$(gh pr view --json url --jq .url); echo \"$url\"",
+            format!("{hint}{url}\n"),
+            Some(true),
+        ),
+        (
+            "gh pr create --fill; timeout 60 gh pr view 42 --json url --jq .url",
+            format!("{url}\n{hint}"),
+            Some(true),
+        ),
+        (
+            "cat created.log || gh pr create --fill",
+            format!("{url}\n{hint}"),
+            Some(true),
+        ),
+        (
+            "gh pr create --fill; gh pr view 42 --json url --jq .url",
+            format!("{url}\n{hint}"),
+            Some(true),
+        ),
+        (
+            "bash -c 'gh pr create --fill; date'; bash -c 'gh pr view 42 --json url --jq .url'",
+            format!("{url}\n{hint}"),
+            Some(true),
+        ),
+        (
+            "gh pr view 42 --json url --jq .url && gh pr create --fill",
+            format!("{url}\n{hint}"),
+            Some(false),
+        ),
+    ] {
+        assert!(
+            signals_of(script, &output, succeeded)
+                .iter()
+                .all(|(_, relation)| *relation != Relation::Created),
+            "{script}\n{output}"
+        );
+    }
+
+    // The branch had it already.
+    let existing = format!(
+        "a pull request for branch \"feat\" into branch \"main\" already exists:\n{url}\n{hint}"
+    );
+    for (script, output) in [
+        ("gh pr create --fill", existing.clone()),
+        ("gh pr create --fill; date", existing.clone()),
+        (
+            "gh pr create --fill 2>&1 | tee log; tail -1 log",
+            format!("{existing}{url}\n"),
+        ),
+    ] {
+        assert_eq!(
+            signals_of(script, &output, Some(false)),
+            vec![(key("o", "r", 42), Relation::Pushed)],
+            "{script}"
+        );
+    }
+}
+
 #[test]
 fn git_push_output_names_branches_and_the_repository_they_went_to() {
     let output = "Enumerating objects: 5, done.\n\

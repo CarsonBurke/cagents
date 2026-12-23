@@ -2025,6 +2025,7 @@ exec /usr/bin/git "$@"
                 "status": "completed",
                 "conclusion": "success",
                 "head_sha": sha,
+                "display_title": "Release",
                 "repository": {"id": 94},
                 "head_repository": {"id": 94},
             }

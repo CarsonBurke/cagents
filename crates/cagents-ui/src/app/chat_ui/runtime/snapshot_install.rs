@@ -37,9 +37,13 @@ impl Runtime {
                     .is_some_and(|(snapshot, _)| snapshot.generation != self.snapshot.generation)
             })
         {
-            // A warm chat with queued work reads while hidden. Rather than
-            // prepare what it reads where nobody sees it, it goes cold and
-            // follows its hidden metadata as any other hidden chat does.
+            // Nothing it reads is prepared where nobody sees it. A chat only
+            // waiting for an answer shows what it read once it is shown.
+            if !self.sends_while_hidden() {
+                return;
+            }
+            // One with queued work acts on its metadata meanwhile, so it goes
+            // cold and follows that as any other hidden chat does.
             self.cool();
         }
         if !self.presents() {

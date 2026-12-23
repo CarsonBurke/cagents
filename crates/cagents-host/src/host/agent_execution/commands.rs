@@ -10,12 +10,14 @@ use crate::{
     },
 };
 
+/// `launch` is what a new agent starts with, on the account chosen and
+/// reserved for it; `request` keeps what was asked for.
 pub(in crate::host) fn submit_command(
     host: &SharedHost,
     origin: &Origin,
     request: Submit,
     command: &Prepared<'_>,
-    reservation: Option<account_selection::ReservationGuard>,
+    launch: Option<(Spec, account_selection::ReservationGuard)>,
 ) -> Result<RunOutcome, RunError> {
     request
         .validate_client()
@@ -65,6 +67,7 @@ pub(in crate::host) fn submit_command(
         }
     };
 
+    let (selected, reservation) = launch.unzip();
     let mut attempts = 0;
     let accepted = loop {
         if let Some(agent) = agent {
@@ -74,7 +77,14 @@ pub(in crate::host) fn submit_command(
         let result = registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .submit_command_agent(origin, &request, None, recorded, command, now());
+            .submit_command_agent(
+                origin,
+                &request,
+                selected.as_ref(),
+                recorded,
+                command,
+                now(),
+            );
         match result {
             Err(SubmissionError::Execution(crate::agent_execution::AcceptanceError::Invalid(
                 message,

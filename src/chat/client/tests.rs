@@ -5150,6 +5150,160 @@ fn a_resume_that_names_no_conversation_yet_keeps_the_saved_one() {
     );
 }
 #[test]
+fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let worker = thread::spawn(move || {
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        handoff_handshake(&mut server, &mut codec);
+        let start: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        let ClientRequest::ChatStart { session, .. } = start.request else {
+            panic!("chat start expected");
+        };
+        let chat_id = session.id;
+        let reply = |server: &mut UnixStream, codec: &mut FrameCodec, id, message| {
+            handoff_reply(server, codec, id, &handoff_proof(), message);
+        };
+        let changed = |server: &mut UnixStream, codec: &mut FrameCodec| {
+            reply(server, codec, None, ServerMessage::ChatChanged { chat_id });
+        };
+        reply(
+            &mut server,
+            &mut codec,
+            Some(start.request_id),
+            ServerMessage::Response {
+                response: ServerResponse::ChatAttached {
+                    session,
+                    snapshot: Snapshot {
+                        generation: 1,
+                        ..Default::default()
+                    },
+                },
+            },
+        );
+        let mut reads = 0;
+        let mut next = |server: &mut UnixStream| -> Option<ClientRequest> {
+            let envelope: Option<ClientEnvelope> = codec.read(server).unwrap();
+            let envelope = envelope?;
+            if let ClientRequest::ChatRead {
+                after_generation, ..
+            } = &envelope.request
+            {
+                reads += 1;
+                let newer = (*after_generation != Some(2)).then(|| Snapshot {
+                    generation: 2,
+                    ..Default::default()
+                });
+                let answer = if reads == 2 {
+                    ServerMessage::Error(ipc::ProtocolError::new(
+                        ipc::ProtocolErrorCode::Internal,
+                        "refused",
+                        false,
+                    ))
+                } else {
+                    ServerMessage::Response {
+                        response: ServerResponse::ChatSnapshot {
+                            chat_id,
+                            snapshot: newer,
+                        },
+                    }
+                };
+                if reads == 3 {
+                    // Nothing follows it, so that nothing is still on its
+                    // way when the client goes.
+                    reply(server, &mut codec, Some(envelope.request_id), answer);
+                    return Some(envelope.request);
+                }
+                // The conversation goes on while it is read, and after.
+                changed(server, &mut codec);
+                reply(server, &mut codec, Some(envelope.request_id), answer);
+                changed(server, &mut codec);
+                // Whatever the read woke comes before this edge.
+                reply(
+                    server,
+                    &mut codec,
+                    None,
+                    ServerMessage::ChatActivity {
+                        chat_id,
+                        state: if reads % 2 == 0 {
+                            crate::agent::ActivityState::Question
+                        } else {
+                            crate::agent::ActivityState::Approval
+                        },
+                        generation: reads,
+                    },
+                );
+            }
+            Some(envelope.request)
+        };
+        let visibility = |request| match request {
+            Some(ClientRequest::ChatVisibility { visible, .. }) => visible,
+            request => panic!("a visibility expected, not {request:?}"),
+        };
+        let read = |request| match request {
+            Some(ClientRequest::ChatRead {
+                after_generation, ..
+            }) => after_generation,
+            request => panic!("a read expected, not {request:?}"),
+        };
+        assert!(visibility(next(&mut server)));
+        assert_eq!(read(next(&mut server)), Some(1));
+        assert!(!visibility(next(&mut server)), "it is followed no further");
+        assert!(visibility(next(&mut server)));
+        assert_eq!(read(next(&mut server)), Some(2));
+        assert!(!visibility(next(&mut server)), "a refusal ends it too");
+        assert!(visibility(next(&mut server)), "it is shown");
+        assert_eq!(read(next(&mut server)), None);
+        assert!(next(&mut server).is_none(), "showing it is one read");
+    });
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
+        client,
+        omp_card(None, None),
+        Intent::Start,
+        None,
+        false,
+        None,
+        None,
+        None,
+        move |wake| {
+            let _ = wake_tx.send(wake);
+        },
+    )
+    .unwrap();
+    let next = || wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.read_ahead().unwrap();
+    assert!(
+        matches!(next(), Wake::Observed),
+        "it had output while hidden"
+    );
+    assert!(matches!(next(), Wake::Activity), "the read wakes nothing");
+    // As the window does with the wake; the next one waits for that.
+    handle.take_activity();
+    assert_eq!(handle.snapshot().generation, 2);
+    assert!(handle.resident_snapshot_with_clock().is_some());
+    // Only once the daemon was told, so that asking again is another edge.
+    let hidden = || {
+        while handle.inner.wire.lock().unwrap().announced {
+            thread::yield_now();
+        }
+    };
+    hidden();
+    handle.read_ahead().unwrap();
+    assert!(matches!(next(), Wake::Activity), "nor does its refusal");
+    assert_eq!(handle.snapshot().error, None, "nobody asked to see it");
+    hidden();
+    handle.set_interest(true, true).unwrap();
+    assert!(matches!(next(), Wake::Changed), "what it holds is shown");
+    assert!(matches!(next(), Wake::Changed), "and then what it reads");
+    drop(handle);
+    worker.join().unwrap();
+}
+
+#[test]
 fn hidden_wire_client_releases_history_and_reveals_at_the_same_generation() {
     let (client, mut server) = UnixStream::pair().unwrap();
     let (hidden_tx, hidden_rx) = std::sync::mpsc::channel();
@@ -5248,12 +5402,8 @@ fn hidden_wire_client_releases_history_and_reveals_at_the_same_generation() {
                 response: ServerResponse::Accepted,
             },
         );
-        respond(
-            &mut codec,
-            &mut server,
-            None,
-            ServerMessage::ChatChanged { chat_id },
-        );
+        // Showing the chat asks for its body at once, without waiting for
+        // the daemon to announce a change.
         let read: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
         assert!(
             matches!(
@@ -5265,6 +5415,14 @@ fn hidden_wire_client_releases_history_and_reveals_at_the_same_generation() {
             ),
             "the current generation is metadata only and cannot suppress hydration"
         );
+        // The daemon announces a change for the visible frame all the same,
+        // and the read that makes finds the body just sent unchanged.
+        respond(
+            &mut codec,
+            &mut server,
+            None,
+            ServerMessage::ChatChanged { chat_id },
+        );
         respond(
             &mut codec,
             &mut server,
@@ -5273,6 +5431,25 @@ fn hidden_wire_client_releases_history_and_reveals_at_the_same_generation() {
                 response: ServerResponse::ChatSnapshot {
                     chat_id,
                     snapshot: Some(snapshot()),
+                },
+            },
+        );
+        let read: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        assert!(matches!(
+            read.request,
+            ClientRequest::ChatRead {
+                after_generation: Some(41),
+                ..
+            }
+        ));
+        respond(
+            &mut codec,
+            &mut server,
+            Some(read.request_id),
+            ServerMessage::Response {
+                response: ServerResponse::ChatSnapshot {
+                    chat_id,
+                    snapshot: None,
                 },
             },
         );
