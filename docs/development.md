@@ -4121,8 +4121,9 @@ ordinary steps file with its session's options in a comment:
 
 `both` names the pictures each side must have: without it, one that neither side
 reached goes unnoticed. `after-only` and `before-only` name those the other side
-can't have. `optional` names pictures that
-may be missing, and `before: REV` gives the file a before revision of its own.
+can't have. `optional` names pictures that may be missing, and `before: REV`
+gives the file a before revision of its own. Options that need a build of their
+own, such as `--integrated` and `--cef`, can't be used with `--after-from`.
 `scripts/evidence-batch steps CHANGE...` prints what a run would use.
 
 Before anything runs, the command refuses a change with no steps, or that isn't
@@ -4131,9 +4132,16 @@ each change as it finishes: where a side stopped, which pictures are missing,
 which pairs show no difference, and which may show an identity. It makes a
 contact sheet for each, Before left and After right, with anything wrong in red
 at the top, in `~/.local/state/cev-batch/BATCH` here and on the build host.
-Running it again takes only what wasn't complete. Look at every sheet before
-publishing: the command can't tell whether a picture shows the change.
-Say in each pull request that its After images show the union, and what is in it.
+Running it again takes only what wasn't complete, or everything with `--again`.
+`scripts/evidence-batch cancel BATCH` ends the pairs under way and starts no
+more.
+
+Look at every sheet before publishing: the command can't tell whether a picture
+shows the change. Then publish the pictures themselves, from
+`~/.local/state/cev/BATCH-CHANGE/shots`, with `scripts/pr-screenshots publish`.
+A sheet isn't for publishing: one that isn't complete may show where a side
+stopped, which isn't checked for identities. Say in each pull request that its
+After images show the union, and what is in it.
 
 The fixtures and `native-evidence` come from the union, or from the commit
 `--tool` names. Offline coverage: `python3 -I -B tests/evidence_batch.py`.

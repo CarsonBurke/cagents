@@ -2669,6 +2669,10 @@ class Evidence(unittest.TestCase):
         self.assertFalse(failed.exists())
         self.assertEqual(self.run_tool("drive", "click", "Undo discard", check=False).returncode, 3)
         self.assertEqual(failed.read_text(), "click Undo discard\n")
+        # The steps went on from it, so it isn't where they stop.
+        write_executable(self.bin / "niri-harness", "#!/bin/bash\nexit 0\n", self.logs)
+        self.run_tool("drive", "click", "Undo")
+        self.assertFalse(failed.exists())
 
     def test_start_names_every_busy_slot(self) -> None:
         self.built()

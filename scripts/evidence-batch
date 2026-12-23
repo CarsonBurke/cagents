@@ -32,16 +32,17 @@ contact sheet, Before left and After right, here and on HOST. The same command
 again takes only what wasn't complete; --again takes everything.
 
 BATCH is 1-8 letters, digits or hyphens. Everything is under
-~/.local/state/cev-batch/BATCH: report.txt, the sheets and each pair's log.
-The pairs themselves are in ~/.local/state/cev/BATCH-CHANGE/shots. Stopping
-run leaves its running pairs going, and the same command follows them; cancel
-ends them.
+~/.local/state/cev-batch/BATCH: each pair's sheet, report and log. The pairs
+themselves are in ~/.local/state/cev/BATCH-CHANGE/shots, and those of earlier
+runs beside it in earlier/. Stopping run starts no more and leaves its running
+pairs going, and the same command follows them; cancel ends them too.
 
 register keeps copies of a change's files, replacing those it had. steps
 prints what run would use.
 
 Exit status: 0 every change is complete, though a pair may be identical; 1
-something is missing, failed or may show an identity; 2 a usage error.
+something is missing, failed or may show an identity; 2 a usage error; 130
+stopped.
 """
 import argparse
 from concurrent import futures
@@ -56,6 +57,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,6 +67,7 @@ KEYS = ("options", "both", "after-only", "before-only", "optional", "before")
 HEADER = re.compile(r"^#\s*evidence ([a-z-]+):[ \t]*(.*?)\s*$", re.MULTILINE)
 SHOT = re.compile(r"(before|after)-(.+)\.webp")
 STOPPED = "steps-stopped"
+CANCELLED = "cancelled"  # In a batch's directory: start no more of its pairs.
 TASK_LENGTH = 18  # What native-evidence-remote accepts.
 SHEET_HEIGHT = 16000  # WebP holds at most 16383 pixels a side.
 WARNINGS = 8  # Problems a sheet lists; the report has them all.
@@ -200,8 +203,10 @@ def older_than(change: str, head: str, after: str, main: str) -> list[str]:
     held = [each for each in git("rev-list", "--topo-order", f"{main}..{head}").split() if each not in set(missing)]
     if not held:
         raise Refused(f"{title(change)} is at {head[:12]}, and After ({after[:12]}) has none of it")
-    return [f"After has {title(change)} at {held[0][:12]}, before its head {head[:12]}: say so with the pictures, or "
-            "take them again if what came since can be seen"]
+    # Only a reader knows whether that commit is the change's own or one it is stacked on.
+    return [f"After lacks the last {len(missing)} commits of {title(change)}, at {head[:12]}, and has it up to "
+            f"{held[0][:12]} ({git('show', '-s', '--format=%s', held[0])}): say so with the pictures, or take them again "
+            "if what came since can be seen"]
 
 
 def gather(changes: list[str], main: str, after: str | None = None) -> list[Steps]:
@@ -247,6 +252,7 @@ class Pair:
         self.task = STATE / "cev" / name
         self.log = directory / f"{name}.log"
         self.receipt = directory / f"{name}.json"
+        self.words = directory / f"{name}.txt"
         self.key = hashlib.sha256("\0".join((self.before, after, tool, steps.body)).encode()).hexdigest()
         self.problems: list[str] = []
         self.notes = list(steps.notes)
@@ -277,20 +283,36 @@ class Pair:
                 env={**os.environ, "CAGENTS_EVIDENCE_REMOTE_TOOL_COMMIT": self.tool}).returncode
 
     def take(self) -> "Pair":
-        kept = not self.settings.again and self.complete()
-        status = 0
-        if not kept:
-            self.receipt.unlink(missing_ok=True)
-            # What an earlier run took says nothing about this one.
-            for name in ("manifest.tsv", "steps.tsv"):
-                (self.task / "shots" / name).unlink(missing_ok=True)
-            status = self.capture()
-        self.judge(status)
-        if self.sheets and not send(self.settings.host, self.settings.batch, self.sheets):
-            self.notes.append(f"its sheet could not be copied to {self.settings.host}")
+        if (self.directory / CANCELLED).exists():
+            self.problems.append("the batch was cancelled before this was taken")
+            return self
+        try:
+            status = 0
+            if self.settings.again or not self.complete():
+                self.receipt.unlink(missing_ok=True)
+                self.set_aside()
+                status = self.capture()
+            self.judge(status)
+            if not send(self.settings.host, self.settings.batch, self.name, self.sheets):
+                self.notes.append(f"its sheet could not be copied to {self.settings.host}")
+        except (OSError, RuntimeError, ValueError) as error:
+            # One change's trouble is not the others'.
+            self.problems.append(f"its pictures could not be judged: {error}")
         if not self.problems:
             self.receipt.write_text(json.dumps({"key": self.key, "complete": True}))
+        self.words.write_text(self.report() + "\n")
         return self
+
+    def set_aside(self) -> None:
+        """Keeps an earlier run's pictures, some perhaps edited, away from this one's."""
+        for old in (*sheet_files(self.directory, self.name), self.words):
+            old.unlink(missing_ok=True)
+        if (self.task / "shots").exists():
+            earlier = self.task / "earlier" / str(time.time_ns())
+            earlier.mkdir(parents=True)
+            for name in ("shots", "raw"):
+                with contextlib.suppress(FileNotFoundError):
+                    (self.task / name).rename(earlier / name)
 
     def judge(self, status: int) -> None:
         shots = self.task / "shots"
@@ -341,8 +363,8 @@ class Pair:
                 if row.same:
                     self.notes.append(f"{name} is {row.note}")
         self.pictures = sum(len(row.sides) for row in rows)
-        if not self.pictures:
-            return
+        if not self.pictures and not self.problems:
+            self.problems.append("its steps took no picture")
         # Where a side stopped is for finding out why, not for publishing.
         shown = [path for row in rows if row.name != STOPPED for path in row.sides.values()]
         self.problems += self.identities(shown) if shown else []
@@ -369,7 +391,7 @@ class Pair:
         lines = [f"{self.title}: {'NOT COMPLETE' if self.problems else 'complete'}, {self.pictures} pictures"]
         lines += [f"  ! {problem}" for problem in self.problems]
         lines += [f"  - {note}" for note in self.notes]
-        lines += [f"  sheet: {sheet}" for sheet in self.sheets]
+        lines += [f"  sheet: {sheet}" for sheet in self.sheets if sheet.exists()]
         lines += [f"  pairs: {self.task}/shots", f"  log: {self.log}"]
         return "\n".join(lines)
 
@@ -403,10 +425,11 @@ class Row:
         if before != after:
             self.note = f"sizes differ: {before} and {after}"
             return
-        # Over what lossy compression changes by itself.
+        # A picture is encoded alike each time, so only what surrounds a change is noise. By the channel that
+        # differs most: a tint may hardly change how light a pixel is.
         count, area = magick(str(self.sides["before"]), str(self.sides["after"]), "-compose", "difference",
-                             "-composite", "-alpha", "off", "-grayscale", "Rec709Luma", "-threshold", "5%", "-format",
-                             "%[fx:round(mean*w*h)]|%@", "info:").split("|")
+                             "-composite", "-alpha", "off", "-separate", "-evaluate-sequence", "max", "-threshold", "2%",
+                             "-format", "%[fx:round(mean*w*h)]|%@", "info:").split("|")
         pixels = int(float(count))
         self.same = pixels < FEW
         self.note = ("identical on both sides" if not pixels else
@@ -421,14 +444,17 @@ def font() -> list[str]:
     return []
 
 
+def sheet_files(directory: Path, name: str) -> list[Path]:
+    return [path for path in directory.glob(f"{name}*.webp") if re.fullmatch(rf"{re.escape(name)}(-sheet\d+)?", path.stem)]
+
+
 def sheets(target: Path, heading: str, rows: list[Row], problems: list[str]) -> list[Path]:
     """What is wrong, then the rows at full size under each other, on as many sheets as they need."""
-    for old in target.parent.glob(f"{target.stem}*.webp"):
-        if re.fullmatch(rf"{re.escape(target.stem)}(-sheet\d+)?", old.stem):
-            old.unlink()
+    for old in sheet_files(target.parent, target.stem):
+        old.unlink()
     sizes = {path: tuple(map(int, magick("identify", "-format", "%w %h", str(path)).split()))
              for row in rows for path in row.sides.values()}
-    width = max(size[0] for size in sizes.values())
+    width = max((size[0] for size in sizes.values()), default=900)
     face = font()
 
     def strip(text: str, size: int, colour: str = "#202124") -> list[str]:
@@ -473,11 +499,12 @@ def sheets(target: Path, heading: str, rows: list[Row], problems: list[str]) -> 
     return made
 
 
-def send(host: str, batch: str, paths: list[Path]) -> bool:
-    """Puts the sheets under the same path on the host."""
+def send(host: str, batch: str, name: str, paths: list[Path]) -> bool:
+    """Puts the sheets under the same path on the host, in place of the pair's older ones."""
     directory = f".local/state/cev-batch/{batch}"
     options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-    return not subprocess.run(["ssh", *options, host, f"mkdir -p {directory}"], stdin=subprocess.DEVNULL).returncode \
+    return not subprocess.run(["ssh", *options, host, f"sh -c 'mkdir -p {directory} && rm -f "
+                               f"{directory}/{name}.webp {directory}/{name}-sheet[0-9]*.webp'"], stdin=subprocess.DEVNULL).returncode \
         and not subprocess.run(["scp", "-q", *options, *map(str, paths), f"{host}:{directory}/"],
                                stdin=subprocess.DEVNULL).returncode
 
@@ -494,15 +521,21 @@ def run(options: argparse.Namespace, main: str) -> int:
     directory.mkdir(parents=True, exist_ok=True)
     pairs = [Pair(steps, name, directory, options, after, before, tool)
              for steps, name in zip(files, task_names(options.batch, files))]
-    (directory / "tasks").write_text("".join(f"{options.host}\t{pair.task}\n" for pair in pairs))
+    (directory / CANCELLED).unlink(missing_ok=True)
+    # With those of another run of the batch, which may still be going.
+    with (directory / "tasks").open("a+") as tasks:
+        tasks.seek(0)
+        known = tasks.read().splitlines()
+        tasks.writelines(f"{line}\n" for pair in pairs if (line := f"{options.host}\t{pair.task}") not in known)
     print(f"{len(pairs)} to take for {len(options.changes)} changes: before {before[:12]}, after {after[:12]}", flush=True)
-    finished = {}
     with futures.ThreadPoolExecutor(options.at_once) as pool:
-        for done in futures.as_completed([pool.submit(pair.take) for pair in pairs]):
-            pair = done.result()
-            finished[pair.name] = pair.report()
-            print(finished[pair.name], flush=True)
-    (directory / "report.txt").write_text("\n".join(finished[pair.name] for pair in pairs) + "\n")
+        waiting = [pool.submit(pair.take) for pair in pairs]
+        try:
+            for done in futures.as_completed(waiting):
+                print(done.result().report(), flush=True)
+        except KeyboardInterrupt:
+            pool.shutdown(cancel_futures=True)
+            raise
     incomplete = [pair.title for pair in pairs if pair.problems]
     print(f"not complete: {', '.join(incomplete)}" if incomplete else "every change is complete")
     return 1 if incomplete else 0
@@ -513,6 +546,7 @@ def cancel(batch: str) -> int:
         tasks = (STATE / "cev-batch" / batch / "tasks").read_text().splitlines()
     except OSError:
         raise Refused(f"no batch {batch} has run here") from None
+    (STATE / "cev-batch" / batch / CANCELLED).touch()  # First, so none starts meanwhile.
     results = [subprocess.run([str(ROOT / "scripts/native-evidence"), "--remote", host, "--task", task, "cancel"]).returncode
                for host, task in (line.split("\t") for line in tasks) if Path(task).is_dir()]
     return 1 if any(results) else 0
@@ -557,6 +591,10 @@ def command(arguments: list[str]) -> int:
     except Refused as error:
         print(f"evidence-batch: {error}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("evidence-batch: started no more; a pair under way goes on, until the same command follows it or "
+              "`cancel` ends it", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

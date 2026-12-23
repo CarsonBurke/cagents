@@ -59,6 +59,8 @@ MAGICK = r"""#!/usr/bin/python3
 import sys
 from pathlib import Path
 arguments = sys.argv[1:]
+if "broken" in arguments[-1]:
+    sys.exit("cannot read it")
 if arguments[0] == "identify":
     print(arguments[2].replace("%w", "100").replace("%h", "80"), end="")
 elif arguments[-1] == "info:":
@@ -221,6 +223,22 @@ class EvidenceBatch(unittest.TestCase):
         report = self.run_batch("11", status=1, options=("--again",))
         self.assertIn("the capture failed with status 255: could not reach the host", report)
         self.assertIn("NOT COMPLETE, 0 pictures", report)
+        self.assertIn("NOT COMPLETE", self.sheet("b1-11"))
+        self.assertNotIn("before-list.webp", self.sheet("b1-11"))
+        earlier, = (self.state / "cev/b1-11/earlier").iterdir()
+        self.assertTrue((earlier / "shots/before-list.webp").exists())
+
+    def test_steps_that_take_no_picture_are_not_complete(self) -> None:
+        self.change("11", {"a.sh": "# evidence options:\n:\n"})
+        self.assertIn("its steps took no picture", self.run_batch("11", status=1))
+
+    def test_one_change_that_cannot_be_judged_leaves_the_others_their_reports(self) -> None:
+        self.change("11", {"a.sh": "# evidence options:\nshot broken $side\n"})
+        self.change("12", {"b.sh": "# evidence options:\nshot pane $side\n"})
+        report = self.run_batch("11", "12", status=1)
+        self.assertIn("its pictures could not be judged: magick: cannot read it", report)
+        self.assertIn("#12: complete, 2 pictures", report)
+        self.assertIn("#12: complete", (self.state / "cev-batch/b1/b1-12.txt").read_text())
 
     def test_the_same_command_again_takes_only_what_was_not_complete(self) -> None:
         self.change("11", {"a.sh": "# evidence options:\nshot list $side\n"})
@@ -264,7 +282,8 @@ class EvidenceBatch(unittest.TestCase):
         self.git("checkout", "--quiet", "feat/11")
         head = self.commit("a comment")
         self.git("push", "--quiet", "origin", "HEAD:refs/pull/11/head")
-        self.assertIn(f"After has #11 at {built[:12]}, before its head {head[:12]}", self.run_batch("11"))
+        self.assertIn(f"After lacks the last 1 commits of #11, at {head[:12]}, and has it up to {built[:12]} (change 11)",
+                      self.run_batch("11"))
 
     def test_fixtures_without_the_shared_slot_are_refused(self) -> None:
         self.change("11", {"a.sh": "# evidence options:\nshot list $side\n", "scripts/native-evidence": "#!/bin/sh\n"})
@@ -279,6 +298,44 @@ class EvidenceBatch(unittest.TestCase):
         self.assertEqual(self.batch("cancel", "b1").returncode, 0)
         self.assertEqual(self.captures()[-1], f"--remote builder --task {self.state}/cev/b1-11 cancel")
         self.assertEqual(self.batch("cancel", "b2").returncode, 2)
+
+    def test_cancel_starts_none_of_the_pairs_still_waiting(self) -> None:
+        for number in ("11", "12"):
+            self.change(number, {f"{number}.sh": f"# evidence options:\nshot list $side{number}\n"
+                                 '[ $side = after ] || "$PYTHON" "$BATCH" cancel b1\n'})
+        self.env |= {"PYTHON": sys.executable, "BATCH": str(self.repository / "scripts/evidence-batch")}
+        report = self.run_batch("11", "12", status=1, options=("--at-once", "1"))
+        self.assertIn("#11: complete", report)
+        self.assertIn("#12: NOT COMPLETE", report)
+        self.assertIn("cancelled before this was taken", report)
+        self.assertFalse(any("b1-12 pair" in capture for capture in self.captures()))
+        self.assertIn("#12: complete", self.run_batch("12"))
+        self.assertIn("b1-11", (self.state / "cev-batch/b1/tasks").read_text())
+
+    def test_stopping_starts_no_more(self) -> None:
+        for number in ("11", "12"):
+            self.change(number, {f"{number}.sh": f"# evidence options:\nshot list $side{number}\n"
+                                 '[ $side = after ] || kill -INT "$(cat "$STUB_LOG/batch")"\nsleep 1\n'})
+        with subprocess.Popen(["bash", "-c", 'echo $$ >"$STUB_LOG/batch"; exec "$@"', "-", sys.executable,
+                               str(self.repository / "scripts/evidence-batch"), "run", "b1", "11", "12", "--after", "union",
+                               "--at-once", "1"], env=self.env, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, text=True) as running:
+            self.assertIn("started no more", running.communicate(timeout=60)[1])
+        self.assertEqual(running.returncode, 130)
+        self.assertEqual(len(self.captures()), 1)
+
+    @unittest.skipUnless(shutil.which("magick"), "needs ImageMagick")
+    def test_a_real_tint_is_a_difference(self) -> None:
+        os.unlink(self.root / "bin/magick")
+        draw = ("shot() { magick -size 200x100 \"xc:$2\" \"$shots/$side-$1.webp\"; "
+                "printf '%s\\t%s\\n' \"$side-$1.webp\" \"$revision\" >>\"$shots/manifest.tsv\"; }\n")
+        self.change("11", {"a.sh": f"# evidence options:\n{draw}shot same white\n"
+                                   "[ $side = before ] && c=white || c=#f4f4f4; shot tint $c\n"
+                                   "[ $side = before ] && c=#1b1b1b || c=#1b1b2b; shot blue $c\n"})
+        report = self.run_batch("11")
+        self.assertIn("same is identical", report)
+        self.assertNotIn("tint is", report)
+        self.assertNotIn("blue is", report)
 
     @unittest.skipUnless(shutil.which("magick"), "needs ImageMagick")
     def test_a_real_sheet_puts_before_left_and_after_right(self) -> None:

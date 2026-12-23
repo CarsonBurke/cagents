@@ -1683,6 +1683,9 @@ run_session() {
         return 1
     fi
     trap 'finish_session "$?"' EXIT
+    # Others' sessions end, and theirs come back.
+    local room_deadline=$((SECONDS + 300))
+    while ! inotify_room && [ "$SECONDS" -lt "$room_deadline" ] && [ ! -e "$state/stop" ]; do sleep 5 9>&-; done
     if ! inotify_room; then
         printf '%s\n' "this host's user has too few inotify instances left (fs.inotify.max_user_instances), so the session's accessibility bus would not start and no label could be found; another session's many agents, or a test's, may hold them" >"$state/failed"
         return 1
@@ -2503,7 +2506,14 @@ cmd_drive() {
     # What a steps file that stops here couldn't do. Looking is not a step.
     case " $* " in
         *' observe '*) ;;
-        *) [ "$status" -eq 0 ] || printf '%s\n' "$*" >"$state/failed-drive" ;;
+        *)
+            # One the steps went on from is not where they stop.
+            if [ "$status" -eq 0 ]; then
+                rm -f -- "$state/failed-drive"
+            else
+                printf '%s\n' "$*" >"$state/failed-drive"
+            fi
+            ;;
     esac
     return "$status"
 }
