@@ -777,14 +777,15 @@ cagents work --limit 0            # every card
 cagents work --fresh              # rescan and poll GitHub first, up to 30 s
 cagents work --json               # the cards listed, as JSON, with their projects and scope
 cagents work --fields card,column # only these fields of each card, as JSON
+cagents work show 123             # one pull request: how it stands and who has it
 ```
 
 `cagents work` is short for `cagents work ls`. It covers the open Git project
 containing the current directory, the one a session there belongs to, and
-outside every one lists them all; `pin`, `unpin`, `rm` and `snapshots` look in
-the same project unless given `--project`. The card of the worktree you are in
+outside every one lists them all; `show`, `pin`, `unpin`, `rm` and `snapshots`
+look in the same project unless given `--project`. The card of the worktree you are in
 is listed however far down its column it is. Worktrees are shown relative to
-the project's primary checkout, which the listing names. `rm`, `pin` and
+the project's primary checkout, which the listing names. `show`, `rm`, `pin` and
 `unpin` take that path, a branch, or a path from the current directory, which
 is tried first: `.` names the worktree you are in. The last line suggests what to run next, such
 as how to list the rest of a column it cut short. `--json` lists the same cards
@@ -799,9 +800,20 @@ as null or zero. Its pull request has its number, title, check outcome and
 review, `state` unless it is open, `unpushed` when it does not contain the
 local head, and, while it is open, `unpulled` when it has commits the local
 head lacks (neither is given until Git has answered); `head` is the commit's first 12 hexadecimal digits.
+Its `holder` is the [session that holds it](#who-holds-a-card): `id`, `provider`,
+`title` and `state`, `limit` and `cache` as `cagents ls --json` reports them,
+`last_action` (`created`, `pushed` or `edited`) with `last_at` and `first_at`,
+`by_subagent` where only its subagents did the work, and `moved_on`. Its
+`state` is `working`, `waiting` for the user, `background` while something it
+started still runs, `scheduled` when it goes on by itself later, `idle`,
+`limited`, `exited` when only the agent is gone, `closed` when its tab is too,
+or `unknown`. Its `sent_back` says what became of its pull request's
+[problems](#problems-go-back-to-the-agent): a `label` in words, and `needs_you`
+when nothing more happens without you.
 `--fields` names the fields of each card to keep and prints only the cards,
 each with every field named, even one the row would leave out, and
-`data.omitted`. It implies `--json`; an unknown field is refused with the list
+`data.omitted`; with `holder` or `sent_back` among them, also `data.reading_holders` and
+`data.holders_unavailable` where some holders can't be known yet. It implies `--json`; an unknown field is refused with the list
 of valid ones.
 
 ### Which work has a card, and in which column
@@ -853,6 +865,93 @@ cagents work comments remove 3f2a
 A comment on a branch goes with it into its pull request, and stays listed after
 both are finished and off the board. One on a worktree without a branch stays
 with that worktree. Agents can read your comments, and only you can write them.
+
+### Who holds a card
+
+The session that last opened a card's pull request, pushed to its branch, or
+committed or edited files there holds it, and `HOLDER` names it, so that a remark
+can go to the agent that has the context. Nobody files this: the daemon reads it from the transcripts of the
+sessions it hosts as their turns end, and a subagent's work is its session's.
+Reviewing, checking out, merging or mentioning a pull request never changes who
+holds it. A session keeps what it holds after its agent exits, its tab closes or
+its account reaches a usage limit, until another session pushes or edits.
+Resuming a conversation in another session moves what it holds there. Moving it
+to another account changes nothing; clearing it leaves its
+session `moved on`, with no memory of the work. `warm` and `cold` say whether the
+provider likely still has the conversation cached, which cagents can tell for a
+chat but not for a terminal. Each computer's daemon knows only its own sessions:
+`--device` asks a linked one, and nobody can answer for one that is offline.
+Work in another clone of the repository counts once it is pushed, and what a
+conversation did is forgotten 180 days after it was last written to.
+
+`cagents work show` answers for one pull request or card, whether or not the
+board lists it. It takes a pull request's number in this project, its URL or
+`OWNER/REPO#N`, a branch, or a worktree's path, and lists the holder first, then
+everyone else who worked on it, reviewers included, and any agent that is in its
+worktree without having done anything yet that cagents saw. What an agent does
+shows within a minute while its turn runs, and at once when it ends:
+
+```text
+$ cagents work show 123
+#123 Fix the login page
+open, checks pass, review required; fix/login in ~/src/app/.worktrees/login
+https://github.com/acme/app/pull/123
+
+SESSION   PROVIDER  STATE    LAST DID            CONTEXT
+1a2b3c4d  claude    idle     pushed 12 min ago   holds it; cache goes cold in 48 min; "Fix login"
+5e6f7a8b  codex     working  reviewed 5 min ago  "Review the login fix"
+hint: `cagents send 1a2b3c4d MESSAGE` messages its holder
+```
+
+With `--json`, `data` has the `project`, `branch`, `worktree`, `column` and
+`pull_request` (with its `url` and `state`, unless GitHub didn't give them), the
+`holder` and the `others`, each a session as a card's `holder` reports it, and
+the agents only `in_worktree`, with `relation` `me` on the caller's own.
+`last_action` can also be `checked_out`, `updated` or `reviewed` there.
+`reading_holders` marks an answer from a daemon that is still reading what earlier
+sessions did, and `forge_error` says why GitHub could not be asked. When GitHub
+never said which pull request it is, sessions that worked on it can be missing,
+which `holders_incomplete` marks.
+
+### Problems go back to the agent
+
+When a pull request you handed over conflicts with its base branch, fails a check
+or is refused by a reviewer, cagents tells its agent, which carries on. This uses
+your allowance. You handed a pull request over when you started a new agent with
+its task, with `cagents agent spawn` in a shell of yours or from your phone, and
+that agent or one it started opened the pull request or pushed its branch. A chat
+started in the window, a saved command and an automation are not work handed over.
+
+The message is marked as from cagents, never as yours, names the problem and the
+commit, and changes nothing the agent may do. It never repeats what a review
+says: it links to that review and tells the agent to act on no other, since
+anyone can comment on a public pull request. Nothing is sent about a draft. The
+message goes once the agent, and any agent that started it, has finished its
+turn:
+
+- For a conflict, once GitHub is sure of it. When one merge puts several
+  branches in conflict, their agents are told two minutes apart.
+- For a failed check, once every check has finished, and not when the check's
+  newest finished run on the base branch failed too. The row then says so, and the
+  agent is told if it still fails after the base passes again.
+- For a review that asks for changes, once for each review, and only from someone
+  who can push to the repository.
+
+An agent hears of a problem once at each commit. After two tries at the same
+problem, or six messages about one pull request within 24 hours, it needs you.
+A message of yours waiting for the agent goes first, and so does a question it
+asked you. An agent at its usage limit is told once the limit is over. One you
+closed is left as it is, and one that runs in a terminal is never told. One you
+stopped is left until it works again, as when you write to it, and so are the
+agents it started. A message cagents left it that it had not begun on when you
+stopped it is never given to it, and still counts as sent. When cagents
+can't tell for certain which agent a pull request belongs to, it tells nobody.
+Each computer counts its own messages, so two computers with agents on the same
+pull request can each send that many.
+
+`cagents work` says beside the pull request how it stands, such as "Sent back to
+its agent" or "Needs you: `test` still fails after two tries". To stop all of it,
+turn off **Settings → General → Pull requests → Send problems back to the agent**.
 
 ### How the board stays current
 
@@ -922,10 +1021,17 @@ Each row names the work as its card on the board does and says when it last
 changed. Beneath are the first sentence of its description, the lines it adds
 and removes, how many files it changes and how its checks went. When an agent
 there waits for you, or something keeps the work from landing, such as a
-failing check or a merge conflict, that takes the description's place. A branch
-counts its commits since it left the default branch; hover its marks to see how
-much is not committed yet. Work nobody touched for as long as makes a card
-**Stale** waits behind one line at the end of the list.
+failing check, a merge conflict or changes a reviewer asked for, that takes the
+description's place. A branch counts its commits since it left the default
+branch; hover its marks to see how much is not committed yet, or that GitHub is
+still checking for merge conflicts. Work nobody touched for as long as makes a
+card **Stale** waits behind one line at the end of the list.
+
+The same place says when the agent stopped partway through, such as "Cut off
+5 min ago", or is out of usage, and until when if the provider says. Press the
+mark at the row's agent to open its chat and carry on. If there is nothing left
+to do, select the row and press **Mark as done**, and it stops saying so. Usage
+limits show only for chats this window has loaded.
 
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
 its worktree when it has none. `Space` selects the row, holding `Shift` selects
@@ -972,7 +1078,7 @@ Agents** open it.
 
 An agent's helpers fold into its row, which counts them. One that needs you is
 listed by itself instead, naming the agent it helps. Marks are the
-[sidebar's](#sidebar-marks), and a row's tooltip has what a narrow pane leaves
+[sidebar's](#see-which-agents-are-working-or-waiting), and a row's tooltip has what a narrow pane leaves
 out.
 
 `↑` and `↓` move through the list, `→` and `←` show and hide an agent's
@@ -1532,7 +1638,7 @@ Any verified reply restores the connection state. An idle subscription is not
 a failed request.
 
 For a local daemon, **Restart daemon** opens a confirmation describing the loss
-of active native turns and background subagents. It verifies and pins the exact
+of active native turns, background subagents and commands. It verifies and pins the exact
 process before enabling confirmation; a replacement daemon cannot inherit the
 approval. The confirmed process gets five seconds to stop gracefully before
 forced termination. Saved files and drafts remain; non-durable conversations

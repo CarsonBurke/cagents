@@ -81,9 +81,7 @@ pub(super) fn launch_description<'a>(
                     .unwrap_or_else(|_| "Invalid schedule".into()),
                 schedule.timezone
             ),
-            When::PermissionPrompt { scope }
-            | When::PullRequestMerged { scope }
-            | When::CandidateSteward { scope } => format!(
+            When::PermissionPrompt { scope } | When::PullRequestMerged { scope } => format!(
                 "Starts: {} ({})",
                 definition.when.event_summary().unwrap_or_default(),
                 scope.label().to_lowercase()
@@ -289,6 +287,11 @@ pub(super) fn progress_indicator(label: &'static str) -> Element<'static, Action
         label,
     )
 }
+/// Names Cancel run by its run, so a press held on it as another run
+/// replaces the one shown does not cancel the other.
+pub(super) fn cancel_run_id(firing: Uuid) -> widget::Id {
+    widget::Id::new(format!("automation.cancel-run-{firing}"))
+}
 pub fn open_run_agent_id(firing: Uuid) -> widget::Id {
     widget::Id::new(format!("automation.open-run-agent-{firing}"))
 }
@@ -407,9 +410,9 @@ pub fn when_description(when: &When, calendar: &Calendar) -> String {
             jiff::tz::db().get(&schedule.timezone).ok().as_ref(),
             calendar,
         ),
-        When::PermissionPrompt { .. }
-        | When::PullRequestMerged { .. }
-        | When::CandidateSteward { .. } => when.event_summary().unwrap_or_default().to_owned(),
+        When::PermissionPrompt { .. } | When::PullRequestMerged { .. } => {
+            when.event_summary().unwrap_or_default().to_owned()
+        }
     }
 }
 

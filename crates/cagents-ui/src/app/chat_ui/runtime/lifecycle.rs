@@ -443,9 +443,9 @@ impl Runtime {
                     handle.hand_off_source_body()
                 } else {
                     // The daemon's courier waits while the person has
-                    // follow-ups lined up here, so they go before its messages.
+                    // messages lined up here, so they go before its own.
                     handle
-                        .set_holds_followups(!self.followups.is_empty())
+                        .set_holds_followups(self.holds_messages())
                         .and_then(|()| handle.set_interest(interested, retain_body))
                 };
                 match result {
@@ -458,6 +458,48 @@ impl Runtime {
             _ => Ok(()),
         }
     }
+
+    /// Whether the person has a message here for the conversation's next
+    /// turn: one lined up, one whose Send still waits for an account to go
+    /// to, or one they sent that nothing could take.
+    /// The daemon asks a conversation it is moving to another account to go
+    /// on by itself only where they have none.
+    pub(in crate::app::chat_ui) fn holds_messages(&self) -> bool {
+        !self.followups.is_empty()
+            || self.send_waits
+            || (self.send_refused && self.composer_has_draft() && self.takes_no_send())
+    }
+
+    fn takes_no_send(&self) -> bool {
+        self.provider_stopped() || self.provider_coming_up() || self.reported_account_limit()
+    }
+
+    /// The person pressed Send and what they wrote stays here.
+    pub(in crate::app::chat_ui) fn keep_refused_send(&mut self) {
+        self.send_refused = self.takes_no_send();
+        if self.send_refused {
+            self.note_written();
+        }
+        let _ = self.present();
+    }
+
+    /// Forgets a Send refused while the provider could take none, once it can:
+    /// what is left of it is a draft like any other, which holds nothing back.
+    pub(in crate::app::chat_ui) fn release_refused_send(&mut self) {
+        if self.send_refused && !self.takes_no_send() {
+            self.send_refused = false;
+            let _ = self.present();
+        }
+    }
+
+    /// The person wrote a message this window now holds, which the daemon is
+    /// told of with the next [`Self::present`].
+    pub(in crate::app::chat_ui) fn note_written(&self) {
+        if let Some(handle) = self.handle() {
+            let _ = handle.note_written();
+        }
+    }
+
     pub(in crate::app) fn show(&mut self, visible: bool) {
         if let Err(error) = self.set_visible(visible) {
             self.error = Some(error);
@@ -501,6 +543,7 @@ impl Runtime {
     pub(in crate::app) fn close_footer_menus(&mut self) {
         self.composer_actions = false;
         self.branch_picker = false;
+        self.replaced_default = None;
     }
 
     /// How a picker opened from its own `control` closes: Escape returns

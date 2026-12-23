@@ -31,7 +31,8 @@ pub enum AgentCommand {
         /// Unique lowercase handle among your open agents, such as reviewer.
         #[arg(long)]
         name: Option<String>,
-        /// claude, codex, agy, muse or omp; defaults to the calling session's.
+        /// claude, codex, agy, muse or omp; defaults to the calling session's,
+        /// or in your own shell to the default you set for new chats.
         #[arg(long, value_parser = parse_provider)]
         provider: Option<Provider>,
         /// The open project to work in, by any directory inside it; defaults
@@ -60,14 +61,15 @@ pub enum AgentCommand {
         surface: String,
         #[arg(long)]
         #[arg(
-            help = "Provider model ID; omit for the provider default. Claude: an alias the installed Claude Code resolves, such as fable, opus, sonnet or haiku, or a full ID such as claude-fable-5-2. Codex: an exact provider catalog ID. Antigravity: a model ID such as gemini-3.8-flash. Muse: a model ID such as muse-spark-1.2. Oh My Pi: provider/model. The native chat model picker lists available IDs"
+            help = "Provider model ID; omitted, your own command uses the default you set for new chats, if any, and otherwise the provider's. Claude: an alias the installed Claude Code resolves, such as fable, opus, sonnet or haiku, or a full ID such as claude-fable-5-2. Codex: an exact provider catalog ID. Antigravity: a model ID such as gemini-3.8-flash. Muse: a model ID such as muse-spark-1.2. Oh My Pi: provider/model. The native chat model picker lists available IDs"
         )]
         model: Option<String>,
         #[arg(long, value_name = "MODE")]
-        #[arg(help = "Permission policy. Claude Code: default, manual, auto, acceptEdits, plan, dontAsk or bypassPermissions. Codex: untrusted, on-failure, on-request or never, each optionally followed by /read-only, /workspace-write or /danger-full-access. Antigravity: default, acceptEdits, auto, plan or bypassPermissions. Muse: manual, auto, dontAsk or bypassPermissions, or its terminal's untrusted, on-request or never. Oh My Pi: always-ask, write or yolo. An agent's child gets no more than the agent's own mode; omitted, it gets that mode, or the nearest one its provider has within it",
+        #[arg(help = "Permission policy. Claude Code: default, manual, auto, acceptEdits, plan, dontAsk or bypassPermissions. Codex: untrusted, on-failure, on-request or never, each optionally followed by /read-only, /workspace-write or /danger-full-access. Antigravity: default, acceptEdits, auto, plan or bypassPermissions. Muse: manual, auto, dontAsk or bypassPermissions, or its terminal's untrusted, on-request or never. Oh My Pi: always-ask, write or yolo. An agent's child gets no more than the agent's own mode; omitted, it gets that mode, or the nearest one its provider has within it. Your own command uses the default you set for new chats, or the provider's own configuration if you set none",
             value_parser = permission_mode)]
         permission_mode: Option<String>,
-        /// The provider's effort name, such as low or high; omit for its default.
+        /// The provider's effort name, such as low or high; omitted, it goes
+        /// with the model.
         #[arg(long, value_name = "EFFORT", visible_alias = "effort")]
         reasoning_effort: Option<String>,
         #[command(flatten)]
@@ -200,14 +202,14 @@ pub enum AgentCommand {
     #[command(
         after_help = "A run holds a slot while it is accepted, running or waiting, and an \
         interrupted run holds one until its owner acknowledges it or closes the agent. A caller \
-        is a session and its successors, your shells together, or one automation. The daemon \
-        applies a change at its next submission."
+        is a session and its successors, or one automation; what you start yourself counts \
+        only toward the total. The daemon applies a change at its next submission."
     )]
     Limits {
         /// Runs one caller may hold at once.
         #[arg(long, value_name = "N")]
         per_caller: Option<usize>,
-        /// Runs every caller may hold together.
+        /// Runs you and every caller may hold together.
         #[arg(long, value_name = "N")]
         total: Option<usize>,
     },

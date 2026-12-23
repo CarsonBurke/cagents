@@ -325,12 +325,7 @@ impl Registry {
                 };
                 // A saved conversation's channel is named after it rather
                 // than after the prompt that goes on with it.
-                let named = match &request.destination {
-                    Destination::Saved(_, saved) => saved.title.as_deref(),
-                    _ => None,
-                };
-                let placement =
-                    place_new_agent(tx, spec, named.unwrap_or(&request.prompt), creator)?;
+                let placement = place_new_agent(tx, spec, request.subject(), creator)?;
                 let mut spec = spec.clone();
                 if matches!(spec.target.placement, Some(Placement::Worktree { .. })) {
                     spec.target.placement = Some(placement.clone());
@@ -573,12 +568,18 @@ fn caller_run_limits(
     origin: &Origin,
     mut limits: Limits,
 ) -> Result<Limits, String> {
-    if let Origin::Automation { id } = origin {
-        limits.per_caller = limits.per_caller.min(MAX_CHILDREN);
-        // The runs that fill the total may themselves wait on the prompts it
-        // answers, and would then keep it waiting for good.
-        if super::super::automation_prompts::answers_prompts(db, *id)? {
-            limits.total = usize::MAX;
+    match origin {
+        // A caller's own limit is there for what starts agents by itself. A
+        // person who hands over ten things means all ten.
+        Origin::User => limits.per_caller = usize::MAX,
+        Origin::Child { .. } | Origin::Browser => {}
+        Origin::Automation { id } => {
+            limits.per_caller = limits.per_caller.min(MAX_CHILDREN);
+            // The runs that fill the total may themselves wait on the prompts
+            // it answers, and would then keep it waiting for good.
+            if super::super::automation_prompts::answers_prompts(db, *id)? {
+                limits.total = usize::MAX;
+            }
         }
     }
     Ok(limits)

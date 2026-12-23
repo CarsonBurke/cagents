@@ -2,12 +2,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    os::unix::process::ExitStatusExt,
     process::ExitStatus,
 };
 
 use crate::{
-    agent_execution::{MAX_DIAGNOSTIC_BYTES, MAX_RESULT_BYTES, ResultSummary, State, Update},
+    agent_execution::{
+        MAX_DIAGNOSTIC_BYTES, MAX_RESULT_BYTES, ProviderExit, ResultSummary, State, Update,
+    },
     chat::{Event, ItemContent, Phase, Role, Usage},
     model::RunId,
     notifications::Kind,
@@ -57,10 +58,12 @@ impl Tracker {
 
     /// A known abnormal exit fails unsettled runs. An explicit close takes
     /// precedence, and a clean or unconfirmed exit leaves them interrupted.
+    /// `last_error` is the last line the provider wrote to stderr.
     pub fn ended(
         &mut self,
         cancelled: bool,
         exit: Option<ExitStatus>,
+        last_error: Option<&str>,
         usage: Usage,
         without_usage: Option<RunId>,
     ) -> Vec<(RunId, Update)> {
@@ -68,29 +71,23 @@ impl Tracker {
         if runs.is_empty() {
             return Vec::new();
         }
-        let code = exit.and_then(|status| status.code());
-        let signal = exit.and_then(|status| status.signal());
-        let (state, diagnostic) = match (cancelled, code, signal) {
-            (true, _, _) => (
+        let (state, diagnostic) = if cancelled {
+            (
                 State::Cancelled,
                 "The agent was closed before its provider reported a final result".into(),
-            ),
-            (_, Some(code), _) if code != 0 => (
-                State::Failed,
-                format!(
-                    "The provider exited with status {code} before reporting this prompt's final result"
-                ),
-            ),
-            (_, _, Some(signal)) => (
-                State::Failed,
-                format!(
-                    "The provider was terminated by signal {signal} before reporting this prompt's final result"
-                ),
-            ),
-            _ => (
+            )
+        } else if let Some(exit) = exit.and_then(ProviderExit::of) {
+            let mut diagnostic = exit.diagnostic();
+            if let Some(line) = last_error {
+                diagnostic.push_str(". Its last error output: ");
+                diagnostic.push_str(line);
+            }
+            (State::Failed, diagnostic)
+        } else {
+            (
                 State::Interrupted,
                 "The provider exited before reporting this prompt's final result".into(),
-            ),
+            )
         };
         let mut updates = Vec::new();
         for run in runs {
@@ -319,9 +316,27 @@ fn bounded(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
+/// How much of the end of what a provider printed as errors is kept.
+pub(super) const STDERR_KEPT: usize = 16_384;
+
+/// The last line of `printed`, the end of what a provider printed as errors,
+/// that says something, without the credentials it names. Of a line whose
+/// start is gone nothing is said: the start can be what marks a credential.
+pub(super) fn last_error_line(printed: &[u8]) -> Option<String> {
+    let whole = if printed.len() < STDERR_KEPT {
+        printed
+    } else {
+        let cut = printed.iter().position(|&byte| byte == b'\n')?;
+        &printed[cut + 1..]
+    };
+    let line = crate::process::last_readable_line(whole)?;
+    Some(crate::chat::redact_credentials(&line).unwrap_or(line))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
 
     fn text(id: &str, delta: &str) -> Event {
         Event::TextDelta {
@@ -377,7 +392,13 @@ mod tests {
         ] {
             tracker.observe(run, &event);
         }
-        let updates = tracker.ended(false, Some(ExitStatus::from_raw(0)), Usage::default(), None);
+        let updates = tracker.ended(
+            false,
+            Some(ExitStatus::from_raw(0)),
+            None,
+            Usage::default(),
+            None,
+        );
         let [(_, Update::Finished { result, .. })] = updates.as_slice() else {
             panic!("expected one finished run")
         };
@@ -394,6 +415,7 @@ mod tests {
         let updates = tracker.ended(
             false,
             Some(ExitStatus::from_raw(3 << 8)),
+            Some("out of memory"),
             Usage::default(),
             None,
         );
@@ -404,7 +426,9 @@ mod tests {
         assert_eq!(*state, State::Failed);
         assert_eq!(
             result.diagnostic.as_deref(),
-            Some("The provider exited with status 3 before reporting this prompt's final result")
+            Some(
+                "The provider exited with status 3 before reporting this prompt's final result. Its last error output: out of memory"
+            )
         );
         assert_eq!(result.text, "Partial answer");
     }
@@ -424,7 +448,7 @@ mod tests {
             if settled {
                 tracker.settle(run, usage.clone()).unwrap();
             }
-            let updates = tracker.ended(false, None, usage, None);
+            let updates = tracker.ended(false, None, None, usage, None);
             let [(_, Update::Finished { state, result })] = updates.as_slice() else {
                 panic!("expected an interrupted run, got {updates:?}");
             };
@@ -448,7 +472,7 @@ mod tests {
             let run = RunId::new();
             tracker.start(run, "provider-request".into()).unwrap();
 
-            let updates = tracker.ended(false, exit, Usage::default(), None);
+            let updates = tracker.ended(false, exit, Some("a warning"), Usage::default(), None);
             let [(finished_run, Update::Finished { state, result })] = updates.as_slice() else {
                 panic!("expected one finished run")
             };
@@ -470,6 +494,7 @@ mod tests {
         let updates = tracker.ended(
             true,
             Some(ExitStatus::from_raw(libc::SIGTERM)),
+            Some("terminated"),
             Usage::default(),
             None,
         );
@@ -608,5 +633,17 @@ mod tests {
         };
         assert_eq!(state, State::Succeeded);
         assert_eq!(result.text, "Completed answer");
+    }
+
+    #[test]
+    fn the_last_error_line_names_no_credential() {
+        assert_eq!(
+            last_error_line(b"starting\nrefused x-api-key: abc123\n").as_deref(),
+            Some("refused x-api-key: [redacted]")
+        );
+        let mut cut = vec![b'a'; STDERR_KEPT];
+        assert_eq!(last_error_line(&cut), None, "its start is gone");
+        cut.splice(STDERR_KEPT - 10.., *b"\nit failed");
+        assert_eq!(last_error_line(&cut).as_deref(), Some("it failed"));
     }
 }

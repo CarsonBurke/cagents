@@ -65,7 +65,7 @@ impl MovingChat {
         switch: &mut AutomaticSwitch<'_, '_>,
     ) -> Result<(Self, crate::account::handoff::Staged), ProtocolError> {
         require_movable(host, source, replacement)?;
-        let moving = Self::reserve(host, source, replacement)?;
+        let moving = Self::reserve(host, source, replacement, switch.withdrawn)?;
         let (until, withdrawn) = (switch.until, switch.withdrawn);
         let history = outside(
             host,
@@ -89,8 +89,14 @@ impl MovingChat {
         host: &SharedHost,
         source: &Session,
         replacement: &Session,
+        withdrawn: &dyn Fn() -> bool,
     ) -> Result<Self, ProtocolError> {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        // Under the same lock as the reservation, so whoever takes the switch
+        // back and then finds the conversation unreserved can have it.
+        if withdrawn() {
+            return Err(control_gate::withdrawn());
+        }
         validate_proof(source.proof.as_ref(), state.proof())?;
         let record = state.chats.get(&source.id).ok_or_else(|| {
             error(
@@ -393,6 +399,7 @@ pub(in crate::host) fn recover_account(
     let Some(mut switch) = automatic else {
         require_recoverable(host, &source, &replacement, false)?;
         check_launch_account(&replacement.launch)?;
+        let successor = replacement.id;
         let response = start_successor(
             host,
             client,
@@ -401,6 +408,7 @@ pub(in crate::host) fn recover_account(
             &mut None,
             execution_environment,
         )?;
+        super::super::agent_execution::continuation::switched(host, source.id, successor);
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state
             .direct_chat_resumes
@@ -426,14 +434,17 @@ pub(in crate::host) fn recover_account(
     moving.close(host, &source, switch.generation, history)?;
     #[cfg(test)]
     reached(Reached::Closed);
-    start_successor(
+    let successor = replacement.id;
+    let response = start_successor(
         host,
         client,
         &source,
         replacement,
         &mut switch.shared,
         execution_environment,
-    )
+    )?;
+    super::super::agent_execution::continuation::switched(host, source.id, successor);
+    Ok(response)
 }
 
 /// Starts `replacement` in place of `source`, which no longer runs, and waits
@@ -559,8 +570,9 @@ fn start_successor(
         current_session_snapshot(host, attachment.0, attachment.1, attachment.2)
     });
     if let Err(failure) = response {
-        // Another client may have closed it while it was starting.
-        if let Err(close) = process(host, client, ClientRequest::ChatClose { chat_id: id })
+        // Another client may have closed it while it was starting. This isn't
+        // the person's close of the conversation, which stays theirs to resume.
+        if let Err(close) = commands::close_attached(host, client, id)
             && !handle.is_completed()
         {
             return Err(unavailable(format!(
@@ -948,7 +960,7 @@ pub(super) fn require_same_resume_account(
 /// Where an automatic switch is when it calls [`REACHED`].
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Reached {
+pub(in crate::host) enum Reached {
     /// Outside the control gate, about to copy the history.
     Staging,
     /// The original has closed and no successor has started.
@@ -960,7 +972,7 @@ pub(super) enum Reached {
 #[cfg(test)]
 thread_local! {
     /// Lets a test meet a switch that runs on its own thread at each step.
-    pub(super) static REACHED: std::cell::RefCell<Option<Box<dyn FnMut(Reached)>>> =
+    pub(in crate::host) static REACHED: std::cell::RefCell<Option<Box<dyn FnMut(Reached)>>> =
         const { std::cell::RefCell::new(None) };
 }
 

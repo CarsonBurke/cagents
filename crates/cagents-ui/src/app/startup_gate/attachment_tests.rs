@@ -444,8 +444,8 @@ fn the_window_notice_keeps_the_components_reason_as_details() {
 
 #[test]
 fn a_pane_the_gate_gave_up_on_says_why_and_that_nothing_was_lost() {
-    let known = unavailable_terminal_caption(Some("it changed while it was being checked"));
-    assert!(known.contains("It changed while it was being checked."));
+    let known = unavailable_terminal_caption(Some("it moved to another window"));
+    assert!(known.contains("It moved to another window."));
     assert!(known.contains("Nothing was closed or restarted"));
     assert!(unavailable_terminal_caption(None).contains("Nothing was closed or restarted"));
 }

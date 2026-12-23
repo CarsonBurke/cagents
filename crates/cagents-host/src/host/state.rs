@@ -2483,6 +2483,9 @@ impl HostState {
             self.watchers_state.notifications_changed();
         }
         self.mobile_chat_ended(id);
+        if let Some(work) = self.services.work() {
+            work.activity_changed(id);
+        }
         // Its lineage may have no live conversation left for its messages.
         if let Some(courier) = self.services.mailbox() {
             courier.wake();
@@ -3916,6 +3919,20 @@ impl HostState {
         }
         let identity = crate::digest::hex(&digest.finalize());
         (tasks.len() as u64, identity)
+    }
+
+    /// The commands agents run in the background, which a stop would end. A
+    /// chat whose provider has ended runs none, whatever it last reported.
+    pub(super) fn running_commands(&self) -> Vec<crate::chat::running_commands::Running> {
+        self.chats
+            .iter()
+            .filter(|(_, record)| record.handle().owns_work())
+            .filter_map(|(&session, record)| {
+                let commands = record.handle().background_commands();
+                (!commands.is_empty())
+                    .then_some(crate::chat::running_commands::Running { session, commands })
+            })
+            .collect()
     }
 
     /// A failed in-process launch can still own a provider without a resident

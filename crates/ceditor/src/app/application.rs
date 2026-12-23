@@ -1562,7 +1562,7 @@ impl Application for Editor {
                             FileCommand::RevealInFileManager => {
                                 if cagents::device::is_remote() {
                                     self.notice = Some(
-                                        "Reveal in file manager is unavailable on remote devices."
+                                        "This computer's file manager can't show files on another computer."
                                             .into(),
                                     );
                                     return Task::none();

@@ -10,6 +10,7 @@ use crate::{
         cache::{Cache, RoutingEntry},
         capacity, forecasts,
         home::Homes,
+        observations::CatalogObservation,
         probe,
         registry::{Registry, Store},
         routing::{self, AdmissionBlock, Hold, Proposal},
@@ -551,7 +552,18 @@ impl AccountSelection {
         })
     }
 
-    fn running(&self, host: &SharedHost, chat: &chat::Session) -> Option<Account> {
+    /// For a conversation someone may answer between its turns, rather than
+    /// an agent that works through its prompts alone.
+    pub(in crate::host) fn for_conversation(mut self) -> Self {
+        self.proposal = Proposal { autonomous: false };
+        self
+    }
+
+    pub(in crate::host) fn running(
+        &self,
+        host: &SharedHost,
+        chat: &chat::Session,
+    ) -> Option<Account> {
         let (provider, handle) = host.chat_presentation().provider_and_handle(chat.id)?;
         super::account_info::Candidates::new(self.registry.all_accounts(self.homes.as_ref()))
             .select_running(provider, &handle)
@@ -588,6 +600,19 @@ impl AccountSelection {
                 .map(|cache| cache.load_for_routing(self.now))
                 .unwrap_or_default()
         })
+    }
+
+    /// The models `account` last listed, or its provider's latest where it
+    /// has listed none.
+    pub(in crate::host) fn catalog(&self, account: &Account) -> Option<CatalogObservation> {
+        let cache = self.cache.as_ref()?;
+        let own = account
+            .cache_key()
+            .and_then(|key| cache.account_catalogs(self.now).remove(&key));
+        let latest = cache
+            .catalog_observations(self.now)
+            .remove(&account.provider);
+        CatalogObservation::for_account(own.as_ref(), latest.as_ref()).cloned()
     }
 
     /// What each account's history says about how fast its work draws on
@@ -691,6 +716,35 @@ impl AccountSelection {
             model,
             reasoning_effort,
         )
+    }
+
+    /// Where a conversation goes on once the accounts `left` can take no more
+    /// of it. `None` where no other account is known to have room.
+    pub(in crate::host) fn select_elsewhere(
+        &self,
+        provider: Provider,
+        left: &BTreeSet<AccountId>,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Option<routing::Selected> {
+        routing::select_elsewhere(
+            &self.registry,
+            self.homes.as_ref(),
+            provider,
+            left,
+            self.readings(),
+            &|account| self.load.sessions(account),
+            &|key| self.evidence(key),
+            self.proposal,
+            self.now,
+            model,
+            reasoning_effort,
+        )
+    }
+
+    /// The name the reader gave `account`, if any.
+    pub(in crate::host) fn label(&self, account: &Account) -> Option<&str> {
+        self.registry.label(account)
     }
 
     /// Whether cagents may start `provider`'s new work in `repository` on
@@ -836,19 +890,59 @@ impl AccountSelection {
         if !refuses && !self.refused(selected, model, reasoning_effort) {
             return None;
         }
+        let known = selected.cache_key().filter(|_| refuses);
+        self.refresh_of(host, selected.provider, known.into_iter().collect())
+    }
+
+    /// Provider reads that could show an account outside `left` to have room
+    /// for a conversation that can't go on where it is. Where they were read
+    /// at `since`, only of those with a reset after it.
+    pub(in crate::host) fn prepare_refresh_elsewhere(
+        &self,
+        host: &SharedHost,
+        provider: Provider,
+        left: &BTreeSet<AccountId>,
+        since: Option<u64>,
+    ) -> Option<RoutingRefresh> {
+        let reset = |account: &Account| {
+            since.is_none_or(|since| {
+                self.reading(account).is_some_and(|reading| {
+                    let snapshot = reading.snapshot();
+                    let since = since.max(snapshot.observed_at);
+                    snapshot
+                        .windows
+                        .iter()
+                        .any(|window| window.reset_since(since, self.now))
+                })
+            })
+        };
+        let known = self
+            .registry
+            .accounts(self.homes.as_ref())
+            .into_iter()
+            .filter(|account| left.contains(&account.id()) || !reset(account))
+            .filter_map(|account| account.cache_key())
+            .collect();
+        self.refresh_of(host, provider, known)
+    }
+
+    /// Reads of `provider`'s accounts whose usage isn't freshly known, but
+    /// for the homes `known`.
+    fn refresh_of(
+        &self,
+        host: &SharedHost,
+        provider: Provider,
+        known: BTreeSet<String>,
+    ) -> Option<RoutingRefresh> {
         let cache = self.cache.as_ref()?;
         let readings = self.readings();
-        let mut homes: BTreeSet<_> = selected
-            .cache_key()
-            .filter(|_| refuses)
-            .into_iter()
-            .collect();
+        let mut homes = known;
         let candidates: Vec<_> = self
             .registry
             .accounts(self.homes.as_ref())
             .into_iter()
             .filter(|account| {
-                account.provider == selected.provider
+                account.provider == provider
                     && account.cache_key().is_some_and(|key| {
                         readings
                             .get(&key)
@@ -926,7 +1020,7 @@ impl RoutingRefresh {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         account::{UsageSnapshot, UsageStatus, cache::Entry, registry::Registered},
@@ -977,23 +1071,27 @@ mod tests {
         None
     }
 
-    /// Codex accounts signed in here, the first of them the reader's
-    /// default, and what each last reported of its usage.
-    struct Accounts {
+    /// Accounts of one provider signed in here, the first of them the
+    /// reader's default, and what each last reported of its usage.
+    pub(in crate::host::agent_execution) struct Accounts {
         now: u64,
-        default: Account,
-        other: Account,
+        pub(in crate::host::agent_execution) default: Account,
+        pub(in crate::host::agent_execution) other: Account,
     }
 
     impl Accounts {
         const PROVIDER: Provider = Provider::Codex;
 
         fn new() -> Self {
+            Self::of(Self::PROVIDER)
+        }
+
+        pub(in crate::host::agent_execution) fn of(provider: Provider) -> Self {
             let now = super::super::now();
             let homes = Homes::installation().unwrap();
             let register = || {
                 let key = uuid::Uuid::new_v4();
-                let path = homes.path(Self::PROVIDER, key);
+                let path = homes.path(provider, key);
                 std::fs::create_dir_all(&path).unwrap();
                 Store::installation()
                     .unwrap()
@@ -1002,7 +1100,7 @@ mod tests {
                             .register(
                                 Registered {
                                     key,
-                                    provider: Self::PROVIDER,
+                                    provider,
                                     linked_home: None,
                                     label: None,
                                     email: Some(format!("{key}@example.invalid")),
@@ -1014,7 +1112,7 @@ mod tests {
                             .unwrap();
                     })
                     .unwrap();
-                Account::managed(Self::PROVIDER, key, path)
+                Account::managed(provider, key, path)
             };
             let accounts = Self {
                 now,
@@ -1025,13 +1123,20 @@ mod tests {
             accounts
         }
 
-        fn edit(&self, change: impl FnOnce(&mut Registry)) {
+        pub(in crate::host::agent_execution) fn edit(&self, change: impl FnOnce(&mut Registry)) {
             Store::installation().unwrap().update(change).unwrap();
         }
 
         /// `account` reported `status` at `at`, a day before its allowance is
         /// back, with `used` of it spent and `spark` of what that model has.
-        fn reported(&self, account: &Account, status: UsageStatus, used: f32, spark: f32, at: u64) {
+        pub(in crate::host::agent_execution) fn reported(
+            &self,
+            account: &Account,
+            status: UsageStatus,
+            used: f32,
+            spark: f32,
+            at: u64,
+        ) {
             use crate::account::{UsageWindow, WindowKind};
             let weekly = |key: &str, kind, used| UsageWindow {
                 key: key.into(),
@@ -1041,6 +1146,12 @@ mod tests {
                 resets_at: Some((at / 1_000 + 24 * 3_600) as i64),
                 span_secs: Some(7 * 24 * 3_600),
                 binding: false,
+            };
+            // Each provider names a window its own way, and the name says what
+            // the window applies to.
+            let (whole, scoped) = match account.provider {
+                Provider::Claude => ("weekly_all", "weekly_scoped:spark"),
+                _ => ("codex:secondary", "spark:secondary"),
             };
             let key = account.registry_key().unwrap();
             Cache::installation()
@@ -1054,8 +1165,8 @@ mod tests {
                         }),
                         snapshot: UsageSnapshot {
                             windows: vec![
-                                weekly("codex:secondary", WindowKind::Weekly, used),
-                                weekly("spark:secondary", WindowKind::Scoped, spark),
+                                weekly(whole, WindowKind::Weekly, used),
+                                weekly(scoped, WindowKind::Scoped, spark),
                             ],
                             ..UsageSnapshot::state(status, "", at)
                         },
@@ -1065,7 +1176,12 @@ mod tests {
                 .unwrap();
         }
 
-        fn keep(&self, account: &Account, status: UsageStatus, used: f32) {
+        pub(in crate::host::agent_execution) fn keep(
+            &self,
+            account: &Account,
+            status: UsageStatus,
+            used: f32,
+        ) {
             self.reported(account, status, used, 0.0, self.now);
         }
 
@@ -1078,6 +1194,48 @@ mod tests {
                 ..spec
             }
         }
+    }
+
+    /// What was read while every account was out says nothing once one of
+    /// them is back, so that one is read again, once.
+    #[test]
+    fn an_account_is_read_again_only_once_its_reset_has_passed() {
+        if isolated("an_account_is_read_again_only_once_its_reset_has_passed").is_none() {
+            return;
+        }
+        let (host, _, _) = fixture();
+        let accounts = Accounts::new();
+        let hour = 3_600_000;
+        // Back since an hour ago.
+        accounts.reported(
+            &accounts.other,
+            UsageStatus::Limited,
+            1.0,
+            0.0,
+            accounts.now - 25 * hour,
+        );
+        let left = BTreeSet::from([accounts.default.id()]);
+        let selection = AccountSelection::installation().unwrap();
+        let reads = |since| {
+            selection
+                .prepare_refresh_elsewhere(&host, Accounts::PROVIDER, &left, since)
+                .map(|refresh| {
+                    let ids: Vec<_> = refresh.candidates.iter().map(Account::id).collect();
+                    ids
+                })
+        };
+        let other = Some(vec![accounts.other.id()]);
+        // The first look also reads the account of the CLI's own home, which
+        // nothing has read. A reset can't bring that one back.
+        assert_eq!(
+            reads(None),
+            Some(vec![
+                Account::system(Accounts::PROVIDER).id(),
+                accounts.other.id()
+            ])
+        );
+        assert_eq!(reads(Some(accounts.now - 2 * hour)), other);
+        assert_eq!(reads(Some(accounts.now - hour / 2)), None);
     }
 
     /// The reader's default takes new work for as long as it can, whatever

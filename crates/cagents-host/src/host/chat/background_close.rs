@@ -164,9 +164,6 @@ impl Journal {
             ));
         }
 
-        // Capture the admitted resident attachment before the window is told
-        // it can leave. No work subsequently follows a reused session ID.
-        let target = capture(host, &session);
         // The next window can read a missing receipt as soon as the old
         // socket goes away. Check that socket under the same lock as the
         // read, before creating a receipt or doing any provider work.
@@ -182,6 +179,15 @@ impl Journal {
         if let Err(error) = sync_directory(&self.directory) {
             tracing::warn!(%id, %error, "could not sync the pending chat close receipt");
         }
+        // Capture the admitted resident attachment before the window is told
+        // it can leave. No work subsequently follows a reused session ID.
+        // One on its way to another account closes where it arrives. A close
+        // refused above leaves its move alone.
+        let moving = super::super::agent_execution::continuation::closed(host, session.id);
+        let target = match moving {
+            Some(_) => Ok(None),
+            None => capture(host, &session),
+        };
         state.running.insert(id, chat);
         self.changed.notify_all();
 
@@ -190,12 +196,29 @@ impl Journal {
         let worker = std::thread::Builder::new()
             .name("chat-pane-close".into())
             .spawn(move || {
-                let _admission = admission;
+                // Held until the receipt is written, so that the daemon can't
+                // exit in between and lose how the close ended.
+                let gate = admission.gate();
+                let mut admission = Some(admission);
+                let mut entered = None;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    stop(&host, &session, target?)
+                    let Some(moving) = moving else {
+                        return stop(&host, &session, target?);
+                    };
+                    // The move needs the control gate this close was admitted
+                    // at, so the close enters again after it.
+                    admission = None;
+                    let session = moving.settled()?.unwrap_or(session);
+                    entered = gate.shared_or_exit();
+                    if entered.is_none() {
+                        return Err("The daemon closed before it closed this chat.".into());
+                    }
+                    let target = capture(&host, &session)?;
+                    stop(&host, &session, target)
                 }))
                 .unwrap_or_else(|_| Err("The daemon failed while stopping the chat.".into()));
                 journal.finish(id, chat, result);
+                drop((admission, entered));
                 crate::daemon::wake();
             });
         drop(state);
