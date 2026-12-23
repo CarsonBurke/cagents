@@ -547,6 +547,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
      * ended. Its files go to the computer first, which [progress] follows; see
      * [RemoteController.sendFiles]. One that may have been sent before goes
      * again only once the person chose that, under [again], its key then.
+     * [told] is whether the screen itself says that it may have been sent.
      */
     internal fun send(
         computer: String,
@@ -555,6 +556,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         mode: SendMode,
         again: String?,
         progress: (Float?) -> Unit,
+        told: () -> Boolean,
         done: (Sending) -> Unit,
     ) = viewModelScope.launch {
         var key: String? = null
@@ -585,7 +587,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             key?.let { if (maybe) unconfirmed.lost(it, told = looking) else unconfirmed.ended(it) }
             done(Sending.Failed)
             when {
-                maybe && !looking -> {}
+                maybe && (!looking || told()) -> {}
                 maybe -> _messages.send(ShortMessage("Your message may have been sent: the computer didn’t confirm it. Check the chat before sending it again."))
                 draft.files.isNotEmpty() && e is RequestFailed && wentTo(session) != null ->
                     _messages.send(ShortMessage("The chat moved while your files were on their way, so your message wasn’t sent. Send it again."))

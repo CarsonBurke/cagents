@@ -44,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
@@ -62,6 +63,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -548,7 +552,7 @@ private fun BottomPanel(
                 // Also for one that has ended: it may be why, and may go on by itself.
                 if (state.readOnly == null) limited()
 
-                if (blocked == null) UnconfirmedNotice(vm, session, watch, connected)
+                if (blocked == null) UnconfirmedNotice(vm, session, watch, connected, visible)
                 SendAgainDialog(vm, watch, connected && blocked == null, onSent)
 
                 if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
@@ -648,20 +652,27 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
 
 /** Says of the draft below that it wasn't sent, or may have been, until it is sent again or the person knows. */
 @Composable
-private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: ConversationWatch, connected: Boolean) {
+private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: ConversationWatch, connected: Boolean, visible: Boolean) {
+    DisposableEffect(watch, visible) {
+        watch.tellsOfDraft = visible
+        onDispose { watch.tellsOfDraft = false }
+    }
     val left by vm.unconfirmed.left.collectAsStateWithLifecycle()
     val unconfirmed = left.firstOrNull { it.message.session == session } ?: return
     val holds by produceState(false, unconfirmed.message, watch.text, watch.images, watch.files) { value = watch.holds(unconfirmed.message) }
     if (!holds) return
     val asking = unconfirmed.askable && connected && vm.remote.value.supports(Feature.MessageKeys)
-    Notice(
-        when {
-            asking -> "Checking whether this message was sent…"
-            unconfirmed.maybeSent -> "This message may have been sent. Check the chat before sending it again."
-            else -> "This message wasn’t sent. It is ready to send again."
-        },
-        action = "OK".takeUnless { asking },
-    ) { vm.unconfirmed.dismiss(unconfirmed.message.key) }
+    // Read out by itself, as it alone says so.
+    Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+        Notice(
+            when {
+                asking -> "Checking whether this message was sent…"
+                unconfirmed.maybeSent -> "This message may have been sent. Check the chat before sending it again."
+                else -> "This message wasn’t sent. It is ready to send again."
+            },
+            action = "OK".takeUnless { asking },
+        ) { vm.unconfirmed.dismiss(unconfirmed.message.key) }
+    }
 }
 
 /**
