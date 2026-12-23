@@ -511,6 +511,7 @@ impl Cagents {
                     Err(error) => {
                         self.status = Some(
                             TransientNotice::warning(
+                                Raised::Asked,
                                 "Opened the file, but couldn't move the cursor to the location.",
                             )
                             .with_cause(error),
@@ -548,16 +549,19 @@ impl Cagents {
         match revealed {
             Ok(task) => repository_task(task),
             Err(refusal) => {
-                self.status = Some(TransientNotice::warning(match refusal {
-                    repository_widget::RevealRefusal::NotInBuffer => format!(
-                        "line {} is not in this file any more",
-                        at.line.saturating_add(1)
-                    ),
-                    repository_widget::RevealRefusal::Busy => format!(
-                        "line {} can be shown once the file finishes saving or comparing",
-                        at.line.saturating_add(1)
-                    ),
-                }));
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    match refusal {
+                        repository_widget::RevealRefusal::NotInBuffer => format!(
+                            "Line {} isn't in this file any more.",
+                            at.line.saturating_add(1)
+                        ),
+                        repository_widget::RevealRefusal::Busy => format!(
+                            "Line {} can be shown once the file finishes saving or comparing.",
+                            at.line.saturating_add(1)
+                        ),
+                    },
+                ));
                 Task::none()
             }
         }
@@ -681,7 +685,8 @@ impl Cagents {
                     .diagnostics_are_current_in(&self.lsp_ui.manager)
                 {
                     self.status = Some(TransientNotice::warning(
-                        "these diagnostics describe an earlier version of the file",
+                        Raised::Asked,
+                        "These problems are from an earlier version of the file. They update in a moment.",
                     ));
                     return Task::none();
                 }
@@ -776,6 +781,7 @@ impl Cagents {
                         Err(error) => {
                             self.status = Some(
                                 TransientNotice::warning(
+                                    Raised::Asked,
                                     "Couldn't move the cursor to the location.",
                                 )
                                 .with_cause(error),
@@ -796,7 +802,8 @@ impl Cagents {
         };
         let Ok(relative) = path.strip_prefix(&worktree) else {
             self.status = Some(TransientNotice::warning(
-                "that definition is outside this worktree",
+                Raised::Asked,
+                "That definition is outside this worktree.",
             ));
             return Task::none();
         };
@@ -810,10 +817,10 @@ impl Cagents {
             _ => false,
         };
         if !openable {
-            self.status = Some(TransientNotice::warning(format!(
-                "{} is not in this worktree's file list",
-                relative.display()
-            )));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                format!("{} isn't in this worktree's file list.", relative.display()),
+            ));
             return Task::none();
         }
         self.lsp_ui.pending_jumps.insert(
@@ -852,15 +859,16 @@ impl Cagents {
                 // A queued action names the exact publication, document revision and
                 // edits the user chose. A label can be reused with different edits.
                 self.status = Some(TransientNotice::warning(
-                    "the completion list changed; nothing was applied",
+                    Raised::Asked,
+                    "The suggestions changed, so nothing was inserted.",
                 ));
                 Task::none()
             }
             editor_assistance::CompletionApplyOutcome::Rejected => {
-                self.status = Some(TransientNotice::warning(format!(
-                    "`{}` could not be applied to this buffer",
-                    target.item().label
-                )));
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    format!("“{}” couldn't be inserted here.", target.item().label),
+                ));
                 Task::none()
             }
             editor_assistance::CompletionApplyOutcome::Applied => {

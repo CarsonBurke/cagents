@@ -171,6 +171,7 @@ class OfflineReviewCache(unittest.TestCase):
         self.assertEqual(data["viewer"]["login"], "fixture")
         review = data["repository"]["pullRequest"]
         self.assertEqual(review["id"], "PR_fixture57")
+        self.assertIn("\n## Testing\n", review["body"], "the review opens on its description")
         self.assertEqual((review["headRefOid"], review["baseRefOid"]), (printed["head"], printed["base"]))
         self.assertFalse(review["viewerDidAuthor"])
         self.assertEqual([(node["path"], node["viewerViewedState"]) for node in review["files"]["nodes"]],

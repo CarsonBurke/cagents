@@ -33,7 +33,7 @@ impl Cagents {
         let paths = match self.recovery_checkout_census() {
             Ok(paths) => paths,
             Err(error) => {
-                self.status = Some(TransientNotice::error(error));
+                self.status = Some(TransientNotice::error(Raised::Asked, error));
                 return false;
             }
         };

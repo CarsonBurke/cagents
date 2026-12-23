@@ -302,6 +302,79 @@ fn pane_close_without_a_daemon_only_settles_an_unretained_chat() {
     assert!(connect_for_chat_close(&socket, &paired_source()).is_err());
 }
 
+/// A daemon that takes the connection and goes before answering was never
+/// asked to stop anything, so nothing was refused.
+#[test]
+fn a_daemon_that_does_not_answer_has_not_refused_the_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let daemon = std::thread::spawn(move || drop(listener.accept().unwrap()));
+    let answer = connect_for_chat_close(&socket, &captured_source());
+    daemon.join().unwrap();
+    match answer {
+        Err(ChatCloseConnectError::Unanswered(_)) => {}
+        Err(refused) => panic!("{refused:?}"),
+        Ok(_) => panic!("nothing answered"),
+    }
+}
+
+/// Only a daemon that is slow, away or busy is worth asking again.
+#[test]
+fn a_slow_daemon_is_told_apart_from_one_that_refuses() {
+    use crate::{
+        control::ControlError,
+        terminal::{
+            HostedTerminalStartError,
+            ipc::{FrameError, ProtocolErrorCode},
+        },
+    };
+    use std::{io, time::Duration};
+    let timeout = || ControlError::ReplyTimeout {
+        timeout: Duration::from_secs(5),
+        error: FrameError::Io(io::ErrorKind::WouldBlock.into()),
+    };
+    let rejected = |retryable| ControlError::ConnectionRejected {
+        code: ProtocolErrorCode::DaemonBusy,
+        message: String::new(),
+        retryable,
+    };
+    for slow in [
+        timeout(),
+        ControlError::NotSent(Box::new(timeout())),
+        ControlError::ConnectionClosed,
+        ControlError::Connect(io::ErrorKind::WouldBlock.into()),
+        rejected(true),
+    ] {
+        assert!(unanswered(&slow), "{slow}");
+    }
+    for refused in [
+        ControlError::UnsupportedVersion { actual: 1 },
+        ControlError::Connect(io::ErrorKind::PermissionDenied.into()),
+        rejected(false),
+    ] {
+        assert!(!unanswered(&refused), "{refused}");
+    }
+
+    // A later try first makes sure a daemon runs, which can be as slow.
+    for slow in [
+        HostedTerminalStartError::HostProtocol(timeout()),
+        HostedTerminalStartError::HostReadyTimeout {
+            path: "daemon.sock".into(),
+            timeout: Duration::from_secs(5),
+        },
+    ] {
+        assert!(matches!(
+            ChatCloseConnectError::from(slow),
+            ChatCloseConnectError::Unanswered(_)
+        ));
+    }
+    assert!(matches!(
+        ChatCloseConnectError::from(HostedTerminalStartError::HostIncompatible { actual: 1 }),
+        ChatCloseConnectError::Refused(_)
+    ));
+}
+
 #[test]
 fn fresh_close_requires_receipt_for_absent_retained_owner_or_pair() {
     use crate::terminal::ipc::{ClientRequest, ServerResponse};

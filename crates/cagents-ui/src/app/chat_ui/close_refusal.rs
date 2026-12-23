@@ -24,8 +24,10 @@ impl Cagents {
         session: chat::Session,
         reason: String,
     ) -> Task<Message> {
-        self.status =
-            Some(TransientNotice::error(reason.clone()).with_key(NoticeKey::ChatClose(card)));
+        self.status = Some(
+            TransientNotice::error(Raised::Asked, reason.clone())
+                .with_key(NoticeKey::ChatClose(card)),
+        );
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();
         };

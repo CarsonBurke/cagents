@@ -167,8 +167,10 @@ impl Cagents {
             Ok(resolved) => resolved,
             Err(error) => {
                 self.status = Some(match error.cause {
-                    Some(cause) => TransientNotice::failure(error.summary.clone(), cause),
-                    None => TransientNotice::error(error.summary.clone()),
+                    Some(cause) => {
+                        TransientNotice::failure(Raised::Asked, error.summary.clone(), cause)
+                    }
+                    None => TransientNotice::error(Raised::Asked, error.summary.clone()),
                 });
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error.summary);
                 return Task::none();
@@ -176,6 +178,7 @@ impl Cagents {
         };
         if self.project_ui.is_reopening(&repository) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "This project is still opening. Try again when it finishes.",
             ));
             return Task::none();
@@ -188,6 +191,7 @@ impl Cagents {
                 .any(|key| *key == repository)
         {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Wait for this project to finish closing before reopening it.",
             ));
             return Task::none();
@@ -195,6 +199,7 @@ impl Cagents {
         if self.project_ui.closed.contains(&repository) {
             let Some(&observed) = closed_at_selection.get(&repository) else {
                 self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
                     "The project closed while it was opening. Open it again.",
                 ));
                 return Task::none();
@@ -452,7 +457,7 @@ impl Cagents {
                     self.sync_worktree_operation_rows();
                     self.sidebar_model.data_state = SidebarDataState::Ready;
                     if open_cards && !self.refuse_in_deleting_worktree(&worktree) {
-                        task = self.open_checkout(worktree, true, DurableChange::Content).1;
+                        task = self.open_chosen_project(worktree);
                     }
                     // Publishing the reopened project below reads the
                     // rows before the projection after this update,
@@ -634,7 +639,7 @@ impl Cagents {
                 ]);
                 if open_cards {
                     if !self.refuse_in_deleting_worktree(&worktree) {
-                        task = self.open_checkout(worktree, true, DurableChange::Content).1;
+                        task = self.open_chosen_project(worktree);
                     }
                 } else if let Some(active) = self.active_workspace.clone()
                     && self.project_owns_active_scope(project_id, &active)
@@ -685,7 +690,11 @@ impl Cagents {
                 self.repository_load
                     .github_availability
                     .insert(project_id, unavailable);
-                self.status = Some(TransientNotice::error(error.clone()));
+                self.status = Some(TransientNotice::failure(
+                    Raised::Background,
+                    "Couldn't read one of your projects. It stays in the sidebar.",
+                    &error,
+                ));
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
                 task = self.apply_closed_project_tombstones();
             }

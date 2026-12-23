@@ -2215,6 +2215,12 @@ class ShownUpdateOutcome(unittest.TestCase):
         import rehearse_update_run as run
         self.assertEqual(run.notices_problem("Application errors", "Could not open a file", "2.0.0"),
                          "Application errors")
+        self.assertEqual(run.notices_problem("Notices: something failed", "Could not open a file", "2.0.0"),
+                         "Notices: something failed")
+        self.assertIsNone(run.notices_problem("Notices: done", "Updated to cagents 2.0.0", "2.0.0"))
+        self.assertEqual(run.notices_problem("Notices: needs attention",
+                                             "The update couldn't reopen every saved session, so", "2.0.0"),
+                         "Notices: needs attention")
         self.assertIsNone(run.notices_problem("Application notices: success", "Updated to cagents 2.0.0", "2.0.0"))
         self.assertEqual(run.notices_problem("Application notices",
                                              "The update couldn't reopen every saved session, so", "2.0.0"),
@@ -2250,7 +2256,7 @@ class ShownUpdateOutcome(unittest.TestCase):
             elif args[:2] == ("drive", "--json"):
                 text = tooltips.get(pointer["x"], shown or "Channels")
                 if pointer["popover"]:
-                    text = "Application notices " + tooltips.get("popover", "")
+                    text = "Notices " + tooltips.get("popover", "")
                 return 0, json.dumps({"window": {"id": 1, "size": [1280, 800], "focused": True},
                                       "runs": [{"text": text}]})
             return 0, ""
@@ -2272,7 +2278,7 @@ class ShownUpdateOutcome(unittest.TestCase):
         import rehearse_update_run as run
         with tempfile.TemporaryDirectory() as directory:
             rehearsal = self.rehearsal(Path(directory), {"phase": "Complete", "version": "2.0.0"},
-                                       {1136: "Application notices: success",
+                                       {1136: "Notices: done",
                                         "popover": "Updated to cagents 2.0.0"})
             with patch.object(run.time, "sleep"):
                 failed, updated = rehearsal.watch_shown_update("2.0.0", settle=0)
@@ -2440,7 +2446,7 @@ class ShownUpdateOutcome(unittest.TestCase):
         import rehearse_update_run as run
         with tempfile.TemporaryDirectory() as directory:
             rehearsal = self.rehearsal(Path(directory), {"phase": "Complete", "version": "2.0.0"},
-                                       {1136: "Application notices", "opens": False})
+                                       {1136: "Notices: needs attention", "opens": False})
             with patch.object(run.time, "sleep"):
                 rehearsal.watch_shown_update("2.0.0", settle=0)
             self.assertIn("main window could not be observed", rehearsal.errors[0])
@@ -2543,10 +2549,10 @@ class ShownUpdateOutcome(unittest.TestCase):
 
     def test_after_a_restart_only_errors_about_the_update_count(self):
         for popover, errors in (("3 saved panes could not reconnect", []),
-                                ("Update failed: protocol 203", ['the reopened main window shows "Application errors"'])):
+                                ("Update failed: protocol 203", ['the reopened main window shows "Notices: something failed"'])):
             with self.subTest(popover=popover), tempfile.TemporaryDirectory() as directory:
                 rehearsal, found = self.restarted(Path(directory), "Complete", "Complete",
-                                                  tooltips={1136: "Application errors", "popover": popover})
+                                                  tooltips={1136: "Notices: something failed", "popover": popover})
                 self.assertEqual(found, errors)
                 self.assertEqual(any("errors not about the update" in note for note in rehearsal.notes), not errors)
 

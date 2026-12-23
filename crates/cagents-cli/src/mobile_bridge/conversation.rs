@@ -1357,4 +1357,4 @@ fn api_error(code: api::ErrorCode, message: &str) -> api::Error {
 
 #[cfg(test)]
 #[path = "conversation_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -10,7 +10,7 @@ use cosmic::iced::advanced::{
     renderer::{self, Renderer as _},
     widget::{Id, Operation, Tree, tree},
 };
-use cosmic::iced::widget::text::{Catalog as _, LineHeight, Wrapping};
+use cosmic::iced::widget::text::{Catalog as _, LineHeight, Shaping, Wrapping};
 use cosmic::iced::{Event, Font, Length, Pixels, Rectangle, Size, Vector, mouse};
 use cosmic::{Element, Renderer, Theme};
 
@@ -92,6 +92,7 @@ pub struct FadeText<'a> {
     size: Option<f32>,
     line_height: Option<LineHeight>,
     font: Option<Font>,
+    shaping: Shaping,
     class: cosmic::theme::Text,
     width: Length,
     edge: FadeEdge,
@@ -202,6 +203,7 @@ pub fn fade_text<'a>(content: impl Into<Cow<'a, str>>) -> FadeText<'a> {
         size: None,
         line_height: None,
         font: None,
+        shaping: Shaping::default(),
         class: cosmic::theme::Text::Default,
         width: Length::Shrink,
         edge: FadeEdge::End,
@@ -257,6 +259,15 @@ impl<'a> FadeText<'a> {
         }
     }
 
+    /// A [`design::section_heading`].
+    pub fn section_heading(content: impl Into<Cow<'a, str>>) -> Self {
+        fade_text(content)
+            .size(design::TEXT_DESCRIPTION)
+            .line_height(LineHeight::Absolute(design::LINE_DESCRIPTION.into()))
+            .font(design::section_heading_font())
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+    }
+
     pub fn size(mut self, size: impl Into<Pixels>) -> Self {
         self.size = Some(size.into().0);
         self
@@ -269,6 +280,14 @@ impl<'a> FadeText<'a> {
 
     pub fn font(mut self, font: Font) -> Self {
         self.font = Some(font);
+        self
+    }
+
+    /// How the text is shaped. Plain ASCII is not kerned by default, and a
+    /// text with marks, like Markdown, always is: a line that takes the place
+    /// of one of those is shaped as it is, so that no letter moves.
+    pub fn shaping(mut self, shaping: Shaping) -> Self {
+        self.shaping = shaping;
         self
     }
 
@@ -408,6 +427,7 @@ impl<'a> FadeText<'a> {
             } else {
                 Ellipsize::None
             })
+            .shaping(self.shaping)
             .width(self.width)
             // The colour is applied by the fade, step by step.
             .class(cosmic::theme::Text::Default);

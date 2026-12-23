@@ -436,6 +436,51 @@ impl<Editor> History<Editor> {
     }
 }
 
+/// The last message the reader sent, as the composer would send it again.
+/// `None` when the conversation no longer has all of it, such as a document
+/// kept only by its title: what is left would be another message.
+pub fn last_sent(provider: Provider, items: &[Arc<chat::Item>]) -> Option<Prompt> {
+    let typed = |item: &chat::Item| {
+        item.role == chat::Role::User && !matches!(item.content, ItemContent::Delivery { .. })
+    };
+    let last = items.iter().rposition(|item| typed(item))?;
+    let key = |item: &chat::Item| message_key(provider, &item.id).map(str::to_owned);
+    let carrier = key(&items[last]);
+    let first = items[..last]
+        .iter()
+        .rposition(|item| carrier.is_none() || !typed(item) || key(item) != carrier)
+        .map_or(0, |before| before + 1);
+    let mut text = None;
+    let mut attachments = Vec::new();
+    for item in &items[first..=last] {
+        match &item.content {
+            ItemContent::Text { text: said, .. } if text.is_none() => text = Some(said.clone()),
+            ItemContent::Image {
+                path, reference, ..
+            } => attachments.push(match reference {
+                Some(reference) if reference.validate().is_ok() => Attachment {
+                    path: path.into(),
+                    reference: Some(reference.clone()),
+                },
+                None if path.starts_with('/') => Attachment::file(path),
+                _ => return None,
+            }),
+            _ => return None,
+        }
+    }
+    let text = match text {
+        Some(text) if !text.trim().is_empty() => text.trim_end_matches('\n').to_owned(),
+        // An image is named in the text it goes with.
+        _ => attachments
+            .iter()
+            .filter_map(|attachment| attachment.reference.as_ref())
+            .map(chat::ImageReference::token)
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    (!text.is_empty() || !attachments.is_empty()).then_some(Prompt { text, attachments })
+}
+
 /// IDs below are constructed by cagents' provider decoders, not image labels
 /// or model prose. Strip only the final canonical block suffix, retaining any
 /// delimiters inside the provider's opaque message identity. This groups
@@ -461,6 +506,59 @@ pub fn message_key(provider: Provider, item_id: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_message_comes_back_whole_or_not_at_all() {
+        chat::attachment_assets::with_test_image(|sent_image| {
+            let item = |id: &str, role, content| {
+                Arc::new(chat::Item {
+                    id: id.into(),
+                    role,
+                    content,
+                    at: None,
+                    started_at: None,
+                })
+            };
+            let said = |text: &str| ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: chat::Phase::default(),
+            };
+            let file = |path: &str, reference| ItemContent::Image {
+                path: path.into(),
+                description: String::new(),
+                reference,
+                steered: false,
+            };
+            let user = chat::Role::User;
+            let mut items = vec![
+                item("a:0", user, said("Earlier")),
+                item("b:0", chat::Role::Assistant, said("Answered")),
+                item("c:0", user, said("Look at these\n")),
+                item(
+                    "c:1",
+                    user,
+                    file(
+                        &sent_image.path.to_string_lossy(),
+                        sent_image.reference.clone(),
+                    ),
+                ),
+                item("c:2", user, file("/fixture/notes.txt", None)),
+                item("d:0", chat::Role::System, said("Refused")),
+            ];
+            assert_eq!(
+                last_sent(Provider::Claude, &items),
+                Some(Prompt {
+                    text: "Look at these".into(),
+                    attachments: vec![sent_image.clone(), Attachment::file("/fixture/notes.txt")],
+                })
+            );
+            // A document kept only by its title can't be sent again.
+            items.insert(5, item("c:3", user, file("", None)));
+            assert_eq!(last_sent(Provider::Claude, &items), None);
+            assert_eq!(last_sent(Provider::Claude, &[]), None);
+        });
+    }
 
     #[test]
     fn recalling_a_prompt_borrows_files_and_restores_the_exact_editor() {

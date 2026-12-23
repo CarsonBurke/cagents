@@ -3396,6 +3396,26 @@ fn a_turn_held_open_by_background_commands_says_so() {
     // Its response over, the turn waits on the command alone.
     let step = acp.receive(usage(12644)).unwrap();
     assert_eq!(statuses(&step), [(true, chat::WAITING_ON_BACKGROUND_WORK)]);
+    // It says which, and says so once.
+    let left = |step: &Step| {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::LeftRunning(tasks) => Some(tasks.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let named = left(&step);
+    assert_eq!(named.len(), 1);
+    assert_eq!(
+        named[0].listed[0].label,
+        "sleep 60 && echo done-sleeping > slept.txt"
+    );
+    assert_eq!(
+        named[0].listed[0].item.as_deref(),
+        Some("tool:call_12809436142955883336")
+    );
     assert!(
         acp.receive(usage(12644))
             .unwrap()
@@ -3406,6 +3426,7 @@ fn a_turn_held_open_by_background_commands_says_so() {
     // The command ends and the agent is at work again.
     let step = acp.receive(with("tool_call_update", "completed")).unwrap();
     assert_eq!(statuses(&step), [(true, "Working")]);
+    assert_eq!(left(&step), [Tasks::default()]);
     let step = acp
         .receive(update(
             &session,
@@ -4454,6 +4475,50 @@ fn antigravity_refreshes_the_exact_conversations_listed_title() {
         acp.receive(background).unwrap().events,
         [titled("Build diagnostics report")]
     );
+}
+
+/// Muse reports the two words it picks for every conversation as its title,
+/// which only its log tells from a name the person chose.
+#[test]
+fn a_name_muse_picked_is_not_a_title() {
+    let data = tempfile::tempdir().unwrap();
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    acp.profile = &muse::PROFILE;
+    acp.logs = Some(data.path().to_owned());
+    let mut titled = |title: &str| {
+        acp.receive(update(
+            &session,
+            json!({"sessionUpdate": "session_info_update", "title": title}),
+        ))
+        .unwrap()
+        .events
+    };
+    // Before there is a log, nothing says whose name it is.
+    assert!(titled("quiet-heron").is_empty());
+    let folder = data.path().join("sessions/2026/11/19").join(&session);
+    std::fs::create_dir_all(&folder).unwrap();
+    let named = json!({
+        "record_type": "event",
+        "stream": {"kind": "session", "id": session},
+        "payload_type": "session.name.changed",
+        "payload": {"source": "automatic", "new_name": "quiet-heron"},
+    });
+    std::fs::write(folder.join("session.jsonl"), format!("{named}\n")).unwrap();
+    // An earlier build may have saved it as the title.
+    assert_eq!(
+        titled("quiet-heron"),
+        [Event::ProviderTitleCleared {
+            id: session.clone()
+        }]
+    );
+    assert!(titled("quiet-heron").is_empty());
+    let chosen = Event::Session {
+        id: session.clone(),
+        title: Some("Paging".into()),
+    };
+    assert_eq!(titled("Paging"), [chosen]);
+    assert!(titled("Paging").is_empty());
 }
 
 #[test]

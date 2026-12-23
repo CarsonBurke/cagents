@@ -2,14 +2,14 @@
 # Native evidence for the accounts pane's forecasts: two offline Codex
 # accounts (from account-usage-scene.sh) with ten days of invented usage
 # history behind their figures (from account-history.py), shown in the status
-# bar's account popover and in the Accounts pane.
+# bar's accounts menu and in the Accounts pane.
 #
 # Start with --codex tool-rows --width 1500 --height 900; a pair steps file
 # can run
 #   CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/account-forecast-scene.sh" capture
 # For each theme in THEMES (default "light dark") it relaunches the app on
-# fresh figures and fresh history, and takes its shots: the popover, the
-# pane, and the pane with the pointer over its chart where the side draws
+# fresh figures and fresh history, and takes its shots: the
+# accounts menu, the details of first@invalid in it, the pane, and the pane with the pointer over its chart where the side draws
 # one; where the side has them, the pane at a week either side of now and
 # filtered to Codex by its provider chip. Shots are named after the theme,
 # such as dark-pane. CODEX_FIGURES sets the accounts' figures, as for
@@ -80,17 +80,24 @@ relaunch() { # theme
 for theme in ${THEMES:-light dark}; do
     relaunch "$theme"
     sleep 3
-    # The status bar's Codex chip opens the popover.
-    "$ne" drive click 190,886 >/dev/null
+    # The status bar's account control, at its left end, opens the menu.
+    "$ne" drive click 40,886 >/dev/null
     await 'second@invalid' --timeout 10
     sleep 2
-    shot popover keep-pointer
-    # Its pop-out button, the icon at the right end of its title row, opens
-    # the pane. The popover's height and left edge follow what the account
-    # reports and where its chip sits, so the button is found from the plan
-    # badge beside it, a fixed distance to its left.
-    popout=$(locate 'text == "Plus" and x < 400 and y > 300' 'x + w / 2 + 63, y + h / 2')
-    "$ne" drive click "${popout:-300,470}" >/dev/null
+    shot menu keep-pointer
+    # An account's row opens its details, with the forecast. The bar names an
+    # account too, so the row is looked for above it.
+    row=$(locate 'text.startswith("first@invalid") and x < 400 and y < 870' 'x + w / 2, y + h / 2')
+    if [ -n "$row" ]; then
+        "$ne" drive click "$row" >/dev/null
+        await 'All accounts' --timeout 10
+        sleep 1
+        shot details keep-pointer
+        "$ne" drive click 'All accounts' >/dev/null
+        await 'Manage' --timeout 10
+    fi
+    # Manage, at the right end of the menu's title row, opens the pane.
+    "$ne" drive click Manage >/dev/null
     await 'Add account' --timeout 15
     sleep 2
     shot pane

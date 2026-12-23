@@ -2086,3 +2086,83 @@ async fn models_are_read_without_asking_for_usage() {
     assert_eq!(asked.lines().count(), 1, "{asked}");
     assert!(asked.contains("initialize"));
 }
+
+/// Omp lists its models before any turn, in chunks, and names the model a new
+/// session starts on.
+#[tokio::test]
+async fn omp_lists_its_models_without_a_conversation() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let directory = tempfile::tempdir().unwrap();
+    let program = directory.path().join("omp");
+    let asked = directory.path().join("asked");
+    let frame = json!({
+        "id": "get_available_models", "type": "response",
+        "command": "get_available_models", "success": true,
+        "data": {"models": [
+            {"provider": "anthropic", "id": "opus", "name": "Opus", "reasoning": true,
+             "thinking": {"efforts": ["low", "high"]}},
+            {"provider": "openai", "id": "mini", "reasoning": false},
+        ]},
+    })
+    .to_string();
+    let (first, last) = frame.as_bytes().split_at(frame.len() / 2);
+    let chunks: String = [first, last]
+        .iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let chunk = json!({
+                "type": "rpc_chunk", "chunkId": "rpc-1", "index": index, "count": 2,
+                "byteLength": frame.len(), "data": STANDARD.encode(part),
+            });
+            format!(" '{chunk}'")
+        })
+        .collect();
+    std::fs::write(
+        &program,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >'{asked}'
+printf '%s\n' '{{"type":"ready"}}' '{{"type":"available_commands_update"}}'
+while read -r line; do
+    printf '%s\n' "$line" >>'{asked}'
+    case "$line" in
+        *negotiate_protocol*) printf '%s\n' '{{"type":"response","command":"negotiate_protocol","success":true,"data":{{"protocolVersion":2}}}}' ;;
+        *get_state*) printf '%s\n' '{{"type":"response","command":"get_state","success":true,"data":{{"model":{{"provider":"openai","id":"mini"}}}}}}' ;;
+        *get_available_models*) printf '%s\n'{chunks} ;;
+    esac
+done
+"#,
+            asked = asked.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&program);
+    let listed = models::omp(&Account::system(Provider::Omp), &program, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(listed.probed);
+    assert_eq!(listed.default_model.as_deref(), Some("openai/mini"));
+    let listed: Vec<_> = listed
+        .models
+        .iter()
+        .map(|model| {
+            (
+                model.id.as_str(),
+                model.label.as_str(),
+                model.reasoning.join(" "),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("anthropic/opus", "Opus", "off auto low high".to_owned()),
+            ("openai/mini", "mini", String::new()),
+        ]
+    );
+    let asked = std::fs::read_to_string(asked).unwrap();
+    assert!(asked.starts_with("--mode rpc --no-session "), "{asked}");
+    assert_eq!(asked.lines().count(), 4, "{asked}");
+}

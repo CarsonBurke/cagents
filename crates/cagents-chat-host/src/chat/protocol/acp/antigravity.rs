@@ -36,6 +36,7 @@ pub static PROFILE: Profile = Profile {
     cancel_stops_background: true,
     backgrounds_commands: true,
     subagents: true,
+    picks_names: false,
     // Gemini through Antigravity sends no raw reasoning, only short
     // first-person summaries of its progress between tool calls.
     thoughts_narrate: true,

@@ -870,7 +870,7 @@ pub(super) fn worktree_hold_notice(error: std::io::Error) -> TransientNotice {
     } else {
         "Couldn't open this worktree. Try again."
     };
-    TransientNotice::warning(message).with_cause(error)
+    TransientNotice::warning(Raised::Asked, message).with_cause(error)
 }
 
 /// Missing directories are not navigable worktrees. A permission or transient
@@ -2112,7 +2112,7 @@ impl Cagents {
             self.sidebar_state.reattribute_card_attention(id, owner);
         }
         self.refresh_attention_projection();
-        self.refresh_row_schedules(crate::chat::now_ms().unwrap_or_default());
+        self.refresh_chat_rows(crate::chat::now_ms().unwrap_or_default());
         background_owners
     }
 
@@ -2340,6 +2340,7 @@ impl Cagents {
             return false;
         }
         self.status = Some(TransientNotice::warning(
+            Raised::Asked,
             "Choose an available worktree to start a session.",
         ));
         true

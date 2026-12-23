@@ -2394,10 +2394,11 @@ fn pending_source() -> (FakeSource, TerminalId) {
     let id = pending.id;
     source.inventory.chats.push(pending);
     source.inventory.chat_states.insert(id, "starting".into());
-    source.preview.labels.names.insert(
-        id,
-        "Untitled conversation in beta, start time unavailable".into(),
-    );
+    source
+        .preview
+        .labels
+        .names
+        .insert(id, "New chat in beta, start time unavailable".into());
     (source, id)
 }
 
@@ -4254,10 +4255,7 @@ fn terminal_update_prompts_once_through_idle_wait_and_typed_stop() {
         let working = add_chat(&mut source, impact::Disposition::WaitsForIdle, false);
         let idle = add_chat(&mut source, impact::Disposition::Resumes, true);
         for (id, title) in [
-            (
-                working,
-                "Untitled conversation in beta, started 9 Nov 14:02",
-            ),
+            (working, "New chat in beta, started 9 Nov 14:02"),
             (idle, "review · General · alpha"),
         ] {
             source.preview.labels.names.insert(id, title.into());

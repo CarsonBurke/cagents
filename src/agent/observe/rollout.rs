@@ -285,7 +285,10 @@ fn merge(state: Option<ActivityState>, turn: ActivityState) -> ActivityState {
         | ActivityState::Approval
         | ActivityState::Question
         | ActivityState::Plan => 1,
-        ActivityState::Idle => 0,
+        ActivityState::Idle
+        | ActivityState::Background
+        | ActivityState::LeftRunning
+        | ActivityState::Scheduled => 0,
     };
     match state {
         Some(state) if rank(state) >= rank(turn) => state,
