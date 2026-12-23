@@ -165,7 +165,8 @@ daemon honors the service's rate limits.
 
 Wakes the daemon has yet to send are saved beside the attention journal, in
 `phone-wakes.json`. After a restart, about 30 seconds later, it sends those
-whose notices are still unread and doesn't repeat the ones it had sent.
+whose notices are still unread and doesn't repeat the ones it had sent. Time
+the daemon was away counts towards a wake's expiry, so none arrives days late.
 
 The daemon signs wakes with a key stored in `mobile-push-vapid.key` beside the
 notification settings. The app's registrations are stored in
