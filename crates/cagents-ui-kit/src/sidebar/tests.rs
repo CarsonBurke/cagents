@@ -290,14 +290,14 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
         names
             .iter()
             .any(|name| name.contains("3 unread conversations")
-                && name.contains("unread failed updates")),
+                && name.contains("1 conversation failed")),
         "{names:?}"
     );
     let prefix = format!("{}:", project.worktrees[0].label());
     assert!(
         names.iter().any(|name| name
             .lines()
-            .any(|line| line.starts_with(&prefix) && line.contains("unread failed updates"))),
+            .any(|line| line.starts_with(&prefix) && line.contains("1 conversation failed"))),
         "{names:?}"
     );
     state.set_agent_activity(
@@ -702,7 +702,7 @@ fn attention_cache_refolds_when_kept_pane_rows_go() {
     });
     let mut state = SidebarState::default();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
-    state.observe_agent_update(card.id, project, worktree);
+    observe_unknown_outcome(&mut state, card.id, project, worktree);
     refresh_attention(&mut state, &mut model, &durable);
     read(&mut state, &model, card.id, Vec::new());
     refresh_attention(&mut state, &mut model, &durable);
@@ -948,7 +948,7 @@ fn attention_reads_keep_current_projected_rows_across_a_batch() {
     let mut state = expanded_worktree_state();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     for &card in &cards {
-        state.observe_agent_update(card, project, historical);
+        observe_unknown_outcome(&mut state, card, project, historical);
     }
     refresh_attention(&mut state, &mut model, &durable);
     let listed = visible_selection_rows(&model, &state, false);
@@ -1083,7 +1083,7 @@ fn attention_lists_one_pane_row_per_conversation() {
     let mut state = expanded_worktree_state();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     for card in [cards[0], cards[1], alias.id] {
-        state.observe_agent_update(card, project, historical);
+        observe_unknown_outcome(&mut state, card, project, historical);
     }
     refresh_attention(&mut state, &mut model, &durable);
     let listed = visible_selection_rows(&model, &state, false);
@@ -1136,7 +1136,7 @@ fn attention_draws_the_focused_panes_row_as_current() {
     let mut state = expanded_worktree_state();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     for card in [cards[0], cards[1]] {
-        state.observe_agent_update(card, project, historical);
+        observe_unknown_outcome(&mut state, card, project, historical);
     }
     refresh_attention(&mut state, &mut model, &durable);
     let worktree = SidebarSelection::Worktree {
@@ -2629,16 +2629,13 @@ fn hidden_checkouts_give_every_open_pane_a_row_in_their_place() {
         vec![SelectionRow::Project(project)]
     );
 
-    // The Attention list is unchanged: the idle pane is not in it, and the
-    // working one waits under Working.
+    // The Attention list has only what is at work, under Working: neither
+    // the idle pane nor the one with news needs the user.
+    state.unfold_in_progress();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     assert_eq!(
         visible_selection_rows(&model, &state, false),
-        vec![
-            SelectionRow::Project(project),
-            SelectionRow::Card(unread),
-            SelectionRow::Card(working),
-        ]
+        vec![SelectionRow::Card(working)]
     );
     assert_eq!(
         in_progress_rows(&model, &state, false)
@@ -2863,13 +2860,8 @@ fn hidden_checkouts_leave_folders_and_unowned_news_alone() {
 fn hidden_checkouts_keep_news_no_drawn_row_carries_on_the_rail_chip() {
     let (model, mut state, _) = hidden_checkouts_scene();
     let renderer = headless_renderer();
-    // A rail badge draws an unread count, which its row's name carries
-    // instead, so count the drawn text.
     let unread_badges = |state: &SidebarState| {
-        let badges = drawn_texts(project_list(&model, state, true, false), COMPACT_WIDTH)
-            .into_iter()
-            .filter(|(text, _)| text == "1")
-            .count();
+        let badges = rail_unread_dots(project_list(&model, state, true, false));
         let names = accessible_names(&renderer, project_list(&model, state, true, false));
         (badges, names)
     };
@@ -3841,8 +3833,8 @@ fn what_a_channel_left_unfinished_shortens_its_title() {
 }
 
 /// An agent at work in the channel, or waiting on the person or a usage
-/// limit, is what its row shows; news of a run that ended for reasons
-/// unknown is not, since the words say how it ended.
+/// limit, is what its row shows, and so is a run whose outcome is unknown.
+/// Other news leaves the words.
 #[test]
 fn a_channel_shows_what_it_left_unfinished_only_at_rest() {
     let row = |attention: AttentionSummary| {
@@ -3872,18 +3864,15 @@ fn a_channel_shows_what_it_left_unfinished_only_at_rest() {
         assert!(!words, "{attention:?}");
         assert_eq!(without.leaves, with.leaves, "{attention:?}");
     }
-    let (words, without, with) = row(AttentionSummary { unread: 2, ..one() });
+    let (words, _, _) = row(AttentionSummary { unread: 2, ..one() });
     assert!(words, "unread news stands beside the words");
-    let count = |row: &ChannelRowLayout| row.texts.iter().find(|(text, _)| text == "2").cloned();
-    assert_eq!(count(&without), count(&with));
     let unknown = AttentionSummary {
         unconfirmed: 1,
         ..one()
     };
-    let (_, _, at_rest) = row(one());
-    let (words, _, with) = row(unknown);
-    assert!(words);
-    assert_eq!(at_rest.leaves, with.leaves, "the words replace its mark");
+    let (words, without, with) = row(unknown);
+    assert!(!words, "an unknown outcome is for the user to look at");
+    assert_eq!(without.leaves, with.leaves, "so its mark stands instead");
 }
 
 /// The row's tooltip and name say all of it, whether or not the row has
@@ -9812,6 +9801,47 @@ fn read(state: &mut SidebarState, model: &SidebarModel, card: CardId, channels: 
     );
 }
 
+/// `card`'s run ended without its provider saying how. Unlike other news it
+/// lists the row under Attention, until the user reads it.
+fn observe_unknown_outcome(
+    state: &mut SidebarState,
+    card: CardId,
+    project: ProjectId,
+    worktree: WorktreeId,
+) {
+    state.observe_agent_update(card, project, worktree);
+    end_without_outcome(state, card);
+}
+
+/// `card`'s unread update turns out to say nothing of how its run ended.
+fn end_without_outcome(state: &mut SidebarState, card: CardId) {
+    let mut concerns = state.update_concerns.clone();
+    concerns.insert(card, UpdateConcern::Unconfirmed);
+    state.set_update_concerns(concerns);
+}
+
+/// The accessible name of `row` while its one pane has such an update.
+fn unknown_outcome_name(row: &str) -> String {
+    let update = AttentionSummary::card(None, true, Some(UpdateConcern::Unconfirmed));
+    format!("{row}, {}", update.description())
+}
+
+/// How many unread dots the rail draws in `element`: a mark with no text and,
+/// as its row's name says it, no name of its own.
+fn rail_unread_dots(mut element: Element<'_, SidebarAction>) -> usize {
+    fn count(node: &layout::Node) -> usize {
+        let dot = node.children().is_empty() && node.size() == Size::new(rail::DOT, rail::DOT);
+        usize::from(dot) + node.children().iter().map(count).sum::<usize>()
+    }
+    let mut tree = Tree::new(element.as_widget());
+    let limits = layout::Limits::new(Size::ZERO, Size::new(COMPACT_WIDTH, 2_000.0));
+    count(
+        &element
+            .as_widget_mut()
+            .layout(&mut tree, &headless_renderer(), &limits),
+    )
+}
+
 /// Settles `card`'s waiting agent as the application does.
 fn settle(state: &mut SidebarState, model: &SidebarModel, card: CardId) {
     let listed = visible_selection_rows(model, state, false);
@@ -9889,14 +9919,14 @@ fn filtering_matches_descendants_and_attention_state() {
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     assert!(
         filtered_projects(&model, &state, false).is_empty(),
-        "dirty files and failing checks are not unread attention"
+        "dirty files and failing checks need nobody"
     );
     let first = CardId::from_uuid(Uuid::from_u128(4));
     let second = CardId::from_uuid(Uuid::from_u128(5));
     let checkout = model.projects[0].worktrees[1].clone();
     let durable = pane_workspace(&[(first, &checkout.path), (second, &checkout.path)]);
-    state.observe_agent_update(first, project_id(1), checkout.id);
-    state.observe_agent_update(second, project_id(1), checkout.id);
+    observe_unknown_outcome(&mut state, first, project_id(1), checkout.id);
+    observe_unknown_outcome(&mut state, second, project_id(1), checkout.id);
     refresh_attention(&mut state, &mut model, &durable);
     let filtered = filtered_projects(&model, &state, false);
     assert!(filtered[0].worktrees.is_empty(), "no checkout rows");
@@ -9940,6 +9970,11 @@ fn attention_keeps_read_rows_listed_and_dimmed_until_hidden() {
             true,
             1,
         )
+        .with_attention(AttentionSummary::card(
+            None,
+            unread,
+            Some(UpdateConcern::Unconfirmed),
+        ))
     };
     let mut entry = project();
     entry.channels.push(channel(true));
@@ -9953,7 +9988,7 @@ fn attention_keeps_read_rows_listed_and_dimmed_until_hidden() {
     let durable = pane_workspace(&[(in_worktree, &model.projects[0].worktrees[1].path)]);
     let mut state = expanded_worktree_state();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
-    state.observe_agent_update(in_worktree, project, worktree);
+    observe_unknown_outcome(&mut state, in_worktree, project, worktree);
     state.observe_card_update(in_channel);
     refresh_attention(&mut state, &mut model, &durable);
     let listed = visible_selection_rows(&model, &state, false);
@@ -10018,7 +10053,7 @@ fn attention_keeps_read_rows_listed_and_dimmed_until_hidden() {
     }
 
     // News arriving again draws the row as news, not as read.
-    state.observe_agent_update(in_worktree, project, worktree);
+    observe_unknown_outcome(&mut state, in_worktree, project, worktree);
     refresh_attention(&mut state, &mut model, &durable);
     assert_eq!(pane_listing(&model, &state), Listing::Live);
     assert_eq!(read_names(&model, &state, false), 1);
@@ -10047,7 +10082,7 @@ fn attention_keeps_read_rows_listed_and_dimmed_until_hidden() {
     );
 
     // Leaving through All and coming back starts fresh too.
-    state.observe_agent_update(in_worktree, project, worktree);
+    observe_unknown_outcome(&mut state, in_worktree, project, worktree);
     refresh_attention(&mut state, &mut model, &durable);
     read(&mut state, &model, in_worktree, Vec::new());
     refresh_attention(&mut state, &mut model, &durable);
@@ -10082,7 +10117,7 @@ fn attention_keeps_only_rows_it_is_drawing() {
     ] {
         let mut state = SidebarState::default();
         state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
-        state.observe_agent_update(card, project, worktree);
+        observe_unknown_outcome(&mut state, card, project, worktree);
         refresh_attention(&mut state, &mut model, &durable);
         assert!(visible_selection_rows(&model, &state, false).contains(&SelectionRow::Card(card)));
         state.apply(&hide);
@@ -10101,16 +10136,23 @@ fn attention_keeps_only_rows_it_is_drawing() {
 fn attention_forgets_kept_rows_whose_surface_is_gone() {
     let channel_id = ChannelId::from_uuid(Uuid::from_u128(70));
     let mut entry = project();
-    entry.channels.push(SidebarChannel::new(
-        channel_id,
-        "Investigate".into(),
-        false,
-        None,
-        true,
-        1,
-        true,
-        1,
-    ));
+    entry.channels.push(
+        SidebarChannel::new(
+            channel_id,
+            "Investigate".into(),
+            false,
+            None,
+            true,
+            1,
+            true,
+            1,
+        )
+        .with_attention(AttentionSummary::card(
+            None,
+            true,
+            Some(UpdateConcern::Unconfirmed),
+        )),
+    );
     let other_project = SidebarProject::new(
         project_id(2),
         RepositoryId(Uuid::from_u128(20)),
@@ -10128,7 +10170,7 @@ fn attention_forgets_kept_rows_whose_surface_is_gone() {
     let durable = pane_workspace(&[(card, &model.projects[0].worktrees[1].path)]);
     let mut state = expanded_worktree_state();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
-    state.observe_agent_update(card, project, worktree);
+    observe_unknown_outcome(&mut state, card, project, worktree);
     refresh_attention(&mut state, &mut model, &durable);
     read(&mut state, &model, card, vec![channel_id]);
     assert_eq!(
@@ -10157,7 +10199,7 @@ fn attention_forgets_kept_rows_whose_surface_is_gone() {
     state.prune_retained_attention(&model);
     assert!(state.nav.retained_attention.is_empty());
     // The same pane listed again is news, not something already read.
-    state.observe_agent_update(card, project, worktree);
+    observe_unknown_outcome(&mut state, card, project, worktree);
     refresh_attention(&mut state, &mut model, &durable);
     assert_eq!(
         state.card_listing(&model.projects[0].panes[0]),
@@ -10187,7 +10229,7 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
     };
     let mut state = expanded_worktree_state();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
-    state.observe_agent_update(waiting, project, worktree);
+    observe_unknown_outcome(&mut state, waiting, project, worktree);
     refresh_attention(&mut state, &mut model, &durable);
     read(&mut state, &model, waiting, Vec::new());
     refresh_attention(&mut state, &mut model, &durable);
@@ -10310,8 +10352,9 @@ fn attention_keeps_a_pane_whose_waiting_agent_was_answered() {
         .any(|name| name.ends_with(", handled"))
     );
 
-    // Reading the row afterwards says the user has seen it.
-    state.observe_agent_update(card, project, worktree);
+    // Its run ends, and reading how says the user has seen it.
+    state.set_agent_activity(card, project, worktree, activity(ActivityState::Idle));
+    observe_unknown_outcome(&mut state, card, project, worktree);
     refresh_attention(&mut state, &mut model, &durable);
     read(&mut state, &model, card, Vec::new());
     refresh_attention(&mut state, &mut model, &durable);
@@ -10537,13 +10580,20 @@ fn drawn_texts(mut element: Element<'_, SidebarAction>, width: f32) -> Vec<(Stri
 }
 
 /// The Attention list's main section lists a row for what needs the
-/// user, and its indicator says which. A row with unread news whose agent
-/// is also working shows the news: the spinner means Working there.
+/// user, and its indicator says which. A row whose news needs the user while
+/// another of its agents works shows the news: the spinner means Working there.
 /// All keeps its one ranking, in which work outranks unread news.
 #[test]
 fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     use crate::agent::{Activity, ActivityState, Provider};
     let channel_id = ChannelId::from_uuid(Uuid::from_u128(85));
+    // One of its agents works beside one whose run ended without an outcome.
+    let mut both = AttentionSummary::card(None, true, Some(UpdateConcern::Unconfirmed));
+    both.add(AttentionSummary::card(
+        Some(ActivityState::Working),
+        false,
+        None,
+    ));
     let mut entry = project();
     entry.channels.push(
         SidebarChannel::new(
@@ -10556,19 +10606,17 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
             true,
             1,
         )
-        .with_attention(AttentionSummary::card(
-            Some(ActivityState::Working),
-            true,
-            None,
-        )),
+        .with_attention(both),
     );
     let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
     let project = project_id(1);
     let feature = model.projects[0].worktrees[1].clone();
     let busy = CardId::from_uuid(Uuid::from_u128(86));
-    let durable = pane_workspace(&[(busy, &feature.path)]);
+    let ended = CardId::from_uuid(Uuid::from_u128(87));
+    let durable = pane_workspace(&[(ended, &feature.path), (busy, &feature.path)]);
     let mut state = expanded_worktree_state();
     state.observe_agent_update(busy, project, feature.id);
+    observe_unknown_outcome(&mut state, ended, project, feature.id);
     state.set_agent_activity(
         busy,
         project,
@@ -10581,13 +10629,22 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     )));
 
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
-    assert!(in_progress_rows(&model, &state, false).is_empty());
+    // Finished news beside its work is not a reason to list a pane, so the
+    // busy one is under Working.
+    let in_progress = |model: &SidebarModel, state: &SidebarState| {
+        in_progress_rows(model, state, false)
+            .into_iter()
+            .map(InProgressRow::row)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(in_progress(&model, &state), vec![SelectionRow::Card(busy)]);
     for compact in [false, true] {
         assert_eq!(
             visible_selection_rows(&model, &state, compact),
             vec![
                 SelectionRow::Project(project),
                 SelectionRow::Channel(channel_id),
+                SelectionRow::Card(ended),
                 SelectionRow::Card(busy),
             ],
             "compact={compact}"
@@ -10601,32 +10658,33 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
         &headless_renderer(),
         project_section(&model, &state, project, false),
     );
-    // Each row's name says its unread count; the badge's digits are not
-    // read again after it.
     assert_eq!(
         names
             .iter()
             .filter(|name| name.ends_with(", 1 unread conversation"))
             .count(),
         2,
-        "each row shows its unread count instead: {names:?}"
+        "each row says its news instead: {names:?}"
     );
-    assert!(!names.iter().any(|name| name == "1"), "{names:?}");
     // Folded, the header gives the same reason.
     state.apply(&SidebarAction::ToggleProject(project));
     let header = project_section(&model, &state, project, false);
     assert!(!draws_work_spinner(&header));
     let names = accessible_names(&headless_renderer(), header);
+    let folded = format!(
+        "{}, 1 channel, 2 worktrees, ",
+        model.projects[0].chrome.open_name
+    );
     assert!(
-        names.contains(&format!(
-            "{}, 1 channel, 2 worktrees, 1 unread conversation",
-            model.projects[0].chrome.open_name
-        )),
+        names.iter().any(|name| name.starts_with(&folded)
+            && name.contains("unread conversation")
+            && !name.contains("working")),
         "{names:?}"
     );
-    // In All, too, the folded header's unread count stands for the work
+    // In All, too, the folded header's unread mark stands for the work
     // under it, and its tooltip still counts the agents working.
     let mut all = state.clone();
+    all.acknowledge_agent_update(ended, &AttentionPlacement::default());
     all.apply(&SidebarAction::SetFilter(SidebarFilter::All));
     let summary = all.project_attention(project);
     assert!(summary.working != 0 && summary.unread != 0);
@@ -10636,15 +10694,26 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     )));
     state.apply(&SidebarAction::ToggleProject(project));
 
-    // Read, the pane is kept in place with no news to give, and In
-    // progress never takes it: its work shows on its own row.
-    read(&mut state, &model, busy, Vec::new());
+    // Read, the pane is kept in place with no news to give, and Working
+    // never takes it: its next turn shows on its own row.
+    read(&mut state, &model, ended, Vec::new());
+    state.set_agent_activity(
+        ended,
+        project,
+        feature.id,
+        Activity::new(Provider::Codex, ActivityState::Working),
+    );
     refresh_attention(&mut state, &mut model, &durable);
-    assert!(in_progress_rows(&model, &state, false).is_empty());
-    assert!(visible_selection_rows(&model, &state, false).contains(&SelectionRow::Card(busy)));
+    assert_eq!(in_progress(&model, &state), vec![SelectionRow::Card(busy)]);
+    assert!(visible_selection_rows(&model, &state, false).contains(&SelectionRow::Card(ended)));
+    let kept = model.projects[0]
+        .panes
+        .iter()
+        .find(|card| card.id == ended)
+        .unwrap();
     assert!(draws_work_spinner(&card_view(
         &model.projects[0],
-        &model.projects[0].panes[0],
+        kept,
         &state.nav,
         state.drawn_followed_card(),
         false,
@@ -12796,7 +12865,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
         .state
         .apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     for (card, state) in [
-        (root.id, ActivityState::Working),
+        (root.id, ActivityState::Idle),
         (child.id, ActivityState::Waiting),
     ] {
         sidebar.state.observe_card_update(card);
@@ -12804,6 +12873,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
             .state
             .set_card_activity(card, Activity::new(Provider::Omp, state));
     }
+    end_without_outcome(&mut sidebar.state, root.id);
     refresh_attention(&mut sidebar.state, &mut sidebar.model, &durable);
     let listed = visible_selection_rows(&sidebar.model, &sidebar.state, false);
     assert_eq!(
@@ -12815,13 +12885,13 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
         ]
     );
     let plain = format!("Open project {}", folder.name);
-    let pane = "Open pane Agent, 1 agent working, 1 unread conversation";
+    let pane = unknown_outcome_name("Open pane Agent");
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter().any(|(name, _)| name == &plain),
         "the expanded header leaves the root's news to its pane row: {rows:?}"
     );
-    let bounds = rows.iter().find(|(name, _)| name == pane).unwrap().1;
+    let bounds = rows.iter().find(|(name, _)| *name == pane).unwrap().1;
     assert!(
         sidebar
             .click(
@@ -12838,8 +12908,13 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
             )
     );
 
-    // Reading the root pane dims its own row only.
+    // Reading the root pane dims its own row only, which keeps its place
+    // when its agent goes back to work.
     read(&mut sidebar.state, &sidebar.model, root.id, Vec::new());
+    sidebar.state.set_card_activity(
+        root.id,
+        Activity::new(Provider::Omp, ActivityState::Working),
+    );
     refresh_attention(&mut sidebar.state, &mut sidebar.model, &durable);
     assert_eq!(
         sidebar.state.nav.retained_attention,
@@ -12917,7 +12992,7 @@ fn folder_projection_follows_folder_identity_and_its_kind() {
     });
     let mut state = SidebarState::default();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
-    state.observe_agent_update(card, folder.id, key.worktree_id);
+    observe_unknown_outcome(&mut state, card, folder.id, key.worktree_id);
     refresh_attention(&mut state, &mut model, &durable);
     let rebuilt = state.attention_projection_rebuilds;
     state.refresh_attention_projection(&durable, &model.projects);
@@ -12925,7 +13000,7 @@ fn folder_projection_follows_folder_identity_and_its_kind() {
     // A pane row not drawn now is not kept.
     state.acknowledge_agent_update(card, &AttentionPlacement::default());
     assert!(state.nav.retained_attention.is_empty());
-    state.observe_agent_update(card, folder.id, key.worktree_id);
+    observe_unknown_outcome(&mut state, card, folder.id, key.worktree_id);
     refresh_attention(&mut state, &mut model, &durable);
     read(&mut state, &model, card, Vec::new());
     assert_eq!(
@@ -13001,6 +13076,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
     use crate::agent::{Activity, ActivityState, Provider};
     use cosmic::iced::{Point, advanced::mouse};
     let mut sidebar = Sidebar::roomy();
+    sidebar.state.unfold_in_progress();
     let mut folder = project().with_kind(ProjectKind::Folder);
     folder.worktrees.clear();
     let key = folder.folder_key().unwrap();
@@ -13051,21 +13127,34 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
     let working = format!("{plain}, 1 agent working, 1 unread conversation");
     let (rows, _) = sidebar.attention_frame();
     assert_eq!(rows.iter().filter(|(name, _)| name == &working).count(), 1);
+    // Its run ends without saying how, which is for the user to look at.
+    sidebar.state.set_agent_activity(
+        card,
+        key.project_id,
+        key.worktree_id,
+        Activity::new(Provider::Omp, ActivityState::Idle),
+    );
+    end_without_outcome(&mut sidebar.state, card);
     sidebar
         .state
         .apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     refresh_attention(&mut sidebar.state, &mut sidebar.model, &durable);
     let (rows, _) = sidebar.attention_frame();
+    let pane_name = unknown_outcome_name("Open pane Agent");
     assert!(
         rows.iter().any(|(name, _)| name == &plain)
-            && rows
-                .iter()
-                .any(|(name, _)| name == "Open pane Agent, 1 agent working, 1 unread conversation"),
-        "root unread lists the Folder with its pane under it: {rows:?}"
+            && rows.iter().any(|(name, _)| name == &pane_name),
+        "the root's news lists the Folder with its pane under it: {rows:?}"
     );
     sidebar
         .state
         .acknowledge_agent_update(card, &AttentionPlacement::default());
+    sidebar.state.set_agent_activity(
+        card,
+        key.project_id,
+        key.worktree_id,
+        Activity::new(Provider::Omp, ActivityState::Working),
+    );
     refresh_attention(&mut sidebar.state, &mut sidebar.model, &durable);
     let (rows, _) = sidebar.attention_frame();
     assert!(
@@ -13220,15 +13309,12 @@ fn compact_folder_root_badge_survives_a_visible_channel() {
         ],
         "the selected channel is drawn, and the Folder root has no pane row"
     );
-    let unread_counts = |model: &SidebarModel, state: &SidebarState| {
-        drawn_texts(project_list(model, state, true, false), COMPACT_WIDTH)
-            .into_iter()
-            .filter_map(|(text, _)| text.parse::<usize>().ok())
-            .collect::<Vec<_>>()
+    let unread_dots = |model: &SidebarModel, state: &SidebarState| {
+        rail_unread_dots(project_list(model, state, true, false))
     };
     assert_eq!(
-        unread_counts(&model, &state),
-        vec![1],
+        unread_dots(&model, &state),
+        1,
         "the compact Folder chip must show the root's unread completion"
     );
 
@@ -13243,11 +13329,21 @@ fn compact_folder_root_badge_survives_a_visible_channel() {
     state.observe_card_update(child.id);
     refresh_attention(&mut state, &mut model, &durable);
     assert_eq!(state.project_attention(channel.project_id).unread, 2);
-    assert_eq!(unread_counts(&model, &state), vec![1, 1]);
+    assert_eq!(unread_dots(&model, &state), 2, "the row's and the chip's");
 
     state.apply(&SidebarAction::ToggleProject(channel.project_id));
-    assert_eq!(unread_counts(&model, &state), vec![2]);
+    assert_eq!(unread_dots(&model, &state), 1, "folded, the chip's alone");
     state.apply(&SidebarAction::ToggleProject(channel.project_id));
+    model.projects[0].channels[0] =
+        model.projects[0].channels[0]
+            .clone()
+            .with_attention(AttentionSummary::card(
+                None,
+                true,
+                Some(UpdateConcern::Unconfirmed),
+            ));
+    end_without_outcome(&mut state, root.id);
+    refresh_attention(&mut state, &mut model, &durable);
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     assert_eq!(
         drawn_rows(&model, &state, true),
@@ -13257,7 +13353,6 @@ fn compact_folder_root_badge_survives_a_visible_channel() {
             SelectionRow::Card(root.id),
         ]
     );
-    assert_eq!(unread_counts(&model, &state), vec![1, 1]);
 
     // A root pane that is only working is listed under Working, so the
     // Attention list's chip must not repeat it as a spinner.
@@ -17880,12 +17975,12 @@ fn attention_rows_hold_still_under_the_pointer() {
     assert!(!state.list_held());
 }
 
-/// While the pointer holds the Attention list, a row that comes to have
-/// unread news waits for it to leave, even one ordered above the row under
+/// While the pointer holds the Attention list, a row whose news puts it there
+/// waits for it to leave, even one ordered above the row under
 /// the pointer, so that row keeps its place (#4770). A question still joins
 /// at once; see `attention_rows_hold_still_under_the_pointer`.
 #[test]
-fn unread_news_under_the_pointer_waits_rather_than_pushing_held_rows_down() {
+fn a_row_listed_under_the_pointer_waits_rather_than_pushing_held_rows_down() {
     use crate::agent::{Activity, ActivityState, Provider};
     let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
     let project = project_id(1);
@@ -17904,13 +17999,13 @@ fn unread_news_under_the_pointer_waits_rather_than_pushing_held_rows_down() {
     assert_eq!(visible_selection_rows(&model, &state, false), before);
 
     state.hover_list(&model, false, true);
-    state.observe_agent_update(earlier, project, feature.id);
+    observe_unknown_outcome(&mut state, earlier, project, feature.id);
     refresh_attention(&mut state, &mut model, &durable);
     state.follow_list(&model, false);
     assert_eq!(
         visible_selection_rows(&model, &state, false),
         before,
-        "the unread row waits for the pointer"
+        "the new row waits for the pointer"
     );
     state.hover_list(&model, false, false);
     assert_eq!(
