@@ -489,9 +489,20 @@ impl Limited {
         *successor
     }
 
-    /// Holds the move back, as a window does while it has a follow-up the
-    /// person wrote.
+    /// Holds the move back while a test arranges the rest, and then lets it
+    /// go on at once.
     fn hold(&self, held: bool) {
+        self.keep_here(held);
+        self.window_holds(held);
+    }
+
+    fn keep_here(&self, kept: bool) {
+        let courier = self.continuations();
+        courier.continuations().state().kept = kept.then_some(self.chat.id);
+    }
+
+    /// A window has a follow-up the person wrote, or has none any more.
+    fn window_holds(&self, held: bool) {
         process_request(
             &self.host,
             WINDOW,
@@ -505,6 +516,7 @@ impl Limited {
 
     /// Ends the hold where the window's own request would wait for admission.
     fn release_while_nothing_is_admitted(&self) -> mailbox::Handle {
+        self.keep_here(false);
         self.host
             .held_followups()
             .set_held(self.chat.id, WINDOW, false);
@@ -1815,8 +1827,8 @@ fn a_message_kept_at_the_limit_is_not_overtaken_by_the_old_task() {
     chat.hold(true);
     chat.run_out();
     chat.scan();
-    chat.hold(true);
-    chat.continuations().yielded_long_ago(chat.chat.id);
+    chat.window_holds(true);
+    chat.keep_here(false);
     chat.assert_stays(1);
     chat.hold(false);
     chat.assert_stays(1);
@@ -1830,15 +1842,49 @@ fn a_message_lined_up_before_the_limit_follows_the_old_task() {
         return;
     }
     let chat = Limited::new();
-    chat.hold(true);
+    chat.window_holds(true);
     chat.run_out();
-    chat.scan();
-    assert!(!chat.continuations().continuations().moving());
-    chat.continuations().yielded_long_ago(chat.chat.id);
     chat.assert_moved();
     eventually("the conversation being asked to go on", || {
         chat.prompts().len() == 2
     });
+}
+
+/// A window sends what it holds at a model's limit, which another model can
+/// take, and so goes first there. At the account's it waits itself.
+#[test]
+fn a_window_goes_first_only_where_it_would_send() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_window_goes_first_only_where_it_would_send",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::new();
+    let id = chat.chat.id;
+    chat.window_holds(true);
+    let courier = chat.continuations();
+    let handle = chat.handle(id);
+    let ready = |summary: Option<&str>| {
+        let limit = summary.map(|summary| UsageLimit {
+            summary: summary.into(),
+            reset: None,
+            resets_at: None,
+        });
+        let now = now();
+        courier
+            .continuations()
+            .ready(&courier, &chat.host, id, &handle, now, limit.as_ref(), now)
+    };
+    eventually("the conversation being idle", || {
+        ready(Some("Claude weekly limit reached")).is_ok()
+    });
+    assert!(matches!(
+        ready(Some("Claude Opus limit reached")),
+        Err(Some(_))
+    ));
+    assert!(matches!(ready(None), Err(Some(_))));
 }
 
 /// The courier reads the limits before it looks at the turns they stopped. A
