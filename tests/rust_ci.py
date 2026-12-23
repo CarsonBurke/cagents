@@ -122,7 +122,7 @@ class Planning(unittest.TestCase):
             self.assertEqual(shown.getvalue(), "")
 
     def test_any_other_event_is_refused(self):
-        for event in ("push", "pull_request_target"):
+        for event in ("pull_request_target"):
             with self.subTest(event=event), self.assertRaises(ci.Refused):
                 self.needed(event)
 
@@ -130,6 +130,9 @@ class Planning(unittest.TestCase):
 class Requests(unittest.TestCase):
     """`request`, against a GitHub that has RUNS of any workflow and one open pull request."""
     OLD = "b" * 40
+
+    def test_a_push_compiles_what_the_requested_lanes_take_from_outside(self):
+        self.assertEqual({lane for lane in ci.LANES if ci.needed(ROOT, lane, "push", "", "", {})}, set(ci.REQUESTED_LANES))
 
     def setUp(self):
         self.runs, self.draft, self.repository = [], True, "CarsonBurke/cagents"
@@ -792,6 +795,10 @@ def steps():
     return dict(re.findall(r"^      - name: (.+)\n((?:(?!      - name: ).*\n)*)", WORKFLOW, re.MULTILINE))
 
 
+def condition(name):
+    return re.search(r"^        if: (.+)$", steps()[name], re.MULTILINE)[1]
+
+
 def step_script(name):
     """What GitHub runs for a step, with its lane expanded."""
     lines = steps()[name].split("        run: |\n")[1].splitlines()
@@ -801,13 +808,17 @@ def step_script(name):
 class Workflow(unittest.TestCase):
     def test_it_runs_for_pull_requests_and_dispatches_with_nothing_to_steal(self):
         triggers = WORKFLOW[WORKFLOW.index("\non:"):WORKFLOW.index("\npermissions:")]
-        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["pull_request", "workflow_dispatch"])
+        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["pull_request", "push", "workflow_dispatch"])
         # Only by paths, which tests/lane_reads.py holds to the lanes: a filter on
         # branches or activity would leave some heads without a run, which land-pr refuses.
-        self.assertRegex(triggers, r'(?m)^  pull_request:\n(?: +#.*\n)*    paths:\n(?:      (?:#.*|- ".*")\n)+(?:  #.*\n)*  workflow_dispatch:\n')
+        self.assertRegex(triggers, r'(?m)^  pull_request:\n(?: +#.*\n)*    paths:\n(?:      (?:#.*|- ".*")\n)+(?:  #.*\n)*  push:\n    branches: \[main\]\n')
         self.assertEqual(re.findall(r"permissions:\n((?:  +.+\n)+)", WORKFLOW), ["  contents: read\n"])
         self.assertNotIn("secrets.", WORKFLOW)
-        self.assertNotIn("actions/cache", WORKFLOW)
+        # Every lane may read what main compiled, and only a push to main writes it.
+        self.assertEqual(re.findall(r"uses: actions/cache(\S*)@", WORKFLOW), ["/restore", "/save"])
+        self.assertTrue(condition("Save the compiled dependencies").endswith(
+            " && github.event_name == 'push' && github.ref == 'refs/heads/main'"))
+        self.assertEqual(len(set(re.findall(r"rust-dependencies-v1-\S+ \S+ \S+ \S+", WORKFLOW))), 1)
         checkouts = WORKFLOW.count("uses: actions/checkout@")
         self.assertEqual(WORKFLOW.count("persist-credentials: false"), checkouts)
         for action in re.findall(r"uses: (\S+)", WORKFLOW):
@@ -828,7 +839,8 @@ class Workflow(unittest.TestCase):
                       "        # A dispatch has", WORKFLOW)
         dispatched = WORKFLOW[WORKFLOW.index("        exclude:\n"):WORKFLOW.index("    steps:\n")]
         for lane in ci.PULL_REQUEST_LANES:
-            self.assertIn(f"          - lane: ${{{{ inputs.lanes && !contains(inputs.lanes, '{lane}') && '{lane}' || 'none' }}}}\n",
+            self.assertIn(f"          - lane: ${{{{ (github.event_name == 'push' || inputs.lanes && !contains(inputs.lanes, '{lane}'))"
+                          f" && '{lane}' || 'none' }}}}\n",
                           dispatched)
         # The first of these whose lanes are all named holds, so more lanes come before fewer.
         choices = [(set(re.findall(r"contains\(inputs\.lanes, '(\w+)'\)", names)), {entry["lane"] for entry in json.loads(jobs)})
@@ -867,8 +879,8 @@ class Workflow(unittest.TestCase):
         self.assertLess(names.index(hide), names.index("Build and lint"))
 
     def test_a_failed_step_fails_its_lane(self):
-        for step, command in (("Build and lint", "build"), ("Test", "test")):
-            self.assertEqual(steps()[step], "        if: steps.plan.outputs.needed == 'true'\n"
+        for step, command, unless in (("Build and lint", "build", ""), ("Test", "test", " && github.event_name != 'push'")):
+            self.assertEqual(steps()[step], f"        if: steps.plan.outputs.needed == 'true'{unless}\n"
                              f"        run: python3 -I -B scripts/rust-ci {command} ${{{{ matrix.lane }}}}\n\n")
         # Only the upload of the logs may fail without failing the lane.
         self.assertEqual(WORKFLOW.count("continue-on-error"), 1)
@@ -884,7 +896,12 @@ class Workflow(unittest.TestCase):
         self.assertEqual(conditions.pop("Decide whether the lane has to run"), [])
         self.assertIn("        id: plan\n", steps()["Decide whether the lane has to run"])
         for name in ("Record the verdict", "Keep the verdict and logs"):
-            self.assertEqual(conditions.pop(name), [f"always() && {needed}"])
+            self.assertEqual(conditions.pop(name), [f"always() && {needed} && github.event_name != 'push'"])
+        # A push compiles the dependencies and nothing more; the rest only make a lane faster.
+        self.assertEqual(conditions.pop("Test"), [f"{needed} && github.event_name != 'push'"])
+        for name in ("Give the vendored sources one date", "Fetch the compiled dependencies",
+                     "Keep only what came from outside the workspace", "Save the compiled dependencies"):
+            self.assertTrue(conditions.pop(name)[0].startswith(needed))
         self.assertEqual(conditions.pop("Install the fonts the UI's tests lay text out in"),
                          [f"{needed} && matrix.lane == 'ui'"])
         for name in ("Install the pinned Zig", "Download Ghostty's release"):

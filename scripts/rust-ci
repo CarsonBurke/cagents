@@ -3,11 +3,13 @@
 
   scripts/rust-ci plan LANE --event pull_request
   scripts/rust-ci plan LANE --event workflow_dispatch --lanes LANE,... --sha SHA
+  scripts/rust-ci plan LANE --event push
         print `true` when LANE has to run, else `false`. A pull request needs
         the lanes its merge result changes something in, judged as
         scripts/land-pr judges them, of those every pull request runs; one that
         changes how the lanes run needs all of those. A dispatch needs the lanes
-        it names, and is refused unless it runs on a branch at exactly SHA
+        it names, and is refused unless it runs on a branch at exactly SHA. A
+        push compiles what `ui` and `host` take from outside the workspace
   scripts/rust-ci request NUMBER|BRANCH [--lanes LANE,...]
         start that dispatch, for the `ui` and `host` lanes unless --lanes says
         otherwise, and print the run's address. It tests the head the pull request or
@@ -181,6 +183,8 @@ def needed(root, lane, event, names, sha, environment):
         return lane in changed_lanes(root)
     if event == "workflow_dispatch":
         return lane in dispatched_lanes(names, sha, environment)
+    if event == "push":
+        return lane in REQUESTED_LANES  # Whose dependencies the push compiles.
     raise Refused(f"no plan for the event {event!r}")
 
 

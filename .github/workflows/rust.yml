@@ -54,6 +54,14 @@ on:
       # No other workflow starts for these, and scripts/land-pr waits for a
       # pull request's first check.
       - "docs/*/**.md"
+  # What main's lanes take from outside the workspace is compiled once here, for
+  # every `ui` and `host` lane after it to start from.
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "vendor/**"
   # `scripts/rust-ci request` asks for lanes at a branch's exact head: a pull
   # request's, or the union a merge train pushed to a merge-train/ branch. Only
   # someone who can write to the repository can.
@@ -83,7 +91,8 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 # Every job checks out the event's own commit: for a pull request, its merge
-# result. Nothing here has a secret, or writes a cache. Each lane is one job
+# result. Nothing here has a secret. Only a push to main writes a cache, and GitHub
+# lets no other branch's run write one that main or another branch would read. Each lane is one job
 # that decides for itself whether it has to run, since a job to plan them and
 # another to sum them up would each wait for a runner of their own.
 jobs:
@@ -97,10 +106,11 @@ jobs:
         lane: [cli, editor]
         # A dispatch has a job for each lane it names and for no other.
         exclude:
-          - lane: ${{ inputs.lanes && !contains(inputs.lanes, 'cli') && 'cli' || 'none' }}
-          - lane: ${{ inputs.lanes && !contains(inputs.lanes, 'editor') && 'editor' || 'none' }}
+          - lane: ${{ (github.event_name == 'push' || inputs.lanes && !contains(inputs.lanes, 'cli')) && 'cli' || 'none' }}
+          - lane: ${{ (github.event_name == 'push' || inputs.lanes && !contains(inputs.lanes, 'editor')) && 'editor' || 'none' }}
         include: >-
           ${{ fromJSON(
+          github.event_name == 'push' && '[{"lane":"ui"},{"lane":"host"}]' ||
           contains(inputs.lanes, 'ui') && contains(inputs.lanes, 'host') && '[{"lane":"ui"},{"lane":"host"}]' ||
           contains(inputs.lanes, 'ui') && '[{"lane":"ui"}]' ||
           contains(inputs.lanes, 'host') && '[{"lane":"host"}]' || '[]') }}
@@ -247,23 +257,50 @@ jobs:
         if: steps.plan.outputs.needed == 'true'
         run: python3 -I -B scripts/rust-ci hide-scripts ${{ matrix.lane }}
 
+      # Cargo compares a vendored source's date with what was compiled from it, and
+      # a checkout is always newer. The key holds their contents, so whatever is
+      # fetched was compiled from these. A crate Cargo.lock changed since is
+      # compiled again, by its version.
+      - name: Give the vendored sources one date
+        if: steps.plan.outputs.needed == 'true' && (matrix.lane == 'ui' || matrix.lane == 'host')
+        run: git ls-files -z vendor | xargs -0 touch --no-dereference --date=2020-01-01
+
+      - name: Fetch the compiled dependencies
+        if: steps.plan.outputs.needed == 'true' && (matrix.lane == 'ui' || matrix.lane == 'host') && github.event_name != 'push'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: rust-dependencies-v1-${{ matrix.lane }}-${{ hashFiles('vendor/**', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: rust-dependencies-v1-${{ matrix.lane }}-${{ hashFiles('vendor/**', 'rust-toolchain.toml') }}-
+
       - name: Build and lint
         if: steps.plan.outputs.needed == 'true'
         run: python3 -I -B scripts/rust-ci build ${{ matrix.lane }}
 
+      - name: Keep only what came from outside the workspace
+        if: steps.plan.outputs.needed == 'true' && github.event_name == 'push'
+        run: cargo clean --offline --profile test --workspace
+
+      - name: Save the compiled dependencies
+        if: steps.plan.outputs.needed == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: rust-dependencies-v1-${{ matrix.lane }}-${{ hashFiles('vendor/**', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+
       - name: Test
-        if: steps.plan.outputs.needed == 'true'
+        if: steps.plan.outputs.needed == 'true' && github.event_name != 'push'
         run: python3 -I -B scripts/rust-ci test ${{ matrix.lane }}
 
       - name: Record the verdict
-        if: always() && steps.plan.outputs.needed == 'true'
+        if: always() && steps.plan.outputs.needed == 'true' && github.event_name != 'push'
         env:
           JOB_STATUS: ${{ job.status }}
         run: python3 -I -B scripts/rust-ci verdict ${{ matrix.lane }}
 
       # Losing the logs is not a reason to fail a lane that passed.
       - name: Keep the verdict and logs
-        if: always() && steps.plan.outputs.needed == 'true'
+        if: always() && steps.plan.outputs.needed == 'true' && github.event_name != 'push'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

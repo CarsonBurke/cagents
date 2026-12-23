@@ -1,0 +1,33 @@
+name: Rust dependencies
+
+# Each push that changes what main compiles from outside the workspace leaves a
+# new copy of it for the `ui` and `host` lanes (see rust.yml). GitHub drops the
+# copies read longest ago once the repository's caches reach their limit, so those
+# that a newer one replaced would push out what releases need. This drops them.
+on:
+  workflow_run:
+    workflows: [Rust]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  tidy:
+    name: Drop replaced copies
+    # A fork's branch may be called main too.
+    if: github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Keep the newest copy of each lane's
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for lane in ui host; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=rust-dependencies-v1-$lane-&ref=refs/heads/main&sort=created_at&direction=desc&per_page=100" \
+              --jq '.actions_caches[1:][].id' > replaced
+            while read -r id; do gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"; done < replaced
+          done
