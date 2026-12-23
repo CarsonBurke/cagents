@@ -35,10 +35,10 @@ const INK: (u8, u8, u8) = (0x24, 0x26, 0x2D);
 /// Added, passed, finished well.
 const SUCCESS: (u8, u8, u8) = (0x11, 0x6B, 0x30);
 /// Removed, failed, about to be lost.
-const DESTRUCTIVE: (u8, u8, u8) = (0xB9, 0x1C, 0x27);
+const DESTRUCTIVE: (u8, u8, u8) = (0xB5, 0x1B, 0x26);
 /// Waiting for a person. A mark's strength: text takes it through
 /// [`tone_text_color`](crate::design::tone_text_color).
-pub(crate) const ATTENTION: (u8, u8, u8) = (0x9A, 0x67, 0x00);
+pub(crate) const ATTENTION: (u8, u8, u8) = (0x94, 0x63, 0x00);
 /// Merged.
 pub(crate) const MERGED: (u8, u8, u8) = (0x6F, 0x42, 0xC1);
 
@@ -63,6 +63,10 @@ pub(crate) struct Strengths {
     pub(crate) control_edge: Option<f32>,
     /// The tone under a changed line.
     pub(crate) diff_row: f32,
+    /// How far toward the ink the deepest plain ground lies that toned text
+    /// must read on, such as a quote or a hovered row. `None` asks no more
+    /// than the surface and a card.
+    pub(crate) toned_text_ground: Option<f32>,
 }
 
 /// Every theme but the light one.
@@ -74,6 +78,7 @@ const STOCK: Strengths = Strengths {
     gutter: 0.48,
     control_edge: None,
     diff_row: 0.22,
+    toned_text_ground: None,
 };
 
 const LIGHT: Strengths = Strengths {
@@ -84,6 +89,7 @@ const LIGHT: Strengths = Strengths {
     gutter: 0.74,
     control_edge: Some(0.56),
     diff_row: 0.15,
+    toned_text_ground: Some(0.06),
 };
 
 /// The strengths `theme`'s roles are drawn at.

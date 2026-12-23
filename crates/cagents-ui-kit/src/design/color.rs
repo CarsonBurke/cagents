@@ -845,8 +845,14 @@ pub fn tone_text_color(theme: &Theme, tone: Color) -> Color {
 /// pill's fill.
 pub fn tone_text_color_on_wash(theme: &Theme, tone: Color, wash: f32) -> Color {
     let container = theme.current_container();
-    let grounds = [container.base.into(), container.component.base.into()]
-        .map(|surface: Color| luminance(mix(surface, tone, wash)));
+    let ink: Color = container.on.into();
+    let base: Color = container.base.into();
+    let deepest = strengths(theme)
+        .toned_text_ground
+        .map_or(container.component.base.into(), |share| {
+            mix(base, ink, share)
+        });
+    let grounds = [base, deepest].map(|surface| luminance(mix(surface, tone, wash)));
     let legible = |color: Color| {
         let color = luminance(color);
         grounds
@@ -856,7 +862,6 @@ pub fn tone_text_color_on_wash(theme: &Theme, tone: Color, wash: f32) -> Color {
     if legible(tone) {
         return tone;
     }
-    let ink: Color = container.on.into();
     // Contrast grows with the share of ink, so halving the interval ten
     // times finds the least share that reads to within 1/1024.
     let (mut short, mut enough) = (0.0, 1.0);
