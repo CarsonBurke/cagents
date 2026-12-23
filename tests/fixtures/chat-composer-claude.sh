@@ -35,16 +35,14 @@ if [ "${1:-}" = auth ] && [ "${2:-}" = login ]; then
         exit 1
     fi
     rm -f "$refused_login"
+    # A sign-in signs in whoever this names, where a scene shows one.
+    if [ -f "$config/fixture-auth-after-login.json" ]; then
+        mv -- "$config/fixture-auth-after-login.json" "$config/fixture-auth-status.json"
+    fi
     printf '%s\n' 'Login successful.'
     exit 0
 fi
 if [ "${1:-}" = auth ]; then
-    # A sign-in signs in whoever this names, where a scene shows one.
-    if [ "${2:-}" = login ] && [ -f "$config/fixture-auth-after-login.json" ]; then
-        mv -- "$config/fixture-auth-after-login.json" "$config/fixture-auth-status.json"
-        echo 'Login successful.'
-        exit 0
-    fi
     if [ -f "$config/fixture-auth-status.json" ]; then
         cat "$config/fixture-auth-status.json"
     else
