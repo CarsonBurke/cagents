@@ -254,7 +254,11 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             // glyph's dimming here rather than from the button's style.
             Glyph::Activity(tone) => super::activity_spinner(
                 f32::from(scale.glyph()),
-                if enabled { tone } else { disabled_icon_color },
+                if enabled {
+                    tone
+                } else {
+                    design::disabled_icon_color
+                },
             ),
         };
         let name = name.unwrap_or_else(|| Cow::Owned(label.title().to_owned()));
@@ -376,7 +380,7 @@ fn styled_control(selected: bool, tone: Option<Tone>, outlined: bool) -> cosmic:
         // Selected while disabled is only a toggle that is on: its state
         // stays in sight at a hover's strength, below an enabled selection.
         disabled: Box::new(move |theme| widget::button::Style {
-            icon_color: Some(disabled_icon_color(theme)),
+            icon_color: Some(design::disabled_icon_color(theme)),
             background: selected.then(|| iced::Background::Color(hover_fill(theme))),
             ..appearance(false, theme)
         }),
@@ -431,7 +435,7 @@ pub fn soft_control_style(selected: bool, tone: Option<Tone>) -> cosmic::theme::
             appearance(focused, theme, design::soft_lift(theme))
         }),
         disabled: Box::new(move |theme| widget::button::Style {
-            icon_color: Some(disabled_icon_color(theme)),
+            icon_color: Some(design::disabled_icon_color(theme)),
             ..appearance(false, theme, design::soft_lift(theme))
         }),
         hovered: Box::new(move |focused, theme| {
@@ -594,13 +598,6 @@ pub fn focus_ring(
         },
         ..style
     }
-}
-
-/// Symbolic SVG recoloring ignores alpha, so a disabled glyph is mixed toward
-/// its surface instead of relying on `on_disabled` transparency.
-fn disabled_icon_color(theme: &cosmic::Theme) -> iced::Color {
-    let component = &theme.current_container().component;
-    design::mix(component.base.into(), component.on.into(), 0.38)
 }
 
 /// The height of the count [`counted`] pins to a control.

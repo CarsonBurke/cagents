@@ -100,7 +100,7 @@ test("Dark and Light terminals take the pane's colours as the app derives them",
   }
   const [dark, light] = themes();
   assert.equal(dark.colours["term-bg"], dark.colours.bg);
-  assert.equal(light.colours["term-red"], "#a31822");
+  assert.equal(light.colours["term-red"], "#cf222e");
 });
 
 test("the hero draws only what the app does", () => {

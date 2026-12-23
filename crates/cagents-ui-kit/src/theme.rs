@@ -32,7 +32,7 @@ pub fn resolve_theme(theme: AppTheme, system: &cosmic::Theme) -> cosmic::Theme {
                 with_default_accent(ThemeBuilder::dark()),
             ))),
             AppTheme::Light => cosmic::Theme::custom(std::sync::Arc::new(shell_palette(
-                with_default_accent(ThemeBuilder::light()),
+                with_default_accent(crate::design::light::on_own_surfaces(ThemeBuilder::light())),
             ))),
             named => unreachable!("{named:?} is built from a terminal palette"),
         };
@@ -113,27 +113,43 @@ fn with_default_accent(
     builder.build()
 }
 
-/// A desktop theme in the default accent where nobody chose one, and as it
-/// came where someone did.
-fn default_accent_unless_chosen(
+/// A desktop theme with what the application gives it where nobody chose:
+/// the default accent, and the light theme's surfaces and tones. What someone
+/// did choose stays as it came.
+fn defaults_unless_chosen(
     theme: cosmic::cosmic_theme::Theme,
     desktop: impl FnOnce(bool) -> Option<cosmic::cosmic_theme::ThemeBuilder>,
 ) -> cosmic::cosmic_theme::Theme {
-    use cosmic::cosmic_theme::CosmicPalette;
-    let accent = theme.accent.base;
-    let own = theme.palette.accent_blue;
-    let apart = (accent.red - own.red)
-        .abs()
-        .max((accent.green - own.green).abs())
-        .max((accent.blue - own.blue).abs());
-    // Half a step of an 8-bit channel, which a theme read from its RON
+    use cosmic::cosmic_theme::{CosmicPalette, palette::Srgba};
+    // Within half a step of an 8-bit channel, which a theme read from its RON
     // settings may be rounded by.
-    if apart > 0.5 / 255.0 {
+    let same = |a: Srgba, b: Srgba| {
+        (a.red - b.red)
+            .abs()
+            .max((a.green - b.green).abs())
+            .max((a.blue - b.blue).abs())
+            <= 0.5 / 255.0
+    };
+    let stock_accent = same(theme.accent.base, theme.palette.accent_blue);
+    let stock_light = !theme.is_dark
+        && !crate::design::light::is_own(&theme)
+        && same(theme.background(false).base, theme.palette.gray_1);
+    if !stock_accent && !stock_light {
         return theme;
     }
     let mut builder = desktop(theme.is_dark).unwrap_or_default();
-    if builder.accent.is_some() {
+    let own_accent = stock_accent && builder.accent.is_none();
+    let own_surfaces = stock_light
+        && builder.bg_color.is_none()
+        && builder.primary_container_bg.is_none()
+        && builder.secondary_container_bg.is_none();
+    if !own_accent && !own_surfaces {
         return theme;
+    }
+    // A theme can carry an accent its builder doesn't name, as one rebuilt
+    // for the desktop portal's accent does.
+    if !own_accent {
+        builder.accent = Some(theme.accent.base.color);
     }
     let inner = theme.palette.clone();
     builder.palette = match (theme.is_dark, theme.is_high_contrast) {
@@ -142,6 +158,9 @@ fn default_accent_unless_chosen(
         (false, false) => CosmicPalette::Light(inner),
         (false, true) => CosmicPalette::HighContrastLight(inner),
     };
+    if own_surfaces {
+        builder = crate::design::light::on_own_surfaces(builder);
+    }
     with_default_accent(builder)
 }
 
@@ -173,9 +192,8 @@ const ATTENTION_ON_LIGHT: (u8, u8, u8) = (0x8E, 0x5F, 0x00);
 
 /// Every theme the shell applies: COSMIC's, as the shell adjusts it.
 pub fn shell_palette(theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_theme::Theme {
-    component_states_toward_ink(warning_in_yellow(default_accent_unless_chosen(
-        theme,
-        desktop_theme_builder,
+    component_states_toward_ink(components_raised(warning_in_yellow(
+        defaults_unless_chosen(theme, desktop_theme_builder),
     )))
 }
 
@@ -293,6 +311,73 @@ fn lift_ink_for_rows(
     Some(Srgba::new(lifted.r, lifted.g, lifted.b, current.alpha))
 }
 
+/// The light theme's cards and rows, raised off their surface as a code block
+/// is. COSMIC sets a component eight steps off a light surface, which on white
+/// is a gray slab.
+fn components_raised(theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_theme::Theme {
+    if !crate::design::light::is_own(&theme) {
+        return theme;
+    }
+    with_containers(theme, |_, container| {
+        let ink = container.on.into();
+        let surface = container.base.into();
+        let component = &mut container.component;
+        let alpha = component.base.alpha;
+        let step = |from, share| {
+            let color = crate::design::mix(from, ink, share);
+            cosmic::cosmic_theme::palette::Srgba::new(color.r, color.g, color.b, alpha)
+        };
+        component.base = step(surface, crate::design::RAISED);
+        component.hover = step(component.base.into(), COMPONENT_HOVER_SHARE);
+        component.pressed = step(component.base.into(), COMPONENT_PRESSED_SHARE);
+        true
+    })
+}
+
+/// A theme's containers, by the names it is saved with.
+const CONTAINERS: [&str; 6] = [
+    "background",
+    "primary",
+    "secondary",
+    "transparent_background",
+    "transparent_primary",
+    "transparent_secondary",
+];
+
+/// `theme` with `change` made to its containers, which COSMIC lets no
+/// one else write; `change` says whether it changed one.
+fn with_containers(
+    theme: cosmic::cosmic_theme::Theme,
+    mut change: impl FnMut(&str, &mut cosmic::cosmic_theme::Container) -> bool,
+) -> cosmic::cosmic_theme::Theme {
+    let mut serialized = match serde_json::to_value(&theme) {
+        Ok(serialized) => serialized,
+        Err(_) => return theme,
+    };
+    let mut changed = false;
+    for key in CONTAINERS {
+        let Ok(mut container) = serde_json::from_value(serialized[key].clone()) else {
+            continue;
+        };
+        if change(key, &mut container)
+            && let Ok(value) = serde_json::to_value(&container)
+        {
+            serialized[key] = value;
+            changed = true;
+        }
+    }
+    if !changed {
+        return theme;
+    }
+    match cosmic::cosmic_theme::Theme::deserialize(&serialized) {
+        Ok(changed) => changed,
+        Err(error) => {
+            debug_assert!(false, "a COSMIC theme reads back: {error}");
+            theme
+        }
+    }
+}
+
 fn component_states_toward_ink(theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_theme::Theme {
     component_states_toward_ink_with_ink(theme, None)
 }
@@ -301,7 +386,7 @@ fn component_states_toward_ink_with_ink(
     theme: cosmic::cosmic_theme::Theme,
     preferred_ink: Option<cosmic::cosmic_theme::palette::Srgba>,
 ) -> cosmic::cosmic_theme::Theme {
-    use cosmic::cosmic_theme::{Container, palette::Srgba};
+    use cosmic::cosmic_theme::palette::Srgba;
     use cosmic::iced::Color;
     fn lean(from: Srgba, to: Srgba, ink: Srgba) -> f32 {
         let step = [
@@ -337,22 +422,7 @@ fn component_states_toward_ink_with_ink(
     let window_bg: Color = theme.background(false).base.into();
     let accent: Color = theme.accent.base.into();
     let is_dark = theme.is_dark;
-    let mut serialized = match serde_json::to_value(&theme) {
-        Ok(serialized) => serialized,
-        Err(_) => return theme,
-    };
-    let mut changed = false;
-    for key in [
-        "background",
-        "primary",
-        "secondary",
-        "transparent_background",
-        "transparent_primary",
-        "transparent_secondary",
-    ] {
-        let Ok(mut container) = serde_json::from_value::<Container>(serialized[key].clone()) else {
-            continue;
-        };
+    with_containers(theme, |key, container| {
         let mut container_changed = false;
         let (base, ink) = (container.component.base, container.component.on);
         let lean = lean(base, container.component.hover, ink);
@@ -400,21 +470,8 @@ fn component_states_toward_ink_with_ink(
             container.on = lifted;
             container_changed = true;
         }
-        if container_changed && let Ok(value) = serde_json::to_value(&container) {
-            serialized[key] = value;
-            changed = true;
-        }
-    }
-    if !changed {
-        return theme;
-    }
-    match cosmic::cosmic_theme::Theme::deserialize(&serialized) {
-        Ok(repaired) => repaired,
-        Err(error) => {
-            debug_assert!(false, "a COSMIC theme reads back: {error}");
-            theme
-        }
-    }
+        container_changed
+    })
 }
 
 /// Tracks whether a desktop shell theme change has landed that open document
@@ -600,8 +657,17 @@ mod tests {
                 );
             }
             if !cosmic.is_dark {
+                // A list's current row is the darkest a mark is set on.
+                let current = |surface| {
+                    crate::design::mix(
+                        surface,
+                        cosmic.accent.base.into(),
+                        crate::design::CURRENT_ROW_ACCENT,
+                    )
+                };
                 let least = selected_grounds(cosmic)
                     .into_iter()
+                    .map(current)
                     .map(|surface| contrast(mark, surface))
                     .fold(f32::INFINITY, f32::min);
                 assert!(
@@ -665,7 +731,7 @@ mod tests {
         use cosmic::cosmic_theme::{ThemeBuilder, palette::Srgb};
         let dark = ThemeBuilder::dark();
         let blue = dark.palette.as_ref().accent_blue;
-        let default = default_accent_unless_chosen(dark.clone().build(), |_| None);
+        let default = defaults_unless_chosen(dark.clone().build(), |_| None);
         assert_eq!(
             default.accent.base,
             with_default_accent(ThemeBuilder::dark()).accent.base,
@@ -674,18 +740,18 @@ mod tests {
         assert_ne!(default.accent.base, blue);
         let mut desktop = ThemeBuilder::dark();
         desktop.active_hint = 7;
-        let kept = default_accent_unless_chosen(desktop.clone().build(), |_| Some(desktop.clone()));
+        let kept = defaults_unless_chosen(desktop.clone().build(), |_| Some(desktop.clone()));
         assert_eq!(kept.active_hint, 7);
         assert_eq!(kept.accent.base, default.accent.base);
         let contrasted =
-            default_accent_unless_chosen(ThemeBuilder::dark_high_contrast().build(), |_| None);
+            defaults_unless_chosen(ThemeBuilder::dark_high_contrast().build(), |_| None);
         assert!(contrasted.is_high_contrast);
         assert_eq!(contrasted.accent.base, default.accent.base);
         let mut picked = ThemeBuilder::dark();
         picked.accent = Some(Srgb::new(blue.red, blue.green, blue.blue));
         let picked_theme = picked.clone().build();
         assert_eq!(
-            default_accent_unless_chosen(picked_theme, |_| Some(picked.clone()))
+            defaults_unless_chosen(picked_theme, |_| Some(picked.clone()))
                 .accent
                 .base,
             blue
@@ -694,7 +760,7 @@ mod tests {
         let chosen = ThemeBuilder::dark().accent(purple).build();
         let expected = chosen.accent.base;
         let read = std::cell::Cell::new(false);
-        let kept = default_accent_unless_chosen(chosen, |_| {
+        let kept = defaults_unless_chosen(chosen, |_| {
             read.set(true);
             None
         });

@@ -94,6 +94,13 @@ impl Look {
         }
     }
 
+    /// The line around an empty tile, where the theme draws one.
+    fn edge(self, theme: &Theme) -> Option<Color> {
+        (self.state == CheckState::Unchecked && self.access != Access::Disabled)
+            .then(|| design::tile_edge(theme))
+            .flatten()
+    }
+
     fn mark_color(self, theme: &Theme) -> Color {
         if self.access == Access::Disabled {
             design::disabled_color(theme)
@@ -266,13 +273,21 @@ pub fn draw(
     viewport: &Rectangle,
 ) {
     let tile = place.square(0.0);
+    let line = (design::BORDER_WIDTH * place.scale()).round().max(1.0);
     renderer.fill_quad(
         renderer::Quad {
             bounds: tile,
-            border: Border {
-                radius: place.radius(0.0).into(),
-                ..Border::default()
-            },
+            border: look.edge(theme).map_or_else(
+                || Border {
+                    radius: place.radius(0.0).into(),
+                    ..Border::default()
+                },
+                |color| Border {
+                    color,
+                    width: whole(line, place.scale()),
+                    radius: place.radius(0.0).into(),
+                },
+            ),
             shadow: Shadow::default(),
             snap: true,
         },
@@ -282,14 +297,13 @@ pub fn draw(
         // The ring stands off the tile. Against a checked one it would
         // otherwise pass for a larger tile, being the same accent.
         let scale = place.scale();
-        let width = (design::BORDER_WIDTH * scale).round().max(1.0);
-        let reach = (FOCUS_RING_REACH * scale).floor().max(width + 1.0);
+        let reach = (FOCUS_RING_REACH * scale).floor().max(line + 1.0);
         renderer.fill_quad(
             renderer::Quad {
                 bounds: place.square(reach),
                 border: Border {
                     color: design::accent_color(theme),
-                    width: whole(width, scale),
+                    width: whole(line, scale),
                     radius: place.radius(reach).into(),
                 },
                 shadow: Shadow::default(),
