@@ -1344,6 +1344,78 @@ impl UsageSnapshot {
         })
     }
 
+    /// The window every summary of an account leads with as of `now` - the
+    /// chat footer's ring, the status bar's chip, each row of the account
+    /// pickers, the phone's - so that one account never shows two figures at
+    /// once: the account-wide window with the least left.
+    ///
+    /// Providers can omit the binding mark even at 99% of a week used. One
+    /// model's own allowance leads only where the account has nothing else,
+    /// as Antigravity's pools are, since running out of it leaves every other
+    /// model working. A window whose reset time has passed since its figure
+    /// was read has been refilled, so its old figure does not lead; with
+    /// every window refilled, none does.
+    pub fn lead_window(&self, now: u64) -> Option<&UsageWindow> {
+        tightest(
+            self.leading_windows()
+                .filter(|window| !self.window_has_reset(window, now)),
+        )
+    }
+
+    /// The windows that can lead a summary: the account-wide ones, or, for an
+    /// account with nothing else, its models' own allowances.
+    fn leading_windows(&self) -> impl Iterator<Item = &UsageWindow> {
+        let account_wide = self
+            .windows
+            .iter()
+            .any(|window| window.kind != WindowKind::Scoped);
+        self.windows
+            .iter()
+            .filter(move |window| !account_wide || window.kind != WindowKind::Scoped)
+    }
+
+    /// Whether every window that could lead a summary has reset since it was
+    /// read, as of `now`: refilled, though only the next check can give the
+    /// figures. One model's allowance still running does not hold the account.
+    pub fn refilled(&self, now: u64) -> bool {
+        let mut leading = self.leading_windows().peekable();
+        leading.peek().is_some() && leading.all(|window| self.window_has_reset(window, now))
+    }
+
+    /// Once an account window refills, the remaining figures determine urgency.
+    /// Keep an explicit denial unless an exhausted account-wide window refilled.
+    pub fn summary_status(&self, now: u64) -> UsageStatus {
+        if matches!(
+            self.status,
+            UsageStatus::NeedsLogin | UsageStatus::Unavailable
+        ) {
+            return self.status;
+        }
+        if self.ordinary_usage_allowed == Some(false) {
+            return if self.account_limit_has_reset(now) {
+                UsageStatus::Ok
+            } else {
+                UsageStatus::Limited
+            };
+        }
+        if self
+            .leading_windows()
+            .any(|window| self.window_has_reset(window, now))
+        {
+            UsageStatus::Ok
+        } else {
+            self.status
+        }
+    }
+
+    /// Whether, as of `now`, the account is limited in a way that `shown`,
+    /// the window a summary shows, doesn't say: the provider allows no
+    /// ordinary use whatever the figures are, or there is no figure.
+    pub fn limited_beyond(&self, shown: Option<&UsageWindow>, now: u64) -> bool {
+        self.summary_status(now) == UsageStatus::Limited
+            && (self.ordinary_usage_allowed == Some(false) || shown.is_none())
+    }
+
     /// The window that decides when this account next runs out.
     ///
     /// The provider's own choice where it made one - Claude marks the limit

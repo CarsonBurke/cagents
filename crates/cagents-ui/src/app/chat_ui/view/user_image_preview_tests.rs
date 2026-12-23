@@ -22,6 +22,7 @@ fn image(id: &str, number: u64) -> chat::Item {
                 sha256: "a".repeat(64),
                 extension: "png".into(),
             }),
+            steered: false,
         },
         started_at: None,
         at: None,
@@ -207,6 +208,7 @@ fn unavailable_user_image_preserves_its_error_without_a_viewer_action() {
         path,
         description,
         reference,
+        ..
     } = &mut item.content
     else {
         unreachable!()
@@ -254,6 +256,7 @@ fn claude_document_placeholder_keeps_its_title_without_image_actions() {
             path: String::new(),
             description: "Claude document: release-notes.pdf".into(),
             reference: None,
+            steered: false,
         },
         started_at: None,
         at: None,
@@ -297,6 +300,7 @@ fn a_file_attached_by_its_path_shows_its_name_and_type() {
             path: "/home/reader/Downloads/Q3 budget.xlsx".into(),
             description: "Q3 budget.xlsx".into(),
             reference: None,
+            steered: false,
         },
         started_at: None,
         at: None,
@@ -352,6 +356,7 @@ fn consecutive_attached_files_group_into_one_wrapping_row_with_open_buttons() {
             path: format!("/home/reader/docs/{name}"),
             description: name.into(),
             reference: None,
+            steered: false,
         },
         started_at: None,
         at: None,
