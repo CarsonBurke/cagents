@@ -5,7 +5,9 @@ import { defineConfig } from "vite";
 import { INDEXNOW_KEY, INDEXNOW_KEY_FILE } from "./lib/indexnow.js";
 import { renderSitePage } from "./lib/page.js";
 import { pages, renderSitemap } from "./lib/pages.js";
+import { docsFor } from "./lib/docs.js";
 import { fetchLatestRelease } from "./lib/release.js";
+import { fetchReleasedGuides } from "./lib/released-guides.js";
 import { androidRelease, FEED_FILE, fetchReleases, loadCurated, releaseNotes, releasesFeed } from "./lib/releases.js";
 import { loadScreens } from "./lib/screens.js";
 
@@ -21,6 +23,11 @@ const templated = new Map(Object.values(pages).filter(({ template }) => template
 // links every download to its guide.
 let release;
 const latestRelease = () => (release ??= process.env.CAGENTS_SITE_OFFLINE ? Promise.resolve(null) : fetchLatestRelease());
+
+// That release's guides, read once; offline, or when they can't be read, the
+// docs pages don't say what is newer than the release.
+let guides;
+const releasedGuides = () => (guides ??= latestRelease().then((latest) => fetchReleasedGuides(latest)));
 
 // One read of GitHub's release list (skipped offline). It completes the
 // release notes, releases.json, which is read on every render so the dev
@@ -71,12 +78,13 @@ export default defineConfig({
           const page = pageNames[relative(fileURLToPath(root), filename)];
           const releases = page === "releases" ? await releaseNotesList() : undefined;
           const android = page === "mobile" ? await androidSource() : null;
-          return renderSitePage(html, { root, screens: loadScreens(root), release: await latestRelease(), releases, android, page });
+          return renderSitePage(html, { root, screens: loadScreens(root), release: await latestRelease(), releases, android, releasedGuides: await releasedGuides(), page });
         },
       },
-      generateBundle() {
+      async generateBundle() {
         this.emitFile({ type: "asset", fileName: "sitemap.xml", source: renderSitemap() });
         this.emitFile({ type: "asset", fileName: INDEXNOW_KEY_FILE, source: INDEXNOW_KEY });
+        this.emitFile({ type: "asset", fileName: "docs/anchors.json", source: JSON.stringify(docsFor(root, await releasedGuides()).moved) });
       },
     },
     {

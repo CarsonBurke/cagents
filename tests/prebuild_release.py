@@ -143,8 +143,9 @@ class Prebuild(unittest.TestCase):
     def compiled(self, sha):
         (self.sentinel / "state.json").write_text(json.dumps({"compiled": sha, "checked": sha}))
 
-    def verdict(self, sha, passed):
-        (self.sentinel / "verdicts" / f"{sha}.json").write_text(json.dumps({"sha": sha, "passed": passed}))
+    def verdict(self, sha, passed, hours=0):
+        (self.sentinel / "verdicts" / f"{sha}.json").write_text(
+            json.dumps({"sha": sha, "passed": passed, "finished": time.time() - hours * 3600}))
 
     def version(self, value):
         (self.repository / "Cargo.toml").write_text(f'[package]\nname = "cagents"\nversion = "{value}"\n')
@@ -393,6 +394,7 @@ class Prebuild(unittest.TestCase):
         unrelated = self.store.failures / "notes.log"
         unrelated.write_text("operator notes")
 
+        recorded = verdict.read_text()
         with patch.multiple(prebuild, FAILURE_LOG_BYTES=7, FAILURE_LOG_COUNT=2):
             self.assertEqual(self.run_once(), 0)
         self.assertEqual(self.builds(), [])
@@ -402,7 +404,7 @@ class Prebuild(unittest.TestCase):
         self.assertEqual(recent.read_bytes(), b"xxx")
         self.assertEqual(newest.read_bytes(), b"xxx")
         self.assertEqual(json.loads(failure_record.read_text()), {"attempts": 2, "log_tail": "details"})
-        self.assertEqual(json.loads(verdict.read_text()), {"sha": self.first, "passed": True})
+        self.assertEqual(verdict.read_text(), recorded)
         self.assertEqual(symlink.readlink(), outside)
         self.assertEqual(hardlink.stat().st_ino, outside.stat().st_ino)
         self.assertEqual(outside.read_text(), "outside log")
@@ -587,6 +589,118 @@ class Prebuild(unittest.TestCase):
         stamp = f"@{int(time.time() - hours * 3600)} +0000"
         with patch.dict(os.environ, GIT_COMMITTER_DATE=stamp, GIT_AUTHOR_DATE=stamp):
             return self.commit(message)
+
+    def health(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            prebuild.status(self.repository, self.store, self.sentinel, as_json=True)
+            prebuild.status(self.repository, self.store, self.sentinel, as_json=False)
+        report, _, text = output.getvalue().partition("\n}\n")
+        report = json.loads(report + "\n}")
+        self.assertEqual(text.startswith(f"problem  {report['problem']}\n"), report["problem"] is not None)
+        self.assertEqual(report["healthy"] is False, report["problem"] is not None)
+        return report["healthy"]
+
+    def problem(self):
+        self.assertIs(self.health(), False)
+        return prebuild.health(self.repository, self.store, self.sentinel)[1]
+
+    def test_three_commits_failing_since_the_newest_bundle_are_a_problem(self):
+        self.compiled(self.first)
+        self.assertEqual(self.run_once(), 0)
+        self.assertIs(self.health(), True)
+        # Failing before that bundle, or for their tests, doesn't count.
+        built = json.loads((self.store.bundle(self.first) / "bundle.json").read_text())["built_at"]
+        for digit, status, failed_at in (("a", "the build broke", built - 1), ("b", "tests failed", built + 1)):
+            (self.store.failures / f"{digit * 40}.json").write_text(
+                json.dumps({"sha": digit * 40, "status": status, "failed_at": failed_at, "log_tail": ""}))
+        (self.root / "fail").touch()
+        for index in range(3):
+            self.assertIs(self.health(), True)
+            sha = self.commit(f"failing {index}")
+            self.compiled(sha)
+            self.assertEqual(self.run_once(), 0)
+        problem = self.problem()
+        self.assertIn(f"The newest bundle is {self.first} (0.2.4)", problem)
+        self.assertIn(f"most recently {sha}: build-release-linux exited with status 3: the build broke", problem)
+        # Failed builds of anything else, once the newest compiled commit is bundled, are not.
+        self.compiled(self.first)
+        self.assertIs(self.health(), True)
+        (self.root / "fail").unlink()
+        self.compiled(self.commit("fixed"))
+        self.assertEqual(self.run_once(), 0)
+        self.assertIs(self.health(), True)
+
+    def test_two_days_of_commits_to_bundle_are_a_problem(self):
+        self.compiled(self.first)
+        self.assertEqual(self.run_once(), 0)
+        # However old the bundle, a first newer commit is new.
+        bundled = json.loads((self.store.bundle(self.first) / "bundle.json").read_text())
+        bundled["built_at"] -= 10 * 24 * 3600
+        (self.store.bundle(self.first) / "bundle.json").write_text(json.dumps(bundled))
+        self.assertIs(self.health(), True)
+        self.compiled(self.old_commit("newer", 47))
+        self.assertIs(self.health(), True)
+        self.git("reset", "-q", "--hard", self.first)
+        self.old_commit("older", 49)
+        overdue = self.commit("newest")
+        self.compiled(overdue)
+        self.assertIn("Main has had commits to bundle since", self.problem())
+        # A released version is not bundled again.
+        (self.store.root / "released.json").write_text(json.dumps({overdue: "0.2.4"}))
+        self.assertIsNone(self.health())
+        # The next version's commits are to be bundled from its bump on.
+        self.version("0.2.5")
+        self.compiled(self.commit("bump"))
+        self.assertIsNone(self.health())
+        self.git("reset", "-q", "--hard", overdue)
+        self.version("0.2.5")
+        self.old_commit("bump", 49)
+        self.compiled(self.commit("after the bump"))
+        self.problem()
+
+    def test_a_main_failing_its_tests_owes_no_bundle(self):
+        self.compiled(self.first)
+        self.assertEqual(self.run_once(), 0)
+        failing = self.old_commit("failing", 72)
+        self.old_commit("still failing", 60)
+        tip = self.old_commit("untested", 50)
+        self.compiled(tip)
+        self.problem()
+        self.verdict(failing, False)
+        self.problem()
+        self.verdict(tip, False)
+        self.assertIsNone(self.health())
+        # Each new tip is untested at first, which reports nothing either.
+        self.compiled(self.commit("untested too"))
+        self.assertIsNone(self.health())
+
+    def test_a_tested_commit_owes_a_bundle_whatever_fails_later(self):
+        self.compiled(self.first)
+        self.assertEqual(self.run_once(), 0)
+        tested = self.old_commit("tested", 72)
+        self.verdict(self.old_commit("failing", 60), False, hours=59)
+        tip = self.commit("failing too")
+        self.compiled(tip)
+        self.verdict(tip, False)
+        self.assertIsNone(self.health())
+        # It could be built in place of the failing tip only once it passed.
+        self.verdict(tested, True, hours=47)
+        self.assertIsNone(self.health())
+        self.verdict(tested, True, hours=49)
+        self.problem()
+        self.compiled(self.commit("untested"))
+        self.problem()
+        # It is of a version since released.
+        self.version("0.2.5")
+        self.compiled(self.commit("bump"))
+        self.assertIsNone(self.health())
+
+    def test_a_host_that_never_made_a_bundle_says_so(self):
+        self.version("0.2.4")
+        self.old_commit("start 0.2.4", 49)
+        self.compiled(self.commit("new"))
+        self.assertIn("There is no bundle. Main has had commits to bundle since", self.problem())
 
     def test_main_two_hours_without_a_bundle_starves_the_prebuild_which_builds_as_any_other(self):
         old = self.old_commit("old", 3)
@@ -1013,6 +1127,30 @@ class Prebuild(unittest.TestCase):
         self.assertFalse(old_keyed.exists())
         self.assertTrue(locked_cache.is_dir())
         self.assertTrue(unrelated.is_dir())
+
+    def test_a_build_reclaims_the_smoke_images_of_earlier_versions(self):
+        def smoke(name, version):
+            image = self.root / name
+            (image / "rootfs").mkdir(parents=True)
+            image.chmod(0o700)
+            (image / ".cagents-release-smoke-cache").write_text(f"cagents-release-smoke-v{version} fixture\n")
+            return image
+
+        current, first, earlier = smoke("smoke-image-v6", 6), smoke("smoke-image", 1), smoke("smoke-image-v5", 5)
+        interrupted, in_use = smoke(".evict-smoke-image-v4", 4), smoke("smoke-image-v3", 3)
+        (interrupted / ".lock").touch(mode=0o600)
+        other, unmarked = smoke("smoke-image-v5-mine", 5), self.root / "smoke-image-v2"
+        unmarked.mkdir(mode=0o700)
+        lock = (in_use / ".lock").open("a")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.compiled(self.commit("newer"))
+        with patch.object(prebuild, "SMOKE_CACHE", current):
+            self.assertEqual(self.run_once(), 0)
+        for kept in (current, in_use, other, unmarked):
+            self.assertTrue(kept.is_dir(), kept)
+        for removed in (first, earlier, interrupted):
+            self.assertFalse(removed.exists(), removed)
 
     def test_builder_cache_id_parser_and_reclaim_safety_boundaries(self):
         # Supports legacy scripts/build-release-linux, ${VAR}, unquoted, single-quoted,

@@ -99,7 +99,8 @@ mod request;
 mod review;
 pub use crate::git_lock::GitFileLock;
 pub use request::{
-    GitHubRead, RepositoryReply, RepositoryRequest, UNREADABLE_REQUEST, predates_request,
+    Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, UNREADABLE_REQUEST,
+    predates_request,
 };
 pub use review::{PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
@@ -761,13 +762,69 @@ pub struct BranchComparison {
     pub entries: Vec<DiffEntry>,
 }
 
+/// The most commits a [`WorkRange`] lists.
+pub const WORK_RANGE_COMMITS: usize = 100;
+
+/// What one commit adds to another, read by
+/// [`RepositoryService::work_range`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkRange {
+    pub head: Oid,
+    /// Where the two parted, which the files are compared with.
+    pub merge_base: Oid,
+    pub entries: Vec<DiffEntry>,
+    /// Newest first, without merges: at most [`WORK_RANGE_COMMITS`].
+    pub commits: Vec<CommitSummary>,
+    /// There are more commits than `commits` lists.
+    pub more_commits: bool,
+}
+
+/// The endpoints of a pull request to fetch from `remote`, as the forge
+/// records them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestFetch {
+    pub remote: String,
+    pub number: u64,
+    /// The base branch by the name the forge and the user know it, e.g. `main`.
+    pub base_branch: ValidatedBranchName,
+    /// The base commit the forge records for the pull request. The forge's
+    /// diff, and the lines its review comments name, are against this commit.
+    /// The base branch moves on past it with every other pull request, and
+    /// may be deleted once this one merges.
+    ///
+    /// `None` only from a window that predates the field, whose range is
+    /// against the branch's tip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<Oid>,
+    /// The head commit the forge records.
+    pub head: Oid,
+}
+
+impl PullRequestFetch {
+    /// What Git asks the remote for as the base: the commit, or the branch.
+    fn base_source(&self) -> String {
+        self.base
+            .as_ref()
+            .map_or_else(|| self.base_branch.full_ref(), Oid::to_string)
+    }
+
+    /// The base as a person knows it.
+    fn base_label(&self) -> String {
+        let branch = self.base_branch.as_str();
+        match &self.base {
+            Some(base) => format!("commit {} of {branch}", base.short()),
+            None => format!("branch {branch}"),
+        }
+    }
+}
+
 /// A pull request's endpoints, fetched into the private ref namespace so the
 /// comparison can be read without checking anything out.
 ///
 /// `head` is the commit the caller asked for, proven equal to what the remote
-/// served; `merge_base` is computed locally against `base_tip`, which is the
-/// base branch as the remote had it at fetch time. The two refs are display
-/// handles only: every comparison built from this range names the object ids.
+/// served; `merge_base` is computed locally against `base_tip`. The two refs
+/// are display handles only: every comparison built from this range names the
+/// object ids.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestRange {
     pub number: u64,
@@ -775,9 +832,11 @@ pub struct PullRequestRange {
     pub base_branch: ValidatedBranchName,
     /// The private mirror of `refs/pull/<number>/head`.
     pub head_mirror: ValidatedRefName,
-    /// The private mirror of the base branch's remote tip.
+    /// The private ref that keeps `base_tip` here.
     pub base_mirror: ValidatedRefName,
     pub head: Oid,
+    /// [`PullRequestFetch::base`], or the base branch's tip at fetch time when
+    /// the fetch named no commit.
     pub base_tip: Oid,
     pub merge_base: Oid,
 }
@@ -814,13 +873,26 @@ fn pull_request_ref_number(name: &str) -> Option<u64> {
     number.parse().ok().filter(|number| *number != 0)
 }
 
-/// Whether a refused fetch says the remote has no such ref, as opposed to
-/// a network, authentication, or signal failure that names no ref at all.
-/// Git has reported a missing ref this way since long before anything this
-/// application supports, and the message is not localized.
-fn base_ref_is_missing(failure: &ProcessFailure) -> bool {
+/// Whether a refused fetch says the remote has no `source`, a ref or a commit,
+/// as opposed to lacking another refspec's or a network, authentication or
+/// signal failure. Git reports a missing ref itself; the server reports a
+/// missing commit, or Git does for a server that serves only what its refs
+/// name. Git translates its own, so the fetch must run in the C locale.
+fn fetch_lacks(failure: &ProcessFailure, source: &str) -> bool {
+    let stderr = String::from_utf8_lossy(&failure.stderr);
     failure.kind == ProcessFailureKind::Exit
-        && String::from_utf8_lossy(&failure.stderr).contains("couldn't find remote ref")
+        && [
+            "couldn't find remote ref",
+            "not our ref",
+            "unadvertised object",
+        ]
+        .iter()
+        .any(|refusal| {
+            let refusal = format!("{refusal} {source}");
+            stderr
+                .lines()
+                .any(|line| line.trim_end().ends_with(&refusal))
+        })
 }
 
 /// The private refs one pull request's fetch owns.
@@ -1097,6 +1169,10 @@ pub struct WorkingFiles {
     /// their own and duplicating the listing of a large worktree to answer one
     /// number would not be free.
     pub tracked_count: usize,
+    /// Where in `paths` the untracked ones are, in order: a file browser marks
+    /// them even when the status read beside it left untracked files out.
+    #[serde(default)]
+    pub untracked: Vec<u32>,
     /// Ignored entries for file browsing, read separately from source control.
     #[serde(default)]
     pub ignored: Vec<RepoPath>,
@@ -1917,6 +1993,16 @@ pub enum MutationOutcome {
     },
 }
 
+impl MutationOutcome {
+    /// The paths Git is known to have acted on.
+    pub fn applied_paths(&self) -> &[RepoPath] {
+        match self {
+            Self::Applied { paths } | Self::PartiallyApplied { paths, .. } => paths,
+            Self::NotApplied { .. } | Self::OutcomeUnknown { .. } => &[],
+        }
+    }
+}
+
 /// What a Git command's own non-zero exit says about how much of a multi-path
 /// request it applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2480,12 +2566,12 @@ pub enum RepositoryError {
     /// person who asked.
     #[error("{0}")]
     File(String),
-    /// The pull request head fetched, but the remote no longer serves its base
-    /// branch — deleted after a merge, or living only on a fork — so there is
-    /// no tip to compute a merge base against.
-    #[error("the remote no longer serves base branch {}: {failure}", base_branch.as_str())]
+    /// The remote serves the pull request but not `base`, the commit or branch
+    /// it is compared with, so there is nothing to compute a merge base
+    /// against. Nothing was fetched.
+    #[error("the remote no longer has {base}, which the pull request is compared with: {failure}")]
     PullRequestBaseUnavailable {
-        base_branch: ValidatedBranchName,
+        base: String,
         failure: Box<ProcessFailure>,
     },
     /// What a device's daemon said of a request it answered for a window,
@@ -2508,6 +2594,17 @@ pub struct RepositoryService<E = SystemProcessExecutor> {
 
 /// The ten NUL-separated fields [`parse_history`] expects, in order.
 const HISTORY_FORMAT: &str = "%H%x00%P%x00%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00%s%x00%b";
+
+/// What every `git log` read with [`parse_history`] starts with.
+fn log_arguments() -> Vec<OsString> {
+    vec![
+        OsString::from("log"),
+        OsString::from("--no-color"),
+        OsString::from("-z"),
+        format!("--format={HISTORY_FORMAT}").into(),
+        OsString::from("--date=raw"),
+    ]
+}
 
 /// Room for one `cat-file --batch` header above the content limit, so an
 /// oversize object still reports its true size before being rejected.

@@ -1,5 +1,6 @@
 //! Applying source control results to the bound worktree: a loaded status
 //! snapshot, a page of commit history, and the end of a staged mutation.
+use super::source_control_binding::show_mutation_in;
 use super::*;
 use crate::device_folders::{DeviceFolders, DeviceSession};
 use crate::repository::SnapshotDigest;
@@ -178,7 +179,12 @@ impl Cagents {
                 // comparison are kept current exactly as a rebuild would.
                 self.apply_worktree_status(&key, &snapshot.status);
                 let branch = self.refresh_branch_changes(&snapshot);
-                return ControlFlow::Continue(Task::batch([branch, self.load_deferred_files()]));
+                let amended = self.load_amended_message(&key);
+                return ControlFlow::Continue(Task::batch([
+                    branch,
+                    amended,
+                    self.load_deferred_files(),
+                ]));
             }
             Err(error) => {
                 self.replace_source_control(SourceControlModel::failed(key, error));
@@ -202,7 +208,8 @@ impl Cagents {
             self.sidebar_state.adopt_operation_message(source);
         }
         let branch = self.refresh_branch_changes(&snapshot);
-        ControlFlow::Continue(Task::batch([branch, self.load_deferred_files()]))
+        let amended = self.load_amended_message(&key);
+        ControlFlow::Continue(Task::batch([branch, amended, self.load_deferred_files()]))
     }
 
     /// Reads the bound worktree again when Files is shown over rows whose
@@ -419,7 +426,7 @@ impl Cagents {
         &mut self,
         key: ActiveWorktreeKey,
         operation: uuid::Uuid,
-        report: Option<MutationReport>,
+        mut report: Option<MutationReport>,
         committed: bool,
     ) -> Handled {
         if self
@@ -427,6 +434,10 @@ impl Cagents {
             .get(&key.canonical_path)
             .is_some_and(|mutation| mutation.id == operation)
         {
+            report = match self.next_index_change(&key, report) {
+                Ok(next) => return ControlFlow::Continue(next),
+                Err(report) => report,
+            };
             for runtime in self.cards.values_mut() {
                 if let CardRuntime::Repository(runtime) = runtime
                     && runtime.descriptor.worktree == key.canonical_path
@@ -475,6 +486,7 @@ impl Cagents {
             .filter(|source| source.key.canonical_path == key.canonical_path)
             .map(|source| {
                 source.set_mutation(None);
+                source.settle_index_clicks();
                 source.set_error(inline_error.clone());
                 source.key.clone()
             });
@@ -485,6 +497,7 @@ impl Cagents {
             .filter(|entry| entry.model.key.canonical_path == key.canonical_path)
             .map(|entry| {
                 entry.model.set_mutation(None);
+                entry.model.settle_index_clicks();
                 entry.model.set_error(inline_error.clone());
                 entry.model.key.clone()
             })
@@ -614,7 +627,10 @@ impl Cagents {
                     } else {
                         SourceControlModel::loading(key.clone())
                     };
-                    source.resume_mutation(self.running_mutation(&key.canonical_path));
+                    show_mutation_in(
+                        self.source_control_mutations.get(&key.canonical_path),
+                        &mut source,
+                    );
                     self.inspector_sources.entries.insert(
                         key.clone(),
                         SecondarySource {
@@ -701,12 +717,13 @@ impl Cagents {
         if let Some(status) = status {
             self.apply_worktree_status(&key, &status);
         }
+        let amended = self.load_amended_message(&key);
         let follow_up = if dirty_during_read {
             self.secondary_source_snapshot_task(key)
         } else {
             self.load_pending_history()
         };
-        ControlFlow::Continue(follow_up)
+        ControlFlow::Continue(Task::batch([amended, follow_up]))
     }
 
     pub(super) fn secondary_directory_files_loaded(

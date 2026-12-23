@@ -2565,6 +2565,7 @@ impl Cagents {
         let watch = self.login_watch(&id);
         let now = now_ms();
         let state = self.account_ui.account_mut(&id).expect("account checked");
+        let was_confirmed = state.login_confirmed();
         let Some(completion) = state.probe.complete(reply, installed, watch, now) else {
             return Task::none();
         };
@@ -2573,7 +2574,12 @@ impl Cagents {
             return self.routing_probe_finished(&id);
         };
         if effects.clear_login_terminal {
-            state.sign_in_terminal = None;
+            state.end_sign_in();
+        }
+        if state.login_confirmed() {
+            let signed_in = std::mem::take(&mut state.sign_in_unread) || !was_confirmed;
+            state.confirmed.readings += 1;
+            state.confirmed.sign_ins += u64::from(signed_in);
         }
         let present = state.probe.present();
         let registry_key = state.account.registry_key();
@@ -2867,7 +2873,7 @@ impl Cagents {
         if let Some(state) = self.account_ui.account_mut(id)
             && state.probe.watch_login(watch, now)
         {
-            state.sign_in_terminal = None;
+            state.end_sign_in();
         }
     }
 
@@ -2897,6 +2903,13 @@ impl Cagents {
             conflict @ LoginConflict::Changed { .. } => Some(conflict.detail()),
             _ => None,
         }
+    }
+
+    pub(in crate::app) fn account_login_confirmed(&self, id: &AccountId) -> LoginConfirmed {
+        self.account_ui
+            .account(id)
+            .map(|state| state.confirmed)
+            .unwrap_or_default()
     }
 
     pub(in crate::app) fn account_sign_in_running(&self, account: &Account) -> bool {
