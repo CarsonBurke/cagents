@@ -26,6 +26,9 @@ SELECTION = {"--lib", "--bins", "--bin", "--examples", "--example", "--tests", "
              "--benches", "--bench", "--all-targets", "-p", "--package", "--workspace",
              "--all", "--exclude", "--no-run", "--no-fail-fast", "--message-format"}
 FEATURE_OPTIONS = {"--features", "-F", "--all-features"}
+# Selected beside a package whose library tests build alone, as scripts/test-lib
+# does, with a feature naming the lane whose features Cargo resolves.
+TEST_GRAPHS = "cagents-test-graphs"
 METADATA = {"--manifest-path", "--config", "--locked", "--offline", "--frozen",
             "--lockfile-path"}
 
@@ -78,6 +81,20 @@ def is_selected(metadata, package, parsed):
 def explicit_features(parsed):
     return {feature for name, value, _ in parsed if name in ("--features", "-F") and value
             for feature in value.replace(",", " ").split()}
+
+
+def test_graph(metadata, parsed, *, omitted_features):
+    """What selects the tests' graph for the daemon's build too, so both use
+    one copy of the libraries they share."""
+    graphs = next((package for package in metadata.get("packages", []) if package["name"] == TEST_GRAPHS), None)
+    if graphs is None or not is_selected(metadata, graphs, parsed):
+        return []
+    selection = ["--package", graphs["id"]]
+    if omitted_features:
+        for feature in sorted(explicit_features(parsed)):
+            if feature.startswith(f"{TEST_GRAPHS}/"):
+                selection += ["--features", feature]
+    return selection
 
 
 def enables_host(package, parsed):
@@ -176,7 +193,9 @@ def prepare(cargo, arguments):
     # The daemon's dependency already selects `host` when only the shared
     # library's tests are running. The library's flags may not name features
     # the daemon package itself supports.
-    build = build_arguments(parsed, omit_features=not tests_daemon and daemon != library)
+    omit_features = not tests_daemon and daemon != library
+    build = build_arguments(parsed, omit_features=omit_features)
+    graph = test_graph(metadata, parsed, omitted_features=omit_features)
     # A caller that reads the tests' messages as JSON, such as scripts/cargo-lane,
     # judges the warnings of what the tests compile. Forward only errors and
     # other diagnostics from the side builds to that caller.
@@ -184,7 +203,10 @@ def prepare(cargo, arguments):
     errors_only = any(part.strip().startswith("json") for part in formats.split(","))
     command = [cargo, *toolchain, "build"]
     selection = ["--package", daemon["id"]]
-    if tests_daemon and library:
+    if graph:
+        # It names every feature the tests give the daemon's dependencies.
+        selection += graph
+    elif tests_daemon and library:
         selection += ["--package", library["id"]]
         if "test-support" in library.get("features", {}):
             # The daemon's tests enable this on their copy of the shared

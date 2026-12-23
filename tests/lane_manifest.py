@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 import sys
 import tempfile
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,7 +71,12 @@ class LaneManifestTests(unittest.TestCase):
         self.assertLessEqual(set(isolation.FORBIDDEN), set(lanes))
         self.assertEqual(set(test_lib.LANES), set(test_lib.CHECKED_AS))
         self.assertLessEqual(set(test_lib.CHECKED_AS.values()), set(lanes))
-        for lane_name, (package, manifest_path, _features) in test_lib.LANES.items():
+        graphs = tomllib.loads((ROOT / "crates/test-graphs/Cargo.toml").read_text())
+        self.assertEqual(graphs["package"]["name"], test_lib.TEST_GRAPHS)
+        self.assertEqual(isolation.TEST_GRAPHS, test_lib.TEST_GRAPHS)
+        # One feature for each graph, and no `default` or shortcut to several.
+        self.assertEqual(set(graphs["features"]), set(isolation.TEST_FEATURES))
+        for lane_name, (package, manifest_path, graph) in test_lib.LANES.items():
             self.assertIn(package, manifests, lane_name)
             self.assertEqual(manifest_path.resolve(), manifests[package], lane_name)
             checked_lane = test_lib.CHECKED_AS[lane_name]
@@ -79,6 +85,19 @@ class LaneManifestTests(unittest.TestCase):
                 lanes[checked_lane].packages,
                 f"test-lib lane {lane_name!r} checks as {checked_lane!r} which omits {package!r}",
             )
+            # The isolation check resolves each of the graph's packages beside it.
+            self.assertIn(package, lanes[graph].packages, lane_name)
+            if checked_lane in isolation.TEST_FEATURES:
+                self.assertEqual(graph, checked_lane, lane_name)
+
+    def test_only_focused_tests_select_the_test_graphs(self):
+        # No build, release or packaging script may name the package.
+        files = [ROOT / "mise.toml", *(path for directory in ("scripts", ".github", ".cargo", "packaging", "build")
+                                       for path in (ROOT / directory).rglob("*")
+                                       if path.is_file() and "__pycache__" not in path.parts)]
+        named = [str(path.relative_to(ROOT)) for path in files if b"cagents-test-graphs" in path.read_bytes()]
+        self.assertEqual(sorted(named), ["scripts/cargo-host-test-helper.py", "scripts/check-format",
+                                         "scripts/check-lane-isolation", "scripts/test-lib"])
 
     def test_missing_lane_raises_clear_error(self):
         with tempfile.TemporaryDirectory(prefix="lane-manifest-") as temp:

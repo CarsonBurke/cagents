@@ -1,0 +1,93 @@
+# Holds no code. scripts/test-lib selects it beside the one package whose
+# library tests it builds, with the feature of that package's lane, so Cargo
+# resolves the features the lane's own test task does. Otherwise every such
+# selection resolves its own, and with them compiles its own copy of the shared
+# library and of what depends on it. Cargo builds nothing of this package:
+# `--lib` selects no target of it, as it has no library.
+#
+# Each feature repeats what its lane's packages ask for in their tests, whose
+# dev-dependencies don't apply to them as dependencies here. It never selects
+# two, and no lane, build or package may resolve this one:
+# scripts/check-lane-isolation checks both, and that these features match the
+# lane's. See docs/development.md#one-graph-for-a-lanes-library-tests.
+[package]
+name = "cagents-test-graphs"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+description = "Selects a lane's features while one of its packages is tested alone"
+
+[features]
+cli = [
+    "dep:cagents",
+    "cagents/test-support",
+    "dep:cagents-cli",
+    "dep:tokio",
+    "dep:tracing-log",
+]
+host = [
+    "dep:cagents",
+    "cagents/host",
+    "cagents/test-support",
+    "dep:cagents-chat-host",
+    "dep:cagents-conversation-history",
+    "cagents-conversation-history/host",
+    "dep:cagents-fixture-workspace",
+    "dep:cagents-git-watch",
+    "cagents-git-watch/test-support",
+    "dep:cagents-host",
+    "dep:cagents-source-control",
+    "cagents-source-control/host",
+    "dep:cagents-terminal-client",
+    "cagents-terminal-client/host",
+    "cagents-terminal-client/test-support",
+    "dep:cagents-terminal-host",
+    "dep:cagents-window-store",
+    "cagents-window-store/host",
+    "dep:tokio",
+]
+ui = [
+    "dep:cagents",
+    "cagents/ui",
+    "cagents/test-support",
+    "dep:cagents-browser-import",
+    "dep:cagents-fixture-workspace",
+    "dep:cagents-git-watch",
+    "dep:cagents-terminal-client",
+    "cagents-terminal-client/test-support",
+    "cagents-terminal-client/ui",
+    "dep:cagents-ui",
+    "dep:cagents-ui-accounts",
+    "dep:cagents-ui-composer",
+    "dep:cagents-ui-kit",
+    "dep:cagents-ui-transcript",
+    "dep:cagents-window-store",
+    "cagents-window-store/test-support",
+    "cagents-window-store/ui",
+    "dep:rusqlite",
+    "dep:tokio",
+]
+
+[dependencies]
+cagents = { path = "../..", default-features = false, optional = true }
+cagents-browser-import = { path = "../browser-import", default-features = false, optional = true }
+cagents-chat-host = { path = "../cagents-chat-host", default-features = false, features = ["test-support"], optional = true }
+cagents-cli = { path = "../cagents-cli", default-features = false, optional = true }
+cagents-conversation-history = { path = "../cagents-conversation-history", default-features = false, optional = true }
+cagents-fixture-workspace = { path = "../cagents-fixture-workspace", default-features = false, features = ["test-support"], optional = true }
+cagents-git-watch = { path = "../cagents-git-watch", default-features = false, optional = true }
+cagents-host = { path = "../cagents-host", default-features = false, optional = true }
+cagents-source-control = { path = "../cagents-source-control", default-features = false, optional = true }
+cagents-terminal-client = { path = "../cagents-terminal-client", optional = true }
+cagents-terminal-host = { path = "../cagents-terminal-host", default-features = false, features = ["test-support"], optional = true }
+cagents-ui = { path = "../cagents-ui", default-features = false, features = ["browser-protocol-fixture"], optional = true }
+cagents-ui-accounts = { path = "../cagents-ui-accounts", default-features = false, features = ["test-support"], optional = true }
+cagents-ui-composer = { path = "../cagents-ui-composer", default-features = false, features = ["test-support"], optional = true }
+cagents-ui-kit = { path = "../cagents-ui-kit", default-features = false, features = ["test-support"], optional = true }
+cagents-ui-transcript = { path = "../cagents-ui-transcript", default-features = false, features = ["test-support"], optional = true }
+cagents-window-store = { path = "../cagents-window-store", default-features = false, optional = true }
+rusqlite = { workspace = true, features = ["hooks"], optional = true }
+tokio = { workspace = true, features = ["test-util"], optional = true }
+tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"], optional = true }

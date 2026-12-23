@@ -109,6 +109,9 @@ if arguments[0] == "metadata":
             packages.append({"name": name, "version": "0.0.0", "id": f"{name}-id",
                 "manifest_path": str(path / "Cargo.toml"), "targets": [
                 {"name": name.replace("-", "_"), "kind": ["lib"]}], "features": features})
+        packages.append({"name": "cagents-test-graphs", "version": "0.0.0", "id": "cagents-test-graphs-id",
+            "manifest_path": str(root / "crates/test-graphs/Cargo.toml"), "targets": [
+            {"name": "cagents-test-graphs", "kind": ["bin"]}], "features": {"host": ["cagents/host"]}})
     default_members = ["cagents-id"]
     if layout == "cli-split":
         packages[0]["targets"].pop(0)
@@ -386,6 +389,25 @@ elif arguments[0] in ("test", "t"):
         result, events = self.invoke(["test", "-p", "cagents"], extra={"FIXTURE_LAYOUT": "chat-split"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(compiled(events), [])
+
+    def test_focused_tests_build_the_daemon_in_their_own_graph(self):
+        # `test-lib host` and `chat-host` select their lane's features through
+        # cagents-test-graphs. The daemon built the same way uses the tests'
+        # copies of the libraries both have.
+        graph = ["--package", "cagents-test-graphs", "--features", "cagents-test-graphs/host"]
+        for package in ("cagents-host", "cagents-chat-host"):
+            with self.subTest(package=package):
+                self.events.unlink(missing_ok=True)
+                result, events = self.invoke(["test", "--locked", "--no-default-features", "--package", package,
+                                              *graph, "--lib"], extra={"FIXTURE_LAYOUT": "chat-split"})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                [build] = [event["args"] for event in compiled(events)]
+                packages = [value for name, value in zip(build, build[1:]) if name == "--package"]
+                self.assertEqual(packages, ["cagents-host-id", "cagents-test-graphs-id"])
+                # That one feature stands for everything the tests select.
+                features = [value for name, value in zip(build, build[1:]) if name == "--features"]
+                self.assertEqual(features, ["cagents-test-graphs/host"])
+                self.assertEqual(build[build.index("--bin") + 1], "cagentsd")
 
     def test_terminal_library_tests_do_not_build_the_daemon(self):
         result, events = self.invoke(["test", "-p", "cagents-terminal-host", "--lib"],

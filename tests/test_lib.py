@@ -369,18 +369,12 @@ class TestLib(unittest.TestCase):
                            "storage-host": "cagents-window-store", "storage-ui": "cagents-window-store",
                            "os": "cagents-os", "os-host": "cagents-os", "os-ui": "cagents-os",
                            "ui-settings": "cagents-ui-settings", "ui-transcript": "cagents-ui-transcript"}.get(lane, "cagents")
+                # Beside the package, what selects its lane's features.
+                graph = ("host" if lane in ("host", "chat-host", "terminal-host") or lane.endswith("-host") else
+                         "ui" if lane.startswith("ui") or lane.endswith("-ui") else "cli")
                 options = ["--locked", "--no-default-features", "--manifest-path",
-                           str(self.root / "Cargo.toml"), "--package", package, "--lib"]
-                options += {"ui-kit": ["--features", "default,test-support,tokio/signal,cagents-window-store/test-support"],
-                            "ui-transcript": ["--features", "default,test-support"],
-                            "shared-host": ["--features", "host"],
-                            "shared-ui": ["--features", "ui"],
-                            "terminal-client-ui": ["--features", "ui"],
-                            "storage-host": ["--features", "host"],
-                            "storage-ui": ["--features", "ui"],
-                            "os-host": ["--features", "host"],
-                            "os-ui": ["--features", "ui"],
-                            "ui": ["--features", "browser-protocol-fixture"]}.get(lane, [])
+                           str(self.root / "Cargo.toml"), "--package", package,
+                           "--package", "cagents-test-graphs", "--features", f"cagents-test-graphs/{graph}", "--lib"]
                 options += ["--config", "target.'cfg(all())'.runner="
                             + json.dumps(self.runner(lane)), *extra]
                 compiler = self.events("compiler")[0]

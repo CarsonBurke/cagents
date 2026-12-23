@@ -1323,6 +1323,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-test-graphs"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-browser-import",
+ "cagents-chat-host",
+ "cagents-cli",
+ "cagents-conversation-history",
+ "cagents-fixture-workspace",
+ "cagents-git-watch",
+ "cagents-host",
+ "cagents-source-control",
+ "cagents-terminal-client",
+ "cagents-terminal-host",
+ "cagents-ui",
+ "cagents-ui-accounts",
+ "cagents-ui-composer",
+ "cagents-ui-kit",
+ "cagents-ui-transcript",
+ "cagents-window-store",
+ "rusqlite",
+ "tokio",
+ "tracing-log",
+]
+
+[[package]]
 name = "cagents-ui"
 version = "0.2.20"
 dependencies = [

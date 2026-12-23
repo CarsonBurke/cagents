@@ -37,7 +37,7 @@ cargo fmt ${check:+"$check"} \
     -p cagents-ui-settings -p cagents-ui-transcript -p cagents-ui-terminal \
     -p cagents-dictate -p cagents-browser -p ceditor -p cagents-browser-import \
     -p cagents-iced-contracts -p cagents-cosmic-text-contracts -p cagents-mobile-api \
-    -p ghostty-vt-sys -p ghostty-vt || cargo_status=$?
+    -p cagents-test-graphs -p ghostty-vt-sys -p ghostty-vt || cargo_status=$?
 
 included_status=0
 set -- --edition 2024 ${check:+"$check"} \

@@ -301,8 +301,11 @@ without rewriting `Cargo.lock`, whatever this host's dependencies lack, since
 builds run on the build host and this one may never have downloaded a new
 crate; then it resolves offline in seconds, though Cargo first waits for its
 package cache while another build on the host holds it. `mise run check` runs
-it before its lanes, so a leak fails before anything compiles, and the
-[main build sentinel](#watching-main-after-merges) after its lanes on every
+it before its lanes, so a leak fails before anything compiles. It also resolves
+each package of the CLI, host and UI lanes as `test:lib` tests it, and fails
+when one resolves another lane's graph or other features than its own lane
+([one graph for a lane's library tests](#one-graph-for-a-lanes-library-tests)).
+The [main build sentinel](#watching-main-after-merges) runs it after its lanes on every
 commit it checks. Run it on its own after adding a dependency or moving code
 between crates.
 
@@ -399,9 +402,11 @@ Use `mise run test:lib -- shared-host --prefix update::source::` to build one
 library harness and run the relevant tests. If a full lane run will follow,
 `mise run test:host -- --all-targets update::source::` keeps the full host test
 graph and filters which tests run. A later unfiltered run can reuse the test
-artifacts in the same slot if Cargo still finds them fresh. A focused
-`test:lib` run can select different dependency features, including
-`test-support`, and compile a different shared-library harness.
+artifacts in the same slot if Cargo still finds them fresh. A `test:lib` run
+resolves the same features ([one graph for a lane's library
+tests](#one-graph-for-a-lanes-library-tests)), but compiles with rustc alone
+where the lane's test task lints as it compiles, so of the two only the
+third-party crates are shared.
 
 Run the affected checks once on the final head before review. A library built
 only under `cfg(test)` can hide warnings in production code (#3006, fixed by
@@ -2623,15 +2628,50 @@ Prefer `test-lib` while iterating on UI library tests.
 every edit, whatever the filter matches, so an edit to the shared library
 recompiles roughly twice as much as `scripts/test-lib ui` does
 ([#2319](https://github.com/CarsonBurke/cagents/issues/2319)). The two commands
-unify the shared library's dependency features differently, because `test:ui`
-also selects `cagents` and its dev-dependencies, so the shared library and the
-dependencies whose features differ are built once for each command: the first
-switch builds that second set, and alternating rebuilds the shared library
-both ways. The same holds between `test:ui` and `scripts/test-lib shared-ui`,
-which builds the shared library's harness without `test-support`. Keep to one
-while iterating.
+resolve the same features but don't share the workspace's crates: `test:ui`
+lints as it compiles and `test-lib` doesn't, so each has its own copies. Keep to
+one while iterating.
 `test-lib`'s test build does not deny warnings, and it lints only with
 `--clippy`, so finish with the lane task.
+
+#### One graph for a lane's library tests
+
+Cargo resolves features for the packages a command selects. Selected alone, each
+package gives the shared library and third-party crates its own mix of features,
+and each mix is another copy of them and of everything above them: the shared
+library was compiled in fifteen ways where the CLI, host and UI lanes need three.
+So `test-lib` also selects `cagents-test-graphs` (`crates/test-graphs`), a
+package with no code whose `cli`, `host` and `ui` features select what that
+lane's packages do. `test-lib host`, then `chat-host`, then `shared-host` now
+use one shared library, in a slot and through the
+[unit store](#compiled-units-shared-between-slots), and so does the daemon that
+the first two run. `--lib` builds nothing of the package itself, because it has
+no library.
+
+When a package's dev-dependencies ask for a feature that another package of the
+lane also gets, add it to that lane's feature in `crates/test-graphs/Cargo.toml`.
+`mise run check:isolation` names the package and features when they differ. It
+also fails when a graph selects both `ui` and `host`, when a lane selects the
+package, and when any package depends on it, so no build that ships can have it.
+
+A focused run therefore doesn't show that a package declares every feature it
+uses. If `cagents-chat-host` calls something behind a tokio feature that only
+`cagents-host` asks for, `test-lib chat-host` passes, as `test:host` always has.
+The programs that ship are unaffected, since each one's build has the feature
+from the same place. What fails is building that package alone, and `main`
+checks that only for some:
+
+| Checked without the rest of its lane, on `main` | By |
+| --- | --- |
+| The shared library with `ui`, and the packages under it | the sentinel's `ui` lane |
+| `cagents-ui-transcript`, with the packages it uses | the sentinel's `transcript` lane |
+| `cagents-dictate`, `cagents-browser`, `ceditor` | their own lanes |
+
+Nothing on `main` checks the others alone, nor any package's tests. For one of
+those, `scripts/cargo-gate check --locked --no-default-features -p PACKAGE
+--all-targets` does, with `--features host` or `ui` where the package has them.
+`check:accounts`, `check:composer` and `check:settings` are that check for their
+packages, as is `--clippy` after their focused tests.
 
 Use actual full test names, or repeat `--prefix MODULE::` for literal module
 groups. Prefixes expand to ordinary full names and overlapping selections run

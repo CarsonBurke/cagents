@@ -33,9 +33,9 @@ import rust_modules
 
 
 ROOT = Path(__file__).resolve().parents[1]
-# Each lane's library test harness: package, its manifest, and the features
-# that select the lane's graph. `cli` is the command-line crate; `shared-cli`
-# tests the shared library without UI or host features, and `os`, `os-host` and
+# Each lane's library test harness: package, its manifest, and the graph it is
+# built in, a feature of TEST_GRAPHS: `test:cli`'s, `test:host`'s or `test:ui`'s.
+# `cli` is the command-line crate; `shared-cli` tests the shared library without UI or host features, and `os`, `os-host` and
 # `os-ui` the operating-system layer beneath it under each, and `repository` and
 # `repository-host` the GitHub and repository state beside it. `host` is the daemon's crate;
 # `chat-host` its native conversations; `terminal-host` its terminal worker;
@@ -52,41 +52,44 @@ def _manifest(package: str) -> Path:
     return ROOT / "Cargo.toml" if package == "cagents" else ROOT / "crates" / package / "Cargo.toml"
 
 
-def _lane(package: str, features: tuple[str, ...] = ()) -> tuple[str, Path, tuple[str, ...]]:
-    return (package, _manifest(package), features)
+def _lane(package: str, graph: str) -> tuple[str, Path, str]:
+    return (package, _manifest(package), graph)
+
+
+# Selected beside the lane's package, whose features Cargo would otherwise
+# resolve for that package alone: each lane then compiled its own copy of the
+# shared library and of what depends on it. `--lib` builds nothing of this one,
+# which has no library. See its Cargo.toml.
+TEST_GRAPHS = "cagents-test-graphs"
 
 
 LANES = {
-    "cli": _lane("cagents-cli"),
-    "shared-cli": _lane("cagents"),
-    "os": _lane("cagents-os"),
-    "os-host": _lane("cagents-os", ("--features", "host")),
-    "os-ui": _lane("cagents-os", ("--features", "ui")),
-    "repository": _lane("cagents-repository"),
-    "repository-host": _lane("cagents-repository", ("--features", "host")),
-    "terminal-client": _lane("cagents-terminal-client"),
-    "terminal-client-ui": _lane("cagents-terminal-client", ("--features", "ui")),
-    "host": _lane("cagents-host"),
-    "chat-host": _lane("cagents-chat-host"),
-    "terminal-host": _lane("cagents-terminal-host"),
-    "source-control": _lane("cagents-source-control", ("--features", "host")),
-    "source-control-ui": _lane("cagents-source-control", ("--features", "ui")),
-    "conversation-history": _lane("cagents-conversation-history", ("--features", "host")),
-    "shared-host": _lane("cagents", ("--features", "host")),
-    "shared-ui": _lane("cagents", ("--features", "ui")),
-    "storage-host": _lane("cagents-window-store", ("--features", "host")),
-    "storage-ui": _lane("cagents-window-store", ("--features", "ui")),
-    "ui": _lane("cagents-ui", ("--features", "browser-protocol-fixture")),
-    "ui-accounts": _lane("cagents-ui-accounts"),
-    "ui-composer": _lane("cagents-ui-composer"),
-    # Match the full UI lane's test graph for the kit and transcript harnesses.
-    "ui-kit": _lane(
-        "cagents-ui-kit",
-        ("--features", "default,test-support,tokio/signal,cagents-window-store/test-support"),
-    ),
-    "ui-settings": _lane("cagents-ui-settings"),
-    "ui-transcript": _lane("cagents-ui-transcript", ("--features", "default,test-support")),
-    "ui-terminal": _lane("cagents-ui-terminal"),
+    "cli": _lane("cagents-cli", "cli"),
+    "shared-cli": _lane("cagents", "cli"),
+    "os": _lane("cagents-os", "cli"),
+    "os-host": _lane("cagents-os", "host"),
+    "os-ui": _lane("cagents-os", "ui"),
+    "repository": _lane("cagents-repository", "cli"),
+    "repository-host": _lane("cagents-repository", "host"),
+    "terminal-client": _lane("cagents-terminal-client", "cli"),
+    "terminal-client-ui": _lane("cagents-terminal-client", "ui"),
+    "host": _lane("cagents-host", "host"),
+    "chat-host": _lane("cagents-chat-host", "host"),
+    "terminal-host": _lane("cagents-terminal-host", "host"),
+    "source-control": _lane("cagents-source-control", "host"),
+    "source-control-ui": _lane("cagents-source-control", "ui"),
+    "conversation-history": _lane("cagents-conversation-history", "host"),
+    "shared-host": _lane("cagents", "host"),
+    "shared-ui": _lane("cagents", "ui"),
+    "storage-host": _lane("cagents-window-store", "host"),
+    "storage-ui": _lane("cagents-window-store", "ui"),
+    "ui": _lane("cagents-ui", "ui"),
+    "ui-accounts": _lane("cagents-ui-accounts", "ui"),
+    "ui-composer": _lane("cagents-ui-composer", "ui"),
+    "ui-kit": _lane("cagents-ui-kit", "ui"),
+    "ui-settings": _lane("cagents-ui-settings", "ui"),
+    "ui-transcript": _lane("cagents-ui-transcript", "ui"),
+    "ui-terminal": _lane("cagents-ui-terminal", "ui"),
 }
 # The mise lane each is checked in with --clippy: built only under cfg(test),
 # an item only tests use looks used, so once the tests pass the lane's library,
@@ -241,7 +244,7 @@ def main():
     args = parser.parse_intermixed_args()
     selection(parser, args)
     os.chdir(ROOT)
-    package, manifest, features = LANES[args.lane]
+    package, manifest, graph = LANES[args.lane]
     empty = rust_modules.without_tests(manifest.parent / "src/lib.rs", args.prefix, args.names)
     if empty:
         refuse(f"nothing was built, since {args.lane} has no such tests: "
@@ -263,8 +266,9 @@ def main():
         runner.append("--build-metadata=" + stamp)
     runner = json.dumps([*runner, args.lane])
     command = [str(ROOT / "scripts/cargo-gate"), "test", "--locked", "--no-default-features",
-               "--manifest-path", str(ROOT / "Cargo.toml"), "--package", package, "--lib",
-               *features, "--config", f"target.'cfg(all())'.runner={runner}"]
+               "--manifest-path", str(ROOT / "Cargo.toml"), "--package", package,
+               "--package", TEST_GRAPHS, "--features", f"{TEST_GRAPHS}/{graph}", "--lib",
+               "--config", f"target.'cfg(all())'.runner={runner}"]
     if args.profile:
         command.extend(("--profile", args.profile))
     command += ["--", SELECTION, *args.names]
@@ -415,7 +419,7 @@ def run_harness(arguments):
     selection(parser, args)
     if not args.selection:
         refuse(f"Cargo ran this runner without the selection it gives the tests ({SELECTION})")
-    package, manifest, _features = LANES[args.lane]
+    package, manifest, _graph = LANES[args.lane]
     if os.environ.get("CARGO_PKG_NAME") != package or os.path.realpath(
             os.environ.get("CARGO_MANIFEST_DIR", "")) != os.path.realpath(manifest.parent):
         refuse(f"Cargo ran another package's tests than {package} in {manifest.parent}")

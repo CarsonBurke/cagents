@@ -43,7 +43,10 @@ SENTINEL_LANES = {"daemon": "host", "ui": "ui", "dictate": "dictate", "transcrip
 # Workspace members no check or test lane need select, each with the reason.
 # A member is otherwise in a lane of each kind, or Cargo neither lints nor
 # tests it, and nothing gates a change confined to it.
-UNLANED = {}
+UNLANED = {
+    "cagents-test-graphs": "has no code; scripts/test-lib selects it beside the package it tests, "
+                           "and scripts/check-lane-isolation refuses a lane that does",
+}
 
 
 def load_sentinel():

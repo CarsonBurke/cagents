@@ -8,10 +8,16 @@ whole graph for `cargo tree` without compiling, so this takes seconds. It
 first fetches what Cargo.lock names for this host and has not been downloaded
 here, which is nothing on a host that has built or analyzed the checkout; the
 builds themselves run on the build host, so this one may lack a new dependency.
+
+scripts/test-lib builds one package's library tests with cagents-test-graphs
+beside it, which selects a lane's features. This also checks that each such
+selection resolves only what its lane does, with the same features, and that
+nothing else resolves that package.
 See docs/development.md#feature-boundaries.
 """
 
 import argparse
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -74,6 +80,10 @@ ROOT_UI_FORBIDDEN = {
     **UI, **RENDERERS, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL,
     **GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI,
 }
+# The package scripts/test-lib selects beside one of a lane's packages, with
+# the feature named after the lane, and the features the lane's test task adds.
+TEST_GRAPHS = "cagents-test-graphs"
+TEST_FEATURES = {"cli": (), "host": (), "ui": ("cagents-ui/browser-protocol-fixture",)}
 
 
 def lanes(root):
@@ -83,10 +93,10 @@ def lanes(root):
         sys.exit(f"check-lane-isolation: {error.args[0]}")
 
 
-def cargo_tree(cargo, root, selection, *extra, stderr=subprocess.PIPE):
+def cargo_tree(cargo, root, selection, *extra, edges="normal,build,dev", stderr=subprocess.PIPE):
     # Normal, build and dev edges: a lane's check and tests compile all three.
     # Offline: main fetched everything first.
-    return subprocess.run([cargo, "tree", "--offline", *selection, "--edges", "normal,build,dev", *extra],
+    return subprocess.run([cargo, "tree", "--offline", *selection, "--edges", edges, *extra],
                           cwd=root, stdout=subprocess.PIPE, stderr=stderr, text=True)
 
 
@@ -105,12 +115,86 @@ def check(cargo, root, lane, selection, forbidden=None):
         if line.strip():
             name, version = line.split()[:2]
             resolved.setdefault(name, set()).add(version.removeprefix("v"))
+    return forbidden_packages(cargo, root, selection, resolved, forbidden)
+
+
+def forbidden_packages(cargo, root, selection, resolved, forbidden):
     problems = []
     for package, name in sorted(forbidden.items()):
         for version in sorted(resolved.get(package, ())):
             why = cargo_tree(cargo, root, selection, "--invert", f"{package}@{version}", "--depth", "6")
             problems.append(f"resolves {name} ({package}), through:\n{(why.stdout or why.stderr).rstrip()}")
     return problems
+
+
+def resolved_features(cargo, root, selection):
+    """Each package the selection resolves with each set of features it
+    resolves it with, as (name, version, features), or None if Cargo fails."""
+    # Without what only procedural macros use: `cargo tree` prints a package
+    # built for both the host and the target once, though the features beneath
+    # it can differ.
+    result = cargo_tree(cargo, root, selection, "--prefix", "none", "--format", "{p}|{f}|",
+                        edges="normal,build,dev,no-proc-macro", stderr=None)
+    if result.returncode:
+        return None
+    resolved = set()
+    for line in filter(str.strip, result.stdout.splitlines()):
+        package, features, _repeated = line.split("|")
+        name, version = package.split()[:2]
+        resolved.add((name, version.removeprefix("v"), features))
+    return resolved
+
+
+def check_test_graph(cargo, root, lane, package, laned):
+    """Describes how `package`'s library tests, as scripts/test-lib builds
+    them, resolve another graph than `laned`, their lane's own."""
+    selection = ("--locked", "--no-default-features", "--package", package,
+                 "--package", TEST_GRAPHS, "--features", f"{TEST_GRAPHS}/{lane}")
+    resolved = resolved_features(cargo, root, selection)
+    if resolved is None:
+        return ["does not resolve, above"]
+    resolved = {entry for entry in resolved if entry[0] != TEST_GRAPHS}
+    versions = {}
+    for name, version, _features in resolved:
+        versions.setdefault(name, set()).add(version)
+    problems = forbidden_packages(cargo, root, selection, versions, FORBIDDEN[lane])
+    problems += [f"selects {name}'s `{other}`, another lane's implementation"
+                 for name, _version, features in sorted(resolved) for other in ("host", "ui")
+                 if other != lane and name.startswith("cagents") and other in features.split(",")]
+    if problems:
+        return problems
+    # Another set of features is another copy of the package, and of everything
+    # above it, for each run to compile.
+    for name, version, features in sorted(resolved - laned):
+        lanes_own = " or ".join(sorted(f"[{own}]" for *of, own in laned if of == [name, version]))
+        problems.append(f"resolves {name} {version} with [{features}], the lane with {lanes_own or 'none of it'}; "
+                        f"make the `{lane}` feature in {TEST_GRAPHS}' Cargo.toml select what the lane does")
+    return problems
+
+
+def check_test_graphs(cargo, root, variables):
+    """Yields what is wrong with TEST_GRAPHS and the selections it is in."""
+    # Whatever features a build has, nothing it selects can then bring it in.
+    described = subprocess.run([cargo, "metadata", "--offline", "--no-deps", "--format-version", "1"],
+                               cwd=root, stdout=subprocess.PIPE, text=True)
+    if described.returncode:
+        yield "cargo metadata failed, above"
+        return
+    for package in json.loads(described.stdout)["packages"]:
+        if any(dependency["name"] == TEST_GRAPHS for dependency in package["dependencies"]):
+            yield f"{package['name']} depends on {TEST_GRAPHS}, which only scripts/test-lib may select"
+    for lane, selection in variables.items():
+        if TEST_GRAPHS in lane_manifest.parse_lane(lane, " ".join(selection)).packages:
+            yield f"the {lane} lane selects {TEST_GRAPHS}, which only scripts/test-lib may select"
+    for lane, features in TEST_FEATURES.items():
+        added = ("--features", ",".join(features)) if features else ()
+        laned = resolved_features(cargo, root, (*variables[lane], *added))
+        if laned is None:
+            yield f"the {lane} lane's test selection does not resolve, above"
+            continue
+        for package in lane_manifest.parse_lane(lane, " ".join(variables[lane])).packages:
+            for problem in check_test_graph(cargo, root, lane, package, laned):
+                yield f"{package} tested alone in the {lane} lane's graph {problem}"
 
 
 def main():
@@ -134,6 +218,9 @@ def main():
         failed |= bool(problems)
     for problem in check(arguments.cargo, arguments.root, "cagents/ui", ROOT_UI_SELECTION, ROOT_UI_FORBIDDEN):
         print(f"check-lane-isolation: the cagents/ui crate {problem}", file=sys.stderr)
+        failed = True
+    for problem in check_test_graphs(arguments.cargo, arguments.root, variables):
+        print(f"check-lane-isolation: {problem}", file=sys.stderr)
         failed = True
     if failed:
         return 1

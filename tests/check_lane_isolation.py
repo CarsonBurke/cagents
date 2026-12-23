@@ -56,7 +56,7 @@ class LaneIsolationTests(unittest.TestCase):
         }, workspace=True)
         # The application talks to the CEF browser host through its crate
         # without the engine.
-        self.package("crates/cagents-ui", "cagents-ui",
+        self.package("crates/cagents-ui", "cagents-ui", features={"browser-protocol-fixture": []},
                      dependencies={
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
             "libcosmic": '{ path = "../../markers/libcosmic" }',
@@ -88,15 +88,30 @@ class LaneIsolationTests(unittest.TestCase):
         self.package("crates/transcript", "cagents-ui-transcript", dependencies={
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
         })
+        self.test_graphs()
         self.write_vars(VARS)
 
-    def package(self, directory, name, features=None, dependencies=None, workspace=False):
+    def test_graphs(self, **changed):
+        """The package scripts/test-lib selects beside the one it tests."""
+        self.package("crates/test-graphs", "cagents-test-graphs", features={
+            "cli": ["dep:cagents", "dep:cagents-cli"],
+            "host": ["dep:cagents", "cagents/host", "dep:cagents-host"],
+            "ui": ["dep:cagents", "cagents/ui", "dep:cagents-ui", "cagents-ui/browser-protocol-fixture"],
+            **changed,
+        }, dependencies={
+            name: f'{{ path = "{path}", default-features = false, optional = true }}'
+            for name, path in (("cagents", "../.."), ("cagents-cli", "../cagents-cli"),
+                               ("cagents-host", "../cagents-host"), ("cagents-ui", "../cagents-ui"),
+                               ("libcosmic", "../../markers/libcosmic"))
+        }, library=False)
+
+    def package(self, directory, name, features=None, dependencies=None, workspace=False, library=True):
         path = self.root / directory
         (path / "src").mkdir(parents=True, exist_ok=True)
-        (path / "src/lib.rs").write_text("")
+        (path / "src" / ("lib.rs" if library else "main.rs")).write_text("" if library else "fn main() {}\n")
         manifest = ""
         if workspace:
-            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate", "crates/settings", "crates/accounts", "crates/composer", "crates/transcript", "crates/browser-host", "crates/browser-import"]\n'
+            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate", "crates/settings", "crates/accounts", "crates/composer", "crates/transcript", "crates/browser-host", "crates/browser-import", "crates/test-graphs"]\n'
                          'resolver = "3"\n\n')
         manifest += f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n'
         if features is not None:
@@ -253,6 +268,73 @@ class LaneIsolationTests(unittest.TestCase):
         result = self.run_check()
         self.assertEqual(result.returncode, 1)
         self.assertIn("the composer lane resolves the transcript (cagents-ui-transcript)", result.stderr)
+
+    def assert_refused(self, *messages):
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        for message in messages:
+            self.assertIn(message, result.stderr)
+        return result
+
+    def test_the_test_graphs_must_not_select_both_ui_and_host(self):
+        both = ["dep:cagents", "cagents/ui", "cagents/host"]
+        for lane, package, other in (("ui", "cagents-ui", "host"), ("host", "cagents-host", "ui")):
+            with self.subTest(lane=lane):
+                self.test_graphs(**{lane: [*both, f"dep:{package}"]})
+                self.assert_refused(f"cagents tested alone in the {lane} lane's graph selects cagents's `{other}`, "
+                                    "another lane's implementation")
+        # One feature naming another selects both too.
+        self.test_graphs(ui=["host", "cagents/ui", "dep:cagents-ui", "cagents-ui/browser-protocol-fixture"])
+        self.assert_refused("cagents tested alone in the ui lane's graph resolves the daemon (cagents-host), through:",
+                            "cagents tested alone in the ui lane's graph resolves Ghostty (ghostty-vt-sys), through:")
+
+    def test_the_cli_test_graph_selects_neither_implementation(self):
+        self.test_graphs(cli=["dep:cagents-cli", "cagents/ui"])
+        self.assert_refused("cagents-cli tested alone in the cli lane's graph resolves SQLite (rusqlite), through:",
+                            "cagents-cli tested alone in the cli lane's graph selects cagents's `ui`")
+
+    def test_a_test_graph_must_not_resolve_what_its_lane_may_not(self):
+        self.test_graphs(host=["dep:cagents", "cagents/host", "dep:cagents-host", "dep:libcosmic"])
+        self.assert_refused("cagents-host tested alone in the host lane's graph resolves libcosmic (libcosmic), through:")
+
+    def test_no_package_may_depend_on_the_test_graphs(self):
+        # Behind a feature no lane selects, it would still reach whatever
+        # build selects that feature. Cargo ignores a dependency without a
+        # library, but not the features it selects.
+        manifest = self.root / "crates/cagents-ui/Cargo.toml"
+        original = manifest.read_text()
+        for optional, table in (("", "dependencies"), (", optional = true", "dependencies"), ("", "build-dependencies"),
+                                ("", "dev-dependencies"), ("", "target.'cfg(windows)'.dependencies")):
+            with self.subTest(table=table, optional=bool(optional)):
+                dependency = f'cagents-test-graphs = {{ path = "../test-graphs"{optional} }}\n'
+                manifest.write_text(original + (dependency if table == "dependencies" else f"\n[{table}]\n{dependency}"))
+                # Without the dependency back, which would be a cycle Cargo refuses itself.
+                self.test_graphs(ui=["dep:cagents", "cagents/ui"])
+                graphs = self.root / "crates/test-graphs/Cargo.toml"
+                graphs.write_text("".join(line for line in graphs.read_text().splitlines(keepends=True)
+                                          if not line.startswith("cagents-ui =")))
+                self.assert_refused("cagents-ui depends on cagents-test-graphs, which only scripts/test-lib may select")
+
+    def test_no_lane_may_select_the_test_graphs(self):
+        self.write_vars(dict(VARS, dictate=VARS["dictate"] + " --package cagents-test-graphs"))
+        self.assert_refused("the dictate lane selects cagents-test-graphs, which only scripts/test-lib may select")
+
+    def test_a_test_graph_that_falls_behind_its_lane_is_refused(self):
+        # The lane's tests of one package now ask for a feature of a package
+        # another one shares: tested alone, that one would build its own copy.
+        self.package("markers/shared", "shared", features={"extra": []})
+        for name in ("cagents-host", "cagents-cli"):
+            manifest = self.root / f"crates/{name}/Cargo.toml"
+            manifest.write_text(manifest.read_text() + 'shared = { path = "../../markers/shared" }\n')
+        manifest = self.root / "crates/cagents-host/Cargo.toml"
+        manifest.write_text(manifest.read_text() +
+                            '\n[dev-dependencies]\nshared = { path = "../../markers/shared", features = ["extra"] }\n')
+        result = self.assert_refused(
+            "cagents tested alone in the host lane's graph resolves shared 0.1.0 with [], the lane with [extra]; "
+            "make the `host` feature in cagents-test-graphs' Cargo.toml select what the lane does")
+        # The daemon's own tests ask for it, and the other lanes don't.
+        self.assertNotIn("cagents-host tested alone", result.stderr)
+        self.assertNotIn("in the cli lane's graph", result.stderr)
 
     def test_a_selection_cargo_cannot_resolve_fails_with_its_error(self):
         self.write_vars(dict(VARS, dictate="--package no-such-package"))
