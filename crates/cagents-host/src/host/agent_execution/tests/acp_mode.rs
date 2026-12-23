@@ -983,7 +983,7 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
         let held = {
             let mut store = registry.lock().unwrap();
             let mut other = request.clone();
-            (0..crate::agent_execution::concurrency::DEFAULT_PER_CALLER)
+            (0..crate::agent_execution::concurrency::DEFAULT_TOTAL)
                 .map(|index| {
                     other.idempotency_key = format!("held-slot-{index}");
                     store.submit_agent(&Origin::User, &other, now()).unwrap()

@@ -6,7 +6,7 @@
 //! session, never a file. Reading confers no control, like listing.
 
 use super::{SharedHost, directory};
-use crate::host::file_revision::FileRevision;
+use crate::host::file_revision::{FileRevision, modified_unix_ms};
 use crate::{
     agent::Provider,
     agent_execution::{
@@ -25,7 +25,6 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fs::Metadata,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -508,6 +507,81 @@ fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) -> 
     Ok(())
 }
 
+/// A session's conversation with its provider, and the file it is saved in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::host) struct Conversation {
+    pub provider: Provider,
+    /// The provider's ID for it.
+    pub id: String,
+    pub transcript: PathBuf,
+    /// The provider's directory, which holds all its transcripts.
+    pub home: PathBuf,
+    /// Where its agent was started.
+    pub directory: PathBuf,
+}
+
+/// The conversation `id` is in now, for a provider that saves it in a
+/// transcript file: Claude and Codex. `saved` locates a chat that only a
+/// saved pane holds, as in [`source`].
+pub(in crate::host) fn conversation(
+    host: &SharedHost,
+    id: TerminalId,
+    saved: Option<&Launch>,
+) -> Result<Conversation, String> {
+    let source = source(host, id, true, saved)?;
+    let transcript = source.path()?;
+    let Launch {
+        provider,
+        recipe,
+        session_id,
+        ..
+    } = source.launch;
+    Ok(Conversation {
+        provider,
+        id: session_id.unwrap_or_default(),
+        transcript,
+        home: provider
+            .session_root(&recipe)
+            .ok_or("Cannot locate the provider's history")?,
+        directory: recipe.working_directory,
+    })
+}
+
+/// The provider's ID for the conversation `id` was last seen in. Unlike
+/// [`conversation`], it asks neither a terminal nor the file system.
+pub(in crate::host) fn conversation_id(
+    host: &SharedHost,
+    id: TerminalId,
+    saved: Option<&Launch>,
+) -> Option<String> {
+    source(host, id, false, saved).ok()?.launch.session_id
+}
+
+/// Every session with an agent, including chats that only a saved pane holds
+/// and terminals whose agent has exited, with those chats' launches.
+/// `standing` adds usage limits and prompt caches.
+pub(in crate::host) fn sessions(
+    host: &SharedHost,
+    standing: bool,
+) -> Result<(Vec<Member>, HashMap<TerminalId, Launch>), String> {
+    let mut listing = directory::list(
+        host,
+        &Authority::default(),
+        directory::Wanted::Scope(Scope::All),
+        true,
+        standing,
+    )?;
+    add_exited_terminals(host, &mut listing)?;
+    let directory::Listing {
+        caller,
+        mut sessions,
+        saved,
+        ..
+    } = listing;
+    sessions.extend(caller);
+    Ok((sessions, saved))
+}
+
 /// What locates a session's saved provider history.
 pub(super) struct Source {
     launch: Launch,
@@ -695,7 +769,7 @@ impl Source {
 
     /// When the provider last saved this conversation, in Unix milliseconds.
     pub(super) fn modified(&self) -> Option<u64> {
-        modified(&std::fs::metadata(self.path().ok()?).ok()?)
+        modified_unix_ms(&std::fs::metadata(self.path().ok()?).ok()?)
     }
 
     fn acp_log(&self) -> Result<std::fs::File, String> {
@@ -743,7 +817,7 @@ impl Source {
             let mut history = json_lines::Log::new(file, &metadata, decoder)?;
             let entries = page(&mut history, query, &recognize);
             if self.launch.provider == Provider::Muse || history.has_revision(&metadata) {
-                return Ok((modified(&metadata), entries?));
+                return Ok((modified_unix_ms(&metadata), entries?));
             }
         }
         Err("Antigravity's saved transcript changed during the read. Try again.".into())
@@ -766,7 +840,7 @@ impl Source {
             return self.acp_page(query, recognize);
         }
         let rollout = Rollout::open(&self.path()?)?;
-        let at = modified(rollout.metadata());
+        let at = modified_unix_ms(rollout.metadata());
         match rollouts.open(rollout, query.before.is_some()) {
             Ok(mut history) => {
                 let result = page(&mut *history, query, &recognize);
@@ -782,19 +856,10 @@ impl Source {
         // A writer changed the descriptor between indexing and replay. Use a
         // single forward read of a freshly opened revision.
         let rollout = Rollout::open(&self.path()?)?;
-        let at = modified(rollout.metadata());
+        let at = modified_unix_ms(rollout.metadata());
         let entries = page(&mut Whole(Arc::new(rollout.read().0)), query, recognize)?;
         Ok((at, entries))
     }
-}
-
-fn modified(metadata: &Metadata) -> Option<u64> {
-    let since_epoch = metadata
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    u64::try_from(since_epoch.as_millis()).ok()
 }
 
 /// The recent rollout snapshots requested by the daemon. Lookups still
@@ -1614,7 +1679,7 @@ mod tests {
     fn open_codex(source: &Source, rollouts: &Rollouts) -> (Option<u64>, Box<dyn History>) {
         let rollout = Rollout::open(&source.path().unwrap()).unwrap();
         (
-            modified(rollout.metadata()),
+            modified_unix_ms(rollout.metadata()),
             rollouts.open(rollout, false).unwrap(),
         )
     }
