@@ -281,21 +281,64 @@ fn the_inventory_budget_still_caps_a_daemon_that_keeps_restoring() {
     );
 }
 
+/// A device window asks the device's daemon, through the bridge that never
+/// starts one, and its steps name the computer to run them on.
 #[test]
-fn inspection_refuses_remote_before_resolving_an_ordinary_starting_bridge() {
-    let called = std::cell::Cell::new(0);
-    let remote = inspect_existing_daemon(true, || {
-        called.set(called.get() + 1);
-        panic!("an ordinary selected bridge must not be resolved by inspection");
-    });
-    assert!(remote.unwrap_err().contains("unavailable"));
-    assert_eq!(called.get(), 0);
-    let local = inspect_existing_daemon(false, || {
-        called.set(called.get() + 1);
-        Err("private local connection result".into())
-    });
-    assert_eq!(local.unwrap_err(), "private local connection result");
-    assert_eq!(called.get(), 1, "the guard must preserve local inspection");
+fn a_device_window_inspects_its_devices_daemon_without_starting_it() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_STARTUP_INSPECTION";
+    const TEST: &str =
+        "app::startup_gate::tests::a_device_window_inspects_its_devices_daemon_without_starting_it";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    crate::device::save(crate::device::Device {
+        name: "build-host".into(),
+        host: "fixture-device".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    crate::device::select(Some("build-host")).unwrap();
+    let app = crate::app::tests::context_inspector_test_app(false);
+    let bridge = app.startup_inspection_endpoint().unwrap();
+    assert_eq!(
+        bridge,
+        crate::device::registry()
+            .primary()
+            .existing_socket_path()
+            .unwrap()
+    );
+    assert_ne!(
+        bridge,
+        crate::terminal::ipc::daemon_socket_path().unwrap(),
+        "new work's bridge may start the device's daemon; an inspection never does"
+    );
+    let notice = retained_notice(DETAIL);
+    assert!(notice.message.starts_with("The update of build-host "));
+    assert!(
+        notice
+            .message
+            .contains("run `cagents daemon stop` on build-host and reopen cagents here."),
+        "{}",
+        notice.message
+    );
 }
 
 #[test]
@@ -774,7 +817,10 @@ fn a_late_retained_restore_settles_the_previously_waiting_pane() {
     );
     assert!(app.startup_gate.reported && app.startup_gate.retained);
     assert!(app.startup_gate.late_restore.is_none());
-    assert_eq!(app.startup_gate.reported_notice(), Some(RETAINED_NOTICE));
+    assert_eq!(
+        app.startup_gate.reported_notice(),
+        Some(retained_text(None).as_str())
+    );
     assert!(app.notice_stands(NoticeKey::StartupRecovery));
     assert_eq!(
         app.startup_terminal_tab_status(card),
@@ -907,7 +953,7 @@ fn window_retry_replies_from_the_current_workspace_after_an_incomplete_launch() 
     );
     drop(app.startup_state_inspected(answer));
     assert!(app.startup_gate.reported);
-    assert_eq!(reported(&app), Some(RETAINED_NOTICE));
+    assert_eq!(reported(&app), Some(retained_text(None).as_str()));
 
     let startup = app.status.take().unwrap();
     assert_eq!(startup.key, Some(NoticeKey::StartupRecovery));
@@ -1018,7 +1064,7 @@ fn a_retired_worker_keeps_occupancy_until_its_original_completion() {
     let produced = Arc::new(AtomicUsize::new(0));
     let entered = Arc::clone(&produced);
     let (release, held) = std::sync::mpsc::channel();
-    let original = inspection_task(context, false, move || {
+    let original = inspection_task(context, move || {
         entered.fetch_add(1, Ordering::SeqCst);
         // Dropping the sender on any parent panic also unblocks this worker.
         held.recv_timeout(Duration::from_secs(40))
@@ -1102,7 +1148,7 @@ fn a_retired_worker_keeps_occupancy_until_its_original_completion() {
             assert!(next.ticket > ticket);
             let entered = Arc::clone(&produced);
             let socket = app.startup_gate.fixture_endpoint.clone().unwrap();
-            let next = inspection_task(next, false, move || {
+            let next = inspection_task(next, move || {
                 entered.fetch_add(1, Ordering::SeqCst);
                 Ok(Observation {
                     socket,
@@ -1924,7 +1970,7 @@ fn a_stopped_update_leads_with_its_steps_whichever_build_wrote_it() {
     for message in [OLDER_RETAINED_JOB, current.as_str()] {
         let failure = update_failure(message);
         assert!(failure.retained);
-        assert_eq!(failure.notice.message, RETAINED_NOTICE);
+        assert_eq!(failure.notice.message, retained_text(None));
         assert!(failure.notice.message.contains("cagents daemon stop"));
         // The same warning the window's own inspection raises for the hold.
         assert_eq!(failure.notice.severity, NoticeSeverity::Warning);
