@@ -234,7 +234,8 @@ or **Alt+I**, shows or hides it. Each header counts what its section holds, so
 a collapsed one still reads at a glance, and every header keeps its chevron.
 Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
-remembers the order and which sections are expanded.
+remembers the order and which sections are expanded. A header short of room in a
+narrow inspector has no grip; widen the inspector to move its section.
 
 An inspector takes about a third of its pane, and less of a wide one. In a pane
 too narrow to show both, it floats over the side instead. Drag its edge to
@@ -244,7 +245,7 @@ back; double-click the edge for the default width. The sidebar's edge works the
 same way, and closes to its rail.
 
 - **Environment** always heads the inspector. Its header names the device the
-  pane works on and ends with the pane's controls: a new terminal in its
+  pane works on, or shows only its icon in a narrow inspector, and ends with the pane's controls: a new terminal in its
   folder, open in your editor, show in the file manager, and the inspector
   toggle. Expand it for the project, its folder and the branch with its
   upstream.

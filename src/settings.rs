@@ -1294,46 +1294,47 @@ pub struct AppSettings {
     /// conversation changes what they start with.
     #[serde(default)]
     pub new_agents: NewAgents,
-    /// How an inspector gives way to its pane, short of
-    /// [`Self::inspector_width`].
+    /// The widths chosen for inspectors where [`Self::inspector_width`] is
+    /// not what decides.
     #[serde(default)]
     pub inspector_fit: InspectorFit,
 }
 
-/// How wide an inspector is where its pane can't spare the widest it gets,
-/// [`AppSettings::inspector_width`]. Dragging an inspector in such a pane
-/// changes these rather than how wide every other inspector may be.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// How wide the person dragged an inspector in panes with less room than
+/// [`AppSettings::inspector_width`] is for, by about how wide the pane is.
+/// Absent, an inspector takes a part of its pane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InspectorFit {
-    /// The part of its pane an inspector takes.
-    pub share: f32,
-    /// How narrow that part makes it, at most.
-    pub narrow_width: f32,
-    /// How wide one is that floats over a pane too narrow to dock it.
-    pub floating_width: f32,
+    /// In the narrowest panes that dock one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub narrow_width: Option<f32>,
+    /// In a pane about 1000 pixels wide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub medium_width: Option<f32>,
+    /// In a pane about 1270 pixels wide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wide_width: Option<f32>,
+    /// Floating over a pane too narrow to dock it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floating_width: Option<f32>,
 }
 
 impl InspectorFit {
-    /// The parts of a pane an inspector may take.
-    pub const SHARES: std::ops::RangeInclusive<f32> = 0.01..=1.0;
-
-    /// Whether every value is one an inspector can be drawn from.
+    /// Whether every width is one an inspector can have.
     pub fn is_valid(&self) -> bool {
-        let widths = layout_metrics::INSPECTOR_MIN_WIDTH..=layout_metrics::INSPECTOR_MAX_WIDTH;
-        Self::SHARES.contains(&self.share)
-            && widths.contains(&self.narrow_width)
-            && widths.contains(&self.floating_width)
-    }
-}
-
-impl Default for InspectorFit {
-    fn default() -> Self {
-        Self {
-            share: layout_metrics::INSPECTOR_SHARE,
-            narrow_width: layout_metrics::INSPECTOR_NARROW_WIDTH,
-            floating_width: layout_metrics::INSPECTOR_FLOATING_WIDTH,
-        }
+        [
+            self.narrow_width,
+            self.medium_width,
+            self.wide_width,
+            self.floating_width,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|width| {
+            (layout_metrics::INSPECTOR_MIN_WIDTH..=layout_metrics::INSPECTOR_MAX_WIDTH)
+                .contains(&width)
+        })
     }
 }
 
@@ -2717,7 +2718,7 @@ impl AppSettings {
         }
         if !self.inspector_fit.is_valid() {
             return Err(SettingsError::Invalid(
-                "inspector_fit must hold a share between 0.01 and 1.0 and widths between 200 and 480",
+                "inspector_fit widths must be between 200 and 480",
             ));
         }
         if !(0.25..=1.0).contains(&self.chat_content_fraction) {

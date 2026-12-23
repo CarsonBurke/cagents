@@ -1017,15 +1017,9 @@ impl Cagents {
     /// when docked, and a width of its own when floating over the content;
     /// see [`InspectorWidths`].
     pub(super) fn pane_inspector_width(&self, card: CardId) -> f32 {
-        self.inspector_width_from(InspectorWidths::of(&self.settings), card)
-    }
-
-    /// The width the pane's inspector has while `widths` decide it.
-    fn inspector_width_from(&self, widths: InspectorWidths, card: CardId) -> f32 {
-        let place = self.inspector_place(card);
         // A pane not measured yet is taken to have room.
         let pane = pane_width(&self.workspace, card).unwrap_or(f32::MAX);
-        widths.width(pane, place)
+        InspectorWidths::of(&self.settings).width(pane, self.inspector_place(card))
     }
 
     /// Where the pane draws its inspector, or would if it were open.
@@ -1440,6 +1434,15 @@ impl Cagents {
             },
             |card| card_indices.position(&durable.cards, card),
         );
+        // A pane taken off screen during a drag takes the handle with it, so
+        // nothing else ends the drag.
+        if self.pane_inspectors.drag.is_some_and(|drag| {
+            !workspace
+                .visibility(drag.card)
+                .is_some_and(crate::workspace::VisibilityClass::is_mounted)
+        }) {
+            self.pane_inspectors.finish_drag();
+        }
         self.release_undrawn_agents_holds();
     }
 
@@ -1579,11 +1582,10 @@ impl Cagents {
             || card_control_id(card, "inspector.resize"),
             |chrome| chrome.inspector_resize_id.clone(),
         );
-        let maximum = InspectorWidths::most(
-            pane_width(&self.workspace, card).unwrap_or(f32::MAX),
-            self.inspector_place(card),
-        );
-        let default_width = self.inspector_width_from(InspectorWidths::default(), card);
+        let pane = pane_width(&self.workspace, card).unwrap_or(f32::MAX);
+        let place = self.inspector_place(card);
+        let maximum = InspectorWidths::most(pane, place);
+        let default_width = InspectorWidths::of(&self.settings).default_width(pane, place);
         let splitter = Splitter::new(
             id,
             inspector::RESIZE_HANDLE_NAME,

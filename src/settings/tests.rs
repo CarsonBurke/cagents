@@ -3395,9 +3395,10 @@ fn inspector_width_round_trips_only_within_rendered_bounds() {
 #[test]
 fn inspector_fit_round_trips_and_an_unusable_one_is_refused() {
     let fit = InspectorFit {
-        share: 0.42,
-        narrow_width: 210.0,
-        floating_width: 260.0,
+        narrow_width: Some(210.0),
+        medium_width: None,
+        wide_width: Some(300.0),
+        floating_width: Some(260.0),
     };
     let settings = AppSettings {
         inspector_fit: fit,
@@ -3411,18 +3412,16 @@ fn inspector_fit_round_trips_and_an_unusable_one_is_refused() {
     assert_eq!(load(&path).unwrap().inspector_fit, fit);
 
     for fit in [
-        InspectorFit { share: 0.0, ..fit },
-        InspectorFit { share: 1.5, ..fit },
         InspectorFit {
-            share: f32::NAN,
+            medium_width: Some(f32::NAN),
             ..fit
         },
         InspectorFit {
-            narrow_width: layout_metrics::INSPECTOR_MIN_WIDTH - 1.0,
+            narrow_width: Some(layout_metrics::INSPECTOR_MIN_WIDTH - 1.0),
             ..fit
         },
         InspectorFit {
-            floating_width: layout_metrics::INSPECTOR_MAX_WIDTH + 1.0,
+            floating_width: Some(layout_metrics::INSPECTOR_MAX_WIDTH + 1.0),
             ..fit
         },
     ] {

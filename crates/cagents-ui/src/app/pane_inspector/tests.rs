@@ -1436,12 +1436,13 @@ fn pressing_the_content_beneath_an_overlay_puts_it_back() {
     // The card is as tall as what it holds, so the pane's foot is the
     // dimmed content, which answers the press as Escape does, and
     // nothing of the content beneath it.
-    assert!(press(iced::Point::new(
-        narrow.width / 2.0,
-        narrow.height - 4.0
-    )));
+    assert!(press(iced::Point::new(20.0, narrow.height - 4.0)));
     // The card's own top edge, between its controls, does not.
-    assert!(!press(iced::Point::new(narrow.width / 2.0, CARD_GAP + 1.0)));
+    let panel = app.pane_inspector_width(card);
+    assert!(!press(iced::Point::new(
+        narrow.width - panel / 2.0,
+        CARD_GAP + 1.0
+    )));
 }
 
 #[test]

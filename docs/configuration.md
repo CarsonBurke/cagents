@@ -188,7 +188,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `browser_search_url` | string | `"https://duckduckgo.com/?q={query}"` | HTTP(S) search URL containing `{query}` |
 | `sidebar_width` | float | `260.0` | `180.0` through `420.0` |
 | `inspector_width` | float | `380.0` | `200.0` through `480.0`. The widest an inspector gets, in a pane with room for it; see [Inspector width](#inspector-width) |
-| `inspector_fit` | table | see [Inspector width](#inspector-width) | How wide an inspector is where its pane has less room |
+| `inspector_fit` | table | empty | Widths chosen by dragging an inspector in a narrower pane; see [Inspector width](#inspector-width) |
 | `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace every new pane takes beside others (Settings → Appearance → **New pane width**) |
 | `panes_side_by_side` | integer | `6` | `2` through `8`. The most panes **Fit panes to window** lays out across the workspace, and the narrowest **Cycle pane width** preset, one of this many. Fewer fit where a pane would be narrower than 480 logical pixels, so a 2560 px window with the sidebar open fits four |
 | `terminal_scrollback_mib` | integer | `16` | `0` through `1024` MiB, allocated lazily. Applies to terminals started after the change. Legacy line preferences migrate at 1 KiB per requested line, rounded up to MiB; an explicit MiB value wins |
@@ -279,28 +279,28 @@ modifiers, joined by `+`. Names are case-insensitive.
 
 ## Inspector width
 
-A pane gives its inspector part of its width, so a narrow pane has a narrow
-inspector:
+A pane gives its inspector 30% of its width, but at least 240 pixels and at
+most `inspector_width`, so a narrow pane has a narrow inspector. A docked
+inspector always leaves its pane's content 400 pixels, and one floating over a
+pane too narrow to dock it is 300 wide.
+
+Dragging an inspector's edge sets its width in panes of about that size only. In
+a wide pane that is `inspector_width`, also in **Settings → Inspector**. The
+widths for narrower panes are kept here, each from `200.0` through `480.0` and
+absent until you drag one there:
 
 ```toml
 inspector_width = 380.0
 
 [inspector_fit]
-share = 0.3
-narrow_width = 240.0
-floating_width = 300.0
+narrow_width = 220.0    # panes up to 800 pixels wide
+medium_width = 260.0    # about 1000 pixels
+wide_width = 320.0      # about 1270 pixels
+floating_width = 280.0  # floating over a pane too narrow to dock it
 ```
 
-- `share`, from `0.01` through `1.0`, is the part of the pane the inspector
-  takes. It takes no more than `inspector_width` and no less than
-  `narrow_width`.
-- `narrow_width`, from `200.0` through `480.0`, gives way only where the pane's
-  content would be left with less than 400 pixels.
-- `floating_width`, from `200.0` through `480.0`, is the width of an inspector
-  shown over a pane too narrow to dock it, up to `inspector_width`.
-
-Dragging an inspector's edge sets whichever of these decides the width in a
-pane of that size. `inspector_width` is also in **Settings → Inspector**.
+A pane between two of these sizes gets a width between theirs. Double-clicking
+the edge removes what was chosen for panes of that size.
 
 ## Terminal themes
 

@@ -8082,7 +8082,7 @@ fn busy_inspector() -> (Cagents, CardId) {
         number,
         relation,
         by_subagent: false,
-        current_branch: number == 4021,
+        current_branch: false,
         pull_request: Some(PullRequest {
             number,
             title: title.into(),
@@ -8166,11 +8166,16 @@ fn a_narrow_inspector_keeps_its_controls_apart_and_inside_it() {
     let (mut app, card) = busy_inspector();
     let renderer = crate::app::tests::headless_renderer();
     let size = iced::Size::new(1600.0, 1100.0);
-    app.settings.inspector_fit.share = 1.0;
     for files in [false, true] {
         app.context_sections.changes_shown = files;
         for width in [200.0, 240.0, 300.0, 380.0] {
             app.settings.inspector_width = width;
+            app.settings.inspector_fit = crate::settings::InspectorFit {
+                narrow_width: Some(width),
+                medium_width: Some(width),
+                wide_width: Some(width),
+                floating_width: None,
+            };
             assert_eq!(app.pane_inspector_width(card), width);
             let mut element = app.card_view(card, true, false);
             let mut tree = Tree::new(&element);
@@ -8224,9 +8229,10 @@ fn zz_save(
     files: bool,
 ) {
     use iced::advanced::renderer::{Headless, Style};
-    let Some(out) = std::env::var_os("RUST_CI_OUT").map(std::path::PathBuf::from) else {
+    let out = std::path::PathBuf::from("/var/tmp/inspector-share-renders");
+    if !out.is_dir() {
         return;
-    };
+    }
     let mut renderer = crate::app::tests::headless_renderer();
     element.as_widget().draw(
         tree,

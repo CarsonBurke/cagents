@@ -1666,6 +1666,7 @@ impl Cagents {
             // branch, then half its switch, then how the list is arranged;
             // what acts on the branch stays.
             let mut wanted = 1
+                + leading.len()
                 + usize::from(copy_branch.is_some())
                 + usize::from(panel.upload.is_some())
                 + arrange.len()
@@ -2717,6 +2718,7 @@ pub(super) mod tests {
         app.sidebar_model = sidebar::test_support::panel_model();
         app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
         let card = app.workspace.focused().unwrap();
+        drop(app.workspace.resize_viewport(1600.0));
         let project = app.sidebar_model.projects[0].id;
         let repository = app.sidebar_model.projects[0].repository.clone();
         let worktree = app.sidebar_model.projects[0].worktrees[0].path.clone();
