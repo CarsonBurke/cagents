@@ -31,9 +31,14 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 use serde::{Deserialize, Serialize};
 
+mod accounts;
 pub mod pairing;
 mod work;
 
+pub use accounts::{
+    AccountProvider, AccountState, AccountUsage, Accounts, LimitWait, LimitWaitChange,
+    LimitWaitState, SessionLimit, UsageWindow,
+};
 pub use work::{
     Check, CheckCounts, CheckState, PullRequestPage, PullRequestState, ReviewState, Work,
     WorkChanges, WorkCommit, WorkItem, WorkProject, WorkPullRequest, WorkSize,
@@ -498,6 +503,23 @@ pub enum Call {
         prompt: String,
         idempotency_key: String,
     },
+    /// Read the computer's accounts and what each has left, in the reply's
+    /// `accounts`, from the readings the computer has. Under
+    /// [`Feature::Usage`].
+    #[serde(rename = "accounts.read")]
+    ReadAccounts {},
+    /// Read how a conversation that ran out of usage goes on, in the reply's
+    /// `limit`, which is absent when it doesn't wait for usage. Under
+    /// [`Feature::LimitWaits`].
+    #[serde(rename = "limit.read")]
+    ReadLimitWait { session: String },
+    /// Decide how it goes on, answered with its `limit` as it then is. Under
+    /// [`Feature::LimitWaits`] and [`Feature::StartWork`].
+    #[serde(rename = "limit.change")]
+    ChangeLimitWait {
+        session: String,
+        change: LimitWaitChange,
+    },
 }
 
 fn is_zero(count: &u32) -> bool {
@@ -553,6 +575,9 @@ impl Call {
         "history.search",
         "history.reopen",
         "history.resume",
+        "accounts.read",
+        "limit.read",
+        "limit.change",
     ];
 
     /// What this call may do on the computer. Classified without a fallback
@@ -581,7 +606,8 @@ impl Call {
             | Self::UnwatchWork {}
             | Self::ReadPullRequest { .. }
             | Self::ReadWorkChanges { .. }
-            | Self::ReadWorkFile { .. } => Access::Read,
+            | Self::ReadWorkFile { .. }
+            | Self::ReadLimitWait { .. } => Access::Read,
             Self::AcknowledgeNotification { .. }
             | Self::RegisterPush { .. }
             | Self::UnregisterPush { .. }
@@ -605,7 +631,13 @@ impl Call {
             | Self::CreateChannel { .. }
             | Self::StartSession { .. }
             | Self::ReopenConversation { .. }
-            | Self::ResumeConversation { .. } => Access::StartWork,
+            | Self::ResumeConversation { .. }
+            // Whose accounts the computer has is shown only to a phone that
+            // may choose among them.
+            | Self::ReadAccounts {}
+            // Going on with a conversation its limit stopped spends another
+            // account's usage.
+            | Self::ChangeLimitWait { .. } => Access::StartWork,
         }
     }
 }
@@ -726,6 +758,12 @@ pub struct Reply {
     /// The `history.search` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<Box<SavedConversations>>,
+    /// The `accounts.read` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Box<Accounts>>,
+    /// The `limit.read` or `limit.change` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Box<LimitWait>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -852,6 +890,14 @@ pub enum Feature {
     /// it. The last two are for a phone paired to allow
     /// [`Feature::StartWork`].
     History,
+    /// The `accounts.read` op, for a phone paired to allow
+    /// [`Feature::StartWork`], and each [`Session::limit`]: what the
+    /// computer's accounts have left, and which agents ran out.
+    Usage,
+    /// The `limit.read` and `limit.change` ops: how a conversation that ran
+    /// out of usage goes on. The last is for a phone paired to allow
+    /// [`Feature::StartWork`].
+    LimitWaits,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -1254,6 +1300,10 @@ pub struct Session {
     /// The provider's last reported failure, such as a usage limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// The usage limit that keeps it from going on. Under
+    /// [`Feature::Usage`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<SessionLimit>,
     /// Unix milliseconds of the conversation's last saved activity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_at: Option<u64>,

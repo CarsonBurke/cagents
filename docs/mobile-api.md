@@ -22,7 +22,9 @@ can also read saved command and tool output, reported file diffs and stored
 images, and send an image with a message; with `multiple_images`, several
 images with one message. With `terminal_history`, it can read what a terminal
 agent printed above its screen. With `history`, it can find the conversations
-the computer's providers keep, open or not, and go on with one.
+the computer's providers keep, open or not, and go on with one. With
+`usage`, it can read what the computer's accounts have left, and with
+`limit_waits`, how a conversation that ran out of usage goes on.
 
 ## Connecting
 
@@ -249,6 +251,8 @@ Decide by features, never by comparing `server_version`.
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
 | `work` | The `work` event, and `work.watch`, `work.unwatch`, `work.pull_request`, `work.changes` and `work.file`: the branches and pull requests in progress, and what each says and changes. See [Work in progress](#work-in-progress). |
 | `history` | `history.search`, and, for a phone paired to start work, `history.reopen` and `history.resume`: finding the conversations the computer's providers keep and going on with one. See [Saved conversations](#saved-conversations). |
+| `usage` | `accounts.read`, for a phone paired to start work, and each session's `limit`: what the computer's accounts have left and when it resets, and which agents ran out. See [Accounts and usage limits](#accounts-and-usage-limits). |
+| `limit_waits` | `limit.read`, and, for a phone paired to start work, `limit.change`: how a conversation that ran out of usage goes on. See [Accounts and usage limits](#accounts-and-usage-limits). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -361,6 +365,9 @@ Detail requests return one page in the request's `ok` reply.
 | `history.search` | `query`, `project`, `from` | Answers with `saved`: the conversations in the computer's open projects, or in `project`, that match. See [Saved conversations](#saved-conversations). |
 | `history.reopen` | `session` | Opens the session a saved conversation is open in, reopening it if its provider stopped, and answers with `session`. |
 | `history.resume` | `conversation`, `prompt`, `idempotency_key` | Starts an agent that goes on with a saved conversation from `prompt`, and answers as `session.start` does. |
+| `accounts.read` | | Answers with `accounts`: each provider's accounts and what they have left. See [Accounts and usage limits](#accounts-and-usage-limits). |
+| `limit.read` | `session` | Answers with `limit`: how a conversation that ran out of usage goes on. Without it, the conversation doesn't wait for usage. |
+| `limit.change` | `session`, `change` | Has it go on now (`start`), stay stopped (`stop`) or go on by itself again (`again`), and answers with its `limit` as it then is. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
 the composing ops after `interrupt`, need the conversation to be watched.
@@ -524,7 +531,7 @@ Each session has an `id`, its `lineage` (the conversation it continues),
 (the label from an agent's first accepted task, when available),
 `project`, `directory`, `activity` (`idle`, `working`, `waiting`, or
 `unknown`, as for one that has exited),
-`exited`, `failure`, `active_at` (Unix milliseconds) and `watchable`. A
+`exited`, `failure`, `limit`, `active_at` (Unix milliseconds) and `watchable`. A
 session started as an agent has `agent`, with its `owner` (`user`, `session`
 or `automation`), the owning session's `owner_lineage`, and `run`, its run
 state. On a listed terminal agent, `terminal_watchable: true` advertises
@@ -1257,6 +1264,70 @@ when it takes long to start. One that couldn't start is `start_failed` with
 the reason. To find out what became of a request whose answer was lost, repeat
 it: whatever has happened to the conversation since, the computer answers for
 the agent that key started, if it started one.
+
+### Accounts and usage limits
+
+On a computer with the `usage` feature, `accounts.read` answers with
+`accounts`: the accounts of the providers the computer uses, in the desktop's
+order.
+
+```json
+{"read_at":1700000000000,"providers":[{"id":"claude","label":"Claude Code","accounts":[{"name":"Work","plan":"Max 20x","default":true,"state":"limited","back_at":1700009000000,"observed_at":1699999880000,"windows":[{"label":"5-hour","left_percent":0,"resets_at":1700009000000}]}]}]}
+```
+
+These are the readings the computer already has, which it renews on its own
+schedule. Asking for them never asks a provider, so a client can ask as often
+as it shows them. Times are Unix milliseconds on the computer's clock;
+`read_at` is that clock when it answered. Account names can be e-mail
+addresses, so the op needs the phone to be paired to start work, as the
+accounts in `work.options` do, and is `not_allowed` otherwise.
+
+A provider has its `id` and `label`; `automatic` when nobody chose a default
+account, so that new work goes to the account with the most room; and
+`unreported` when it doesn't say what its accounts have left. Oh My Pi's own
+sign-ins aren't listed. Each account has:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | What the desktop calls it: the person's name for it, else its address. |
+| `plan` | Its plan, when known. |
+| `default` | The person chose it for new work. |
+| `state` | `ok`; `limited`, out of usage; `signed_out`; `unavailable`, when it couldn't be read; or `unread`, when it hasn't been yet. |
+| `detail` | Why it is `unavailable`, or `limited` without a limit of its own, to show the person. |
+| `back_at` | When a `limited` account can take work again, when known. |
+| `observed_at` | When it was last read. |
+| `stale` | That is too long ago to take the figures as how things are now. |
+| `windows` | Its limits, each a `label`, a `left_percent` from 0 to 100, `resets_at` when known, and `refilled` when it has reset since it was read, so that `left_percent` no longer holds. |
+| `extra` | Paid use beyond the plan, in words. |
+
+A session's `limit` is there while a usage limit keeps its agent from going
+on. `resets_at` is when that limit resets. Without it, `reset` is when the
+provider said it does, in its own words, when it said so. A limit whose
+`resets_at` has passed no longer holds, though the session may still carry it.
+
+On a computer with the `limit_waits` feature, `limit.read` says how such a
+conversation goes on. A chat that ran out waits, and goes on by itself: with
+its own account once that has usage again, or with another of the provider's
+accounts once one has. The answer's `limit` is absent when the conversation
+doesn't wait, or is about to go on. It has:
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `waiting`, it goes on by itself; `ended`, the person said it doesn't; `overdue`, usage came back so long ago that the person starts it; or `unsure`, it may have been asked to go on already, so the person looks at it first. |
+| `until`, `back` | When it can go on, when known, and whether that has passed. |
+| `own` | It goes on only with its own account. |
+| `account` | The person's name for the account it waits for. |
+| `ready` | The accounts read as having usage left: started now, it goes on with one of these. |
+
+`account` and `ready` are left out for a phone that may not start work.
+
+`limit.change` does what the desktop's buttons do, and needs the phone to be
+paired to start work. With `start`, the computer picks an account with usage
+left, moves the conversation there and asks its agent to go on from where it
+stopped. Say so before you send it: it spends that account's usage. A change
+the conversation no longer needs is refused with the reason. After
+`outcome_unknown`, the agent may have been asked already: read `limit` and the
+conversation again, and don't repeat the change unless the person asks again.
 
 ## Compatibility
 
