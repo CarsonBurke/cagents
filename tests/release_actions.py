@@ -162,10 +162,27 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("\nrun-name: ${{ inputs.commit && format('Qualify {0}', inputs.commit) || '' }}\n", workflow())
         release_jobs = jobs()
         qualify = release_jobs["qualify"]
-        self.assertIn("    if: github.event_name == 'workflow_dispatch'\n", qualify)
-        self.assertNotIn("continue-on-error:", qualify)
-        check = qualify.index('run: scripts/release-actions require-qualifiable "$COMMIT"')
-        self.assertLess(check, qualify.index("COMMIT: ${{ inputs.commit || github.sha }}"))
+        # Whole, since a condition, an environment or a shallow checkout could each let an unchecked commit by.
+        settings, *steps = qualify.split("      - name: ")
+        self.assertEqual(textwrap.dedent(settings), textwrap.dedent("""\
+            name: Choose the commit to qualify
+            if: github.event_name == 'workflow_dispatch'
+            runs-on: ubuntu-24.04
+            timeout-minutes: 10
+            permissions:
+              contents: read
+            outputs:
+              commit: ${{ steps.commit.outputs.commit }}
+            steps:
+            """))
+        checkout, check, choose = (re.sub(r"(?m)^ +", "", step).splitlines()[1:] for step in steps)
+        self.assertEqual(checkout[0], "if: inputs.commit != ''")
+        self.assertEqual(checkout[2:], ["with:", "fetch-depth: 0", "persist-credentials: false"])
+        self.assertEqual(check, ["if: inputs.commit != ''", "env:", "COMMIT: ${{ inputs.commit }}",
+                                 'run: scripts/release-actions require-qualifiable "$COMMIT"'])
+        self.assertEqual([line for line in choose if line],
+                         ["id: commit", "env:", "COMMIT: ${{ inputs.commit || github.sha }}",
+                          "run: printf 'commit=%s\\n' \"$COMMIT\" >> \"$GITHUB_OUTPUT\""])
         # The commit chosen there is the only one a build may take: the run's own is a later one of main.
         self.assertEqual(workflow().count("github.sha"), qualify.count("github.sha"))
         self.assertNotIn("GITHUB_SHA", workflow())
@@ -1053,7 +1070,6 @@ class ReleaseActions(unittest.TestCase):
         released = self.tag("0.2.5", "security", "actions")
         candidate = self.release_commit("0.2.6", "security", "actions")
         tip = self.release_commit("0.2.7", "security", "actions")
-        self.git("tag", "v0.2.x", tip)
         self.git("checkout", "-q", "-b", "side", candidate)
         side = self.release_commit("0.2.8", "security", "actions")
         self.git("checkout", "-q", "main")
@@ -1072,6 +1088,15 @@ class ReleaseActions(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn(reason, error)
         self.assertIn("only a run on main", qualify(candidate, ref="refs/heads/side")[1])
+
+        # The newest release is the highest version, not the last name, and only a version's tag is a release.
+        self.git("tag", "v0.2.10", candidate)
+        self.git("tag", "v0.2.9", released)
+        self.git("tag", "v9-preview", tip)
+        code, error = qualify(candidate)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{candidate} is in v0.2.10 already", error)
+        self.assertEqual(qualify(tip), (0, ""))
 
         path = self.repo / ".github/workflows/release.yml"
         path.write_text(path.read_text() + "# changed\n")
