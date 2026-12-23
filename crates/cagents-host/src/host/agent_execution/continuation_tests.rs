@@ -3475,9 +3475,20 @@ fn a_run_that_ran_out_after_a_takeover_leaves_its_conversation_where_it_is() {
         registry.claim_agent_interaction(agent.agent, None)
     })
     .unwrap();
+    // The limit can be seen before the run it stopped has settled. Until then
+    // nobody can tell whose turn it was.
+    let host = &agent.chat.host;
+    let chat = agent.chat.chat.id;
+    let judged = |continuations: &Continuations| {
+        let stop = Stop::new(Turn::of(host, chat).unwrap(), now());
+        continuations.judge(host, chat, stop, None, now()).unwrap()
+    };
+    let courier = agent.chat.continuations();
+    assert!(matches!(judged(courier.continuations()), Verdict::Wait(_)));
     std::fs::write(agent.chat.root.join("limit-release"), "").unwrap();
     agent.assert_failed_at_the_limit(run);
     agent.chat.settled();
+    assert!(matches!(judged(courier.continuations()), Verdict::Leave));
     agent.chat.assert_stays(2);
 }
 
