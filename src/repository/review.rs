@@ -44,13 +44,12 @@ pub trait PullRequestGit: Send + Sync {
         cancellation: &CancellationToken,
     ) -> Result<Option<String>, RepositoryError>;
 
+    /// Fetches the pull request's ends. The range's `base_tip` is the
+    /// fetch's `base` whenever it names one.
     fn fetch_pull_request_range(
         &self,
         worktree: &Path,
-        remote: &str,
-        number: u64,
-        base_branch: &ValidatedBranchName,
-        expected_head: &Oid,
+        fetch: &PullRequestFetch,
         cancellation: &CancellationToken,
     ) -> Result<PullRequestRange, RepositoryError>;
 
@@ -100,21 +99,10 @@ impl<E: ProcessExecutor> PullRequestGit for RepositoryService<E> {
     fn fetch_pull_request_range(
         &self,
         worktree: &Path,
-        remote: &str,
-        number: u64,
-        base_branch: &ValidatedBranchName,
-        expected_head: &Oid,
+        fetch: &PullRequestFetch,
         cancellation: &CancellationToken,
     ) -> Result<PullRequestRange, RepositoryError> {
-        RepositoryService::fetch_pull_request_range(
-            self,
-            worktree,
-            remote,
-            number,
-            base_branch,
-            expected_head,
-            cancellation,
-        )
+        RepositoryService::fetch_pull_request_range(self, worktree, fetch, cancellation)
     }
 
     fn range_diff_entries(
@@ -157,12 +145,7 @@ impl<E: ProcessExecutor> PullRequestGit for RepositoryService<E> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReviewOperation {
     Remotes,
-    FetchRange {
-        remote: String,
-        number: u64,
-        base_branch: ValidatedBranchName,
-        head: Oid,
-    },
+    FetchRange(PullRequestFetch),
     RangeEntries {
         old: Oid,
         new: Oid,
@@ -343,7 +326,7 @@ impl ReviewOperation {
     pub fn repository(&self) -> Option<&GitHubRepoKey> {
         match self {
             Self::Remotes
-            | Self::FetchRange { .. }
+            | Self::FetchRange(_)
             | Self::RangeEntries { .. }
             | Self::PruneRefs { .. } => None,
             Self::Context(key)
@@ -376,7 +359,7 @@ impl ReviewOperation {
     /// Whether it changes the checkout: a fetch into, or a deletion of, the
     /// review's private refs. Its GitHub changes change only GitHub.
     pub fn mutates(&self) -> bool {
-        matches!(self, Self::FetchRange { .. } | Self::PruneRefs { .. })
+        matches!(self, Self::FetchRange(_) | Self::PruneRefs { .. })
     }
 
     /// Whether every value it carries is one a review sends. The services
@@ -390,7 +373,7 @@ impl ReviewOperation {
         }
         match self {
             Self::Remotes | Self::RangeEntries { .. } | Self::MatchRemote(_) => Ok(()),
-            Self::FetchRange { remote, number, .. } => {
+            Self::FetchRange(PullRequestFetch { remote, number, .. }) => {
                 // Only a remote's name, never a path or an option: Git takes
                 // a bare name that isn't a configured remote as a path, so
                 // `answer` also requires one the checkout configures.
@@ -526,7 +509,7 @@ impl ReviewOperation {
                 )));
             }
         }
-        if let Self::FetchRange { remote, .. } = &self {
+        if let Self::FetchRange(PullRequestFetch { remote, .. }) = &self {
             let remotes = git.remotes(worktree, cancellation)?;
             let configured = remotes.iter().any(|configured| {
                 configured.name == *remote
@@ -547,19 +530,9 @@ impl ReviewOperation {
         Ok(match self {
             Self::Remotes => ReviewAnswer::Remotes(git.remotes(worktree, c)?),
             Self::MatchRemote(_) => ReviewAnswer::MatchedRemote(matched_remote),
-            Self::FetchRange {
-                remote,
-                number,
-                base_branch,
-                head,
-            } => ReviewAnswer::Range(git.fetch_pull_request_range(
-                worktree,
-                &remote,
-                number,
-                &base_branch,
-                &head,
-                c,
-            )?),
+            Self::FetchRange(fetch) => {
+                ReviewAnswer::Range(git.fetch_pull_request_range(worktree, &fetch, c)?)
+            }
             Self::RangeEntries { old, new } => {
                 ReviewAnswer::Entries(git.range_diff_entries(worktree, &old, &new, c)?)
             }

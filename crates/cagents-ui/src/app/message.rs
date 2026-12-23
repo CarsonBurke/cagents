@@ -195,6 +195,12 @@ pub enum Message {
         project_id: ProjectId,
         result: Result<crate::repository::GitHubRead, String>,
     },
+    /// The GitHub repository an opening project's remotes name, ahead of
+    /// what gh says of it.
+    RepositoryIdentified {
+        project_id: ProjectId,
+        repository: crate::github::GitHubRepoKey,
+    },
     RepositoryLoaded {
         open_cards: bool,
         project_id: ProjectId,

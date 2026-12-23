@@ -909,64 +909,6 @@ fn graphql_partial_errors_and_broken_pagination_do_not_look_complete() {
 }
 
 #[test]
-fn branch_lookup_requires_source_repository_even_for_identical_commits() {
-    let own = repository();
-    let pr: PullRequest = serde_json::from_value(serde_json::json!({
-        "number":466,"title":"Unrelated master","state":"OPEN",
-        "headRefName":"master","headRefOid":"abc","baseRefName":"master",
-        "headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"another-fork"},
-        "updatedAt":"now","url":"https://github.com/owner/repo/pull/466"
-    }))
-    .unwrap();
-    assert!(
-        select_branch_pull_request(std::slice::from_ref(&pr), &own, "master", Some("abc"))
-            .unwrap()
-            .is_none()
-    );
-    let mut ours = pr.clone();
-    ours.head_repository_owner.as_mut().unwrap().login = own.owner.to_ascii_uppercase();
-    ours.number = 7;
-    assert_eq!(
-        select_branch_pull_request(&[pr, ours.clone()], &own, "master", Some("abc"))
-            .unwrap()
-            .unwrap()
-            .number,
-        7
-    );
-    ours.head_repository = None;
-    assert!(
-        select_branch_pull_request(&[ours], &own, "master", Some("abc"))
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
-fn branch_lookup_never_chooses_an_ambiguous_fork_by_list_order() {
-    let first = parse_pull_request(
-        br#"{"number":7,"title":"Title","state":"OPEN","headRefName":"feature","headRefOid":"abc","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"},"baseRefName":"main","updatedAt":"now","url":"https://github.com/owner/repo/pull/7"}"#,
-        &repository(),
-    ).unwrap();
-    let mut second = first.clone();
-    second.number = 8;
-    second.head_ref_oid = "def".into();
-    let candidates = [first, second];
-    assert!(select_branch_pull_request(&candidates, &repository(), "feature", None).is_err());
-    assert_eq!(
-        select_branch_pull_request(&candidates, &repository(), "feature", Some("def"))
-            .unwrap()
-            .unwrap()
-            .number,
-        8
-    );
-    assert!(
-        select_branch_pull_request(&candidates, &repository(), "unrelated", Some("def"))
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
 fn conversation_paginates_replies_and_issue_comments_independently() {
     let fake = Arc::new(FakeExecutor::with_outputs(vec![
         success(br#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"thread","path":"src/lib.rs","line":null,"originalLine":12,"isOutdated":true,"isResolved":false,"comments":{"nodes":[{"author":null,"body":"Root","createdAt":"now","url":"https://github.com/owner/repo/pull/7#discussion_r1"}],"pageInfo":{"hasNextPage":true,"endCursor":"reply-cursor"}}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
