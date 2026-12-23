@@ -67,7 +67,7 @@ impl<S: Eq + Hash, K: Copy + Eq + Hash> SameNames<S, K> {
             if rows.len() < 2 {
                 continue;
             }
-            rows.sort_unstable_by_key(|id| position(id));
+            rows.sort_unstable_by_key(&position);
             let mut taken = HashSet::new();
             let mut new = Vec::new();
             for id in rows {

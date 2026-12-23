@@ -50,7 +50,8 @@ pub fn agent_label(name: &str, task: Option<&str>) -> String {
 
 /// The name and task line shared by pane titles and coordination rows.
 /// An agent without a name is named by its task's short form
-/// ([`request_title`]), as its conversation is, with no task after it; "an agent" names only an agent with neither.
+/// ([`request_title`]), as its conversation is, with no task after it; "an
+/// agent" names only an agent with neither.
 pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<String>) {
     fn preview(text: &str, limit: usize) -> Option<String> {
         let text = crate::names::normalize_card_name(text)?;
@@ -1294,7 +1295,7 @@ mod tests {
             ("", None),
             ("#\n\n```\n**\n", None),
         ] {
-            assert_eq!(task_line(task).as_deref(), line, "{task:?}");
+            assert_eq!(request_title(task).as_deref(), line, "{task:?}");
         }
         // The first of two tasks.
         assert_eq!(

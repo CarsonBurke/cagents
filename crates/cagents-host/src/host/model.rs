@@ -759,7 +759,7 @@ impl Registry {
                             crate::workspace_model::UNNAMED_CONVERSATION,
                             ChannelTitleSource::Prompt as i64,
                             ChannelTitleSource::Provider as i64,
-                            "muse",
+                            "Muse",
                         ],
                         |row| row.get::<_, String>(0),
                     )?
