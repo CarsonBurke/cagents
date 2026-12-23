@@ -6,25 +6,12 @@
 //! a way to ask for changes with it instead.
 
 use super::commands::Outgoing;
-use super::request_card::Card;
+use super::request_card::{Card, refusal};
 use super::*;
 use crate::app::decision_inbox::AnswerRejection;
 
 /// What the composer is for while a plan waits.
 pub(super) const ASK_FOR_CHANGES: &str = "Ask for changes to the plan";
-
-/// The answer that turns `plan` down, which is how changes to it are asked
-/// for.
-fn refusal(plan: &chat::Request) -> Option<&chat::Choice> {
-    let refuses = plan
-        .subject
-        .as_ref()
-        .and_then(|subject| subject.refuses.as_ref());
-    plan.actions.iter().find(|choice| match refuses {
-        Some(refuses) => &choice.id == refuses,
-        None => chat::declines(&choice.id),
-    })
-}
 
 impl Runtime {
     /// The plan waiting for an answer that can say what to change in it.

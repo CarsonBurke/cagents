@@ -216,6 +216,7 @@ pub(super) use pull_request_links::Board as PullRequestBoard;
 mod plan_text;
 mod reattach;
 mod request_card;
+mod request_keys;
 pub(super) use closed_draft::closed_draft_source_matches;
 pub(super) mod blocked_recovery;
 mod pane_resume;
@@ -4458,6 +4459,8 @@ pub(super) struct Runtime {
     denial_notes: HashSet<String>,
     /// The card of each pending request.
     request_cards: request_card::Cards,
+    /// The card one of whose answers has the keyboard, as it last said.
+    keyboard_card: Option<u64>,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,

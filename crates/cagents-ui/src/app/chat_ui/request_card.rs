@@ -196,6 +196,19 @@ fn opened(drawn: &[Drawn]) -> Vec<FileView> {
         .collect()
 }
 
+/// The answer that refuses `request` and nothing more: the turn goes on.
+pub(super) fn refusal(request: &chat::Request) -> Option<&chat::Choice> {
+    let named = request
+        .subject
+        .as_ref()
+        .and_then(|subject| subject.refuses.as_ref());
+    request.actions.iter().find(|choice| match named {
+        Some(named) => &choice.id == named,
+        // A provider that offers to cancel stops the turn with it.
+        None => chat::declines(&choice.id) && !matches!(choice.id.as_str(), "cancel" | "abort"),
+    })
+}
+
 impl Card {
     fn new(request: &chat::Request, theme: SyntaxTheme) -> Self {
         let shown = |text: &str| spelled_out(text).into_owned();
@@ -375,11 +388,14 @@ impl Cards {
         self.cards.get(request)
     }
 
+    /// The card made with this serial, unless it is gone.
+    pub(super) fn made(&self, serial: u64) -> Option<&Card> {
+        self.cards.values().find(|card| card.serial == serial)
+    }
+
     /// The cards on screen, from the top.
     pub(super) fn in_order(&self) -> impl Iterator<Item = &Card> {
-        self.order
-            .iter()
-            .filter_map(|serial| self.cards.values().find(|card| card.serial == *serial))
+        self.order.iter().filter_map(|serial| self.made(*serial))
     }
 
     fn by_serial(&mut self, serial: u64) -> Option<&mut Card> {
@@ -448,8 +464,12 @@ impl Cards {
 
     /// The file that holds the changes a card can't show.
     pub(super) fn whole(&self, serial: u64) -> Option<std::path::PathBuf> {
-        let card = self.cards.values().find(|card| card.serial == serial)?;
-        card.subject.as_ref()?.whole.as_ref().map(Into::into)
+        self.made(serial)?
+            .subject
+            .as_ref()?
+            .whole
+            .as_ref()
+            .map(Into::into)
     }
 
     /// Notes that `path` was opened, which may hold what a card can't show.

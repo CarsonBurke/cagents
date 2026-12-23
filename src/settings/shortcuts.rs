@@ -794,6 +794,13 @@ pub(super) const LINUX_FIXED_SHORTCUTS: &[FixedShortcut] = &[
         font_zoom_delta: None,
     },
     FixedShortcut {
+        label: "Answer a request from the message box",
+        chords: &["Shift+Tab"],
+        scope: "Chat",
+        refusal: "This chord is reserved for Answer a request from the message box",
+        font_zoom_delta: None,
+    },
+    FixedShortcut {
         label: "Increase font size",
         chords: &["Ctrl+=", "Ctrl+Plus", "Ctrl+Shift+=", "Ctrl+Shift+Plus"],
         scope: "Editor",
@@ -853,6 +860,13 @@ pub(super) const MACOS_FIXED_SHORTCUTS: &[FixedShortcut] = &[
         chords: &["Ctrl+Tab", "Ctrl+Shift+Tab"],
         scope: "Navigation",
         refusal: "This chord is reserved for Cycle recent panes",
+        font_zoom_delta: None,
+    },
+    FixedShortcut {
+        label: "Answer a request from the message box",
+        chords: &["Shift+Tab"],
+        scope: "Chat",
+        refusal: "This chord is reserved for Answer a request from the message box",
         font_zoom_delta: None,
     },
     FixedShortcut {

@@ -4354,33 +4354,19 @@ impl Cagents {
                 }
             }
             Action::Answer(submission) => {
-                if self.validate_answer_submission(&submission).is_err() {
-                    return Task::none();
-                }
-                let target = submission.target;
-                let request_id = submission.request.id.clone();
-                let Some(runtime) = self.chat_runtime(target) else {
-                    return Task::none();
-                };
-                let answers = runtime.answers_with(&submission.request, &submission.action);
-                let command = Command::Answer {
-                    request_id: request_id.clone(),
-                    action: submission.action,
-                    answers,
-                };
-                if let Some(task) = self.enqueue_chat_command(
-                    target,
-                    command,
-                    Carrying::Nothing,
-                    None,
-                    LatestReader::Follow,
-                ) {
-                    self.decision_inbox
-                        .note_answer_sent(submission.session, &request_id);
-                    return task;
-                }
-                return Task::none();
+                return self.answer_request(*submission).unwrap_or_else(Task::none);
             }
+            Action::CloseDenialNote(target, request) => {
+                return self.close_denial_note(target, &request);
+            }
+            Action::FocusRequest(target) => return self.focus_request(target),
+            Action::RefuseRequest(target, serial) => return self.refuse_request(target, serial),
+            Action::RequestKeyboard(target, serial, held) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.note_request_keyboard(serial, held);
+                }
+            }
+            Action::RequestKeyHeld => {}
             Action::PromptAnswering(target, enabled) => {
                 let Some(runtime) = self.chat_runtime(target) else {
                     return Task::none();

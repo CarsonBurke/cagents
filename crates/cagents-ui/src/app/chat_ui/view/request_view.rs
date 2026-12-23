@@ -9,7 +9,7 @@
 //! scrolls.
 
 use super::*;
-use crate::app::chat_ui::request_card::{Card, Drawn, FileEvent, FileView};
+use crate::app::chat_ui::request_card::{Card, Drawn, FileEvent, FileView, refusal};
 use crate::chat::subject::{says_more, spelled_out};
 
 /// The column that holds the names of a request's details, so that their
@@ -23,6 +23,17 @@ pub(in crate::app::chat_ui) enum RequestSurface {
     /// the card makes clear that the request belongs to the main conversation.
     TranscriptOverSubagent,
     Permissions,
+}
+
+/// The keys a card says it takes, which are only ever the ones that work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::app::chat_ui) enum CardKeys {
+    /// None that the card can speak for.
+    None,
+    /// Shift+Tab in the composer moves the keyboard to this card.
+    FromComposer,
+    /// One of its answers has the keyboard.
+    Answering,
 }
 
 /// A pending request and what its card needs to draw it.
@@ -42,6 +53,7 @@ pub(in crate::app::chat_ui) struct RequestCard<'a> {
     /// Whether the cards just moved, and a press may not be meant for them.
     pub(in crate::app::chat_ui) settling: bool,
     pub(in crate::app::chat_ui) surface: RequestSurface,
+    pub(in crate::app::chat_ui) keys: CardKeys,
     pub(in crate::app::chat_ui) prompt_answering: Option<crate::prompt_answering_ui::PromptNote>,
     /// The conversation's directory, which paths are shown relative to.
     pub(in crate::app::chat_ui) directory: &'a std::path::Path,
@@ -70,6 +82,7 @@ impl<'a> RequestCard<'a> {
             available: true,
             settling: false,
             surface: RequestSurface::Transcript,
+            keys: CardKeys::None,
             prompt_answering: None,
             directory: std::path::Path::new(""),
             width: 600.0,
@@ -125,7 +138,7 @@ impl<'a> RequestCard<'a> {
             ))
             .padding(step::GAP_M)
             .width(Length::Fill);
-        match self.card {
+        let card = match self.card {
             // A press begun on a card that was replaced must not end on the
             // one that took its place.
             Some(kept) => {
@@ -139,7 +152,28 @@ impl<'a> RequestCard<'a> {
                 crate::interaction::keyed_list_rows(vec![(key, card.into())])
             }
             None => card.into(),
+        };
+        let Some(kept) = self.card_with_keys() else {
+            return card;
+        };
+        if !self.available || refusal(self.request).is_none() {
+            return card;
         }
+        // Escape with the keyboard on the card refuses, once whatever has the
+        // keyboard inside it has no use for the key.
+        let (target, serial) = (self.target, kept.serial);
+        crate::interaction::focused_unclaimed_key(card, move |event| {
+            escape(event, || Action::RefuseRequest(target, serial))
+        })
+    }
+
+    /// The card, where keys answer it: in the conversation, and unless it is
+    /// a question, which is a form of its own.
+    fn card_with_keys(&self) -> Option<&'a Card> {
+        self.card.filter(|_| {
+            self.surface != RequestSurface::Permissions
+                && self.request.kind != chat::RequestKind::Question
+        })
     }
 
     fn heading(&self) -> Vec<Element<'a, Message>> {
@@ -590,7 +624,7 @@ impl<'a> RequestCard<'a> {
                 let refuse = self.answer(choice);
                 move |_: String| refuse.clone()
             });
-        widget::column::with_children(vec![
+        let note: Element<'a, Message> = widget::column::with_children(vec![
             design::caption(field.label.as_str())
                 .class(cosmic::theme::Text::Custom(design::muted_text))
                 .into(),
@@ -622,25 +656,27 @@ impl<'a> RequestCard<'a> {
         ])
         .spacing(step::GAP_XS)
         .width(Length::Fill)
-        .into()
+        .into();
+        // Escape here puts the note away, rather than refuse with half of it
+        // written, and a key still held from what opened it does nothing.
+        crate::interaction::focused_key(note, move |event| {
+            escape(event, || {
+                Action::CloseDenialNote(target, request.id.clone())
+            })
+            .or_else(|| held_enter(event))
+        })
     }
 
     /// The answer the card draws as its main one. That is how it looks and
     /// nothing more: no key gives it unless the reader moved to it.
     fn main_answer(&self) -> Option<&'a chat::Choice> {
-        let request = self.request;
-        if self.noting && denial_noted(request, self.answers) {
-            return noted_refusal(request);
-        }
-        match request.kind {
-            chat::RequestKind::Approval => self.card.and_then(Card::main_answer),
-            // Approving wouldn't send what the reader wrote.
-            chat::RequestKind::Plan if self.revising => None,
-            chat::RequestKind::Plan if request.subject.is_some() => {
-                self.card.and_then(Card::main_answer)
-            }
-            _ => primary_answer(request),
-        }
+        highlighted_answer(
+            self.request,
+            self.card,
+            self.answers,
+            self.noting,
+            self.revising,
+        )
     }
 
     /// The answers the agent offered: the narrowest yes, the no beside it,
@@ -685,6 +721,7 @@ impl<'a> RequestCard<'a> {
                     .into(),
             );
         }
+        let with_keys = self.card_with_keys();
         let mut controls: Vec<Element<'a, Message>> = ordered
             .into_iter()
             .map(|choice| {
@@ -695,14 +732,19 @@ impl<'a> RequestCard<'a> {
                 }
                 .on_press_maybe(self.answerable().then(|| self.answer(choice)));
                 // Custom IDs retain state globally in iced. The transcript
-                // and popup render the same answers simultaneously, so only
-                // the popup copy receives its keyboard-navigation ID.
+                // and popup render the same answers simultaneously, so each
+                // names its own.
                 let control: Element<'a, Message> = match self.surface {
                     RequestSurface::Permissions => control
                         .id(answer_control_id(self.target, self.card, choice))
                         .into(),
                     RequestSurface::Transcript | RequestSurface::TranscriptOverSubagent => {
-                        control.into()
+                        match with_keys {
+                            Some(card) => control
+                                .id(card_answer_id(self.target, card.serial, &choice.id))
+                                .into(),
+                            None => control.into(),
+                        }
                     }
                 };
                 if choice.description.is_empty() || lists_terms(request, choice) {
@@ -719,33 +761,142 @@ impl<'a> RequestCard<'a> {
             && self.surface != RequestSurface::Permissions
             && noted_refusal(request).is_some()
         {
-            controls.push(
-                crate::ui_controls::button::quiet("Deny with a note")
-                    .on_press_maybe(
-                        self.available.then(|| {
-                            action(Action::DenialNote(self.target, request.id.clone(), true))
-                        }),
-                    )
-                    .into(),
-            );
+            // Escape puts a note away with what was written in it.
+            let opener =
+                crate::ui_controls::button::quiet(if denial_noted(request, self.answers) {
+                    "Return to your note"
+                } else {
+                    "Deny with a note"
+                })
+                .on_press_maybe(
+                    self.available
+                        .then(|| action(Action::DenialNote(self.target, request.id.clone(), true))),
+                );
+            controls.push(match with_keys {
+                Some(card) => opener.id(note_opener_id(self.target, card.serial)).into(),
+                None => opener.into(),
+            });
         }
-        let answers = widget::row::with_children(controls)
+        let answers: Element<'a, Message> = widget::row::with_children(controls)
             .spacing(step::GAP_S)
             .align_y(Alignment::Center)
             // Answers wrap rather than run off the edge of a narrow pane: an
             // answer a reader cannot see is an answer they do not have.
-            .wrap();
-        if terms.is_empty() {
-            return answers.into();
+            .wrap()
+            .into();
+        let mut rows = vec![match with_keys {
+            Some(card) => self.pressed_with_keys(card, answers),
+            None => answers,
+        }];
+        if !terms.is_empty() {
+            rows.push(
+                widget::column::with_children(terms)
+                    .spacing(step::GAP_XS)
+                    .into(),
+            );
         }
-        widget::column::with_children(vec![
-            answers.into(),
-            widget::column::with_children(terms)
-                .spacing(step::GAP_XS)
-                .into(),
-        ])
-        .spacing(step::GAP_S)
-        .into()
+        rows.extend(self.key_hints());
+        widget::column::with_children(rows)
+            .spacing(step::GAP_S)
+            .into()
+    }
+
+    /// `answers`, which say when one of them has the keyboard, and which a
+    /// key held down never presses: it may have been held since before the
+    /// reader saw what it would answer.
+    fn pressed_with_keys(
+        &self,
+        card: &Card,
+        answers: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let (target, serial) = (self.target, card.serial);
+        let known = self.keys == CardKeys::Answering;
+        let reported = crate::interaction::focus_reported(answers, move |focused| {
+            let held = focused.is_some();
+            (held != known).then(|| action(Action::RequestKeyboard(target, serial, held)))
+        });
+        crate::interaction::focused_key(reported, held_enter)
+    }
+
+    /// The keys that answer this card from where the keyboard is.
+    fn key_hints(&self) -> Option<Element<'a, Message>> {
+        match self.keys {
+            CardKeys::None => None,
+            CardKeys::FromComposer => {
+                let chord =
+                    crate::shortcut_hints::fixed_chord(crate::shortcut_hints::ANSWER_REQUEST)?;
+                Some(crate::interaction::key_hints([(
+                    &[chord][..],
+                    "in the message box to answer with keys",
+                )]))
+            }
+            CardKeys::Answering => {
+                let enter: (&[&str], &'a str) = (&["Enter"], "choose");
+                let refuse = refusal(self.request).map(|choice| {
+                    let choice = self
+                        .card
+                        .and_then(|card| card.answer(&choice.id))
+                        .unwrap_or(choice);
+                    let refuse: (&[&str], &'a str) = (&["Escape"], choice.label.as_str());
+                    refuse
+                });
+                Some(crate::interaction::key_hints(
+                    std::iter::once(enter).chain(refuse),
+                ))
+            }
+        }
+    }
+}
+
+/// What Escape does where `does` says, or nothing while it is held down: the
+/// press that is still going was for something else.
+fn escape(event: &keyboard::Event, does: impl FnOnce() -> Action) -> Option<Message> {
+    match event {
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modifiers,
+            repeat,
+            ..
+        } if modifiers.is_empty() => Some(action(if *repeat {
+            Action::RequestKeyHeld
+        } else {
+            does()
+        })),
+        _ => None,
+    }
+}
+
+/// Takes the repeats of an Enter held down, which answer nothing.
+fn held_enter(event: &keyboard::Event) -> Option<Message> {
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            repeat: true,
+            ..
+        }
+    )
+    .then(|| action(Action::RequestKeyHeld))
+}
+
+/// The answer a card highlights: the refusal while the reader writes its
+/// note, or what allows the least, once all of it was there to see.
+pub(in crate::app::chat_ui) fn highlighted_answer<'a>(
+    request: &'a chat::Request,
+    card: Option<&'a Card>,
+    answers: &Answers,
+    noting: bool,
+    revising: bool,
+) -> Option<&'a chat::Choice> {
+    if noting && denial_noted(request, answers) {
+        return noted_refusal(request);
+    }
+    match request.kind {
+        chat::RequestKind::Approval => card.and_then(Card::main_answer),
+        // Approving wouldn't send what the reader wrote.
+        chat::RequestKind::Plan if revising => None,
+        chat::RequestKind::Plan if request.subject.is_some() => card.and_then(Card::main_answer),
+        _ => primary_answer(request),
     }
 }
 
@@ -772,12 +923,24 @@ impl Runtime {
         };
         let ceiling = request_ceiling(pane_height);
         let width = content_width.min(super::super::layout::READING_COLUMN) - 2.0 * step::GAP_M;
+        // Several wait in line for the keyboard, the first one first.
+        let next = self
+            .request_for_keys()
+            .filter(|_| available)
+            .map(|(card, _)| card.serial);
         let mut decides = false;
         let mut cards: Vec<Element<'a, Message>> = requests
             .iter()
             .map(|request| {
                 let card = self.request_cards.get(&request.id);
                 decides |= card.is_some_and(Card::keeps_answers_in_view);
+                let keys = match card.map(|card| card.serial) {
+                    Some(serial) if available && self.request_has_keyboard(serial) => {
+                        CardKeys::Answering
+                    }
+                    Some(serial) if next == Some(serial) => CardKeys::FromComposer,
+                    _ => CardKeys::None,
+                };
                 let document = Some(self.working_directory().join(".chat"));
                 RequestCard {
                     card,
@@ -786,6 +949,7 @@ impl Runtime {
                     available,
                     settling: self.request_cards.settling(),
                     surface,
+                    keys,
                     prompt_answering: prompt_answering.and_then(|review| review.note(&request.id)),
                     directory: self.working_directory(),
                     width,

@@ -3339,6 +3339,7 @@ impl Runtime {
             let take_back_all = self.take_back_all_answers();
             let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
+            let answers_requests = available && self.request_for_keys().is_some();
             let subagent_shown = self.selected_subagent.is_some();
             // Finishing counts too: an Escape pressed again while the last
             // words arrive must not fall through and interrupt the turn.
@@ -3357,6 +3358,17 @@ impl Runtime {
                         && matches!(press.key, keyboard::Key::Named(keyboard::key::Named::End))
                     {
                         return Some(text_editor::Binding::Custom(action(Action::Latest(target))));
+                    }
+                    // No key answers a request from here. This one takes the
+                    // keyboard to it, onto a button the reader sees.
+                    if answers_requests
+                        && matches!(press.status, text_editor::Status::Focused { .. })
+                        && press.modifiers == keyboard::Modifiers::SHIFT
+                        && matches!(press.key, keyboard::Key::Named(keyboard::key::Named::Tab))
+                    {
+                        return Some(text_editor::Binding::Custom(action(Action::FocusRequest(
+                            target,
+                        ))));
                     }
                     // The message has its own undo history, which takes these
                     // chords ahead of the workspace's while it has a step that

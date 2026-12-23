@@ -4793,7 +4793,8 @@ fn each_platform_table_binds_every_action_without_conflict_or_refusal() {
         );
         for fixed in platform.fixed_shortcuts() {
             for chord in fixed.chords {
-                parse_shortcut(chord).unwrap();
+                // Shift+Tab is one the person can't bind, but it is shown.
+                assert!(ShownChord::parse(chord).is_some(), "{chord}");
             }
         }
     }
