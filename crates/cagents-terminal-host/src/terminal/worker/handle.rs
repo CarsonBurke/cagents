@@ -499,16 +499,16 @@ impl TerminalHandle {
             .clone()
     }
 
-    /// The resume hint of the agent this worker last saw here, in the last
-    /// conversation it saw it in, whether or not it still runs. `None` until
-    /// the worker sees one.
+    /// The resume hint of the agent this worker sees here, or once that has
+    /// left, of the last conversation it was seen in. `None` until the worker
+    /// sees one.
     pub fn last_agent_hint(&self) -> Option<String> {
         self.inner
             .published
             .last_agent
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .hint()
+            .hint(self.is_completed())
             .map(str::to_owned)
     }
 

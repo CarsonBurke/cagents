@@ -68,8 +68,8 @@ pub(in crate::host) struct PresentationWorker {
     /// `TerminalRecord::launched_ceiling`.
     pub(super) launched_ceiling: Option<crate::agent_execution::permission::Ceiling>,
     /// The last resume hint this terminal's record had, such as the one an
-    /// earlier daemon left. It names the last agent here until the worker
-    /// sees one itself; read it through [`Self::last_agent_hint`].
+    /// earlier daemon left. It is the last agent's until the worker sees one
+    /// itself; read it through [`Self::last_agent_hint`].
     recorded_hint: Option<String>,
     /// Latest provider-reported conversation title for terminal notifications,
     /// mirrored from `TerminalRecord::conversation_title`.
@@ -89,7 +89,8 @@ pub(in crate::host) struct PresentationWorker {
 }
 
 impl PresentationWorker {
-    /// The last agent observed here, as its resume hint, so transcript lookups
+    /// The agent observed here, or the last one, as its resume hint, in the
+    /// conversation it was last seen in once it has left. Transcript lookups
     /// never serialize on `HostMutex<HostState>`. Unlike the live
     /// `TerminalRecord::session.resume_hint`, which relaunch and recovery act
     /// on, it outlives the agent: a shell the agent was typed into still shows
