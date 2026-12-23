@@ -35,7 +35,7 @@ fn uri(text: &str) -> markdown::Uri {
 fn ready(path: &str) -> Outcome {
     Outcome::Ready {
         handle: handle(2, 1),
-        path: path.into(),
+        path: Some(path.into()),
         stamp: Some(Stamp {
             modified: None,
             len: 1,
@@ -93,7 +93,11 @@ fn a_local_image_is_read_once_then_only_checked_until_its_file_changes() {
     else {
         panic!("a readable image decodes");
     };
-    assert_eq!(shown, path, "a relative path is shown joined to the root");
+    assert_eq!(
+        shown,
+        Some(path.clone()),
+        "a relative path is shown joined to the root"
+    );
     assert!(matches!(
         handle,
         iced::widget::image::Handle::Rgba {
@@ -261,7 +265,7 @@ fn another_devices_preview_is_not_rechecked_without_a_stamp() {
         request.attempt,
         Outcome::Ready {
             handle: handle(1, 1),
-            path: "/x.png".into(),
+            path: Some("/x.png".into()),
             stamp: None,
         },
     );
@@ -295,7 +299,7 @@ fn shown_on_device(figures: &Figures, url: &str, stamp: Stamp) -> u64 {
         request.attempt,
         Outcome::Ready {
             handle: handle(1, 1),
-            path: url.into(),
+            path: Some(url.into()),
             stamp: Some(stamp),
         },
     );
@@ -466,7 +470,7 @@ fn a_device_image_read_without_its_stamp_is_asked_about_again() {
         request.attempt,
         Outcome::Ready {
             handle: handle(1, 1),
-            path: "/x.png".into(),
+            path: Some("/x.png".into()),
             stamp: None,
         },
     );
@@ -482,7 +486,7 @@ fn a_device_image_read_without_its_stamp_is_asked_about_again() {
         request.attempt,
         Outcome::Ready {
             handle: handle(1, 1),
-            path: "/x.png".into(),
+            path: Some("/x.png".into()),
             stamp: Some(stamp(1)),
         },
     );
@@ -513,7 +517,7 @@ fn a_device_preview_shown_without_a_stamp_stays_shown_when_its_device_cant_say()
         request.attempt,
         Outcome::Ready {
             handle: handle(1, 1),
-            path: "/x.png".into(),
+            path: Some("/x.png".into()),
             stamp: None,
         },
     );
@@ -772,7 +776,7 @@ fn copy_finds_the_preview_drawn_with_the_pixels_clicked() {
         request.attempt,
         Outcome::Ready {
             handle: pixels.clone(),
-            path: "/x.png".into(),
+            path: Some("/x.png".into()),
             stamp: None,
         },
     );
@@ -866,7 +870,7 @@ fn a_preview_keeps_to_the_reading_measure_and_its_height_cap() {
             request.attempt,
             Outcome::Ready {
                 handle: handle(width, height),
-                path: url.into(),
+                path: Some(url.into()),
                 stamp: None,
             },
         );
@@ -906,7 +910,7 @@ fn a_released_preview_keeps_its_rendered_room_during_reads_and_memory_waits() {
         request.attempt,
         Outcome::Ready {
             handle: handle(1200, 300),
-            path: url.into(),
+            path: Some(url.into()),
             stamp: None,
         },
     );
@@ -1082,4 +1086,72 @@ fn long_names_and_addresses_are_cut_with_an_ellipsis() {
     assert_eq!(clipped("mockup", 6), "mockup");
     assert_eq!(clipped("mockups", 6), "mocku…");
     assert_eq!(clipped(&"é".repeat(500), TIP).chars().count(), TIP);
+}
+
+#[test]
+fn a_pull_requests_picture_is_read_from_the_chats_repository_and_nowhere_else() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let git = |arguments: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(arguments)
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{arguments:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    std::fs::write(root.join("after.png"), png(3, 2)).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "--message", "after"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    // What the address names stays what it was.
+    std::fs::write(root.join("after.png"), png(4, 4)).unwrap();
+    let address = |commit: &str| format!("https://github.com/o/r/blob/{commit}/after.png?raw=true");
+    let budget = Budget::new(1024, 1024);
+    let read = |url: &str| super::read(url, origin(root), None, None, &budget);
+    assert!(matches!(
+        read(&address(&commit)),
+        Outcome::Ready {
+            handle: iced::widget::image::Handle::Rgba {
+                width: 3,
+                height: 2,
+                ..
+            },
+            path: None,
+            stamp: None,
+        }
+    ));
+    let elsewhere = address("0123456789abcdef0123456789abcdef01234567");
+    let absent = read(&elsewhere);
+    assert!(matches!(absent, Outcome::Failed { .. }));
+
+    // One the repository lacks keeps its link, and isn't looked for in a loop.
+    let target = Target {
+        card: CardId::new(),
+        generation: 3,
+    };
+    let figures = Figures::default();
+    let id = figures.store().id(Key {
+        url: uri(&elsewhere),
+        child: false,
+    });
+    assert!(
+        figures.begin(id, false, true).is_none(),
+        "a device's repository isn't read here"
+    );
+    let request = figures.begin(id, false, false).unwrap();
+    assert!(matches!(
+        figures.complete(id, request.attempt, absent),
+        Next::Nothing
+    ));
+    let (mut element, mut tree, node) = laid_out(&figures.shared(false), target, &elsewhere);
+    let near = Rectangle::new(iced::Point::ORIGIN, Size::new(600.0, 800.0));
+    assert!(asks(&redraw(&mut element, &mut tree, &node, near), target));
+    assert!(figures.begin(id, false, false).is_none(), "too soon");
 }

@@ -22,6 +22,9 @@ pub enum Kind {
     /// A path, absolute or relative to the conversation's working directory,
     /// or a `file:` URL.
     Local,
+    /// A picture on GitHub at a full commit, which the conversation's own
+    /// repository may hold. It is never fetched.
+    Committed,
     Web,
     /// Inline data or another scheme, which is not previewed.
     Other,
@@ -34,6 +37,7 @@ impl Kind {
         }
         match Url::parse(url) {
             Ok(parsed) => match parsed.scheme() {
+                "https" if crate::chat_pictures::committed(url).is_some() => Self::Committed,
                 "http" | "https" => Self::Web,
                 "file" if parsed.to_file_path().is_ok() => Self::Local,
                 _ => Self::Other,
@@ -175,6 +179,17 @@ mod tests {
         assert_eq!(Kind::of("file:///var/tmp/a%20b.png"), Kind::Local);
         assert_eq!(Kind::of("https://example.com/x.png"), Kind::Web);
         assert_eq!(Kind::of("HTTP://example.com/x.png"), Kind::Web);
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            Kind::of(&format!(
+                "https://github.com/o/r/blob/{commit}/x.webp?raw=true"
+            )),
+            Kind::Committed
+        );
+        assert_eq!(
+            Kind::of("https://github.com/o/r/blob/main/x.webp"),
+            Kind::Web
+        );
         assert_eq!(Kind::of("data:image/png;base64,AAAA"), Kind::Other);
         assert_eq!(Kind::of("file://host/x.png"), Kind::Other);
         assert_eq!(Kind::of(""), Kind::Other);

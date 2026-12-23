@@ -13,8 +13,11 @@
 //! and only the files whose stamp changed are read again.
 //!
 //! Web images are never fetched: that would reveal the conversation to
-//! whichever host an answer names and spend the network on it. They, and
-//! local images that cannot be shown, keep a compact link to their source.
+//! whichever host an answer names and spend the network on it. One on GitHub
+//! at a full commit, as a pull request's pictures are, is read from the
+//! conversation's own repository on this computer when that holds the commit.
+//! Other web images, and local images that cannot be shown, keep a compact
+//! link to their source.
 
 use super::preview::Kind;
 use super::*;
@@ -79,7 +82,8 @@ pub enum Outcome {
     Unchanged,
     Ready {
         handle: iced::widget::image::Handle,
-        path: PathBuf,
+        /// The file it was read from; none for one read from a commit.
+        path: Option<PathBuf>,
         stamp: Option<Stamp>,
     },
     Failed {
@@ -95,7 +99,7 @@ impl Outcome {
     pub(in crate::app) fn ready_for_test() -> Self {
         Self::Ready {
             handle: iced::widget::image::Handle::from_rgba(2, 1, vec![0; 8]),
-            path: "/var/tmp/mockup.png".into(),
+            path: Some("/var/tmp/mockup.png".into()),
             stamp: None,
         }
     }
@@ -111,7 +115,7 @@ enum State {
     },
     Ready {
         handle: iced::widget::image::Handle,
-        path: PathBuf,
+        path: Option<PathBuf>,
         stamp: Option<Stamp>,
         checked: Instant,
     },
@@ -453,8 +457,11 @@ impl Figures {
             return None;
         }
         entry.used = tick;
-        if entry.kind != Kind::Local {
-            return None;
+        match entry.kind {
+            Kind::Local => {}
+            // A device's repository isn't read from here.
+            Kind::Committed if !remote => {}
+            Kind::Committed | Kind::Web | Kind::Other => return None,
         }
         let known = match &entry.state {
             State::Unseen { size } | State::Waiting { size } => {
@@ -561,10 +568,13 @@ impl Figures {
                 return Next::Wait(pressure);
             }
         };
-        let failed = matches!(
-            entry.state,
-            State::Failed { reason, .. } if reason != Reason::Elsewhere
-        );
+        // A file may be about to be written. A commit the repository lacks is
+        // looked for again only when the image comes back into view.
+        let failed = entry.kind == Kind::Local
+            && matches!(
+                entry.state,
+                State::Failed { reason, .. } if reason != Reason::Elsewhere
+            );
         if changed {
             store.changed();
             store.trim();
@@ -598,7 +608,9 @@ impl Figures {
                     item: None,
                     handle: handle.clone(),
                     source: None,
-                    path: Some(path.to_string_lossy().into_owned()),
+                    path: path
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned()),
                     external: None,
                 })
             }
@@ -612,7 +624,11 @@ impl Figures {
         (entry.key.child == child).then(|| entry.key.url.clone())
     }
 
-    fn ready(&self, id: u64, child: bool) -> Option<(iced::widget::image::Handle, PathBuf)> {
+    fn ready(
+        &self,
+        id: u64,
+        child: bool,
+    ) -> Option<(iced::widget::image::Handle, Option<PathBuf>)> {
         let store = self.store();
         match store.entries.get(&id)? {
             Entry {
@@ -660,6 +676,9 @@ fn read(
     device_stamp: Option<Stamp>,
     budget: &Budget,
 ) -> Outcome {
+    if let Some(picture) = crate::chat_pictures::committed(url) {
+        return read_committed(&picture, url, &origin, budget);
+    }
     let Some(shown) = located(url, &origin.root, origin.child) else {
         return Outcome::Failed {
             reason: Reason::Unavailable,
@@ -721,7 +740,7 @@ fn read(
     match bounded_handle(bytes, budget) {
         Loaded::Ready(handle) => Outcome::Ready {
             handle,
-            path: shown,
+            path: Some(shown),
             stamp,
         },
         Loaded::Deferred(pressure) => Outcome::Deferred(pressure),
@@ -738,6 +757,36 @@ fn read(
             detail,
             stamp: None,
         },
+    }
+}
+
+/// Reads and decodes the picture `url` names at a commit from the
+/// conversation's own repository. The commit fixes its contents, so it has no
+/// stamp and is never checked again.
+fn read_committed(
+    picture: &crate::chat_pictures::CommittedPicture,
+    url: &str,
+    origin: &Origin,
+    budget: &Budget,
+) -> Outcome {
+    let failed = |reason, detail| Outcome::Failed {
+        reason,
+        detail,
+        stamp: None,
+    };
+    let bytes = match picture.read(&origin.root, chat::MAX_INLINE_IMAGE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => return failed(Reason::Unavailable, clipped(url, TIP).into_owned()),
+    };
+    match bounded_handle(bytes, budget) {
+        Loaded::Ready(handle) => Outcome::Ready {
+            handle,
+            path: None,
+            stamp: None,
+        },
+        Loaded::Deferred(pressure) => Outcome::Deferred(pressure),
+        Loaded::Unavailable => failed(Reason::NotImage, clipped(url, TIP).into_owned()),
+        Loaded::Failed(detail) => failed(Reason::Unavailable, detail),
     }
 }
 
@@ -1117,7 +1166,7 @@ impl Shared {
             line(url, glyph, name.clone(), tip, note, target, id, kind)
         };
         match (kind, shown) {
-            (Kind::Local, Shown::Ready(handle)) => {
+            (Kind::Local | Kind::Committed, Shown::Ready(handle)) => {
                 let image = handle.id();
                 let preview = widget::button::custom(super::preview::image(handle))
                     .class(crate::ui_controls::control_style(false, None))
@@ -1133,7 +1182,7 @@ impl Shared {
                             &[
                                 ("Open image", MenuEntry::Figure(Command::Open)),
                                 ("Copy image", MenuEntry::CopyImage(image)),
-                                ("Copy image path", MenuEntry::Figure(Command::CopyPath)),
+                                copy_source(kind),
                                 ("Open image source", MenuEntry::Figure(Command::OpenSource)),
                             ],
                         )
@@ -1142,7 +1191,7 @@ impl Shared {
                 // Seeing a preview again checks that its file is unchanged.
                 widget::column::with_children(vec![preview, mark()]).into()
             }
-            (Kind::Local, Shown::Pending(Some((width, height)))) => {
+            (Kind::Local | Kind::Committed, Shown::Pending(Some((width, height)))) => {
                 widget::column::with_children(vec![super::preview::room(width, height), mark()])
                     .into()
             }
@@ -1151,7 +1200,7 @@ impl Shared {
                 mark(),
             ])
             .into(),
-            (Kind::Local, Shown::Waiting(Some((width, height)))) => {
+            (Kind::Local | Kind::Committed, Shown::Waiting(Some((width, height)))) => {
                 // The memory waiter starts the next read. Keep the preview's
                 // room, including its sensor's pixel, without asking early.
                 widget::column::with_children(vec![
@@ -1169,6 +1218,20 @@ impl Shared {
                 mark(),
             ])
             .into(),
+            // Until the repository is found to hold it, it is a web image.
+            (Kind::Committed, shown) => {
+                let line = line(
+                    Icon::Image,
+                    Some(clipped(url, TIP).into_owned()),
+                    Some("Web image, not downloaded"),
+                );
+                // The memory waiter asks for a waiting one.
+                if matches!(shown, Shown::Waiting(_)) {
+                    line
+                } else {
+                    widget::column::with_children(vec![line, mark()]).into()
+                }
+            }
             (Kind::Web | Kind::Other, _) => line(
                 Icon::Image,
                 Some(clipped(url, TIP).into_owned()),
@@ -1250,20 +1313,25 @@ fn line(
         .spacing(step::GAP_S)
         .align_y(iced::Alignment::Center);
     crate::interaction::context_menu_lazy(row, move || {
-        let copy = if kind == Kind::Local {
-            ("Copy image path", MenuEntry::Figure(Command::CopyPath))
-        } else {
-            ("Copy image link", MenuEntry::Figure(Command::CopyLink))
-        };
         menu(
             target,
             id,
             &[
                 ("Open image source", MenuEntry::Figure(Command::OpenSource)),
-                copy,
+                copy_source(kind),
             ],
         )
     })
+}
+
+/// The menu entry that copies where an image comes from.
+fn copy_source(kind: Kind) -> (&'static str, MenuEntry) {
+    match kind {
+        Kind::Local => ("Copy image path", MenuEntry::Figure(Command::CopyPath)),
+        Kind::Committed | Kind::Web | Kind::Other => {
+            ("Copy image link", MenuEntry::Figure(Command::CopyLink))
+        }
+    }
 }
 
 impl Cagents {
@@ -1287,12 +1355,12 @@ impl Cagents {
         match command {
             Command::Open => match ready {
                 Some((handle, path)) => {
-                    let gallery = Gallery::figure(
-                        runtime.selected_subagent.clone(),
-                        path,
-                        Origin::of(runtime),
-                        handle,
-                    );
+                    let transcript = runtime.selected_subagent.clone();
+                    let origin = Origin::of(runtime);
+                    let gallery = match path {
+                        Some(path) => Gallery::figure(transcript, path, origin, handle),
+                        None => Gallery::committed(transcript, &url, origin, handle),
+                    };
                     runtime.show_image(gallery);
                     self.focus_image_viewer(target)
                 }
@@ -1302,7 +1370,7 @@ impl Cagents {
                 self.open_document_link_from(Some(target.card), document.as_deref(), &url)
             }
             Command::CopyPath => {
-                let path = ready.map(|(_, path)| path).or_else(|| {
+                let path = ready.and_then(|(_, path)| path).or_else(|| {
                     (Kind::of(&url) == Kind::Local)
                         .then(|| located(&url, &root, child))
                         .flatten()
