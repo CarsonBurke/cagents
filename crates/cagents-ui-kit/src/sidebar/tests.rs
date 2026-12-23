@@ -9771,21 +9771,32 @@ fn unknown_outcome_name(row: &str) -> String {
     format!("{row}, {}", update.description())
 }
 
-/// How many unread dots the rail draws in `element`: a disc of the dot's size
-/// around nothing. Its row's name says what it means.
+/// How many unread dots the rail draws in `element`: discs of the dot's size.
+/// Its row's name says what it means. An operation reaches a group's header,
+/// which the group's own layout node leaves out.
 fn rail_unread_dots(mut element: Element<'_, SidebarAction>) -> usize {
-    fn count(node: &layout::Node) -> usize {
-        let dot = node.size() == Size::new(rail::DOT, rail::DOT)
-            && matches!(node.children(), [inside] if inside.size() == Size::ZERO);
-        usize::from(dot) + node.children().iter().map(count).sum::<usize>()
+    use cosmic::iced::advanced::widget::Operation;
+    struct Dots(usize);
+    impl Operation for Dots {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn container(&mut self, _: Option<&Id>, bounds: Rectangle) {
+            self.0 += usize::from(bounds.size() == Size::new(rail::DOT, rail::DOT));
+        }
     }
+    let renderer = headless_renderer();
     let mut tree = Tree::new(element.as_widget());
-    let limits = layout::Limits::new(Size::ZERO, Size::new(COMPACT_WIDTH, 2_000.0));
-    count(
-        &element
-            .as_widget_mut()
-            .layout(&mut tree, &headless_renderer(), &limits),
-    )
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(COMPACT_WIDTH, 2_000.0)),
+    );
+    let mut dots = Dots(0);
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut dots);
+    dots.0
 }
 
 /// Settles `card`'s waiting agent as the application does.
