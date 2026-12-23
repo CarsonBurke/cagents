@@ -604,6 +604,18 @@ fn model_scope(provider: Provider, window: &UsageWindow) -> Option<&str> {
     }
 }
 
+/// Whether `window` is an allowance of `model`'s own, apart from what all of
+/// the account's work draws on.
+#[cfg(feature = "host")]
+pub(super) fn draws_on(provider: Provider, model: &str, window: &UsageWindow) -> bool {
+    let variant = CommandVariant {
+        provider,
+        model: Some(model),
+        effort: None,
+    };
+    model_scope(provider, window).is_some() && command_window_kind(&variant, None, window).is_some()
+}
+
 /// Whether every conversation on the account draws on `window`, so that
 /// rates learned from all of its work apply to it.
 fn whole_account(provider: Provider, pool_group: Option<&str>, window: &UsageWindow) -> bool {
@@ -1072,19 +1084,15 @@ pub fn refuses(
     ) {
         return true;
     }
-    let variant = CommandVariant {
-        provider: account.provider,
-        model,
-        effort: reasoning_effort,
-    };
     let snapshot = &reading.entry.snapshot;
     // The check above reads the pool an Antigravity model draws on.
     account.provider != Provider::Antigravity
-        && snapshot.windows.iter().any(|window| {
-            window.used >= 1.0
-                && model_scope(account.provider, window).is_some()
-                && command_window_kind(&variant, None, window).is_some()
-                && window_is_current(snapshot, window, now)
+        && model.is_some_and(|model| {
+            snapshot.windows.iter().any(|window| {
+                window.used >= 1.0
+                    && draws_on(account.provider, model, window)
+                    && window_is_current(snapshot, window, now)
+            })
         })
 }
 
@@ -1488,13 +1496,13 @@ pub struct Selected {
 }
 
 #[derive(Clone, Copy)]
-enum AntigravityPool {
+pub(super) enum AntigravityPool {
     Gemini,
     ClaudeAndGpt,
 }
 
 impl AntigravityPool {
-    fn for_model(model: &str) -> Option<Self> {
+    pub(super) fn for_model(model: &str) -> Option<Self> {
         if model.starts_with("gemini-") {
             Some(Self::Gemini)
         } else if model.starts_with("claude-") || model.starts_with("gpt-oss-") {
@@ -1504,7 +1512,7 @@ impl AntigravityPool {
         }
     }
 
-    fn group(self, snapshot: &UsageSnapshot) -> Option<&str> {
+    pub(super) fn group(self, snapshot: &UsageSnapshot) -> Option<&str> {
         // The provider's bucket IDs identify the group. All windows in
         // that group apply, including periods added by the provider.
         let mut groups =
@@ -1570,7 +1578,7 @@ impl AntigravityPool {
         )
     }
 
-    fn bucket(window: &super::UsageWindow) -> Option<(&str, &str)> {
+    pub(super) fn bucket(window: &super::UsageWindow) -> Option<(&str, &str)> {
         if window.kind != WindowKind::Scoped {
             return None;
         }

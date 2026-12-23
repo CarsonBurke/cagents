@@ -977,7 +977,7 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
         return Ok(true);
     };
     let provider = wait.session.launch.provider;
-    let accounts = AccountSelection::installation()?.for_conversation();
+    let accounts = AccountSelection::current(host)?.for_conversation();
     let model = super::super::settings::normalize_recorded_model(provider, wait.kept.model.clone());
     let (model, effort) = (model.as_deref(), wait.kept.reasoning.as_deref());
     if let Some(own) = wait
