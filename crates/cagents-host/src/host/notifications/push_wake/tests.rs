@@ -1,7 +1,7 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier as _};
@@ -576,31 +576,77 @@ fn a_pass_that_fails_while_a_wake_waits_keeps_it_and_the_news() {
     );
 }
 
-#[test]
-fn the_worker_keeps_reading_after_the_journal_fails_to_open() {
+/// A computer under `root` with a phone registered for each of `seeds`.
+fn registered(root: &Path, seeds: &[u8]) -> (Paths, AuthorizedKeys) {
     use crate::mobile::{pairing::PublicKey, push::enrol};
 
-    let root = tempfile::tempdir().unwrap();
-    let keys = AuthorizedKeys::in_home(root.path());
-    let phone = PublicKey::ed25519(&[7; 32]);
-    keys.add_phone(&phone, "Phone", "/fixture/cagents daemon bridge --mobile")
-        .unwrap();
+    let keys = AuthorizedKeys::in_home(root);
     let paths = Paths {
-        settings: root.path().join("config/mobile-notify.json"),
-        enrolments: root.path().join("config/mobile-push.json"),
-        vapid: root.path().join("config/mobile-push-vapid.key"),
-        journal: root.path().join("agent-attention.sqlite3"),
+        settings: root.join("config/mobile-notify.json"),
+        enrolments: root.join("config/mobile-push.json"),
+        vapid: root.join("config/mobile-push-vapid.key"),
+        journal: root.join("agent-attention.sqlite3"),
     };
-    enrol(
-        &keys,
-        &paths.enrolments,
-        &phone,
-        Url::parse("https://fcm.googleapis.com/fcm/send/phone").unwrap(),
-        P256DH,
-        AUTH,
-        0,
-    )
-    .unwrap();
+    for seed in seeds {
+        let phone = PublicKey::ed25519(&[*seed; 32]);
+        keys.add_phone(&phone, "Phone", "/fixture/cagents daemon bridge --mobile")
+            .unwrap();
+        enrol(
+            &keys,
+            &paths.enrolments,
+            &phone,
+            Url::parse("https://fcm.googleapis.com/fcm/send/phone").unwrap(),
+            P256DH,
+            AUTH,
+            0,
+        )
+        .unwrap();
+    }
+    (paths, keys)
+}
+
+#[test]
+fn a_stopping_worker_wakes_no_further_phone_and_leaves_it_to_the_next_daemon() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, keys) = registered(root.path(), &[7, 8]);
+    let owed = root.path().join("phone-wakes.json");
+    let mut journal = Journal::open(&paths.journal).unwrap();
+    let (stop, stopping) = bounded(1);
+    let (sent, woken) = crossbeam_channel::unbounded();
+    let worker = thread::spawn(move || {
+        run(
+            &paths,
+            &keys,
+            stopping,
+            Duration::from_millis(20),
+            |_| Watching::default(),
+            |phone, _, _| {
+                // The daemon is told to stop during the first request.
+                let _ = stop.try_send(());
+                let _ = sent.send(phone.phone.clone());
+                Ok(())
+            },
+        );
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let first = loop {
+        record(&mut journal, Kind::Waiting);
+        if let Ok(phone) = woken.recv_timeout(Duration::from_millis(500)) {
+            break phone;
+        }
+        assert!(Instant::now() < deadline, "no phone was woken");
+    };
+    worker.join().unwrap();
+    assert_eq!(woken.try_iter().count(), 0);
+    let left = Owed::load(&owed).unwrap().phones;
+    assert_eq!(left.len(), 1);
+    assert!(!left.contains_key(&first));
+}
+
+#[test]
+fn the_worker_keeps_reading_after_the_journal_fails_to_open() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, keys) = registered(root.path(), &[7]);
     let journal_path = paths.journal.clone();
     let (stop, stopping) = bounded(1);
     let (sent, woken) = crossbeam_channel::unbounded();

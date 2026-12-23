@@ -155,6 +155,8 @@ pub(super) enum Failure {
     Unauthorized,
     /// The push service refused this wake for good.
     Refused,
+    /// The daemon is stopping, so nothing was sent: the next one sends it.
+    Stopping,
 }
 
 pub(super) struct Worker {
@@ -345,10 +347,17 @@ fn run(
                     &enrolments.phones,
                     finished,
                     &phones_watching(now),
-                    |phone, wake, urgency| match still_paired(keys, phone) {
-                        Ok(true) => send(phone, wake, urgency),
-                        Ok(false) => Err(Failure::Gone),
-                        Err(_) => Err(Failure::Retry),
+                    |phone, wake, urgency| {
+                        // Each request may take seconds; the daemon's stop
+                        // waits for the one under way, not for every phone's.
+                        if !stopping.is_empty() {
+                            return Err(Failure::Stopping);
+                        }
+                        match still_paired(keys, phone) {
+                            Ok(true) => send(phone, wake, urgency),
+                            Ok(false) => Err(Failure::Gone),
+                            Err(_) => Err(Failure::Retry),
+                        }
                     },
                 );
                 match outcome {
@@ -862,6 +871,8 @@ impl Wakes {
                     lane.ready_at = Some(now + MIN_INTERVAL);
                     continue;
                 }
+                // Still pending, so it is kept for the next daemon.
+                Err(Failure::Stopping) => continue,
                 Err(Failure::Later(wait)) => wait.clamp(MIN_INTERVAL, MAX_RETRY_AFTER),
                 Err(Failure::Retry) => MIN_INTERVAL
                     .saturating_mul(1 << (pending.attempts - 1).min(16))
