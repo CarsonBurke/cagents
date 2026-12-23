@@ -1676,19 +1676,28 @@ def report_prebuild(repository, directory, github_repository):
             return
     try:
         checked.write_text(str(now))
+    except OSError as error:
+        print(f"main-build-sentinel: could not check the release bundles: {error}", file=sys.stderr)
+        return
+    try:
         # This version's own, which reads the store and builds nothing.
         status = subprocess.run(
             [str(PREBUILDER), "--repository", str(repository), "--store", str(PREBUILD_STORE),
              "--sentinel-state", str(directory), "status", "--json"],
             env=os.environ | {"CAGENTS_PREBUILD_HANDED_OVER": "1"}, text=True, timeout=120,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    except (OSError, subprocess.TimeoutExpired) as error:
+        answer = json.loads(status.stdout)
+        healthy, problem = answer["healthy"], answer["problem"]
+    except subprocess.TimeoutExpired as error:
         print(f"main-build-sentinel: could not check the release bundles: {error}", file=sys.stderr)
         return
-    try:
-        problem = json.loads(status.stdout)["problem"]
+    except OSError as error:
+        healthy, problem = False, f"scripts/prebuild-release can't run: {error.strerror}"
     except (ValueError, KeyError):
+        healthy = False
         problem = f"scripts/prebuild-release status exited {status.returncode}\n{status.stderr.strip()}"
+    if healthy is None:
+        return  # Can't be told now, so an open issue stays open.
     report_incident(directory, github_repository, "prebuild-issue.json", PREBUILD_TITLE,
                     "fw16 has stopped making release bundles. A release can still use bundles "
                     "qualified on GitHub Actions. `scripts/prebuild-release --repository PATH status` on "

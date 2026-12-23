@@ -588,20 +588,25 @@ class Prebuild(unittest.TestCase):
         with patch.dict(os.environ, GIT_COMMITTER_DATE=stamp, GIT_AUTHOR_DATE=stamp):
             return self.commit(message)
 
-    def problem(self):
+    def health(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             prebuild.status(self.repository, self.store, self.sentinel, as_json=True)
             prebuild.status(self.repository, self.store, self.sentinel, as_json=False)
         report, _, text = output.getvalue().partition("\n}\n")
-        problem = json.loads(report + "\n}")["problem"]
-        self.assertEqual(text.startswith(f"problem  {problem}\n"), problem is not None)
-        return problem
+        report = json.loads(report + "\n}")
+        self.assertEqual(text.startswith(f"problem  {report['problem']}\n"), report["problem"] is not None)
+        self.assertEqual(report["healthy"] is False, report["problem"] is not None)
+        return report["healthy"]
+
+    def problem(self):
+        self.assertIs(self.health(), False)
+        return prebuild.health(self.repository, self.store, self.sentinel)[1]
 
     def test_three_commits_failing_since_the_newest_bundle_are_a_problem(self):
         self.compiled(self.first)
         self.assertEqual(self.run_once(), 0)
-        self.assertIsNone(self.problem())
+        self.assertIs(self.health(), True)
         # Failing before that bundle, or for their tests, doesn't count.
         built = json.loads((self.store.bundle(self.first) / "bundle.json").read_text())["built_at"]
         for digit, status, failed_at in (("a", "the build broke", built - 1), ("b", "tests failed", built + 1)):
@@ -609,40 +614,70 @@ class Prebuild(unittest.TestCase):
                 json.dumps({"sha": digit * 40, "status": status, "failed_at": failed_at, "log_tail": ""}))
         (self.root / "fail").touch()
         for index in range(3):
-            self.assertIsNone(self.problem())
+            self.assertIs(self.health(), True)
             sha = self.commit(f"failing {index}")
             self.compiled(sha)
             self.assertEqual(self.run_once(), 0)
         problem = self.problem()
         self.assertIn(f"The newest bundle is {self.first} (0.2.4)", problem)
         self.assertIn(f"most recently {sha}: build-release-linux exited with status 3: the build broke", problem)
+        # Failed builds of anything else, once the newest compiled commit is bundled, are not.
+        self.compiled(self.first)
+        self.assertIs(self.health(), True)
         (self.root / "fail").unlink()
         self.compiled(self.commit("fixed"))
         self.assertEqual(self.run_once(), 0)
-        self.assertIsNone(self.problem())
+        self.assertIs(self.health(), True)
 
-    def test_two_days_of_newer_commits_without_a_bundle_are_a_problem(self):
+    def test_two_days_of_commits_to_bundle_are_a_problem(self):
         self.compiled(self.first)
         self.assertEqual(self.run_once(), 0)
         # However old the bundle, a first newer commit is new.
         bundled = json.loads((self.store.bundle(self.first) / "bundle.json").read_text())
         bundled["built_at"] -= 10 * 24 * 3600
         (self.store.bundle(self.first) / "bundle.json").write_text(json.dumps(bundled))
-        self.assertIsNone(self.problem())
+        self.assertIs(self.health(), True)
         self.compiled(self.old_commit("newer", 47))
-        self.assertIsNone(self.problem())
+        self.assertIs(self.health(), True)
         self.git("reset", "-q", "--hard", self.first)
         self.old_commit("older", 49)
         overdue = self.commit("newest")
         self.compiled(overdue)
-        self.assertIn("Main has had newer commits since", self.problem())
+        self.assertIn("Main has had commits to bundle since", self.problem())
         # A released version is not bundled again.
         (self.store.root / "released.json").write_text(json.dumps({overdue: "0.2.4"}))
-        self.assertIsNone(self.problem())
+        self.assertIsNone(self.health())
+        # The next version's commits are to be bundled from its bump on.
+        self.version("0.2.5")
+        self.compiled(self.commit("bump"))
+        self.assertIsNone(self.health())
+        self.git("reset", "-q", "--hard", overdue)
+        self.version("0.2.5")
+        self.old_commit("bump", 49)
+        self.compiled(self.commit("after the bump"))
+        self.problem()
+
+    def test_a_main_failing_its_tests_owes_no_bundle(self):
+        self.compiled(self.first)
+        self.assertEqual(self.run_once(), 0)
+        failing = self.old_commit("failing", 72)
+        self.old_commit("still failing", 60)
+        tip = self.old_commit("untested", 50)
+        self.compiled(tip)
+        self.problem()
+        self.verdict(failing, False)
+        self.problem()
+        self.verdict(tip, False)
+        self.assertIsNone(self.health())
+        # Each new tip is untested at first, which reports nothing either.
+        self.compiled(self.commit("untested too"))
+        self.assertIsNone(self.health())
 
     def test_a_host_that_never_made_a_bundle_says_so(self):
-        self.compiled(self.old_commit("old", 49))
-        self.assertIn("There is no bundle. Main has had newer commits since", self.problem())
+        self.version("0.2.4")
+        self.old_commit("start 0.2.4", 49)
+        self.compiled(self.commit("new"))
+        self.assertIn("There is no bundle. Main has had commits to bundle since", self.problem())
 
     def test_main_two_hours_without_a_bundle_starves_the_prebuild_which_builds_as_any_other(self):
         old = self.old_commit("old", 3)

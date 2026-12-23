@@ -1961,8 +1961,9 @@ cat {answer}
         store = self.root / "prebuilt"
         self.tick()
 
-        def issues(problem=None, after=sentinel.PREBUILD_CHECK_SECONDS, text=None):
-            answer.write_text(text if text is not None else json.dumps({"problem": problem}))
+        def issues(problem=None, healthy=True, after=sentinel.PREBUILD_CHECK_SECONDS, text=None):
+            answer.write_text(text if text is not None else json.dumps(
+                {"healthy": healthy if problem is None else False, "problem": problem}))
             before = len(self.recorded())
             self.now += after
             with patch.object(sentinel, "PREBUILDER", prebuilder), patch.object(sentinel, "PREBUILD_STORE", store):
@@ -1984,15 +1985,17 @@ cat {answer}
         self.assertIn("the cache is refused", opened[1][opened[1].index("--body") + 1])
         self.assertEqual(issues("the cache is refused"), [])
         self.assertEqual([entry[1] for entry in issues("another reason")], ["edit", "reopen"])
+        self.assertEqual(issues(healthy=None), [])
         self.assertEqual([entry[1] for entry in issues()], ["comment", "close"])
         self.assertEqual(issues(), [])
         # A prebuilder that can't answer is a problem of its own.
         broken = issues(text="Traceback")
         self.assertEqual([entry[1] for entry in broken], ["edit", "reopen"])
         self.assertIn("status exited 0", broken[0][broken[0].index("--body") + 1])
-        # One that can't start stops no tick.
         prebuilder.chmod(0o644)
-        self.assertEqual(issues(), [])
+        broken = issues()
+        self.assertEqual([entry[1] for entry in broken], ["edit", "reopen"])
+        self.assertIn("can't run: Permission denied", broken[0][broken[0].index("--body") + 1])
 
     def test_checkout_cannot_overwrite_an_ignored_file_that_the_new_tip_tracks(self):
         filename = "ignored-build-output"

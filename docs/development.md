@@ -1378,10 +1378,12 @@ record even after the full log expires.
 
 The sentinel checks the store hourly and opens **Main Rust build sentinel: no
 release bundles** when bundles have stopped coming: three commits' builds have
-failed since the newest bundle, or `main` has had newer commits for two days
-without one. Builds stopped by failing tests don't count, and neither do commits
-of a version already released. It closes the issue once neither holds. `status`
-prints the same finding first, as `problem`.
+failed since the newest bundle, or `main` has had commits to bundle for two days.
+Builds stopped by failing tests don't count. The two days start again after a
+commit whose tests failed, and commits of a version already released are left
+out. The issue closes once `main`'s newest compiled commit is bundled, or a
+bundle is less than two days behind it. `status` prints the same finding first,
+as `problem`.
 
 Install the service on fw16 beside the sentinel, in
 `~/.config/systemd/user/cagents-prebuild.service`:
