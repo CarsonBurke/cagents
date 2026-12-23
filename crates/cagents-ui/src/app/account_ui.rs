@@ -319,6 +319,13 @@ impl State {
         ))
     }
 
+    /// Whether a reading of account `id` is under way.
+    #[cfg(test)]
+    pub(in crate::app) fn is_reading_for_test(&self, id: &AccountId) -> bool {
+        self.account(id)
+            .is_some_and(|state| state.schedule().in_flight(now_ms()))
+    }
+
     #[cfg(test)]
     pub(super) fn pending_probe_is_forced_for_test(&self, id: &AccountId) -> bool {
         self.pending_probe_for_test(id)

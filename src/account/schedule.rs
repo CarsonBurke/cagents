@@ -434,8 +434,6 @@ mod tests {
         assert!(schedule.manual_ready(T0 + 121_000));
     }
 
-    /// The moment a debounced refresh control comes back is known in
-    /// advance, so the interface can wake for it instead of waiting a tick.
     #[test]
     fn a_finished_sign_in_is_checked_however_recent_the_last_check() {
         let mut schedule = Schedule::default();
@@ -446,6 +444,8 @@ mod tests {
         assert!(schedule.manual_ready(T0 + 5_000));
     }
 
+    /// The moment a debounced refresh control comes back is known in
+    /// advance, so the interface can wake for it instead of waiting a tick.
     #[test]
     fn the_end_of_the_manual_debounce_is_known_in_advance() {
         let mut schedule = Schedule::default();

@@ -481,24 +481,31 @@ fn a_second_sign_in_is_read_at_once() {
     let (mut app, _, target, _, id) = expired();
     for _ in 0..2 {
         let sign_in = open_sign_in(&mut app, target, &id);
-        assert!(
-            !app.account_ui
-                .account(&id)
-                .unwrap()
-                .schedule()
-                .in_flight(now_ms())
-        );
+        assert!(!app.account_ui.is_reading_for_test(&id));
         end_sign_in(&mut app, sign_in, 0);
-        assert!(
-            app.account_ui
-                .account(&id)
-                .unwrap()
-                .schedule()
-                .in_flight(now_ms())
-        );
+        assert!(app.account_ui.is_reading_for_test(&id));
         released(&mut app, sign_in, Ok(()));
         read(&mut app, &id, UsageStatus::NeedsLogin);
     }
+}
+
+/// A reading that began before the sign-in worked may still say signed out,
+/// so the chat waits for the one that follows it.
+#[test]
+fn a_reading_from_before_the_sign_in_worked_is_not_its_answer() {
+    let (mut app, card, target, _, id) = expired();
+    let sign_in = open_sign_in(&mut app, target, &id);
+    let earlier = app
+        .account_ui
+        .reading_for_test(&id, UsageStatus::NeedsLogin);
+    end_sign_in(&mut app, sign_in, 0);
+    drop(app.update(Message::AccountUi(earlier)));
+    assert!(
+        app.account_ui.is_reading_for_test(&id),
+        "another reading follows"
+    );
+    let said = visible_text(&app, card).join("\n");
+    assert!(!said.contains("expired"), "{said}");
 }
 
 /// A reader who moves on while the account is read keeps their place.
