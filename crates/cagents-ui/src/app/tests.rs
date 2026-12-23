@@ -13772,7 +13772,7 @@ fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
     source_control_mutated(&mut app, &key, pull, None, false);
     let notice = &app.notices.recent().next().unwrap().notice;
     assert_eq!(notice.message, "The pull was too far along to cancel");
-    assert!(notice.answers_gesture);
+    assert_eq!(notice.raised, Raised::Asked);
     assert_eq!(notice.severity, NoticeSeverity::Warning);
 
     // So does a fetch, which may have found nothing to show for it.
@@ -13780,7 +13780,7 @@ fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
     source_control_mutated(&mut app, &key, fetch, None, false);
     let notice = &app.notices.recent().next().unwrap().notice;
     assert_eq!(notice.message, "Fetched the remote’s commits");
-    assert!(notice.answers_gesture);
+    assert_eq!(notice.raised, Raised::Asked);
 }
 
 /// Cancel reaches the hook that is running, not only the panel's state.
