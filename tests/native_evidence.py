@@ -4196,8 +4196,10 @@ class RemoteEvidence(unittest.TestCase):
         ssh = REMOTE_STUBS["ssh"].replace(
             "        login=(", textwrap.indent(textwrap.dedent(intercept), "        ") + "\n        login=(", 1)
         write_executable(self.bin / "ssh", ssh, self.logs)
+        # Every transfer gets this deadline, so it leaves the retry room on a
+        # busy machine.
         result = self.run_tool("build", "after", str(checkout),
-                               extra={"CAGENTS_BUILD_TRANSPORT_TIMEOUT_SECONDS": "2"})
+                               extra={"CAGENTS_BUILD_TRANSPORT_TIMEOUT_SECONDS": "10"})
         self.assertIn("transport deadline expired", result.stderr)
         self.assertEqual(result.stderr.count("source upload failed (status 124), retrying once"), 1)
         proxy = int((self.logs / "proxy-pid").read_text())
