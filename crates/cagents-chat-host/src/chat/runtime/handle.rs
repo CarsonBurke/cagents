@@ -750,6 +750,17 @@ impl Handle {
         };
         reply.ok_or_else(|| ReadFailure::from("Expected a changed files query".to_string()))
     }
+    /// Finds text in the cached conversation. `None` from a helper that
+    /// predates the search.
+    pub fn find(
+        &self,
+        request: &chat::find::Request,
+    ) -> Result<Option<chat::find::Found>, ReadFailure> {
+        match &self.0 {
+            Owner::Local(local) => Ok(Some(local.find(request)?)),
+            Owner::Remote(remote) => remote.find(request),
+        }
+    }
     /// Copy is served by the same Store which published the immutable source.
     pub fn text_copy(
         &self,

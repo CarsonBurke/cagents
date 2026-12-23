@@ -8,6 +8,7 @@ use crate::{
     terminal_ipc::{
         self as ipc, ClientEnvelope, ClientRequest, FrameCodec, PROTOCOL_VERSION, ServerEnvelope,
         ServerMessage, ServerResponse,
+        capabilities::Capabilities,
         client_session::{
             DeadlineReader, DeadlineWriter, ReplyError, connect_until, validate_reply,
         },
@@ -94,8 +95,7 @@ enum ChatStream {
     Proven {
         stream: UnixStream,
         proof: HostSessionProof,
-        can_open_history: bool,
-        can_resolve_existing: bool,
+        capabilities: Capabilities,
     },
     Bare(UnixStream),
 }
@@ -108,14 +108,12 @@ impl From<UnixStream> for ChatStream {
 
 impl From<crate::control::ControlClient> for ChatStream {
     fn from(client: crate::control::ControlClient) -> Self {
-        let can_open_history = client.supports(ipc::named::ChatOpenHistory::CAPABILITY);
-        let can_resolve_existing = client.supports(ipc::named::ResolveExistingChat::CAPABILITY);
+        let capabilities = client.capabilities();
         let (stream, proof) = client.into_handshaken_stream();
         Self::Proven {
             stream,
             proof,
-            can_open_history,
-            can_resolve_existing,
+            capabilities,
         }
     }
 }
@@ -448,9 +446,39 @@ impl PendingCommand {
         let _ = self.reply.try_send(Err(error.into()));
     }
 }
+
+const FIND_DISCONNECTED: &str = "Chat is disconnected; its earlier messages can't be searched";
+
+/// A search on the wire. Dropping it forgets the answer.
+struct AskedFind<'a> {
+    pending: &'a FindPending,
+    id: u64,
+    answer: crossbeam_channel::Receiver<Result<Option<super::find::Found>, String>>,
+}
+
+impl AskedFind<'_> {
+    fn wait(self) -> Result<Option<super::find::Found>, String> {
+        self.answer
+            .recv_timeout(Duration::from_secs(40))
+            .map_err(|_| "The search timed out".to_string())?
+    }
+}
+
+impl Drop for AskedFind<'_> {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.id);
+    }
+}
+
 type Pending = Arc<Mutex<BTreeMap<u64, PendingCommand>>>;
 type FilePending =
     Arc<Mutex<BTreeMap<u64, crossbeam_channel::Sender<Result<super::FileChangeReply, String>>>>>;
+type FindPending = Arc<
+    Mutex<BTreeMap<u64, crossbeam_channel::Sender<Result<Option<super::find::Found>, String>>>>,
+>;
 type TextCopyPending =
     Arc<Mutex<BTreeMap<u64, crossbeam_channel::Sender<Result<super::TextCopyPage, String>>>>>;
 const TEXT_COPY_TIMEOUT: Duration = Duration::from_secs(40);
@@ -500,6 +528,9 @@ struct InnerPayload {
     reader: Mutex<Option<JoinHandle<()>>>,
     pending: Pending,
     file_pending: FilePending,
+    find_pending: FindPending,
+    /// Whether the daemon finds text in a conversation.
+    can_find: bool,
     text_copy_pending: TextCopyPending,
     text_copies: AtomicUsize,
     /// Wakes the worker that tells the daemon this window's visibility and
@@ -1061,6 +1092,8 @@ impl ClientHandle {
                     reader: Mutex::new(None),
                     pending: Arc::new(Mutex::new(BTreeMap::new())),
                     file_pending: Arc::new(Mutex::new(BTreeMap::new())),
+                    find_pending: Arc::default(),
+                    can_find: false,
                     text_copy_pending: Arc::new(Mutex::new(BTreeMap::new())),
                     text_copies: AtomicUsize::new(0),
                     visibility_tx,
@@ -1838,7 +1871,7 @@ impl ClientHandle {
             None => source.clone(),
         };
         let open_history = intent == Intent::OpenHistory;
-        let (mut stream, proof, can_resolve_existing) =
+        let (mut stream, proof, capabilities) =
             chat_handshake(stream.into(), &mut codec, expected.as_ref(), intent).map_err(
                 |error| {
                     if unasked {
@@ -1850,6 +1883,8 @@ impl ClientHandle {
                     }
                 },
             )?;
+        let can_resolve_existing =
+            capabilities.contains(ipc::named::ResolveExistingChat::CAPABILITY);
         let mut session = session;
         if intent == Intent::Start
             && source.is_none()
@@ -2399,6 +2434,7 @@ impl ClientHandle {
         let reads = Arc::new(Reads::new(publication.clone(), body_requested.clone()));
         let pending: Pending = Arc::new(Mutex::new(BTreeMap::new()));
         let file_pending: FilePending = Arc::new(Mutex::new(BTreeMap::new()));
+        let find_pending = FindPending::default();
         let text_copy_pending: TextCopyPending = Arc::new(Mutex::new(BTreeMap::new()));
         let (visibility_tx, visibility_rx) = crossbeam_channel::bounded(1);
         let presence = Arc::new(Presence::default());
@@ -2430,6 +2466,8 @@ impl ClientHandle {
                 reader: Mutex::new(None),
                 pending: pending.clone(),
                 file_pending: file_pending.clone(),
+                find_pending: find_pending.clone(),
+                can_find: capabilities.contains(ipc::named::ChatFind::CAPABILITY),
                 text_copy_pending: text_copy_pending.clone(),
                 text_copies: AtomicUsize::new(0),
                 visibility_tx,
@@ -2544,8 +2582,18 @@ impl ClientHandle {
             let failure = match first_queue_read {
                 Err(error) => error,
                 Ok(mut queue_read) => loop {
-                let envelope: ServerEnvelope = match codec.read(&mut reader_stream) {
-                    Ok(Some(value)) => value,
+                let envelope: ServerEnvelope = match codec.read_decoding(&mut reader_stream, ipc::named::Frame::decode) {
+                    Ok(Some(ipc::named::Frame::Baseline(envelope))) => envelope,
+                    // Only a search is asked by name here, and its caller may
+                    // have stopped waiting.
+                    Ok(Some(ipc::named::Frame::Named(answer))) => {
+                        if answer.version != PROTOCOL_VERSION || answer.proof != proof { break "Chat daemon identity/version changed; refusing replacement".into(); }
+                        if let Some(reply) = find_pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&answer.request_id) {
+                            let found = answer.decode_payload::<ipc::named::ChatFindReply>();
+                            let _ = reply.try_send(found.map(|found| found.0).map_err(|error| error.to_string()));
+                        }
+                        continue;
+                    }
                     Ok(None) => break "Chat daemon disconnected; exact session retained for reattachment".into(),
                     Err(error) => break format!("Chat daemon frame failed: {error}"),
                 };
@@ -2613,6 +2661,7 @@ impl ClientHandle {
                         }
                     }
                     for (_,reply) in std::mem::take(&mut *file_pending.lock().unwrap_or_else(|p|p.into_inner())) {let _=reply.try_send(Err("Chat was explicitly closed".into()));}
+                    for (_,reply) in std::mem::take(&mut *find_pending.lock().unwrap_or_else(|p|p.into_inner())) {let _=reply.try_send(Err("Chat was explicitly closed".into()));}
                     for (_,reply) in std::mem::take(&mut *text_copy_pending.lock().unwrap_or_else(|p|p.into_inner())) {let _=reply.try_send(Err("Chat was explicitly closed".into()));}
                     wake(Wake::Changed);
                     return;
@@ -2620,6 +2669,13 @@ impl ClientHandle {
                 if let Some(reply)=envelope.request_id.and_then(|request|text_copy_pending.lock().unwrap_or_else(|p|p.into_inner()).remove(&request)) {
                     let result = text_copy_response(id, envelope.message);
                     let _=reply.try_send(result);
+                    continue;
+                }
+                if let Some(reply) = envelope.request_id.and_then(|request| find_pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&request)) {
+                    let _ = reply.try_send(Err(match envelope.message {
+                        ServerMessage::Error(error) => error.message,
+                        _ => "Unexpected search reply".into(),
+                    }));
                     continue;
                 }
                 if let Some(reply)=envelope.request_id.and_then(|request|file_pending.lock().unwrap_or_else(|p|p.into_inner()).remove(&request)) {
@@ -2857,6 +2913,9 @@ impl ClientHandle {
                 reply.disconnected(&failure);
             }
             for (_,reply) in std::mem::take(&mut *file_pending.lock().unwrap_or_else(|p|p.into_inner())) {
+                let _=reply.try_send(Err(failure.clone()));
+            }
+            for (_,reply) in std::mem::take(&mut *find_pending.lock().unwrap_or_else(|p|p.into_inner())) {
                 let _=reply.try_send(Err(failure.clone()));
             }
             for (_,reply) in std::mem::take(&mut *text_copy_pending.lock().unwrap_or_else(|p|p.into_inner())) {
@@ -3200,6 +3259,56 @@ impl ClientHandle {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&id);
         result
+    }
+    /// Finds text in the whole cached conversation. `None` where the daemon,
+    /// or the process that holds the conversation, predates the search. Call
+    /// off the UI thread.
+    pub fn find(
+        &self,
+        request: &super::find::Request,
+    ) -> Result<Option<super::find::Found>, String> {
+        match self.ask_find(request)? {
+            Some(asked) => asked.wait(),
+            None => Ok(None),
+        }
+    }
+    fn ask_find(&self, request: &super::find::Request) -> Result<Option<AskedFind<'_>>, String> {
+        if !self.inner.can_find {
+            return if self.is_connected() {
+                Ok(None)
+            } else {
+                Err(FIND_DISCONNECTED.into())
+            };
+        }
+        let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        {
+            let mut pending =
+                self.lock_pending_reply(&self.inner.find_pending, FIND_DISCONNECTED)?;
+            if pending.len() >= 64 {
+                return Err("Search request capacity reached".into());
+            }
+            pending.insert(id, reply);
+        }
+        let asked = AskedFind {
+            pending: &self.inner.find_pending,
+            id,
+            answer,
+        };
+        let frame = ipc::named::NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            id,
+            self.inner.proof.clone(),
+            ipc::named::ChatFind::CAPABILITY,
+            ipc::named::ChatFind(request.clone()),
+        )
+        .map_err(|error| error.to_string())?;
+        let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
+        let Wire { stream, codec, .. } = &mut *wire;
+        codec
+            .write(stream, &frame.wire())
+            .map_err(|error| error.to_string())?;
+        Ok(Some(asked))
     }
     /// Assemble one immutable logical body over this connection's own replies.
     /// Call off the UI thread: all pages share one total deadline and never

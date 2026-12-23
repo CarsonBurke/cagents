@@ -1177,6 +1177,10 @@ impl Server {
                 let (command,) = decode!((Command,));
                 value!(self.actor.file_query(&command)?)
             }
+            "find" => {
+                let (request,) = decode!((chat::find::Request,));
+                value!(self.actor.find(&request)?)
+            }
             "visible" => {
                 let (visible,) = decode!((bool,));
                 self.actor

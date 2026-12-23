@@ -100,6 +100,10 @@ impl Reads {
                 let (command,): (Command,) = decode(args)?;
                 actor.file_query(&command)
             }))),
+            "find" => Some(Answer::Value(self.value(request, |args| {
+                let (request,): (chat::find::Request,) = decode(args)?;
+                actor.find(&request)
+            }))),
             "text_copy" => {
                 let read = (|| {
                     self.source(request)?;

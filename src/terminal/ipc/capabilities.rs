@@ -64,6 +64,7 @@ pub enum Capability {
     ChatLatest,
     DeviceAccountModels,
     UsageReport,
+    ChatFind,
 }
 
 impl Capability {
@@ -119,6 +120,7 @@ impl Capability {
         Self::ChatLatest,
         Self::DeviceAccountModels,
         Self::UsageReport,
+        Self::ChatFind,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -174,6 +176,7 @@ impl Capability {
             Self::ChatLatest => "chat.latest.v1",
             Self::DeviceAccountModels => "device.accounts.models.v1",
             Self::UsageReport => "usage.report.v1",
+            Self::ChatFind => "chat.find.v1",
         }
     }
 

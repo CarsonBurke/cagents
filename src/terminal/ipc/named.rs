@@ -376,6 +376,22 @@ impl Operation for ChatLatest {
     type Reply = ChatLatestReply;
 }
 
+/// Finds text in a conversation the client has attached and shown; see
+/// [`crate::chat::find`]. As JSON, so a match can gain fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatFind(#[serde(with = "automation_reply_json")] pub crate::chat::find::Request);
+
+/// None where the process that holds the conversation predates the search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatFindReply(
+    #[serde(with = "automation_reply_json")] pub Option<crate::chat::find::Found>,
+);
+
+impl Operation for ChatFind {
+    const CAPABILITY: Capability = Capability::ChatFind;
+    type Reply = ChatFindReply;
+}
+
 /// Lists the agents a conversation started through cagents: those whose
 /// origin is its lineage, open or closed, newest first. The person's window
 /// may read any conversation's; an agent session only its own lineage's.
@@ -1359,6 +1375,72 @@ mod tests {
         assert_eq!(request.decode_payload::<ChatLatest>().unwrap(), since);
         let response = NamedEnvelope::new(319, 46, proof, ChatLatest::CAPABILITY, &reply).unwrap();
         assert_eq!(response.decode_payload::<ChatLatestReply>().unwrap(), reply);
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_find_frames_match_the_recording() {
+        use crate::chat::find::{Earlier, Found, Match, Place, Request, Start};
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The payload is JSON, so
+        // a match can gain fields without changing how these frames read.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/chat.find.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let place = Place {
+            item: -7,
+            inside: Some((1, 4096)),
+        };
+        let newest = ChatFind(Request {
+            chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            query: "linker".into(),
+            from: Start::Newest,
+            directory: "/project".into(),
+            home: Some("/home/person".into()),
+            retry: false,
+        });
+        let framed =
+            NamedEnvelope::new(319, 46, proof.clone(), ChatFind::CAPABILITY, &newest).unwrap();
+        assert_eq!(framed.decode_payload::<ChatFind>().unwrap(), newest);
+        let before = ChatFind(Request {
+            from: Start::Before(place),
+            ..newest.0
+        });
+        let reply = ChatFindReply(Some(Found {
+            matches: vec![Match {
+                item: "item".into(),
+                index: 3,
+                hidden: Some("… the linker exited …".into()),
+            }],
+            start: 5,
+            end: 3,
+            next: place,
+            done: false,
+            earlier: Earlier::Loading,
+        }));
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), ChatFind::CAPABILITY.name().into());
+        let request =
+            NamedEnvelope::new(319, 46, proof.clone(), ChatFind::CAPABILITY, &before).unwrap();
+        assert_eq!(request.decode_payload::<ChatFind>().unwrap(), before);
+        let response = NamedEnvelope::new(319, 46, proof, ChatFind::CAPABILITY, &reply).unwrap();
+        assert_eq!(response.decode_payload::<ChatFindReply>().unwrap(), reply);
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();

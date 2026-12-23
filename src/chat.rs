@@ -15,6 +15,7 @@ pub mod cut_markdown;
 pub mod draft_permission;
 pub mod edit_preview;
 pub mod failure;
+pub mod find;
 pub mod fresh;
 pub mod latest;
 pub mod managed_permission;

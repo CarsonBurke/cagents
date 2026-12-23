@@ -21,6 +21,29 @@ pub(super) fn reads_chat_cache(command: &chat::Command) -> bool {
     command.queries_file_changes() || matches!(command, chat::Command::ReadTextCopy { .. })
 }
 
+/// Finds text in the conversation of a chat `client` has attached and shown.
+pub(in crate::host) fn find(
+    host: &SharedHost,
+    client: ClientId,
+    request: &chat::find::Request,
+) -> Result<Option<chat::find::Found>, ProtocolError> {
+    if host.lifecycle().shutting_down() {
+        return Err(unavailable("Daemon is shutting down"));
+    }
+    let (handle, _) = host
+        .chat_presentation()
+        .command_target(client, request.chat, true)?;
+    let found = handle.find(request).map_err(read_failure)?;
+    require_current_read_attachment(
+        host,
+        client,
+        request.chat,
+        &handle,
+        chat::failure::cache_read::ATTACHMENT_CHANGED,
+    )?;
+    Ok(found)
+}
+
 /// A message its provider was given and has yet to answer. Nothing is held
 /// for it: other requests, such as Stop, run meanwhile.
 pub(in crate::host) struct Unanswered(chat::runtime::Unanswered);

@@ -4306,8 +4306,7 @@ fn parked_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
             ChatStream::Proven {
                 stream,
                 proof: live,
-                can_open_history: false,
-                can_resolve_existing: true,
+                capabilities: Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
             },
             source.clone(),
             Intent::RetryStart,
@@ -4375,8 +4374,7 @@ fn parked_codex_restore_existing_and_older_retry_never_prepare() {
             ChatStream::Proven {
                 stream,
                 proof: live,
-                can_open_history: false,
-                can_resolve_existing: true,
+                capabilities: Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
             },
             source,
             intent,
@@ -7791,6 +7789,10 @@ fn requests_parked_before_reply_admission_fail_after_the_reader_drains() {
             |client| client.copy_text(text_copy_source(1, 100)).map(|_| ()),
             "Chat is disconnected; text copy is unavailable",
         ),
+        (
+            |client| client.ask_find(&find_request(client)).map(|_| ()),
+            "Chat is disconnected; its earlier messages can't be searched",
+        ),
     ];
     let timeout = Duration::from_secs(5);
     let (paused, parked) = crossbeam_channel::bounded(requests.len());
@@ -7834,6 +7836,174 @@ fn requests_parked_before_reply_admission_fail_after_the_reader_drains() {
     assert!(client.inner.pending.lock().unwrap().is_empty());
     assert!(client.inner.file_pending.lock().unwrap().is_empty());
     assert!(client.inner.text_copy_pending.lock().unwrap().is_empty());
+    assert!(client.inner.find_pending.lock().unwrap().is_empty());
+}
+
+fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
+    crate::chat::find::Request {
+        chat: client.id(),
+        query: "linker".into(),
+        from: crate::chat::find::Start::Newest,
+        directory: "/project".into(),
+        home: None,
+        retry: false,
+    }
+}
+
+/// A chat attached to a daemon that finds text, or to one that predates it.
+/// `serve` goes on as the daemon once the chat is attached.
+fn attached_for_find(
+    finds: bool,
+    serve: impl FnOnce(&mut UnixStream, &mut FrameCodec) + Send + 'static,
+) -> (ClientHandle, thread::JoinHandle<()>) {
+    use ipc::capabilities::Hello;
+    use ipc::named::{ChatFind, ResolveExistingChat};
+
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let peer = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let connect = codec
+            .read_decoding(&mut server, Hello::<ClientEnvelope>::decode)
+            .unwrap()
+            .unwrap();
+        assert!(
+            connect
+                .capabilities
+                .unwrap()
+                .unwrap()
+                .contains(ChatFind::CAPABILITY)
+        );
+        let mut answered = Capabilities::only(ResolveExistingChat::CAPABILITY);
+        if finds {
+            answered = answered.with(ChatFind::CAPABILITY);
+        }
+        ipc::write_frame(
+            &mut server,
+            &answered.with_frame(ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(connect.envelope.request_id),
+                proof: handoff_proof(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: handoff_proof(),
+                        resumed: Vec::new(),
+                    },
+                },
+            }),
+        )
+        .unwrap();
+        let start: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        let ClientRequest::ChatStart { session, .. } = start.request else {
+            panic!("start expected");
+        };
+        handoff_reply(
+            &mut server,
+            &mut codec,
+            Some(start.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::ChatAttached {
+                    session,
+                    snapshot: Snapshot::default(),
+                },
+            },
+        );
+        serve(&mut server, &mut codec);
+    });
+    let client = ClientHandle::connect_on(
+        crate::device::registry().primary(),
+        client,
+        omp_card(None, None),
+        Intent::Start,
+        None,
+        false,
+        None,
+        None,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    (client, peer)
+}
+
+#[test]
+fn find_is_answered_on_the_chats_own_connection() {
+    use crate::chat::find::{Earlier, Found, Place};
+    use ipc::named::{ChatFind, ChatFindReply, Frame, NamedEnvelope};
+
+    let found = Found {
+        matches: Vec::new(),
+        start: 9,
+        end: 0,
+        next: Place {
+            item: 1,
+            inside: None,
+        },
+        done: true,
+        earlier: Earlier::None,
+    };
+    let answer = found.clone();
+    let (client, peer) = attached_for_find(true, move |server, codec| {
+        let mut ask = || {
+            let Some(Frame::Named(frame)) = codec
+                .read_decoding(server, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+            else {
+                panic!("a named request expected");
+            };
+            assert_eq!(frame.capability(), Some(ChatFind::CAPABILITY));
+            assert_eq!(
+                frame.decode_payload::<ChatFind>().unwrap().0.query,
+                "linker"
+            );
+            frame.request_id
+        };
+        let (first, second) = (ask(), ask());
+        let reply = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            first,
+            handoff_proof(),
+            ChatFind::CAPABILITY,
+            ChatFindReply(Some(answer)),
+        )
+        .unwrap();
+        ipc::write_frame(server, &reply.wire()).unwrap();
+        handoff_reply(
+            server,
+            codec,
+            Some(second),
+            &handoff_proof(),
+            ServerMessage::Error(ipc::ProtocolError::new(
+                ipc::ProtocolErrorCode::TerminalUnavailable,
+                "The transcript could not be read",
+                false,
+            )),
+        );
+    });
+    let request = find_request(&client);
+    let first = client.ask_find(&request).unwrap().unwrap();
+    let second = client.ask_find(&request).unwrap().unwrap();
+    assert_eq!(first.wait(), Ok(Some(found)));
+    assert_eq!(
+        second.wait(),
+        Err("The transcript could not be read".to_owned())
+    );
+    assert!(client.inner.find_pending.lock().unwrap().is_empty());
+    peer.join().unwrap();
+}
+
+#[test]
+fn an_older_daemon_is_not_asked_to_find() {
+    let (stop, stopped) = crossbeam_channel::bounded::<()>(1);
+    let (client, peer) = attached_for_find(false, move |_, _| {
+        let _ = stopped.recv_timeout(Duration::from_secs(5));
+    });
+    assert!(client.find(&find_request(&client)).unwrap().is_none());
+    stop.send(()).unwrap();
+    peer.join().unwrap();
 }
 
 #[test]
@@ -9595,7 +9765,7 @@ fn starting_a_chat_connects_to_the_daemon_once() {
 fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
     use crate::device::{DeviceEndpoint, DeviceId};
     use ipc::capabilities::{Capabilities, Capability, read_hello};
-    use ipc::named::ResolveExistingChat;
+    use ipc::named::{ChatFind, ResolveExistingChat};
 
     const CHILD: &str = "CAGENTS_TEST_LOCAL_CHAT_IDENTITY";
     if std::env::var_os(CHILD).is_none() {
@@ -9656,7 +9826,7 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
         std::fs::remove_file(path).unwrap();
         daemon.join().unwrap()
     };
-    let today = Capabilities::only(ResolveExistingChat::CAPABILITY);
+    let today = Capabilities::only(ResolveExistingChat::CAPABILITY).with(ChatFind::CAPABILITY);
 
     assert_eq!(handshake(&socket), (today, None));
     assert_eq!(DeviceEndpoint::LOCAL.device_id(), None);

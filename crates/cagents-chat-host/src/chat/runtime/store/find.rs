@@ -1,0 +1,584 @@
+//! Finding text in the cached conversation. An answer reads its own snapshot
+//! of the cache, covers a bounded part of it and leaves nothing behind.
+use super::{
+    CacheReader, EXCERPT_BYTES, EXCERPT_HEAD_BYTES, EXCERPT_TAIL_BYTES, PART_BYTES, Store,
+    StoreError, read_field,
+};
+use crate::chat::{
+    Item, ItemContent,
+    find::{
+        Earlier, Found, MATCH_LIMIT, Match, Pattern, Place, QUERY_LIMIT, Reading, Request, Start,
+        Stream, captions, holds,
+    },
+};
+use rusqlite::Connection;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+/// What one answer reads, at most, beyond the item it is in.
+const ANSWER_BYTES: usize = 8 * 1024 * 1024;
+const ANSWER_TIME: Duration = Duration::from_millis(50);
+/// The longest message read as Markdown. A longer one matches as written.
+const PROSE_BYTES: usize = 1024 * 1024;
+/// How long a search that came to the oldest cached item has the provider's
+/// earlier pages read for it, unless it asks again.
+const LEASE: Duration = Duration::from_secs(5);
+/// How much is quoted around text in the part of an output left out.
+const QUOTE_BEFORE: usize = 40;
+const QUOTE_AFTER: usize = 80;
+
+impl CacheReader {
+    pub(in crate::chat::runtime) fn find(&self, request: &Request) -> Result<Found, String> {
+        self.read(|db| {
+            find(
+                db,
+                request,
+                Budget {
+                    bytes: ANSWER_BYTES,
+                    until: Instant::now() + ANSWER_TIME,
+                },
+            )
+        })
+        .map_err(String::from)
+    }
+}
+
+impl Store {
+    /// What comes before the oldest cached item, for a search that came to
+    /// it. While searches ask, [`Store::fill`] has the provider's earlier
+    /// pages read into the cache, and the window stays where it is.
+    pub(in crate::chat::runtime) fn earlier_for_find(
+        &mut self,
+        live: bool,
+        retry: bool,
+    ) -> Earlier {
+        if !self.provider_earlier {
+            Earlier::None
+        } else if !live {
+            Earlier::NeedsResume
+        } else if self.fill == super::Fill::Unanswered && !retry {
+            Earlier::Failed
+        } else {
+            if self.fill == super::Fill::Unanswered {
+                self.fill = super::Fill::Idle;
+            }
+            self.find_until = Some(Instant::now() + LEASE);
+            Earlier::Loading
+        }
+    }
+
+    pub(in crate::chat::runtime) fn has_provider_earlier(&self) -> bool {
+        self.provider_earlier
+    }
+
+    pub(super) fn finding(&self) -> bool {
+        self.find_until.is_some_and(|until| Instant::now() < until)
+    }
+}
+
+struct Budget {
+    bytes: usize,
+    until: Instant,
+}
+impl Budget {
+    fn take(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_sub(bytes);
+    }
+    fn spent(&self) -> bool {
+        self.bytes == 0 || Instant::now() >= self.until
+    }
+}
+
+/// What looking through one item came to.
+enum Outcome {
+    Absent,
+    Holds(Option<String>),
+    /// The budget ran out at this field and byte.
+    Unfinished(u8, u64),
+}
+
+fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found, StoreError> {
+    if request.query.is_empty() || request.query.len() > QUERY_LIMIT {
+        return Err("Find needs a query of at most 4 KiB".into());
+    }
+    let pattern = Pattern::prepare(&request.query, &|| true).ok_or("Find was cancelled")?;
+    let directory = Path::new(&request.directory);
+    let home = request.home.as_deref().map(Path::new);
+    let (from, newer) = match request.from {
+        Start::Newest => (
+            Place {
+                item: i64::MAX,
+                inside: None,
+            },
+            false,
+        ),
+        Start::Before(place) => (place, false),
+        Start::After(place) => (place, true),
+    };
+    // A place inside an item goes on in it; any other is between items.
+    let within = from.inside.filter(|_| !newer);
+    let start: u64 = db.query_row(
+        if newer || within.is_some() {
+            "SELECT COUNT(*) FROM items WHERE ordinal<=?1"
+        } else {
+            "SELECT COUNT(*) FROM items WHERE ordinal<?1"
+        },
+        [from.item],
+        |row| row.get(0),
+    )?;
+    let mut statement = db.prepare(if newer {
+        "SELECT id,ordinal,metadata,len0,len1 FROM items WHERE ordinal>?1 ORDER BY ordinal"
+    } else if within.is_some() {
+        "SELECT id,ordinal,metadata,len0,len1 FROM items WHERE ordinal<=?1 ORDER BY ordinal DESC"
+    } else {
+        "SELECT id,ordinal,metadata,len0,len1 FROM items WHERE ordinal<?1 ORDER BY ordinal DESC"
+    })?;
+    let mut rows = statement.query([from.item])?;
+    let mut found = Found {
+        matches: Vec::new(),
+        start,
+        end: start,
+        next: from,
+        done: false,
+        earlier: Earlier::None,
+    };
+    let mut resume = within;
+    loop {
+        // An answer always covers something, so that asking again ends.
+        if found.next != from && (budget.spent() || found.matches.len() >= MATCH_LIMIT) {
+            return Ok(found);
+        }
+        let Some(row) = rows.next()? else {
+            found.done = true;
+            return Ok(found);
+        };
+        let ordinal: i64 = row.get(1)?;
+        let metadata = row
+            .get_ref(2)?
+            .as_blob()
+            .map_err(|error| error.to_string())?;
+        let lengths: [usize; 2] = [row.get(3)?, row.get(4)?];
+        budget.take(metadata.len() + 128);
+        let resumed = resume.take();
+        let index = if newer { found.end } else { found.end - 1 };
+        // An item this version can't read is passed over: the window can't
+        // show it either.
+        if let Ok(item) = postcard::from_bytes::<Item>(metadata) {
+            let id = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|error| error.to_string())?;
+            let captioned = resumed.is_none()
+                && captions(&item.content, directory, home)
+                    .iter()
+                    .any(|text| holds(text, Reading::Written, &pattern, &|| true) == Some(true));
+            let outcome = if captioned {
+                Outcome::Holds(None)
+            } else {
+                in_bodies(
+                    db,
+                    id,
+                    &item,
+                    lengths,
+                    resumed,
+                    &pattern,
+                    &mut budget,
+                    !newer,
+                )?
+            };
+            match outcome {
+                Outcome::Absent => {}
+                Outcome::Holds(hidden) => found.matches.push(Match {
+                    item: id.to_owned(),
+                    index,
+                    hidden,
+                }),
+                Outcome::Unfinished(field, byte) => {
+                    found.next = Place {
+                        item: ordinal,
+                        inside: Some((field, byte)),
+                    };
+                    return Ok(found);
+                }
+            }
+        }
+        found.end = if newer { index + 1 } else { index };
+        found.next = Place {
+            item: ordinal,
+            inside: None,
+        };
+    }
+}
+
+/// Looks through an item's bodies. Only a search toward the oldest item is
+/// `pausable`: the other covers what has been added since, whole.
+#[allow(clippy::too_many_arguments)]
+fn in_bodies(
+    db: &Connection,
+    id: &str,
+    item: &Item,
+    lengths: [usize; 2],
+    resumed: Option<(u8, u64)>,
+    pattern: &Pattern,
+    budget: &mut Budget,
+    pausable: bool,
+) -> Result<Outcome, StoreError> {
+    // A step's long output is one row that shows its first and last lines.
+    let excerpted = matches!(
+        item.content,
+        ItemContent::Tool { .. } | ItemContent::Command { .. }
+    );
+    let mut hidden = None;
+    for (field, reading) in crate::chat::find::bodies(item).into_iter().enumerate() {
+        let length = lengths[field];
+        let Some(reading) = reading.filter(|_| length > 0) else {
+            continue;
+        };
+        let start = match resumed {
+            Some((at, _)) if field < usize::from(at) => continue,
+            Some((at, byte)) if field == usize::from(at) => byte as usize,
+            _ => 0,
+        };
+        let whole = match reading {
+            Reading::Written => 0,
+            Reading::Prose => PROSE_BYTES,
+            Reading::Input | Reading::Output => EXCERPT_BYTES,
+        };
+        if length <= whole {
+            let text =
+                String::from_utf8_lossy(&read_field(db, id, field as i64, 0, length)?).into_owned();
+            budget.take(length);
+            if holds(&text, reading, pattern, &|| true) == Some(true) {
+                return Ok(Outcome::Holds(None));
+            }
+            continue;
+        }
+        let pausable = pausable && hidden.is_none();
+        let written = match written(db, id, field, start, length, pattern, budget, pausable)? {
+            Ok(written) => written,
+            Err(byte) => return Ok(Outcome::Unfinished(field as u8, byte)),
+        };
+        let Some(at) = written else { continue };
+        let (head, tail) = (
+            EXCERPT_HEAD_BYTES,
+            length.saturating_sub(EXCERPT_TAIL_BYTES),
+        );
+        if !excerpted || length <= EXCERPT_BYTES || at.end <= head || at.start >= tail {
+            return Ok(Outcome::Holds(None));
+        }
+        // The first one is left out of what is shown; the last lines may
+        // still show another.
+        let mut last = Stream::new(pattern, tail);
+        if last
+            .feed(&read_field(db, id, field as i64, tail, length)?)
+            .is_some()
+        {
+            return Ok(Outcome::Holds(None));
+        }
+        if hidden.is_none() {
+            hidden = Some(quote(db, id, field, at, length)?);
+        }
+    }
+    Ok(match hidden {
+        Some(quote) => Outcome::Holds(Some(quote)),
+        None => Outcome::Absent,
+    })
+}
+
+/// The first match in a field from byte `start` on, reading it a chunk at a
+/// time, or the byte to go on at once the budget is spent.
+#[allow(clippy::too_many_arguments)]
+fn written(
+    db: &Connection,
+    id: &str,
+    field: usize,
+    start: usize,
+    length: usize,
+    pattern: &Pattern,
+    budget: &mut Budget,
+    pausable: bool,
+) -> Result<Result<Option<std::ops::Range<usize>>, u64>, StoreError> {
+    let mut stream = Stream::new(pattern, start);
+    let mut at = start;
+    while at < length {
+        let end = (at + PART_BYTES).min(length);
+        let bytes = read_field(db, id, field as i64, at, end)?;
+        if bytes.is_empty() {
+            break;
+        }
+        at += bytes.len();
+        budget.take(bytes.len());
+        if let Some(found) = stream.feed(&bytes) {
+            return Ok(Ok(Some(found)));
+        }
+        if pausable && at < length && budget.spent() {
+            // Text that spans the pause is matched from its start again.
+            let back = at.saturating_sub(pattern.reach()).max(start);
+            if back > start {
+                return Ok(Err(back as u64));
+            }
+        }
+    }
+    Ok(Ok(None))
+}
+
+/// The words around `at`, on one line.
+fn quote(
+    db: &Connection,
+    id: &str,
+    field: usize,
+    at: std::ops::Range<usize>,
+    length: usize,
+) -> Result<String, StoreError> {
+    let start = at.start.saturating_sub(QUOTE_BEFORE);
+    let end = at.end.min(at.start + QUOTE_AFTER) + QUOTE_AFTER;
+    let bytes = read_field(db, id, field as i64, start, end.min(length))?;
+    let text = String::from_utf8_lossy(&bytes);
+    // Characters the range divides are left out.
+    let text = text.trim_matches(char::REPLACEMENT_CHARACTER);
+    let words: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let before = if start > 0 { "… " } else { "" };
+    let after = if end < length { " …" } else { "" };
+    Ok(format!("{before}{words}{after}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::{Event, Phase, Role, ToolStatus};
+
+    fn text(id: &str, text: &str) -> Item {
+        Item {
+            id: id.into(),
+            role: Role::Assistant,
+            content: ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: Phase::Final,
+            },
+            started_at: None,
+            at: None,
+        }
+    }
+    fn tool(id: &str, output: &str) -> Item {
+        Item {
+            content: ItemContent::Tool {
+                name: "Build".into(),
+                input: String::new(),
+                output: output.into(),
+                status: ToolStatus::Completed,
+            },
+            ..text(id, "")
+        }
+    }
+    fn store(items: Vec<Item>, has_earlier: bool) -> Store {
+        let mut store = Store::new().unwrap();
+        store
+            .apply(Event::LatestHistory {
+                items,
+                has_earlier,
+                unfetched: None,
+            })
+            .unwrap();
+        store
+    }
+    fn request(query: &str, from: Start) -> Request {
+        Request {
+            chat: crate::model::TerminalId::new(),
+            query: query.into(),
+            from,
+            directory: String::new(),
+            home: None,
+            retry: false,
+        }
+    }
+    fn within(store: &Store, query: &str, from: Start, bytes: usize) -> Found {
+        store
+            .reader()
+            .read(|db| {
+                super::find(
+                    db,
+                    &request(query, from),
+                    Budget {
+                        bytes,
+                        until: Instant::now() + Duration::from_secs(60),
+                    },
+                )
+            })
+            .unwrap()
+    }
+    fn ids(found: &Found) -> Vec<(&str, u64)> {
+        found
+            .matches
+            .iter()
+            .map(|found| (found.item.as_str(), found.index))
+            .collect()
+    }
+
+    #[test]
+    fn answers_go_on_where_the_last_one_ended() {
+        let items = (0..40)
+            .map(|index| {
+                text(
+                    &format!("item-{index}"),
+                    if index % 10 == 3 {
+                        "a **bold** word"
+                    } else {
+                        "nothing"
+                    },
+                )
+            })
+            .collect();
+        let store = store(items, false);
+        let whole = store
+            .reader()
+            .find(&request("bold word", Start::Newest))
+            .unwrap();
+        assert!(whole.done);
+        assert_eq!(
+            ids(&whole),
+            [
+                ("item-33", 33),
+                ("item-23", 23),
+                ("item-13", 13),
+                ("item-3", 3)
+            ]
+        );
+        assert_eq!((whole.start, whole.end), (40, 0));
+
+        let (mut from, mut matches, mut answers) = (Start::Newest, Vec::new(), 0);
+        loop {
+            let found = within(&store, "bold word", from, 1);
+            answers += 1;
+            matches.extend(found.matches);
+            if found.done {
+                break;
+            }
+            from = Start::Before(found.next);
+        }
+        assert_eq!(matches, whole.matches);
+        assert_eq!(
+            answers, 41,
+            "each answer covers one item, and the last none"
+        );
+    }
+
+    #[test]
+    fn a_long_output_is_searched_a_part_at_a_time() {
+        let mut output = "漢 line\n".repeat(200_000);
+        let middle = PART_BYTES * 8 - 3;
+        let middle = (middle..).find(|at| output.is_char_boundary(*at)).unwrap();
+        output.insert_str(middle, "linker exited with 1");
+        let store = store(vec![text("before", "linker"), tool("log", &output)], false);
+        let (mut from, mut answers) = (Start::Newest, 0);
+        let found = loop {
+            let found = within(&store, "LINKER exited", from, PART_BYTES);
+            answers += 1;
+            if !found.matches.is_empty() || found.done {
+                break found;
+            }
+            assert!(found.next.inside.is_some());
+            assert_eq!(found.end, 2, "the output still has text to search");
+            from = Start::Before(found.next);
+        };
+        assert!(answers > 5);
+        assert_eq!(ids(&found), [("log", 1)]);
+        let hidden = found.matches[0].hidden.as_deref().unwrap();
+        assert!(hidden.contains("linker exited with 1"), "{hidden}");
+        assert!(
+            hidden.starts_with("… ") && hidden.ends_with(" …"),
+            "{hidden}"
+        );
+
+        // Text its last lines show is not in the part left out.
+        let store = self::store(vec![tool("log", &format!("{output}linker exited"))], false);
+        let found = store
+            .reader()
+            .find(&request("linker exited", Start::Newest))
+            .unwrap();
+        let found = if found.matches.is_empty() {
+            within(
+                &store,
+                "linker exited",
+                Start::Before(found.next),
+                ANSWER_BYTES,
+            )
+        } else {
+            found
+        };
+        assert_eq!(found.matches[0].hidden, None);
+    }
+
+    #[test]
+    fn appended_text_is_matched_across_its_chunks() {
+        let mut store = store(vec![text("said", "find the nee")], false);
+        store
+            .apply(Event::TextDelta {
+                id: "said".into(),
+                role: Role::Assistant,
+                thinking: false,
+                delta: "dle here".into(),
+            })
+            .unwrap();
+        store.window().unwrap();
+        let found = store
+            .reader()
+            .find(&request("needle", Start::Newest))
+            .unwrap();
+        assert_eq!(ids(&found), [("said", 0)]);
+    }
+
+    #[test]
+    fn a_place_holds_while_items_are_added_at_either_end() {
+        let mut store = store(vec![text("two", "word"), text("three", "word")], true);
+        let first = within(&store, "word", Start::Newest, 1);
+        assert_eq!(ids(&first), [("three", 1)]);
+        store.window().unwrap();
+        assert!(store.earlier_for_find(true, false) == Earlier::Loading);
+        assert!(store.fill());
+        store
+            .apply(Event::History {
+                items: vec![text("zero", "word"), text("one", "other")],
+                has_earlier: false,
+                unfetched: None,
+            })
+            .unwrap();
+        store.apply(Event::Item(text("four", "word"))).unwrap();
+
+        let rest = store
+            .reader()
+            .find(&request("word", Start::Before(first.next)))
+            .unwrap();
+        assert_eq!(rest.start, 3, "two items arrived before the place");
+        assert_eq!(ids(&rest), [("two", 2), ("zero", 0)]);
+        let newer = store
+            .reader()
+            .find(&request("word", Start::After(first.next)))
+            .unwrap();
+        assert_eq!(ids(&newer), [("four", 4)]);
+        assert_eq!(newer.start, 4);
+        assert_eq!(store.earlier_for_find(true, false), Earlier::None);
+    }
+
+    #[test]
+    fn earlier_pages_are_read_only_while_a_search_asks() {
+        let items: Vec<_> = (0..super::super::WINDOW_ITEMS * 2)
+            .map(|index| text(&format!("item-{index}"), "word"))
+            .collect();
+        let mut store = store(items, true);
+        store.window().unwrap();
+        assert!(!store.wants_fill(), "a full window asks for nothing");
+        assert_eq!(store.earlier_for_find(false, false), Earlier::NeedsResume);
+        assert!(!store.wants_fill());
+        assert_eq!(store.earlier_for_find(true, false), Earlier::Loading);
+        assert!(store.fill());
+        store.history_failed();
+        assert_eq!(store.earlier_for_find(true, false), Earlier::Failed);
+        assert_eq!(store.earlier_for_find(true, true), Earlier::Loading);
+        assert!(store.wants_fill());
+        store.find_until = None;
+        assert!(!store.wants_fill());
+    }
+}

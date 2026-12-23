@@ -51,6 +51,31 @@ pub(super) fn latest(
     reply::<ChatLatest>(frame, proof, ChatLatestReply(answer), Vec::new())
 }
 
+/// Read as a copy of the conversation's text is: only by a client that has
+/// the chat attached and shown.
+pub(super) fn find(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatFind(request) = payload::<ChatFind>(frame)?;
+    {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::ChatRead {
+                chat_id: request.chat,
+                after_generation: None,
+            },
+        )?;
+    }
+    let found = crate::host::chat::find(host, client_id, &request)?;
+    reply::<ChatFind>(frame, proof, ChatFindReply(found), Vec::new())
+}
+
 pub(super) fn open_history(
     host: &SharedHost,
     client_id: ClientId,
