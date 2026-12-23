@@ -149,6 +149,11 @@ impl Handle {
     pub fn fixture_refused_remote(failure: &str) -> Self {
         Self(Owner::Remote(RemoteActor::refused_fixture(failure)))
     }
+    /// One at rest in whose background `ends` came.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_ends_remote(ends: Vec<crate::agent::background::End>) -> Self {
+        Self(Owner::Remote(RemoteActor::ends_fixture(ends)))
+    }
     /// One whose provider waits for the answers to `requests`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_asking_remote(requests: Vec<chat::Request>) -> Self {

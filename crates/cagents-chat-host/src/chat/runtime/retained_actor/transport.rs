@@ -889,6 +889,13 @@ impl RemoteActor {
         Arc::make_mut(&mut actor.0.state.lock().unwrap()).failure = Some(failure.into());
         actor
     }
+    /// [`Self::current_fixture`] at rest since `ends` came in its background.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::chat::runtime) fn ends_fixture(ends: Vec<crate::agent::background::End>) -> Self {
+        let actor = Self::current_fixture(Vec::new());
+        Arc::make_mut(&mut actor.0.state.lock().unwrap()).background_ends = ends;
+        actor
+    }
     /// A fixture proxy for `source`'s retained actor, held under `scope`, whose
     /// helper socket is `socket`. Its holder record names `source`'s terminal
     /// and boot, so the daemon can register and settle its exact ownership.

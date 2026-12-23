@@ -975,6 +975,9 @@ come close together come as one message from cagents, which also says how many
 agents haven't finished. This works after an update or a restart too, and uses
 your allowance as any turn does.
 
+A Codex chat goes on the same way when its own subagents or a command it left
+running end. Claude already does that by itself.
+
 A chat you stopped stays stopped until you write to it, and one you closed stays
 closed. While a chat asks you something, or a message of yours waits in it, the
 news waits as well. At a usage limit it comes once the chat can go on.

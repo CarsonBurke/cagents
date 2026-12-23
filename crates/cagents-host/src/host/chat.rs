@@ -849,6 +849,10 @@ fn changed_for_instance(
                 if !stream.handle.is_ending() {
                     super::unfinished::commands(&host, &stream.current_session(), commands);
                 }
+                // What ended in its background comes with this update too.
+                if let Some(work) = host.services().work() {
+                    work.agents_changed();
+                }
                 return;
             }
             Update::Latest(latest) => {

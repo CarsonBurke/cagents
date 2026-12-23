@@ -508,6 +508,42 @@ fn a_conversation_at_a_usage_limit_is_told() {
     }
 }
 
+/// A provider that lists an end again, as after a restart, repeats nothing.
+#[test]
+fn what_it_left_running_itself_is_told_of_once() {
+    let end = |id: &str, subagent, failed, minute| crate::agent::background::End {
+        id: id.into(),
+        subagent,
+        label: format!("run \"{id}\""),
+        failed,
+        at: at(minute),
+    };
+    let ends = vec![
+        end("before", false, false, START - 1),
+        end("build", false, true, 61),
+        end("review", true, false, 61),
+    ];
+    let mut fixture = Fixture::with(Chat::fixture_ends_remote(ends));
+    fixture.look(62);
+    let messages = fixture.reads(fixture.parent);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].from.is_cagents());
+    assert_eq!(
+        messages[0].body.lines().collect::<Vec<_>>(),
+        [
+            OWN_HEADING,
+            "- Command \"run 'build'\" failed",
+            "- Subagent \"run 'review'\" finished",
+            "Read a command's output from its session.",
+            "A subagent's report is in this conversation.",
+        ]
+    );
+    fixture.look(63);
+    fixture.restart();
+    fixture.look(65);
+    assert!(fixture.reads(fixture.parent).is_empty());
+}
+
 #[test]
 fn a_question_is_told_of_but_not_an_approval_it_may_not_give() {
     let mut fixture = Fixture::new();
@@ -544,7 +580,7 @@ fn a_message_cut_short_by_a_restart_is_sent_once() {
         let agent = fixture.registry(|registry| registry.agent(child.run.agent).unwrap());
         let news = [News {
             key: end_key(child.run.id),
-            agent,
+            subject: Subject::Agent(Box::new(agent)),
             outcome: Outcome::Finished,
             ended_unix_ms: child.run.finished_ms,
         }];
@@ -574,6 +610,7 @@ fn a_message_cut_short_by_a_restart_is_sent_once() {
                         &Batch {
                             news: &news,
                             unfinished: 0,
+                            running: 0,
                         },
                     )
                     .unwrap(),
