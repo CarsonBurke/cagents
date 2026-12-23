@@ -135,9 +135,10 @@ pub(super) fn put_away(
     Ok(alone)
 }
 
-/// Drops the console of the agent that ran in `source`, where that ended with
-/// an earlier boot, so that the conversation reopens without it. False where
-/// there is none to drop.
+/// Drops the console of the agent that ran in `source`, where both ended with
+/// an earlier boot, or with an earlier daemon of this one, so that the
+/// conversation reopens without it. False where there is none to drop, or its
+/// provider may still run: its helper then has the console, and brings it back.
 pub(super) fn drop_ended(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -161,14 +162,24 @@ pub(super) fn drop_ended(
         return Ok(false);
     };
     // Codex's own terminal shares its server and reopens with it.
-    if console_agent(&console.launch) != Some(agent.id)
-        || !(crate::host::chat::from_earlier_boot(host, source)
-            || crate::host::chat::from_earlier_boot(host, bound))
-    {
+    if console_agent(&console.launch) != Some(agent.id) {
         return Ok(false);
     }
-    let proof = host.proof().clone();
-    crate::host::chat::require_ended_resume_terminal(host, console, &proof, true)?;
+    let proof = host.proof();
+    if crate::host::chat::from_earlier_boot(host, source)
+        || crate::host::chat::from_earlier_boot(host, bound)
+    {
+        crate::host::chat::require_ended_resume_terminal(host, console, proof, true)?;
+    } else {
+        // What this daemon opened itself ends through its own workers.
+        let earlier_daemon = console.continuity.live_proof().is_some_and(|opened| {
+            opened.is_complete() && opened.boot_id == proof.boot_id && opened != *proof
+        });
+        if !earlier_daemon || !crate::host::chat::provider_ended(host, source)? {
+            return Ok(false);
+        }
+        crate::host::chat::require_console_ended(host, console)?;
+    }
     // `source` can have the conversation's ID where the agent's record lacks it.
     let session = if same_chat_process(bound, source) {
         source

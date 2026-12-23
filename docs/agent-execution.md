@@ -753,7 +753,7 @@ A message body is at most 64 KiB, and a lineage holds at most 64 undelivered mes
 - `/quit` detaches the console; the provider remains hosted.
 - Closing the terminal card follows normal active-work confirmation and retires the exact paired actor.
 
-A console lasts as long as the provider process it was opened with. When a usage limit moves the agent to another account, or a prompt or a run that goes on by itself reopens the agent after the computer restarted, cagents opens a new console, and the card that showed the old one shows it. Until then the card shows the agent's conversation, where you can read and write as in any chat. The old console's scrollback goes with it; `cagents transcript AGENT` has the whole conversation. `cagents resume` and `resume_sessions_after_reboot` leave such an agent alone, since only its next prompt opens a console.
+A console lasts as long as the provider process it was opened with. When a usage limit moves the agent to another account, or a prompt or a run that goes on by itself reopens the agent after the computer restarted or after cagents and the agent were killed, cagents opens a new console, and the card that showed the old one shows it. While the old console or the provider may still run, nothing is started in its place, and the agent says what to do. Until then the card shows the agent's conversation, where you can read and write as in any chat. The old console's scrollback goes with it; `cagents transcript AGENT` has the whole conversation. `cagents resume` and `resume_sessions_after_reboot` leave such an agent alone, since only its next prompt opens a console.
 
 ## Delegation and bundled skill
 

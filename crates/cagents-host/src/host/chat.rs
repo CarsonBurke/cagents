@@ -46,7 +46,7 @@ pub(super) use upgrade::{
 pub(super) mod codex_reconnect;
 mod console_relaunch;
 mod stopped_login;
-pub(super) use console_relaunch::matched_cli;
+pub(super) use console_relaunch::{matched_cli, require_ended as require_console_ended};
 #[cfg(test)]
 mod console_relaunch_tests;
 #[cfg(test)]
@@ -94,6 +94,7 @@ mod retained_receipt_collection_tests;
 #[cfg(test)]
 mod retained_resolution_tests;
 mod retained_resume;
+pub(super) use retained_resume::provider_ended;
 pub(super) mod settings_watch;
 #[cfg(test)]
 mod start_retryability_tests;

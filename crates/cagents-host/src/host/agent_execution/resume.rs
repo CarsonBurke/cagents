@@ -933,8 +933,9 @@ fn reopen_at(
                     || floor_resume_source(host, floor.as_ref(), pane) == Ok(original))
         })
         .unwrap_or(source);
-    // A prompt reopens an agent whose console ended with the computer. The
-    // console ran no provider, so the agent gets another as its prompt is sent.
+    // A prompt reopens an agent whose console ended with the computer, or with
+    // the daemon that opened it. The console ran no provider, so the agent gets
+    // another as its prompt is sent.
     let dropped = basis == Basis::Prompt && consoles::drop_ended(host, &registry, saved)?;
     let without_console = |session: &Session| {
         (basis == Basis::Prompt
@@ -1063,6 +1064,9 @@ fn reopen_at(
             starting: Some(false),
             boot: None,
         });
+    }
+    if basis == Basis::Prompt && has_managed_console(saved) {
+        return Err("cagents can't tell whether this agent's provider still runs, so nothing was started in its place. Once it has ended, send the agent a prompt again".into());
     }
     let codex_pair = will_reopen_codex_terminal(saved)?;
     if codex_pair && basis == Basis::Prompt {
@@ -1211,7 +1215,8 @@ fn will_reopen_codex_terminal(source: &Session) -> Result<bool, String> {
     };
     if has_managed_console(source) {
         return Err(
-            "This terminal is a managed agent console. Reopen it through its agent's pane".into(),
+            "Only a prompt reopens an agent that runs in a terminal, with a new console. Send it one; the provider was not started"
+                .into(),
         );
     }
     if source.launch.provider != crate::agent::Provider::Codex {

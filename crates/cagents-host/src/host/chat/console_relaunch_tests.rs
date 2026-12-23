@@ -252,6 +252,36 @@ fn closing_a_held_agent_accepts_a_helper_and_console_that_were_killed() {
     );
 }
 
+/// Everything of the agent was killed with the daemon and the computer stayed
+/// on, so nothing but the process table says that its console ended.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_killed_with_its_provider_and_console_goes_on_with_one_new_console() {
+    run_case(None, false, WayOut::GoOn(Left::Nothing));
+}
+
+/// A console whose daemon is gone exits by itself, and its holder keeps how.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_whose_console_exited_with_the_daemon_goes_on_with_one_new_console() {
+    run_case(None, false, WayOut::GoOn(Left::Exited));
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_console_that_outlived_its_provider_is_not_replaced_until_it_ends() {
+    run_case(None, false, WayOut::GoOn(Left::Running));
+}
+
 /// How an agent whose console could not reconnect stops being held.
 #[derive(Clone, Copy, PartialEq)]
 enum WayOut {
@@ -263,6 +293,16 @@ enum WayOut {
         helper_died: bool,
         console: Console,
     },
+    /// Its provider was killed with the daemon, and its run goes on by itself.
+    GoOn(Left),
+}
+
+/// What the daemon and the provider left of the console when they were killed.
+#[derive(Clone, Copy, PartialEq)]
+enum Left {
+    Nothing,
+    Exited,
+    Running,
 }
 
 /// What a Close of a held agent finds of its console.
@@ -481,6 +521,117 @@ fn executable(path: &Path, source: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// The next daemon carries on the run its provider was killed in, with one new
+/// console, and only once the console it had has ended.
+fn assert_the_killed_run_goes_on(
+    host: &SharedHost,
+    root: &Path,
+    console: &crate::model::TerminalSession,
+    accepted: &crate::agent_execution::Accepted,
+    connection: Option<std::os::unix::net::UnixStream>,
+    holder: &crate::daemon::holder_registry::Record,
+) {
+    use super::super::agent_execution::{mailbox::Courier, now, process, registry, submit};
+    use crate::agent_execution::{Authority, Operation};
+
+    let agent = accepted.agent.id;
+    let registry = registry(host).unwrap();
+    let ended = |run| {
+        let mut ended = None;
+        wait(
+            || {
+                let found = registry.lock().unwrap().agent_run(run).unwrap();
+                let over = matches!(
+                    found.state,
+                    State::Succeeded | State::Failed | State::Cancelled | State::Interrupted
+                );
+                ended = Some(found);
+                over
+            },
+            "the run never ended",
+        );
+        ended.unwrap()
+    };
+    let prompt = |text: &str| {
+        submit(
+            host,
+            &Authority::default(),
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: text.into(),
+                idempotency_key: text.into(),
+            },
+        )
+        .unwrap()
+        .run
+        .id
+    };
+    let lines = |name: &str| {
+        fs::read_to_string(root.join(name)).map_or(0, |written| written.lines().count())
+    };
+
+    fs::remove_file(root.join("lease-third-frame-gate")).unwrap();
+    let retained = retained_actor::retained_runs(host);
+    registry
+        .lock()
+        .unwrap()
+        .interrupt_unproven_agent_runs_except(now(), &retained)
+        .unwrap();
+    let courier = Courier::start(host).unwrap();
+    let mut prompts = 2;
+    if let Some(connection) = connection {
+        for later in [None, Some("Go on beside it")] {
+            let refused = ended(later.map_or(accepted.run.id, prompt));
+            let said = refused.result.diagnostic.unwrap_or_default();
+            assert!(
+                said.contains("This agent's console") && said.contains("nothing was started"),
+                "{said}"
+            );
+        }
+        assert!(holder.root.is_current(), "its console was ended");
+        assert_eq!(
+            registry.lock().unwrap().agent(agent).unwrap().console,
+            Some(console.clone())
+        );
+        assert_eq!((lines("new-views"), lines("launches")), (0, 1));
+        assert_eq!(lines("prompts"), 1);
+        drop(connection);
+        wait(|| holder.root.exited(), "the old console never exited");
+        let again = ended(prompt("Go on without it"));
+        assert_eq!(again.state, State::Succeeded, "{again:?}");
+    } else {
+        let carried_on = ended(accepted.run.id);
+        assert_eq!(carried_on.state, State::Succeeded, "{carried_on:?}");
+        let later = ended(prompt("One thing more"));
+        assert_eq!(later.state, State::Succeeded, "{later:?}");
+        prompts += 1;
+    }
+    let bound = registry.lock().unwrap().agent(agent).unwrap();
+    let opened = bound.console.expect("the agent has no console");
+    assert_ne!(opened.id, console.id);
+    assert_eq!(bound.session.unwrap().id(), opened.id);
+    let model = registry.lock().unwrap().model().unwrap();
+    let card = CardId::from_uuid(agent.as_uuid());
+    let shown = model
+        .views
+        .iter()
+        .flat_map(|view| &view.panes)
+        .find(|pane| pane.id == card)
+        .unwrap();
+    assert!(
+        matches!(&shown.kind, CardKind::Terminal(shown) if shown.id == opened.id),
+        "{:?}",
+        shown.kind
+    );
+    wait(|| lines("new-views") > 0, "the new console never started");
+    assert_eq!((lines("new-views"), lines("launches")), (1, 2));
+    assert_eq!(lines("prompts"), prompts);
+    assert!(holder.root.exited(), "the old console still runs");
+    drop(courier);
+    process(host, Authority::default(), Operation::Close(agent)).unwrap();
+}
+
 fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
     use crate::upgrade::handoff::{Phase, Store};
 
@@ -586,6 +737,14 @@ while True:
     executable(&root.join("old/cagents"), console_program);
     executable(&root.join("new/cagents"), console_program);
     fs::write(root.join("lease-third-frame-gate"), b"hold").unwrap();
+    let goes_on = match way_out {
+        WayOut::GoOn(left) => Some(left),
+        _ => None,
+    };
+    if goes_on.is_some() {
+        // The conversation it goes on with is read from Claude's own record.
+        fs::write(root.join("persist-history"), "").unwrap();
+    }
     let listener = crate::descriptor::bind(root.join("old.sock")).unwrap();
     listener.set_nonblocking(true).unwrap();
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
@@ -775,12 +934,12 @@ while True:
                 .state
                 == State::Running
                 && root.join("produced").exists()
-                && (!rollback || actor.confirmed_session_id().is_some())
+                && (!(rollback || goes_on.is_some()) || actor.confirmed_session_id().is_some())
         },
         "the accepted fixture turn never started",
     );
     let inspection = Handle::inspect_remote(&identity.record, first.clone()).unwrap();
-    let before = if rollback {
+    let before = if rollback || goes_on.is_some() {
         let state = host.lock().unwrap();
         let live = super::super::update_recovery::live_chat_descriptors(&state);
         assert_eq!(live.len(), 1);
@@ -816,6 +975,50 @@ while True:
     } else {
         console.preserve_for_restart().unwrap();
         actor.preserve_for_restart().unwrap();
+    }
+    if let Some(left) = goes_on {
+        {
+            // The agent has learned its conversation, and which helper holds it.
+            let mut registry = registry.lock().unwrap();
+            let bound = registry.agent(accepted.agent.id).unwrap().session;
+            registry
+                .bind_agent(
+                    accepted.agent.id,
+                    bound.as_ref(),
+                    HostedSession::Chat(before),
+                )
+                .unwrap();
+        }
+        let mut killed = vec![&identity.record.holder, &identity.record.root];
+        if left == Left::Nothing {
+            killed.extend([&pair.holder, &pair.root]);
+        }
+        for process in killed {
+            super::retained_resolution_tests::stop_fixture_process(process);
+            wait(|| !process.is_current(), "a killed process stayed alive");
+        }
+        let connection = connection.filter(|_| left == Left::Running);
+        if connection.is_none() {
+            wait(|| pair.root.exited(), "the old console never exited");
+        }
+        drop((console, actor, first_notifications, host, registry));
+        drop(lease.take());
+        let second = proof("second");
+        let _lease = crate::daemon::HostLease::acquire(&paths, &second).unwrap();
+        let mut state = HostState::new(second);
+        state.enable_holder_recovery();
+        state.install_model(super::super::model::Registry::at(&db).unwrap());
+        let successor = Arc::new(HostLock::new(state));
+        super::super::state::restore_orphaned_holders(&successor).unwrap();
+        assert_the_killed_run_goes_on(
+            &successor,
+            &root,
+            &descriptor.session,
+            &accepted,
+            connection,
+            &pair,
+        );
+        return;
     }
     drop(connection);
     wait(
