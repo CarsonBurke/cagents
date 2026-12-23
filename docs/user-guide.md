@@ -138,7 +138,8 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 Workspace, native chat, and review shortcuts are configurable; see
 [Configuration](configuration.md#keyboard-shortcuts).
 
-The chat selection shortcuts apply to the focused native chat. Use Up/Down or
+The chat selection shortcuts apply to the focused native chat. Opened with one,
+or with Enter on its control, a picker takes the keyboard: use Up/Down or
 Tab/Shift+Tab to choose an account or permission mode, Enter to select, and Escape
 to close. The model picker, and an account picker listing more than three
 accounts, open on a search field: type to filter and press Enter to select the
@@ -168,7 +169,10 @@ determine which models and permission modes are available.
   session; a **Tab moves focus** button in the file's toolbar shows the mode is
   on and turns it off. The standalone editor binds this to **Ctrl+M**.
 - Hold the pane shortcuts to move repeatedly. Navigation scrolls only far
-  enough to reveal the target pane.
+  enough to reveal the target pane, and so does **Tab** or **Shift+Tab** into a
+  pane that is out of view.
+- A menu or dialog opened from the keyboard takes it, and gives it back to
+  where it was opened from when it closes.
 - **Ctrl+Tab** previews recently used panes. Release **Ctrl** to focus the
   highlighted pane, or press **Escape** to cancel.
 - Use the command palette to search actions, saved commands, panes, channels
