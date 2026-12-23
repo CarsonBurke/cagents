@@ -143,7 +143,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 openDrafts.filter { it.first == from }.forEach { (_, keep) -> keep() }
                 drafts.move(settings.value.computer, from, to)
             }
-            if (gone.isNotEmpty()) _moved.update { it + gone }
+            // One that is back under an earlier id is there, so following never leads round in a circle.
+            if (gone.isNotEmpty()) _moved.update { it - gone.values.toSet() + gone }
         }
     }
 
