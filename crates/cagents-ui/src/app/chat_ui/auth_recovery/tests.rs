@@ -564,6 +564,7 @@ fn a_press_in_the_chat_after_signing_in_keeps_the_keyboard() {
 #[test]
 fn a_chat_that_works_again_keeps_its_account_before_that_is_read() {
     let (mut app, card, target, handle, id) = expired();
+    app.account_ui.registry_ready = true;
     let other = app.account_ui.add_managed_fixture(Provider::Claude, 105);
     read(&mut app, &other, UsageStatus::Ok);
     account::routing::Hold::Preferred
