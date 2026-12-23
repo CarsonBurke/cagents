@@ -13256,6 +13256,10 @@ fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
 
     // One that Git had already finished says so.
     let pull = app.begin_mutation(&key, MutationKind::Pull, None).unwrap();
+    drop(app.update(Message::SourceControlMutationSlow {
+        key: key.clone(),
+        operation: pull,
+    }));
     cancel(&mut app, &key);
     source_control_mutated(&mut app, &key, pull, None, false);
     assert_eq!(

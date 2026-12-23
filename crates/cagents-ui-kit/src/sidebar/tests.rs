@@ -6273,6 +6273,8 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
         if let HeadState::Branch { name, .. } = &mut snapshot.status.head {
             *name = branch.into();
         }
+        let head = snapshot.local_refs.iter_mut().find(|record| record.head);
+        head.unwrap().name = ValidatedRefName::parse(format!("refs/heads/{branch}")).unwrap();
         SourceControlModel::ready(main_key(), &snapshot)
     };
     let refused = |mut source: SourceControlModel, behind| {
@@ -6318,10 +6320,15 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     assert!(names.contains("1 commit from elsewhere"), "{names}");
     assert!(names.contains("cherry-pick it onto main"), "{names}");
     assert!(!names.contains("--force-if-includes"), "{names}");
-    // The refusal was another branch's.
-    let mut switched = clean("other", 0);
-    refused(clean("main", 0), true).carry_mutation_into(&mut switched);
-    assert!(switched.error.is_some_and(|problem| !problem.behind));
+    // Read again, the offer stays with the refusal, and only on its branch.
+    let reread = |branch: &str| {
+        let mut next = clean(branch, 0);
+        refused(clean("main", 0), true).carry_mutation_into(&mut next);
+        assert!(next.error.is_some(), "the refusal is still to be read");
+        shows(next).0
+    };
+    assert_eq!(reread("main"), 2);
+    assert_eq!(reread("other"), 0);
 }
 
 /// The panel over several states, keeping its widgets' state between them as
