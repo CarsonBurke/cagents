@@ -185,7 +185,8 @@ pub enum Action {
     Shell(text_editor::Action),
     ShellCursor(text_editor::Cursor),
     Enable,
-    Pause,
+    /// Pauses the automation its button was drawn for.
+    Pause(Uuid),
     RunNow,
     Remove,
     /// Opens the selected built-in in the editor with its current default
@@ -210,7 +211,11 @@ pub enum Action {
     MoreLifecycle,
     Run(Uuid),
     InspectRun(crate::model::RunId),
-    CancelRun,
+    /// Cancels the run its button was drawn for.
+    CancelRun {
+        automation: Uuid,
+        firing: Uuid,
+    },
     OpenSession,
     /// Shows the pane's Commands view, which the application draws.
     ShowCommands,
@@ -1647,6 +1652,13 @@ impl State {
         }
     }
 
+    /// The run shown, if it is `firing` of `automation` and can be cancelled.
+    fn cancellable_run(&self, automation: Uuid, firing: Uuid) -> Option<&RunDetail> {
+        self.run.as_ref().filter(|run| {
+            run.firing.automation == automation && run.firing.id == firing && can_cancel_run(run)
+        })
+    }
+
     fn acknowledges_error(&self, action: &Action) -> bool {
         match action {
             Action::Browse
@@ -1657,15 +1669,17 @@ impl State {
             | Action::Run(_) => true,
             Action::Edit
             | Action::Enable
-            | Action::Pause
             | Action::RunNow
             | Action::Remove
             | Action::RestoreDefault => self.selected.is_some(),
+            Action::Pause(id) => self.selected.as_ref().is_some_and(|it| it.id == *id),
             Action::AddBuiltin(_) => true,
             Action::Trigger(index) => self.draft.is_some() && *index < TRIGGERS.len(),
             Action::Scope(index) => self.draft.is_some() && *index < SCOPES.len(),
             Action::CloseRun => self.run.is_some(),
-            Action::CancelRun => self.run.as_ref().is_some_and(can_cancel_run),
+            Action::CancelRun { automation, firing } => {
+                self.cancellable_run(*automation, *firing).is_some()
+            }
             Action::OpenSession => self.run.as_ref().and_then(openable_run_agent).is_some(),
             Action::CancelEdit
             | Action::Save
@@ -3451,8 +3465,8 @@ impl State {
                     });
                 }
             }
-            Action::Pause => {
-                if let Some(automation) = &self.selected {
+            Action::Pause(id) => {
+                if let Some(automation) = self.selected.as_ref().filter(|it| it.id == id) {
                     return self.request(
                         Pending::Mutate,
                         Request::SetEnabled {
@@ -3535,8 +3549,8 @@ impl State {
                 }
                 self.run = None;
             }
-            Action::CancelRun => {
-                if let Some(run) = self.run.as_ref().filter(|run| can_cancel_run(run)) {
+            Action::CancelRun { automation, firing } => {
+                if let Some(run) = self.cancellable_run(automation, firing) {
                     return self.request(
                         Pending::Mutate,
                         Request::Cancel {
@@ -4194,7 +4208,7 @@ impl State {
                                 .instead("Enable…", !selected.enabled)
                                 .id(question_opener_id(Question::EnableAutomation))
                                 .on_press_maybe(if selected.enabled {
-                                    (!busy).then_some(Action::Pause)
+                                    (!busy).then_some(Action::Pause(selected.id))
                                 } else {
                                     (!busy && selected.blocked.is_none()).then_some(Action::Enable)
                                 })
@@ -4477,11 +4491,15 @@ impl State {
                 let open_agent = run_agent_for_open(run);
                 content = content.push(
                     widget::row::with_children(vec![
-                        button(
-                            "Cancel run",
-                            Action::CancelRun,
-                            !busy && can_cancel_run(run),
-                        ),
+                        crate::ui_controls::button::secondary("Cancel run")
+                            .id(cancel_run_id(run.firing.id))
+                            .on_press_maybe((!busy && can_cancel_run(run)).then_some(
+                                Action::CancelRun {
+                                    automation: run.firing.automation,
+                                    firing: run.firing.id,
+                                },
+                            ))
+                            .into(),
                         crate::ui_controls::button::secondary("Open agent")
                             .id(open_run_agent_id(run.firing.id))
                             .on_press_maybe(

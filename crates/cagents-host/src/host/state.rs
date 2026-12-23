@@ -3921,6 +3921,20 @@ impl HostState {
         (tasks.len() as u64, identity)
     }
 
+    /// The commands agents run in the background, which a stop would end. A
+    /// chat whose provider has ended runs none, whatever it last reported.
+    pub(super) fn running_commands(&self) -> Vec<crate::chat::running_commands::Running> {
+        self.chats
+            .iter()
+            .filter(|(_, record)| record.handle().owns_work())
+            .filter_map(|(&session, record)| {
+                let commands = record.handle().background_commands();
+                (!commands.is_empty())
+                    .then_some(crate::chat::running_commands::Running { session, commands })
+            })
+            .collect()
+    }
+
     /// A failed in-process launch can still own a provider without a resident
     /// chat. Neither shutdown nor an upgrade checkpoint carries its context.
     pub(super) fn has_local_startup_cleanup(&self) -> bool {

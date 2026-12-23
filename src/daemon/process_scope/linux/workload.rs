@@ -15,27 +15,32 @@
 //!
 //! The provider starts its commands, so they begin in its leaf. A sweeper
 //! moves each one into its own leaf shortly after it starts: within
-//! [`FAST`] while the provider is active, [`SLOW`] otherwise, and up to
+//! [`FAST`] after activity that may announce it, [`SLOW`] otherwise, and up to
 //! [`QUIET`] for a provider that has long been quiet (below). Memory a
 //! command allocated before it moved stays charged to the provider leaf,
-//! because cgroup v2 does not move charges, so the sweeper is woken early
-//! whenever the provider reports activity. Command leaves are checked for
-//! memory kills and collected once they empty, on the kernel's word: it
-//! reports a changed `cgroup.events` or `memory.events.local` through inotify,
-//! so a provider that leaves dozens of background commands running costs
-//! nothing until one of them ends or is killed. Should inotify fail, or a
-//! leaf's watch, as when the user's watches run out, leaves are read every
-//! [`SLOW`] until that leaf is collected.
+//! because cgroup v2 does not move charges, so such activity wakes the
+//! sweeper early. Command leaves are checked for memory kills and collected
+//! once they empty, on the kernel's word: polling an open `cgroup.events` or
+//! `memory.events.local` reports that it changed, so a provider that leaves
+//! dozens of background commands running costs nothing until one of them ends
+//! or is killed. inotify reports the same, but the user has few instances for
+//! all their apps, and each chat is a process that would need its own. Should
+//! a leaf's files not open, as when this process is out of descriptors, leaves
+//! are read every [`SLOW`] until it is collected.
 //!
-//! cgroup v2 reports no process creation, so finding new commands polls. A
-//! provider whose owner reports all its activity, its output and the input it
-//! is sent, does not start commands unannounced, and a running command's own
-//! children start in its leaf: once the provider has been quiet for a while,
-//! with no command left that only a timer would notice ending, sweeps slow
-//! towards [`QUIET`]. A provider idle for hours
-//! then wakes this thread rarely instead of every second. What it might still
-//! start unannounced while quiet, such as an idle-time hook, moves within
-//! [`QUIET`].
+//! cgroup v2 reports no process creation, so finding new commands polls. An
+//! owner may report all the provider's activity: its output and the input it
+//! is sent. A provider announces most commands that way, with the call that
+//! starts one, and a running command's own children start in its leaf. Text it
+//! streams announces none. So sweeps are [`FAST`] for [`FAST_FOR`] after
+//! anything else it writes or reads, and [`SLOW`] while it only streams text.
+//! Once the provider has been quiet for
+//! a while, with no command left that only a timer would notice ending, sweeps
+//! slow towards [`QUIET`], until it writes or reads again. A provider idle for
+//! hours then wakes this thread rarely instead of every second.
+//!
+//! What it starts unannounced, such as a hook, or long after announcing it,
+//! moves within [`SLOW`] while it streams and [`QUIET`] while it is quiet.
 //!
 //! The scope's `OOMPolicy=continue` keeps an OOM kill in one leaf from
 //! stopping the whole scope, which `stop` would do.
@@ -52,7 +57,7 @@ use std::{
     io::Write,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
-        unix::{ffi::OsStrExt, fs::DirBuilderExt},
+        unix::fs::DirBuilderExt,
     },
     path::{Path, PathBuf},
     sync::{
@@ -69,11 +74,11 @@ use crate::daemon::{
     process_scope::{CommandStop, CommandStopReporter, Killer},
 };
 
-const ROOT: &str = "/sys/fs/cgroup";
+pub(super) const ROOT: &str = "/sys/fs/cgroup";
 const PROVIDER: &str = "provider";
 const COMMAND: &str = "command-";
-/// Sweep interval while the provider reports activity, and for a while
-/// after a command moves.
+/// Sweep interval for [`FAST_FOR`] after activity that may announce a command,
+/// and after a command moves.
 const FAST: Duration = Duration::from_millis(50);
 const SLOW: Duration = Duration::from_secs(1);
 const FAST_FOR: Duration = Duration::from_secs(5);
@@ -180,7 +185,6 @@ impl ProviderScope {
             }
         }
         let leaves = Leaves {
-            events: LeafEvents::new(),
             scope: layout.scope.clone(),
             scope_membership: layout.scope_membership.clone(),
             provider: self.provider.try_clone()?,
@@ -211,9 +215,10 @@ impl ProviderScope {
         oomd_marked(directory)
     }
 
-    /// The owner will [`Self::poke`] on all of the provider's output and on
-    /// the input it sends, so a quiet provider is not about to start a
-    /// command and sweeps may slow while it stays quiet.
+    /// The owner will [`Self::poke`] on the input it sends the provider and
+    /// on its output, or [`Self::streamed`] on output that is only text, so a
+    /// quiet provider is not about to start a command and sweeps may slow
+    /// while it stays quiet.
     pub fn reports_activity(&self) {
         if let Some(sweeper) = &self.sweeper {
             sweeper
@@ -227,6 +232,14 @@ impl ProviderScope {
     pub fn poke(&self) {
         if let Some(sweeper) = &self.sweeper {
             sweeper.poke();
+        }
+    }
+
+    /// The provider streamed text: it is working, but this announces no
+    /// command.
+    pub fn streamed(&self) {
+        if let Some(sweeper) = &self.sweeper {
+            sweeper.streamed();
         }
     }
 
@@ -511,8 +524,11 @@ fn oomd_marked(directory: &fs::File) -> bool {
 /// Processes of this cgroup itself that the kernel's OOM killer ended.
 /// Readable only while the cgroup exists.
 fn kernel_kills(directory: &fs::File) -> Option<u64> {
-    read_at(directory, "memory.events.local")
-        .ok()?
+    oom_kills(&read_at(directory, "memory.events.local").ok()?)
+}
+
+fn oom_kills(events: &str) -> Option<u64> {
+    events
         .lines()
         .find_map(|line| line.strip_prefix("oom_kill ")?.trim().parse().ok())
 }
@@ -543,7 +559,7 @@ struct Shared {
     stop: AtomicBool,
     /// Milliseconds since `epoch` until which sweeps stay frequent.
     fast_until: AtomicU64,
-    /// Whether the owner pokes on every output and input, so quiet means no
+    /// Whether the owner reports every output and input, so quiet means no
     /// command is about to start.
     activity_reported: AtomicBool,
     epoch: Instant,
@@ -555,6 +571,15 @@ impl Shared {
         let until = (self.epoch.elapsed() + FAST_FOR).as_millis() as u64;
         let previous = self.fast_until.swap(until, Ordering::AcqRel);
         previous <= self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Counts the provider as active now, without fast sweeps. Returns
+    /// whether it was quiet for longer than [`SLOW`], so that the sweeper may
+    /// be waiting longer than that too.
+    fn stay_awake(&self) -> bool {
+        let now = self.epoch.elapsed().as_millis() as u64;
+        let previous = self.fast_until.fetch_max(now, Ordering::AcqRel);
+        now.saturating_sub(previous) > SLOW.as_millis() as u64
     }
 
     /// How long to wait before the next sweep. `commands` is whether any
@@ -611,16 +636,14 @@ impl Sweeper {
                 while !sweep.stop.load(Ordering::Acquire) {
                     let moved = leaves.sweep();
                     // Moving a new command is urgent; noticing one that
-                    // ended is not, and reads every leaf. A watched leaf is
-                    // read once one changed. A new one, which a move may
-                    // never have reached, is read within SLOW, as unwatched
-                    // leaves are: an empty leaf never changes.
-                    let slow = last_collect.elapsed() >= SLOW;
-                    let due = if leaves.watched() {
-                        changed || (leaves.created && slow)
-                    } else {
-                        slow
-                    };
+                    // ended is not, and reads every leaf. They are read
+                    // once a watched one changed, which it reports until
+                    // then. A new one, which a move may never have reached,
+                    // is read within SLOW, as unwatched leaves are: an empty
+                    // leaf never changes.
+                    let due = changed
+                        || ((leaves.created || !leaves.watched())
+                            && last_collect.elapsed() >= SLOW);
                     let stops = if due {
                         last_collect = Instant::now();
                         leaves.created = false;
@@ -655,7 +678,7 @@ impl Sweeper {
                         }
                     }
                     let timed = !leaves.by_head.is_empty() && (!leaves.watched() || leaves.created);
-                    changed = wait(&poked, leaves.events.as_ref(), sweep.interval(timed));
+                    changed = wait(&poked, leaves.changes(), sweep.interval(timed));
                 }
             })?;
         Ok(Self {
@@ -667,6 +690,12 @@ impl Sweeper {
 
     fn poke(&self) {
         if self.shared.hasten() {
+            poke(&self.poke);
+        }
+    }
+
+    fn streamed(&self) {
+        if self.shared.stay_awake() {
             poke(&self.poke);
         }
     }
@@ -690,24 +719,23 @@ impl Drop for Sweeper {
     }
 }
 
-/// Wait up to `timeout` for a poke or a watched leaf change. Returns whether
-/// a leaf may have changed, which also covers an unreadable watch.
-fn wait(poked: &OwnedFd, events: Option<&LeafEvents>, timeout: Duration) -> bool {
-    let mut fds = [
-        libc::pollfd {
-            fd: poked.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: events.map_or(-1, |events| events.fd.as_raw_fd()),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
+/// Wait up to `timeout` for a poke or a change to one of the leaf files in
+/// `changes`. Returns whether one changed, which each reports until read.
+fn wait<'a>(
+    poked: &OwnedFd,
+    changes: impl Iterator<Item = &'a fs::File>,
+    timeout: Duration,
+) -> bool {
+    let pollfd = |fd, events| libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    let mut fds = vec![pollfd(poked.as_raw_fd(), libc::POLLIN)];
+    fds.extend(changes.map(|file| pollfd(file.as_raw_fd(), libc::POLLPRI)));
     let milliseconds = i32::try_from(timeout.as_millis().max(1)).unwrap_or(i32::MAX);
-    // SAFETY: both pollfds are initialized; a negative fd is ignored.
-    let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, milliseconds) };
+    // SAFETY: every pollfd is initialized and names a live descriptor.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, milliseconds) };
     if ready <= 0 {
         // A timeout, or an interrupted wait the next sweep covers.
         return false;
@@ -715,13 +743,7 @@ fn wait(poked: &OwnedFd, events: Option<&LeafEvents>, timeout: Duration) -> bool
     if fds[0].revents != 0 {
         drain(poked.as_raw_fd());
     }
-    if fds[1].revents != 0
-        && let Some(events) = events
-    {
-        drain(events.fd.as_raw_fd());
-        return true;
-    }
-    false
+    fds[1..].iter().any(|fd| fd.revents != 0)
 }
 
 /// Read a nonblocking descriptor empty.
@@ -731,73 +753,55 @@ fn drain(fd: std::os::fd::RawFd) {
     while unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
 }
 
-/// inotify on each command leaf's `cgroup.events`, whose `populated` turns
-/// to 0 once the command ends, and `memory.events.local`, whose `oom_kill`
-/// counts its kernel OOM kills. cgroup v2 reports changes to both as
-/// modifications (cgroup-v2.rst). An oomd kill also empties the leaf.
-///
-/// Removing a leaf ends its watches, as the kernel then reports. A leaf
-/// dropped without removal, or only half watched, has its watches removed
-/// here, so none outlives its leaf against the user's shared
-/// `fs.inotify.max_user_watches`.
+/// A command leaf's `cgroup.events`, whose `populated` turns to 0 once the
+/// command ends, and `memory.events.local`, whose `oom_kill` counts its kernel
+/// OOM kills. An oomd kill also empties the leaf. Both stay open, because
+/// cgroup v2 reports a change to whoever polls the file, from its last read
+/// through that descriptor until the next.
 struct LeafEvents {
-    fd: OwnedFd,
+    populated: fs::File,
+    /// None without the memory controller, and then no kernel kill to report.
+    memory: Option<fs::File>,
 }
 
 impl LeafEvents {
-    fn new() -> Option<Self> {
-        // SAFETY: inotify_init1 takes only flags.
-        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        if fd < 0 {
-            tracing::debug!(error = %io::Error::last_os_error(), "command leaves are polled");
-            return None;
-        }
-        Some(Self {
-            // SAFETY: inotify_init1 returned a new descriptor that we own.
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
-        })
-    }
-
-    /// Watch a leaf's files. None leaves the leaf to be polled, as when the
-    /// user's watches are exhausted. Without the memory controller a leaf has
-    /// no `memory.events.local`, and no kernel kill to report.
-    fn watch(&self, leaf: &Path) -> Option<[i32; 2]> {
-        let mut watches = [-1; 2];
-        for (index, name) in ["cgroup.events", "memory.events.local"]
-            .into_iter()
-            .enumerate()
-        {
-            let error = match CString::new(leaf.join(name).as_os_str().as_bytes()) {
-                Ok(path) => {
-                    // SAFETY: the descriptor and the NUL-terminated path are live.
-                    let added = unsafe {
-                        libc::inotify_add_watch(self.fd.as_raw_fd(), path.as_ptr(), libc::IN_MODIFY)
-                    };
-                    if added >= 0 {
-                        watches[index] = added;
-                        continue;
-                    }
-                    io::Error::last_os_error()
-                }
-                Err(error) => error.into(),
+    /// None leaves the leaf to be read on a timer.
+    fn open(leaf: &fs::File) -> Option<Self> {
+        let open = |name| open_at(leaf, name, libc::O_RDONLY).map(fs::File::from);
+        let opened = (|| {
+            let events = Self {
+                populated: open("cgroup.events")?,
+                memory: match open("memory.events.local") {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    memory => Some(memory?),
+                },
             };
-            if index == 1 && error.kind() == io::ErrorKind::NotFound {
-                continue;
-            }
-            tracing::debug!(%error, "command leaf is polled");
-            self.unwatch(watches);
-            return None;
-        }
-        Some(watches)
+            // A file reports a change until it is first read.
+            events.read()?;
+            io::Result::Ok(events)
+        })();
+        opened
+            .inspect_err(|error| tracing::debug!(%error, "command leaf is read on a timer"))
+            .ok()
     }
 
-    fn unwatch(&self, watches: [i32; 2]) {
-        for watch in watches.into_iter().filter(|watch| *watch >= 0) {
-            // SAFETY: the descriptor is live. A watch the kernel already
-            // ended fails with EINVAL, harmlessly.
-            unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), watch) };
-        }
+    fn read(&self) -> io::Result<(String, Option<String>)> {
+        Ok((
+            reread(&self.populated)?,
+            self.memory.as_ref().map(reread).transpose()?,
+        ))
     }
+
+    fn files(&self) -> impl Iterator<Item = &fs::File> {
+        std::iter::once(&self.populated).chain(&self.memory)
+    }
+}
+
+/// Read a small cgroup file again through its open descriptor.
+fn reread(file: &fs::File) -> io::Result<String> {
+    let mut contents = [0; 4096];
+    let length = std::os::unix::fs::FileExt::read_at(file, &mut contents, 0)?;
+    Ok(String::from_utf8_lossy(&contents[..length]).into_owned())
 }
 
 struct Leaf {
@@ -806,13 +810,37 @@ struct Leaf {
     membership: String,
     /// Kernel OOM kills already reported.
     kernel_kills: u64,
-    /// The leaf's inotify watches, if its changes are reported.
-    watches: Option<[i32; 2]>,
+    /// The leaf's files, if they could be opened to report its changes.
+    events: Option<LeafEvents>,
+}
+
+impl Leaf {
+    /// Whether it holds a process, and how many the kernel's OOM killer has
+    /// ended in it. Reads both files, so neither reports this change again.
+    fn read(&mut self) -> (bool, Option<u64>) {
+        let watched = self.events.as_ref().and_then(|events| {
+            events
+                .read()
+                .inspect_err(|error| tracing::debug!(%error, "command leaf is read on a timer"))
+                .ok()
+        });
+        let (populated, memory) = watched.unwrap_or_else(|| {
+            // A file that can't be read again, as after its controller is
+            // turned off, would report its change for ever.
+            self.events = None;
+            (
+                read_at(&self.directory, "cgroup.events").unwrap_or_default(),
+                read_at(&self.directory, "memory.events.local").ok(),
+            )
+        });
+        (
+            populated.lines().any(|line| line == "populated 1"),
+            memory.as_deref().and_then(oom_kills),
+        )
+    }
 }
 
 struct Leaves {
-    /// Reports when a command leaf changes, if inotify is available.
-    events: Option<LeafEvents>,
     /// Whether a leaf was created since the last collection: one a move
     /// never reached stays empty, and no change would report it.
     created: bool,
@@ -830,9 +858,16 @@ struct Leaves {
 
 impl Leaves {
     /// Whether every leaf's changes are reported, so none needs a timer.
-    /// One that could not be watched is polled until it is collected.
     fn watched(&self) -> bool {
-        self.events.is_some() && self.by_head.values().all(|leaf| leaf.watches.is_some())
+        self.by_head.values().all(|leaf| leaf.events.is_some())
+    }
+
+    /// The files that report a change to a leaf.
+    fn changes(&self) -> impl Iterator<Item = &fs::File> {
+        self.by_head
+            .values()
+            .filter_map(|leaf| leaf.events.as_ref())
+            .flat_map(LeafEvents::files)
     }
 
     /// Move every process other than the provider out of its leaf. Returns
@@ -911,7 +946,7 @@ impl Leaves {
             match fs::DirBuilder::new().mode(0o755).create(&path) {
                 Ok(()) => {
                     let directory = open_directory(&path)?;
-                    let watches = self.events.as_ref().and_then(|events| events.watch(&path));
+                    let events = LeafEvents::open(&directory);
                     self.created = true;
                     let membership = format!("{}/{name}", self.scope_membership);
                     return Ok(Leaf {
@@ -919,7 +954,7 @@ impl Leaves {
                         path,
                         membership,
                         kernel_kills: 0,
-                        watches,
+                        events,
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -931,18 +966,15 @@ impl Leaves {
     /// Remove command leaves that emptied, reporting memory kills first.
     fn collect(&mut self) -> Vec<CommandStop> {
         let mut stops = Vec::new();
-        let events = self.events.as_ref();
         self.by_head.retain(|_, leaf| {
-            let populated = read_at(&leaf.directory, "cgroup.events")
-                .map(|events| events.lines().any(|line| line == "populated 1"))
-                .unwrap_or(false);
+            let (populated, kernel_kills) = leaf.read();
             if !populated && oomd_marked(&leaf.directory) {
                 // oomd ends the whole leaf.
                 stops.push(CommandStop {
                     killer: Killer::Oomd,
                     processes: xattr_count(&leaf.directory, c"user.oomd_kill"),
                 });
-            } else if let Some(kills) = kernel_kills(&leaf.directory)
+            } else if let Some(kills) = kernel_kills
                 && kills > leaf.kernel_kills
             {
                 // The kernel ends single processes, which may leave the
@@ -956,16 +988,12 @@ impl Leaves {
             if populated {
                 return true;
             }
-            let kept = match fs::remove_dir(&leaf.path) {
+            match fs::remove_dir(&leaf.path) {
                 Ok(()) => false,
                 // Repopulated meanwhile: keep it.
                 Err(error) if error.raw_os_error() == Some(libc::EBUSY) => true,
                 Err(_) => false,
-            };
-            if !kept && let (Some(events), Some(watches)) = (events, leaf.watches) {
-                events.unwatch(watches);
             }
-            kept
         });
         stops
     }
@@ -1046,68 +1074,111 @@ mod tests {
     }
 
     #[test]
-    fn a_watched_leaf_change_wakes_the_sweeper_and_a_poke_reports_none() {
-        let leaf = tempfile::tempdir().unwrap();
-        for name in ["cgroup.events", "memory.events.local"] {
-            fs::write(leaf.path().join(name), "populated 1\n").unwrap();
-        }
-        let events = LeafEvents::new().expect("inotify");
-        events.watch(leaf.path()).expect("both files are watched");
+    fn a_leaf_change_wakes_the_sweeper_and_a_poke_reports_none() {
+        use crate::daemon::process_scope::HostedScope;
+        use std::{
+            io::BufRead,
+            process::{Command, Stdio},
+        };
+
+        const LONG: Duration = Duration::from_secs(20);
+        let Some(scope) = HostedScope::for_launch().unwrap() else {
+            eprintln!("command cgroups unqualified: no provable Linux user scope");
+            return;
+        };
+        // Starts a command once told to, and collects it.
+        let mut provider = Command::new("/bin/sh")
+            .args(["-c", "read go; /bin/sleep 600 & echo $!; wait; read go"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (_, divided) = scope.enroll_divided(provider.id()).unwrap();
+        let Some(layout) = divided.as_ref().and_then(|scope| scope.layout.as_ref()) else {
+            eprintln!("command cgroups unqualified: provider scope undivided");
+            provider.kill().unwrap();
+            provider.wait().unwrap();
+            return;
+        };
+        let mut leaves = Leaves {
+            created: false,
+            scope: layout.scope.clone(),
+            scope_membership: layout.scope_membership.clone(),
+            provider: divided.as_ref().unwrap().provider.try_clone().unwrap(),
+            provider_membership: layout.provider_membership.clone(),
+            kept: vec![PinnedProcess::open_unreaped(provider.id()).unwrap()],
+            next: 0,
+            by_head: HashMap::new(),
+        };
         // SAFETY: eventfd takes only an initial count and flags.
         let poked = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         assert!(poked >= 0);
         // SAFETY: eventfd returned a new descriptor that we own.
         let poked = unsafe { OwnedFd::from_raw_fd(poked) };
+        let quiet = Duration::from_millis(30);
+        assert!(!leaves.sweep());
+        assert!(!wait(&poked, leaves.changes(), quiet), "nothing happened");
+        provider.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+        let mut command = String::new();
+        io::BufReader::new(provider.stdout.as_mut().unwrap())
+            .read_line(&mut command)
+            .unwrap();
+        let command: i32 = command.trim().parse().unwrap();
+        assert!(leaves.sweep(), "the command moves");
+        assert!(leaves.watched());
+        assert!(wait(&poked, leaves.changes(), LONG), "it arrived");
+        assert!(
+            wait(&poked, leaves.changes(), quiet),
+            "that is still unread"
+        );
+        assert!(leaves.collect().is_empty());
+        assert_eq!(leaves.by_head.len(), 1, "it runs on");
+        assert!(!wait(&poked, leaves.changes(), quiet), "that was read");
+        poke(&poked);
+        poke(&poked);
         let started = Instant::now();
-        assert!(!wait(&poked, Some(&events), Duration::from_millis(30)));
         assert!(
-            started.elapsed() >= Duration::from_millis(30),
-            "nothing woke it"
+            !wait(&poked, leaves.changes(), LONG),
+            "a poke changes no leaf"
         );
-        poke(&poked);
-        poke(&poked);
-        assert!(
-            !wait(&poked, Some(&events), Duration::from_secs(5)),
-            "a poke wakes it but changes no leaf"
-        );
-        fs::write(leaf.path().join("cgroup.events"), "populated 0\n").unwrap();
-        assert!(wait(&poked, Some(&events), Duration::from_secs(5)));
-        // Both wakeups were consumed.
-        assert!(!wait(&poked, Some(&events), Duration::from_millis(10)));
+        assert!(started.elapsed() < LONG / 2, "but ends the wait");
+        // SAFETY: the provider has not collected this child, so the number
+        // still names it.
+        assert_eq!(unsafe { libc::kill(command, libc::SIGKILL) }, 0);
+        assert!(wait(&poked, leaves.changes(), LONG), "the command ended");
+        assert!(leaves.collect().is_empty());
+        assert!(leaves.by_head.is_empty(), "its leaf is collected");
+        assert_eq!(leaves.changes().count(), 0);
+        provider.kill().unwrap();
+        provider.wait().unwrap();
     }
 
     #[test]
-    fn a_leaf_watch_is_all_or_nothing_and_removed_with_the_leaf() {
-        let events = LeafEvents::new().expect("inotify");
-        let watches = || {
-            fs::read_to_string(format!("/proc/self/fdinfo/{}", events.fd.as_raw_fd()))
-                .unwrap()
-                .lines()
-                .filter(|line| line.starts_with("inotify wd:"))
-                .count()
-        };
+    fn a_leaf_whose_files_do_not_all_open_is_read_on_a_timer() {
         let leaf = tempfile::tempdir().unwrap();
-        for name in ["cgroup.events", "memory.events.local"] {
-            fs::write(leaf.path().join(name), "").unwrap();
-        }
-        let watched = events.watch(leaf.path()).expect("both files are watched");
-        assert_eq!(watches(), 2);
-        events.unwatch(watched);
-        assert_eq!(watches(), 0, "a collected leaf keeps no watch");
+        let directory = fs::File::open(leaf.path()).unwrap();
+        assert!(LeafEvents::open(&directory).is_none());
         // Without the memory controller, only cgroup.events exists.
-        let unmetered = tempfile::tempdir().unwrap();
-        fs::write(unmetered.path().join("cgroup.events"), "").unwrap();
-        let watched = events.watch(unmetered.path()).expect("its end is watched");
-        assert_eq!(watches(), 1);
-        events.unwatch(watched);
-        // The first file is watched and the second cannot be: the first
-        // watch must not outlive the failure.
-        let half = tempfile::tempdir().unwrap();
-        fs::write(half.path().join("cgroup.events"), "").unwrap();
-        let looped = half.path().join("memory.events.local");
+        fs::write(leaf.path().join("cgroup.events"), "populated 1\n").unwrap();
+        let events = LeafEvents::open(&directory).expect("its end is reported");
+        assert_eq!(events.files().count(), 1);
+        let looped = leaf.path().join("memory.events.local");
         std::os::unix::fs::symlink(&looped, &looped).unwrap();
-        assert!(events.watch(half.path()).is_none(), "the leaf is polled");
-        assert_eq!(watches(), 0, "a failed leaf keeps no watch");
+        assert!(LeafEvents::open(&directory).is_none());
+        let mut leaf = Leaf {
+            // One that opened but can no longer be read, as a directory.
+            events: Some(LeafEvents {
+                populated: events.populated,
+                memory: Some(directory.try_clone().unwrap()),
+            }),
+            directory,
+            path: leaf.path().to_owned(),
+            membership: String::new(),
+            kernel_kills: 0,
+        };
+        assert_eq!(leaf.read(), (true, None), "it is read all the same");
+        assert!(leaf.events.is_none(), "and no longer waited on");
+        assert_eq!(leaf.read(), (true, None));
     }
 
     #[test]
@@ -1134,5 +1205,55 @@ mod tests {
         assert!(wait > SLOW && wait < QUIET, "{wait:?}");
         assert!(later.hasten(), "a poke wakes a slowed sweeper at once");
         assert_eq!(later.interval(false), FAST);
+    }
+
+    #[test]
+    fn streamed_text_keeps_sweeps_slow_until_a_poke() {
+        let streaming = shared(Duration::from_secs(60), true);
+        assert_eq!(streaming.interval(false), QUIET);
+        assert!(streaming.stay_awake(), "it may be in a QUIET wait");
+        for _ in 0..100 {
+            assert!(!streaming.stay_awake(), "later text wakes nothing");
+        }
+        assert_eq!(streaming.interval(false), SLOW, "neither fast nor quiet");
+        assert!(streaming.hasten(), "a tool call still wakes the sweeper");
+        assert!(!streaming.stay_awake());
+        assert_eq!(
+            streaming.interval(false),
+            FAST,
+            "text after the call does not end the fast period"
+        );
+        // A wait that began within SLOW of the last activity lasts SLOW.
+        let resumed = shared(SLOW * 3, true);
+        resumed
+            .fast_until
+            .store((SLOW * 3 - SLOW / 2).as_millis() as u64, Ordering::Release);
+        assert!(!resumed.stay_awake());
+    }
+
+    #[test]
+    fn streamed_text_wakes_only_a_sweeper_that_went_quiet() {
+        // SAFETY: eventfd takes only an initial count and flags.
+        let poke = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(poke >= 0);
+        let sweeper = Sweeper {
+            shared: Arc::new(shared(Duration::from_secs(60), true)),
+            // SAFETY: eventfd returned a new descriptor that we own.
+            poke: Arc::new(unsafe { OwnedFd::from_raw_fd(poke) }),
+            thread: None,
+        };
+        let woken = || {
+            let mut count = [0u8; 8];
+            // SAFETY: the buffer holds the eight bytes an eventfd returns.
+            unsafe { libc::read(poke, count.as_mut_ptr().cast(), count.len()) == 8 }
+        };
+        sweeper.streamed();
+        assert!(woken(), "it may be in a QUIET wait");
+        for _ in 0..100 {
+            sweeper.streamed();
+        }
+        assert!(!woken(), "later text leaves it be");
+        sweeper.poke();
+        assert!(woken(), "a tool call hurries it");
     }
 }

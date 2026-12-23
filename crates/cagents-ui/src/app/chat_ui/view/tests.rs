@@ -15437,7 +15437,7 @@ fn a_held_queue_row_has_its_own_glyph() {
         QueueTiming::NextStep,
         QueueTiming::NextTurn,
         QueueTiming::Held,
-        QueueTiming::Unconfirmed(false),
+        QueueTiming::Unconfirmed(commands::Standing::Unknown(false)),
     ];
     for (index, timing) in timings.iter().enumerate() {
         for other in &timings[index + 1..] {

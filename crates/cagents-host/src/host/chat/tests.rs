@@ -205,45 +205,204 @@ fn completion_wait_until(mut ready: impl FnMut() -> bool) {
     }
 }
 
-#[test]
-fn close_archives_an_acp_queue_published_during_teardown_and_retries_storage_failure() {
-    use crate::{chat::PromptMode, terminal_ipc::ProtocolErrorCode};
+/// An agent that takes one prompt, never answers it, and exits when stopped.
+fn exited_acp_launch(directory: &std::path::Path) -> chat::Launch {
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    if isolated_chat_case("CAGENTS_CLOSE_LATE_ACP_QUEUE_CASE") {
-        return;
-    }
-    let directory = tempfile::tempdir().unwrap();
-    fs::write(directory.path().join(".cagents-fixture-root"), "").unwrap();
-    fs::create_dir(directory.path().join("lib")).unwrap();
+    fs::write(directory.join(".cagents-fixture-root"), "").unwrap();
+    fs::create_dir(directory.join("lib")).unwrap();
     fs::write(
-        directory.path().join("lib/fixture-home.sh"),
+        directory.join("lib/fixture-home.sh"),
         include_str!("../../../../../tests/fixtures/lib/fixture-home.sh"),
     )
     .unwrap();
-    let provider = directory.path().join("agy");
+    let provider = directory.join("agy");
     fs::write(
         &provider,
         include_str!("../../../../../tests/fixtures/exited-acp-queue.sh"),
     )
     .unwrap();
     fs::set_permissions(&provider, PermissionsExt::from_mode(0o700)).unwrap();
-
-    let launch = chat::Launch {
+    chat::Launch {
         provider: Provider::Antigravity,
         session_id: None,
         recipe: LaunchRecipe {
             program: provider.to_string_lossy().into_owned(),
             arguments: Vec::new(),
-            working_directory: directory.path().into(),
-            environment: BTreeMap::from([(
-                "HOME".into(),
-                directory.path().to_str().unwrap().into(),
-            )]),
+            working_directory: directory.into(),
+            environment: BTreeMap::from([("HOME".into(), directory.to_str().unwrap().into())]),
             unset_environment: Default::default(),
         },
         draft_model: None,
+    }
+}
+
+/// How the save of what an agent exited holding goes.
+#[derive(Clone, Copy, PartialEq)]
+enum EndedSave {
+    Written,
+    /// A window already had the drafts as the exit was announced.
+    Returned,
+    Refused,
+}
+
+/// Exits an agent holding a draft while the daemon stands at the moment
+/// before the exit is announced, then restarts the daemon's archive.
+fn assert_ended_queue(save: EndedSave) {
+    use crate::{chat::PromptMode, test_timing::EVENTUALLY};
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let launch = exited_acp_launch(directory.path());
+    let host = completion_wake_host();
+    let boot = host.proof().boot_id.clone();
+    let runtime = directory.path().join("runtime");
+    if save == EndedSave::Refused {
+        fs::File::create(&runtime).unwrap();
+    } else {
+        crate::secure_file::prepare_private_directory(&runtime).unwrap();
+    }
+    host.lock()
+        .unwrap()
+        .exited_queue_archive
+        .replace(Arc::new(queue_transfer::Archive::new(
+            &runtime,
+            boot.clone(),
+        )));
+
+    let id = TerminalId::new();
+    let execution = uuid::Uuid::new_v4();
+    let weak = Arc::downgrade(&host);
+    let (saved, ended) = std::sync::mpsc::channel();
+    let (announce, announced) = std::sync::mpsc::channel::<()>();
+    let announced = std::sync::Mutex::new(announced);
+    let (spec, mut adapter) = chat::protocol::create(&launch).unwrap();
+    let mut initial = adapter.initialize().unwrap();
+    let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
+    let handle = Handle::start(spec, adapter, initial, store, None, move |update| {
+        let holds = matches!(update, Update::QueueEnded);
+        changed_owned(&weak, id, execution, update);
+        if holds {
+            let _ = saved.send(());
+            let _ = announced.lock().unwrap().recv_timeout(EVENTUALLY);
+        }
+    })
+    .unwrap();
+    let original = completion_wake_record(&host, id, execution, handle.clone(), launch);
+    let client = 17;
+    host.lock().unwrap().chats[&id]
+        .stream()
+        .subscribers
+        .insert(client, false);
+    completion_wait_until(|| handle.is_ready());
+    let prompt = |text: &str, mode| {
+        handle
+            .command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode,
+            })
+            .unwrap();
     };
+    prompt("Hold the current turn open", PromptMode::Send);
+    completion_wait_until(|| directory.path().join("received-prompt").is_file());
+    let text = "x".repeat(chat::QueuedMessage::PREVIEW_BYTES + 4096);
+    prompt(&text, PromptMode::Queue);
+    let queued = handle.snapshot(None).unwrap().queued_messages;
+    handle.command(Command::Interrupt).unwrap();
+
+    ended.recv_timeout(EVENTUALLY).unwrap();
+    assert!(!handle.snapshot(None).unwrap().exited);
+    assert!(!handle.is_completed());
+    // What a daemon started after a crash at this moment would give back.
+    let after_crash = || queue_transfer::Archive::new(&runtime, boot.clone());
+    let saved_text = |archive: &queue_transfer::Archive, source: &Session| match archive
+        .read(source, Some(execution))
+        .unwrap()
+    {
+        queue_transfer::ReceiptLookup::Found(bytes) => {
+            let queue: chat::ExitedQueue = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(queue.messages.len(), 1);
+            assert_eq!(queue.messages[0].id, queued[0].id);
+            Some(queue.messages[0].text.clone())
+        }
+        _ => None,
+    };
+    if save != EndedSave::Refused {
+        assert_eq!(saved_text(&after_crash(), &original), Some(text.clone()));
+    }
+    if save == EndedSave::Returned {
+        commit_completed_queue(&host, &original, vec![queued[0].id.clone()]).unwrap();
+        assert_eq!(saved_text(&after_crash(), &original), None);
+    }
+    announce.send(()).unwrap();
+    completion_wait_until(|| handle.is_completed());
+    assert!(handle.snapshot(None).unwrap().exited);
+    assert_eq!(handle.exited_recovery_queue().unwrap()[0].text, text);
+
+    if save == EndedSave::Refused {
+        fs::remove_file(&runtime).unwrap();
+        crate::secure_file::prepare_private_directory(&runtime).unwrap();
+    }
+    if save == EndedSave::Returned {
+        assert!(
+            completed_queue_page(&host, client, &original, Some(execution))
+                .unwrap()
+                .is_none(),
+            "a returned draft must not be offered again"
+        );
+    }
+    // Closing saves what was refused, and nothing twice.
+    assert!(matches!(
+        process(&host, client, ClientRequest::ChatClose { chat_id: id }).unwrap(),
+        ServerResponse::ChatClosed { chat_id, .. } if chat_id == id
+    ));
+    let restarted = after_crash();
+    if save == EndedSave::Returned {
+        assert_eq!(saved_text(&restarted, &original), None);
+        return;
+    }
+    assert_eq!(saved_text(&restarted, &original), Some(text));
+    restarted
+        .commit(
+            &original,
+            chat::exited_queue_fingerprint([queued[0].id.as_str()]),
+        )
+        .unwrap();
+    assert_eq!(saved_text(&after_crash(), &original), None);
+}
+
+#[test]
+fn an_exit_saves_its_held_drafts_before_it_is_announced() {
+    if !isolated_chat_case("CAGENTS_ENDED_QUEUE_SAVED_CASE") {
+        assert_ended_queue(EndedSave::Written);
+    }
+}
+
+#[test]
+fn drafts_returned_as_an_exit_is_announced_are_not_offered_again() {
+    if !isolated_chat_case("CAGENTS_ENDED_QUEUE_RETURNED_CASE") {
+        assert_ended_queue(EndedSave::Returned);
+    }
+}
+
+#[test]
+fn an_exit_whose_drafts_cannot_be_saved_is_announced_and_keeps_them() {
+    if !isolated_chat_case("CAGENTS_ENDED_QUEUE_REFUSED_CASE") {
+        assert_ended_queue(EndedSave::Refused);
+    }
+}
+
+#[test]
+fn close_archives_an_acp_queue_published_during_teardown_and_retries_storage_failure() {
+    use crate::{chat::PromptMode, terminal_ipc::ProtocolErrorCode};
+    use std::fs;
+
+    if isolated_chat_case("CAGENTS_CLOSE_LATE_ACP_QUEUE_CASE") {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let launch = exited_acp_launch(directory.path());
     let (spec, mut adapter) = chat::protocol::create(&launch).unwrap();
     let mut initial = adapter.initialize().unwrap();
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();

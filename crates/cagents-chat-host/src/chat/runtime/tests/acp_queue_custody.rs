@@ -4,6 +4,7 @@ use crate::{
     agent_execution::{State, Update as RunUpdate},
     chat::{
         Attachment, Command, ItemContent, Launch, PromptMode, QueueDelivery, QueuedMessage,
+        Snapshot,
         protocol::{self, ExecutionContext},
     },
     model::{LaunchRecipe, RunId},
@@ -12,8 +13,12 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write as _,
-    os::unix::{fs::PermissionsExt, net::UnixListener},
+    io::{Read as _, Write as _},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    path::Path,
     sync::{Arc, OnceLock, Weak},
 };
 
@@ -86,16 +91,9 @@ fn acp_flushes_both_queued_drafts_in_one_successor_prompt() {
     assert_successor(Successor::Accepted);
 }
 
-fn assert_successor(successor: Successor) {
-    let reject_removal = matches!(
-        successor,
-        Successor::BrokenStdin {
-            reject_removal: true,
-            ..
-        }
-    );
-    let fixture = crate::test_fixture::tempdir().unwrap();
-    let root = fixture.path();
+/// An offline agent that waits at `root`'s gate before it answers its first
+/// prompt, and records the prompts it reads in full.
+fn custody_launch(root: &Path, worktree: &Path) -> Launch {
     prepare_python_provider_fixture(root);
     let provider = root.join("agy");
     fs::write(
@@ -107,6 +105,40 @@ fn assert_successor(successor: Successor) {
     )
     .unwrap();
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+    let variable = |name: &str, path: &Path| -> (String, String) {
+        (name.into(), path.to_str().unwrap().into())
+    };
+    Launch {
+        provider: Provider::Antigravity,
+        recipe: LaunchRecipe {
+            program: provider.to_str().unwrap().into(),
+            arguments: Vec::new(),
+            working_directory: worktree.to_owned(),
+            environment: BTreeMap::from([
+                variable("HOME", root),
+                variable("CAGENTS_ACP_QUEUE_CUSTODY_GATE", &root.join("gate")),
+                variable(
+                    "CAGENTS_ACP_QUEUE_CUSTODY_PROMPTS",
+                    &root.join("prompts.jsonl"),
+                ),
+            ]),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    }
+}
+
+fn assert_successor(successor: Successor) {
+    let reject_removal = matches!(
+        successor,
+        Successor::BrokenStdin {
+            reject_removal: true,
+            ..
+        }
+    );
+    let fixture = crate::test_fixture::tempdir().unwrap();
+    let root = fixture.path();
     let worktree = root.join("worktree");
     fs::create_dir(&worktree).unwrap();
     let attachment = root.join("notes.txt");
@@ -116,28 +148,7 @@ fn assert_successor(successor: Successor) {
     let barrier = UnixListener::bind(&socket).unwrap();
     barrier.set_nonblocking(true).unwrap();
 
-    let launch = Launch {
-        provider: Provider::Antigravity,
-        recipe: LaunchRecipe {
-            program: provider.to_str().unwrap().into(),
-            arguments: Vec::new(),
-            working_directory: worktree.clone(),
-            environment: BTreeMap::from([
-                ("HOME".into(), root.to_str().unwrap().into()),
-                (
-                    "CAGENTS_ACP_QUEUE_CUSTODY_GATE".into(),
-                    socket.to_str().unwrap().into(),
-                ),
-                (
-                    "CAGENTS_ACP_QUEUE_CUSTODY_PROMPTS".into(),
-                    prompts.to_str().unwrap().into(),
-                ),
-            ]),
-            unset_environment: Default::default(),
-        },
-        session_id: None,
-        draft_model: None,
-    };
+    let launch = custody_launch(root, &worktree);
     let (mut spec, mut adapter) = protocol::create(&launch).unwrap();
     let execution = Arc::new(ExecutionContext::capture(&worktree).unwrap());
     spec.execution = Some(execution.clone());
@@ -471,4 +482,276 @@ fn assert_successor(successor: Successor) {
             assert_eq!(final_snapshot.queued_messages, snapshot.queued_messages);
         }
     }
+}
+
+/// Where the agent stops taking the prompt a person sends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lost {
+    BeforeFrame,
+    #[cfg(target_os = "linux")]
+    InsideFrame,
+    AfterFrame,
+}
+
+/// The ways a person starts a turn with drafts a stopped turn left queued.
+#[derive(Clone, Copy, Debug)]
+enum ManualSend {
+    QueuedNow,
+    OneQueued,
+    NewPrompt,
+}
+
+#[test]
+fn acp_drafts_sent_by_hand_come_back_when_the_agent_reads_none_of_them() {
+    for send in [
+        ManualSend::QueuedNow,
+        ManualSend::OneQueued,
+        ManualSend::NewPrompt,
+    ] {
+        assert_manual_send(send, Lost::BeforeFrame);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn acp_drafts_sent_by_hand_come_back_when_the_agent_reads_part_of_them() {
+    for send in [
+        ManualSend::QueuedNow,
+        ManualSend::OneQueued,
+        ManualSend::NewPrompt,
+    ] {
+        assert_manual_send(send, Lost::InsideFrame);
+    }
+}
+
+#[test]
+fn acp_drafts_sent_by_hand_never_come_back_once_the_agent_has_them() {
+    for send in [
+        ManualSend::QueuedNow,
+        ManualSend::OneQueued,
+        ManualSend::NewPrompt,
+    ] {
+        assert_manual_send(send, Lost::AfterFrame);
+    }
+}
+
+#[test]
+fn acp_drafts_steered_into_a_closed_agent_come_back() {
+    assert_steer_recovered(Lost::BeforeFrame);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn acp_drafts_come_back_when_a_response_begins_inside_their_steer() {
+    assert_steer_recovered(Lost::InsideFrame);
+}
+
+/// An agent holding its first turn at the gate with two drafts queued.
+struct HeldTurn {
+    handle: LocalHandle,
+    gate: UnixStream,
+    drafts: Vec<QueuedMessage>,
+    fixture: tempfile::TempDir,
+}
+
+impl HeldTurn {
+    fn start(draft_characters: usize) -> Self {
+        let fixture = crate::test_fixture::tempdir().unwrap();
+        let root = fixture.path();
+        let worktree = root.join("worktree");
+        fs::create_dir(&worktree).unwrap();
+        let attachment = root.join("notes.txt");
+        fs::write(&attachment, "Notes for the queued prompt.\n").unwrap();
+        let barrier = UnixListener::bind(root.join("gate")).unwrap();
+        barrier.set_nonblocking(true).unwrap();
+        let (mut spec, mut adapter) = protocol::create(&custody_launch(root, &worktree)).unwrap();
+        let execution = Arc::new(ExecutionContext::capture(&worktree).unwrap());
+        spec.execution = Some(execution.clone());
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        execution.installed();
+        until(&handle, |snapshot| snapshot.ready);
+        prompt(&handle, PROMPT, Vec::new(), PromptMode::Send);
+        until(&handle, |snapshot| transcript(snapshot).contains(&REPLY));
+        let (gate, _) = barrier.accept().unwrap();
+        gate.set_nonblocking(false).unwrap();
+        gate.set_read_timeout(Some(crate::test_timing::EVENTUALLY))
+            .unwrap();
+        let body = "λ".repeat(draft_characters);
+        let drafts = [
+            (
+                format!("{FIRST_DRAFT_PREFIX}\n{body}"),
+                vec![Attachment::file(attachment)],
+            ),
+            (format!("{SECOND_DRAFT}\n{body}"), Vec::new()),
+        ];
+        for (text, attachments) in &drafts {
+            prompt(&handle, text, attachments.clone(), PromptMode::Queue);
+        }
+        let snapshot = until(&handle, |snapshot| {
+            snapshot.queued_messages.len() == drafts.len()
+        });
+        let drafts = drafts
+            .into_iter()
+            .zip(&snapshot.queued_messages)
+            .map(|((text, attachments), preview)| QueuedMessage {
+                id: preview.id.clone(),
+                text,
+                editable: true,
+                delivery: QueueDelivery::NextTurn,
+                attachments,
+            })
+            .collect();
+        Self {
+            handle,
+            gate,
+            drafts,
+            fixture,
+        }
+    }
+
+    /// The text of each prompt the agent read in full.
+    fn prompts(&self) -> Vec<Vec<String>> {
+        fs::read_to_string(self.fixture.path().join("prompts.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let request: Value = serde_json::from_str(line).unwrap();
+                request["params"]["prompt"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|block| block["text"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+fn prompt(handle: &LocalHandle, text: &str, attachments: Vec<Attachment>, mode: PromptMode) {
+    handle
+        .command(Command::Prompt {
+            text: text.into(),
+            attachments,
+            mode,
+        })
+        .unwrap();
+}
+
+fn transcript(snapshot: &Snapshot) -> Vec<&str> {
+    snapshot
+        .items
+        .iter()
+        .filter_map(|item| match &item.content {
+            ItemContent::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Above what the pipe and the agent's one read of it can take, or little.
+fn draft_characters(lost: Lost) -> usize {
+    match lost {
+        #[cfg(target_os = "linux")]
+        Lost::InsideFrame => 48 * 1024,
+        Lost::BeforeFrame | Lost::AfterFrame => 16,
+    }
+}
+
+fn assert_manual_send(send: ManualSend, lost: Lost) {
+    const NEW_PROMPT: &str = "Then this new message.";
+    let mut turn = HeldTurn::start(draft_characters(lost));
+    turn.gate
+        .write_all(match lost {
+            Lost::BeforeFrame => b"b",
+            #[cfg(target_os = "linux")]
+            Lost::InsideFrame => b"i",
+            Lost::AfterFrame => b"a",
+        })
+        .unwrap();
+    let parked = until(&turn.handle, |snapshot| !snapshot.busy);
+    assert_eq!(parked.queued_messages.len(), 2, "{send:?} {lost:?}");
+    let texts = |messages: &[QueuedMessage]| -> Vec<String> {
+        messages
+            .iter()
+            .map(|message| message.text.clone())
+            .collect()
+    };
+    let mut sent = turn.drafts.clone();
+    let mut left = Vec::new();
+    match send {
+        ManualSend::QueuedNow => turn.handle.command(Command::SendQueuedNow).unwrap(),
+        ManualSend::OneQueued => {
+            left.push(sent.remove(0));
+            turn.handle
+                .command(Command::StartQueued {
+                    id: sent[0].id.clone(),
+                })
+                .unwrap();
+        }
+        ManualSend::NewPrompt => prompt(&turn.handle, NEW_PROMPT, Vec::new(), PromptMode::Send),
+    }
+    // An agent that has read its prompt can have closed the gate already.
+    let _ = turn.gate.shutdown(std::net::Shutdown::Both);
+    let handle = &turn.handle;
+    let exited = until(handle, |snapshot| snapshot.exited);
+    handle.close().unwrap();
+    assert!(handle.is_completed());
+
+    let recovered = handle.exited_recovery_queue().unwrap();
+    let mut sent_texts = texts(&sent);
+    if matches!(send, ManualSend::NewPrompt) {
+        sent_texts.push(NEW_PROMPT.into());
+    }
+    let shown = transcript(&exited);
+    assert_eq!(shown[..2], [PROMPT, REPLY]);
+    if lost == Lost::AfterFrame {
+        // The agent has them: only what was not sent is left to send.
+        assert_eq!(recovered.as_ref(), left.as_slice(), "{send:?}");
+        assert_eq!(shown[2..], sent_texts, "{send:?}");
+        assert_eq!(turn.prompts(), [vec![PROMPT.to_owned()], sent_texts]);
+        return;
+    }
+    assert_eq!(shown.len(), 2, "{send:?} {lost:?}: undelivered rows stayed");
+    assert_eq!(turn.prompts(), [[PROMPT]], "{send:?} {lost:?}");
+    if matches!(send, ManualSend::NewPrompt) {
+        let new = recovered.last().unwrap();
+        assert_eq!(new.text, NEW_PROMPT);
+        assert_eq!(new.delivery, QueueDelivery::NextTurn);
+        sent.push(new.clone());
+    }
+    sent.append(&mut left);
+    // Drafts can be large, so a failure names the case alone.
+    assert!(
+        recovered.as_ref() == sent.as_slice(),
+        "{send:?} {lost:?}: exact input must come back once"
+    );
+}
+
+fn assert_steer_recovered(lost: Lost) {
+    let mut turn = HeldTurn::start(draft_characters(lost));
+    let inside = lost != Lost::BeforeFrame;
+    turn.gate
+        .write_all(if inside { b"t" } else { b"s" })
+        .unwrap();
+    turn.gate.read_exact(&mut [0]).unwrap();
+    turn.handle.command(Command::SendQueuedNow).unwrap();
+    if inside {
+        let snapshot = until(&turn.handle, |snapshot| {
+            transcript(snapshot).contains(&"Another response began.")
+        });
+        assert_eq!(snapshot.queued_messages.len(), 2);
+        assert_eq!(transcript(&snapshot).len(), 3);
+    }
+    turn.gate.shutdown(std::net::Shutdown::Both).unwrap();
+    let exited = until(&turn.handle, |snapshot| snapshot.exited);
+    turn.handle.close().unwrap();
+    assert_eq!(transcript(&exited).len(), if inside { 3 } else { 2 });
+    assert_eq!(turn.prompts(), [[PROMPT]]);
+    let recovered = turn.handle.exited_recovery_queue().unwrap();
+    assert!(
+        recovered.as_ref() == turn.drafts.as_slice(),
+        "exact input must come back once"
+    );
 }

@@ -21401,13 +21401,13 @@ fn sent_followups_leave_the_saved_draft_when_the_provider_takes_them() {
             .followups
             .contains(&0)
     );
-    // Until the provider takes it, the follow-up is saved with the draft.
+    // With the daemon, which may deliver it after this window is gone, the
+    // follow-up is saved as a message to ask about, apart from the draft.
+    let saved = app.persistent_workspace();
+    assert_eq!(saved.chat_unconfirmed[&card][0].text, "first task");
     assert_eq!(
-        app.persistent_workspace()
-            .chat_drafts
-            .get(&card)
-            .map(|draft| draft.trim()),
-        Some("first task\nstill typing")
+        saved.chat_drafts.get(&card).map(|draft| draft.trim()),
+        Some("still typing")
     );
     let saves = crate::app::terminal_output_tests::persists();
     settle(&mut app, card, Ok(()));
@@ -27573,10 +27573,19 @@ fn a_refused_first_message_returns_the_card_to_its_draft() {
     assert_eq!(saved, &started, "a restore reopens it as a draft");
 }
 
+/// A connection lost with a draft's first message on its way leaves the
+/// conversation, with the message not confirmed: the agent may be at work on
+/// it, and returned to a draft it would be sent twice.
 #[test]
-fn an_omp_first_prompt_disconnect_waits_for_its_uncertain_reply() {
+fn a_first_prompt_disconnect_waits_for_its_uncertain_reply() {
+    for provider in [Provider::Omp, Provider::Codex, Provider::Claude] {
+        first_prompt_disconnect_waits_for_its_uncertain_reply(provider);
+    }
+}
+
+fn first_prompt_disconnect_waits_for_its_uncertain_reply(provider: Provider) {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, opening) = starting_chat_in(&mut app, Provider::Omp, Path::new(FIXTURE_DIRECTORY));
+    let (card, opening) = starting_chat_in(&mut app, provider, Path::new(FIXTURE_DIRECTORY));
     let handle = fixture_handle(&app, card, Some(KNOWN_THREAD));
     answer_start(&mut app, opening, Ok(handle));
     assert_eq!(pending_step(&app, card), Some(QueuedStep::Prompt));
@@ -39517,11 +39526,16 @@ fn prompts_saved_by_an_update_go_once_their_conversation_reopens() {
         .in_flight()
         .expect("the saved prompt goes once nothing holds it");
     assert_eq!(pending.sent.as_deref(), Some("held over the update"));
-    assert_eq!(
-        app.persistent_workspace().chat_update_held[&card].len(),
-        1,
-        "on its way, it is still saved, as it may not arrive"
+    let saved = app.persistent_workspace();
+    assert!(
+        !saved.chat_update_held.contains_key(&card),
+        "with the daemon, it is not saved to send again"
     );
+    assert_eq!(
+        saved.chat_unconfirmed[&card][0].text, "held over the update",
+        "but as a message to ask about, as it may not arrive"
+    );
+    assert!(!saved.chat_drafts.contains_key(&card));
     settle(&mut app, card, Ok(()));
     assert!(chat_runtime(&app, card).followups.is_empty());
     assert!(
@@ -39785,11 +39799,10 @@ fn held_prompts_the_conversation_lacks_are_sent_once() {
         .expect("the conversation does not have them after where they were held");
     assert_eq!(pending.sent.as_deref(), Some("first\nsecond"));
     let saved = app.persistent_workspace();
-    assert!(
-        saved.chat_update_held[&card]
-            .iter()
-            .all(|prompt| prompt.anchor.is_some()),
-        "on their way, they are saved with where they were held"
+    assert!(!saved.chat_update_held.contains_key(&card));
+    assert_eq!(
+        saved.chat_unconfirmed[&card][0].text, "first\nsecond",
+        "on their way, they are saved as the message to ask about"
     );
     settle(&mut app, card, Ok(()));
     drop(app.dispatch_queued(target));
@@ -40017,14 +40030,12 @@ fn an_updates_resume_message_goes_ahead_of_prompts_held_after_it() {
             runtime
                 .followups
                 .iter()
-                .map(|followup| (followup.text.as_str(), followup.id))
+                .map(|followup| followup.text.as_str())
                 .collect::<Vec<_>>(),
-            [
-                ("Continue where you stopped.", 0),
-                ("held over the update", 1)
-            ],
+            ["Continue where you stopped.", "held over the update"],
             "resume first: {resume_first}"
         );
+        assert_eq!(runtime.followups[0].id + 1, runtime.followups[1].id);
     }
 }
 
@@ -41146,7 +41157,6 @@ fn queued_followups_waiting_commands_and_unconfirmed_retries_off_primary_do_not_
         // off the primary and keeps the unconfirmed entry intact.
         let (mut app, card, target) = live_app(Some("retry-unconfirmed-elsewhere"));
         let runtime = app.chat_runtime_mut(target).unwrap();
-        let handle = runtime.handle().unwrap().clone();
         let outgoing = commands::Outgoing::new(
             "Unconfirmed with image".into(),
             vec![image.clone()],
@@ -41161,9 +41171,9 @@ fn queued_followups_waiting_commands_and_unconfirmed_retries_off_primary_do_not_
                 attachments: vec![image.clone()],
                 mode: PromptMode::Send,
             },
-            true,
-            Some(&handle),
         );
+        // It names no daemon to ask, so nobody can say what became of it.
+        assert!(runtime.commands.ask_unconfirmed().is_empty());
         crate::app::device_keys::place_card_on(&mut app, card, studio);
 
         drop(app.handle_chat_ui(Action::RetryUnconfirmed(target, key)));
