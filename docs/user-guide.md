@@ -245,11 +245,11 @@ remembers the order and which sections are expanded.
   [A conversation's work](#a-conversations-work)). It appears once there is
   something to list.
 - **Source control** and **Files** share one section, titled for the view shown,
-  behind a switch in its header. In a chat it sits beneath the Work row it
-  belongs to, and folding it folds it in every chat in the window. In a terminal
-  or an editor, which follows no conversation, it opens by default, and folding
-  it there folds it in that pane until cagents restarts. A folder that is not a
-  Git worktree has only **Files**.
+  behind a switch in its header. In a chat it shows a worktree of the chat's work
+  and names its branch, and folding it folds it in every chat in the window. In a
+  terminal or an editor, which follows no conversation, it opens by default, and
+  folding it there folds it in that pane until cagents restarts. A folder that is
+  not a Git worktree has only **Files**.
 - With an editor focused, **Problems** lists its language server's
   diagnostics, and a references or definitions request lists its results.
   Neither appears while there is nothing to show. When the server can't be
@@ -307,7 +307,8 @@ button (its tooltip reads "Pull requests in" and the project's name). It
 opens that project's open PRs, including those with no local worktree. The
 **pull request pane** shows open pull requests on the left, and the selected
 one's changed files with their GitHub **viewed** marks under a header that shows
-progress and links to GitHub.
+progress and links to GitHub. To open one that has merged or closed, search for
+its number, such as `#123`, and choose **Open #123**.
 
 A pull request pane stays in the worktree or channel where you opened it.
 Worktree discovery and background GitHub refreshes update metadata without
@@ -534,18 +535,26 @@ yet pushed and changes not yet committed; hover one for the detail. A PR in
 another repository names that repository beneath its title. When GitHub can't
 be reached, rows keep their last known state and say when it was read.
 
-Pressing a row opens it: a pull request in the review pane, or on GitHub,
-as **Settings → Open pull requests in** says, and a worktree without one at its
-first change in the diff editor. The shown work's changes and files sit beneath
-its row, so they never belong to a worktree you have to guess at; with Work
-folded, or a search leaving that row out, they return as their own section.
-Until you press a row, the shown work is the worktree the conversation runs in,
-else the first work checked out in Projects. Pressing one changes only what the
-inspector shows: the sidebar keeps its selection, and each conversation keeps
-its choice while cagents runs.
-An open PR's row also lists its checks, the ones most in need of attention
-first; choose a check to open its page. A PR with no worktree here says so in
-place of changes.
+Pressing a row opens its work in a pane. A pull request opens in the
+[review pane](#pull-request-review), also once it has merged or closed, and the
+inspector stays as it was. It opens on GitHub instead when **Settings → Links →
+Open pull requests in** says so, when no project in the sidebar has its
+repository, or while GitHub CLI isn't signed in. A worktree without a pull
+request opens at its first uncommitted change in the diff editor; when it has
+none, its source control comes into view. A row stays marked while a pane shows
+its work.
+
+Point at a pull request's row for its buttons: review it, open it on GitHub, or
+list its checks beneath the row, the ones most in need of attention first; choose
+a check to open its page. A row's menu copies a pull request's number, link,
+title or branch, and opens a worktree's folder.
+
+**Source control** shows the changes and files of one worktree and names its
+branch: the one the conversation runs in, when it made changes there, else the
+first it changed that the sidebar lists. **Show changes** in a row's menu shows
+that row's worktree instead, and so does opening a worktree's changes from its
+row. Each conversation keeps its choice while cagents runs, and the sidebar keeps
+its selection.
 
 A long list folds its merged pull requests into one **Merged** row; press it to
 list them. The search button on the Work header, shown on hover or focus, finds

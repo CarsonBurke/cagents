@@ -32,9 +32,9 @@ use crate::{
     },
     question::Question,
     repository::{
-        CancellationToken, ChangeKind, DiffBasis, DiffEntry, Oid, PullRequestRange, RepoPath,
-        RepositoryError, RepositoryService, ValidatedBranchName, build_file_tree,
-        line_change_counts,
+        CancellationToken, ChangeKind, DiffBasis, DiffEntry, Oid, PullRequestFetch,
+        PullRequestRange, RepoPath, RepositoryError, RepositoryService, ValidatedBranchName,
+        build_file_tree, line_change_counts,
     },
     sidebar::{CheckStatus, FileListMode, WorktreePullRequestState, sidebar_button_style},
     ui_controls::{CheckState, Holds, Icon, field, icon_button},
@@ -795,6 +795,8 @@ pub struct State {
     list_request: BrowserRequest,
     search: Option<RepositorySearch>,
     search_request: BrowserRequest,
+    /// The pull request being looked up by its number, until it opens.
+    opening: Option<u64>,
     /// The pull request opening by number couldn't be read, and why.
     open_error: Option<(u64, String)>,
     browser_query: String,
@@ -1063,6 +1065,7 @@ impl State {
             list_request: BrowserRequest::default(),
             search: None,
             search_request: BrowserRequest::default(),
+            opening: None,
             open_error: None,
             browser_query: String::new(),
             browser_keys: BTreeMap::new(),
@@ -1112,9 +1115,17 @@ impl State {
     }
 
     /// Points the state's own list at a repository. A change of source drops
-    /// the list and any review of the old one.
+    /// the list and any review of the old one. GitHub's spelling of the
+    /// repository a remote named in another case is no change.
     pub fn set_source(&mut self, source: Option<ReviewSource>) -> ActionTask {
         if self.source == source {
+            return ActionTask::none();
+        }
+        if let (Some(held), Some(named)) = (&mut self.source, &source)
+            && held.worktree == named.worktree
+            && held.repository.same_repository(&named.repository)
+        {
+            held.repository = named.repository.clone();
             return ActionTask::none();
         }
         if self.block_discussion_navigation() {
@@ -1335,8 +1346,26 @@ impl State {
         self.selected.as_ref()
     }
 
+    /// The pull request the pane is on, from the moment it is asked for: one
+    /// opened by its number is still being looked up while there is no
+    /// target.
+    fn subject(&self) -> Option<(&GitHubRepoKey, u64)> {
+        match (&self.target, self.opening) {
+            (Some(target), _) => Some((&target.repository, target.pull_request.number)),
+            (None, Some(number)) => Some((&self.source.as_ref()?.repository, number)),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether the pane is on a pull request rather than its list.
     pub fn is_open(&self) -> bool {
-        self.target.is_some()
+        self.subject().is_some()
+    }
+
+    /// Whether the pane is on pull request `number` of `repository`.
+    pub fn shows(&self, repository: &GitHubRepoKey, number: u64) -> bool {
+        self.subject()
+            .is_some_and(|(shown, open)| open == number && shown.same_repository(repository))
     }
 
     /// Resolves a listed number to a target when this state owns the list.
@@ -1710,6 +1739,7 @@ impl State {
                 match result {
                     Ok(target) => self.open(target),
                     Err(message) => {
+                        self.opening = None;
                         self.open_error = Some((number, message));
                         ActionTask::none()
                     }
@@ -1995,10 +2025,17 @@ impl State {
         let Some(source) = self.source.clone() else {
             return ActionTask::none();
         };
+        if self.opening == Some(number) {
+            return ActionTask::none();
+        }
+        if self.keeps_open(&source.repository, &source.worktree, number) {
+            return self.read_again_if_stale();
+        }
         if self.block_discussion_navigation() {
             return ActionTask::none();
         }
         let closed = self.close();
+        self.opening = Some(number);
         self.open_error = None;
         let generation = self.generation;
         let cancellation = self.cancellation.clone();
@@ -2352,9 +2389,45 @@ impl State {
         .discard()
     }
 
+    /// Whether pull request `number` of `repository` is already open from
+    /// `worktree`. Asked for again it keeps its place, however much newer the
+    /// pane's own copy of it is than the one a list holds. One that couldn't
+    /// be read is opened anew.
+    fn keeps_open(&self, repository: &GitHubRepoKey, worktree: &Path, number: u64) -> bool {
+        !matches!(self.load, LoadState::Failed(_))
+            && self.target.as_ref().is_some_and(|target| {
+                target.pull_request.number == number
+                    && target.worktree == worktree
+                    && target.repository.same_repository(repository)
+            })
+    }
+
+    /// Reads the open review again when its last read failed, as asking for
+    /// it again asks, unless GitHub's limit would only refuse that too.
+    fn read_again_if_stale(&mut self) -> ActionTask {
+        if self.read_error.is_some() && !self.refreshing && !self.read_is_limited() {
+            self.refresh()
+        } else {
+            ActionTask::none()
+        }
+    }
+
+    /// Why pull request `number` didn't open when asked for: the review that
+    /// is open has work it can't leave yet.
+    pub fn refused(&self, number: u64) -> Option<&str> {
+        let open = self.target.as_ref()?.pull_request.number;
+        (open != number && self.opening != Some(number))
+            .then_some(self.notice.as_deref())
+            .flatten()
+    }
+
     fn open(&mut self, target: ReviewTarget) -> ActionTask {
-        if self.target.as_ref() == Some(&target) {
-            return ActionTask::none();
+        if self.keeps_open(
+            &target.repository,
+            &target.worktree,
+            target.pull_request.number,
+        ) {
+            return self.read_again_if_stale();
         }
         if self.block_discussion_navigation() {
             return ActionTask::none();
@@ -2363,7 +2436,7 @@ impl State {
         self.reset_target();
         self.open_error = None;
         if let Some(index) = self.parked_discussions.iter().position(|(saved, _)| {
-            saved.repository == target.repository
+            saved.repository.same_repository(&target.repository)
                 && saved.worktree == target.worktree
                 && saved.pull_request.number == number
         }) {
@@ -2435,6 +2508,7 @@ impl State {
         self.review_catch_up_owed = false;
         self.review_catch_up_due = None;
         self.target = None;
+        self.opening = None;
         self.load = LoadState::Idle;
         self.refreshing = false;
         self.context = None;
@@ -3072,15 +3146,20 @@ impl State {
     /// that act on it as a whole. It keeps the height of the toolbar beside
     /// it, so the title, which needs more room than a toolbar row has, reads
     /// in [`Self::summary`] beneath it instead of being elided to a few
-    /// letters between the controls.
+    /// letters between the controls. While the pull request is being looked
+    /// up, only its number shows here, and it can be closed or opened on
+    /// GitHub.
     pub fn header<'a>(&'a self, modal_open: bool, preparing_checkout: bool) -> Element<'a, Action> {
-        let Some(target) = &self.target else {
+        let Some((repository, number)) = self.subject() else {
             return widget::Space::new().into();
         };
-        let pull_request = &target.pull_request;
-        let state = WorktreePullRequestState::from_github(pull_request);
-        let shown = state.unwrap_or(WorktreePullRequestState::Open);
-        let (icon, state_label) = (shown.icon(), shown.label());
+        let pull_request = self.target.as_ref().map(|target| &*target.pull_request);
+        let state = pull_request.and_then(WorktreePullRequestState::from_github);
+        let icon = state.unwrap_or(WorktreePullRequestState::Open).icon();
+        let kind = state.map_or_else(
+            || "Pull request".to_owned(),
+            |state| format!("{} pull request", state.label()),
+        );
         let tone = design::Tone::Themed(
             state.map_or(design::muted_icon_color, WorktreePullRequestState::tone),
         );
@@ -3094,18 +3173,18 @@ impl State {
                         }
                     })))
                     .into(),
-                design::heading(format!("#{}", pull_request.number))
+                design::heading(format!("#{number}"))
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
             ])
             .spacing(space::S)
             .align_y(Alignment::Center),
             format!(
-                "{state_label} pull request #{} in {}/{}",
-                pull_request.number, target.repository.owner, target.repository.name
+                "{kind} #{number} in {}/{}",
+                repository.owner, repository.name
             ),
         );
-        let busy = self.refreshing || self.load == LoadState::Loading;
+        let busy = self.opening.is_some() || self.refreshing || self.load == LoadState::Loading;
         // The review reads itself again on its own, so there is no control
         // for it, only this spinner while a read runs. It has a permanent
         // slot: mounting it only while busy would move the named controls
@@ -3133,7 +3212,15 @@ impl State {
         let mut controls: Vec<Element<'_, Action>> = vec![
             checkout.id(self.question_ids.checkout.clone()).into(),
             icon_button(Icon::PopOut, "Open on GitHub")
-                .on_press_maybe((!modal_open).then(|| Action::OpenUrl(pull_request.url.clone())))
+                .on_press_maybe(
+                    pull_request
+                        .map_or_else(
+                            || Url::parse(&repository.pull_request_url(number)).ok(),
+                            |found| Some(found.url.clone()),
+                        )
+                        .filter(|_| !modal_open)
+                        .map(Action::OpenUrl),
+                )
                 .into(),
             icon_button(Icon::Close, "Close review")
                 .on_press_maybe((!modal_open).then_some(Action::Close))
@@ -3166,7 +3253,10 @@ impl State {
     /// proposes merging which branch into which, and the review entry point.
     pub fn summary<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
         let Some(target) = &self.target else {
-            return widget::Space::new().into();
+            return widget::container(design::caption("Loading pull request"))
+                .padding(space::M)
+                .width(Length::Fill)
+                .into();
         };
         let pull_request = &target.pull_request;
         let title = crate::interaction::tooltip(
@@ -3237,6 +3327,7 @@ impl State {
     fn progress_label(&self) -> String {
         match self.progress() {
             (_, 0) if self.load == LoadState::Loading => "Loading files".to_owned(),
+            (_, 0) if self.load != LoadState::Ready => String::new(),
             (_, 0) => "No files".to_owned(),
             (viewed, total) => format!("{viewed} of {total} viewed"),
         }
@@ -3255,6 +3346,90 @@ impl State {
                 .into(),
             None => notice,
         }
+    }
+
+    /// What the pane's main area says of a pull request that is still
+    /// opening, or that didn't, before any of its files can be shown there.
+    /// The side panel says why a read failed, so this does only while the
+    /// panel is hidden. `None` when there is nothing to say, as once the
+    /// files are listed.
+    pub fn opening_page(
+        &self,
+        panel_hidden: bool,
+        modal_open: bool,
+    ) -> Option<Element<'_, Action>> {
+        let page = |title: String| crate::ui_controls::placeholder(title).icon(Icon::PullRequest);
+        let failed = |title: String, reason: &str, retry: Option<Action>, url: Option<Url>| {
+            let ready = |action: Option<Action>| action.filter(|_| !modal_open);
+            let ways_out = widget::row::with_capacity(2)
+                .spacing(space::S)
+                .push_maybe(retry.map(|retry| {
+                    crate::ui_controls::button::secondary("Try again")
+                        .on_press_maybe(ready(Some(retry)))
+                }))
+                .push_maybe(url.map(|url| {
+                    crate::ui_controls::button::quiet("Open on GitHub")
+                        .on_press_maybe(ready(Some(Action::OpenUrl(url))))
+                }));
+            page(title).detail(reason.to_owned()).action(ways_out)
+        };
+        if let Some(target) = &self.target {
+            let number = target.pull_request.number;
+            return match &self.load {
+                _ if !panel_hidden => None,
+                LoadState::Loading if self.files.is_empty() => {
+                    Some(page(format!("Loading #{number}")).into())
+                }
+                LoadState::Failed(reason) => Some(
+                    failed(
+                        format!("Couldn’t load #{number}"),
+                        reason,
+                        (!self.read_is_limited()).then_some(Action::Refresh),
+                        Some(target.pull_request.url.clone()),
+                    )
+                    .into(),
+                ),
+                _ => None,
+            };
+        }
+        if let Some(number) = self.opening {
+            return Some(page(format!("Loading #{number}")).into());
+        }
+        let (number, reason) = self.open_error.as_ref().filter(|_| panel_hidden)?;
+        Some(
+            failed(
+                format!("Couldn’t open #{number}"),
+                reason,
+                Some(self.open_again(*number)),
+                self.page_of(*number),
+            )
+            .into(),
+        )
+    }
+
+    /// Whether a rate limit holds every read of the open pull request until
+    /// it lifts, when the review is read again on its own.
+    fn read_is_limited(&self) -> bool {
+        self.target.as_ref().is_some_and(|target| {
+            self.api
+                .polling_rate_limit(&target.repository.authority())
+                .is_some()
+        })
+    }
+
+    /// Looks pull request `number` up again, as long as the pane still lists
+    /// what it does now.
+    fn open_again(&self, number: u64) -> Action {
+        Action::BrowserFenced {
+            generation: self.browser_generation,
+            action: Box::new(Action::OpenNumber(number)),
+        }
+    }
+
+    /// The page on GitHub of the listed repository's pull request `number`.
+    fn page_of(&self, number: u64) -> Option<Url> {
+        let source = self.source.as_ref()?;
+        Url::parse(&source.repository.pull_request_url(number)).ok()
     }
 
     fn pane_notice(&self, modal_open: bool) -> Element<'_, Action> {
@@ -3279,15 +3454,9 @@ impl State {
         };
         let rows: Vec<Element<'_, Action>> = failure
             .map(|message| {
-                // A rate limit holds every read until it lifts, which the
-                // reason says; the review is read again then on its own.
-                let limited = self.target.as_ref().is_some_and(|target| {
-                    self.api
-                        .polling_rate_limit(&target.repository.authority())
-                        .is_some()
-                });
                 let caption = Cow::Owned(message);
-                if limited {
+                // The reason says when a rate limit lifts.
+                if self.read_is_limited() {
                     Self::notice_row(caption, widget::Space::new())
                 } else {
                     Self::notice_row(
@@ -3383,11 +3552,13 @@ impl State {
                 )
                 .into(),
         ]);
-        let viewed = self.files.iter().filter(|file| file.viewed).count();
+        // Nothing is counted before the files are known.
+        let progress = match self.progress() {
+            (_, 0) if self.load != LoadState::Ready => String::new(),
+            (viewed, total) => format!("{viewed}/{total} viewed"),
+        };
         let toolbar = widget::row::with_children(vec![
-            design::caption(format!("{viewed}/{} viewed", self.files.len()))
-                .width(Length::Fill)
-                .into(),
+            design::caption(progress).width(Length::Fill).into(),
             controls,
         ])
         .align_y(Alignment::Center)
@@ -4112,20 +4283,24 @@ impl State {
             column = column.push(Self::browser_error(
                 read_errors.into_iter().map(|(error, _)| error),
                 retry,
+                None,
             ));
         }
         if let Some((number, error)) = &self.open_error {
             let retry = if modal_open {
                 crate::live_read::Retry::Blocked
             } else {
-                crate::live_read::Retry::Ready(Action::BrowserFenced {
-                    generation: self.browser_generation,
-                    action: Box::new(Action::OpenNumber(*number)),
-                })
+                crate::live_read::Retry::Ready(self.open_again(*number))
             };
+            let page = self.page_of(*number).map(|url| {
+                crate::ui_controls::button::quiet("Open on GitHub")
+                    .on_press_maybe((!modal_open).then_some(Action::OpenUrl(url)))
+                    .into()
+            });
             column = column.push(Self::browser_error(
                 [Cow::Owned(format!("Couldn’t open #{number}. {error}"))],
                 Some(retry),
+                page,
             ));
         }
         let (more, loading) = if query.is_empty() {
@@ -4148,10 +4323,11 @@ impl State {
 
 impl State {
     /// Why a browser read failed, with Try again / Trying again… when `retry`
-    /// offers one.
+    /// offers one, then `instead`, another way to what it would have read.
     fn browser_error<'a>(
         reasons: impl IntoIterator<Item = Cow<'a, str>>,
         retry: Option<crate::live_read::Retry<Action>>,
+        instead: Option<Element<'a, Action>>,
     ) -> Element<'a, Action> {
         let reasons = reasons.into_iter().map(|reason| {
             design::caption(reason)
@@ -4160,9 +4336,15 @@ impl State {
         });
         widget::container(
             widget::column::with_children(reasons.collect::<Vec<Element<'a, Action>>>())
-                .push_maybe(retry.map(|retry| {
-                    crate::ui_controls::button::quiet(retry.label()).on_press_maybe(retry.action())
-                }))
+                .push(
+                    widget::row::with_capacity(2)
+                        .push_maybe(retry.map(|retry| {
+                            crate::ui_controls::button::quiet(retry.label())
+                                .on_press_maybe(retry.action())
+                        }))
+                        .push_maybe(instead)
+                        .spacing(space::XS),
+                )
                 .spacing(space::XS),
         )
         .padding(Padding::from([space::XS, space::M]))
@@ -4702,25 +4884,18 @@ fn load_review(
             }
             return Err("The signed-in account or pull request changed while loading viewed marks. It’s read again shortly.".into());
         }
-        let head = Oid::parse(context.head_oid.as_str()).map_err(|error| error.to_string())?;
-        match git.fetch_pull_request_range(
-            &target.worktree,
-            &remote,
-            target.pull_request.number,
-            &base_branch,
-            &head,
-            cancellation,
-        ) {
-            Ok(range) if range.base_tip.as_str() == context.base_oid => {
-                break (pull_request, context, files, range, discussion_stamp);
-            }
-            Ok(_) | Err(RepositoryError::PullRequestHeadMoved { .. }) if attempts == 0 => {
+        let commit = |oid: &str| Oid::parse(oid).map_err(|error| error.to_string());
+        let fetch = PullRequestFetch {
+            remote: remote.clone(),
+            number: target.pull_request.number,
+            base_branch,
+            base: Some(commit(&context.base_oid)?),
+            head: commit(&context.head_oid)?,
+        };
+        match git.fetch_pull_request_range(&target.worktree, &fetch, cancellation) {
+            Ok(range) => break (pull_request, context, files, range, discussion_stamp),
+            Err(RepositoryError::PullRequestHeadMoved { .. }) if attempts == 0 => {
                 attempts += 1;
-            }
-            Ok(_) => {
-                return Err(
-                    "The pull request base moved while loading. It’s read again shortly.".into(),
-                );
             }
             Err(error) => return Err(error.to_string()),
         }
