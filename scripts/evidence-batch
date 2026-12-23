@@ -60,6 +60,7 @@ from dataclasses import dataclass, field
 ROOT = Path(__file__).resolve().parents[1]
 STATE = Path(os.environ.get("CAGENTS_EVIDENCE_BATCH_STATE") or Path.home() / ".local/state")
 REGISTERED = STATE / "cev-steps" / "batch"
+MAIN = "refs/evidence-batch/main"
 KEYS = ("options", "after-only", "before-only", "optional", "before")
 HEADER = re.compile(r"^#\s*evidence ([a-z-]+):[ \t]*(.*?)\s*$", re.MULTILINE)
 SHOT = re.compile(r"(before|after)-(.+)\.webp")
@@ -129,11 +130,16 @@ def read_steps(name: str, body: str) -> Steps:
     return Steps(name, body, keys)
 
 
+def fetched(reference: str, name: str) -> str:
+    """The origin's commit, without the tracking refs, which other agents' fetches lock."""
+    ours = f"refs/evidence-batch/{name}"
+    git("fetch", "--quiet", "--no-tags", "--refmap=", "origin", f"+{reference}:{ours}")
+    return commit(ours)
+
+
 def head_of(change: str) -> str:
     if change.isdigit():
-        reference = f"refs/evidence-batch/{change}"
-        git("fetch", "--quiet", "--no-tags", "origin", f"+refs/pull/{change}/head:{reference}")
-        return commit(reference)
+        return fetched(f"refs/pull/{change}/head", change)
     for reference in (f"refs/heads/{change}", f"refs/remotes/origin/{change}"):
         if git("rev-parse", "--verify", "--quiet", reference, check=False):
             return commit(reference)
@@ -142,7 +148,7 @@ def head_of(change: str) -> str:
 
 def carried(head: str) -> list[Steps]:
     """The steps files a branch changes, at its head."""
-    base = git("merge-base", "origin/main", head)
+    base = git("merge-base", MAIN, head)
     found = []
     for path in git("diff", "--name-only", "--diff-filter=d", "-z", f"{base}...{head}").split("\0"):
         if path.endswith(".sh"):
@@ -453,9 +459,8 @@ def send(host: str, batch: str, paths: list[Path]) -> str | None:
 
 
 def run(options: argparse.Namespace) -> int:
-    git("fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
     after = commit(options.after)
-    before = commit(options.before) if options.before else git("merge-base", "origin/main", after)
+    before = commit(options.before) if options.before else git("merge-base", MAIN, after)
     tool = commit(options.tool) if options.tool else after
     if "with-slot)" not in git("show", f"{tool}:scripts/native-evidence", check=False):
         raise Refused(f"{tool[:12]} has no `native-evidence with-slot`, which captures both sides in one slot; "
@@ -518,15 +523,16 @@ def main(arguments: list[str]) -> int:
     if hasattr(options, "batch") and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,7}", options.batch):
         parser.error("BATCH is 1-8 letters, digits or hyphens")
     try:
-        if options.command == "run":
-            return run(options)
         if options.command == "cancel":
             return cancel(options.batch)
         if options.command == "register":
             register(options.change, options.files)
-        else:
-            for steps in gather(options.changes):
-                print(f"{' '.join(map(title, steps.changes))}: {steps.name}  {steps.keys['options']}")
+            return 0
+        fetched("refs/heads/main", "main")
+        if options.command == "run":
+            return run(options)
+        for steps in gather(options.changes):
+            print(f"{' '.join(map(title, steps.changes))}: {steps.name}  {steps.keys['options']}")
         return 0
     except Refused as error:
         print(f"evidence-batch: {error}", file=sys.stderr)
