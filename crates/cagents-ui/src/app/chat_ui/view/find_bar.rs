@@ -1,7 +1,7 @@
 //! Find's bar above the transcript: the text, which match the reader is at
 //! of how many, and, where a search leaves something out, a line saying so.
 use super::*;
-use find_navigation::whole::Missing;
+use find_navigation::whole::{Held, Missing};
 
 impl Runtime {
     pub(super) fn find_bar(&self) -> Option<Element<'_, Message>> {
@@ -125,6 +125,13 @@ impl Runtime {
                 "This match couldn't be brought into view.".to_owned(),
                 again,
             ));
+        }
+        if let Some(held) = whole.held() {
+            let says = match held {
+                Held::Next => "This is the last match. Reading earlier messages to find the first…",
+                Held::Previous => "Reading earlier messages to find the match before this…",
+            };
+            return Some((says.to_owned(), None));
         }
         if let Some(hit) = whole.current()
             && let Some(words) = &hit.hidden

@@ -76,6 +76,15 @@ pub(in crate::app::chat_ui) enum Loaded {
     Failed,
 }
 
+/// A step that waits for the provider's earlier messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app::chat_ui) enum Held {
+    /// From the last match on to the first.
+    Next,
+    /// From the first match known to one before it.
+    Previous,
+}
+
 /// Why a search does not cover the whole conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app::chat_ui) enum Missing {
@@ -671,6 +680,20 @@ impl Whole {
         self.arriving = (tries < 3).then_some((at, tries + 1));
         self.unreached = self.arriving.is_none();
         !self.unreached
+    }
+    /// Which way the reader stepped past the last match known that way, while
+    /// the provider's earlier messages, which can hold the next one, are read.
+    /// The step is taken once they are.
+    pub(in crate::app::chat_ui) fn held(&self) -> Option<Held> {
+        if !self.window_searched || !matches!(self.progress, Progress::Waiting(..)) {
+            return None;
+        }
+        let current = self.current?;
+        match self.want? {
+            Want::Next => Some(Held::Next),
+            Want::Previous if self.hits.range(..current).next().is_none() => Some(Held::Previous),
+            _ => None,
+        }
     }
     /// Has the reader brought to the current match once more.
     pub(super) fn return_to_match(&mut self) {

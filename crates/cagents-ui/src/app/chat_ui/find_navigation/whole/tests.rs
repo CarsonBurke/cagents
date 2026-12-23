@@ -413,6 +413,45 @@ fn earlier_messages_on_their_way_are_waited_for_and_said() {
 }
 
 #[test]
+fn a_step_that_waits_for_earlier_messages_is_said_and_taken_once_they_are_read() {
+    let waiting = |forward| {
+        let mut whole = typed(&[85, 97]);
+        whole.go();
+        let mut part = answer(100, 0, &[97, 85], true);
+        part.earlier = Earlier::Loading;
+        reply(&mut whole, part);
+        if !forward {
+            whole.step(false);
+            assert_eq!(whole.go(), Some(85));
+        }
+        assert_eq!(whole.held(), None, "nothing was pressed");
+        whole.step(forward);
+        assert_eq!(whole.go(), None);
+        whole
+    };
+    // Ten more, with a match among them, and nothing before those.
+    let rest = || answer(10, 0, &[4], true);
+
+    let mut whole = waiting(true);
+    assert_eq!(whole.held(), Some(Held::Next));
+    reply(&mut whole, rest());
+    assert_eq!(whole.held(), None);
+    assert_eq!(whole.go(), Some(4), "the first of the whole conversation");
+
+    let mut whole = waiting(false);
+    assert_eq!(whole.held(), Some(Held::Previous));
+    reply(&mut whole, rest());
+    assert_eq!(whole.go(), Some(4), "the one before it");
+
+    for drop_it in [Whole::begin as fn(&mut Whole), Whole::clear, Whole::stay] {
+        let mut whole = waiting(true);
+        drop_it(&mut whole);
+        assert_eq!(whole.held(), None);
+        assert_ne!(whole.want, Some(Want::Next));
+    }
+}
+
+#[test]
 fn an_older_daemon_leaves_the_loaded_part() {
     let now = Instant::now();
     for told in [true, false] {
