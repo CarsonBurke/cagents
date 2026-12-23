@@ -2812,7 +2812,7 @@ impl Cagents {
                         self.device_ui.file_revision = file_revision;
                         self.device_ui.notice = Some(match reply {
                             Reply::SavedUnconfirmed { error } => format!(
-                                "Saved on device; durability could not be confirmed: {error}"
+                                "Saved on the device, but it might not survive a power cut there, because its disk didn't confirm it: {error}"
                             ),
                             _ => "Saved on device".into(),
                         });

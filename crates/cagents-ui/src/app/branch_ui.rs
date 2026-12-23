@@ -165,7 +165,9 @@ fn comparison_refused(
                 format!("Choose Retry file recovery for {name}, then open this comparison again")
             }
             Some(RetainedEditorBlocker::Durability) => {
-                format!("Resolve the save warning on {name}, then open this comparison again")
+                format!(
+                    "The last save of {name} isn't confirmed. Choose Retry save or Reload in its pane, then open this comparison again"
+                )
             }
             Some(RetainedEditorBlocker::PendingWork) => {
                 format!("{name} is loading. Open this comparison again when it finishes")
@@ -659,7 +661,7 @@ mod tests {
                 ),
                 (
                     Blocker::Durability,
-                    "Resolve the save warning on notes.md, then open this comparison again",
+                    "The last save of notes.md isn't confirmed. Choose Retry save or Reload in its pane, then open this comparison again",
                 ),
                 (
                     Blocker::PendingWork,

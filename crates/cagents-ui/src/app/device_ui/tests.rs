@@ -3946,7 +3946,7 @@ fn save_acknowledgement_leaves_edits_made_during_the_write_dirty() {
         (None, "Saved on device"),
         (
             Some("directory sync failed"),
-            "Saved on device; durability could not be confirmed: directory sync failed",
+            "Saved on the device, but it might not survive a power cut there, because its disk didn't confirm it: directory sync failed",
         ),
     ] {
         let mut app = loaded_file();

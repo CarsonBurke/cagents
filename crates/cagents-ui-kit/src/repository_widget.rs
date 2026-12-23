@@ -1394,6 +1394,8 @@ struct EditorDocument {
     reload_undo: Option<(u64, blake3::Hash)>,
     error: Option<String>,
     error_from_document_watch: bool,
+    /// Why the disk didn't confirm the last save, as it reported it; see
+    /// [`UNCONFIRMED_SAVE`].
     durability_warning: Option<String>,
     cleanup_recovery: Option<crate::recovery_authority::RecoveryAuthority>,
     /// Undo and redo for this buffer, which a matching disk read can restore.
@@ -1410,6 +1412,11 @@ struct EditorDocument {
     /// lines around the caret are, for indentation typed or pasted since.
     indentation_read: bool,
 }
+
+/// What a save whose disk didn't confirm it means for the text. The write
+/// went through and other programs read it; only a crash of the computer
+/// before the disk catches up could still lose it.
+const UNCONFIRMED_SAVE: &str = "Your last save is in the file, but it might not survive a power cut, because the disk didn't confirm it.";
 
 /// Why a save was refused: the file changed after the buffer read it.
 const SAVE_CONFLICT: &str = "The file changed on disk after it was opened.";

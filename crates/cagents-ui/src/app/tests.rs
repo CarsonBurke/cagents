@@ -4371,7 +4371,7 @@ impl CloseSaveFixture {
             if !runtime.is_saving() && runtime.is_dirty() && runtime.blocks_navigation()
                 && runtime.editor_text().as_deref() == Some("A\n")
                 && runtime.save_error().is_some_and(|message|
-                    message.contains(&error) && message.contains("replaced on disk")))
+                    message.contains(&error) && message.contains("might not survive a power cut")))
         );
         let mut target = std::fs::OpenOptions::new()
             .write(true)
@@ -4890,7 +4890,7 @@ fn application_close_advances_only_after_current_durability_fence_resolves() {
     assert!(
         matches!(app.cards.get(&first), Some(CardRuntime::Repository(runtime))
         if runtime.is_dirty() && !runtime.is_saving() && runtime.blocks_navigation()
-            && runtime.save_error().is_some_and(|warning| warning.contains("replaced on disk")))
+            && runtime.save_error().is_some_and(|warning| warning.contains("might not survive a power cut")))
     );
     app.cards.insert(
         second,
@@ -4968,7 +4968,7 @@ fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
         assert!(
             runtime
                 .save_error()
-                .is_some_and(|warning| warning.contains("replaced on disk")),
+                .is_some_and(|warning| warning.contains("might not survive a power cut")),
             "window close: {window_close}"
         );
 
@@ -4985,7 +4985,7 @@ fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
             "window close: {window_close}"
         );
         assert!(
-            message.contains("replaced on disk"),
+            message.contains("might not survive a power cut"),
             "window close: {window_close}"
         );
         assert!(runtime.blocks_navigation(), "window close: {window_close}");

@@ -1029,7 +1029,7 @@ impl Cagents {
                     None => TransientNotice::success(Raised::Asked, saved),
                     Some(error) => TransientNotice::warning(
                         Raised::Asked,
-                        format!("{saved}, but {device} couldn't confirm it's on disk."),
+                        format!("{saved}, but it might not survive a power cut there, because its disk didn't confirm it."),
                     )
                     .with_details(error),
                 };
@@ -1792,7 +1792,7 @@ pub(super) mod tests {
         assert_eq!(notice.severity, NoticeSeverity::Warning);
         assert_eq!(
             notice.message,
-            "Saved /remote/personal/notes.md to the device, but the device couldn't confirm it's on disk."
+            "Saved /remote/personal/notes.md to the device, but it might not survive a power cut there, because its disk didn't confirm it."
         );
         assert_eq!(notice.details.as_deref(), Some("sync failed"));
     }

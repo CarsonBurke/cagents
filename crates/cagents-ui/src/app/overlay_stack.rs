@@ -759,13 +759,13 @@ impl Cagents {
             .unwrap_or_else(|| "Repository".into());
         let mut rows: Vec<Element<'_, Message>> = vec![
             design::title(if runtime.has_durability_warning() {
-                format!("Confirm the save to {title} before closing")
+                format!("{title} is saved, but not confirmed")
             } else {
                 format!("Save changes to {title}?")
             })
             .into(),
             design::body(if runtime.has_durability_warning() {
-                "The file was replaced on disk, but its durability is still unconfirmed. Retry the save, or cancel and reload from disk before closing; discarding editor changes cannot resolve this warning."
+                "Retry the save to close it. To keep the file as it is instead, choose Cancel, then Reload in the editor."
             } else if matches!(close.intent, DirtyCloseIntent::Channel(_)) {
                 "This editor has unsaved changes. Save them before the channel is deleted, discard them, or cancel to keep the channel."
             } else {
@@ -778,6 +778,14 @@ impl Cagents {
             rows.push(
                 design::body(error.to_owned())
                     .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                    .into(),
+            );
+        }
+        if let Some(cause) = runtime.unconfirmed_save_cause() {
+            rows.push(
+                design::caption(cause.to_owned())
+                    .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             );
         }
