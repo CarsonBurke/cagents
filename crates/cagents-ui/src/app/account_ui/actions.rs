@@ -592,7 +592,7 @@ impl Cagents {
 
     /// The account the open status bar popover shows: a chrome popup, open
     /// from its provider's chip.
-    pub(super) fn account_popover(&self) -> Option<&AccountState> {
+    pub(in crate::app) fn account_popover(&self) -> Option<&AccountState> {
         let Some(chrome_ui::Popup::Account(provider)) = self.chrome_ui.open_popup() else {
             return None;
         };

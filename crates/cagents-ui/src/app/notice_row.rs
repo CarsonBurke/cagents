@@ -8,7 +8,7 @@
 //! status bar hidden the same words come on a card over the sidebar, again
 //! moving nothing.
 use super::*;
-use crate::terminal::TerminalId;
+use crate::model::TerminalId;
 use std::collections::HashSet;
 
 /// The narrowest window whose status bar holds an answer beside the usage
