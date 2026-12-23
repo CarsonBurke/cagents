@@ -1242,8 +1242,10 @@ def signals_held():
     command started meanwhile. One that arrives between the command's start
     and what would end it, a handler or a `finally`, would otherwise leave
     the command, or its background jobs, running."""
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
     try:
+        # One already here can raise from this call, with the rest blocked.
+        signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
         yield mask
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
