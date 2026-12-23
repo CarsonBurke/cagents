@@ -819,6 +819,14 @@ fn a_write_under_way_is_named_for_what_it_is() {
             comment(false),
             "Your comment is still being added to your review.",
         ),
+        (
+            Mutation::FileComment {
+                path: "file.rs".into(),
+                body: "Why?".into(),
+                single: true,
+            },
+            "Your comment is still being sent.",
+        ),
         (reply(false), "Your reply is still being sent."),
         (
             reply(true),
@@ -842,6 +850,19 @@ fn a_write_under_way_is_named_for_what_it_is() {
                 review_id: "review".into(),
             },
             "Your review is still being discarded.",
+        ),
+        (
+            Mutation::Submit {
+                request: SubmitReviewRequest {
+                    pull_request_id: "PR_1".into(),
+                    commit_oid: "a".repeat(40),
+                    review_id: None,
+                    event: ReviewEvent::Comment,
+                    body: "Looks right".into(),
+                },
+                comments: Vec::new(),
+            },
+            "Your review is still being sent.",
         ),
     ] {
         let write = Write::from(&mutation);

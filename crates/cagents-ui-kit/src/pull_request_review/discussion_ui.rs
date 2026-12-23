@@ -376,7 +376,7 @@ impl State {
     /// Why a draft not saved on this computer has to wait, and what saves it.
     fn unsaved_draft(&self) -> &'static str {
         if self.cache.is_none() {
-            "A review draft can't be saved here. Post it or clear its text first."
+            "A review draft can't be saved here. Post it, or cancel or clear it, first."
         } else if self.unsaved_draft_reason().is_some() {
             // Trying again doesn't always help, and the reason says what does.
             "Your review draft couldn't be saved. The reason is above the review's files."
