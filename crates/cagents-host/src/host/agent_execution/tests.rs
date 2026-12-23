@@ -82,6 +82,12 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
                 "isolated child lost its inherited authority scope"
             );
         }
+        // A failure shows what the daemon logged on its way there.
+        let _ = tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .try_init();
         return None;
     }
     use crate::{host::fixture_test, process::CommandSpec};
@@ -170,6 +176,8 @@ printf 'spawn\n' >> "$HOME/../spawns"
 printf '%s\n' "$$" > "$HOME/../provider-pid"
 pwd -P >> "$HOME/../directories"
 printf '%s\n' "$@" > "$HOME/../claude-arguments"
+# Refuses to run under an account a test spoils, or waits there.
+[ ! -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/refuse-start" ] || exit 4
 n=0
 held=0
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
@@ -219,10 +227,19 @@ while IFS= read -r frame; do
           *) result='{}' ;;
         esac
       fi
+      # Refuses the setting a test names, under the account it spoils.
+      if [ -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/refuse-setting" ]; then
+        case "$frame" in
+          *"\"subtype\":\"$(cat "$CLAUDE_CONFIG_DIR/refuse-setting")\""*)
+            printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"not now"}}\n' "$id"
+            continue
+            ;;
+        esac
+      fi
       case "$frame" in
         # Stay in initialization until the test releases the provider.
         *'"subtype":"initialize"'*)
-          if [ -e "$HOME/../hold-initialize" ]; then
+          if [ -e "$HOME/../hold-initialize" ] || [ -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/hold-initialize" ]; then
             while [ ! -e "$HOME/../initialize-release" ]; do sleep 0.01; done
           fi
           ;;
@@ -299,7 +316,36 @@ while IFS= read -r frame; do
         *EXIT_NOW*) exit 3 ;;
         # Refuses the turn as Claude does when the account is out of usage.
         *USAGE_LIMIT*)
-          printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":true,"result":"You'"'"'ve hit your weekly limit · resets Nov 8, 8am (America/Vancouver)","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$n" "$session"
+          case "$frame" in
+            # A subagent goes on in the background until it is released.
+            # A wakeup the provider keeps itself is an hour away.
+            *LIMIT_BEFORE_WAKEUP*)
+              printf '{"type":"assistant","uuid":"set-wakeup","message":{"id":"set-wakeup","role":"assistant","content":[{"type":"tool_use","id":"wakeup","name":"ScheduleWakeup","input":{"delaySeconds":3600,"reason":"watching CI","prompt":"check CI"}}]}}\n'
+              printf '{"type":"user","uuid":"wakeup-set","tool_use_result":{"clampedDelaySeconds":3600,"wasClamped":false},"message":{"content":[{"type":"tool_result","tool_use_id":"wakeup","content":"Next wakeup scheduled"}]}}\n'
+              ;;
+            *LIMIT_BEHIND_SUBAGENT*)
+              printf '{"type":"assistant","uuid":"launch-child","message":{"id":"launch-child","role":"assistant","content":[{"type":"tool_use","id":"limited-child","name":"Agent","input":{"run_in_background":true}}]}}\n'
+              printf '{"type":"user","uuid":"child-launch-result","tool_use_result":{"status":"async_launched","agentId":"limited-agent"},"message":{"content":[{"type":"tool_result","tool_use_id":"limited-child","content":"Launched"}]}}\n'
+              printf '{"type":"system","subtype":"task_started","task_id":"limited-agent","tool_use_id":"limited-child","task_type":"local_agent"}\n'
+              ;;
+          esac
+          limit="You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)"
+          case "$frame" in
+            # As Codex reports a turn it refused before it began.
+            *USAGE_LIMIT_BEFORE_TURN*) limit='Codex RPC error: usage limit reached' ;;
+          esac
+          printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":true,"result":"%s","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$n" "$limit" "$session"
+          case "$frame" in
+            *LIMIT_BEHIND_SUBAGENT*)
+              attempts=0
+              while [ ! -e "$HOME/../subagent-release" ]; do
+                attempts=$((attempts + 1))
+                [ "$attempts" -lt 1000 ] || exit 1
+                sleep 0.01
+              done
+              printf '{"type":"system","subtype":"task_notification","uuid":"limited-child-done","task_id":"limited-agent","tool_use_id":"limited-child","status":"completed","summary":"Done"}\n'
+              ;;
+          esac
           continue
           ;;
       esac
@@ -7225,8 +7271,13 @@ fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
     let (host, mut request, path) = fixture();
     let root = path.parent().unwrap();
     request.prompt = "USAGE_LIMIT".into();
-    let accepted = submit(&host, &Authority::default(), request).unwrap();
-    settled(&host, accepted.run.id);
+    let accepted = {
+        // The courier decides that the run can't go on elsewhere.
+        let _courier = super::mailbox::Courier::start(&host).unwrap();
+        let accepted = submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Failed);
+        accepted
+    };
     let session = registry(&host)
         .unwrap()
         .lock()

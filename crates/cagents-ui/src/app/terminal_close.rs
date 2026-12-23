@@ -2148,7 +2148,7 @@ impl Cagents {
         if !self.terminal_close_dialog_visible() {
             return None;
         }
-        let mut rows: Vec<Element<'_, Message>> = vec![
+        let rows: Vec<Element<'_, Message>> = vec![
             crate::design::title(intent.title()).into(),
             // Panes can share a title's first words, and a group close asks
             // about each in turn, so this says exactly which one is meant.

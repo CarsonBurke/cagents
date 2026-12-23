@@ -731,7 +731,7 @@ pub(in crate::app) mod tests {
                 .iter()
                 .find(|target| target.row == SelectionRow::Channel(ids[0]))
                 .and_then(|target| target.consent.as_ref())
-                .map(channel_ui::Consent::conversations)
+                .map(|consent| consent.chats() + consent.terminals())
         };
         assert_eq!(counted(&app), Some(0));
 

@@ -775,15 +775,15 @@ async fn resolved_cleanup_keeps_warning_until_a_real_save_qualifies_the_baseline
         submitted
     );
     assert!(!runtime.is_dirty());
+    assert!(
+        runtime
+            .save_error()
+            .unwrap()
+            .contains("might not survive a power cut")
+    );
     let DocumentState::Editable(document) = &runtime.document else {
         panic!("editable");
     };
-    assert!(
-        document
-            .durability_warning()
-            .unwrap()
-            .contains("injected source-parent directory sync failure")
-    );
     let authority = document
         .cleanup_recovery
         .clone()

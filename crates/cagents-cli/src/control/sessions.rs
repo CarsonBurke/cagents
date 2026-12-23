@@ -5,7 +5,8 @@ use cagents::agent_execution::{
     Authority, Operation, Reply,
     directory::{
         Entry, Listed as Selection, Listing as DaemonListing, Member, Members, Owner,
-        PanePlacement, Relation, Scope, SessionAccount, Sessions, Surface, UsageLimit,
+        PanePlacement, PromptCache, Relation, Scope, SessionAccount, Sessions, Surface, TtlBasis,
+        UsageLimit, Warmth,
     },
 };
 use cagents::control::grammar::sessions::*;
@@ -107,8 +108,9 @@ fn whoami_human(
     with_hint(human, &steps, bounds.width)
 }
 
-/// How to read and message the listed `sessions`, where any has a
-/// conversation to read; a plain shell has none.
+/// How to read and message the listed `sessions`, and to look up what agents
+/// ask each other most, where any has a conversation to read; a plain shell
+/// has none.
 fn conversing<'a>(
     program: &str,
     mut sessions: impl Iterator<Item = &'a Member>,
@@ -117,6 +119,10 @@ fn conversing<'a>(
         vec![
             (format!("{program} transcript SESSION"), "reads one"),
             (format!("{program} send SESSION MESSAGE"), "messages one"),
+            (
+                format!("{program} work show 123"),
+                "says who holds pull request 123",
+            ),
         ]
     } else {
         Vec::new()
@@ -833,18 +839,20 @@ pub(super) fn session_json(member: &Member, now: u64) -> Value {
     value
 }
 
-/// A session's prompt cache as `--json` reports it: whether it is `cold` at
-/// `now`, when it likely expires in Unix seconds, the context in tokens a
-/// message would read again were it cold, and whether its lifetime was
-/// `reported` by the provider, `observed`, or `assumed` from the provider's
-/// documentation.
+/// A session's prompt cache at `now` as `--json` reports it.
 pub(super) fn cache_json(member: &Member, now: u64, detail: Detail) -> Value {
-    use cagents::agent_execution::directory::{TtlBasis, Warmth};
-    let Some(cache) = &member.cache else {
-        return Value::Null;
-    };
+    member.cache.as_ref().map_or(Value::Null, |cache| {
+        prompt_cache_json(cache, member.warmth(now), detail)
+    })
+}
+
+/// A prompt cache as `--json` reports it: whether it is `cold`, when it
+/// likely expires in Unix seconds, the context in tokens a message would read
+/// again were it cold, and whether its lifetime was `reported` by the
+/// provider, `observed`, or `assumed` from the provider's documentation.
+pub(super) fn prompt_cache_json(cache: &PromptCache, warmth: Warmth, detail: Detail) -> Value {
     Fields::new(detail)
-        .put("cold", member.warmth(now) == Warmth::Cold)
+        .put("cold", warmth == Warmth::Cold)
         .put("expires_at", fields::seconds(cache.expires_at()))
         .put("context_tokens", cache.context_tokens)
         .put(
@@ -985,13 +993,10 @@ pub(super) fn session_row(
         )
         .put(
             "limit",
-            member.limit.as_ref().map(|limit| {
-                Fields::new(detail)
-                    .put("summary", &limit.summary)
-                    .put("reset", &limit.reset)
-                    .put("resets_at", limit.resets_at)
-                    .into_value()
-            }),
+            member
+                .limit
+                .as_ref()
+                .map(|limit| usage_limit_json(limit, detail)),
         )
         .put("failure", &member.failure)
         .put("active_at", member.active_at.map(fields::seconds))
@@ -1055,41 +1060,44 @@ pub(super) fn accounts_json(members: Vec<&Member>) -> serde_json::Map<String, Va
     accounts
 }
 
-/// A usage limit in a phrase: "Claude weekly limit reached, resets in 9 hr".
-/// A reset the account's usage reading dates is given relative to `now`, in
-/// Unix milliseconds; otherwise as the provider worded it.
-pub(super) fn limit_phrase(limit: &UsageLimit, now: u64) -> String {
-    let mut phrase = limit.summary.clone();
-    match (limit.resets_at.filter(|at| *at >= 0), &limit.reset) {
-        (Some(at), _) => {
-            phrase.push_str(", resets ");
-            phrase.push_str(&super::format::relative_time(
-                (at as u64).saturating_mul(1000),
-                now,
-            ));
-        }
-        (None, Some(reset)) => {
-            phrase.push_str(", resets ");
-            phrase.push_str(reset);
-        }
-        (None, None) => {}
-    }
-    phrase
+/// A usage limit as a compact row: what it is, and when it resets, as the
+/// provider worded it and, where the account's usage reading dates it, in
+/// Unix seconds.
+pub(super) fn usage_limit_json(limit: &UsageLimit, detail: Detail) -> Value {
+    Fields::new(detail)
+        .put("summary", &limit.summary)
+        .put("reset", &limit.reset)
+        .put("resets_at", limit.resets_at)
+        .into_value()
 }
 
-/// A limited row's word on its limit, with when it resets first, so that a
-/// row cut short still says when it can work again: "stopped, resets in 2 hr:
-/// Claude weekly limit reached".
-fn stopped_phrase(limit: &UsageLimit, now: u64) -> String {
-    let reset = match (limit.resets_at.filter(|at| *at >= 0), &limit.reset) {
+/// When a usage limit resets: "resets in 9 hr". A reset the account's usage
+/// reading dates is given relative to `now`, in Unix milliseconds; otherwise
+/// as the provider worded it.
+pub(super) fn reset_phrase(limit: &UsageLimit, now: u64) -> Option<String> {
+    match (limit.resets_at.filter(|at| *at >= 0), &limit.reset) {
         (Some(at), _) => Some(format!(
             "resets {}",
             super::format::relative_time((at as u64).saturating_mul(1000), now)
         )),
         (None, Some(reset)) => Some(format!("resets {reset}")),
         (None, None) => None,
-    };
-    match reset {
+    }
+}
+
+/// A usage limit in a phrase: "Claude weekly limit reached, resets in 9 hr".
+pub(super) fn limit_phrase(limit: &UsageLimit, now: u64) -> String {
+    match reset_phrase(limit, now) {
+        Some(reset) => format!("{}, {reset}", limit.summary),
+        None => limit.summary.clone(),
+    }
+}
+
+/// A limited row's word on its limit, with when it resets first, so that a
+/// row cut short still says when it can work again: "stopped, resets in 2 hr:
+/// Claude weekly limit reached".
+fn stopped_phrase(limit: &UsageLimit, now: u64) -> String {
+    match reset_phrase(limit, now) {
         Some(reset) => format!("stopped, {reset}: {}", limit.summary),
         None => format!("stopped: {}", limit.summary),
     }
