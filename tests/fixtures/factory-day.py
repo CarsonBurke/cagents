@@ -209,7 +209,13 @@ def unanswered(history):
     its message open, and the one it goes on with elsewhere says only to carry on."""
     told = []
     for line in Path(history).read_text().splitlines():
-        message = json.loads(line).get("message") or {}
+        try:
+            record = json.loads(line)
+        except ValueError:  # Cut short as its writer was killed.
+            continue
+        if record.get("isApiErrorMessage"):  # The provider's own words, not a reply.
+            continue
+        message = record.get("message") or {}
         content = message.get("content") or []
         if isinstance(content, str):
             content = [{"type": "text", "text": content}]
@@ -294,7 +300,7 @@ def work(history, turn, step):
 
     # Told what is wrong with it, an agent mends it once.
     mended = f"Mend {thing}"
-    asked_to_mend = re.search(r"conflict|check|asked for changes",
+    asked_to_mend = re.search(r"conflicts? with|\bchecks? .*failed|asked for changes",
                               f"{unanswered(history)}\n{prompt}")
     subjects = git(checkout, "log", "--format=%s", "origin/main..HEAD").splitlines()
     pull_request = next((row for row in seeds(root) if row["headRefName"] == thing), None)
