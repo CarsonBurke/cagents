@@ -293,6 +293,7 @@ pub fn credential_overrides(provider: Provider) -> &'static [&'static str] {
             "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
             "CLAUDE_CODE_OAUTH_SCOPES",
             "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+            "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_MANTLE",
             "CLAUDE_CODE_USE_VERTEX",
@@ -1813,8 +1814,21 @@ mod tests {
         recipe
             .environment
             .insert("CLAUDE_CONFIG_DIR".into(), home.to_string_lossy().into());
-        assert!(launch_credential_overrides(&recipe).contains("ANTHROPIC_API_KEY"));
-        assert!(!launch_credential_overrides(&recipe).contains("CODEX_API_KEY"));
+        let overrides = launch_credential_overrides(&recipe);
+        assert!(overrides.contains("ANTHROPIC_API_KEY"));
+        // Each of Claude's cloud providers outranks the account's login.
+        for provider in [
+            "ANTHROPIC_AWS",
+            "ANTHROPIC_GOOGLE_CLOUD",
+            "BEDROCK",
+            "FOUNDRY",
+            "MANTLE",
+            "VERTEX",
+        ] {
+            let selector = format!("CLAUDE_CODE_USE_{provider}");
+            assert!(overrides.contains(selector.as_str()), "{selector}");
+        }
+        assert!(!overrides.contains("CODEX_API_KEY"));
     }
 
     fn window(key: &str, kind: WindowKind, used: f32, resets_at: Option<i64>) -> UsageWindow {
