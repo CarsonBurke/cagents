@@ -2995,25 +2995,48 @@ impl Cagents {
 
     /// What `id`'s tab marks. A chat that is out of usage says so in the
     /// sidebar and above its composer, so its tab does only where neither is
-    /// in sight: the folded sidebar speaks for whole projects.
+    /// in sight.
     fn tab_attention(&self, id: CardId) -> sidebar::AttentionSummary {
         let attention = self.sidebar_state.card_attention(id);
         if attention.limited == 0 {
             return attention;
         }
-        let row = self.projects_sidebar_mode() == SidebarMode::Expanded
-            && channels_holding(&self.durable.channels, id)
-                .next()
-                .is_some();
-        let line = self.workspace.visibility(id) == Some(VisibilityClass::Visible)
-            && matches!(
-                self.cards.get(&id),
-                Some(CardRuntime::Chat(runtime)) if runtime.limit_line_in_view()
-            );
+        let said = self.limit_line_shown(id) || self.channel_row_marks_limit(id);
         sidebar::AttentionSummary {
-            limited: if row || line { 0 } else { attention.limited },
+            limited: if said { 0 } else { attention.limited },
             ..attention
         }
+    }
+
+    /// Whether the sidebar draws a row of a channel holding `id` with the
+    /// mark for a usage limit. A row marks one thing, so another chat's
+    /// question takes that mark's place, and the folded sidebar and a folded
+    /// project speak for more than the channel.
+    fn channel_row_marks_limit(&self, id: CardId) -> bool {
+        if self.projects_sidebar_mode() != SidebarMode::Expanded {
+            return false;
+        }
+        channels_holding(&self.durable.channels, id).any(|channel| {
+            let marks = self
+                .sidebar_model
+                .projects
+                .iter()
+                .filter(|project| project.id == channel.project_id)
+                .flat_map(|project| &project.channels)
+                .any(|row| {
+                    row.id == channel.id
+                        && row.attention.state() == Some(sidebar::AttentionState::Limited)
+                });
+            // A search lists its matches in folded projects too, and
+            // nothing else. Only then is the whole list worth filtering.
+            marks
+                && if self.sidebar_state.query().trim().is_empty() {
+                    self.sidebar_state.project_expanded(channel.project_id)
+                } else {
+                    self.visible_sidebar_rows()
+                        .contains(&sidebar::SelectionRow::Channel(channel.id))
+                }
+        })
     }
 
     fn column_header(&self, id: CardId, focused: bool, width: f32) -> Element<'_, Message> {

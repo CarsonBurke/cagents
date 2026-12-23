@@ -211,6 +211,74 @@ fn the_bar_leaves_out_an_address_the_composer_shows() {
     assert!(heard.contains(&name), "{heard}");
 }
 
+/// Shows `cards` side by side, each wide enough for its composer to name its
+/// account.
+fn side_by_side(app: &mut Cagents, cards: [CardId; 2]) {
+    let half = crate::workspace::CardWidth::fraction(0.5).unwrap();
+    for card in cards {
+        let _ = app.workspace.set_card_width(card, half).unwrap();
+    }
+    let _ = app.workspace.resize_viewport(2_000.0);
+    for card in cards {
+        assert_eq!(
+            app.workspace.visibility(card),
+            Some(VisibilityClass::Visible)
+        );
+        assert!(app.composer_names_account(card));
+    }
+}
+
+/// With two accounts of one agent in view, its name alone could mean either,
+/// so the bar keeps the address: of the one beside the chat in front, and of
+/// the one in front.
+#[test]
+fn the_bar_keeps_an_address_where_two_accounts_of_an_agent_are_in_view() {
+    for front_is_out in [true, false] {
+        let mut app = app();
+        let card =
+            crate::app::chat_ui::tests::live_chat_for_provider(&mut app, Provider::Claude, None);
+        let (front_used, beside_used) = if front_is_out { (1.0, 0.9) } else { (0.9, 0.1) };
+        let front = account(&mut app, Provider::Claude, 1, front_used);
+        let beside = account(&mut app, Provider::Claude, 2, beside_used);
+        let beside_card = chat_on(&mut app, &beside);
+        live_chat_on(&mut app, card, &front);
+        side_by_side(&mut app, [card, beside_card]);
+        let told = if front_is_out {
+            runtime(&mut app, card).wait_for_usage_for_test(SaidOut::Own);
+            assert_eq!(named(&app), (None, vec![beside.clone()]));
+            beside
+        } else {
+            assert_eq!(named(&app), (Some(front.clone()), Vec::new()));
+            front
+        };
+        let name = app
+            .account_ui
+            .display_name(app.account_ui.account(&told).unwrap());
+        let heard = spoken(&app, 1_500.0).unwrap();
+        assert!(heard.contains(&name), "{heard}");
+    }
+}
+
+/// A split pane's composer may have no room for the account's name, so the
+/// bar keeps the address there.
+#[test]
+fn the_bar_keeps_an_address_a_narrow_composer_may_leave_out() {
+    let mut app = app();
+    let card = crate::app::chat_ui::tests::live_chat_for_provider(&mut app, Provider::Claude, None);
+    let id = account(&mut app, Provider::Claude, 1, 0.9);
+    live_chat_on(&mut app, card, &id);
+    let full = crate::workspace::CardWidth::fraction(1.0).unwrap();
+    let _ = app.workspace.set_card_width(card, full).unwrap();
+    let name = app
+        .account_ui
+        .display_name(app.account_ui.account(&id).unwrap());
+    for (width, kept) in [(500.0, true), (900.0, false)] {
+        let _ = app.workspace.resize_viewport(width);
+        let heard = spoken(&app, 1_500.0).unwrap();
+        assert_eq!(heard.contains(&name), kept, "at {width}: {heard}");
+    }
+}
+
 /// The bar shows the limit that will stop the agent first, with that same
 /// limit's reset, never the percentage of one with the reset of the other.
 #[test]

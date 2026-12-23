@@ -3475,7 +3475,19 @@ impl Cagents {
         Some(accounts)
     }
 
-    /// Whether the composer of the chat in `card` names its account.
+    /// Whether the line that tells of a usage limit is in sight above the
+    /// composer of the chat in `card`.
+    pub(in crate::app) fn limit_line_shown(&self, card: CardId) -> bool {
+        self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+            && matches!(
+                self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime)) if runtime.limit_line_in_view()
+            )
+    }
+
+    /// Whether the composer of the chat in `card` is sure to name its
+    /// account. A split pane's draws the name only in the room its other
+    /// controls leave (see [`ACCOUNT_NAME_LEAST`]), so it doesn't count.
     pub(in crate::app) fn composer_names_account(&self, card: CardId) -> bool {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return false;
@@ -3483,7 +3495,7 @@ impl Cagents {
         self.settings.composer_status_bar.account
             && !runtime.awaiting_admission()
             && !runtime.closed_elsewhere
-            && FooterFit::for_width(self.chat_width(card)) != FooterFit::Tight
+            && FooterFit::for_width(self.chat_width(card)) == FooterFit::Wide
             && self.composer_accounts(runtime).is_some()
     }
 

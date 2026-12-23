@@ -334,13 +334,25 @@ impl Cagents {
             .collect()
     }
 
-    /// Whether the composer of a chat in view names `account`.
-    fn named_in_view(&self, account: &AccountState) -> bool {
-        self.panes_in_view().any(|card| {
-            self.agent_account(card)
-                .is_some_and(|shown| shown.id == account.id)
-                && self.composer_names_account(card)
-        })
+    /// Whether the composer of a chat in view names `account`, and no chat
+    /// in view speaks of another account of the same agent, which the
+    /// agent's name alone could then mean as well.
+    fn only_one_named_in_view(&self, account: &AccountState) -> bool {
+        let mut named = false;
+        for card in self.panes_in_view() {
+            let Some(shown) = self.agent_account(card) else {
+                continue;
+            };
+            let names = self.composer_names_account(card);
+            if shown.id == account.id {
+                named |= names;
+            } else if shown.account.provider == account.account.provider
+                && (names || self.limit_line_shown(card))
+            {
+                return false;
+            }
+        }
+        named
     }
 
     /// The accounts in use that can't, or soon can't, take work, the most
@@ -497,13 +509,10 @@ impl Cagents {
             .chain(low.first().map(|account| (*account, false)))
         {
             let mut segment = self.segment(account, chosen, now);
-            // The composer above says which account it is, so the agent's
-            // name does here, unless that names another one in the bar.
-            if segments
-                .iter()
-                .all(|other| other.provider != segment.provider)
-                && self.named_in_view(account)
-            {
+            // The composer above says which account the agent in front runs
+            // on, so the agent's name does here. Any other account's address
+            // is what tells it from that one.
+            if chosen && self.only_one_named_in_view(account) {
                 segment.agent = None;
                 account.name().clone_into(&mut segment.name);
             }

@@ -1637,8 +1637,8 @@ running low first; pressing one shows each of its limits and offers **Use for
 new chats**. The bar itself names an account you are using only while it is
 running low, out of usage or signed out, with what is left of the limit that
 will stop it first and when that resets. It leaves out an account that a chat in
-view already says is out of usage, and the address where the composer above
-shows it. To keep the figures of the agent in front in the bar, tick the limits
+view already says is out of usage, and the address of the account in front where
+the composer above shows it and no other account of that agent is in view. To keep the figures of the agent in front in the bar, tick the limits
 you want in the account's details.
 
 Account usage keeps itself current, so the Accounts pane and the status bar's
