@@ -125,6 +125,8 @@ pub struct Article {
     /// Has the pictures of its texts shown, where the repository has them.
     read_picture: Option<ReadPicture>,
     pictures: Pictures,
+    /// Whether a picture the repository should have wasn't found.
+    lacks_pictures: bool,
     /// Whether sections start open. One that holds a picture always does.
     open: bool,
     /// Whether each section opened or folded by hand is open, by where it is.
@@ -169,6 +171,7 @@ impl Article {
             fences: Fences::default(),
             read_picture: None,
             pictures: Pictures::new(),
+            lacks_pictures: false,
             open,
             turned: HashMap::new(),
         }
@@ -225,7 +228,7 @@ impl Article {
                         .filter_map(|address| {
                             Some((address.clone(), chat_pictures::committed(address)?))
                         })
-                        .take(MOST_PICTURES)
+                        .take(MOST_PICTURES.saturating_sub(pictures.len()))
                         .collect(),
                     None => Vec::new(),
                 };
@@ -254,6 +257,14 @@ impl Article {
             .abortable();
         self.reading = Some((number, handle.abort_on_drop()));
         task
+    }
+
+    /// Has the next [`Self::show`] read even the same text again, if it lacks
+    /// a picture that may be found by now.
+    pub fn look_again(&mut self) {
+        if self.lacks_pictures && self.reading.is_none() {
+            self.source = None;
+        }
     }
 
     /// Carries out `action`, and returns the link it opens, if it does.
@@ -314,6 +325,11 @@ impl Article {
             .enumerate()
             .filter_map(|(index, section)| Some((index, *turned.get(section.label.as_str())?)))
             .collect();
+        self.lacks_pictures = self.read_picture.is_some()
+            && pictures.len() < MOST_PICTURES
+            && document.pictures.iter().any(|address| {
+                !pictures.contains_key(address) && chat_pictures::committed(address).is_some()
+            });
         self.pictures = pictures;
         self.items = document.items.into();
         self.outline = document.outline;
@@ -634,6 +650,45 @@ Ran it. Twice.
         assert_eq!(open_sections(&article), ["Screenshots"]);
         article.clear();
         assert!(article.pictures.is_empty() && article.read_picture.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_picture_that_was_missing_is_looked_for_again_when_asked() {
+        use iced::futures::StreamExt;
+
+        async fn show(article: &mut Article) -> usize {
+            let task = article.show(SHOTS, Some(&repository()), Path::new("/checkout"));
+            let Some(mut actions) = iced::runtime::task::into_stream(task) else {
+                return 0;
+            };
+            let mut read = 0;
+            while let Some(action) = actions.next().await {
+                if let iced::runtime::Action::Output(action) = action {
+                    assert_eq!(article.update(action), None);
+                    read += 1;
+                }
+            }
+            read
+        }
+
+        let fetched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let there = fetched.clone();
+        let mut article = Article::new(SyntaxTheme::default(), false);
+        article.set_pictures(Arc::new(move |_, _| {
+            there
+                .load(Ordering::Relaxed)
+                .then(|| Handle::from_rgba(1, 1, vec![0; 4]))
+        }));
+        assert_eq!(show(&mut article).await, 2);
+        assert!(article.pictures.is_empty());
+        assert_eq!(show(&mut article).await, 0, "the text is the same");
+
+        fetched.store(true, Ordering::Relaxed);
+        article.look_again();
+        assert_eq!(show(&mut article).await, 2);
+        assert_eq!(article.pictures.len(), 2);
+        article.look_again();
+        assert_eq!(show(&mut article).await, 0, "none is missing");
     }
 
     #[test]

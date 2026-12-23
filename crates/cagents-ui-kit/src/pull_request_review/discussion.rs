@@ -115,6 +115,9 @@ pub struct Authority {
 pub enum Outcome {
     Applied,
     Refused(String),
+    /// GitHub was never asked, because the draft couldn't first be saved as
+    /// being sent: another window may have sent it.
+    Unsent(String),
     /// A write may have crossed the process boundary. Never automatically
     /// resend it; the UI must reconcile the pending review first.
     Unknown(String),

@@ -83,6 +83,14 @@ impl State {
             .map(Action::Description)
     }
 
+    /// Has the description's missing pictures looked for once more: the
+    /// commit they are in may have been fetched since.
+    pub(super) fn look_for_pictures_again(&mut self) {
+        if let Some(description) = &mut self.description {
+            description.article.look_again();
+        }
+    }
+
     /// Has the open pull request described as `text`, read at once, for tests
     /// that look at the result.
     #[cfg(any(test, feature = "test-support"))]

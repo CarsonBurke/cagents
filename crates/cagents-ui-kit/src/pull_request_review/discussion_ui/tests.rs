@@ -137,7 +137,7 @@ fn offline_cached_review_keeps_a_restored_draft_without_writing_it() {
         );
         assert_eq!(composer.destination, Destination::Line(anchor()));
         assert!(!state.discussion.busy, "no review write may start");
-        assert!(!state.discussion.saving_composer);
+        assert_eq!(state.discussion.sent, None);
         assert_eq!(state.cache_dirty, dirty, "no draft rewrite is scheduled");
     }
 
@@ -150,7 +150,7 @@ fn offline_cached_review_keeps_a_restored_draft_without_writing_it() {
     let action = state.review_action(Action::SaveNow);
     drop(state.update(action));
     assert!(state.discussion.busy, "the restored draft is posted");
-    assert!(state.discussion.saving_composer);
+    assert_eq!(state.discussion.sent, Some(cache::Sent::Composer));
 }
 
 #[test]
@@ -205,7 +205,7 @@ mod reanchor_receipt_tests {
 
     const BODY: &str = "Keep this saved line draft";
 
-    async fn outputs(task: ActionTask) -> Vec<ReviewAction> {
+    pub(super) async fn outputs(task: ActionTask) -> Vec<ReviewAction> {
         let Some(mut stream) = iced::runtime::task::into_stream(task) else {
             return Vec::new();
         };
@@ -1718,7 +1718,51 @@ fn a_comment_that_was_not_posted_stays_in_the_box() {
     drop(state.update_discussion(Action::PostComment));
     assert!(!state.discussion.busy, "it may have been posted");
     drop(state.update_discussion(Action::AcknowledgeUnknown));
-    assert_eq!(state.discussion.comment.text(), "Reads well.");
+    assert_eq!(state.discussion.comment.text(), "");
+}
+
+/// Only the draft that may be on GitHub goes once the reader has looked
+/// there, also after a restart.
+#[test]
+fn checking_github_clears_only_the_draft_that_was_sent() {
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(anchor())));
+    state.discussion.composer.as_mut().unwrap().content =
+        text_editor::Content::with_text("Why here?");
+    write_comment(&mut state, "Reads well.");
+    drop(state.update_discussion(Action::PostComment));
+    drop(state.update_discussion(Action::Finished {
+        generation: state.generation,
+        outcome: Outcome::Unknown("reply lost".into()),
+    }));
+    let drafts =
+        serde_json::from_str(&serde_json::to_string(&state.local_drafts()).unwrap()).unwrap();
+    let mut restored = ready();
+    restored.restore_drafts(drafts, None);
+    assert!(!restored.can_mutate_discussion());
+    let notice = || restored.discussion_notice(false).expect("a lost answer");
+    let texts = crate::pull_request_review::tests::element_texts(notice());
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.starts_with("Your comment may have been posted.")),
+        "{texts:?}"
+    );
+    let pressed = crate::pull_request_review::tests::press_named(notice, "Open on GitHub");
+    let url = target(1).pull_request.url.to_string();
+    assert!(
+        matches!(
+            pressed.as_deref(),
+            Some([super::super::Action::Discussion(Action::Fenced { action, .. })])
+                if matches!(&**action, Action::OpenLink(opened) if *opened == url)
+        ),
+        "{pressed:?}"
+    );
+
+    drop(restored.update_discussion(Action::AcknowledgeUnknown));
+    assert_eq!(restored.discussion.comment.text(), "");
+    let composer = restored.discussion.composer.as_ref().unwrap();
+    assert_eq!(composer.content.text(), "Why here?");
 }
 
 /// A checkout known to be the pull request's repository, and read no further.
@@ -1861,4 +1905,81 @@ fn a_comment_being_written_is_kept_with_the_review() {
 
     let parked = std::mem::take(&mut state.discussion).into_draft_state();
     assert_eq!(parked.comment.text(), "Reads well.");
+}
+
+/// Two windows show the same written comment. One sends it, and the other
+/// can't send it too, whether or not GitHub has answered the first. Nor can
+/// whoever reads it back should the first die before the answer.
+#[tokio::test]
+async fn a_comment_shown_in_two_windows_goes_out_once() {
+    use reanchor_receipt_tests::outputs;
+
+    async fn keep(state: &mut State) {
+        let task = state.persist_cache();
+        for saved in outputs(task).await {
+            drop(state.update_inner(saved));
+        }
+        assert!(!state.drafts_need_save());
+    }
+    async fn post(state: &mut State) -> Action {
+        let task = state.update_discussion(Action::PostComment);
+        let answer = outputs(task).await.pop();
+        let Some(super::super::Action::Discussion(finished)) = answer else {
+            panic!("an answer: {answer:?}");
+        };
+        finished
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> = Arc::new(cache::JsonStore::new(
+        directory.path().join("review-cache.json"),
+    ));
+    let (mut first, api) = commented("Reads well.");
+    first.git = Arc::new(RemoteOnly);
+    first.cache = Some(store.clone());
+    keep(&mut first).await;
+    let key = first.snapshot().unwrap().key;
+    let saved = || store.load(&key).unwrap().unwrap();
+    let restored = || {
+        let mut state = ready_unselected();
+        state.api = api.clone();
+        state.git = Arc::new(RemoteOnly);
+        state.cache = Some(store.clone());
+        let saved = saved();
+        state.restore_drafts(saved.drafts, saved.drafts_version);
+        assert_eq!(state.discussion.comment.text(), "Reads well.");
+        state
+    };
+    let mut second = restored();
+
+    let posted = post(&mut first).await;
+    assert_eq!(api.comments.lock().unwrap().len(), 1);
+    let sent = saved().drafts.unwrap();
+    assert!(sent.unknown.is_some());
+    assert_eq!(sent.sent, Some(cache::Sent::Comment));
+    let after_a_crash = restored();
+    assert!(after_a_crash.discussion.unknown.is_some());
+    assert!(!after_a_crash.can_mutate_discussion());
+
+    let refused = post(&mut second).await;
+    drop(second.update_discussion(refused));
+    assert!(second.discussion.comment_error.is_some());
+    assert_eq!(second.discussion.comment.text(), "Reads well.");
+
+    drop(first.update_discussion(posted));
+    keep(&mut first).await;
+    assert!(saved().drafts.is_none());
+    second.load = LoadState::Ready;
+    let refused = post(&mut second).await;
+    drop(second.update_discussion(refused));
+    assert_eq!(second.discussion.comment.text(), "Reads well.");
+    assert_eq!(api.comments.lock().unwrap().len(), 1);
+
+    // The first can go on to another.
+    first.load = LoadState::Ready;
+    write_comment(&mut first, "One more thing.");
+    let posted = post(&mut first).await;
+    drop(first.update_discussion(posted));
+    assert_eq!(first.discussion.comment.text(), "");
+    assert_eq!(api.comments.lock().unwrap().len(), 2);
 }

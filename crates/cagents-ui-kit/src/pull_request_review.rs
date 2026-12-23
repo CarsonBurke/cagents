@@ -1002,35 +1002,24 @@ impl State {
         self.land();
     }
 
-    fn persist_cache(&mut self) -> ActionTask {
-        if !std::mem::take(&mut self.cache_dirty) {
-            return ActionTask::none();
-        }
-        let (Some(cache), Some(target), Some(range)) =
-            (self.cache.clone(), &self.target, &self.range)
-        else {
-            return ActionTask::none();
+    /// What the cache is to hold of this review, once it is known whose it
+    /// is. Its drafts are what is written here, not yet marked as changed.
+    fn snapshot(&self) -> Option<cache::Snapshot> {
+        let (Some(target), Some(range)) = (&self.target, &self.range) else {
+            return None;
         };
-        let Ok(key) = PullRequestKey::new(target.repository.clone(), target.pull_request.number)
-        else {
-            return ActionTask::none();
-        };
+        let key =
+            PullRequestKey::new(target.repository.clone(), target.pull_request.number).ok()?;
         let mut pull_request = (*target.pull_request).clone();
         pull_request.head_ref_oid = range.head.as_str().to_owned();
         pull_request.base_ref_oid = Some(range.base_tip.as_str().to_owned());
         let viewer = if let Some(context) = &self.context {
             pull_request.id = Some(context.pull_request_id.clone());
             context.viewer.clone()
-        } else if let Some(viewer) = &self.cached_viewer {
-            viewer.clone()
         } else {
-            return ActionTask::none();
+            self.cached_viewer.clone()?
         };
-        let write_order = cache::WriteOrder::capture();
-        let draft_version = self
-            .drafts_need_save()
-            .then(|| uuid::Uuid::new_v4().to_string());
-        let snapshot = cache::Snapshot {
+        Some(cache::Snapshot {
             key,
             viewer,
             pull_request,
@@ -1052,9 +1041,9 @@ impl State {
                 .collect(),
             selected: self.selected.clone(),
             drafts: self.local_drafts(),
-            drafts_changed: self.drafts_need_save(),
+            drafts_changed: false,
             drafts_owner: Some(self.cache_owner.clone()),
-            drafts_version: draft_version.clone(),
+            drafts_version: None,
             drafts_basis: self.draft_cache_basis(),
             saved_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1062,10 +1051,33 @@ impl State {
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX),
-        };
+        })
+    }
+
+    /// Orders a cache write after those before it, whose answers no longer
+    /// say what is saved.
+    fn next_cache_order(&mut self) -> u64 {
         static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let order = ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.cache_order = order;
+        self.cache_order = ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.cache_order
+    }
+
+    fn persist_cache(&mut self) -> ActionTask {
+        // A draft saved as being sent stays so until GitHub answers, and a
+        // save that overtook that one would have it refused.
+        if self.discussion.has_receipt() || !std::mem::take(&mut self.cache_dirty) {
+            return ActionTask::none();
+        }
+        let (Some(cache), Some(mut snapshot)) = (self.cache.clone(), self.snapshot()) else {
+            return ActionTask::none();
+        };
+        let write_order = cache::WriteOrder::capture();
+        let draft_version = self
+            .drafts_need_save()
+            .then(|| uuid::Uuid::new_v4().to_string());
+        snapshot.drafts_changed = draft_version.is_some();
+        snapshot.drafts_version = draft_version.clone();
+        let order = self.next_cache_order();
         let generation = self.generation;
         ActionTask::perform(
             async move {
@@ -1843,6 +1855,7 @@ impl State {
                         self.force_conversation = false;
                         self.loaded_snapshot = Some(loaded.clone());
                         self.adopt(&loaded);
+                        self.look_for_pictures_again();
                         if unchanged_conversation {
                             return ActionTask::none();
                         }
@@ -3218,7 +3231,7 @@ impl State {
                         if refused.is_none()
                             && let Err(failure) = discussion::verify_authority(api.as_ref(), git.as_ref(), &authority, &cancellation) {
                                 refused = Some(match failure {
-                                    discussion::Outcome::Refused(message) | discussion::Outcome::Unknown(message) => message,
+                                    discussion::Outcome::Refused(message) | discussion::Outcome::Unsent(message) | discussion::Outcome::Unknown(message) => message,
                                     discussion::Outcome::Applied => unreachable!(),
                                 });
                             }

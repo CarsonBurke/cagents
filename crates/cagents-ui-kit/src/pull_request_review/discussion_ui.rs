@@ -229,9 +229,11 @@ pub(super) struct DiscussionState {
     )>,
     busy: bool,
     submitting: bool,
-    /// The write in flight, or the last one, is the comment box's.
-    commenting: bool,
-    saving_composer: bool,
+    /// The draft the write in flight, or the last one, carries.
+    sent: Option<cache::Sent>,
+    /// The version of the drafts that is saved as being sent while the write
+    /// is in flight.
+    receipt: Option<String>,
     discarding: bool,
     /// The open discard confirmation was reached from the composer.
     discard_from_composer: bool,
@@ -266,8 +268,8 @@ impl Default for DiscussionState {
             confirmation: None,
             busy: false,
             submitting: false,
-            commenting: false,
-            saving_composer: false,
+            sent: None,
+            receipt: None,
             discarding: false,
             discard_from_composer: false,
             write: Write::default(),
@@ -313,6 +315,11 @@ impl DiscussionState {
         self.conversation.is_some()
     }
 
+    /// Whether a draft is saved as being sent, or is about to be.
+    pub(super) fn has_receipt(&self) -> bool {
+        self.receipt.is_some()
+    }
+
     pub(super) fn has_local_work(&self) -> bool {
         self.composer.is_some()
             || !self.summary.text().is_empty()
@@ -355,6 +362,7 @@ impl State {
                 summary: self.discussion.summary.text(),
                 event: self.discussion.event,
                 unknown: self.discussion.unknown.clone(),
+                sent: self.discussion.unknown.as_ref().and(self.discussion.sent),
                 comment: self.discussion.comment.text(),
             }
         })
@@ -375,6 +383,7 @@ impl State {
         self.discussion.comment = text_editor::Content::with_text(&drafts.comment);
         self.discussion.event = drafts.event;
         self.discussion.unknown = drafts.unknown;
+        self.discussion.sent = drafts.sent;
         self.discussion.composer = drafts.composer.map(|draft| Composer {
             authority: Authority {
                 target,
@@ -542,6 +551,21 @@ impl State {
         !self.discussion.busy && self.discussion.unknown.is_none()
     }
 
+    /// What to save before a draft goes to GitHub, and where: the drafts as
+    /// they are, with the one being sent waiting for an answer. Whoever reads
+    /// it before GitHub's answer replaces it, in another window or after this
+    /// one died, can't send the draft again unwarned.
+    fn receipt(&self) -> Option<(Arc<dyn cache::Store>, cache::Snapshot)> {
+        let cache = self.cache.clone()?;
+        let mut snapshot = self.snapshot()?;
+        let drafts = snapshot.drafts.as_mut()?;
+        drafts.unknown = Some("GitHub hadn't answered yet.".into());
+        drafts.sent = self.discussion.sent;
+        snapshot.drafts_changed = true;
+        snapshot.drafts_version = Some(uuid::Uuid::new_v4().to_string());
+        Some((cache, snapshot))
+    }
+
     fn send_discussion(&mut self, authority: Authority, mutation: Mutation) -> ActionTask {
         if !self.can_mutate_discussion() {
             return ActionTask::none();
@@ -549,14 +573,23 @@ impl State {
         self.force_conversation = true;
         self.discussion.busy = true;
         self.discussion.submitting = matches!(mutation, Mutation::Submit { .. });
-        self.discussion.commenting = matches!(mutation, Mutation::OnPullRequest { .. });
-        self.discussion.saving_composer = matches!(
-            mutation,
+        self.discussion.sent = match &mutation {
+            Mutation::OnPullRequest { .. } => Some(cache::Sent::Comment),
             Mutation::Comment { .. }
-                | Mutation::FileComment { .. }
-                | Mutation::Reply { .. }
-                | Mutation::Edit { .. }
-        );
+            | Mutation::FileComment { .. }
+            | Mutation::Reply { .. }
+            | Mutation::Edit { .. } => Some(cache::Sent::Composer),
+            // An approval needs no summary.
+            Mutation::Submit { request, .. } => {
+                (!request.body.trim().is_empty()).then_some(cache::Sent::Summary)
+            }
+            Mutation::Delete { .. } | Mutation::Discard { .. } | Mutation::Resolve { .. } => None,
+        };
+        let receipt = self.discussion.sent.and_then(|_| self.receipt());
+        if let Some((_, snapshot)) = &receipt {
+            self.discussion.receipt = snapshot.drafts_version.clone();
+            self.next_cache_order();
+        }
         self.discussion.discarding = matches!(mutation, Mutation::Discard { .. });
         self.discussion.write = Write::from(&mutation);
         // A load started before this write must not install an older pending count.
@@ -572,6 +605,14 @@ impl State {
         ActionTask::perform(
             async move {
                 let outcome = tokio::task::spawn_blocking(move || {
+                    // Ordered here, not when it was pressed: this window
+                    // saves nothing else meanwhile.
+                    if let Some((cache, snapshot)) = receipt
+                        && let Err(error) = cache::WriteOrder::capture()
+                            .and_then(|order| cache.save(&snapshot, &order))
+                    {
+                        return Outcome::Unsent(error);
+                    }
                     discussion::execute(
                         api.as_ref(),
                         git.as_ref(),
@@ -692,9 +733,14 @@ impl State {
                 }
                 self.discussion.busy = false;
                 self.discussion.confirmation = None;
+                if let Some(saved) = self.discussion.receipt.take()
+                    && !matches!(outcome, Outcome::Unsent(_))
+                {
+                    self.discussion.cache_version = Some(saved);
+                }
                 match outcome {
                     Outcome::Applied => {
-                        if self.discussion.saving_composer {
+                        if self.discussion.sent == Some(cache::Sent::Composer) {
                             self.discussion.composer = None;
                         }
                         // Discarding is a detour, wherever it started; the
@@ -702,7 +748,7 @@ impl State {
                         if self.discussion.discarding {
                             self.discussion.review_open = false;
                         }
-                        if self.discussion.commenting {
+                        if self.discussion.sent == Some(cache::Sent::Comment) {
                             self.discussion.comment = text_editor::Content::new();
                         }
                         self.notice = Some(if self.discussion.submitting {
@@ -720,12 +766,17 @@ impl State {
                         self.discussion.submit_error =
                             Some(format!("GitHub didn’t accept the review. {message}"))
                     }
+                    Outcome::Unsent(message) if self.discussion.submitting => {
+                        self.discussion.submit_error = Some(format!("Not sent. {message}"))
+                    }
                     // Beside what was written, which is still there.
-                    Outcome::Refused(message) if self.discussion.commenting => {
+                    Outcome::Refused(message) | Outcome::Unsent(message)
+                        if self.discussion.sent == Some(cache::Sent::Comment) =>
+                    {
                         self.discussion.comment_error = Some(format!("Not posted. {message}"))
                     }
                     // Out from under the popover, where its notice shows.
-                    Outcome::Refused(message) => {
+                    Outcome::Refused(message) | Outcome::Unsent(message) => {
                         if self.discussion.discarding {
                             self.discussion.review_open = false;
                         }
@@ -752,9 +803,16 @@ impl State {
             }
             Action::AcknowledgeUnknown if !self.discussion.busy => {
                 self.discussion.unknown = None;
-                // Only the write that was lost can have posted its draft.
-                if !self.discussion.commenting {
-                    self.discussion.composer = None;
+                // Only the draft that was sent can be on GitHub.
+                match self.discussion.sent.take() {
+                    Some(cache::Sent::Composer) => self.discussion.composer = None,
+                    Some(cache::Sent::Summary) => {
+                        self.discussion.summary = text_editor::Content::new();
+                    }
+                    Some(cache::Sent::Comment) => {
+                        self.discussion.comment = text_editor::Content::new();
+                    }
+                    None => {}
                 }
                 self.discussion.confirmation = None;
                 return self.refresh();
@@ -1199,7 +1257,11 @@ impl State {
                         authority.context.pending.as_ref(),
                     ) {
                         Ok(comments) => comments,
-                        Err(Outcome::Refused(message) | Outcome::Unknown(message)) => {
+                        Err(
+                            Outcome::Refused(message)
+                            | Outcome::Unsent(message)
+                            | Outcome::Unknown(message),
+                        ) => {
                             self.notice = Some(message);
                             return self.reload_keeping_notice();
                         }
@@ -1256,7 +1318,7 @@ impl State {
         let post = crate::ui_controls::button::secondary("Comment on GitHub")
             .instead(
                 "Posting…",
-                self.discussion.busy && self.discussion.commenting,
+                self.discussion.busy && self.discussion.sent == Some(cache::Sent::Comment),
             )
             .on_press_maybe(
                 (written && self.can_mutate_discussion()).then_some(Action::PostComment),
@@ -1476,7 +1538,7 @@ impl State {
                     rows.push(design::caption("GitHub allows comments on your own pull request, but not approval or requests for changes.").into());
                 }
                 let mut editor = text_editor::TextEditor::new(&self.discussion.summary)
-                    .placeholder("Leave a comment on the pull request (optional)")
+                    .placeholder("Write a review summary (optional)")
                     .padding(space::M)
                     .height(96);
                 if !self.discussion.busy {
@@ -1726,18 +1788,40 @@ impl State {
     /// pane's notices rather than inside a surface that may be closed.
     pub(super) fn discussion_notice(&self, modal_open: bool) -> Option<Element<'_, super::Action>> {
         let message = self.discussion.unknown.as_ref()?;
+        let what = match self.discussion.sent {
+            Some(cache::Sent::Comment) => {
+                "Your comment may have been posted. Check GitHub, then continue, which clears it here."
+            }
+            Some(cache::Sent::Composer) => {
+                "Your review comment may be on GitHub. Check there, then continue, which clears it here."
+            }
+            Some(cache::Sent::Summary) => {
+                "Your review may have been submitted. Check GitHub, then continue, which clears its summary here."
+            }
+            None => "Your last review change may have reached GitHub. Check there, then continue.",
+        };
+        let on_github = self.target.as_ref().map(|target| {
+            crate::ui_controls::button::quiet("Open on GitHub").on_press_maybe(
+                (!modal_open)
+                    .then(|| Action::OpenLink(target.pull_request.url.as_str().to_owned())),
+            )
+        });
         let element: Element<'_, Action> = widget::column::with_children(vec![
-            design::caption(format!(
-                "GitHub may have received the last review change. Check the discussion before continuing. {message}"
-            ))
-            .class(cosmic::theme::Text::Custom(design::warning_text))
-            .wrapping(iced::widget::text::Wrapping::Word)
-            .width(Length::Fill)
-            .into(),
-            crate::ui_controls::button::quiet(CHECKED_GITHUB)
-                .on_press_maybe(
-                    (!modal_open && !self.discussion.busy).then_some(Action::AcknowledgeUnknown),
+            design::caption(format!("{what} {message}"))
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .width(Length::Fill)
+                .into(),
+            widget::row::with_capacity(2)
+                .push_maybe(on_github)
+                .push(
+                    crate::ui_controls::button::quiet(CHECKED_GITHUB).on_press_maybe(
+                        (!modal_open && !self.discussion.busy)
+                            .then_some(Action::AcknowledgeUnknown),
+                    ),
                 )
+                .spacing(space::S)
+                .wrap()
                 .into(),
         ])
         .spacing(space::XS)
