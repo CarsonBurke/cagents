@@ -11,7 +11,7 @@ use crate::model::TerminalId;
 use crate::persistence::{Taken, UpdateResumeStore};
 use crate::update::UpdateJob;
 use crate::update::in_flight::{InFlight, Outcome, ResumePoint, TaskKind};
-use crate::{device::DeviceKey, terminal_ipc::named::LimitWaitChange};
+use crate::{device::DeviceKey, terminal_ipc::named::{LimitWaitChange, LimitWaitState}};
 
 pub(super) mod out_of_usage;
 
