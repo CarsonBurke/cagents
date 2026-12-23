@@ -2258,6 +2258,34 @@ fn a_pull_request_opened_by_number_has_the_pane_while_it_is_looked_up() {
     assert!(!state.is_open());
 }
 
+/// A pull request that couldn't be read has nothing to review or count. One
+/// that was read keeps both while a later read fails.
+#[test]
+fn a_pull_request_that_was_not_read_offers_no_review() {
+    let (mut state, _) = state();
+    drop(state.update(Action::Open(target(35))));
+    let offers_review = |state: &State| {
+        element_texts(state.summary(false))
+            .iter()
+            .any(|text| text == "Review")
+    };
+    state.load =
+        LoadState::Failed("This pull request no longer exists, or you can’t see it.".into());
+    assert!(!offers_review(&state));
+    let texts = element_texts(state.summary(false));
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text == "No files" || text.contains("viewed")),
+        "{texts:?}"
+    );
+
+    state.adopt(&loaded(vec![], vec![]));
+    state.load = LoadState::Ready;
+    state.read_error = Some("GitHub can’t be reached. Check your connection.".into());
+    assert!(offers_review(&state));
+}
+
 /// A list's copy of a pull request says less than the review's own, once it
 /// has loaded. Pressing its row again still keeps the reader's place, and
 /// reads it anew only when it couldn't be read.

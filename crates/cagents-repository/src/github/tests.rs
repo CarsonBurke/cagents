@@ -1475,3 +1475,44 @@ fn viewed_and_resolved_toggles_name_the_matching_mutation() {
     assert!(mutation(3).contains("unresolveReviewThread"));
     assert!(argument_strings(&commands[0]).contains(&"path=src/lib.rs".to_owned()));
 }
+
+/// Whoever reads why GitHub didn't answer didn't run `gh`, so its words show
+/// only where they say what no sentence here does.
+#[test]
+fn a_failure_is_explained_without_the_words_of_the_command() {
+    let explained = |code, stderr: &str| {
+        let mut output = failed(code, b"").unwrap();
+        output.stderr = stderr.as_bytes().to_vec();
+        GitHubError::from(output.require_success(Path::new("gh")).unwrap_err()).explained()
+    };
+    for (stderr, meaning) in [
+        (
+            "gh: Could not resolve to a PullRequest with the number of 143.",
+            "This pull request no longer exists, or you can’t see it.",
+        ),
+        (
+            "gh: Could not resolve to a Repository with the name 'owner/repo'.",
+            "This repository is no longer on GitHub, or you can’t see it.",
+        ),
+        (
+            "gh: Not Found (HTTP 404)",
+            "It’s no longer on GitHub, or you can’t see it.",
+        ),
+        (
+            "error connecting to api.github.com",
+            "GitHub can’t be reached. Check your connection.",
+        ),
+        ("gh: HTTP 502", "GitHub is having trouble right now."),
+        ("gh: Bad credentials (HTTP 401)", SIGNED_OUT),
+        (
+            "gh: Can not approve your own pull request",
+            "Can not approve your own pull request",
+        ),
+    ] {
+        assert_eq!(explained(1, stderr), meaning, "{stderr}");
+    }
+    assert_eq!(
+        explained(4, "To get started, run: gh auth login"),
+        SIGNED_OUT
+    );
+}

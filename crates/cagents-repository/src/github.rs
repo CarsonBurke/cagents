@@ -1443,6 +1443,23 @@ impl GitHubError {
         }
     }
 
+    /// What this failure means for the person who asked GitHub for something,
+    /// as one sentence or two. The words `gh` wrote are for whoever ran it, so
+    /// they appear only where they say what no sentence here does.
+    pub fn explained(&self) -> String {
+        if let Some(limit) = self.rate_limit() {
+            return limit.to_string();
+        }
+        match self {
+            Self::Process(failure) => explain_failure(failure),
+            Self::AuthenticationRequired { .. } | Self::NoActiveAccount(_) => SIGNED_OUT.into(),
+            Self::InvalidJson { .. } | Self::InvalidResponse { .. } => {
+                format!("GitHub’s answer couldn’t be read ({self}).")
+            }
+            told => told.to_string(),
+        }
+    }
+
     pub fn rate_limit(&self) -> Option<polling::RateLimit> {
         match self {
             Self::RateLimited { limit } => Some(limit.clone()),
@@ -1468,6 +1485,55 @@ impl GitHubError {
             _ => polling::classify(&self.to_string(), polling::now()),
         }
     }
+}
+
+/// What someone whose GitHub sign-in is missing or has expired reads.
+const SIGNED_OUT: &str = "You’re signed out of GitHub. Run gh auth login in a terminal.";
+
+/// What a `gh` that failed means for the person, as
+/// [`GitHubError::explained`] says it.
+pub fn explain_failure(failure: &ProcessFailure) -> String {
+    match failure.kind {
+        ProcessFailureKind::Spawn => {
+            return "The GitHub CLI (gh) couldn’t be started. Check that it’s installed.".into();
+        }
+        ProcessFailureKind::TimedOut => return "GitHub took too long to answer.".into(),
+        ProcessFailureKind::Exit => {}
+        _ => return failure.to_string(),
+    }
+    let report = failure.reported_detail();
+    let reason = report.trim_start_matches("gh: ");
+    let said = report.to_lowercase();
+    let says = |phrases: &[&str]| phrases.iter().any(|phrase| said.contains(phrase));
+    let meaning = if failure.exit_code == Some(4) || says(&["http 401", "bad credentials"]) {
+        SIGNED_OUT
+    } else if says(&[
+        "could not resolve to a pullrequest",
+        "could not resolve to an issue or pull request",
+    ]) {
+        "This pull request no longer exists, or you can’t see it."
+    } else if says(&["could not resolve to a repository"]) {
+        "This repository is no longer on GitHub, or you can’t see it."
+    } else if says(&["could not resolve to a", "http 404"]) {
+        "It’s no longer on GitHub, or you can’t see it."
+    } else if says(&[
+        "could not resolve host",
+        "error connecting to",
+        "dial tcp",
+        "no such host",
+        "network is unreachable",
+    ]) {
+        "GitHub can’t be reached. Check your connection."
+    } else if says(&["http 500", "http 502", "http 503", "http 504"]) {
+        "GitHub is having trouble right now."
+    } else if says(&["http 403", "resource not accessible"]) {
+        return format!("Your GitHub account isn’t allowed to: {reason}");
+    } else {
+        return reason.to_owned();
+    };
+    #[cfg(any(feature = "host", feature = "ui"))]
+    tracing::info!(target: "cagents::github", %report, "GitHub refused a request");
+    meaning.into()
 }
 
 /// Authority to mutate is the repository identity established by the last

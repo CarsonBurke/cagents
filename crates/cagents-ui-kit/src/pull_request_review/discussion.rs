@@ -122,12 +122,12 @@ fn outcome<T>(
     match result {
         Ok(ReviewMutationOutcome::Applied(value)) => Ok(value),
         Ok(ReviewMutationOutcome::NotApplied { failure }) => {
-            Err(Outcome::Refused(failure.to_string()))
+            Err(Outcome::Refused(crate::github::explain_failure(&failure)))
         }
         Ok(ReviewMutationOutcome::OutcomeUnknown { failure }) => {
-            Err(Outcome::Unknown(failure.to_string()))
+            Err(Outcome::Unknown(crate::github::explain_failure(&failure)))
         }
-        Err(error) => Err(Outcome::Refused(error.to_string())),
+        Err(error) => Err(Outcome::Refused(error.explained())),
     }
 }
 
@@ -242,7 +242,7 @@ fn verify_anchor_base(
     {
         let merge_base = api
             .review_merge_base(key, &current.base_oid, &current.head_oid, cancellation)
-            .map_err(|error| Outcome::Refused(error.to_string()))?;
+            .map_err(|error| Outcome::Refused(error.explained()))?;
         if authority
             .merge_base
             .as_ref()
@@ -290,7 +290,7 @@ fn verify_identity(
         .map_err(|error| Outcome::Refused(error.to_string()))?;
     let current = api
         .review_context(&key, cancellation)
-        .map_err(|error| Outcome::Refused(error.to_string()))?;
+        .map_err(|error| Outcome::Refused(error.explained()))?;
     same_identity(&authority.context, &current)?;
     Ok((key, current))
 }
@@ -356,7 +356,7 @@ fn execute_current(
         {
             let conversation = api
                 .conversation(key, cancellation)
-                .map_err(|error| Outcome::Refused(error.to_string()))?;
+                .map_err(|error| Outcome::Refused(error.explained()))?;
             if pending_snapshot(&conversation, current.pending.as_ref())? != *comments {
                 return Err(Outcome::Refused("Your pending comments changed after confirmation. Check them in the updated review, then submit.".into()));
             }
@@ -411,7 +411,7 @@ fn execute_current(
     }
     let conversation = api
         .conversation(key, cancellation)
-        .map_err(|error| Outcome::Refused(error.to_string()))?;
+        .map_err(|error| Outcome::Refused(error.explained()))?;
     match mutation {
         Mutation::Reply {
             thread,

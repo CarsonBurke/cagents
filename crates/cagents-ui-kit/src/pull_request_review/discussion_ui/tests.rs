@@ -4,7 +4,7 @@ use crate::github::ReviewDiffSide;
 use crate::pull_request_review::test_support::{entry, loaded, target};
 
 #[tokio::test]
-async fn discussion_load_reports_the_redacted_github_error_detail() {
+async fn discussion_load_says_what_a_github_error_means() {
     use crate::process::ProcessOutput;
     use cosmic::iced::futures::StreamExt;
 
@@ -31,9 +31,7 @@ async fn discussion_load_reports_the_redacted_github_error_detail() {
 
     assert_eq!(
         state.notice.as_deref(),
-        Some(
-            "Could not load review discussion. gh: Could not resolve host: api.github.com ([redacted])"
-        ),
+        Some("Couldn’t load the comments. GitHub can’t be reached. Check your connection."),
     );
 }
 

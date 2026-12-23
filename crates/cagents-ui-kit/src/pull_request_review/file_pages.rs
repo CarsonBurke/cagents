@@ -330,7 +330,7 @@ impl State {
                 let result = tokio::task::spawn_blocking(move || {
                     api.pull_request_file_page(&key, Some(&request_cursor), &cancellation)
                         .map(Arc::new)
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| error.explained())
                 })
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));

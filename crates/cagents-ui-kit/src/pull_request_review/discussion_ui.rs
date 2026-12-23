@@ -338,7 +338,7 @@ impl State {
                 let result = tokio::task::spawn_blocking(move || {
                     api.conversation(&key, &cancellation)
                         .map(Arc::new)
-                        .map_err(|error| error.reported_detail())
+                        .map_err(|error| error.explained())
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -555,7 +555,7 @@ impl State {
                         self.discussion.conversation = Some(conversation);
                     }
                     Err(error) => {
-                        self.notice = Some(format!("Could not load review discussion. {error}"))
+                        self.notice = Some(format!("Couldn’t load the comments. {error}"))
                     }
                 }
             }

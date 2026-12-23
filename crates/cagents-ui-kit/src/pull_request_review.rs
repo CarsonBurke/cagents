@@ -2124,7 +2124,7 @@ impl State {
                             worktree: source.worktree,
                             pull_request: Arc::new(pull_request),
                         })
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| error.explained())
                 })
                 .await
                 .unwrap_or_else(|error| Err(format!("Pull request lookup failed: {error}")));
@@ -3386,13 +3386,15 @@ impl State {
                     .into(),
             );
         }
+        // A read that failed with nothing shown leaves nothing to review.
+        let unread = matches!(self.load, LoadState::Failed(_)) && !self.has_discussion_authority();
         rows.push(
             widget::row::with_children(vec![
                 crate::ui_controls::FadeText::caption(self.progress_label())
                     .width(Length::Fill)
                     .into(),
-                self.review_control(modal_open),
             ])
+            .push_maybe((!unread).then(|| self.review_control(modal_open)))
             .spacing(space::M)
             .align_y(Alignment::Center)
             .padding(Padding {
@@ -4489,7 +4491,7 @@ fn fetch_browser_pages(
                             &cancellation,
                         )
                     }
-                    .map_err(|error| error.to_string());
+                    .map_err(|error| error.explained());
                     let page = match page {
                         Ok(page) => page,
                         Err(error) => return (None, Err(error)),
@@ -4822,18 +4824,18 @@ fn viewed_outcome(
     match outcome {
         Ok(ReviewMutationOutcome::Applied(())) => ViewedOutcome::Applied,
         Ok(ReviewMutationOutcome::NotApplied { failure }) => {
-            ViewedOutcome::NotApplied(failure.message)
+            ViewedOutcome::NotApplied(crate::github::explain_failure(&failure))
         }
         Ok(ReviewMutationOutcome::OutcomeUnknown { failure }) => {
-            ViewedOutcome::Unknown(failure.message)
+            ViewedOutcome::Unknown(crate::github::explain_failure(&failure))
         }
         // Validation and process failures never reached GitHub; anything else
         // may have.
         Err(
             error @ (crate::github::GitHubError::Validation(_)
             | crate::github::GitHubError::Process(_)),
-        ) => ViewedOutcome::NotApplied(error.to_string()),
-        Err(error) => ViewedOutcome::Unknown(error.to_string()),
+        ) => ViewedOutcome::NotApplied(error.explained()),
+        Err(error) => ViewedOutcome::Unknown(error.explained()),
     }
 }
 
@@ -4893,7 +4895,7 @@ fn load_review(
     // need only fresh viewed/conversation data, never another fetch or diff.
     let initial = api
         .review_refresh(&key, cancellation)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.explained())?;
     let initial_context = &initial.context;
     if let Some(previous) = previous
         && same_diff_authority(&previous.context, initial_context)
@@ -4945,14 +4947,14 @@ fn load_review(
             Some(snapshot) => snapshot,
             None => api
                 .review_refresh(&key, cancellation)
-                .map_err(|error| error.to_string())?,
+                .map_err(|error| error.explained())?,
         };
         let context = snapshot.context;
         let files = snapshot.files;
         let discussion_stamp = snapshot.metadata.map(|metadata| metadata.updated_at);
         let pull_request = api
             .pull_request(&key, cancellation)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.explained())?;
         if !metadata_matches_context(&pull_request, &context) {
             if attempts == 0 {
                 attempts += 1;
