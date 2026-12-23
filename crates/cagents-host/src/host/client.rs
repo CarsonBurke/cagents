@@ -1004,6 +1004,9 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
 }
 
 /// What a connection answers a request with.
+// Never stored: the connection unpacks each at once, so boxing would only add
+// an allocation.
+#[allow(clippy::large_enum_variant)]
 pub(in crate::host) enum Answer {
     Now(crate::terminal_ipc::PreparedResponse),
     /// A message its provider answers later, while the connection takes its

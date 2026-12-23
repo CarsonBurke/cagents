@@ -55,6 +55,9 @@ pub(super) fn chat_command(
 }
 
 /// What a chat request came to.
+// Never stored: its caller unpacks it at once, so boxing would only add an
+// allocation.
+#[allow(clippy::large_enum_variant)]
 pub(in crate::host) enum Begun {
     Done(ServerResponse),
     Unanswered(Unanswered),

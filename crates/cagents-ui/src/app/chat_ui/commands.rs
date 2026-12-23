@@ -612,6 +612,7 @@ pub(super) struct Unconfirmed {
 }
 
 /// What withdrawing blocked waiting prompts returned or left in place.
+#[derive(Default)]
 pub(super) struct WithdrawnPrompts {
     pub(super) outgoing: Vec<Outgoing>,
     pub(super) unconfirmed: bool,
@@ -623,6 +624,9 @@ pub(super) struct Dispatch {
     pub(super) id: u64,
     pub(super) command: Command,
     pub(super) delivery: Option<chat::DeliveryKey>,
+    /// What a Stop that goes ahead takes back, as
+    /// [`Commands::withdraw_overtaken`] says.
+    pub(super) withdrawn: WithdrawnPrompts,
 }
 
 impl Commands {
@@ -762,11 +766,18 @@ impl Commands {
         }
     }
 
-    /// The window could not anchor this dispatch to the live transcript.
-    pub(super) fn forget_draft_position(&mut self) {
-        if let Some(pending) = &mut self.in_flight {
+    /// The window could not anchor the dispatch `id` to the live transcript.
+    pub(super) fn forget_draft_position(&mut self, id: u64) {
+        if let Some(pending) = self.in_flight.as_mut().filter(|pending| pending.id == id) {
             pending.sent_after = SentAfter::Unseen;
         }
+    }
+
+    /// Whether the command in flight carries the held follow-up `id`.
+    fn sending_followup(&self, id: u64) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|pending| pending.followups.contains(&id))
     }
 
     /// Whether a message the provider took has yet to start the turn it
@@ -809,15 +820,23 @@ impl Commands {
             })
     }
 
-    /// Withdraws the messages waiting behind one the provider has yet to
-    /// answer, as Stop does when it goes ahead of them: sent after it, they
-    /// would set the agent working again.
-    fn withdraw_overtaken(&mut self, snapshot: &Snapshot) -> Vec<Outgoing> {
-        if self.unanswered_in_turn(snapshot) {
-            self.withdraw_messages()
-        } else {
-            Vec::new()
-        }
+    /// Withdraws what waits before `index`, where a Stop that goes ahead was,
+    /// and would set the agent working again once sent: messages, and
+    /// requests to send what is queued or to compact.
+    fn withdraw_overtaken(&mut self, index: usize) -> WithdrawnPrompts {
+        let later = self.waiting.split_off(index);
+        let withdrawn = self.withdraw_blocked_prompts();
+        self.waiting.retain(|(_, command)| {
+            !matches!(
+                command,
+                Command::Prompt { .. }
+                    | Command::Compact
+                    | Command::StartQueued { .. }
+                    | Command::SendQueuedNow
+            )
+        });
+        self.waiting.extend(later);
+        withdrawn
     }
 
     /// Puts the next waiting command in flight, if none is, as `snapshot`
@@ -829,12 +848,17 @@ impl Commands {
     pub(super) fn next(&mut self, snapshot: &Snapshot, items: bool) -> Option<Dispatch> {
         if let Some(index) = self.overtaking(snapshot) {
             let (pending, command) = self.waiting.remove(index)?;
+            let withdrawn = match command {
+                Command::Interrupt => self.withdraw_overtaken(index),
+                _ => WithdrawnPrompts::default(),
+            };
             let id = pending.id;
             self.ahead = Some(pending);
             return Some(Dispatch {
                 id,
                 command,
                 delivery: None,
+                withdrawn,
             });
         }
         if self.in_flight.is_some() || self.ahead.is_some() {
@@ -891,6 +915,7 @@ impl Commands {
                 id,
                 command,
                 delivery,
+                withdrawn: WithdrawnPrompts::default(),
             });
         }
     }
@@ -1347,17 +1372,6 @@ impl Runtime {
         true
     }
 
-    /// Takes back into the composer what waits behind a message the provider
-    /// has yet to answer, with the held follow-ups, as Stop goes ahead of
-    /// them.
-    pub(super) fn withdraw_overtaken(&mut self) {
-        let messages = self.commands.withdraw_overtaken(&self.snapshot);
-        if !messages.is_empty() {
-            self.take_back_lined_up(messages);
-            self.prepare_local_prompt();
-        }
-    }
-
     /// Lets go of what `snapshot` shows of this chat's commands, as
     /// [`Commands::settle`] does. A message whose turn failed before it began
     /// comes back to the composer, with the reason the conversation gives
@@ -1377,9 +1391,13 @@ impl Runtime {
     /// Returns `messages` the provider did not take to the composer with the
     /// held follow-ups, all in the order they were written, ahead of
     /// whatever has been written since. Neither goes on without the other:
-    /// sent apart, they would arrive out of order.
+    /// sent apart, they would arrive out of order. Follow-ups on their way
+    /// to the provider stay held until it answers for them.
     pub(super) fn take_back_lined_up(&mut self, messages: Vec<Outgoing>) {
-        let followups = std::mem::take(&mut self.followups);
+        let (sending, followups): (Vec<_>, Vec<_>) = std::mem::take(&mut self.followups)
+            .into_iter()
+            .partition(|followup| self.commands.sending_followup(followup.id));
+        self.followups = sending;
         let returned = !followups.is_empty();
         let mut parts: Vec<_> = followups
             .into_iter()
@@ -2771,9 +2789,82 @@ mod tests {
         );
     }
 
+    /// Stop pressed before an unanswered message has its turn waits for that
+    /// turn, and takes back what waits before it only as it goes: left there,
+    /// it would set the agent working again once the turn was over.
+    #[test]
+    fn stop_that_had_to_wait_takes_back_what_it_then_goes_ahead_of() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let target = sending(&mut app, card, "Fix the build");
+        let message = chat_runtime(&app, card).commands.in_flight().unwrap().id;
+        publish(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.capabilities.steer = true;
+        });
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("And the docs"));
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Steer))));
+        drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+        let commands = &chat_runtime(&app, card).commands;
+        assert!(commands.ahead.is_none(), "there is no turn to stop yet");
+        assert_eq!(commands.waiting(), 2);
+
+        publish(&mut app, card, |snapshot| snapshot.turn_generation += 1);
+        let runtime = chat_runtime(&app, card);
+        let stop = runtime.commands.ahead.as_ref().expect("Stop goes").id;
+        assert_eq!(runtime.commands.waiting(), 0);
+        assert_eq!(runtime.composer.text().trim_end(), "And the docs");
+
+        for id in [message, stop] {
+            drop(app.update(Message::ChatUi(Action::CommandFinished(target, id, Ok(())))));
+        }
+        publish(&mut app, card, |snapshot| snapshot.busy = false);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "nothing starts the agent again");
+        assert_eq!(runtime.composer.text().trim_end(), "And the docs");
+    }
+
+    /// Held follow-ups on their way to the provider are not the reader's to
+    /// write again while it may be taking them.
+    #[test]
+    fn followups_being_sent_are_not_taken_back() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        for (id, text) in [(1, "Sent already"), (2, "Still held")] {
+            runtime
+                .followups
+                .push(Followup::new(id, text.into(), Vec::new(), None));
+        }
+        let command = Command::Prompt {
+            text: "Sent already".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        };
+        let snapshot = runtime.snapshot.clone();
+        let message = Outgoing::new(
+            "Sent already".into(),
+            Vec::new(),
+            PromptMode::Send,
+            &snapshot,
+        );
+        let mut pending = PendingCommand::new(7, &command);
+        pending.carry_followups(vec![1], message);
+        assert!(runtime.commands.push(pending, command, &snapshot).is_some());
+
+        runtime.take_back_lined_up(Vec::new());
+        assert_eq!(runtime.composer.text().trim_end(), "Still held");
+        let held: Vec<_> = runtime.followups.iter().map(|held| held.id).collect();
+        assert_eq!(held, [1]);
+    }
+
     /// A message that starts a turn can be unanswered well into it, as Oh My
     /// Pi's can. An approval and Stop wait only until that turn has begun,
-    /// and go one after the other, in the order given.
+    /// and go one after the other, in the order given. What Stop goes ahead of
+    /// and would set the agent working again doesn't go after it.
     #[test]
     fn an_answer_and_stop_go_once_the_unanswered_message_has_its_turn() {
         let mut commands = Commands::default();
@@ -2800,7 +2891,12 @@ mod tests {
             action: "allow".into(),
             answers: Vec::new(),
         };
-        for (id, command) in [(2, model), (3, answer), (4, Command::Interrupt)] {
+        for (id, command) in [
+            (2, model),
+            (3, answer),
+            (4, Command::SendQueuedNow),
+            (5, Command::Interrupt),
+        ] {
             let pending = PendingCommand::new(id, &command);
             assert!(commands.push(pending, command, &snapshot).is_none());
         }
@@ -2809,7 +2905,7 @@ mod tests {
         snapshot.busy = true;
         assert!(commands.next(&snapshot, true).is_none(), "no turn yet");
         snapshot.turn_generation += 1;
-        for id in [3, 4] {
+        for id in [3, 5] {
             assert_eq!(commands.next(&snapshot, true).unwrap().id, id);
             assert!(commands.next(&snapshot, true).is_none());
             assert_eq!(commands.in_flight().unwrap().id, 1);
@@ -2819,6 +2915,7 @@ mod tests {
         assert_eq!(commands.newest_mut().unwrap().id, 2);
         assert_eq!(commands.finish(1).unwrap().id, 1);
         assert_eq!(commands.next(&snapshot, true).unwrap().id, 2);
+        assert_eq!(commands.waiting(), 0);
     }
 
     /// An ACP agent's adapter holds a message written mid-turn itself, so

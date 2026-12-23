@@ -3147,13 +3147,20 @@ impl Cagents {
             );
         }
         let items = !runtime.presentation_evicted;
-        let Some(dispatch) = runtime.commands.next(&snapshot, items) else {
+        let Some(mut dispatch) = runtime.commands.next(&snapshot, items) else {
             return Task::none();
         };
+        let withdrawn = std::mem::take(&mut dispatch.withdrawn);
+        if !withdrawn.outgoing.is_empty() || withdrawn.followups {
+            runtime.take_back_lined_up(withdrawn.outgoing);
+            runtime.prepare_local_prompt();
+        } else if withdrawn.unconfirmed {
+            runtime.prepare_local_prompt();
+        }
         let handle =
             provided_handle.or_else(|| runtime.handle().cloned().filter(|_| !runtime.disconnected));
         if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
-            runtime.commands.forget_draft_position();
+            runtime.commands.forget_draft_position(dispatch.id);
         }
         run_chat_command(target, dispatch, handle)
     }
