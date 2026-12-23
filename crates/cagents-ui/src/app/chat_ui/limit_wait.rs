@@ -1,5 +1,7 @@
 //! What a conversation waits for after a usage limit stopped it, above the
-//! composer: when it goes on by itself, and a press to change that.
+//! composer: what happened, when it goes on by itself, and the presses to change
+//! that. While it is there the transcript doesn't say the limit too, so there is
+//! one place to read it.
 //!
 //! The daemon waits and acts. It tells a window of the limit again whenever
 //! its answer changes, and the window asks for it then.
@@ -40,71 +42,122 @@ impl Waits {
     }
 }
 
-/// What the notice says of `view`, and what can be pressed about it, the main
-/// one first.
+/// Where a conversation can go on while its account is out of usage.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(super) struct Ways {
+    /// Whether the next message takes it to another account by itself.
+    pub(super) next_message_moves: bool,
+    /// The accounts the person can continue it on.
+    pub(super) offer: Option<continue_on::ContinueOn>,
+}
+
+/// When a usage limit resets, as far as that can be said now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Resets {
+    /// Still to come, in words for a sentence.
+    At(String),
+    Passed,
+    Unknown,
+}
+
+/// A limit's `summary` without when the provider said it resets, such as
+/// "Claude weekly limit reached".
+pub(super) fn limit_name(summary: &str) -> &str {
+    summary.split_once(" · ").map_or(summary, |(name, _)| name)
+}
+
+/// What the line above the composer says, and what can be pressed about it,
+/// the main one first.
+struct Said {
+    /// What happened.
+    what: String,
+    /// What follows.
+    next: String,
+    presses: Vec<(&'static str, LimitWaitChange)>,
+}
+
+/// What to say of `view`. `limit` is the summary of the limit reported, and
+/// `reported` when the provider said it resets, where the daemon doesn't know.
 fn said(
     view: &LimitWaitView,
     provider: &str,
+    limit: Option<&str>,
+    reported: Option<&Resets>,
+    cleared: bool,
     calendar: &crate::ui_controls::Calendar,
-) -> (String, Vec<(&'static str, LimitWaitChange)>) {
+) -> Said {
     let account = view.account.as_deref();
     let until = view.until_ms.and_then(crate::ui_controls::timestamp_ms);
     let when = until.map(|until| calendar.recent(until).in_sentence());
-    let back = view.back || until.is_some_and(|until| until <= calendar.at());
+    let back = view.back || cleared || until.is_some_and(|until| until <= calendar.at());
+    let named = limit.and_then(chat::failure::named_limit);
     let out = if view.own {
-        format!(
-            "{} is out of usage.",
-            account.unwrap_or("This chat’s account")
-        )
+        let account = account.unwrap_or("This chat’s account");
+        match named {
+            Some(name) => format!("{account} has reached its {name} limit."),
+            None => format!("{account} is out of usage."),
+        }
     } else {
-        format!("Every {provider} account is out of usage.")
+        // Others may be out for another of their limits, but not where one
+        // model's is what stopped the chat.
+        match named.filter(|name| chat::failure::model_limit(name)) {
+            Some(name) => format!("Every {provider} account has reached its {name} limit."),
+            None => format!("Every {provider} account is out of usage."),
+        }
     };
     let start = ("Start now", LimitWaitChange::Start);
     let stop = ("Don’t continue", LimitWaitChange::Stop);
-    match view.state {
+    let (what, next, presses) = match view.state {
         LimitWaitState::Waiting if back => (
-            "Usage is due back. Continues by itself in a moment.".into(),
+            "Usage is due back.".into(),
+            "Continues by itself in a moment.".into(),
             vec![start, stop],
         ),
         LimitWaitState::Waiting => {
-            let goes_on = match (when, account) {
+            let next = match (when, account) {
                 (Some(when), Some(account)) if !view.own => {
                     format!("Continues by itself {when}, when {account} resets.")
                 }
                 (Some(when), _) => format!("Continues by itself {when}, when it resets."),
-                (None, _) if view.own => "When it resets isn’t known, so cagents checks now and then and continues by itself once it has usage again.".into(),
+                (None, _) if view.own => match reported {
+                    Some(Resets::At(when)) => format!("It should reset {when}. cagents checks now and then and continues by itself once it has usage again."),
+                    _ => "When it resets isn’t known, so cagents checks now and then and continues by itself once it has usage again.".into(),
+                },
                 (None, _) => "When one resets isn’t known, so cagents checks now and then and continues by itself once one has usage again.".into(),
             };
-            (
-                format!("{out} {goes_on}"),
-                vec![("Try now", LimitWaitChange::Start), stop],
-            )
+            (out, next, vec![("Try now", LimitWaitChange::Start), stop])
         }
         LimitWaitState::Ended if back => (
-            "Usage is due back. This chat stays stopped until you start it.".into(),
+            "Usage is due back.".into(),
+            "This chat stays stopped until you start it.".into(),
             vec![start],
         ),
         LimitWaitState::Ended => {
-            let resets = when.map_or_else(String::new, |when| format!(" Usage resets {when}."));
+            let resets = when.map_or_else(String::new, |when| format!("Usage resets {when}. "));
             (
-                format!("{out}{resets} This chat won’t continue by itself."),
+                out,
+                format!("{resets}This chat won’t continue by itself."),
                 vec![("Continue by itself again", LimitWaitChange::Again)],
             )
         }
-        LimitWaitState::Overdue => {
-            let since = when.map_or_else(
-                || "Usage has been back for more than a day".into(),
-                |when| format!("Usage came back {when}"),
-            );
-            (
-                format!("{since}, so this chat waits for you to start it."),
-                vec![start],
-            )
-        }
-        LimitWaitState::Unsure => (
-            "cagents can’t tell whether this chat was already asked to continue. Look at its last messages before you start it.".into(),
+        LimitWaitState::Overdue => (
+            when.map_or_else(
+                || "Usage has been back for more than a day.".into(),
+                |when| format!("Usage came back {when}."),
+            ),
+            "This chat waits for you to start it.".into(),
             vec![start],
         ),
+        LimitWaitState::Unsure => (
+            "cagents can’t tell whether this chat was already asked to continue.".into(),
+            "Look at its last messages before you start it.".into(),
+            vec![start],
+        ),
+    };
+    Said {
+        what,
+        next,
+        presses,
     }
 }
 
@@ -131,73 +184,265 @@ fn said_by_the_daemon(error: crate::control::ControlError) -> String {
 impl Runtime {
     /// Forgets what a conversation waits for that this pane shows no more.
     pub(super) fn forget_limit_wait(&mut self) {
+        let shown = self.limit_wait_shown();
         self.limit_wait = Waits::default();
+        if shown {
+            // The transcript says the limit again.
+            self.refresh_failure_ui();
+        }
     }
 
-    pub(super) fn limit_wait_view(&self) -> Option<Element<'static, Message>> {
+    /// Whether the line above the composer says what this conversation waits
+    /// for. It then says all there is of the limit that stopped it, and the
+    /// transcript leaves that out.
+    pub(super) fn limit_wait_shown(&self) -> bool {
+        self.limit_wait.view.is_some() && !self.is_draft() && !self.snapshot.busy
+    }
+
+    /// When a limit resets that a `summary` reports, written at `reported`.
+    /// What the daemon read of the account comes before the provider's words,
+    /// for the limit that `holds` now.
+    fn limit_resets(
+        &self,
+        summary: &str,
+        reported: Option<u64>,
+        holds: bool,
+        calendar: &crate::ui_controls::Calendar,
+    ) -> Resets {
+        let known = self
+            .usage_limit
+            .as_ref()
+            .filter(|_| holds)
+            .and_then(|limit| jiff::Timestamp::from_second(limit.resets_at?).ok())
+            .map(|at| reported_reset::Reported { at, day: false });
+        let resets = known.or_else(|| {
+            let (_, words) = summary.split_once(" · resets ")?;
+            reported_reset::read(
+                words.split(" · ").next()?,
+                reported.and_then(crate::ui_controls::timestamp_ms),
+                calendar.at(),
+                // Words without a zone mean the clock of the computer the
+                // provider runs on.
+                self.files_elsewhere.is_none().then(|| calendar.zone()),
+            )
+        });
+        match resets {
+            None => Resets::Unknown,
+            Some(resets) if resets.at <= calendar.at() => Resets::Passed,
+            Some(resets) if resets.day => Resets::At(calendar.date(resets.at)),
+            Some(resets) => Resets::At(calendar.recent(resets.at).in_sentence()),
+        }
+    }
+
+    /// What the notice of a usage limit says of it now, and what to do. The
+    /// reset is named only while it is still to come.
+    pub(super) fn limit_words(
+        &self,
+        incident: &failure::Incident,
+        calendar: &crate::ui_controls::Calendar,
+    ) -> (String, &'static str) {
+        let name = limit_name(&incident.summary);
+        let resets = self.limit_resets(
+            &incident.summary,
+            self.incident_at(incident),
+            incident.current(),
+            calendar,
+        );
+        let model = chat::failure::named_limit(name).is_some_and(chat::failure::model_limit);
+        let ways = self.limit_ways.borrow();
+        let guidance = match &resets {
+            _ if ways.next_message_moves => {
+                "Your next message goes to another account that has usage."
+            }
+            Resets::Passed => "Its reset time has passed. Send a message to try again.",
+            Resets::At(_) if ways.offer.is_some() => {
+                "Continue on another account, or wait until it resets."
+            }
+            Resets::Unknown if ways.offer.is_some() => {
+                "Continue on another account, or try again later."
+            }
+            Resets::At(_) if self.is_draft() => "Choose another account, or wait until it resets.",
+            Resets::Unknown if self.is_draft() => "Choose another account, or try again later.",
+            Resets::At(_) if model => {
+                "Choose another model, wait until it resets, or start a new chat on another account."
+            }
+            Resets::Unknown if model => {
+                "Choose another model, try again later, or start a new chat on another account."
+            }
+            Resets::At(_) => "Wait until it resets, or start a new chat on another account.",
+            Resets::Unknown => "Try again later, or start a new chat on another account.",
+        };
+        let said = match resets {
+            Resets::At(when) => format!("{name} · resets {when}"),
+            Resets::Passed | Resets::Unknown => name.to_owned(),
+        };
+        (said, guidance)
+    }
+
+    /// What the notices of the usage limits among `incidents` say now, which
+    /// changes as their resets pass.
+    pub(super) fn limit_words_key<'a>(
+        &self,
+        incidents: impl Iterator<Item = &'a failure::Incident>,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = crate::fingerprint::hasher();
+        let mut calendar = None;
+        for incident in incidents.filter(|incident| incident.limits()) {
+            let calendar = calendar.get_or_insert_with(crate::ui_controls::Calendar::now);
+            self.limit_words(incident, calendar).hash(&mut hasher);
+        }
+        if calendar.is_some() {
+            self.limit_ways.borrow().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// What stopped `child`, as its provider's `error` says it, with a usage
+    /// limit's reset only while that is still to come.
+    pub(super) fn child_failure_words(&self, child: &chat::Subagent, error: &str) -> String {
+        let provider = self.session.launch.provider;
+        let summary = chat::failure::summary(provider, error).into_owned();
+        if !summary.contains(" · resets ") {
+            return summary;
+        }
+        let reported = child.items.last().and_then(|item| item.at);
+        let name = limit_name(&summary);
+        match self.limit_resets(
+            &summary,
+            reported,
+            false,
+            &crate::ui_controls::Calendar::now(),
+        ) {
+            Resets::At(when) => format!("{name} · resets {when}"),
+            Resets::Passed | Resets::Unknown => name.to_owned(),
+        }
+    }
+
+    pub(super) fn limit_wait_view(
+        &self,
+        resets: Option<&crate::app::account_ui::resets::Controls>,
+    ) -> Option<Element<'static, Message>> {
         self.limit_wait.view.as_ref()?;
-        self.limit_wait_notice(&crate::ui_controls::Calendar::now())
+        self.limit_wait_notice(resets, &crate::ui_controls::Calendar::now())
     }
 
     fn limit_wait_notice(
         &self,
+        resets: Option<&crate::app::account_ui::resets::Controls>,
         calendar: &crate::ui_controls::Calendar,
     ) -> Option<Element<'static, Message>> {
-        if self.is_draft() || self.snapshot.busy {
+        if !self.limit_wait_shown() {
             return None;
         }
         let waits = &self.limit_wait;
         let view = waits.view.as_ref()?;
+        let incident = self.limit_told();
         let enabled = !waits.changing && !self.disconnected;
-        let (words, presses) = said(view, self.session.launch.provider.label(), calendar);
-        let words = waits
+        let limit = incident
+            .map(|incident| incident.summary.as_str())
+            .or_else(|| {
+                self.usage_limit
+                    .as_ref()
+                    .map(|limit| limit.summary.as_str())
+            });
+        let reported = incident.map(|incident| {
+            self.limit_resets(
+                &incident.summary,
+                self.incident_at(incident),
+                true,
+                calendar,
+            )
+        });
+        let cleared = incident
+            .zip(resets)
+            .is_some_and(|(incident, resets)| self.limit_was_cleared(incident, resets));
+        let said = said(
+            view,
+            self.session.launch.provider.label(),
+            limit,
+            reported.as_ref(),
+            cleared,
+            calendar,
+        );
+        let next = waits
             .refused
             .iter()
-            .fold(words, |words, refused| format!("{words} {refused}"));
-        let buttons = presses
+            .fold(said.next, |next, refused| format!("{next} {refused}"));
+        let ways = self.limit_ways.borrow();
+        let offer = ways.offer.as_ref();
+        // An account with room answers it now, so it comes first.
+        let mut buttons: Vec<Element<'static, Message>> = offer
+            .map(|offer| offer.button(self.target))
             .into_iter()
-            .enumerate()
-            .map(|(at, (label, change))| {
-                let button = if at == 0 {
-                    crate::ui_controls::button::secondary(label)
-                } else {
-                    crate::ui_controls::button::quiet(label)
-                };
+            .collect();
+        for (label, change) in said.presses {
+            let button = if buttons.is_empty() {
+                crate::ui_controls::button::secondary(label)
+            } else {
+                crate::ui_controls::button::quiet(label)
+            };
+            buttons.push(
                 button
                     .compact()
                     .on_press_maybe(
                         enabled.then(|| action(Action::ChangeLimitWait(self.target, change))),
                     )
-                    .into()
-            });
-        let rows: Vec<Element<'static, Message>> = vec![
-            widget::row::with_children(vec![
-                crate::ui_controls::passive_icon(Icon::History, design::COMPACT_ICON_SIZE),
-                design::caption(words)
-                    .live(Live::Polite)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .width(Length::Fill)
                     .into(),
+            );
+        }
+        buttons.extend(incident.map(|incident| self.diagnostics_toggle(incident)));
+        let mut rows: Vec<Element<'static, Message>> = vec![
+            widget::row::with_children(vec![
+                crate::sidebar::attention_mark(
+                    crate::sidebar::AttentionState::Limited,
+                    design::COMPACT_ICON_SIZE,
+                ),
+                widget::column::with_children(vec![
+                    design::body(said.what)
+                        .live(Live::Polite)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill)
+                        .into(),
+                    design::caption(next)
+                        .live(Live::Polite)
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .spacing(space::XXS)
+                .width(Length::Fill)
+                .into(),
             ])
             .spacing(step::GAP_S)
-            .align_y(Alignment::Center)
+            .align_y(Alignment::Start)
             .into(),
-            widget::flex_row(buttons.collect())
+            widget::flex_row(buttons)
                 .column_spacing(step::GAP_XS as u16)
                 .row_spacing(step::GAP_XS as u16)
                 .into(),
         ];
-        Some(
-            widget::container(widget::column::with_children(rows).spacing(step::GAP_XS))
-                .width(Length::Fill)
-                .padding([space::XS, step::GAP_S])
-                .class(design::surface(
-                    Some(design::sunken),
-                    [design::RADIUS_M; 4],
-                    true,
-                ))
+        rows.extend(offer.and_then(|offer| offer.list(self.target)));
+        if let Some(incident) = incident {
+            rows.extend(resets.and_then(|resets| self.limit_resets_view(incident, resets)));
+            rows.extend(self.opened_diagnostics(incident, design::sunken));
+        }
+        let line = widget::container(widget::column::with_children(rows).spacing(step::GAP_XS))
+            .width(Length::Fill)
+            .padding([space::XS, step::GAP_S])
+            .class(design::surface(
+                Some(design::sunken),
+                [design::RADIUS_M; 4],
+                true,
+            ));
+        // Find leads to the limit here while the transcript leaves it out.
+        Some(match incident {
+            Some(incident) => line
+                .id(self.find_anchor(&format!("failure:{}", incident.key)))
                 .into(),
-        )
+            None => line.into(),
+        })
     }
 }
 
@@ -278,8 +523,13 @@ impl Cagents {
             Ok(reply) => {
                 // None from a daemon that has nothing go on by itself.
                 let view = reply.and_then(|mut reply| reply.waits.pop());
+                let shown = waits.view.is_some();
                 waits.view.clone_from(&view);
                 waits.read = true;
+                if shown != view.is_some() {
+                    // The transcript and this line take turns to say it.
+                    runtime.refresh_failure_ui();
+                }
                 let chat = runtime.session.id;
                 self.limit_wait_told(chat, view);
                 Task::none()
@@ -291,8 +541,11 @@ impl Cagents {
             }
             Err(error) => {
                 tracing::warn!(%error, "couldn't read what a limited chat waits for");
-                waits.view = None;
+                let shown = waits.view.take().is_some();
                 waits.read = false;
+                if shown {
+                    runtime.refresh_failure_ui();
+                }
                 Task::none()
             }
         }

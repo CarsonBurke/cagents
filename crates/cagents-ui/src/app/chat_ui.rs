@@ -175,6 +175,7 @@ use draft_permissions::*;
 use pull_request_labels::LabelSources;
 #[cfg(test)]
 pub(super) use test_helpers::*;
+mod continue_on;
 mod disclosure;
 mod edits;
 mod failed_reply;
@@ -187,6 +188,7 @@ mod frozen_source_tests;
 pub(super) mod images;
 mod kept_draft;
 pub(in crate::app) mod limit_wait;
+mod reported_reset;
 use kept_draft::ConfirmedLoss;
 use revised::Revised;
 mod held_first_send;
@@ -1121,6 +1123,11 @@ pub(super) struct State {
     reopening_deadline: Option<Instant>,
     draft_checkpoints: HashMap<CardId, DraftStartCheckpoint>,
     routing_sends: HashMap<Target, RoutingSend>,
+    /// The account each stopped chat is being continued on, as the person
+    /// asked, until the daemon answers.
+    pub(super) continuing_on: HashMap<CardId, AccountId>,
+    /// The stopped chats whose list of accounts to continue on is open.
+    choosing_continue: HashSet<CardId>,
     /// Drafts whose Send waits for the daemon to choose their account.
     capacity_routes: HashMap<Target, CapacityRoute>,
     /// Cards whose first message waits for its scope's admission. Each one's
@@ -1294,6 +1301,8 @@ impl Default for State {
             reopening_deadline: None,
             draft_checkpoints: HashMap::new(),
             routing_sends: HashMap::new(),
+            continuing_on: HashMap::new(),
+            choosing_continue: HashSet::new(),
             capacity_routes: HashMap::new(),
             admission_holds: HashSet::new(),
             view_refusals: HashSet::new(),
@@ -1422,12 +1431,15 @@ impl State {
             folded_queues,
             removed_accounts,
             restorable_accounts,
+            choosing_continue,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
             phases: _,
             reopening_checkpoints: _,
             draft_checkpoints: _,
             routing_sends: _,
+            // Ends with the daemon's answer, whatever the card shows by then.
+            continuing_on: _,
             capacity_routes: _,
             explicit_starts: _,
             first_send_rollbacks: _,
@@ -1496,6 +1508,7 @@ impl State {
         blocked_details.remove(&card);
         removed_accounts.remove(&card);
         restorable_accounts.remove(&card);
+        choosing_continue.remove(&card);
     }
 
     #[cfg(test)]
@@ -4240,6 +4253,9 @@ pub(super) struct Runtime {
     usage_limit: Option<crate::agent_execution::directory::UsageLimit>,
     /// What the conversation waits for since one stopped it.
     limit_wait: limit_wait::Waits,
+    /// Where the conversation can go on while its account is out, as it was
+    /// when the pane was last drawn.
+    limit_ways: std::cell::RefCell<limit_wait::Ways>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
     sign_in_check: Option<auth_recovery::Check>,

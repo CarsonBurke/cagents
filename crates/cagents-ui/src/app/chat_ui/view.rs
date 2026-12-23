@@ -3512,6 +3512,12 @@ impl Cagents {
                     }]
                 };
                 runtime.show_agents_beside(self.inspector_lists_agents(card));
+                runtime.limit_ways.replace(self.limit_ways(runtime));
+                let reset_controls = self.chat_reset_controls(
+                    runtime.session.launch.provider,
+                    &runtime.session.launch.recipe,
+                );
+                let limit_wait = runtime.limit_wait_view(reset_controls.as_ref());
                 let view = runtime.view_with_resets(
                     self.chat_auth_recovery(runtime),
                     self.chat_pane_transition(card),
@@ -3531,10 +3537,7 @@ impl Cagents {
                     accounts,
                     offers,
                     self.default_footer(runtime),
-                    self.chat_reset_controls(
-                        runtime.session.launch.provider,
-                        &runtime.session.launch.recipe,
-                    ),
+                    reset_controls,
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
                     self.antigravity_account_recovery_required(card),
@@ -3543,7 +3546,7 @@ impl Cagents {
                     self.chat_provider_available(current),
                     self.prompt_answering_for(runtime.session.id),
                     self.automation_request_cards(card),
-                    runtime.limit_wait_view(),
+                    limit_wait,
                     effective_surface_scale(
                         self.window_geometry.scale_factor,
                         self.settings.ui_scale,

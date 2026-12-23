@@ -447,6 +447,7 @@ impl Runtime {
             self.start_blocked.as_ref().map(std::mem::discriminant),
             std::mem::discriminant(&self.update_wait),
             self.is_draft(),
+            self.limit_words_key(std::iter::once(incident)),
             reset_controls.map(crate::app::account_ui::resets::Controls::fingerprint),
         )
             .hash(&mut revision);
@@ -1148,6 +1149,7 @@ impl Runtime {
                 std::mem::discriminant(&self.update_wait),
                 self.is_draft(),
                 self.failed_reply_key(),
+                self.limit_words_key(self.failure_ui.incidents.iter()),
             ))
         } else {
             0
