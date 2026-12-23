@@ -2929,6 +2929,21 @@ fn closing_an_agent_while_it_moves_closes_it_where_it_arrives() {
         let state = courier.continuations().state();
         state.moving.as_ref().is_some_and(|moving| moving.ends)
     });
+    let host = &agent.chat.host;
+    let token = host.lock().unwrap().peers.issue(
+        1,
+        uuid::Uuid::new_v4(),
+        Lineage(TerminalId::new()),
+        crate::agent_execution::permission::Ceiling::unknown(),
+    );
+    assert!(
+        closes_on_arrival(host, &Authority::session(token), id).is_none(),
+        "only its owner waits for that"
+    );
+    closes_on_arrival(host, &Authority::default(), id)
+        .unwrap()
+        .settled_within(Duration::ZERO)
+        .expect_err("the owner waits no longer than they can");
     agent.chat.arrive();
     let response = closing.join().unwrap().unwrap();
     assert!(

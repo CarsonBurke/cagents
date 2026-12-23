@@ -316,6 +316,11 @@ pub(super) fn reply_to_device(
     Ok((ServerResponse::Agent(reply).into(), Vec::new(), false))
 }
 
+/// How long after an agent's close was asked for it still waits for the move
+/// that closes the agent. Its caller waits 75 seconds in all, of which the
+/// close that follows can take 40.
+const AGENT_MOVE_PATIENCE: Duration = Duration::from_secs(30);
+
 /// Closes an agent. One whose conversation is changing accounts by itself is
 /// closed where it arrives, for which the move enters the gate itself. The
 /// owner asked once, so this waits for that outside the gate, then admits the
@@ -333,24 +338,26 @@ pub(super) fn close_agent<'gate>(
 ) -> Result<RequestOutcome<Answer>, WireFailure> {
     use crate::host::agent_execution::{continuation, process_request};
 
+    let asked = Instant::now();
     let close = || process_request(host, authority.clone(), operation.clone());
     let mut closed = close();
     let moving = if closed.is_err() {
-        continuation::closes_on_arrival(host, agent)
+        continuation::closes_on_arrival(host, authority, agent)
     } else {
         None
     };
     if let Some(moving) = moving {
         drop(shared.take());
-        let arrived = moving.settled().is_ok();
+        let arrived = moving.settled_within(AGENT_MOVE_PATIENCE.saturating_sub(asked.elapsed()));
         *shared = Some(gate.shared());
         if stream.is_some_and(|stream| request_abandoned(stream, false)) {
             return Err(WireFailure::Abandoned);
         }
         admit_shared_request(host, client_id, request)?;
-        if arrived {
-            closed = close();
-        }
+        closed = match arrived {
+            Ok(_) => close(),
+            Err(still_moving) => Err(still_moving.into()),
+        };
     }
     let reply = closed.map_err(agent_acceptance_refusal)?;
     Ok((ServerResponse::Agent(reply).into(), Vec::new(), false))

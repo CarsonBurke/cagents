@@ -36,7 +36,9 @@ use crate::{
         routing::{Hold, Selected},
     },
     agent::Provider,
-    agent_execution::{HostedSession, Lineage, State as RunState, Update, directory::UsageLimit},
+    agent_execution::{
+        Authority, HostedSession, Lineage, State as RunState, Update, directory::UsageLimit,
+    },
     chat::{self, Command, runtime},
     host::{
         chat::Availability,
@@ -265,14 +267,14 @@ impl Done {
 
     /// The process the conversation moved to, once the move has ended. `None`
     /// where it did not move.
-    fn wait(&self) -> Result<Option<chat::Session>, String> {
+    fn wait(&self, patience: Duration) -> Result<Option<chat::Session>, String> {
         let ended = self.ended.lock().unwrap_or_else(|p| p.into_inner());
         let (ended, _) = self
             .changed
-            .wait_timeout_while(ended, CLOSE_WAIT, |ended| ended.is_none())
+            .wait_timeout_while(ended, patience, |ended| ended.is_none())
             .unwrap_or_else(|p| p.into_inner());
         ended.clone().ok_or_else(|| {
-            "The conversation is still moving to another account. Try again when it has.".into()
+            "The chat is still moving to another account. Try again when it has.".into()
         })
     }
 }
@@ -288,7 +290,17 @@ impl Whereabouts {
     /// The process to close instead of the one the close named, once no move
     /// is under way. `None` where that is still the one.
     pub(in crate::host) fn settled(self) -> Result<Option<chat::Session>, String> {
-        let moved = self.moving.map_or(Ok(None), |moving| moving.wait())?;
+        self.settled_within(CLOSE_WAIT)
+    }
+
+    /// The same, for one who can wait only `patience` for the move.
+    pub(in crate::host) fn settled_within(
+        self,
+        patience: Duration,
+    ) -> Result<Option<chat::Session>, String> {
+        let moved = self
+            .moving
+            .map_or(Ok(None), |moving| moving.wait(patience))?;
         Ok(moved.or(self.arrived))
     }
 }
@@ -1908,9 +1920,15 @@ pub(in crate::host) fn closed_wherever(
 }
 
 /// The move of `agent`'s conversation that is to close the agent once it
-/// arrives, for a close to wait for. One that is already over has closed it.
-pub(in crate::host) fn closes_on_arrival(host: &SharedHost, agent: AgentId) -> Option<Whereabouts> {
+/// arrives, for a close by its owner to wait for. One that is already over has
+/// closed it.
+pub(in crate::host) fn closes_on_arrival(
+    host: &SharedHost,
+    authority: &Authority,
+    agent: AgentId,
+) -> Option<Whereabouts> {
     let courier = host.services().mailbox()?;
+    let owner = super::origin(host, authority).ok()?;
     let registry = registry(host).ok()?;
     let read = || {
         registry
@@ -1919,8 +1937,8 @@ pub(in crate::host) fn closes_on_arrival(host: &SharedHost, agent: AgentId) -> O
             .agent(agent)
             .ok()
     };
-    let chat = read()?.session?.id();
-    let moving = courier.continuations().closes(chat);
+    let agent = read().filter(|agent| agent.origin == owner)?;
+    let moving = courier.continuations().closes(agent.session?.id());
     // A move closes the agent before it ends, so one missed above has.
     (moving.is_some() || read()?.closed).then_some(Whereabouts {
         arrived: None,
