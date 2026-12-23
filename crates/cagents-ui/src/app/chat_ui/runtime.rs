@@ -1817,8 +1817,6 @@ impl Runtime {
             permissions_form: permissions::Form::default(),
             account_picker: false,
             account_query: None,
-            scope_picker: None,
-            placing: None,
             picker_focus: 0,
             picker_keyboard: false,
             picker_opener: None,

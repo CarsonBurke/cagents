@@ -371,16 +371,6 @@ fn hash_value<T: Hash + ?Sized>(value: &T) -> u64 {
     hasher.finish()
 }
 
-impl Runtime {
-    /// Nothing has been said here yet, and nothing has gone wrong.
-    pub(super) fn nothing_said(&self) -> bool {
-        self.turns.is_empty()
-            && self.local_prompt().is_none()
-            && !self.closed_elsewhere
-            && !self.failure_ui.incidents.iter().any(unanchored_incident)
-    }
-}
-
 fn unanchored_incident(incident: &failure::Incident) -> bool {
     !incident.active_recovery && incident.child_scope.is_none() && incident.anchor.is_none()
 }
@@ -789,7 +779,12 @@ impl Runtime {
                 },
             });
         }
-        let empty_state = self.nothing_said().then(|| self.provider_coming_up());
+        let has_unanchored = self.failure_ui.incidents.iter().any(unanchored_incident);
+        let empty_state = (self.turns.is_empty()
+            && self.local_prompt().is_none()
+            && !self.closed_elsewhere
+            && !has_unanchored)
+            .then(|| self.provider_coming_up());
         if let Some(coming_up) = empty_state {
             specs.push(LogicalRowSpec {
                 key: 0,

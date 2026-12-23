@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 mod diagnostics_and_launch;
 mod types;
 use diagnostics_and_launch::*;
-pub(super) use diagnostics_and_launch::{cli_json, diagnose, open_counterpart};
+pub(super) use diagnostics_and_launch::{cli_json, diagnose};
 use types::*;
 pub use types::{Action, OpenFailure, OpenedSwitch, Panel, SwitchPlacement};
 pub(super) use types::{
@@ -152,8 +152,6 @@ pub(super) struct State {
     pub(super) notice: Option<String>,
     pub devices: Vec<String>,
     device_hosts: BTreeMap<String, String>,
-    /// The new chat a device is being added for, which goes there once it is.
-    pub(super) connecting_for: Option<chat_ui::Target>,
     /// Current mail-relay state for linked remote devices, refreshed from this
     /// computer's daemon when the device menu opens.
     relay_statuses: BTreeMap<String, crate::device_trust::RelayState>,
@@ -551,7 +549,6 @@ impl Default for State {
             devices: std::iter::once("local".to_owned())
                 .chain(devices.iter().map(|device| device.name.clone()))
                 .collect(),
-            connecting_for: None,
             device_hosts: devices
                 .into_iter()
                 .map(|device| (device.name, device.host))
@@ -1232,12 +1229,8 @@ impl Cagents {
         if self.refuse_in_deleting_worktree(&entry.path) {
             return Task::none();
         }
-        if entry.kind == ProjectEntryKind::CreatedWorktree {
-            return self
-                .open_checkout(entry.path, true, DurableChange::Content)
-                .1;
-        }
-        self.open_chosen_project(entry.path)
+        self.open_checkout(entry.path, true, DurableChange::Content)
+            .1
     }
 
     /// Enters the device project held back by a dialog or a save, now that
@@ -1656,9 +1649,7 @@ impl Cagents {
         })
     }
 
-    pub(super) fn switch_activation_token(
-        window: Option<window::Id>,
-    ) -> iced::Task<Option<String>> {
+    fn switch_activation_token(window: Option<window::Id>) -> iced::Task<Option<String>> {
         #[cfg(target_os = "linux")]
         if cosmic::app::cosmic::windowing_system()
             == Some(cosmic::app::cosmic::WindowingSystem::Wayland)
@@ -1912,7 +1903,6 @@ impl Cagents {
                 return self.open_chrome_popup(chrome_ui::Popup::Notices);
             }
             Action::Configure => {
-                self.device_ui.connecting_for = None;
                 self.device_ui.open = true;
                 self.device_ui.configure = true;
                 self.device_ui.notice = None;
@@ -1972,10 +1962,6 @@ impl Cagents {
                             }
                         }
                         self.device_ui.open = false;
-                        if let Some(chat) = self.device_ui.connecting_for.take() {
-                            let device = self.device_ui.config_name.clone();
-                            return self.place_new_chat_on_device(chat, device);
-                        }
                         if let Some(index) = self
                             .device_ui
                             .devices
@@ -2267,8 +2253,6 @@ impl Cagents {
             Action::Close => {
                 let was_open = self.device_ui.open;
                 self.device_ui.choosing = false;
-                self.chat_ui.awaiting_folder = None;
-                self.device_ui.connecting_for = None;
                 let abandon = self.device_ui.busy && self.device_ui.can_close();
                 if let Some(image) = self.device_ui.image.take() {
                     image.task.abort();

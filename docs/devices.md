@@ -209,27 +209,6 @@ started from, one device at a time. When this computer cannot update the
 device, such as one whose cagents was not installed with `install.sh`, the
 banner says why instead of offering to.
 
-## Starting a chat on another device
-
-The device above a new chat's message is the one its window works on. Choose
-another there and the chat opens in that device's window, which opens if it
-isn't open yet. The message, agent, model and permission mode go with it, and
-the original closes once the other window has saved it. You can keep the chat
-where it is instead while it opens there; if that window already has it, it is in
-both. If that window can't take the chat, the original keeps the message and says
-why.
-
-The chat opens in the project of the same name on that device. When there is
-none, or several share the name, it asks for a project and can't be sent until
-you choose one. A device with no project open can't take the chat: open one in
-its window first. If the device doesn't have the agent, the chat uses one it
-does have, with that agent's own model and permission mode, and says so.
-Attached files stay on the device they were attached on, so remove them before
-changing device.
-
-**Connect to a device…** in the same list saves a device, then opens the chat
-on it.
-
 ## Updating a device
 
 The desktop and the device's daemon speak an internal protocol that changes

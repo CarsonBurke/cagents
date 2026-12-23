@@ -418,7 +418,7 @@ impl Runtime {
             ));
         }
         if self.is_draft() {
-            return self.scope_refusal();
+            return None;
         }
         // The window is bringing it back, and nothing here can hurry it.
         if self.disconnected

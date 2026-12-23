@@ -18,25 +18,10 @@ pub fn pane<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Element::new(Pane {
         children: [body, footer],
-        centred: false,
-    })
-}
-
-/// As [`pane`], for a `body` only as tall as what it holds, with the last of
-/// its children, the composer, in the middle of the pane. The footer follows
-/// it directly.
-pub fn centred_pane<'a, Message: 'a>(
-    body: Element<'a, Message>,
-    footer: Element<'a, Message>,
-) -> Element<'a, Message> {
-    Element::new(Pane {
-        children: [body, footer],
-        centred: true,
     })
 }
 
 struct Pane<'a, Message> {
-    centred: bool,
     children: [Element<'a, Message>; 2],
 }
 
@@ -76,33 +61,17 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Pane<'_, Mess
         let body = self.children[0].as_widget_mut().layout(
             &mut tree.children[0],
             renderer,
-            &layout::Limits::new(
-                Size::new(pane, if self.centred { 0.0 } else { body_height }),
-                Size::new(pane, body_height),
-            ),
+            &layout::Limits::new(Size::new(pane, body_height), Size::new(pane, body_height)),
         );
-        // The composer's middle is the pane's, as far as what stands over
-        // and under it leaves room.
-        let top = if self.centred {
-            let middle = body
-                .children()
-                .last()
-                .map_or(body.size().height / 2.0, |last| last.bounds().center_y());
-            (limits.max().height / 2.0 - middle)
-                .min(body_height - body.size().height)
-                .max(0.0)
-                .round()
-        } else {
-            0.0
-        };
-        let body = body.move_to(Point::new(0.0, top));
-        let foot = top + body.size().height + space::S;
         let size = limits.resolve(
             Length::Fill,
             Length::Fill,
-            Size::new(pane, foot + footer.size().height),
+            Size::new(pane, body_height + space::S + footer.size().height),
         );
-        footer.move_to_mut(Point::new((size.width - width) / 2.0, foot));
+        footer.move_to_mut(Point::new(
+            (size.width - width) / 2.0,
+            body_height + space::S,
+        ));
         layout::Node::with_children(size, vec![body, footer])
     }
 
@@ -315,42 +284,6 @@ mod tests {
                 assert!(footer.size().width <= expected);
                 assert_eq!(footer.bounds().y + footer.size().height, 600.0);
             }
-        }
-    }
-
-    #[test]
-    fn a_centred_composer_holds_the_middle_until_it_runs_out_of_room() {
-        let renderer = crate::tests::headless_renderer();
-        let block = |height: f32| -> Element<'static, Message> {
-            widget::Space::new()
-                .width(Length::Fill)
-                .height(height)
-                .into()
-        };
-        for (composer, over, expected) in [
-            // The middle of the composer is the middle of the pane.
-            (100.0, 30.0, 250.0),
-            // Too tall for that, it keeps its footer in the pane.
-            (540.0, 30.0, 600.0 - 20.0 - space::S - 540.0),
-        ] {
-            let mut element = centred_pane::<Message>(
-                widget::column::with_children(vec![block(over), block(composer)])
-                    .width(Length::Fill)
-                    .into(),
-                block(20.0),
-            );
-            let mut tree = Tree::new(&element);
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(900.0, 600.0)),
-            );
-            let body = &node.children()[0];
-            let footer = &node.children()[1];
-            let top = body.bounds().y + body.children()[1].bounds().y;
-            assert_eq!(top, expected);
-            assert_eq!(footer.bounds().y, top + composer + space::S);
-            assert!(footer.bounds().y + footer.size().height <= 600.0);
         }
     }
 }
