@@ -1781,6 +1781,39 @@ fn preview_actions_require_a_preview_renderer_and_preserve_the_current_surface()
     assert!(runtime.editor_focus_target(card).is_none());
 }
 
+/// A save in flight is the reason given before any other: once it ends there
+/// may be nothing left to refuse.
+#[test]
+fn a_refused_comparison_says_whether_the_file_is_saving_first() {
+    let card = CardId::new();
+    let committed = DiffBasis::CommitToParent {
+        oid: fixture_oid(1),
+        parent: Some(fixture_oid(2)),
+    };
+    let (mut saving, _) = RepositoryRuntime::post_persist_failure_fixture(card);
+    let mut edited = RepositoryRuntime::dirty_fixture(card);
+    for folder in [false, true] {
+        saving.directory_only = folder;
+        edited.directory_only = folder;
+        assert_eq!(
+            saving.diff_basis_refusal(&committed),
+            Some(DiffBasisRefusal::Saving)
+        );
+        assert_eq!(
+            saving.renamed_comparison_refusal(),
+            DiffBasisRefusal::Saving
+        );
+        assert_eq!(
+            edited.diff_basis_refusal(&committed),
+            folder.then_some(DiffBasisRefusal::NoComparisons)
+        );
+        assert_eq!(
+            edited.renamed_comparison_refusal(),
+            DiffBasisRefusal::Renamed
+        );
+    }
+}
+
 #[test]
 fn diff_actions_share_capabilities_without_blocking_committed_comparisons_or_retry() {
     let card = CardId::new();

@@ -29,6 +29,11 @@ const TAB_CHROME_WIDTH: f32 = 4.0 * space::XS
     + 2.0 * (design::PRIMARY_CONTROL_SIZE + space::XXS)
     + 40.0;
 
+/// The id of the strip of tabs in the title bar.
+pub(super) fn tabs_id() -> widget::Id {
+    widget::Id::new("workspace.tabs")
+}
+
 /// Shape once when cached chrome changes, with the same font and size as the tab.
 pub(super) fn measure_tab_title(title: &str) -> f32 {
     use iced::{
@@ -2455,8 +2460,7 @@ impl Cagents {
         ) else {
             return Task::none();
         };
-        workspace_widget::scroll_to(widget::Id::new("workspace.tabs"), offset)
-            .map(cosmic::Action::App)
+        workspace_widget::scroll_to(tabs_id(), offset).map(cosmic::Action::App)
     }
 
     /// One compact navigation strip, independent of pane widths and camera offset.
@@ -2473,7 +2477,7 @@ impl Cagents {
             .collect();
         let generation = self.workspace_view_generation;
         let tabs = crate::tab_strip::reorderable(
-            widget::Id::new("workspace.tabs"),
+            tabs_id(),
             tabs,
             design::PRIMARY_CONTROL_SIZE,
             design::HEADER_HEIGHT,

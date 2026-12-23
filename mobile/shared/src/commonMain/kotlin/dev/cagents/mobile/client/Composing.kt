@@ -93,6 +93,10 @@ fun suggestions(draft: String, catalog: Catalog, controls: Controls?, commands: 
  */
 fun reasoningFor(model: ModelChoice, current: String?): String? = current?.takeIf { it in model.reasoning }
 
+/** A reasoning level as the desktop names it: `xhigh` is "Extra high". */
+fun reasoningLabel(level: String): String =
+    if (level.lowercase() == "xhigh") "Extra high" else level.replaceFirstChar { it.uppercase() }
+
 /** How a request to send the queue now stands, for the person, while it matters. */
 fun sendNowCaption(state: SendNow?): String? = when (state) {
     SendNow.Requested -> "Sending the queue…"

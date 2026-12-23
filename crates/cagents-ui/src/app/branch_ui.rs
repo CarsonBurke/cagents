@@ -1,3 +1,4 @@
+use super::shared_views::RetainedEditorBlocker;
 use super::*;
 use crate::{
     repository::{BranchComparison, HeadState, Oid, ValidatedRefName},
@@ -137,6 +138,43 @@ fn comparison_identity(
         base_ref,
         base_oid,
     })
+}
+
+/// Why a comparison of the file `name` didn't open beside its editor, and what
+/// to do about it. `blocker` is what keeps the editor from being put away, for
+/// a comparison that needs a pane of its own.
+fn comparison_refused(
+    name: &str,
+    refusal: DiffBasisRefusal,
+    blocker: Option<RetainedEditorBlocker>,
+) -> String {
+    let saving = || format!("{name} is saving. Open this comparison again when the save finishes");
+    match refusal {
+        DiffBasisRefusal::Saving => saving(),
+        DiffBasisRefusal::Refreshing => format!(
+            "The Git status of {name} is refreshing. Open this comparison again in a moment"
+        ),
+        DiffBasisRefusal::NotListed => format!(
+            "The pane editing {name} is waiting for its Git status. Open this comparison again in a moment"
+        ),
+        // Neither can sit beside the buffer, so what holds the buffer open is
+        // what to settle; a clean pane is routed normally.
+        DiffBasisRefusal::NoComparisons | DiffBasisRefusal::Renamed => match blocker {
+            Some(RetainedEditorBlocker::Saving) => saving(),
+            Some(RetainedEditorBlocker::Recovery) => {
+                format!("Choose Retry file recovery for {name}, then open this comparison again")
+            }
+            Some(RetainedEditorBlocker::Durability) => {
+                format!("Resolve the save warning on {name}, then open this comparison again")
+            }
+            Some(RetainedEditorBlocker::PendingWork) => {
+                format!("{name} is loading. Open this comparison again when it finishes")
+            }
+            Some(RetainedEditorBlocker::UnsavedEdits) | None => {
+                format!("Save or discard your changes to {name} to open this comparison")
+            }
+        },
+    }
 }
 
 impl Cagents {
@@ -649,6 +687,9 @@ impl Cagents {
                 Some(CardRuntime::Repository(runtime)) if in_place => {
                     runtime.diff_basis_refusal(&basis)
                 }
+                Some(CardRuntime::Repository(runtime)) => {
+                    Some(runtime.renamed_comparison_refusal())
+                }
                 _ => Some(DiffBasisRefusal::NoComparisons),
             };
             let Some(refusal) = refusal else {
@@ -662,22 +703,11 @@ impl Cagents {
                 || path.to_string(),
                 |name| name.to_string_lossy().into_owned(),
             );
-            self.status = Some(TransientNotice::warning(match refusal {
-                DiffBasisRefusal::Saving => {
-                    format!("{name} is saving. Open this comparison again when the save finishes")
-                }
-                DiffBasisRefusal::Refreshing => format!(
-                    "The Git status of {name} is refreshing. Open this comparison again in a moment"
-                ),
-                DiffBasisRefusal::NotListed => format!(
-                    "The pane editing {name} hasn't picked up that change yet. Open this comparison again once it does"
-                ),
-                // A rename source, or a pane without comparisons, cannot sit
-                // beside the buffer; a clean pane is routed normally.
-                DiffBasisRefusal::NoComparisons => {
-                    format!("Save or discard your changes to {name} to open this comparison")
-                }
-            }));
+            self.status = Some(TransientNotice::warning(comparison_refused(
+                &name,
+                refusal,
+                self.retained_editor_blocker(card),
+            )));
             return (focus, None);
         }
         let (card, prepare) =
@@ -698,6 +728,45 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A comparison that can't sit beside an editor names what holds the
+    /// editor open: there is nothing to save or discard in one that is loading
+    /// or warning about its last save.
+    #[test]
+    fn a_refused_comparison_names_what_to_settle() {
+        use DiffBasisRefusal::{NoComparisons, NotListed, Renamed, Saving};
+        use RetainedEditorBlocker as Blocker;
+        let said = |refusal, blocker| comparison_refused("notes.md", refusal, blocker);
+        let saving = "notes.md is saving. Open this comparison again when the save finishes";
+        assert_eq!(said(Saving, Some(Blocker::Saving)), saving);
+        for refusal in [Renamed, NoComparisons] {
+            for (blocker, expected) in [
+                (Blocker::Saving, saving),
+                (
+                    Blocker::UnsavedEdits,
+                    "Save or discard your changes to notes.md to open this comparison",
+                ),
+                (
+                    Blocker::Recovery,
+                    "Choose Retry file recovery for notes.md, then open this comparison again",
+                ),
+                (
+                    Blocker::Durability,
+                    "Resolve the save warning on notes.md, then open this comparison again",
+                ),
+                (
+                    Blocker::PendingWork,
+                    "notes.md is loading. Open this comparison again when it finishes",
+                ),
+            ] {
+                assert_eq!(said(refusal, Some(blocker)), expected);
+            }
+        }
+        assert_eq!(
+            said(NotListed, Some(Blocker::UnsavedEdits)),
+            "The pane editing notes.md is waiting for its Git status. Open this comparison again in a moment"
+        );
+    }
     use crate::repository::{LocalRefRecord, RemoteHead, RemoteRefRecord, WorkingFiles};
 
     fn key() -> ActiveWorktreeKey {

@@ -150,11 +150,8 @@ fun ChannelScreen(
         NewWorkSheet(
             vm,
             target,
-            projectName = place?.project?.name?.ifBlank { null } ?: "Untitled project",
             channelTitle = place?.let(::placeTitle),
             channelWorktree = place?.channel?.worktree,
-            computer = computerName(settings.name, link.host, settings.host),
-            live = link.live,
             onStarted = {},
             onDismiss = { newWork = null },
         )
@@ -277,7 +274,7 @@ private fun Tabs(
     stores: TabStores,
     /** An agent started here that has no tab yet. */
     pending: PendingStart?,
-    /** Opens the New tab sheet, when work can start here. */
+    /** Opens the New chat sheet, when work can start here. */
     onNewTab: (() -> Unit)?,
 ) {
     val vm = frame.vm

@@ -17,7 +17,7 @@ macro_rules! context {
 /// the description, of which only its first sentence is kept. A rollup lists
 /// a hundred checks at a time; its own state and count say what all of them
 /// come to.
-const REVIEW: &str = concat!(
+pub(super) const REVIEW: &str = concat!(
     "body mergeable reviewDecision commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{",
     context!(),
     "}}}}}}"
@@ -98,7 +98,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             self.read_open_pages(repository, &open_query, open, &viewer, data, cancellation)?;
         let mut failed_check_pages = HashSet::new();
         for node in &mut open {
-            if let Err(error) = self.read_more_checks(repository, node, cancellation) {
+            if let Err(error) = self.read_more_checks(repository, node, None, cancellation) {
                 let number = node["number"].as_u64();
                 tracing::debug!(target: "cagents::github::authored", %error, ?number, "further checks could not be read");
                 failed_check_pages.extend(number);
@@ -203,12 +203,14 @@ impl<E: ProcessExecutor> GitHubService<E> {
 
 impl<E: ProcessExecutor> GitHubService<E> {
     /// Appends the checks past a rollup's first page to `node`, while they
-    /// belong to its head commit. A page that can't be read leaves the rest
-    /// unlisted, which the rollup's own state still accounts for.
-    fn read_more_checks(
+    /// belong to its head commit. A page that can't be read, or not by
+    /// `deadline`, leaves the rest unlisted, which the rollup's own state
+    /// still accounts for.
+    pub(super) fn read_more_checks(
         &self,
         repository: &GitHubRepoKey,
         node: &mut serde_json::Value,
+        deadline: Option<Instant>,
         cancellation: &CancellationToken,
     ) -> Result<(), GitHubError> {
         const ROLLUP: &str = "/commits/nodes/0/commit/statusCheckRollup/contexts";
@@ -234,7 +236,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
             else {
                 return Ok(());
             };
-            let page = self.graphql(
+            let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|left| left.is_zero()) {
+                return Ok(());
+            }
+            let page = self.graphql_within(
                 repository,
                 MORE_CHECKS,
                 vec![
@@ -243,6 +249,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     ("number", GraphQlValue::Int(number)),
                     ("cursor", cursor.into()),
                 ],
+                left,
                 cancellation,
             )?;
             let Some(commit) = page.pointer("/repository/pullRequest/commits/nodes/0/commit")
@@ -275,6 +282,44 @@ fn viewer_login(data: &serde_json::Value) -> Result<&str, GitHubError> {
         .ok_or_else(|| GitHubError::Inspection("GitHub did not say who is signed in".into()))
 }
 
+/// Gives a row read with [`REVIEW`] its checks in gh's shape. One with no
+/// checks has an empty rollup, which the board reads as known, not unknown.
+pub(super) fn list_checks(node: &mut serde_json::Value) {
+    let mut rollup = node
+        .pointer_mut("/commits/nodes/0/commit/statusCheckRollup")
+        .map(serde_json::Value::take)
+        .unwrap_or_default();
+    let mut contexts = rollup
+        .pointer_mut("/contexts/nodes")
+        .map(serde_json::Value::take)
+        .unwrap_or_else(|| serde_json::json!([]));
+    if let Some(state) = rollup.get("state").filter(|state| state.is_string()) {
+        node["statusCheckState"] = state.clone();
+    }
+    if let Some(count) = rollup
+        .pointer("/contexts/totalCount")
+        .filter(|count| count.is_u64())
+    {
+        node["statusCheckCount"] = count.clone();
+    }
+    // gh's shape names a check run's workflow beside it.
+    for context in contexts.as_array_mut().into_iter().flatten() {
+        let Some(suite) = context
+            .as_object_mut()
+            .and_then(|context| context.remove("checkSuite"))
+        else {
+            continue;
+        };
+        if let Some(workflow) = suite.pointer("/workflowRun/workflow/name") {
+            context["workflowName"] = workflow.clone();
+        }
+    }
+    node["statusCheckRollup"] = contexts;
+    if let Some(object) = node.as_object_mut() {
+        object.remove("commits");
+    }
+}
+
 fn decode_authored(
     nodes: Vec<serde_json::Value>,
     review: bool,
@@ -286,41 +331,7 @@ fn decode_authored(
         .filter(|node| node.get("number").is_some())
         .map(|mut node| {
             if review {
-                // gh's shape: a pull request with no checks has an empty
-                // rollup, which the board reads as known, not unknown.
-                let mut rollup = node
-                    .pointer_mut("/commits/nodes/0/commit/statusCheckRollup")
-                    .map(serde_json::Value::take)
-                    .unwrap_or_default();
-                let mut contexts = rollup
-                    .pointer_mut("/contexts/nodes")
-                    .map(serde_json::Value::take)
-                    .unwrap_or_else(|| serde_json::json!([]));
-                if let Some(state) = rollup.get("state").filter(|state| state.is_string()) {
-                    node["statusCheckState"] = state.clone();
-                }
-                if let Some(count) = rollup
-                    .pointer("/contexts/totalCount")
-                    .filter(|count| count.is_u64())
-                {
-                    node["statusCheckCount"] = count.clone();
-                }
-                // gh's shape names a check run's workflow beside it.
-                for context in contexts.as_array_mut().into_iter().flatten() {
-                    let Some(suite) = context
-                        .as_object_mut()
-                        .and_then(|context| context.remove("checkSuite"))
-                    else {
-                        continue;
-                    };
-                    if let Some(workflow) = suite.pointer("/workflowRun/workflow/name") {
-                        context["workflowName"] = workflow.clone();
-                    }
-                }
-                node["statusCheckRollup"] = contexts;
-            }
-            if let Some(object) = node.as_object_mut() {
-                object.remove("commits");
+                list_checks(&mut node);
             }
             let mut pull_request: PullRequest = decode_value(&node)?;
             pull_request.summarize();

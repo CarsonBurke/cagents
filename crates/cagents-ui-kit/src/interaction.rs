@@ -48,6 +48,8 @@ pub use row_focus::retain_row_focus;
 pub(crate) use row_focus::{RowKind, RowMark, focus_row};
 mod focus_fallback;
 pub use focus_fallback::{Watch, focus_fallbacks, region_focus_fallback};
+mod focus_report;
+pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
 pub use reveal_start::reveal_start;
 mod keycap;

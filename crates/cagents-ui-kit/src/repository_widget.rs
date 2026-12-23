@@ -240,6 +240,9 @@ pub enum DiffBasisRefusal {
     Saving,
     /// The pane shows a folder's files, which have no comparisons.
     NoComparisons,
+    /// The comparison names the file's earlier path, which a pane reads only
+    /// from the change it was opened for, never beside a buffer.
+    Renamed,
     /// A Git change is being re-read; working comparisons wait for it.
     Refreshing,
     /// The pane's file status does not show this comparison yet.

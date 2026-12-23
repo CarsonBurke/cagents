@@ -52,6 +52,14 @@ name = "popups"
 required-features = ["engine"]
 
 [[test]]
+name = "find_and_zoom"
+required-features = ["engine"]
+
+[[test]]
+name = "dialogs"
+required-features = ["engine"]
+
+[[test]]
 name = "agent_pdfs"
 required-features = ["engine"]
 [dependencies]

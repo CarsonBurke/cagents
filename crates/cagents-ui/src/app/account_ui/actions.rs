@@ -1872,7 +1872,8 @@ impl Cagents {
                 if !known {
                     return Task::none();
                 }
-                let automatic = lead_window(snapshot, self.account_ui.now_ms)
+                let automatic = snapshot
+                    .lead_window(self.account_ui.now_ms)
                     .map(|window| preview_window_key(provider, window))
                     .into_iter()
                     .collect();

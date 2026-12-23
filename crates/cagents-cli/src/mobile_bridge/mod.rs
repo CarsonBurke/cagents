@@ -22,6 +22,7 @@
 //! the phone something else, the bridge says so and exits; reconnecting
 //! starts the bridge that matches the daemon and the phone as they then are.
 
+mod account_view;
 mod conversation;
 mod details;
 mod overview;
@@ -318,6 +319,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::MultipleImages,
     api::Feature::StepTitles,
     api::Feature::TerminalHistory,
+    api::Feature::StartChoices,
 ];
 
 /// How long the computer waits to take an answer given outside its

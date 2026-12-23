@@ -1104,8 +1104,10 @@ pub fn focus_or<Message: Send + 'static>(
 }
 
 /// Hover activation hands the keyboard to the pane under the pointer, but
-/// only from somewhere inside `workspace` or from nowhere: a field outside
-/// the strip, such as sidebar search, keeps what is being typed into it.
+/// only from somewhere inside `panes` or from nowhere: a field outside them,
+/// such as sidebar search, keeps what is being typed into it. `panes` are
+/// the strip and its tabs, as a pane without a control of its own to type
+/// in, such as a browser, holds the keyboard by its tab.
 /// Nothing happens while `target` is not in the widget tree, because a focus
 /// operation that finds no target blurs every widget instead.
 ///
@@ -1114,7 +1116,7 @@ pub fn focus_or<Message: Send + 'static>(
 /// that must prepare the target first can receive `before_focus` and call
 /// again after that preparation, checking the actual widget focus again.
 pub fn focus_unless_held_outside<Message: Clone + Send + 'static>(
-    workspace: widget::Id,
+    panes: [widget::Id; 2],
     target: widget::Id,
     held_outside: Option<Message>,
     before_focus: Option<Message>,
@@ -1123,7 +1125,7 @@ pub fn focus_unless_held_outside<Message: Clone + Send + 'static>(
     use cosmic::iced::core::id::IdEq;
 
     struct Probe<Message> {
-        workspace: widget::Id,
+        panes: [widget::Id; 2],
         target: widget::Id,
         current: Option<widget::Id>,
         inside: bool,
@@ -1135,6 +1137,17 @@ pub fn focus_unless_held_outside<Message: Clone + Send + 'static>(
 
     impl<Message: Clone + Send + 'static> Operation<Message> for Probe<Message> {
         fn container(&mut self, id: Option<&widget::Id>, _bounds: Rectangle) {
+            self.current = id.cloned();
+        }
+
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: Rectangle,
+            _content_bounds: Rectangle,
+            _translation: Vector,
+            _state: &mut dyn operation::Scrollable,
+        ) {
             self.current = id.cloned();
         }
 
@@ -1155,7 +1168,7 @@ pub fn focus_unless_held_outside<Message: Clone + Send + 'static>(
                 && self
                     .current
                     .as_ref()
-                    .is_some_and(|id| IdEq::eq(&id.0, &self.workspace.0));
+                    .is_some_and(|id| self.panes.iter().any(|pane| IdEq::eq(&id.0, &pane.0)));
             self.current = None;
             self.inside |= entering;
             operate(self);
@@ -1179,7 +1192,7 @@ pub fn focus_unless_held_outside<Message: Clone + Send + 'static>(
     }
 
     cosmic::iced::advanced::widget::operate(Probe {
-        workspace,
+        panes,
         target,
         current: None,
         inside: false,

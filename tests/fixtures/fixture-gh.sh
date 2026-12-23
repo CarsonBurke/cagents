@@ -750,9 +750,11 @@ api() {
                 # GitHub's NOT_FOUND error at its alias, and gh then exits 1.
                 check_seed
                 ! "$include" || headers '200 OK' graphql
+                # Asked for their contexts, pull requests list their checks.
+                case $query in *'contexts('*) listed=true ;; *) listed=false ;; esac
                 found_issues=$(seeded_issues "$owner/$name")
                 answer=$(seeded "$owner/$name" | jq -c --arg numbers "$numbers" \
-                    --argjson issues "$found_issues" "$checks_jq"'
+                    --argjson issues "$found_issues" --argjson listed "$listed" "$checks_jq"'
                     . as $seeds
                     | ($numbers | split("\n") | map(select(length > 0) | split("\t"))) as $asked
                     | ($asked | map(.[1] as $number | [.[0], ($seeds
@@ -767,9 +769,13 @@ api() {
                             del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
                             | .__typename = "PullRequest"
                             | .headRepository.owner = .headRepositoryOwner
-                            | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
-                                (if (.statusCheckRollup // [] | length) == 0 then null
-                                 else {state: (.statusCheckRollup | aggregate)} end)}}
+                            | (.statusCheckRollup // []) as $rollup
+                            | (if ($rollup | length) == 0 then null
+                               else {state: ($rollup | aggregate)} end) as $state
+                            | if $listed then .commits = {nodes: [{commit: {statusCheckRollup:
+                                (if $state == null then null
+                                 else $state + {contexts: ($rollup | contexts(0))} end)}}]}
+                              else .headRef = {target: {oid: .headRefOid, statusCheckRollup: $state}} end
                             | del(.statusCheckRollup) end)])) as $found
                     | {data: {rateLimit: {cost: 1}, repository: ($found | map({key: .[0], value: .[1]}) | from_entries)}}
                     + (($found | map(select(.[1] == null)

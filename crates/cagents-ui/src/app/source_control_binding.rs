@@ -256,12 +256,9 @@ impl Cagents {
         let target = worktree.join(path);
         let editing = |card: CardId| {
             matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
-            if runtime.blocks_navigation()
-                && runtime
-                    .selected_path()
-                    .is_some_and(|selected| {
-                        same_file(&runtime.descriptor.worktree.join(selected), &target)
-                    }))
+                if runtime.blocks_navigation()
+                    && runtime.selected_path().is_some_and(|selected|
+                        same_file(&runtime.descriptor.worktree.join(selected), &target)))
         };
         let mut panes = self.active_repository_panes().map(|(card, _)| card);
         self.workspace
