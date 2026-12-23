@@ -755,7 +755,7 @@ mod tests {
             .note("Pinned to this chat.");
         assert_eq!(
             tip.plain(),
-            "Choose an account (Ctrl+U)\nWeekly: 4% left, resets in 3d\nTerminal: Ctrl+Shift+T\nPinned to this conversation."
+            "Choose an account (Ctrl+U)\nWeekly: 4% left, resets in 3d\nTerminal: Ctrl+Shift+T\nPinned to this chat."
         );
         assert_eq!(TipBody::from(tip).title(), "Choose an account");
     }

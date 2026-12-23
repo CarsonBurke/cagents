@@ -218,6 +218,8 @@ fn command_names(command: Command) -> &'static [&'static str] {
             "new agent",
             "conversation",
             "new conversation",
+            "thread",
+            "new thread",
         ],
         Command::ToggleInspector => &["inspector", "details"],
         Command::OpenSettings => &["settings", "preferences", "options", "configuration"],

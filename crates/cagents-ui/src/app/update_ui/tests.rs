@@ -1316,7 +1316,7 @@ fn a_wait_for_terminal_input_says_so_and_offers_only_cancelling() {
     };
     assert_eq!(
         wait.label(),
-        "1 chat still finishing and 1 terminal still delivering input"
+        "1 conversation still finishing and 1 terminal still delivering input"
     );
     assert_eq!(
         waiting_summary(2, 1),
@@ -1368,9 +1368,12 @@ fn a_confirmed_idle_wait_stays_visible_and_offers_a_way_out() {
     assert!(!other.modal_is_open());
     assert_eq!(
         other.idle_wait().unwrap().label(),
-        "2 chats still finishing"
+        "2 conversations still finishing"
     );
-    assert_eq!(app.idle_wait().unwrap().label(), "2 chats still finishing");
+    assert_eq!(
+        app.idle_wait().unwrap().label(),
+        "2 conversations still finishing"
+    );
     let ids = custom_widget_ids(&mut app.view());
     assert_eq!(
         ids.iter()
@@ -1401,7 +1404,7 @@ fn a_confirmed_idle_wait_stays_visible_and_offers_a_way_out() {
     poll(&mut app, &job);
     assert!(app.update_popup_is_open());
     let wait = app.idle_wait().unwrap();
-    assert_eq!(wait.label(), "1 chat still finishing");
+    assert_eq!(wait.label(), "1 conversation still finishing");
     assert_eq!(
         wait.remaining()
             .into_iter()

@@ -557,11 +557,11 @@ mod tests {
     fn the_steps_for_ending_a_hold_name_the_device_the_window_shows() {
         assert_eq!(
             held_steps(Some("build-host")),
-            "To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" on build-host and reopen cagents here."
+            "To end the hold, let the held chats finish or close them, then run \"cagents daemon stop\" on build-host and reopen cagents here."
         );
         assert_eq!(
             held_steps(None),
-            "To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" and reopen cagents."
+            "To end the hold, let the held chats finish or close them, then run \"cagents daemon stop\" and reopen cagents."
         );
     }
 }

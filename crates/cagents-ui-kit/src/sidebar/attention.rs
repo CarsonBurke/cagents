@@ -589,7 +589,7 @@ impl Summary {
             (self.cut_off, Failure::CutOff),
         ] {
             if count != 0 {
-                parts.push(counted(count, "conversation", failure.word()));
+                parts.push(counted(count, "chat", failure.word()));
             }
         }
         if self.limited != 0 {
@@ -598,7 +598,7 @@ impl Summary {
         if self.unconfirmed != 0 {
             parts.push(counted(
                 self.unconfirmed,
-                "conversation",
+                "chat",
                 "with unread updates of unknown outcome",
             ));
         }

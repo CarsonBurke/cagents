@@ -15708,8 +15708,7 @@ fn a_send_now_under_way_says_how_it_stands() {
     let shown = labels(&runtime);
     assert!(
         shown.contains(
-            &"Waiting for compaction. It waits for Claude Code to finish compacting the \
-              conversation."
+            &"Waiting for compaction. It waits for Claude Code to finish compacting the chat."
                 .to_owned()
         ),
         "{shown:?}"

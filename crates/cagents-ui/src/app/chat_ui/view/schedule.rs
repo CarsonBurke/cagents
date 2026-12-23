@@ -2259,8 +2259,7 @@ mod tests {
         };
         let nightly = name(0);
         assert!(
-            nightly
-                .starts_with("Nightly triage, automation, asked for in this conversation, runs "),
+            nightly.starts_with("Nightly triage, automation, asked for in this chat, runs "),
             "{nightly}"
         );
         assert!(nightly.ends_with(", opens in Automations"), "{nightly}");

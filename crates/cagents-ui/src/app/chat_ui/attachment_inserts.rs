@@ -2251,8 +2251,7 @@ pub(super) mod tests {
                 assert_eq!(
                     note,
                     format!(
-                        "Left out notes.txt and large.log: this window can't attach files to a \
-                         conversation on another computer yet. {SEND_AGAIN}"
+                        "Left out notes.txt and large.log: this window can't attach files to a chat on another computer yet. {SEND_AGAIN}"
                     ),
                     "{case}"
                 );

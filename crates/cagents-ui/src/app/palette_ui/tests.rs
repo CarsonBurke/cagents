@@ -1050,10 +1050,16 @@ fn palette_filters_commands_without_changing_workspace() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     let before = app.workspace.order().collect::<Vec<_>>();
     let _ = app.update_palette(Action::Open);
-    let _ = app.update_palette(Action::Query("newthr".into()));
-    let entries = app.palette_entries();
-    assert!(entries.iter().any(|(label, _, message)| label == "New chat"
-        && matches!(message, Message::RunCommand(Command::NewThread))));
+    // Its older name still finds it.
+    for query in ["newch", "new thread"] {
+        let _ = app.update_palette(Action::Query(query.into()));
+        let entries = app.palette_entries();
+        assert!(
+            entries.iter().any(|(label, _, message)| label == "New chat"
+                && matches!(message, Message::RunCommand(Command::NewThread))),
+            "{query}"
+        );
+    }
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), before);
     let _ = app.update_palette(Action::Close);
     assert!(!app.palette.is_open());
