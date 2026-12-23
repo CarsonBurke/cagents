@@ -6,7 +6,7 @@ use crate::worktree_protection::acquire;
 #[doc(hidden)]
 pub use crate::worktree_protection::fixture_protection;
 pub use crate::worktree_protection::protect_root_operation;
-#[cfg(any(feature = "host", feature = "ui"))]
+#[cfg(any(feature = "host", feature = "ui", not(test)))]
 pub(crate) use cagents_repository::worktree_cleanup::protect_operation;
 pub use cagents_repository::worktree_cleanup::{Protection, protect};
 use std::{

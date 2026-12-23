@@ -167,6 +167,17 @@ authenticate: OAuth session expired and could not be refreshed` to
 that error before any reply. One Send of text plus images must show one failure
 notice.
 
+To check a refused sign-in, write Claude Code's words for one, such as `Failed
+to authenticate: this login reached its time limit and cannot be renewed. Run
+`claude auth login` to sign in again`, to `fixture-login-refused` in the
+account's home. Every prompt then fails with them, marked with the
+`authentication_failed` code and kept in the transcript, and usage requests
+and account checks are refused the same way. `claude auth login`, which
+**Sign in again** runs, takes two seconds, or as many as
+`fixture-login-seconds` says, and removes the file. Give the account a
+`fixture-usage.json` too, so that the check after signing in has an answer to
+go by.
+
 To check how a conversation reads after cagents declines one send, write the
 name of a [delivery outcome](../src/chat/failure.rs), such as `CROWDED_INPUT`
 or `UNAVAILABLE_INPUT`, to `.cagents-fixture-refuse-input` in the fixture

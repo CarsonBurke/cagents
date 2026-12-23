@@ -26,7 +26,8 @@ when memory runs short. A commit requested with `request` builds
 at normal priority, ahead of the background prebuild.
 
   (none)            prebuild until nothing is left to do
-  status [--json]   bundles, the build running, and the failures
+  status [--json]   bundles, the build running, the failures, and what is wrong
+                    if bundles have stopped coming, which the sentinel reports
   request SHA       build SHA at normal priority next, starting the service
   wait SHA          block until SHA is bundled; exit 1 if its build failed
   pin SHA / unpin SHA
@@ -57,6 +58,8 @@ SENTINEL_STATE = Path.home() / ".local/state/cagents-main-sentinel"
 CACHE = Path.home() / ".cache/cagents-prebuild/ubuntu-22.04-amd64"
 # And apart from the smoke checks' runtime image, whose preparation allows one at a time.
 SMOKE_CACHE = Path.home() / ".cache/cagents-prebuild/smoke-ubuntu-24.04-amd64-v6"
+# What a cache's name begins with while it is being removed.
+EVICTED = ".evict-"
 CHECKOUT = ".worktrees/.prebuild"
 RUNNER = "prebuild-release-runner"
 HANDED_OVER = "CAGENTS_PREBUILD_HANDED_OVER"
@@ -96,6 +99,11 @@ GRACE_SECONDS = 60
 # A failed build is tried once more this long after, in case what failed was
 # the host rather than the commit; a second failure, or failing tests, is final.
 RETRY_FAILED_SECONDS = 3600
+# When bundles have stopped coming, rather than one commit's build failing or a
+# busy host delaying it: this many commits failed since the newest bundle, or
+# main has had commits to bundle for this long.
+FAILING_COMMITS = 3
+OVERDUE_SECONDS = 2 * 24 * 3600
 FAILURE_LOG_SECONDS = 30 * 24 * 3600
 FAILURE_LOG_BYTES = 128 * 2**20
 FAILURE_LOG_COUNT = 32
@@ -557,31 +565,91 @@ def commit_time(repository, sha):
     return int(shown) if shown.isdigit() else None
 
 
+def unbundled_since(repository, store, sha):
+    """Since when main has had commits newer than its newest bundle, up to
+    `sha`, and that bundle's commit; without one, since `sha` itself, and None.
+    After a quiet night, the morning's first commit is new, however old the
+    bundle. The time is None if every commit is bundled."""
+    # Only bundles of main's history up to `sha` say how far behind it they are.
+    bundled = [(commit_time(repository, receipt["sha"]), receipt["sha"])
+               for _, receipt in store.kept() if is_ancestor(repository, receipt["sha"], sha)]
+    bundled = [entry for entry in bundled if entry[0] is not None]
+    if not bundled:
+        return commit_time(repository, sha), None
+    newest = max(bundled)[1]
+    newer = git(repository, "rev-list", "--first-parent", "--reverse", f"{newest}..{sha}", check=False).split()
+    return commit_time(repository, newer[0]) if newer else None, newest
+
+
+def owed_since(repository, sentinel, bundle, tip):
+    """Since when main has had a commit that `bundle`, if any, leaves out and
+    that nothing but the prebuild kept from being bundled. Such a commit is of
+    the version `tip` declares, as an earlier one was released, and either
+    passed its tests, whatever failed later, or follows the last one that
+    failed them. None if there is none."""
+    owed = git(repository, "rev-list", "--first-parent", "--reverse",
+               f"{bundle}..{tip}" if bundle else tip, check=False).split()
+    bump = git(repository, "log", "-1", "--first-parent", "--format=%H", "-G", '^version = "', tip,
+               "--", "Cargo.toml", check=False)
+    if bump in owed:
+        owed = owed[owed.index(bump):]
+    # A bisection can pass an old commit late, and only then can it be built
+    # in place of a failing tip.
+    since = [verdict["finished"] for sha in owed
+             if (verdict := sentinel_verdict(sentinel, sha)).get("passed") is True and verdict.get("finished")]
+    failed = next((index for index in reversed(range(len(owed))) if verdict_failed(sentinel, owed[index])), -1)
+    if owed[failed + 1:]:
+        since.append(commit_time(repository, owed[failed + 1]))
+    return min(filter(None, since), default=None)
+
+
+def health(repository, store, sentinel):
+    """Whether bundles of main keep coming, as (True, None), or (False, why
+    not). (None, None) if that can't be told: main is behind on bundles, but
+    for its own failing tests or an awaited version bump."""
+    tip = (read_json(sentinel / "state.json") or {}).get("compiled")
+    if not tip:
+        return None, None
+    if store.built(tip):
+        return True, None
+    bundles = store.kept()
+    newest = bundles[0][1] if bundles else None
+    last = "There is no bundle" if newest is None else (
+        f"The newest bundle is {newest['sha']} ({newest['version']}), built "
+        f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(newest['built_at']))}")
+    failures = [record for path in store.failures.glob("*.json") if (record := read_json(path))
+                # Failing tests are main's fault, and reported as its.
+                and record.get("status") != "tests failed"
+                and record.get("failed_at", 0) > (newest["built_at"] if newest else 0)]
+    if len(failures) >= FAILING_COMMITS:
+        latest = max(failures, key=lambda record: record["failed_at"])
+        lines = [line.strip() for line in (latest.get("log_tail") or "").splitlines() if line.strip()]
+        reason = f": {lines[-1][:300]}" if lines else ""
+        return False, (f"{last}. Every build since has failed, most recently {latest['sha']}: "
+                       f"{latest['status']}{reason}")
+    behind, bundle = unbundled_since(repository, store, tip)
+    if bundle and (behind is None or time.time() - behind < OVERDUE_SECONDS):
+        return True, None
+    since = None if tip in (read_json(store.root / "released.json") or {}) \
+        else owed_since(repository, sentinel, bundle, tip)
+    if since is None or time.time() - since < OVERDUE_SECONDS:
+        return None, None
+    return False, (f"{last}. Main has had commits to bundle since "
+                   f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(since))}")
+
+
 def starved(repository, store, sha, state):
     """Whether the background prebuild of `sha` is starved, as ("waited" or
     "stale", why), or (None, None)."""
     since = state.get("stopped_since")
     if since and time.time() - since >= STARVED_SECONDS:
         return "waited", f"it has made way for {(time.time() - since) / 60:.0f} min without finishing a bundle"
-    # Only bundles of main's history up to the target say how far behind it
-    # they are.
-    bundled = [(commit_time(repository, receipt["sha"]), receipt["sha"])
-               for _, receipt in store.kept() if is_ancestor(repository, receipt["sha"], sha)]
-    bundled = [entry for entry in bundled if entry[0] is not None]
-    if bundled:
-        # How long main has had commits newer than every bundle: after a quiet
-        # night, the morning's first commit is new, however old the bundle.
-        newest = max(bundled)[1]
-        newer = git(repository, "rev-list", "--first-parent", "--reverse", f"{newest}..{sha}", check=False).split()
-        oldest = commit_time(repository, newer[0]) if newer else None
-        if oldest is not None and time.time() - oldest >= STALE_BUNDLE_SECONDS:
-            return "stale", (f"main has had commits newer than its newest bundle for "
-                             f"{(time.time() - oldest) / 3600:.1f} h")
+    oldest, bundled = unbundled_since(repository, store, sha)
+    if oldest is None or time.time() - oldest < STALE_BUNDLE_SECONDS:
         return None, None
-    built = commit_time(repository, sha)
-    if built is not None and time.time() - built >= STALE_BUNDLE_SECONDS:
-        return "stale", f"there is no bundle, and {sha} is {(time.time() - built) / 3600:.1f} h old"
-    return None, None
+    hours = f"{(time.time() - oldest) / 3600:.1f} h"
+    return "stale", (f"main has had commits newer than its newest bundle for {hours}" if bundled
+                     else f"there is no bundle, and {sha} is {hours} old")
 
 
 def prepare_checkout(repository, sha):
@@ -745,119 +813,104 @@ def open_regular_lock(lock_path, uid):
         return None, None
 
 
-def reclaim_stale_caches(base_cache, keep_paths, keep_ids):
-    """Remove prebuild caches owned by this user whose builder identity no
-    longer matches any entry in `keep_ids`, leaving `keep_paths` and any
-    locked cache still in use by another process untouched."""
-    if not keep_ids:
-        return
-    parent = base_cache.parent
+def private_directory(path, uid):
+    """Whether `path` is a directory that only `uid` can reach into."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700
+
+
+def stale_marker(cache, marker, keep_ids):
+    """Whether `cache` has the file `marker`, or one whose publication was
+    interrupted, and it names none of `keep_ids`."""
+    def is_file(path):
+        with contextlib.suppress(OSError):
+            return stat.S_ISREG(path.lstat().st_mode)
+        return False
+
+    if is_file(cache / marker):
+        text = read_regular_text(cache / marker)
+        return text is not None and text.strip() not in keep_ids
+    return is_file(cache / f"{marker}.pending")
+
+
+@contextlib.contextmanager
+def locked_cache(cache, uid):
+    """Yields whether this process now holds `cache`'s lock, which it does not
+    when another uses the cache or replaced it meanwhile."""
+    fd = None
+    try:
+        with contextlib.suppress(OSError):
+            fd, info = open_regular_lock(cache / ".lock", uid)
+        held = False
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                current = (cache / ".lock").lstat()
+                held = (current.st_dev, current.st_ino) == (info.st_dev, info.st_ino) and private_directory(cache, uid)
+        yield held
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def reclaim_caches(parent, names, marker, keep_paths, keep_ids):
+    """Remove this user's caches in `parent` whose whole name matches `names`
+    and whose `marker` file names none of `keep_ids`, leaving `keep_paths` and
+    any cache another process has locked."""
     uid = os.geteuid()
     try:
-        parent_info = parent.lstat()
-    except OSError:
-        return
-    if not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_uid != uid or (parent_info.st_mode & 0o022):
-        return
-    try:
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
+            return
         entries = list(parent.iterdir())
     except OSError:
         return
-    keyed_pattern = re.compile(rf"^{re.escape(base_cache.name)}-[0-9a-f]{{12}}$")
-    evict_pattern = re.compile(rf"^\.evict-{re.escape(base_cache.name)}(?:-[0-9a-f]{{12}})?$")
     for entry in entries:
-        if entry in keep_paths:
+        # A removal that was interrupted left the cache under this prefix.
+        name = entry.name.removeprefix(EVICTED)
+        if entry in keep_paths or not re.fullmatch(names, name) or not private_directory(entry, uid):
             continue
-        name = entry.name
-        try:
-            info = entry.lstat()
-        except OSError:
+        if entry.name != name:
+            with locked_cache(entry, uid) as held:
+                if held:
+                    rmtree_owned(entry, uid)
             continue
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+        if not stale_marker(entry, marker, keep_ids):
             continue
-        if evict_pattern.fullmatch(name):
-            lock_fd, _ = (None, None)
+        with locked_cache(entry, uid) as held:
+            if not held or not stale_marker(entry, marker, keep_ids):
+                continue
+            evicted = parent / f"{EVICTED}{name}"
             with contextlib.suppress(OSError):
-                lock_fd, _ = open_regular_lock(entry / ".lock", uid)
-            if lock_fd is None:
-                continue
-            try:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    continue
-                rmtree_owned(entry, uid)
-            finally:
-                with contextlib.suppress(OSError):
-                    os.close(lock_fd)
-            continue
-        if name != base_cache.name and not keyed_pattern.fullmatch(name):
-            continue
-        marker = entry / ".cagents-release-cache"
-        pending = entry / ".cagents-release-cache.pending"
-        marker_is_file = False
-        pending_is_file = False
-        with contextlib.suppress(OSError):
-            marker_is_file = stat.S_ISREG(marker.lstat().st_mode)
-        with contextlib.suppress(OSError):
-            pending_is_file = stat.S_ISREG(pending.lstat().st_mode)
-        if not marker_is_file and not pending_is_file:
-            continue
-        if marker_is_file:
-            marker_text = read_regular_text(marker)
-            if marker_text is None or marker_text.strip() in keep_ids:
-                continue
-        lock_path = entry / ".lock"
-        try:
-            lock_fd, lock_stat = open_regular_lock(lock_path, uid)
-        except OSError:
-            continue
-        if lock_fd is None:
-            continue
-        try:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                continue
-            # Re-verify after acquiring the lock that entry and .lock were not replaced.
-            try:
-                cur_entry = entry.lstat()
-                cur_lock = lock_path.lstat()
-            except OSError:
-                continue
-            if (not stat.S_ISDIR(cur_entry.st_mode) or cur_entry.st_uid != uid
-                    or stat.S_IMODE(cur_entry.st_mode) != 0o700):
-                continue
-            if (cur_lock.st_dev, cur_lock.st_ino) != (lock_stat.st_dev, lock_stat.st_ino):
-                continue
-            cur_marker_is_file = False
-            cur_pending_is_file = False
-            with contextlib.suppress(OSError):
-                cur_marker_is_file = stat.S_ISREG(marker.lstat().st_mode)
-            with contextlib.suppress(OSError):
-                cur_pending_is_file = stat.S_ISREG(pending.lstat().st_mode)
-            if not cur_marker_is_file and not cur_pending_is_file:
-                continue
-            if cur_marker_is_file:
-                cur_text = read_regular_text(marker)
-                if cur_text is None or cur_text.strip() in keep_ids:
-                    continue
-            evicted = parent / f".evict-{name}"
-            with contextlib.suppress(OSError):
-                evict_info = evicted.lstat()
-                if stat.S_ISDIR(evict_info.st_mode):
+                if stat.S_ISDIR(evicted.lstat().st_mode):
                     rmtree_owned(evicted, uid)
                 else:
                     evicted.unlink()
             say(f"reclaiming stale prebuild cache {entry}")
-            try:
-                entry.replace(evicted)
-            except OSError:
-                continue
-            rmtree_owned(evicted, uid)
-        finally:
             with contextlib.suppress(OSError):
-                os.close(lock_fd)
+                entry.replace(evicted)
+                rmtree_owned(evicted, uid)
+
+
+def reclaim_stale_caches(base_cache, keep_paths, keep_ids):
+    """Remove the prebuild caches of builders other than `keep_ids`."""
+    if keep_ids:
+        reclaim_caches(base_cache.parent, rf"{re.escape(base_cache.name)}(-[0-9a-f]{{12}})?",
+                       ".cagents-release-cache", keep_paths, keep_ids)
+
+
+def reclaim_superseded_smoke_caches(smoke_cache):
+    """Remove the smoke images of earlier versions beside `smoke_cache`. The
+    checks read an image without its lock, but only this prebuilder runs them
+    here, one at a time."""
+    image, versioned, _ = smoke_cache.name.rpartition("-v")
+    if versioned:
+        reclaim_caches(smoke_cache.parent, rf"{re.escape(image)}(-v[0-9]+)?",
+                       ".cagents-release-smoke-cache", {smoke_cache}, set())
 
 
 def build(repository, store, sentinel, cache, sha, priority, first_tried_at=None):
@@ -884,6 +937,7 @@ def build(repository, store, sentinel, cache, sha, priority, first_tried_at=None
         keep_ids = {cid for cid in (cache_id, main_id) if cid}
         keep_paths = {active_cache, *(keyed_cache_path(cache, cid) for cid in keep_ids)}
         reclaim_stale_caches(cache, keep_paths, keep_ids)
+    reclaim_superseded_smoke_caches(SMOKE_CACHE)
     # Builders predating the shared identity helper can refuse an interrupted
     # publication. Let the current cache owners recover before invoking them,
     # only when the current helper's CACHE_ID matches this commit's builder.
@@ -1125,6 +1179,7 @@ def status(repository, store, sentinel, as_json):
                            for path in store.failures.glob("*.json")),
         "state": read_json(store.root / "state.json") or {},
     }
+    report["healthy"], report["problem"] = health(repository, store, sentinel)
     if building:
         log = store.bundles / f".{building['sha']}.partial/build.log"
         with contextlib.suppress(OSError):
@@ -1133,6 +1188,8 @@ def status(repository, store, sentinel, as_json):
     if as_json:
         print(json.dumps(report, indent=2))
         return 0
+    if report["problem"]:
+        print(f"problem  {report['problem']}")
     for bundle in report["bundles"]:
         print(f"bundled  {bundle['sha']}  {bundle['version']}  "
               f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(bundle['built_at']))}  "

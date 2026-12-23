@@ -59,6 +59,7 @@ mod dispatch;
 #[cfg(test)]
 mod dispatch_tests;
 mod github_avatar;
+mod index_changes;
 mod ingress;
 mod inspector_place;
 mod inspector_toolbar;
@@ -114,6 +115,7 @@ mod worktree_pr_refresh;
 use card_chrome::{FailedPaneLead, PaneFailure};
 use card_helpers::*;
 use card_runtime::*;
+use index_changes::{IndexChangeKind, IndexQueue};
 use lsp_ui::lsp_event_stream;
 #[cfg(test)]
 use lsp_ui::{LspInspectorState, PendingLspJump};
@@ -554,6 +556,8 @@ pub struct Cagents {
     history_ui: history_ui::State,
     refresh_ui: refresh_ui::State,
     source_control_mutations: HashMap<PathBuf, SourceControlMutation>,
+    /// Discards whose answers were lost, until the worktree can be read again.
+    lost_discards: HashMap<ActiveWorktreeKey, Vec<source_control_binding::LostDiscard>>,
     inspector_sources: source_control_ui::InspectorSources,
     inspector_action_card: Option<CardId>,
     operation_recovery: crate::operation_recovery::Shared,
@@ -1620,6 +1624,7 @@ impl Application for Cagents {
             history_ui: history_ui::State::default(),
             refresh_ui: refresh_ui::State::default(),
             source_control_mutations: HashMap::new(),
+            lost_discards: HashMap::new(),
             inspector_sources: source_control_ui::InspectorSources::default(),
             inspector_action_card: None,
             operation_recovery: Default::default(),
@@ -2552,6 +2557,9 @@ impl Application for Cagents {
             Some(refresh) => Task::batch([task, refresh]),
             None => task,
         };
+        // A scroll too brings a dialog into view, or takes it out.
+        #[cfg(target_os = "linux")]
+        self.reconcile_browser_dialogs();
         // Before the chrome popup's surface follows what is open.
         self.reconcile_account_popover();
         #[cfg(target_os = "linux")]

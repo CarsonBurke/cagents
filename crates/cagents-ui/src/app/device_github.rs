@@ -73,10 +73,7 @@ impl Cagents {
     /// `review_repositories`.
     pub(super) fn device_github_host(&self, project_id: ProjectId) -> Option<String> {
         self.repository_load
-            .github_availability
-            .get(&project_id)
-            .and_then(GitHubAvailability::repository_key)
-            .or_else(|| self.repository_load.review_repositories.get(&project_id))
+            .read_repository(project_id)
             .map(GitHubRepoKey::authority)
     }
 

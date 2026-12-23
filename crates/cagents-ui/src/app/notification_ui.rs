@@ -17,6 +17,8 @@ use std::{
 #[derive(Debug, Clone)]
 pub enum Action {
     Snapshot(Snapshot),
+    /// What stopped chats left unfinished changed.
+    Unfinished(Vec<crate::chat::unfinished::Chat>),
     Activated(Target),
     /// The pending automation requests of this project changed, or of any
     /// project while the window was not watching.
@@ -180,6 +182,9 @@ fn read_lifecycle(
     Ok(page)
 }
 
+mod unfinished;
+use unfinished::Unfinished;
+
 struct ManagedActivation {
     agent: crate::agent_execution::Agent,
     display: crate::workspace_model::views::ManagedDisplay,
@@ -191,6 +196,8 @@ struct Pending {
     presence: Option<Presence>,
     preferences: Option<Preferences>,
     acknowledged: BTreeSet<uuid::Uuid>,
+    /// Chats the person says left nothing to do.
+    settled: BTreeSet<TerminalId>,
 }
 
 pub(super) struct Preview {
@@ -211,6 +218,7 @@ pub(super) struct State {
     pub snapshot: Snapshot,
     /// Derived once per broker snapshot, never searched during row rendering.
     pub previews: HashMap<TerminalId, Preview>,
+    pub(super) unfinished: Unfinished,
     preview_generation: u64,
     presence: Arc<Mutex<Presence>>,
     pending: Arc<Mutex<Pending>>,
@@ -261,6 +269,7 @@ impl Default for State {
         Self {
             snapshot: Snapshot::default(),
             previews: HashMap::new(),
+            unfinished: Unfinished::default(),
             preview_generation: 0,
             presence: Arc::new(Mutex::new(Presence::default())),
             pending: Arc::new(Mutex::new(Pending::default())),
@@ -437,6 +446,7 @@ fn observe(
     sender: &async_channel::Sender<Action>,
     presence: &Mutex<Presence>,
     bound: &mut bool,
+    unfinished: &mut Vec<crate::chat::unfinished::Chat>,
 ) -> Result<(), String> {
     let mut client = connect()?;
     let proof = client.proof().clone();
@@ -451,6 +461,7 @@ fn observe(
     sender
         .send_blocking(Action::Snapshot(snapshot))
         .map_err(|error| error.to_string())?;
+    unfinished::observe(&mut client, sender, unfinished)?;
     // Changes made before watching were not pushed to this window.
     // AutomationRequestsChanged(None) reads both automation and command proposals.
     for action in [
@@ -467,11 +478,13 @@ fn observe(
             .next_notification()
             .map_err(|error| error.to_string())?
         {
-            Update::Changed => Action::Snapshot(
-                client
+            Update::Changed => {
+                let snapshot = client
                     .read_notifications()
-                    .map_err(|error| error.to_string())?,
-            ),
+                    .map_err(|error| error.to_string())?;
+                unfinished::observe(&mut client, sender, unfinished)?;
+                Action::Snapshot(snapshot)
+            }
             Update::Activated(session) => Action::Activated(session),
             Update::AutomationProposalsChanged(repository) => {
                 Action::AutomationRequestsChanged(Some(repository))
@@ -548,6 +561,7 @@ fn deliver_control(
             newer.presence = newer.presence.take().or(requests.presence);
             newer.preferences = newer.preferences.or(requests.preferences);
             newer.acknowledged.extend(requests.acknowledged);
+            newer.settled.extend(requests.settled);
             drop(newer);
             if let Some(error) = undelivered.notice
                 && last_error.as_ref() != Some(&error)
@@ -636,6 +650,12 @@ fn deliver(client: &mut ControlClient, requests: &Pending) -> Result<(), Undeliv
             .acknowledge_notification(*id)
             .map_err(|error| Undelivered::of(&error, Some(error.to_string())))?;
     }
+    if !requests.settled.is_empty() {
+        let settled = requests.settled.iter().copied().collect();
+        client
+            .chat_unfinished(crate::chat::unfinished::Request::Settle(settled))
+            .map_err(|error| Undelivered::of(&error, Some(error.to_string())))?;
+    }
     Ok(())
 }
 
@@ -649,9 +669,11 @@ impl Cagents {
         let _ = thread::Builder::new()
             .name("cagents-attention".into())
             .spawn(move || {
+                // Outlives a lost connection, as what the window shows does.
+                let mut unfinished = Vec::new();
                 while !observer.is_closed() {
                     let mut bound = false;
-                    if let Err(error) = observe(&observer, &presence, &mut bound) {
+                    if let Err(error) = observe(&observer, &presence, &mut bound, &mut unfinished) {
                         tracing::debug!(%error, "notification observation disconnected");
                         if bound {
                             let _ = observer.send_blocking(Action::HostDisconnected);
@@ -1232,6 +1254,10 @@ impl Cagents {
             }
             Action::CommandsChanged => self.update_commands(super::command_ui::Action::Changed),
             Action::CommandRequestsChanged => self.command_requests_changed(),
+            Action::Unfinished(chats) => {
+                self.unfinished_changed(chats);
+                Task::none()
+            }
             Action::Snapshot(snapshot) => {
                 self.notification_ui.snapshot_host = self.notification_ui.host.clone();
                 self.notification_ui.snapshot_backend = lifecycle_backend();

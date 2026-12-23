@@ -227,7 +227,7 @@ impl Cagents {
                 .into_iter()
                 .map(|provider| {
                     let account =
-                        self.default_account_for_repository(provider, &project.repository);
+                        self.lasting_account_for_repository(provider, &project.repository);
                     (provider, account.id())
                 })
                 .collect();
