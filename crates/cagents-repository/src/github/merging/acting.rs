@@ -244,9 +244,11 @@ impl Confirmed {
     }
 }
 
-/// `text` ended as a sentence.
+/// `text` ended as a sentence, without the name of the program it came
+/// through, which says nothing to the person.
 fn sentence(text: &str) -> String {
     let text = text.trim();
+    let text = text.strip_prefix("gh: ").unwrap_or(text);
     if text.ends_with(['.', '!', '?']) {
         text.to_owned()
     } else {
