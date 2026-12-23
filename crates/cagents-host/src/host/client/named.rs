@@ -19,7 +19,7 @@ use crate::terminal_ipc::named::{
     StartAttachedReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
     UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders, WorkHoldersReply,
     WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -265,6 +265,11 @@ fn dispatch(
         }
         Some(crate::worktree_deletion::Request::CAPABILITY) => {
             worktrees::delete(host, client_id, frame, proof)
+        }
+        Some(WorktreeCreation::CAPABILITY) => {
+            let WorktreeCreation(request) = payload::<WorktreeCreation>(frame)?;
+            let answer = worktree_creation::answer(host, client_id, stream, &request)?;
+            reply::<WorktreeCreation>(frame, proof, answer, Vec::new())
         }
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)

@@ -2520,14 +2520,21 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Message::WorktreeSetupLoaded {
+            Message::DeviceWorktreeLost {
+                operation,
+                generation,
+                reason,
+            } => self.lose_device_worktree(operation, generation, &reason),
+            Message::DeviceWorktreesListed(result) => self.restore_device_worktrees(result),
+            Message::WorktreeProjectLoaded {
                 project_id,
                 repository,
                 result,
-            } => {
-                self.finish_worktree_setup_load(project_id, repository, result);
-                Task::none()
-            }
+            } => self.finish_worktree_project_load(
+                project_id,
+                repository,
+                result.map(|project| *project),
+            ),
             Message::ToggleWorktreeSetupSkip => {
                 if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.toggle_setup_skip();
@@ -2591,6 +2598,13 @@ impl Cagents {
                 worktree,
                 warnings,
             } => {
+                if crate::device::is_remote() {
+                    return self.enter_created_device_worktree(
+                        project_id,
+                        worktree.path,
+                        &warnings,
+                    );
+                }
                 if let Some(session) = &self.session {
                     session.save_worktrees([WorktreeState {
                         id: worktree.id,

@@ -1,0 +1,131 @@
+//! Serves [`crate::worktree_creation::Request`] to a window on another
+//! computer.
+
+use super::*;
+use crate::{
+    device_service::{self, GitOperation},
+    process::CancellationToken,
+    worktree_creation::{self, FOLLOW, Reply, Request},
+};
+use std::path::Path;
+
+/// Admitted as the ordinary device operation that does the same to the same
+/// repository, so whoever may not create a worktree there may not here.
+fn baseline(request: &Request, root: &Path) -> ClientRequest {
+    ClientRequest::DeviceOperation {
+        operation: device_service::Operation::Git {
+            root: root.to_owned(),
+            operation: if request.changes() {
+                GitOperation::CreateWorktree {
+                    name: String::new(),
+                    branch: String::new(),
+                }
+            } else {
+                GitOperation::Worktrees
+            },
+        },
+    }
+}
+
+fn root(request: &Request) -> &Path {
+    match request {
+        Request::Project { repository } => repository,
+        Request::Trust { primary, .. } | Request::PrepareSetup { primary, .. } => primary,
+        Request::Resolve { input, .. } => &input.repository,
+        Request::Start { request, .. } => &request.repository,
+        Request::PreparePullRequest(target) => &target.repository,
+        Request::ReconcilePullRequest(plan) => &plan.request().repository,
+        // Names a creation rather than a repository.
+        Request::Follow { .. } | Request::Cancel { .. } | Request::Operations => Path::new("/"),
+    }
+}
+
+pub(super) fn answer(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    request: &str,
+) -> Result<String, ProtocolError> {
+    let refused =
+        |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+    let request = Request::decode(request).map_err(refused)?;
+    let baseline = baseline(&request, root(&request));
+    {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(host, client_id, &baseline)?;
+    }
+    // Git can take minutes, which must not hold the fence that shutdown and
+    // upgrades take. A running creation refuses those itself.
+    let creations = host.services().worktree_creations();
+    let reply = match request {
+        Request::Start { request, consent } => {
+            creations.open().map_err(refused)?;
+            // Admitted again with its registration, so a shutdown admitted
+            // meanwhile refuses it and a later one sees it running.
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            admit_shared_request(host, client_id, &baseline)?;
+            creations.start(*request, consent).map(Reply::Progress)
+        }
+        Request::Follow { operation, seen } => creations
+            .follow(operation, seen, Instant::now() + FOLLOW)
+            .map(Reply::Progress),
+        Request::Cancel { operation } => creations.cancel(operation).map(Reply::Progress),
+        Request::Operations => creations.operations().map(Reply::Operations),
+        // Runs to its end without its window, since half of it would be left
+        // for a person to sort out.
+        Request::Trust { .. } | Request::PrepareSetup { .. } | Request::ReconcilePullRequest(_) => {
+            carry_out(request, &CancellationToken::new())
+        }
+        Request::Project { .. } | Request::Resolve { .. } | Request::PreparePullRequest(_) => {
+            abandonment::while_connected(stream, |cancel| carry_out(request, cancel))
+        }
+    };
+    reply.and_then(|reply| reply.encode()).map_err(refused)
+}
+
+/// The steps that keep nothing in the daemon.
+fn carry_out(request: Request, cancel: &CancellationToken) -> Result<Reply, String> {
+    match request {
+        Request::Project { repository } => Ok(Reply::Project(Box::new(
+            worktree_creation::project(&repository, managed_directory(), cancel),
+        ))),
+        Request::Trust { primary, plan } => {
+            worktree_creation::trust(&primary, &plan, cancel).map(|()| Reply::Trusted)
+        }
+        Request::Resolve { mut input, consent } => {
+            // The window can't say where this computer keeps its worktrees.
+            input.managed_directory = managed_directory();
+            Ok(Reply::Resolved(
+                worktree_creation::resolve(&input, consent.as_ref(), cancel).map(Box::new),
+            ))
+        }
+        Request::PrepareSetup {
+            primary,
+            worktree,
+            plan,
+        } => worktree_creation::prepare_setup(&primary, &worktree, &plan, cancel)
+            .map(|prepared| Reply::SetupPrepared(Box::new(prepared))),
+        Request::PreparePullRequest(target) => {
+            crate::pull_request_checkout::prepare(&target, cancel)
+                .map(|prepared| Reply::PullRequest(Box::new(prepared)))
+        }
+        Request::ReconcilePullRequest(plan) => {
+            worktree_creation::reconcile_pull_request(&plan, cancel)
+                .map(|receipt| Reply::Reconciled(Box::new(receipt)))
+        }
+        Request::Start { .. }
+        | Request::Follow { .. }
+        | Request::Cancel { .. }
+        | Request::Operations => unreachable!("answered from the journal"),
+    }
+}
+
+/// Where this computer's own app puts worktrees.
+fn managed_directory() -> String {
+    crate::instance::settings_path()
+        .and_then(|path| crate::settings::load(path).ok())
+        .unwrap_or_default()
+        .managed_worktree_directory
+}

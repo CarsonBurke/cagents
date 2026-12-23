@@ -190,6 +190,8 @@ pub(super) struct State {
     /// they come back by themselves within seconds of the connection.
     pub(super) disconnected: HashSet<ProjectId>,
     pub(super) probe: LostProbe,
+    /// Whether the device has been asked which worktrees it is creating.
+    pub(super) creations_listed: bool,
 }
 
 impl State {
@@ -657,6 +659,7 @@ impl Default for State {
             repositories_read: HashSet::new(),
             disconnected: HashSet::new(),
             probe: LostProbe::default(),
+            creations_listed: false,
         }
     }
 }
@@ -1241,8 +1244,10 @@ impl Cagents {
         };
         self.refresh_sidebar_channels();
         let reconciled = self.reconcile_shared_views();
+        let creations = self.catch_up_device_creations();
         Task::batch([
             reconciled,
+            creations,
             github,
             pull_requests,
             self.enter_chosen_device_project(),
@@ -1318,7 +1323,7 @@ impl Cagents {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 if entry.kind == ProjectEntryKind::CreatedWorktree {
-                    "The device created the worktree but it is no longer in the checkout list."
+                    "The device no longer lists this worktree."
                 } else {
                     "The device could not find a checkout for the selected folder."
                 },
@@ -1660,6 +1665,56 @@ impl Cagents {
         })
     }
 
+    /// The device's own worktree tools, which stand in for the creation
+    /// dialog on a device too old for it: its list, or a new branch started
+    /// from the worktree `from`.
+    fn open_device_worktrees(
+        &mut self,
+        project_id: ProjectId,
+        from: Option<crate::model::WorktreeId>,
+    ) -> Task<Message> {
+        let Some(project) = self.sidebar_model.project(project_id) else {
+            return Task::none();
+        };
+        if project.kind == ProjectKind::Folder {
+            self.status = Some(TransientNotice::warning(
+                "This project is a folder, not a Git repository, so it has no worktrees.",
+            ));
+            return Task::none();
+        }
+        let main = worktree_ui::project_main_checkout(project);
+        let Some(from) = from else {
+            return self.update_device(Action::OpenIn {
+                path: Some(main),
+                panel: Panel::Worktrees,
+            });
+        };
+        let Some(checkout) = project.worktrees.iter().find(|row| row.id == from) else {
+            self.status = Some(TransientNotice::warning(CHECKOUT_NOT_LOADED));
+            return Task::none();
+        };
+        let Some(branch) = checkout.branch.clone() else {
+            self.status = Some(TransientNotice::warning(
+                "This checkout is detached and has no starting branch.",
+            ));
+            return Task::none();
+        };
+        let source_path = checkout.path.clone();
+        let repository = project.repository.clone();
+        if self.refuse_in_deleting_worktree(&source_path) {
+            return Task::none();
+        }
+        self.open_device_branch_worktree(WorktreeSource {
+            project_id,
+            repository,
+            main,
+            base: branch,
+            branch: String::new(),
+            folder: String::new(),
+            recreates: None,
+        })
+    }
+
     /// Carries out a device window's [`SidebarRoute`] for a sidebar action.
     pub(super) fn route_device_sidebar_action(&mut self, route: SidebarRoute) -> Task<Message> {
         match route {
@@ -1682,51 +1737,6 @@ impl Cagents {
                     None => worktree_ui::project_main_checkout(project),
                 };
                 self.browse_device_folder(path)
-            }
-            SidebarRoute::DeviceWorktrees { project_id, from } => {
-                let Some(project) = self.sidebar_model.project(project_id) else {
-                    return Task::none();
-                };
-                if project.kind == ProjectKind::Folder {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "This project is a folder, not a Git repository, so it has no worktrees.",
-                    ));
-                    return Task::none();
-                }
-                let main = worktree_ui::project_main_checkout(project);
-                let Some(from) = from else {
-                    return self.update_device(Action::OpenIn {
-                        path: Some(main),
-                        panel: Panel::Worktrees,
-                    });
-                };
-                let Some(checkout) = project.worktrees.iter().find(|row| row.id == from) else {
-                    self.status =
-                        Some(TransientNotice::warning(Raised::Asked, CHECKOUT_NOT_LOADED));
-                    return Task::none();
-                };
-                let Some(branch) = checkout.branch.clone() else {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "This checkout is detached and has no starting branch.",
-                    ));
-                    return Task::none();
-                };
-                let source_path = checkout.path.clone();
-                let repository = project.repository.clone();
-                if self.refuse_in_deleting_worktree(&source_path) {
-                    return Task::none();
-                }
-                self.open_device_branch_worktree(WorktreeSource {
-                    project_id,
-                    repository,
-                    main,
-                    base: branch,
-                    branch: String::new(),
-                    folder: String::new(),
-                    recreates: None,
-                })
             }
             SidebarRoute::PullRequest {
                 project_id,
@@ -2893,32 +2903,8 @@ impl Cagents {
                             Raised::Asked,
                             "Worktree created on the device.",
                         ));
-                        if let Some(project) = self
-                            .sidebar_model
-                            .projects
-                            .iter_mut()
-                            .find(|project| project.id == source.project_id)
-                        {
-                            // Its listing predates the new worktree: the
-                            // entry waits for the read below, not for one
-                            // already on its way.
-                            project.reloading = true;
-                            self.device_ui.entering = Some(ProjectEntry {
-                                repository: source.repository.clone(),
-                                path,
-                                kind: ProjectEntryKind::CreatedWorktree,
-                                held_registry: self
-                                    .workspace_write_held()
-                                    .then_some(self.workspace_model.identity),
-                            });
-                            let load = self.repository_load_task(
-                                source.repository,
-                                Some(source.project_id),
-                                false,
-                            );
-                            return Task::batch([focus, load]);
-                        }
-                        return focus;
+                        let enter = self.enter_device_worktree(source.project_id, path);
+                        return Task::batch([focus, enter]);
                     }
                     Ok(Reply::Text(text)) => {
                         if matches!(

@@ -1491,6 +1491,17 @@ pub(crate) fn read_response(
     read_frame_decoding(reader, MAX_FRAME_BYTES, Frame::decode)
 }
 
+/// One step of creating a worktree on the daemon's computer: a
+/// `crate::worktree_creation::Request` as JSON, answered by its `Reply` as
+/// JSON. Both omit optional fields, which this encoding cannot represent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCreation(pub String);
+
+impl Operation for WorktreeCreation {
+    const CAPABILITY: Capability = Capability::WorktreeCreation;
+    type Reply = String;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

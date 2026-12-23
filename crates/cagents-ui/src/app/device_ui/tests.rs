@@ -2285,29 +2285,21 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
             })
         );
     }
+    // Creating one asks in this window's dialog and runs on the device; its
+    // row here cancels, edits or retries it.
     for action in [
         command(sidebar::ProjectCommand::NewWorktree),
+        command(sidebar::ProjectCommand::NewWorktreeFromBranch),
         SidebarAction::NewWorktree {
             project_id,
             repository: "/srv/demo/.git".into(),
         },
+        SidebarAction::CancelWorktreeOperation(crate::model::OperationId::new()),
+        SidebarAction::EditWorktreeOperation(crate::model::OperationId::new()),
+        SidebarAction::RetryWorktreeOperation(crate::model::OperationId::new()),
     ] {
-        assert_eq!(
-            sidebar_route(&action),
-            Some(SidebarRoute::DeviceWorktrees {
-                project_id,
-                from: None
-            }),
-            "{action:?}"
-        );
+        assert_eq!(sidebar_route(&action), None, "{action:?}");
     }
-    assert_eq!(
-        sidebar_route(&command(sidebar::ProjectCommand::NewWorktreeFromBranch)),
-        Some(SidebarRoute::DeviceWorktrees {
-            project_id,
-            from: Some(worktree_id)
-        }),
-    );
     // Deletion runs through the local confirmation, by the device's Git.
     for action in [
         command(sidebar::ProjectCommand::Delete),
@@ -2404,7 +2396,6 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         None
     );
     for action in [
-        SidebarAction::RetryWorktreeOperation(crate::model::OperationId::new()),
         command(sidebar::ProjectCommand::OpenEditor("code".into())),
         SidebarAction::OpenFileInEditor {
             key,
@@ -3286,12 +3277,30 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     assert_eq!(app.device_ui.path, linked.display().to_string());
     settle(&mut app);
 
-    // New worktree uses the device's worktree tools at the main checkout.
+    // New worktree asks in the same dialog as on this computer. A device
+    // too old for it offers its own worktree tools, at the main checkout.
+    let outdated = |app: &mut Cagents, repository: PathBuf, project_id| {
+        assert!(!app.device_ui.open);
+        assert!(app.dialogs.worktree.is_some());
+        drop(app.update(Message::WorktreeProjectLoaded {
+            project_id,
+            repository,
+            result: Err(crate::device_service::Unanswered::Outdated(
+                "demo runs an older cagents.".into(),
+            )),
+        }));
+        assert!(app.dialogs.worktree.is_none());
+        assert!(app.device_ui.open);
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some("demo runs an older cagents.")
+        );
+    };
     drop(app.update(Message::Sidebar(SidebarAction::NewWorktree {
         project_id,
         repository: main.join(".git"),
     })));
-    assert!(app.device_ui.open);
+    outdated(&mut app, main.join(".git"), project_id);
     assert_eq!(app.device_ui.panel, Panel::Worktrees);
     assert_eq!(app.device_ui.path, main.display().to_string());
     settle(&mut app);
@@ -3303,6 +3312,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         worktree_id: Some(linked_id),
         command: sidebar::ProjectCommand::NewWorktreeFromBranch,
     })));
+    outdated(&mut app, main.join(".git"), project_id);
     app.device_ui.directory = PathBuf::from("/unrelated");
     assert!(app.device_ui.open);
     drop(app.update_device(Action::WorktreeBranch("topic/derived".into())));
@@ -3378,7 +3388,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         worktree_id: None,
         command: sidebar::ProjectCommand::NewWorktree,
     })));
-    assert!(app.device_ui.open);
+    outdated(&mut app, main.join(".git"), project_id);
     assert!(app.device_ui.worktree_name.is_empty());
     settle(&mut app);
 
@@ -3422,6 +3432,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         command: sidebar::ProjectCommand::NewWorktree,
     })));
     assert_eq!(app.device_ui.panel, Panel::Files);
+    assert!(app.dialogs.worktree.is_none());
     settle(&mut app);
 
     // Before its checkouts load, a project's worktree tools still open in
@@ -3439,6 +3450,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         project_id: unloaded,
         repository: "/srv/device-only/other/.git".into(),
     })));
+    outdated(&mut app, "/srv/device-only/other/.git".into(), unloaded);
     assert_eq!(app.device_ui.path, "/srv/device-only/other");
     settle(&mut app);
 
@@ -5517,10 +5529,7 @@ fn a_created_device_worktree_waits_for_its_own_listing() {
     ));
     assert!(app.device_ui.entering.is_some());
     assert_eq!(app.active_workspace, workspace_before);
-    assert!(!noticed(
-        &app,
-        "The device created the worktree but it is no longer in the checkout list."
-    ));
+    assert!(!noticed(&app, "The device no longer lists this worktree."));
 
     // The project's own listing names the new worktree: it opens.
     let generation = app.repository_load.generations[&project.id];

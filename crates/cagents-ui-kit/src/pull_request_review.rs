@@ -88,8 +88,9 @@ impl Default for QuestionIds {
     }
 }
 
+pub use cagents::pull_request_checkout as checkout;
 pub use cagents::review_cache as cache;
-pub mod checkout;
+pub use checkout::CheckoutTarget;
 pub mod checkout_ui;
 mod description;
 pub mod discussion;
@@ -124,40 +125,6 @@ pub struct ReviewTarget {
     pub repository: GitHubRepoKey,
     pub worktree: PathBuf,
     pub pull_request: Arc<PullRequest>,
-}
-
-/// A checkout always starts from the exact commit shown by the review. The
-/// private fetch ref can move when another window refreshes the same PR.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckoutTarget {
-    pub repository: PathBuf,
-    pub number: u64,
-    pub head: crate::repository::Oid,
-    pub pull_request: Option<PullRequestKey>,
-    pub head_ref_name: String,
-    pub head_repository: Option<GitHubRepoKey>,
-}
-
-impl CheckoutTarget {
-    /// A caller without a forge identity can still request a local commit checkout.
-    pub fn read_only(repository: PathBuf, number: u64, head: crate::repository::Oid) -> Self {
-        Self {
-            repository,
-            number,
-            head,
-            pull_request: None,
-            head_ref_name: String::new(),
-            head_repository: None,
-        }
-    }
-
-    pub fn suggested_branch(&self) -> String {
-        if self.head_ref_name.is_empty() {
-            format!("pr/{}", self.number)
-        } else {
-            self.head_ref_name.clone()
-        }
-    }
 }
 
 /// Whether a file's local viewed mark matches GitHub's.

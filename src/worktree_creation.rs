@@ -1,0 +1,274 @@
+//! Creating a worktree, and what a window asks about one, on the computer the
+//! window works with.
+//!
+//! A window on this computer runs the creation itself, against the journal in
+//! its own session. A device window hands the same steps to the device's
+//! daemon, which keeps the journal there: a creation belongs to the computer
+//! it runs on, so it outlives the window, the link and a restart of the
+//! daemon, and any window on that computer can find out how it ended.
+//!
+//! [`Request`] and [`Reply`] cross the wire as JSON inside
+//! [`WorktreeCreation`](crate::terminal_ipc::named::WorktreeCreation), like
+//! [`crate::device_service::Operation::Repository`] does: these types omit
+//! optional fields, which the frames' own encoding cannot.
+
+use crate::{
+    model::OperationId,
+    pull_request_checkout::{self as pull_request, CheckoutTarget, PreparedCheckout},
+    repository::{
+        CancellationToken, CreateWorktreeRequest, ExistingPrCheckoutPlan,
+        PrWorktreeCreationConsent, RepositoryError, RepositoryService, ValidationError,
+        VerifiedPrCheckout, WorktreeInput, WorktreeOperationReport, WorktreeProgressStage,
+    },
+    worktree_setup::{self, SetupPlan, SetupPreparation},
+};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[cfg(feature = "ui")]
+mod window;
+#[cfg(feature = "ui")]
+pub use window::*;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    /// What the creation dialog shows about a repository before anything is
+    /// typed. Changes nothing.
+    Project {
+        repository: PathBuf,
+    },
+    /// Records that a person approved this exact setup plan.
+    Trust {
+        primary: PathBuf,
+        plan: SetupPlan,
+    },
+    /// Turns what a person typed into an exact request, without starting it.
+    /// The daemon's own setting replaces the input's managed directory.
+    Resolve {
+        input: WorktreeInput,
+        consent: Option<PrWorktreeCreationConsent>,
+    },
+    /// Starts a resolved creation. Asking again for one already started
+    /// answers how it is going, so a lost reply can be asked for again.
+    Start {
+        request: Box<CreateWorktreeRequest>,
+        consent: Option<PrWorktreeCreationConsent>,
+    },
+    /// Answers once the creation gets past `seen` or finishes, or after
+    /// [`FOLLOW`] without either.
+    Follow {
+        operation: OperationId,
+        seen: Option<WorktreeProgressStage>,
+    },
+    Cancel {
+        operation: OperationId,
+    },
+    /// The creations this computer's journal remembers, the running ones and
+    /// those that need a person first.
+    Operations,
+    /// Copies the files a plan names into a created worktree, and answers with
+    /// its commands to run if the plan is trusted.
+    PrepareSetup {
+        primary: PathBuf,
+        worktree: PathBuf,
+        plan: SetupPlan,
+    },
+    /// What checking a pull request out would do. Changes no checkout, though
+    /// it adds the pull request's source as a remote where none names it.
+    PreparePullRequest(CheckoutTarget),
+    /// Brings a confirmed existing checkout to the pull request's head.
+    ReconcilePullRequest(Box<ExistingPrCheckoutPlan>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reply {
+    Project(Box<Project>),
+    Trusted,
+    Resolved(Result<Box<CreateWorktreeRequest>, Refusal>),
+    Progress(Progress),
+    Operations(Vec<Operation>),
+    SetupPrepared(Box<SetupPreparation>),
+    PullRequest(Box<PreparedCheckout>),
+    Reconciled(Box<VerifiedPrCheckout>),
+}
+
+/// How long the daemon holds a [`Request::Follow`] with nothing to say. One
+/// idle exchange a minute costs a slow link nothing, and notices a link that
+/// died without saying so.
+pub const FOLLOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The most creations [`Request::Operations`] answers with.
+pub const MAX_OPERATIONS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Progress {
+    Running(Option<WorktreeProgressStage>),
+    Finished(Box<WorktreeOperationReport>),
+    /// This computer never started the creation.
+    Unknown,
+}
+
+/// A creation in a computer's journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Operation {
+    Running {
+        request: Box<CreateWorktreeRequest>,
+        generation: u64,
+        stage: Option<WorktreeProgressStage>,
+    },
+    Finished(Box<WorktreeOperationReport>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    /// Where this computer's settings put a new worktree, relative to the
+    /// repository unless absolute.
+    pub managed_directory: String,
+    /// The repository's `.cagents/worktree.toml`, or why it can't be used.
+    pub setup: Result<Option<Setup>, String>,
+}
+
+/// What `.cagents/worktree.toml` resolved to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setup {
+    pub primary: PathBuf,
+    pub plan: SetupPlan,
+    pub trusted: bool,
+}
+
+/// Why a creation could not be resolved, keeping apart what a person can
+/// correct in the field they typed it in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Refusal {
+    Invalid(ValidationError),
+    Other(String),
+}
+
+impl From<RepositoryError> for Refusal {
+    fn from(error: RepositoryError) -> Self {
+        match error {
+            RepositoryError::Validation(invalid) => Self::Invalid(invalid),
+            error => Self::Other(error.to_string()),
+        }
+    }
+}
+
+impl From<ValidationError> for Refusal {
+    fn from(error: ValidationError) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // Worded as the error it came from.
+            Self::Invalid(error) => error.fmt(formatter),
+            Self::Other(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl Request {
+    pub fn encode(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(unencodable)
+    }
+
+    pub fn decode(request: &str) -> Result<Self, String> {
+        serde_json::from_str(request).map_err(|error| error.to_string())
+    }
+
+    /// Whether carrying it out writes to a repository on this computer.
+    pub fn changes(&self) -> bool {
+        match self {
+            Self::Project { .. }
+            | Self::Resolve { .. }
+            | Self::Follow { .. }
+            | Self::Operations => false,
+            Self::Trust { .. }
+            | Self::Start { .. }
+            | Self::Cancel { .. }
+            | Self::PrepareSetup { .. }
+            // Adds the pull request's source as a remote where none names it.
+            | Self::PreparePullRequest(_)
+            | Self::ReconcilePullRequest(_) => true,
+        }
+    }
+}
+
+impl Reply {
+    pub fn encode(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(unencodable)
+    }
+
+    pub fn decode(reply: &str) -> Result<Self, String> {
+        serde_json::from_str(reply).map_err(|error| error.to_string())
+    }
+}
+
+/// JSON is text, so the one thing it can't carry is a path that isn't.
+fn unencodable(error: serde_json::Error) -> String {
+    format!("A path here isn't valid UTF-8, which cagents can't send to another computer: {error}")
+}
+
+/// The dialog's facts about `repository` on this computer.
+pub fn project(
+    repository: &Path,
+    managed_directory: String,
+    cancel: &CancellationToken,
+) -> Project {
+    Project {
+        managed_directory,
+        setup: setup(repository, cancel),
+    }
+}
+
+fn setup(repository: &Path, cancel: &CancellationToken) -> Result<Option<Setup>, String> {
+    if !repository.exists() {
+        return Ok(None);
+    }
+    let Ok(primary) = worktree_setup::primary_checkout(repository, cancel) else {
+        return Ok(None);
+    };
+    let Some(plan) = worktree_setup::load(&primary).map_err(|error| error.to_string())? else {
+        return Ok(None);
+    };
+    let trusted =
+        worktree_setup::is_trusted(&primary, &plan, cancel).map_err(|error| error.to_string())?;
+    Ok(Some(Setup {
+        primary,
+        plan,
+        trusted,
+    }))
+}
+
+pub fn trust(primary: &Path, plan: &SetupPlan, cancel: &CancellationToken) -> Result<(), String> {
+    worktree_setup::trust(primary, plan, cancel).map_err(|error| error.to_string())
+}
+
+pub fn resolve(
+    input: &WorktreeInput,
+    consent: Option<&PrWorktreeCreationConsent>,
+    cancel: &CancellationToken,
+) -> Result<CreateWorktreeRequest, Refusal> {
+    pull_request::resolve_request(input, consent, cancel).map_err(Refusal::from)
+}
+
+pub fn prepare_setup(
+    primary: &Path,
+    worktree: &Path,
+    plan: &SetupPlan,
+    cancel: &CancellationToken,
+) -> Result<SetupPreparation, String> {
+    worktree_setup::prepare(primary, worktree, plan, false, cancel)
+        .map_err(|error| error.to_string())
+}
+
+pub fn reconcile_pull_request(
+    plan: &ExistingPrCheckoutPlan,
+    cancel: &CancellationToken,
+) -> Result<VerifiedPrCheckout, String> {
+    RepositoryService::system("git")
+        .reconcile_existing_pr_checkout(plan, cancel)
+        .map_err(|error| error.to_string())
+}
