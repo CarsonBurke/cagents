@@ -50,7 +50,7 @@ data class AgentsChrome(val summary: String?, val notice: Boolean) {
     companion object {
         const val NEEDS_YOU = "An agent needs you"
 
-        /** For [showing] agents' notifications under [content], [unseen] of them posted since the app was last open. */
+        /** For [showing] agents' notifications under [content], [unseen] of them not seen in the app yet. */
         fun of(showing: Int, unseen: Int, content: LockScreenContent): AgentsChrome = when {
             showing <= 0 -> AgentsChrome(summary = null, notice = false)
             else -> AgentsChrome(

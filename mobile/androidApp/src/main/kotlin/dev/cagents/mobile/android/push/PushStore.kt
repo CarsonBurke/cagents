@@ -118,7 +118,7 @@ class PushStore(private val prefs: SharedPreferences) : WakeLedgerStore {
             prefs.edit().putStringSet(SHOWN, value).apply()
         }
 
-    /** The keys of the alerts showing when the app was last open: the person has seen those, so the lock screen's notice is for others. */
+    /** The keys of the alerts the person has seen in the app: the lock screen's notice is for others. */
     @get:Synchronized
     @set:Synchronized
     var seen: Set<String>

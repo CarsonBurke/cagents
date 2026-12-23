@@ -39,7 +39,7 @@ class AgentNotifications(
     private val nameOf: (computer: String) -> String?,
     /** Whether the phone has several, so each notification says which. */
     private val several: () -> Boolean,
-    /** Whether the app is open, where the person sees what waits. */
+    /** Whether the app shows what waits: it is open, and past its lock. */
     private val inApp: () -> Boolean,
     /** How they show on a secure lock screen; see [LockScreenContent]. */
     private val lockScreen: () -> LockScreenContent = { LockScreenContent.AsSystemDecides },
@@ -84,12 +84,14 @@ class AgentNotifications(
         val store = storeOf(computer) ?: return
         val posted = posted(computer)
         val plan = AgentAlerts.plan(AgentAlerts.of(sessions, notices), posted, store.shown, seenInApp)
+        val showing = posted.associate { it.session to it.key } - plan.cancel.toSet() + plan.post.map { it.alert.session to it.alert.key }
+        store.seen = AgentAlerts.retainSeen(store.seen, showing.values) + AgentAlerts.seenBefore(plan.post, posted, seenInApp)
         var content = lockScreen()
         var quiet = false
         while (true) {
             plan.cancel.forEach { cancelAgent(computer, it) }
             plan.post.forEach { post(computer, it, content, quiet) }
-            reconcile(computer, posted.mapTo(HashSet()) { it.session } - plan.cancel.toSet() + plan.post.map { it.alert.session }, content)
+            reconcile(computer, showing.keys, content)
             // The app lock turned on or off meanwhile; what was just posted
             // may not be among the active notifications yet for the
             // switch to find, so post it again under the new rule.
@@ -120,7 +122,10 @@ class AgentNotifications(
             store.shown = AgentAlerts.retainShown(alerts, shown)
             plan.cancel.toSet()
         }
-        reconcile(computer, posted.mapTo(HashSet()) { it.session } - cancelled, lockScreen())
+        val left = posted.filter { it.session !in cancelled }
+        // Attention lists them, from the computer itself.
+        if (inApp()) store.seen = left.mapTo(HashSet()) { it.key }
+        reconcile(computer, left.mapTo(HashSet()) { it.session }, lockScreen())
         // The app has the computer's own list, so "an agent needs you, open
         // cagents to see which" has been answered: it shows which.
         manager.cancel(computer, UNKNOWN)
@@ -213,7 +218,10 @@ class AgentNotifications(
             .plus(settling.current().keys.filter { it.startsWith(prefix) })
             .forEach { cancelAgent(computer, it.removePrefix(prefix)) }
         (CHROME + UNKNOWN).forEach { manager.cancel(computer, it) }
-        storeOf(computer)?.shown = emptySet()
+        storeOf(computer)?.run {
+            shown = emptySet()
+            seen = emptySet()
+        }
     }
 
     /**
@@ -341,6 +349,10 @@ class AgentNotifications(
             if (again) offer(offers(shown.notification), direct = false)
             setProgress(0, 0, false).setOnlyAlertOnce(false).setGroupAlertBehavior(Notification.GROUP_ALERT_ALL)
         }
+        // It alerts for the lock screen too, though the request was seen.
+        storeOf(answer.computer)?.let { store ->
+            shown.notification.extras.getString(KEY)?.let { store.seen = AgentAlerts.unsee(store.seen, it) }
+        }
         // Swiped away meanwhile, its summary went too.
         reconcile(answer.computer, posted(answer.computer).mapTo(HashSet()) { it.session }, lockScreen())
     }
@@ -464,10 +476,21 @@ class AgentNotifications(
         val showing = agentsShowing(active)
         val computers = showing.keys + active.filter { it.id in CHROME }.mapNotNull { it.tag }
         computers.forEach { reconcile(it, showing[it].orEmpty(), content) }
-        // Under the app lock this too is a plain card, which opening the app is all it asks for.
-        if (content == LockScreenContent.NeedsYouOnly && inApp()) {
-            active.filter { it.id == UNKNOWN }.forEach { manager.cancel(it.tag, UNKNOWN) }
+    }
+
+    /**
+     * The person opened the app, past its lock: what shows now is seen, and
+     * the lock screen's notices go. The agents' own notifications stay.
+     */
+    @Synchronized
+    fun appOpened() {
+        val active = manager.activeNotifications
+        val showing = agentsShowing(active)
+        showing.forEach { (computer, sessions) ->
+            storeOf(computer)?.seen = alertKeys(computer, sessions, active).values.toSet()
         }
+        val computers = showing.keys + active.filter { it.id in CHROME }.mapNotNull { it.tag }
+        computers.forEach { reconcile(it, showing[it].orEmpty(), lockScreen()) }
     }
 
     /**
@@ -574,11 +597,10 @@ class AgentNotifications(
     /**
      * Shows [computer]'s summary and notice as [AgentsChrome] says for the
      * agents [showing], posting only what changed: this runs on every update
-     * the app sees while open, which leaves no notice and none due for them.
+     * the app sees while open.
      */
     private fun reconcile(computer: String, showing: Set<String>, content: LockScreenContent) {
         val active = manager.activeNotifications
-        if (inApp()) storeOf(computer)?.seen = alertKeys(computer, showing, active).values.toSet()
         val unseen = unseen(computer, showing, active)
         val chrome = AgentsChrome.of(showing.size, unseen.size, content)
         val title = chrome.summary
@@ -630,11 +652,9 @@ class AgentNotifications(
         }.toMap()
     }
 
-    /** Those of [computer]'s agents [showing] whose notification came since the app was last open. */
-    private fun unseen(computer: String, showing: Set<String>, active: Array<StatusBarNotification>): Set<String> {
-        val seen = storeOf(computer)?.seen.orEmpty()
-        return alertKeys(computer, showing, active).filterValues { it !in seen }.keys
-    }
+    /** Those of [computer]'s agents [showing] whose notification the person hasn't seen in the app. */
+    private fun unseen(computer: String, showing: Set<String>, active: Array<StatusBarNotification>): Set<String> =
+        AgentAlerts.unseen(alertKeys(computer, showing, active), storeOf(computer)?.seen.orEmpty())
 
     /** Whether any of [computer]'s agents [showing] waits for an answer, rather than having failed. */
     private fun anyAsks(computer: String, showing: Set<String>, active: Array<StatusBarNotification>): Boolean {

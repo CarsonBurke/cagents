@@ -305,8 +305,9 @@ lock-screen setting says, and the full notifications once it is unlocked.
 Everything else the app posts is secret there, answers and failures to send
 one included, and a separate notice (`LockedNotice`) names the computer. It
 says "An agent needs an answer", or "An agent needs you" when runs only
-failed, and offers no answers. It stays in the shade after unlocking, doesn't
-alert, and goes away with the agents' notifications. With the app lock off, Android's setting decides: where it
+failed, and offers no answers. It doesn't alert, and a tap opens Attention.
+It goes once the app is open and past its lock, or with the last of the agents'
+notifications, and comes back for an alert the person hasn't seen in the app. With the app lock off, Android's setting decides: where it
 hides sensitive content, the lock screen shows "An agent needs you"; its
 default shows the full notification. Turning the app lock on or off shows the
 notifications already posted under the new rule, without alerting again. Opening
