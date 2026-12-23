@@ -42,6 +42,13 @@ impl Link {
     }
 }
 
+/// Makes a new key for an endpoint in `directory`, replacing the one there.
+pub fn new_endpoint_key(directory: &Path) -> io::Result<()> {
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).map_err(|error| io::Error::other(error.to_string()))?;
+    files::write(&directory.join(ENDPOINT_KEY), &key)
+}
+
 /// Replaces a file in a link's directory, readable by its owner alone.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     files::write(path, bytes)

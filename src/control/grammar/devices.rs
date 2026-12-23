@@ -33,6 +33,29 @@ pub enum DeviceCommand {
         /// A linked device's name.
         name: String,
     },
+    /// Pair with another computer, to use it as a device from anywhere.
+    #[command(
+        after_help = "Run `cagents remote-access invite` on the other computer first, and paste what it shows here. Links to other computers must be on: see `cagents device pairing`."
+    )]
+    Pair {
+        /// What to call it, instead of its own name.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Forget a paired computer and the keys that open it.
+    Unpair {
+        /// The paired computer's device name.
+        name: String,
+    },
+    /// Turn links between this computer and paired ones on or off.
+    #[command(
+        after_help = "They are off until you turn them on. Turning them off ends those that are open, in both directions, within seconds; paired computers stay paired."
+    )]
+    Pairing {
+        /// Whether they are on.
+        #[arg(value_enum)]
+        links: Switch,
+    },
     /// Archive one retired device-window layout and its claim on detached offline storage.
     #[command(
         after_help = "See the offline device-window retirement procedure in docs/persistence.md before applying."
@@ -74,6 +97,12 @@ pub enum DeviceCommand {
         #[arg(long, conflicts_with_all = ["yes", "interrupt", "wait_for_idle"])]
         check: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Switch {
+    On,
+    Off,
 }
 
 impl DeviceCommand {

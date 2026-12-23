@@ -620,7 +620,7 @@ WantedBy=default.target
 
 /// `text`, a path, as the executable word in a systemd command line.
 /// Specifiers expand in that word, while dollar signs stay literal.
-fn systemd_executable(text: &str) -> String {
+pub(super) fn systemd_executable(text: &str) -> String {
     if text
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c))
@@ -657,7 +657,7 @@ fn program_of(unit: &str) -> Option<PathBuf> {
 /// update keeps pointing at the installed version, such as an installation's
 /// `current/bin/cagents` or a package's `/usr/bin/cagents`, rather than this
 /// version's own file, which a later update removes.
-fn stable_program() -> Result<PathBuf, AppError> {
+pub(super) fn stable_program() -> Result<PathBuf, AppError> {
     let current = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .map_err(|error| {
@@ -727,17 +727,21 @@ fn choose_program(
 }
 
 /// Where the user manager reads a user's own units.
-fn unit_path() -> Result<PathBuf, AppError> {
+pub(super) fn units() -> Result<PathBuf, AppError> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .ok_or_else(|| AppError::new("daemon_boot", "Neither XDG_CONFIG_HOME nor HOME is set"))?;
-    Ok(config.join("systemd/user").join(UNIT))
+    Ok(config.join("systemd/user"))
+}
+
+fn unit_path() -> Result<PathBuf, AppError> {
+    Ok(units()?.join(UNIT))
 }
 
 /// Whether this user's manager runs from boot, when `loginctl` says.
-fn linger() -> Option<bool> {
+pub(super) fn linger() -> Option<bool> {
     let output = Command::new("loginctl")
         .args(["show-user", &user_id(), "--property=Linger", "--value"])
         .stdin(std::process::Stdio::null())
@@ -770,7 +774,7 @@ fn user_id() -> String {
     unsafe { libc::getuid() }.to_string()
 }
 
-fn systemctl(arguments: &[&str]) -> Result<(), AppError> {
+pub(super) fn systemctl(arguments: &[&str]) -> Result<(), AppError> {
     systemctl_output(arguments).map(drop)
 }
 

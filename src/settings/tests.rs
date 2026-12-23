@@ -1151,6 +1151,21 @@ fn the_daemon_reads_only_whether_to_resume_after_a_reboot() {
     assert!(resume_sessions_after_reboot(directory.path()).is_err());
 }
 
+/// `cagents-link` reads the file itself, by the name it exports.
+#[test]
+fn links_to_other_computers_are_off_until_turned_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let enabled = || boolean_preference(&path, cagents_link::SETTING, false).unwrap();
+    save(&path, &AppSettings::default()).unwrap();
+    assert!(!enabled());
+    save_computer_links(&path, true).unwrap();
+    assert!(enabled());
+    assert!(load(&path).unwrap().computer_links);
+    save_computer_links(&path, false).unwrap();
+    assert!(!enabled());
+}
+
 #[test]
 fn the_daemon_reads_the_saved_commit_credit_setting() {
     let directory = tempfile::tempdir().unwrap();

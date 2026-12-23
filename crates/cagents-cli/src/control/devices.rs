@@ -2,6 +2,7 @@
 //! whether sessions here may use them. See [`cagents::device_trust`].
 
 use super::*;
+mod pair;
 use cagents::device_trust::{DeviceRelayStatus, LinkKey, LinkStatus, RelayState, Reply, Request};
 
 use cagents::control::grammar::devices::*;
@@ -32,6 +33,12 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
     {
         return retire_window(&offline_data_dir, &slot, apply_offline, legacy_fresh);
     }
+    let command = match command {
+        DeviceCommand::Pair { name } => return pair::pair(name),
+        DeviceCommand::Unpair { name } => return pair::unpair(&name),
+        DeviceCommand::Pairing { links } => return pair::switch(links == Switch::On),
+        command => command,
+    };
     // This computer's daemon first: selecting the device routes every later
     // connection there.
     let mut local = control_daemon_client()?;
@@ -65,7 +72,7 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
             })?;
             Ok(CommandOutput {
                 command: "device.link",
-                data: json!({ "device": name, "host": device.host, "agents_allowed": allow_agents }),
+                data: json!({ "device": name, "host": device.ssh_host(), "agents_allowed": allow_agents }),
                 human: if allow_agents {
                     format!("Linked {name}. Sessions on this computer may use it.")
                 } else {
@@ -75,7 +82,11 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
                 },
             })
         }
-        DeviceCommand::Update { .. } | DeviceCommand::RetireWindow { .. } => {
+        DeviceCommand::Update { .. }
+        | DeviceCommand::RetireWindow { .. }
+        | DeviceCommand::Pair { .. }
+        | DeviceCommand::Unpair { .. }
+        | DeviceCommand::Pairing { .. } => {
             unreachable!("handled before the local daemon")
         }
         DeviceCommand::AllowAgents { name } => set_allowed(&mut trust, name, true),
@@ -366,7 +377,7 @@ fn on_device<T>(
 }
 
 /// How the device names this computer.
-fn label() -> String {
+pub(super) fn label() -> String {
     let mut buffer = [0u8; 256];
     // SAFETY: the pointer and length describe `buffer`, which outlives the
     // call; gethostname writes at most that many bytes into it.
@@ -433,7 +444,8 @@ fn format_device_list(
                 .map(|entry| &entry.state);
             let mut row = json!({
                 "name": device.name,
-                "host": device.host,
+                "host": device.ssh_host(),
+                "paired": device.peer(),
                 "linked": link.is_some(),
                 "agents_allowed": link.is_some_and(|link| link.agents_allowed),
                 "relay": relay_state.map(relay_json_state),
@@ -460,7 +472,7 @@ fn format_device_list(
             lines.push(format!(
                 "{:<16}  {:<24}  {:<12}  {}",
                 device.name,
-                device.host,
+                device.ssh_host().unwrap_or("paired computer"),
                 match link {
                     None => "not linked",
                     Some(link) if link.agents_allowed => "allowed",
