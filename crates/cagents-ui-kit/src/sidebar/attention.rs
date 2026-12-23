@@ -112,7 +112,7 @@ impl State {
             Self::Limited => (
                 Mark::Glyph(Icon::UsageLimit),
                 Tone::Attention,
-                "Stopped by a usage limit",
+                "Out of usage",
             ),
             Self::Failed => (
                 Mark::Glyph(Icon::Error),
@@ -174,6 +174,15 @@ impl State {
             Mark::Glyph(icon) => Some(icon),
             Mark::Spinner => Some(Icon::AgentWorking),
             Mark::Dot => None,
+        }
+    }
+
+    /// The mark of what a stopped chat left unfinished: a failure's, or that
+    /// of work that may not be finished.
+    pub fn of_left(fact: &Fact) -> Self {
+        match Failure::of(fact) {
+            Some(_) => Self::Failed,
+            None => Self::Unconfirmed,
         }
     }
 
@@ -738,7 +747,7 @@ mod tests {
         assert_eq!(limited.state(), Some(State::Limited));
         assert_eq!(limited.working, 0);
         assert_eq!(limited.activity(), None);
-        assert_eq!(limited.description(), "1 agent stopped by a usage limit");
+        assert_eq!(limited.description(), "1 agent out of usage");
         assert_eq!(
             Summary::card(Some(ActivityState::Working), false, None)
                 .limited(false)
@@ -760,7 +769,7 @@ mod tests {
         assert_eq!(worktree.state(), Some(State::Limited));
         assert_eq!(
             worktree.description(),
-            "1 agent stopped by a usage limit, 1 agent working"
+            "1 agent out of usage, 1 agent working"
         );
         worktree.remove(limited);
         assert_eq!(worktree.state(), Some(State::Working));

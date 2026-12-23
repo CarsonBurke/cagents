@@ -201,6 +201,34 @@ fn only_mark_as_done_settles_what_a_row_shows() {
     assert_eq!(window.outside(), [None, None]);
 }
 
+/// The Candidates list is told of every stopped chat, open here or not, and
+/// marks what it left as done where the record is an earlier session's.
+#[test]
+fn stopped_chats_are_known_by_their_sessions_and_settled_by_their_records() {
+    let mut window = Window::new();
+    let session = window.session();
+    let (earlier, elsewhere) = (TerminalId::new(), TerminalId::new());
+    window.told(vec![
+        cut_off(earlier, session.launch.provider, Some(CONVERSATION)),
+        cut_off(elsewhere, Provider::Claude, None),
+    ]);
+    let known: BTreeSet<_> = window
+        .app
+        .unfinished_chats()
+        .map(|(chat, _)| chat)
+        .collect();
+    assert_eq!(known, BTreeSet::from([earlier, elsewhere, session.id]));
+
+    drop(window.app.mark_chats_done(&[session.id]));
+    assert!(window.settled().contains(&earlier));
+    let left: Vec<_> = window
+        .app
+        .unfinished_chats()
+        .map(|(chat, _)| chat)
+        .collect();
+    assert_eq!(left, [elsewhere]);
+}
+
 /// Looking at a failed chat leaves its mark, in the row and on its tab, and
 /// "Next failed" keeps going to it. Trying again ends both, and the filter
 /// keeps the row where it was; so does "Mark as done".

@@ -616,12 +616,18 @@ impl Cagents {
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card)
                     && let Some(handle) = runtime.handle().cloned()
                 {
-                    runtime.usage_limit = handle.limit();
+                    let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
+                    let limit_changed = previous != runtime.usage_limit;
                     runtime.set_agent_addresses(handle.agent_addresses());
-                    self.sidebar_state
-                        .set_card_limited(target.card, runtime.usage_limit.is_some());
+                    let limited = runtime.usage_limit.is_some();
+                    self.sidebar_state.set_card_limited(target.card, limited);
                     self.sidebar_state
                         .set_card_schedule(target.card, handle.schedule());
+                    if limit_changed {
+                        self.refresh_limit_rows();
+                    } else {
+                        self.refresh_candidate_halts();
+                    }
                 }
                 // A new request can reject before its first Changed
                 // wake reaches this window. Historical reopen alone

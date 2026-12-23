@@ -74,6 +74,7 @@ mod state;
 mod worktree_panel;
 #[cfg(test)]
 use context_menus::{file_row_key, new_entry_commands};
+pub(crate) use project_list::MARK_DONE_LABEL;
 #[cfg(test)]
 use project_list::{
     CardContextCommand, ChannelContextCommand, ChannelMenuCommand, ContextCommand, FailureWord,
@@ -847,17 +848,26 @@ pub enum StandIn<'a> {
     Waiting(&'a str),
 }
 
-/// What the stopped chats a row speaks for left unfinished.
+/// The kind of a [`Fact`](crate::chat::unfinished::Fact) a window tells its
+/// rows of a chat whose account has no usage left. Such a chat goes on by
+/// itself or waits for the person, so there is nothing to mark as done.
+pub const OUT_OF_USAGE: &str = "out_of_usage";
+
+/// What the stopped chats a row speaks for left unfinished, or that they have
+/// no usage left.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unfinished {
+    /// Whether the person can mark any of it as done.
+    pub settles: bool,
     /// What the row says beside its title of what is no failure. A failure
     /// has a mark and a word of its own, from the row's
     /// [`AttentionSummary`].
     pub words: Option<Arc<str>>,
     /// What its tooltip and accessible name say.
     pub described: Arc<str>,
-    /// The failures `described` tells of, which a count beside it need not.
-    failures: AttentionSummary,
+    /// The failures and limits `described` tells of, which a count beside it
+    /// need not.
+    counted: AttentionSummary,
 }
 
 impl Unfinished {
@@ -876,11 +886,15 @@ impl Unfinished {
             return None;
         }
         facts.sort_by_key(|(failure, _)| std::cmp::Reverse(*failure));
-        let mut failures = AttentionSummary::default();
+        let mut counted = AttentionSummary::default();
         let mut described = String::new();
         let mut more = 0_usize;
         for (index, (failure, fact)) in facts.iter().enumerate() {
-            failures.add(AttentionSummary::default().failing(*failure));
+            counted.add(
+                AttentionSummary::default()
+                    .failing(*failure)
+                    .limited(fact.kind == OUT_OF_USAGE),
+            );
             if index >= DESCRIBED {
                 more += 1;
                 continue;
@@ -905,7 +919,8 @@ impl Unfinished {
                 .find(|(failure, _)| failure.is_none())
                 .map(|(_, fact)| fact.words.as_str().into()),
             described: described.into(),
-            failures,
+            settles: facts.iter().any(|(_, fact)| fact.kind != OUT_OF_USAGE),
+            counted,
         })
     }
 
@@ -915,16 +930,18 @@ impl Unfinished {
         this.filter(|_| {
             matches!(
                 attention.state(),
-                None | Some(AttentionState::Unread | AttentionState::Background)
+                None | Some(
+                    AttentionState::Unread | AttentionState::Background | AttentionState::Limited
+                )
             )
         })
         .and_then(|left| left.words.as_deref())
     }
 
-    /// `attention` in words, without the failures [`Self::described`] says
-    /// more of beside it.
+    /// `attention` in words, without what [`Self::described`] says more of
+    /// beside it.
     fn news(this: Option<&Self>, attention: AttentionSummary) -> String {
-        this.map_or(attention, |left| attention.without(left.failures))
+        this.map_or(attention, |left| attention.without(left.counted))
             .description()
     }
 }

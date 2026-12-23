@@ -3860,6 +3860,7 @@ impl Cagents {
             .set_channel_selected(self.durable.active_channel.is_some());
         self.sync_failures();
         self.refresh_attention_projection();
+        let limited_cards = self.limited_cards();
         let registry = self.workspace_model.identity;
         let durable = &self.durable;
         let mut cards = HashMap::new();
@@ -4011,6 +4012,7 @@ impl Cagents {
                         chats += 1;
                     }
                     unfinished.extend(self.notification_ui.unfinished.fact(card));
+                    unfinished.extend(limited_cards.get(&card.id));
                     backgrounds.extend(state.card_background(*id));
                     let attention = state.card_attention(*id);
                     // Only a chat's connection reports a schedule, so one
@@ -4216,9 +4218,9 @@ impl Cagents {
 
 impl Cagents {
     /// What the rows outside the channels say of the scheduled chats they
-    /// show, of what resting ones left running and of what stopped ones left
-    /// unfinished, as a channel's row
-    /// says of its own: a worktree's or checkout's, a pane's, and a folded
+    /// show, of what resting ones left running, of what stopped ones left
+    /// unfinished and of those out of usage, as a channel's row says of its
+    /// own: a worktree's or checkout's, a pane's, and a folded
     /// header's. Where a chat shows depends on the pane checkouts and
     /// attention owners the worktree pass derives after the channels', so
     /// both passes end here.
@@ -4242,12 +4244,14 @@ impl Cagents {
         }
         self.sidebar_state.set_row_schedules(row_schedules);
         self.channel_ui.row_schedule_changes_at = changes_at;
+        let limited_cards = self.limited_cards();
         let unfinished = self
             .sidebar_state
             .chat_rows(
                 &self.durable,
                 &self.sidebar_model.projects,
-                self.unfinished_cards(),
+                self.unfinished_cards()
+                    .chain(limited_cards.iter().map(|(card, fact)| (*card, fact))),
             )
             .into_iter()
             .filter_map(|(row, facts)| Some((row, sidebar::Unfinished::of(facts)?)))

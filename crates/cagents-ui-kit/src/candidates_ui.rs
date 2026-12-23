@@ -44,9 +44,9 @@ use crate::{
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
     settings::PullRequestFilter,
-    sidebar::SidebarProject,
+    sidebar::{AttentionState, SidebarProject},
     ui_controls::{Icon, listbox::option_id},
-    work::{Board, Forge},
+    work::{Board, Forge, WorkSession as _},
     work_ui::{self, CardRef},
 };
 
@@ -99,6 +99,17 @@ impl Seen {
             Some(_) => Self::Current,
         }
     }
+}
+
+/// What keeps an agent from finishing its work, other than a question for the
+/// person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Halt {
+    /// Its account has no usage left, as [`crate::agents_ui::out_of_usage`]
+    /// says it.
+    OutOfUsage(String),
+    /// It stopped before it was done, and nobody asked it to.
+    Stopped(crate::chat::unfinished::Fact),
 }
 
 /// A pull request the window knows a candidate's worktree has.
@@ -288,6 +299,10 @@ pub enum Action {
     ClearSelection,
     /// Asks to dismiss what is selected and still open.
     DismissSelected,
+    /// Opens the chat of the agent on a row that stopped.
+    OpenChat(TerminalId),
+    /// The person says the selected rows' stopped agents left nothing to do.
+    SettleSelected,
     /// The person confirmed dismissing these candidates.
     DismissConfirmed {
         ids: Vec<CandidateId>,
@@ -367,6 +382,10 @@ pub enum Effect {
     /// Ask the person to confirm dismissing these, with what goes with them,
     /// answering [`Action::DismissConfirmed`].
     ConfirmDismiss(Vec<Candidate>),
+    /// Open this agent's chat.
+    OpenChat(TerminalId),
+    /// Tell the daemon the person is done with what these chats left.
+    Settle(Vec<TerminalId>),
     /// Dismiss each candidate, answering [`Action::Dismissed`].
     Discard {
         ids: Vec<CandidateId>,
@@ -409,6 +428,8 @@ pub struct State {
     /// why it last failed while the list shows what was read before.
     list: ListRead,
     sessions: Vec<Session>,
+    /// What keeps each chat's agent from finishing, by the chat.
+    halts: HashMap<TerminalId, Halt>,
     facts: Facts,
     /// The facts' projects revision, so they are read again only when the
     /// projects change.
@@ -482,6 +503,7 @@ impl State {
             // Answers to the pages of before name visits that stay outdated.
             visit: self.visit,
             unsent,
+            halts: std::mem::take(&mut self.halts),
             ..Self::default()
         };
     }
@@ -575,6 +597,79 @@ impl State {
             self.facts_revision = Some(revision);
             self.facts = Facts::of(projects);
         }
+    }
+
+    /// Takes what keeps each chat's agent from finishing. The rows look it up
+    /// as they are drawn, so none is worked out again.
+    pub fn set_halts(&mut self, halts: HashMap<TerminalId, Halt>) {
+        self.halts = halts;
+    }
+
+    /// What keeps the agents on `row` from finishing, by their chats: those in
+    /// its worktree, and the one that filed it, which the board no longer
+    /// lists once it exits. Nothing while an agent there goes on, or waits
+    /// for the person: the row says that instead.
+    fn halts(&self, row: &Row) -> HashMap<TerminalId, &Halt> {
+        let agents = row
+            .item
+            .and_then(|item| self.board.as_ref()?.items.get(item))
+            .into_iter()
+            .flat_map(|item| &item.sessions)
+            .filter(|session| session.is_agent());
+        let goes_on = |session: &crate::work::Session| {
+            let state = AttentionState::of_activity(session.state);
+            state.is_some_and(AttentionState::waits_on_user)
+                || match self.halts.get(&session.id) {
+                    // Its provider can still call this work.
+                    Some(Halt::OutOfUsage(_)) => false,
+                    // It is being tried again, which the daemon says next.
+                    Some(Halt::Stopped(_)) => matches!(
+                        session.state,
+                        ActivityState::Working | ActivityState::Background
+                    ),
+                    None => session.is_live(),
+                }
+        };
+        if agents.clone().any(goes_on) {
+            return HashMap::new();
+        }
+        let filed_by = row
+            .filed
+            .and_then(|filed| self.candidates.get(filed))
+            .filter(|candidate| candidate.state != CandidateState::Discarded)
+            .and_then(|candidate| Some(candidate.author.as_ref()?.session));
+        agents
+            .map(|session| session.id)
+            .chain(filed_by)
+            .filter_map(|chat| Some((chat, self.halts.get(&chat)?)))
+            .collect()
+    }
+
+    /// The one of [`Self::halts`] that `row` tells of: the latest to stop,
+    /// and a usage limit only where none did.
+    fn halt(&self, row: &Row) -> Option<(TerminalId, &Halt)> {
+        self.halts(row)
+            .into_iter()
+            .max_by_key(|(chat, halt)| match halt {
+                Halt::OutOfUsage(_) => (false, None, *chat),
+                Halt::Stopped(fact) => (true, fact.at_ms, *chat),
+            })
+    }
+
+    /// Every chat that stopped on each selected row that has one, so that a
+    /// row marked as done doesn't go on to tell of another.
+    fn selected_stopped(&self) -> Vec<Vec<TerminalId>> {
+        self.selected_rows()
+            .into_iter()
+            .map(|row| {
+                self.halts(row)
+                    .into_iter()
+                    .filter(|(_, halt)| matches!(halt, Halt::Stopped(_)))
+                    .map(|(chat, _)| chat)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|stopped| !stopped.is_empty())
+            .collect()
     }
 
     pub fn facts(&self) -> &Facts {
@@ -861,6 +956,14 @@ impl State {
                     return Vec::new();
                 }
                 vec![Effect::ConfirmDismiss(targets)]
+            }
+            Action::OpenChat(chat) => vec![Effect::OpenChat(chat)],
+            Action::SettleSelected => {
+                let stopped = self.selected_stopped().concat();
+                if stopped.is_empty() {
+                    return Vec::new();
+                }
+                vec![Effect::Settle(stopped)]
             }
             Action::DismissConfirmed {
                 ids,

@@ -9,7 +9,7 @@ use super::*;
 use crate::agent_execution::{Operation, Reply, directory::Scope};
 use crate::candidates::{self as wire, CandidateId, Request, Response};
 use crate::candidates_ui::{
-    Action, Dismissals, Effect, LIST_ID, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
+    Action, Dismissals, Effect, Halt, LIST_ID, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
     page::{Action as PageAction, Effect as PageEffect, Shown},
 };
 use crate::work_ui::{CardRef, Destination};
@@ -92,6 +92,11 @@ impl Cagents {
         effects.extend(self.candidates_ui.update(action));
         if answered {
             self.sync_worktree_candidates();
+        }
+        if list_succeeded {
+            // "Until tomorrow" is true only for a day, and a reset passes
+            // without a word from the chat.
+            self.refresh_candidate_halts();
         }
         let mut tasks = effects
             .into_iter()
@@ -203,7 +208,31 @@ impl Cagents {
     pub(super) fn show_candidates_board(&mut self) {
         if self.candidates_enabled() && self.work_ui.shows_candidates() {
             self.candidates_ui.show_board(self.work_ui.board());
+            self.refresh_candidate_halts();
         }
+    }
+
+    /// Hands the view what keeps each chat's agent from finishing its work,
+    /// from what the window is told anyway.
+    pub(super) fn refresh_candidate_halts(&mut self) {
+        if !(self.candidates_enabled() && self.work_ui.shows_candidates()) {
+            return;
+        }
+        let mut halts: HashMap<_, _> = self
+            .unfinished_chats()
+            .map(|(chat, fact)| (chat, Halt::Stopped(fact.clone())))
+            .collect();
+        // A turn its limit failed is over for want of usage.
+        halts.extend(self.cards.values().filter_map(|runtime| {
+            let CardRuntime::Chat(runtime) = runtime else {
+                return None;
+            };
+            Some((
+                runtime.session.id,
+                Halt::OutOfUsage(runtime.out_of_usage()?),
+            ))
+        }));
+        self.candidates_ui.set_halts(halts);
     }
 
     /// Takes the window's projects and settings again, as the Worktrees view
@@ -345,6 +374,10 @@ impl Cagents {
                 move |result| Action::Listed(ticket, result),
             ),
             Effect::Page(effect) => self.candidate_page_effect(effect),
+            Effect::OpenChat(chat) => {
+                self.handle_chat_ui(chat_ui::Action::OpenSession(chat.to_string()))
+            }
+            Effect::Settle(chats) => self.mark_chats_done(&chats),
             Effect::ConfirmDismiss(targets) => self.ask_candidates_dismissal(targets),
             Effect::Discard {
                 ids,

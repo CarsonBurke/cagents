@@ -678,7 +678,7 @@ fn a_limit_is_told_in_words_that_stay_true_after_it_resets() {
         says(stopped(None, Some("6pm")), NOW),
         "Ran out of usage. Claude Code said it resets 6pm."
     );
-    assert_eq!(says(stopped(None, None), NOW), "Ran out of usage");
+    assert_eq!(says(stopped(None, None), NOW), "Out of usage");
 }
 
 #[test]

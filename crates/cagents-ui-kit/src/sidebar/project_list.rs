@@ -2817,7 +2817,7 @@ fn root_left_unfinished(project: &SidebarProject, nav: &NavigationListState) -> 
     project.kind == ProjectKind::Folder
         && nav
             .row_unfinished(ChatRow::Worktree(project.id, folder_root(project)))
-            .is_some()
+            .is_some_and(|left| left.settles)
 }
 
 pub fn is_primary_worktree(repository: &Path, worktree: &Path) -> bool {
@@ -3920,7 +3920,7 @@ pub(super) fn channel_view(
                 channel.id,
                 inert,
                 selection_count,
-                channel.unfinished.is_some(),
+                channel.unfinished.as_ref().is_some_and(|left| left.settles),
                 new_slot,
             ),
             deletion,
@@ -4113,7 +4113,7 @@ pub(super) fn card_view(
             crate::interaction::tooltip(control, tip),
             card.id,
             modal_open,
-            unfinished.is_some(),
+            unfinished.is_some_and(|left| left.settles),
             new_slot,
         )),
         SelectionRow::Card(card.id),
@@ -4365,14 +4365,15 @@ fn in_progress_row(
             channel.id,
             modal_open,
             nav.rows.group_size(SelectionRow::Channel(channel.id)),
-            channel.unfinished.is_some(),
+            channel.unfinished.as_ref().is_some_and(|left| left.settles),
             nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
         ),
         InProgressItem::Card(card) => card_context_controls(
             control,
             card.id,
             modal_open,
-            nav.row_unfinished.contains_key(&ChatRow::Card(card.id)),
+            nav.row_unfinished(ChatRow::Card(card.id))
+                .is_some_and(|left| left.settles),
             nav.opens_in_new_slot(SelectionRow::Card(card.id)),
         ),
     };
@@ -4563,7 +4564,7 @@ pub(super) struct ChannelContextCommand(
 );
 
 /// What a row's menu calls settling what its stopped chats left unfinished.
-pub(super) const MARK_DONE_LABEL: &str = "Mark as done";
+pub(crate) const MARK_DONE_LABEL: &str = "Mark as done";
 
 /// What a row's menu calls opening it in a new slot of the workspace.
 const NEW_SLOT_LABEL: &str = "Open in new slot";
@@ -4959,7 +4960,10 @@ pub(super) fn worktree_view(
             github_ready,
             ProjectMenus { primary, ..menus },
             selection_count,
-            row_state.unfinished.is_some(),
+            row_state
+                .unfinished
+                .as_ref()
+                .is_some_and(|left| left.settles),
         ),
         deletion,
         compact,
