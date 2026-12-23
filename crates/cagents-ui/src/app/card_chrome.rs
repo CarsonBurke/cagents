@@ -1359,6 +1359,8 @@ impl Cagents {
             .retain(|target| *target != card);
         self.slots_ui.recent_panes.retain(|target| *target != card);
         self.tab_history.retain(|target| target != card);
+        // The usage limit of a closed chat stops nobody's work.
+        self.refresh_candidate_halts();
     }
 
     pub(super) fn fail_runtime(&mut self, card: CardId, message: String) {
