@@ -726,11 +726,19 @@ fn push(
     directory: Option<String>,
     signals: &mut Vec<Signal>,
 ) {
-    // Short options may be given together, as in `-fn`.
-    let short = |arg: &str, option: char| {
-        arg.strip_prefix('-')
-            .is_some_and(|flags| !flags.starts_with(['-', 'o']) && flags.contains(option))
+    // Short options may be given together, as in `-fn`. What follows an `o`
+    // among them is its value, which is the next argument where nothing does.
+    let shorts = |arg: &str| {
+        let flags = arg
+            .strip_prefix('-')
+            .filter(|rest| !rest.starts_with('-'))?;
+        Some(match flags.split_once('o') {
+            Some((flags, value)) => (flags.to_owned(), value.is_empty()),
+            None => (flags.to_owned(), false),
+        })
     };
+    let short =
+        |arg: &str, option: char| shorts(arg).is_some_and(|(flags, _)| flags.contains(option));
     // Its report reads as a push's does.
     if args.iter().any(|arg| arg == "--dry-run" || short(arg, 'n')) {
         return;
@@ -766,7 +774,10 @@ fn push(
         match arg.as_str() {
             "--delete" | "--tags" | "--mirror" | "--all" => deleting = true,
             arg if short(arg, 'd') => deleting = true,
-            "--repo" | "--push-option" | "-o" | "--receive-pack" | "--exec" => {
+            "--repo" | "--push-option" | "--receive-pack" | "--exec" => {
+                iter.next();
+            }
+            arg if shorts(arg).is_some_and(|(_, value_follows)| value_follows) => {
                 iter.next();
             }
             arg if arg.starts_with('-') => {}
