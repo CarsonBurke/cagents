@@ -394,6 +394,14 @@ one's changed files with their GitHub **viewed** marks under a header that shows
 progress and links to GitHub. To open one that has merged or closed, search for
 its number, such as `#123`, and choose **Open #123**.
 
+A pull request opens on its description. Its start is shown whole, and each
+section below as one line, the heading and the first sentence, which opens in
+place when you press it. **Expand all sections**, above the description, opens
+them all, and descriptions you read later start the way you left it. Choosing a
+file shows its diff instead; **Description**, above the files, leads back.
+Pictures are links, and a description with parts written in HTML, which aren't
+shown, says so and links to GitHub.
+
 A pull request pane stays in the worktree or channel where you opened it.
 Worktree discovery and background GitHub refreshes update metadata without
 opening reviews in another workspace or moving focus to them.
@@ -450,8 +458,8 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   and jumps to the next unviewed file. Navigation reveals collapsed ancestors
   and skips hidden viewed files. Each file shows its comment and unresolved
   discussion counts; the viewed progress stays visible above the list.
-- One pane serves each repository, and a restored pane reopens its pull request
-  once GitHub has been read.
+- One pane serves each repository, and a restored pane reopens its pull request,
+  at the file you left it on, once GitHub has been read.
 - Settings → Links → **Open pull requests in** switches rows back to plain
   links.
 
@@ -653,10 +661,11 @@ request opens at its first uncommitted change in the diff editor; when it has
 none, its source control comes into view. A row stays marked while a pane shows
 its work.
 
-Point at a pull request's row for its buttons: review it, open it on GitHub, or
-list its checks beneath the row, the ones most in need of attention first; choose
-a check to open its page. A row's menu copies a pull request's number, link,
-title or branch, and opens a worktree's folder.
+Point at a pull request's row for its buttons: review its changes, from the first
+file you haven't viewed, open it on GitHub, or list its checks beneath the row,
+the ones most in need of attention first; choose a check to open its page. A
+row's menu copies a pull request's number, link, title or branch, and opens a
+worktree's folder.
 
 **Source control** shows the changes and files of one worktree and names its
 branch: the one the conversation runs in, when it made changes there, else the

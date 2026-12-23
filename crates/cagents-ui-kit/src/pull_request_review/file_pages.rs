@@ -206,7 +206,9 @@ impl State {
                 // cursor even if GitHub no longer lists some of their paths.
                 self.pages.revalidate.retain(|_, origin| *origin != cursor);
                 self.cache_dirty = true;
-                if self.pages.seek_unviewed {
+                if self.landing.is_some() {
+                    self.land();
+                } else if self.pages.seek_unviewed {
                     self.next_unviewed();
                 }
             }

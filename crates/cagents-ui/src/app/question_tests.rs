@@ -998,6 +998,8 @@ fn a_usage_reset_withdrawn_behind_the_focused_pane_leaves_focus_alone() {
 /// is in front of it; and Escape doesn't answer it where it doesn't show.
 #[test]
 fn an_existing_checkout_offer_takes_the_keyboard_only_where_it_is_seen() {
+    use crate::pull_request_review::Action;
+
     if isolated_fixture_case(concat!(
         module_path!(),
         "::an_existing_checkout_offer_takes_the_keyboard_only_where_it_is_seen"
@@ -1036,6 +1038,9 @@ fn an_existing_checkout_offer_takes_the_keyboard_only_where_it_is_seen() {
             panic!("a pull request pane");
         };
         pane.file_panel_collapsed = Some(true);
+        let file = RepoPath::parse("src/main.rs").unwrap();
+        drop(pane.review.update(Action::SelectFile(file)));
+        drop(pane.review.take_effects());
     });
     assert!(takes_nothing(opening), "a hidden offer takes nothing");
     let task = app.update(escape());
@@ -1044,11 +1049,21 @@ fn an_existing_checkout_offer_takes_the_keyboard_only_where_it_is_seen() {
     let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
         panic!("a pull request pane");
     };
+    drop(pane.review.update(Action::ShowDescription(7)));
+    drop(pane.review.take_effects());
+    assert_eq!(
+        asked(pull_request_pane(&app)),
+        Some(Question::UseExistingCheckout),
+        "Escape left it to find above the description"
+    );
+    let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
+        panic!("a pull request pane");
+    };
     pane.file_panel_collapsed = Some(false);
     assert_eq!(
         asked(pull_request_pane(&app)),
         Some(Question::UseExistingCheckout),
-        "and Escape left it to find when the files show again"
+        "and when the files show again"
     );
     assert_eq!(
         tests::focused(
