@@ -191,8 +191,8 @@ class WakeCheck(
             val wait = current.waitBeforeCheck(now(), gap)
             if (checks == maxChecks) return Outcome.Later(wait)
             if (wait > Duration.ZERO) {
-                // Started too soon, as after a check another run made: run again later rather than hold here.
-                if (checks == 0) return Outcome.Later(wait)
+                // Waited out here, even before the first check: several runs
+                // queued by a burst of wakes would otherwise each queue another.
                 sleep(wait)
                 continue
             }

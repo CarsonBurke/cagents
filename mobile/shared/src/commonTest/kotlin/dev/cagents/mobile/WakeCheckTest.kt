@@ -127,10 +127,14 @@ class WakeCheckTest {
     }
 
     @Test
-    fun aCheckTooSoonAfterTheLastRunsLater() = runTest {
+    fun aCheckTooSoonAfterTheLastWaitsOutTheGap() = runTest {
         val rig = Rig(Ledger(WakeLedger(lastCheckAt = 97_000).woken(WakeKind.Needed)))
-        assertEquals(WakeCheck.Outcome.Later(7.seconds), rig.check(glanced).run())
-        assertEquals(0, rig.looks)
+        assertEquals(WakeCheck.Outcome.Done, rig.check(glanced).run())
+        assertEquals(listOf(7.seconds), rig.slept)
+        assertEquals(1, rig.looks)
+        // Another run the same burst queued finds nothing left, and queues none.
+        assertEquals(WakeCheck.Outcome.Done, rig.check(glanced).run())
+        assertEquals(1, rig.looks)
     }
 
     @Test
