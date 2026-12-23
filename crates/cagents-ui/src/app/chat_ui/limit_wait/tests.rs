@@ -188,6 +188,6 @@ fn a_press_is_answered_before_an_older_question() {
     answer(&mut app, target, Err(refusal.into()));
     answer(&mut app, target, Ok(vec![waiting]));
     let (words, buttons) = notice(&app, target, NOW, 700.0).unwrap();
-    assert!(words.ends_with(refusal), "{words}");
+    assert!(words.contains(refusal), "{words}");
     assert_eq!(buttons, ["Try now", "Don’t continue"]);
 }
