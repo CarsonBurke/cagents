@@ -36805,7 +36805,7 @@ fn a_refused_background_close_is_reported_with_a_way_back() {
     assert!(!app.has_close_failure_notices());
 }
 
-/// The notice's Reopen puts the conversation back on a pane attached to the
+/// The notice's Open puts the conversation back on a pane attached to the
 /// provider still running it, never a second provider beside it, and the
 /// notice goes.
 #[test]

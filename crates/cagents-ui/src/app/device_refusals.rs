@@ -380,6 +380,9 @@ pub(super) fn computer_name(device: DeviceKey) -> String {
     place(device).name()
 }
 
+/// What the window calls the computer it runs on.
+pub(super) const THIS_COMPUTER: &str = "this computer";
+
 /// The computer a device key names, as the window speaks of it.
 #[derive(Debug, PartialEq)]
 enum Place {
@@ -395,7 +398,7 @@ enum Place {
 impl Place {
     fn name(self) -> String {
         match self {
-            Self::ThisComputer => "this computer".to_owned(),
+            Self::ThisComputer => THIS_COMPUTER.to_owned(),
             Self::Named(name) => name,
             Self::Unknown => "another computer".to_owned(),
         }

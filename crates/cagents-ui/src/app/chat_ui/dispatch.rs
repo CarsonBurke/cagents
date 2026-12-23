@@ -4278,6 +4278,7 @@ impl Cagents {
             }
             Action::DismissCloseRefusal(target) => return self.dismiss_close_refusal(target),
             Action::ReopenRefusedClose(session) => return self.reopen_refused_close(session),
+            Action::StopRefusedChat(session) => return self.stop_refused_chat(session),
             Action::RetryParkedStop(target, generation) => {
                 return self.retry_parked_stop(target, generation);
             }

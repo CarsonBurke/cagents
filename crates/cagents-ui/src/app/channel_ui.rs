@@ -51,21 +51,84 @@ pub(super) fn close_captured_chat(
     source: crate::chat::Session,
 ) -> Result<(), String> {
     let socket = endpoint.socket_path().map_err(|error| error.to_string())?;
-    let Some(mut client) = connect_for_chat_close(&socket, &source)? else {
+    let Some(mut client) =
+        connect_for_chat_close(&socket, &source).map_err(ChatCloseConnectError::into_reason)?
+    else {
         return Ok(());
     };
     close_captured_chat_with(&mut client, &source)
 }
 
+/// A connection to stop `source` over, or `None` when no daemon runs and it
+/// is known to have ended with it. Nothing has been asked of the daemon yet
+/// when this fails, so one that didn't answer is told apart from a refusal:
+/// the stop is still to be sent.
 pub(super) fn connect_for_chat_close(
     socket: &std::path::Path,
     source: &crate::chat::Session,
-) -> Result<Option<crate::control::ControlClient>, String> {
-    let client = connect(socket)?;
+) -> Result<Option<crate::control::ControlClient>, ChatCloseConnectError> {
+    let client = try_connect(socket).map_err(|error| {
+        if unanswered(&error) {
+            ChatCloseConnectError::Unanswered(cannot_close_sessions(&error))
+        } else {
+            ChatCloseConnectError::Refused(cannot_close_sessions(&error))
+        }
+    })?;
     if client.is_none() {
-        no_daemon_captured_close_result(source)?;
+        no_daemon_captured_close_result(source).map_err(ChatCloseConnectError::Refused)?;
     }
     Ok(client)
+}
+
+/// Why no connection was made to stop a conversation over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ChatCloseConnectError {
+    /// The daemon is there but didn't answer in time, or the connection
+    /// broke: asked again later, it may well take the stop.
+    Unanswered(String),
+    /// Asking again changes nothing by itself.
+    Refused(String),
+}
+
+impl ChatCloseConnectError {
+    pub(super) fn into_reason(self) -> String {
+        match self {
+            Self::Unanswered(reason) | Self::Refused(reason) => reason,
+        }
+    }
+}
+
+/// Finding the daemon, or starting it, before a stop is tried again.
+impl From<crate::terminal::HostedTerminalStartError> for ChatCloseConnectError {
+    fn from(error: crate::terminal::HostedTerminalStartError) -> Self {
+        use crate::terminal::HostedTerminalStartError as E;
+        let slow = match &error {
+            E::Connect(error) | E::HostProtocol(error) => unanswered(error),
+            E::HostSocket { source, .. } => source.kind() != std::io::ErrorKind::PermissionDenied,
+            E::HostReadyTimeout { .. } | E::UpdateInProgress(_) => true,
+            _ => false,
+        };
+        let reason = error.to_string();
+        if slow {
+            Self::Unanswered(reason)
+        } else {
+            Self::Refused(reason)
+        }
+    }
+}
+
+/// Whether `error`, from connecting, means only that the daemon is slow or
+/// went away meanwhile. One of another version, or that turns this window
+/// away, answers the same however often it is asked.
+fn unanswered(error: &crate::control::ControlError) -> bool {
+    use crate::{control::ControlError as E, terminal::ipc::FrameError};
+    match error {
+        E::Connect(error) => error.kind() != std::io::ErrorKind::PermissionDenied,
+        E::ReplyTimeout { .. } | E::ConnectionClosed | E::Frame(FrameError::Io(_)) => true,
+        E::NotSent(error) => unanswered(error),
+        E::Remote { retryable, .. } | E::ConnectionRejected { retryable, .. } => *retryable,
+        _ => false,
+    }
 }
 
 fn no_daemon_captured_close_result(source: &crate::chat::Session) -> Result<(), String> {
@@ -429,6 +492,16 @@ fn no_daemon_close_result(sessions: &[CardKind]) -> Result<(), String> {
 /// A connection to the daemon, or `None` when no daemon is running. Retained
 /// native owners can outlive it, so callers must not treat this as their exit.
 fn connect(socket: &std::path::Path) -> Result<Option<crate::control::ControlClient>, String> {
+    try_connect(socket).map_err(|error| cannot_close_sessions(&error))
+}
+
+fn cannot_close_sessions(error: &crate::control::ControlError) -> String {
+    format!("Cannot reach the daemon to close sessions: {error}")
+}
+
+fn try_connect(
+    socket: &std::path::Path,
+) -> Result<Option<crate::control::ControlClient>, crate::control::ControlError> {
     match crate::control::ControlClient::connect(socket) {
         Ok(client) => Ok(Some(client)),
         Err(crate::control::ControlError::Connect(error))
@@ -439,9 +512,7 @@ fn connect(socket: &std::path::Path) -> Result<Option<crate::control::ControlCli
         {
             Ok(None)
         }
-        Err(error) => Err(format!(
-            "Cannot reach the daemon to close sessions: {error}"
-        )),
+        Err(error) => Err(error),
     }
 }
 

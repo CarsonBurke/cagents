@@ -1585,7 +1585,7 @@ impl Cagents {
         !self.notices.is_empty()
             || self.has_terminal_save_notices()
             || self.has_close_failure_notices()
-            || self.has_parked_stop_notices()
+            || self.unsettled_stop_severity().is_some()
             || self.has_refused_view_seeds()
             || self
                 .save_health
@@ -1716,8 +1716,10 @@ impl Cagents {
         // From the log, not `self.status`: `update` drains that slot into the
         // log on every message, so reading it here would almost always see
         // `None` and fall back to a warning glyph for an error.
-        let seed_severity = (self.has_refused_view_seeds() || self.has_parked_stop_notices())
-            .then_some(NoticeSeverity::Warning);
+        let seed_severity = self
+            .has_refused_view_seeds()
+            .then_some(NoticeSeverity::Warning)
+            .max(self.unsettled_stop_severity());
         let recorded_severity = self
             .notices
             .severity()

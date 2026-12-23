@@ -662,6 +662,9 @@ pub enum Action {
     /// Reopens a conversation whose close the daemon refused after its pane
     /// left, on a pane that says why.
     ReopenRefusedClose(TerminalId),
+    /// Asks again to stop a conversation whose close the daemon refused after
+    /// its pane left.
+    StopRefusedChat(TerminalId),
     /// Puts away the notice of a refused close, leaving the conversation
     /// where it is.
     DismissCloseFailure(TerminalId),
@@ -1040,6 +1043,7 @@ impl Action {
             Self::CloseHoldersEnded(..) => "CloseHoldersEnded",
             Self::DismissCloseRefusal(..) => "DismissCloseRefusal",
             Self::ReopenRefusedClose(..) => "ReopenRefusedClose",
+            Self::StopRefusedChat(..) => "StopRefusedChat",
             Self::DismissCloseFailure(..) => "DismissCloseFailure",
             Self::KeepRunningParkedStop(..) => "KeepRunningParkedStop",
             Self::RetryParkedStop(..) => "RetryParkedStop",
