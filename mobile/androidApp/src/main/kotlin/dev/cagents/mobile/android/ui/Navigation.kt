@@ -43,6 +43,10 @@ data object ProjectsRoute : NavKey
 @Serializable
 data object HistoryRoute : NavKey
 
+/** What the computer's accounts have left, over whichever screen asked. */
+@Serializable
+data object UsageRoute : NavKey
+
 @Serializable
 data object AttentionRoute : NavKey
 

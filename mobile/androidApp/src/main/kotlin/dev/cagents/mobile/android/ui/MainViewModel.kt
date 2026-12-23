@@ -21,11 +21,13 @@ import dev.cagents.mobile.android.ssh.Replacement
 import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.AgentsTree
 import dev.cagents.mobile.client.AnswerTurns
+import dev.cagents.mobile.client.AccountsReading
 import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.HistorySearch
+import dev.cagents.mobile.client.LimitWaits
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.SettledRequest
@@ -681,6 +683,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return historySearch?.takeIf { it.first == changes }?.second
                 ?: HistorySearch(viewModelScope, controller::searchHistory).also { historySearch = changes to it }
         }
+
+    private var accounts: Pair<Int, AccountsReading>? = null
+
+    /** What the accounts of the computer that shows have left; another computer's are read afresh. */
+    internal val accountsReading: AccountsReading
+        get() {
+            val changes = remote.value.computerChanges
+            return accounts?.takeIf { it.first == changes }?.second
+                ?: AccountsReading(viewModelScope, controller::readAccounts).also { accounts = changes to it }
+        }
+
+    /** Follows how [session]'s conversation goes on once it ran out of usage. A change asked for is seen through, whatever shows meanwhile. */
+    internal fun limitWaits(session: String): LimitWaits = LimitWaits(
+        viewModelScope,
+        ask = { controller.readLimitWait(session) },
+        decide = { controller.changeLimitWait(session, it) },
+    )
+
+    /** Why something about accounts or limits couldn't be read or done, for the person. */
+    internal fun explainReading(e: Exception): String = explainHistory(e)
 
     internal fun explainHistory(e: Exception): String = when (e) {
         is ConnectionLost -> "Not connected to ${computer().ifBlank { "the computer" }}."

@@ -69,6 +69,7 @@ import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.SessionEntry
 import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.problemText
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
@@ -442,7 +443,9 @@ private fun SidebarRow(
 ) {
     val about = mark.about.takeIf { mark.needsYou }
     val failed = mark.state == RowState.Failed
-    val detail = about?.let { if (failed) it.failure else askText(it) }?.takeIf { it.isNotBlank() }
+    // Only a limit says when, which takes the time.
+    val clock = if (failed && about?.limit != null) rememberLocalClock() else null
+    val detail = about?.let { if (failed) clock?.let { now -> problemText(it, now) } ?: it.failure else askText(it) }?.takeIf { it.isNotBlank() }
     Row(
         modifier
             .fillMaxWidth()
