@@ -14,6 +14,8 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import dev.cagents.mobile.android.data.DraftStore
 import dev.cagents.mobile.android.data.Drafts
 import dev.cagents.mobile.android.data.PreferencesSetStore
+import dev.cagents.mobile.android.data.PreferencesStartStore
+import dev.cagents.mobile.android.data.SendsUnderWay
 import dev.cagents.mobile.android.data.SettingsStore
 import dev.cagents.mobile.android.lock.AppLock
 import dev.cagents.mobile.android.lock.StoredLockPreferences
@@ -73,6 +75,7 @@ class AppGraph(private val app: Application) {
     val drafts = Drafts(DraftStore(File(app.filesDir, "drafts")), scope, current = { settings.settings.value.computer }) {
         Log.w("cagents", "Couldn't keep a draft", it)
     }
+    val sends = SendsUnderWay(PreferencesStartStore(app.getSharedPreferences("sends", Context.MODE_PRIVATE)), scope)
     val controller = RemoteController(
         scope = scope,
         transport = SshBridgeTransport(
