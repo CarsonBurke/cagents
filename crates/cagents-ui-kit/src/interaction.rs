@@ -196,8 +196,9 @@ pub fn focused_unclaimed_key<'a, Message: 'a>(
 }
 
 /// As [`focused_unclaimed_key`], but only while the keyboard is on a control
-/// it can stop on: selecting text inside `content` gives the text focus, and
-/// a key pressed over a selection isn't meant for the controls beside it.
+/// it can stop on. A press anywhere else, such as on text to select it, takes
+/// the keyboard off that control: a key pressed over a selection isn't meant
+/// for the controls beside it.
 pub fn control_unclaimed_key<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     on_key: impl Fn(&cosmic::iced::keyboard::Event) -> Option<Message> + 'a,
@@ -256,6 +257,30 @@ impl Operation for FocusedStop {
     ) {
         if state.is_focused() && is_scope_stop(id, state) {
             self.0 = Some(bounds);
+        }
+    }
+}
+
+/// Takes the keyboard off a control the pointer isn't on. Text without an ID
+/// keeps it, for its selection to be copied.
+struct LeaveStops {
+    cursor: mouse::Cursor,
+    left: bool,
+}
+
+impl Operation for LeaveStops {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        if state.is_focused() && is_scope_stop(id, state) && !self.cursor.is_over(bounds) {
+            state.unfocus();
+            self.left = true;
         }
     }
 }
@@ -3813,6 +3838,29 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 shell.capture_event();
             }
             return;
+        }
+        // Text takes a press for itself, and the control that had the keyboard
+        // never learns of it. A key pressed over the selection isn't for that
+        // control any more.
+        if matches!(self.kind, Kind::UnclaimedKey(Focus::Control))
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            )
+        {
+            let mut leave = LeaveStops {
+                cursor,
+                left: false,
+            };
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut leave,
+            );
+            if leave.left {
+                shell.request_redraw();
+            }
         }
         if let Kind::UnclaimedKey(focus) = self.kind
             && !shell.is_event_captured()
