@@ -163,6 +163,33 @@ class NativeSlots(unittest.TestCase):
             older.wait(timeout=HANG_GUARD)
             self.assertEqual(self.outcome(newer), "slot 0")
 
+    def test_checkouts_with_three_and_five_slots_share_one_line(self) -> None:
+        # The first three fill the slots both know, whichever they are from.
+        shared = [self.take(3), self.take(5), self.take(3)]
+        self.assertEqual({self.outcome(taker) for taker in shared}, {"slot 0", "slot 1", "slot 2"})
+        # An older checkout at the head doesn't hide the newer slots.
+        older = self.take(3)
+        self.queued(1)
+        newer = [self.take(5), self.take(5)]
+        self.assertEqual({self.outcome(taker) for taker in newer}, {"slot 3", "slot 4"})
+        self.assertTrue(self.pending(older))
+        # With all five held, a newer slot goes to a waiter that knows it, and
+        # a shared one to the head.
+        behind = self.take(5)
+        self.queued(2)
+        self.release(newer[0])
+        self.assertIn(self.outcome(behind), {"slot 3", "slot 4"})
+        self.assertTrue(self.pending(older))
+        last = self.take(5)
+        self.queued(2)
+        self.release(shared[0])
+        self.assertIn(self.outcome(older), {"slot 0", "slot 1", "slot 2"})
+        self.assertTrue(self.pending(last))
+        self.assertEqual(self.outcome(self.take(5, wait="0")), "status 69")
+        self.release(shared[1])
+        self.assertIn(self.outcome(last), {"slot 0", "slot 1", "slot 2"})
+        self.assertFalse(held(Path(f"{self.lock}.queue")))
+
     def test_a_wait_that_runs_out_leaves_no_slot_or_queue_held(self) -> None:
         holder = self.take(2)
         other = self.take(2)
@@ -214,7 +241,7 @@ class NativeSlots(unittest.TestCase):
             os.close(slot)
 
     def test_the_slot_count_is_bounded(self) -> None:
-        for value, status in (("", 0), ("1", 0), ("8", 0), ("0", 2), ("9", 2), ("03", 2), ("x", 2)):
+        for value, status in (("", 0), ("5", 0), ("1", 0), ("8", 0), ("0", 2), ("9", 2), ("03", 2), ("x", 2)):
             result = subprocess.run([sys.executable, "-I", str(SCRIPT), "count"], capture_output=True, text=True,
                                     env={**os.environ, "CAGENTS_EVIDENCE_NATIVE_SLOTS": value})
             self.assertEqual(result.returncode, status, value)

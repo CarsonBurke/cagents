@@ -3656,12 +3656,17 @@ harness, it provides:
 - **A few sessions at once.** Sessions from different tasks run side by side:
   each has its own compositor, runtime directory, harness state and fixture,
   so nothing in one can reach another. `start` waits for one of the host's
-  native slots, `CAGENTS_EVIDENCE_NATIVE_SLOTS` of them (default 3, at most 8):
+  native slots, `CAGENTS_EVIDENCE_NATIVE_SLOTS` of them (default 5, at most 8; `--remote` passes it on):
   slot 0 is `/var/tmp/cagents-fw16-native.lock` (override with
   `CAGENTS_EVIDENCE_NATIVE_LOCK`) and slot N is that path with `.N` added.
   Waiters take slots in about the order they arrived, through `LOCK.queue`; update
   rehearsals' desktops take the same slots, and tools from before slots wait
-  for slot 0 alone. `status` shows which slots are held.
+  for slot 0 alone. Older checkouts, which know only slots 0 to 2, wait in the
+  same line, and newer ones take slots 3 and up from anywhere in it. `status`
+  shows which slots are held.
+  Sessions share the processors with each other and with builds, so a
+  measurement of time should record what else was running: the slots `status`
+  shows held and `uptime`, before and after. Compare sides taken under a similar load.
 - **Short sessions.** A session releases its slot `--limit` seconds after
   taking it, 900 by default, even if its owner has gone, and `start` refuses a limit over
   1800 seconds, so no session keeps the others waiting for long. Stop as soon
