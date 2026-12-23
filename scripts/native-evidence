@@ -1636,7 +1636,7 @@ wait_for_native_lock() {
 }
 
 # Whether the user may open what a small session needs: a few for its buses and
-# portals, one for its app and two for each agent. They count per user, so
+# portals, one for its app and up to two for each agent. They count per user, so
 # another session can leave none.
 inotify_room() {
     /usr/bin/python3 -I -c '
