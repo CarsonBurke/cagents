@@ -3599,6 +3599,168 @@ mod tests {
         }
     }
 
+    /// A conversation at work, whose provider keeps no queue, with `held`
+    /// written here for its next turn.
+    fn holding_for_the_next_turn(held: &[&str]) -> (Cagents, CardId, Target) {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let target = chat_runtime(&app, card).target;
+        publish(&mut app, card, |snapshot| {
+            snapshot.capabilities.queue = false;
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+        });
+        for text in held {
+            write_for_the_next_turn(&mut app, target, text);
+        }
+        assert_eq!(chat_runtime(&app, card).followups.len(), held.len());
+        assert!(chat_runtime(&app, card).turn_running());
+        (app, card, target)
+    }
+
+    fn write_for_the_next_turn(app: &mut Cagents, target: Target, text: &str) {
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text(text));
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Queue))));
+    }
+
+    /// The turn comes to rest, stopped by someone or on its own.
+    fn end_turn(app: &mut Cagents, card: CardId, detail: &str) {
+        publish(app, card, |snapshot| {
+            snapshot.busy = false;
+            snapshot.detail = detail.into();
+        });
+    }
+
+    /// The prompt on its way to the provider, if one is.
+    fn going(runtime: &Runtime) -> Option<&str> {
+        match &runtime.commands.in_flight()?.message {
+            Some(Command::Prompt { text, .. }) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Stop means nothing written before it starts work: what the window
+    /// held for the next turn comes back above the draft, with its files, in
+    /// the order written, and the end of the turn sends none of it.
+    #[test]
+    fn stop_returns_what_the_window_holds_and_sends_none_of_it() {
+        let (mut app, card, target) = holding_for_the_next_turn(&["Then fix them"]);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.attach([PathBuf::from("trace.png")]);
+        write_for_the_next_turn(&mut app, target, "And add a test");
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text("typed since"));
+        drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+        let returned = "Then fix them\n\nAnd add a test\n\ntyped since";
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim_end(), returned);
+        assert_eq!(runtime.attachments.len(), 1);
+        assert!(runtime.followups.is_empty());
+        settle(&mut app, card, Ok(()));
+        end_turn(&mut app, card, chat::TURN_INTERRUPTED);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "nothing goes by itself");
+        assert_eq!(runtime.composer.text().trim_end(), returned);
+    }
+
+    /// The provider hears of the Stop before it is asked for its queue, so
+    /// that nothing of it starts meanwhile.
+    #[test]
+    fn stop_takes_back_the_providers_queue_once_the_provider_has_heard_of_it() {
+        let (mut app, card, target) = holding_for_the_next_turn(&[]);
+        publish(&mut app, card, |snapshot| {
+            snapshot.capabilities.queue = true;
+            snapshot.capabilities.queue_remove = true;
+            snapshot.queued_messages = vec![
+                chat::QueuedMessage::new("a".into(), "Then fix them".into()),
+                chat::QueuedMessage::new("b".into(), "And add a test".into()),
+            ];
+        });
+        drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+        let runtime = chat_runtime(&app, card);
+        let stop = runtime.commands.in_flight().expect("the provider is told");
+        assert_eq!(stop.repeat, Some(Command::Interrupt));
+        assert!(runtime.is_recalling("a") && runtime.is_recalling("b"));
+        for _ in 0..3 {
+            settle(&mut app, card, Ok(()));
+        }
+        assert!(chat_runtime(&app, card).commands.is_idle());
+        // It lets go of them in either order.
+        for id in ["b", "a"] {
+            publish(&mut app, card, |snapshot| {
+                snapshot.queued_messages.retain(|message| message.id != id);
+                snapshot.queue_removals.push(chat::QueueRemoval {
+                    id: id.into(),
+                    removed: true,
+                });
+            });
+        }
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim_end(),
+            "Then fix them\n\nAnd add a test"
+        );
+    }
+
+    /// What is written once Stop is pressed is meant for after it.
+    #[test]
+    fn a_message_written_after_stop_goes_when_the_turn_has_stopped() {
+        let (mut app, card, target) = holding_for_the_next_turn(&["Then fix them"]);
+        drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, card, |snapshot| {
+            snapshot.detail = chat::TURN_STOPPING.into();
+        });
+        write_for_the_next_turn(&mut app, target, "Do this instead");
+        end_turn(&mut app, card, chat::TURN_INTERRUPTED);
+        assert_eq!(going(chat_runtime(&app, card)), Some("Do this instead"));
+    }
+
+    #[test]
+    fn a_turn_that_ends_by_itself_sends_what_the_window_holds() {
+        let (mut app, card, _) = holding_for_the_next_turn(&["Then fix them"]);
+        end_turn(&mut app, card, "Ready");
+        assert_eq!(going(chat_runtime(&app, card)), Some("Then fix them"));
+    }
+
+    /// Stopped from another window, a phone or the command line, the turn
+    /// leaves what this window holds in its queue, waiting for the reader,
+    /// whatever the conversation says of itself later. Send now sends it,
+    /// and so does the next message, after it.
+    #[test]
+    fn a_turn_stopped_elsewhere_leaves_what_the_window_holds_to_the_reader() {
+        for next in [None, Some("Now this")] {
+            let (mut app, card, target) = holding_for_the_next_turn(&["Then fix them"]);
+            end_turn(&mut app, card, chat::TURN_INTERRUPTED);
+            publish(&mut app, card, |snapshot| {
+                snapshot.detail = "Ready".into();
+            });
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.commands.is_idle(), "nothing goes by itself");
+            assert_eq!(runtime.followups.len(), 1);
+            assert_eq!(runtime.queue_title(1), "Queued · 1 · waiting for you");
+            assert!(runtime.can_send_now());
+            let sent = match next {
+                None => {
+                    drop(app.update(Message::ChatUi(Action::SendQueuedNow(target))));
+                    "Then fix them"
+                }
+                Some(text) => {
+                    app.chat_runtime_mut(target)
+                        .unwrap()
+                        .replace_draft(text_editor::Content::with_text(text));
+                    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+                    "Then fix them\nNow this"
+                }
+            };
+            assert_eq!(
+                going(chat_runtime(&app, card)).map(|text| text.replace("\n\n", "\n")),
+                Some(sent.to_owned())
+            );
+        }
+    }
+
     /// A refused steer and a follow-up held for the next turn come back
     /// together in the order they were written, whichever was first.
     #[test]

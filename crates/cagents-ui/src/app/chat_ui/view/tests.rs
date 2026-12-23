@@ -14209,8 +14209,10 @@ fn stop_and_send_now_each_say_what_the_other_does() {
         .find(|(label, _)| label.starts_with("Cancel active turn"))
         .unwrap_or_else(|| panic!("Stop: {nodes:?}"));
     assert!(
-        stop.1
-            .ends_with("Send now delivers queued messages without cancelling the turn."),
+        stop.1.ends_with(
+            "Queued messages return to the composer. Send now delivers them without \
+                 cancelling the turn."
+        ),
         "{stop:?}"
     );
     let send_now = nodes

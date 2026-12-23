@@ -1733,6 +1733,8 @@ impl Runtime {
                     QueueTiming::Leaving
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
+                } else if self.followups_wait_for_reader() {
+                    QueueTiming::Held
                 } else {
                     QueueTiming::NextTurn
                 },

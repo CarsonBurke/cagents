@@ -4019,6 +4019,12 @@ pub(super) struct Runtime {
     /// Whether a confirmed update holds this conversation's new turns, as
     /// the update's latest state said, so its queue says why it waits.
     pub(super) update_holds: bool,
+    /// The turn before these follow-ups was stopped somewhere else, so they
+    /// wait for the reader: see [`Self::observe_stopped_followups`].
+    pub(super) followups_stopped: bool,
+    /// The turn whose end sends what is held here even if it is stopped: the
+    /// reader stopped it here, or wrote what is held after it was stopped.
+    pub(super) followups_go: Option<u64>,
     /// The identity the daemon last reserved an account for, for this
     /// draft's conversation. A Send that didn't start it routes again under
     /// the same identity, which moves that reservation rather than adding

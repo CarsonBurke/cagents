@@ -1556,6 +1556,14 @@ says so. OMP has no way to remove a queued message, and an entry longer than
 the 16 KiB preview or holding input the composer cannot represent can be
 removed but not taken back.
 
+**Stop** also takes back everything waiting, so nothing you wrote before it
+starts work by itself: the messages return to the composer in the order you
+wrote them, above anything typed since, with their attachments. What you write
+after pressing it goes once the turn has stopped. When the turn is stopped from
+another window, your phone or the command line, the messages stay in the queue
+and read **Waiting for you**. **Send now** sends them, and so does the next
+message you send. A turn that ends by itself sends the queue as usual.
+
 The branch control opens a separate Codex conversation, either from the whole
 thread or after a completed turn. OMP branches before the selected user message
 and restores that message as an editable draft in the branched conversation.

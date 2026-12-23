@@ -59,10 +59,16 @@ impl Claude {
         }
     }
 
-    pub(super) fn control(&mut self, mut request: Value) -> Result<Step, String> {
+    pub(super) fn control(&mut self, request: Value) -> Result<Step, String> {
         if self.controls.len() >= MAX_PENDING {
             return Err("Too many pending Claude control operations".into());
         }
+        self.write_control(request)
+    }
+
+    /// Writes `request` past the limit [`Self::control`] keeps, for one that
+    /// must not be refused and is bounded otherwise.
+    fn write_control(&mut self, mut request: Value) -> Result<Step, String> {
         let id = uuid::Uuid::new_v4().to_string();
         self.controls.insert(id.clone(), request.clone());
         let wire = request
@@ -280,6 +286,9 @@ impl Claude {
             // background agents run under, so it stops them with the turn.
             interrupt_stops_background: true,
             send_queued_now: self.async_input && self.send_now_advertised,
+            // Between turns Claude Code starts what it has queued by itself,
+            // so only what a Stop took out of there waits for the reader.
+            queue_holds: !self.held.is_empty(),
             side_questions: self.side_questions,
             stops_schedule: self.owned_schedule,
             ..Capabilities::default()
@@ -291,6 +300,98 @@ impl Claude {
             step.events.push(Event::SendNow(state));
         }
     }
+    /// Everything waiting, as the reader sees it: what a Stop left held, then
+    /// what Claude Code has queued since.
+    pub(super) fn queue_listing(&self) -> Event {
+        Event::QueueChanged(
+            self.held
+                .iter()
+                .map(|held| held.input.preview.clone())
+                .chain(self.queued.iter().cloned())
+                .collect(),
+        )
+    }
+
+    /// Says what waits after `held` changed, and whether any of it does so
+    /// for the reader.
+    pub(super) fn publish_held(&self, step: &mut Step) {
+        step.events.push(Event::Capabilities(self.capabilities()));
+        step.events.push(self.queue_listing());
+    }
+
+    /// Takes everything the reader queued out of Claude Code's queue, ahead
+    /// of the Stop written after it: Claude Code starts what it still holds
+    /// as soon as the stopped turn ends. One it has already started on stays
+    /// the turn it became, which the Stop ends.
+    fn hold_queue(&mut self) -> Result<Vec<Value>, String> {
+        let mut writes = Vec::new();
+        for id in self
+            .queued
+            .iter()
+            .map(|message| message.id.clone())
+            .filter(|id| !self.taking_back(id))
+            .collect::<Vec<_>>()
+        {
+            // One per queued message, which the queue itself bounds.
+            let request =
+                self.write_control(json!({"subtype":"cancel_async_message", "message_uuid":id}))?;
+            writes.extend(request.writes);
+            if let Some(submission) = self.submissions.get_mut(&id) {
+                submission.hold = true;
+            }
+        }
+        Ok(writes)
+    }
+
+    /// Gives Claude Code what a Stop left held, to run after the turn under
+    /// way. One it can't be given stays held, and says why.
+    pub(super) fn release_held(&mut self, step: &mut Step) {
+        if self.held.is_empty() {
+            return;
+        }
+        for held in std::mem::take(&mut self.held) {
+            let chat::QueuedMessage {
+                text, attachments, ..
+            } = held.input.recovery();
+            match self.send_prompt(text, attachments, PromptMode::Queue) {
+                Ok(sent) => {
+                    step.writes.extend(sent.writes);
+                    step.events.extend(sent.events);
+                }
+                Err(message) => {
+                    self.held.push(held);
+                    step.events.push(Event::Error {
+                        message,
+                        fatal: false,
+                    });
+                }
+            }
+        }
+        self.publish_held(step);
+    }
+
+    /// The reader's Send now for what a Stop left held: the first starts the
+    /// next turn, and the rest follow it. During a turn they join its queue,
+    /// all of which then goes now if Claude Code can.
+    pub(super) fn send_held_now(&mut self) -> Result<Step, String> {
+        if self.activity.is_busy() {
+            let mut step = Step::default();
+            self.release_held(&mut step);
+            if self.send_now_advertised {
+                let now = self.request_send_now()?;
+                step.writes.extend(now.writes);
+                step.events.extend(now.events);
+            }
+            return Ok(step);
+        }
+        let first = self.held[0].input.recovery();
+        let mut step = self.send_prompt(first.text, first.attachments, PromptMode::Send)?;
+        self.held.remove(0);
+        self.publish_held(&mut step);
+        self.release_held(&mut step);
+        Ok(step)
+    }
+
     /// The person's Send now: hand everything queued to the running turn.
     pub(super) fn request_send_now(&mut self) -> Result<Step, String> {
         if !self.async_input || !self.send_now_advertised {
@@ -522,7 +623,7 @@ impl Claude {
         let previous_len = self.queued.len();
         self.queued.retain(|queued| queued.id != id);
         if self.queued.len() != previous_len {
-            step.events.push(Event::QueueChanged(self.queued.clone()));
+            step.events.push(self.queue_listing());
         }
     }
 
@@ -978,6 +1079,11 @@ impl Claude {
             return Ok(Step::default());
         }
         let mut step = self.control(json!({"subtype":"interrupt", "_cagents_turn": generation}))?;
+        let stop = string(&step.writes[0], "request_id").to_owned();
+        if reader {
+            let withdrawn = self.hold_queue()?;
+            step.writes.splice(0..0, withdrawn);
+        }
         let in_courier_gap = self.awaiting_courier && !self.turn_start.is_started();
         if in_courier_gap || !self.activity.is_busy() {
             self.between_turn_stop_generation = Some(generation);
@@ -988,7 +1094,7 @@ impl Claude {
             .find(|(_, submission)| submission.courier && !submission.released)
             .map(|(id, _)| id.clone());
         self.stop_requests.push_back(StopRequest {
-            request_id: string(&step.writes[0], "request_id").to_owned(),
+            request_id: stop,
             generation,
             reader,
             in_courier_gap,

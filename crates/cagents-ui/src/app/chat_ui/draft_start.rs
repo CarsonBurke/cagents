@@ -1898,9 +1898,12 @@ impl Cagents {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
+        // Stopped somewhere else, the turn leaves them to the reader.
+        runtime.observe_stopped_followups(&latest);
         // Held follow-ups wait until a message just sent has shown, which
         // is when the turn it starts can be seen.
         if latest.ready
+            && !runtime.followups_stopped
             && !latest.busy
             && !latest.exited
             && !(latest.history_loading && !runtime.resume_guards.is_empty())

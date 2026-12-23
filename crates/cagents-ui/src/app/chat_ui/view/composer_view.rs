@@ -105,13 +105,21 @@ impl Runtime {
             "subagents"
         };
         let armed = self.interrupt_armed.is_some() && at_stake > 0;
-        // Send now reaches the turn without cancelling it, so while it is on
-        // offer Stop points there.
-        let instead = match (self.can_send_now(), at_stake > 0) {
+        // Stop brings the queue back rather than leave it to start by
+        // itself. Send now reaches the turn without cancelling it, so while
+        // it is on offer Stop points there.
+        let queued = match (self.can_send_now(), at_stake > 0) {
             (true, true) => Some(
-                "Send now delivers queued messages without stopping the turn or its subagents.",
+                "Queued messages return to the composer. Send now delivers them without stopping \
+                 the turn or its subagents.",
             ),
-            (true, false) => Some("Send now delivers queued messages without cancelling the turn."),
+            (true, false) => Some(
+                "Queued messages return to the composer. Send now delivers them without \
+                 cancelling the turn.",
+            ),
+            (false, _) if self.can_take_back_all() && self.turn_running() => {
+                Some("Queued messages return to the composer.")
+            }
             (false, _) => None,
         };
         // A Stop on its way is not asked for twice: the control says it is
@@ -134,8 +142,8 @@ impl Runtime {
                 .note("Unsent messages return to the composer.")
         }
         .shortcut("Escape");
-        let tooltip = match instead {
-            Some(instead) if !stopping => tooltip.note(instead),
+        let tooltip = match queued {
+            Some(queued) if !stopping => tooltip.note(queued),
             _ => tooltip,
         };
         // Stop stands where Send does once there is a draft, so it wears the

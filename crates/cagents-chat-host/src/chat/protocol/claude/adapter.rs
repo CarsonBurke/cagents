@@ -128,11 +128,17 @@ impl Adapter for Claude {
             return None;
         }
         let proved: Vec<_> = self
-            .queued
+            .held
             .iter()
-            .filter_map(|message| self.submissions.get(&message.id))
-            .filter(|submission| submission.admitted)
-            .map(|submission| submission.input.recovery())
+            .map(|held| &held.input)
+            .chain(
+                self.queued
+                    .iter()
+                    .filter_map(|message| self.submissions.get(&message.id))
+                    .filter(|submission| submission.admitted)
+                    .map(|submission| &submission.input),
+            )
+            .map(QueuedInput::recovery)
             .collect();
         // Optimistically shown submissions have not been reported held by
         // the provider. A later receipt must never claim they were returned.
@@ -521,13 +527,44 @@ impl Adapter for Claude {
                 text,
                 attachments,
                 mode,
-            } => self.send_prompt(text, attachments, mode),
+            } => {
+                // A command may replace the conversation, so what a Stop left
+                // held waits for a message.
+                let resumes = mode == PromptMode::Send && !text.trim_start().starts_with('/');
+                let mut step = self.send_prompt(text, attachments, mode)?;
+                if resumes {
+                    self.release_held(&mut step);
+                }
+                Ok(step)
+            }
             Command::RemoveQueued { id } => {
+                if let Some(at) = self
+                    .held
+                    .iter()
+                    .position(|held| held.input.preview.id == id)
+                {
+                    self.held.remove(at);
+                    let mut step = Step::default();
+                    step.events.push(Event::QueueRemoval(chat::QueueRemoval {
+                        id,
+                        removed: true,
+                    }));
+                    self.publish_held(&mut step);
+                    return Ok(step);
+                }
                 if !self.queued.iter().any(|message| message.id == id) {
                     return Err("This Claude message is no longer queued".into());
                 }
+                // A Stop is taking it out of the queue already: it leaves
+                // rather than being held.
+                if let Some(submission) = self.submissions.get_mut(&id)
+                    && std::mem::take(&mut submission.hold)
+                {
+                    return Ok(Step::default());
+                }
                 self.control(json!({"subtype":"cancel_async_message", "message_uuid":id}))
             }
+            Command::SendQueuedNow if !self.held.is_empty() => self.send_held_now(),
             Command::SendQueuedNow => self.request_send_now(),
             Command::SideQuestion(question) => self.side_question(question),
             Command::RunScheduled { prompt, wakeup } => self.run_scheduled(prompt, wakeup),

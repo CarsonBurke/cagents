@@ -353,6 +353,8 @@ impl Claude {
                 submissions,
                 awaiting_courier,
                 tracked_compaction,
+                // The reader's still, and listed again below.
+                held,
             ],
             // The rest is the discarded conversation's.
             forget: [
@@ -450,6 +452,11 @@ impl Claude {
         for (_, submission) in std::mem::take(&mut self.submissions) {
             if submission.courier {
                 self.drop_courier_steer(submission.admitted, submission.released, "cleared", step);
+            } else if submission.hold {
+                self.held.push(Held {
+                    input: submission.input,
+                    bytes: submission.deferred_bytes,
+                });
             }
         }
         // Nothing the courier sent is held any longer, whatever was.
@@ -464,6 +471,9 @@ impl Claude {
         step.events.push(Event::Reset {
             reason: "Claude reset the conversation".into(),
         });
+        if !self.held.is_empty() {
+            self.publish_held(step);
+        }
         step.events.push(Event::OpeningHistoryComplete);
         // Re-emit surviving live background agents so the cleared conversation
         // shows ongoing background work consistently (matching Claude Code's
@@ -731,6 +741,13 @@ impl Claude {
                     if string(&request, "subtype") == "cancel_async_message"
                         && let Some(id) = request["message_uuid"].as_str()
                     {
+                        if let Some(submission) = self.submissions.get_mut(id)
+                            && std::mem::take(&mut submission.hold)
+                        {
+                            // A Stop asked, not the reader: the message was
+                            // no longer waiting.
+                            return Ok(step);
+                        }
                         // Claude kept the message. That answers the reader's
                         // take-back or removal, which says so where it was
                         // asked; the conversation itself did nothing wrong.
@@ -1563,7 +1580,14 @@ impl Claude {
                         if let Some(submission) = self.submissions.remove(id)
                             && let Some(items) = submission.deferred
                         {
-                            if matches!(state, "started" | "completed") {
+                            if dropped && submission.hold {
+                                self.remember_retracted(id);
+                                self.held.push(Held {
+                                    input: submission.input,
+                                    bytes: submission.deferred_bytes,
+                                });
+                                step.events.push(Event::Capabilities(self.capabilities()));
+                            } else if matches!(state, "started" | "completed") {
                                 // Claude Code may take a message queued for
                                 // after the turn into the same run.
                                 if submission.mode == PromptMode::Queue {
@@ -1592,7 +1616,7 @@ impl Claude {
                             }
                         }
                     }
-                    step.events.push(Event::QueueChanged(self.queued.clone()));
+                    step.events.push(self.queue_listing());
                     self.settle_send_now(&mut step);
                 }
                 step.events
