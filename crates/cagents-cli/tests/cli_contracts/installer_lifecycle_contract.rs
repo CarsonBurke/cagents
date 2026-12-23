@@ -1,4 +1,5 @@
 #![cfg(target_os = "linux")]
+// test-plan reads: install.sh packaging/cagents-uninstall
 
 use std::{ffi::OsStr, fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 

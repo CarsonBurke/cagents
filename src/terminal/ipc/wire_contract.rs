@@ -599,6 +599,7 @@ const WITHHELD_VARIANTS: &[(&str, &str, u16)] = &[
 /// Looks for the fixtures above the package under test, which may be another
 /// one. `env!` would put the checkout's path in the library, and offload slots
 /// share only libraries that don't name theirs.
+// test-plan reads: tests/fixtures/wire-formats/*
 fn fixture(protocol: u16) -> PathBuf {
     let package = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
         || std::env::current_dir().unwrap_or_else(|error| panic!("current directory: {error}")),

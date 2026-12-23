@@ -22,6 +22,10 @@ zig = "0.17.1"
 cli = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-cli --package cagents-terminal-client --package cagents-work-client --package cagents-mobile-api"
 host = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-chat-host --package cagents-terminal-host --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-host --package ghostty-vt --package ghostty-vt-sys --features cagents/host"
 ui = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-ui --package cagents-ui-accounts --package cagents-ui-composer --package cagents-ui-kit --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-browser-import --package cagents-iced-contracts --package cagents-cosmic-text-contracts --features cagents/ui"
+# Test code ordinary builds leave out, which these lanes' `--all-targets` adds:
+# the Codex qualification, the UI's timing workloads and its protocol fixture.
+host_opt_in = "cagents-host/qualification"
+ui_opt_in = "cagents-ui/measurements,cagents-ui/browser-protocol-fixture"
 # The browser's profile import with the desktop keyring it ships with, which
 # the Linux UI links.
 browser_import = "--locked --no-default-features --package cagents-browser-import --features desktop-keyring"
@@ -105,12 +109,12 @@ run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.cl
 [tasks."check:host"]
 description = "Type-check and lint the terminal daemon lane: the daemon and the shared library it builds on"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
-run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-host/qualification ;; esac; exec scripts/cargo-lane clippy {{vars.host}} "$@"'
+run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features {{vars.host_opt_in}} ;; esac; exec scripts/cargo-lane clippy {{vars.host}} "$@"'
 
 [tasks."check:ui"]
 description = "Type-check and lint the UI lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
-run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-ui/measurements,cagents-ui/browser-protocol-fixture ;; esac; exec scripts/cargo-lane clippy {{vars.ui}} "$@"'
+run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features {{vars.ui_opt_in}} ;; esac; exec scripts/cargo-lane clippy {{vars.ui}} "$@"'
 
 [tasks."check:settings"]
 description = "Type-check and lint the Settings pane without building the application"
@@ -170,8 +174,8 @@ usage = 'arg "[unexpected]..." var=#true hide=#true'
 run = ['if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments; pass them to one of the tasks it runs" >&2; exit 2; fi', { task = "check:isolation" }, { tasks = ["check:cli", "check:host", "check:ui"] }]
 
 [tasks."check:isolation"]
-description = "Check without compiling that each lane resolves only its own dependency graph"
-run = "scripts/check-lane-isolation"
+description = "Check without compiling that each lane resolves only its own dependency graph, and narrowed test runs the same one"
+run = ["scripts/check-lane-isolation", "scripts/test-plan verify --cargo cargo"]
 
 [tasks."check:protocol"]
 description = "Check the IPC source contract, older-client proofs and live-update sources against a base"
@@ -213,7 +217,7 @@ run = [
 description = "Test the terminal daemon lane: the daemon and the shared library it builds on"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
-  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-host/qualification ;; esac; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.host}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features {{vars.host_opt_in}} ;; esac; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.host}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.host}} --lib --bins --examples ;; esac',
 ]
 
@@ -253,7 +257,7 @@ run = [
 description = "Test the UI lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
-  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-ui/measurements,cagents-ui/browser-protocol-fixture ;; esac; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.ui}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features {{vars.ui_opt_in}} ;; esac; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.ui}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.ui}} --lib --bins --examples ;; esac',
 ]
 
@@ -268,6 +272,20 @@ description = "Test every target of the CLI, host and UI lanes, one lane after a
 # at once would compete for memory and interleave thousands of result lines.
 usage = 'arg "[unexpected]..." var=#true hide=#true'
 run = ['if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments; pass them to one of the tasks it runs" >&2; exit 2; fi', { task = "test:cli" }, { task = "test:host" }, { task = "test:ui" }]
+
+[tasks."test:changed"]
+description = "Test only the packages this branch's changes can affect (scripts/test-plan shows which, and why)"
+usage = '''
+flag "--base <ref>" help="Comparison base (default: origin/main)"
+flag "--lane <lane>" var=#true help="Only this lane; may be repeated"
+arg "[cargo_args]..." var=#true double_dash="required" help="Cargo arguments, after --, such as -- -- --exact NAME, or --lane ui -- --test NAME"
+'''
+run = '''
+set --
+if [ -n "${usage_base-}" ]; then set -- "$@" --base "$usage_base"; fi
+for lane in ${usage_lane-}; do set -- "$@" --lane "$lane"; done
+eval "set -- \"\$@\" -- ${usage_cargo_args-}"
+exec scripts/test-plan run "$@"'''
 
 [tasks."test:lib"]
 description = "Build one lane's library tests once and run the named ones (see scripts/test-lib --help)"

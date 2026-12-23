@@ -1,0 +1,784 @@
+#!/usr/bin/python3
+"""Choose the packages whose tests a change can affect, and say why.
+
+  scripts/test-plan show [--base REV] [--head REV] [--lane LANE]... [--whole WHY] [--json]
+  scripts/test-plan run [--base REV] [--lane LANE]... [--whole WHY] [-- CARGO ARGS...]
+  scripts/test-plan verify
+
+`show` prints, for each test lane of `mise.toml`, the packages to test, each
+with its reason, and those left out. `run`, which is `mise run test:changed`,
+tests them, one lane after another; Cargo then builds no other package's tests.
+The change is everything since BASE's merge base with HEAD (default
+origin/main), uncommitted and untracked files included unless --head names a
+commit. The lanes and the suites' declarations are always the checkout's.
+
+A package is chosen when the change edits it, something its tests are built
+from, a file it names, or a program its tests run:
+
+  graph     its dependencies, with the lane's features, vendored crates included
+  include   files its sources take in with include!, include_str!,
+            include_bytes! or #[path], and those beside a target whose path in
+            Cargo.toml is outside the package
+  names     files or directories a string in its sources names, such as a
+            fixture, a script or a recording, and what those scripts name
+  runs      the daemon and CLI the build gate prepares for its tests
+  declared  `// test-plan reads: GLOB...` in a source that computes a path or
+            walks a directory. `nothing` is for strings that name files its
+            tests do not read.
+
+Everything runs when the change edits what every build depends on (Cargo.lock, a
+manifest, the toolchain, mise.toml), what runs a lane (scripts/cargo-lane and
+what it imports) or a file none of these rules places. A script or fixture that
+no Rust source names is placed when a suite in scripts/script-contracts declares
+it, and prose and other programs' files always are. `verify` refuses a computed
+path without a declaration.
+
+It cannot see a failure that is not in the change, such as a test that fails
+some of the time, or two changes that only break together. A change to the build
+gate runs the gate's own suites, not Rust's. The merge train and main's test
+sentinel run every lane whole, through the gate, and catch all three.
+"""
+import argparse
+import ast
+import collections
+import fnmatch
+import json
+import os
+from pathlib import Path
+import posixpath
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = str(Path(__file__).resolve().parent)
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+sys.dont_write_bytecode = True
+import cargo_reach
+from cargo_reach import GitError, git
+import lane_manifest
+import script_loader
+
+host_helper = script_loader.load_sibling(__file__, "cargo_host_test_helper", "cargo-host-test-helper.py",
+                                         register=False)
+contracts = script_loader.load_sibling(__file__, "script_contracts", "script-contracts", register=False)
+
+# Every package's build depends on these.
+EVERYTHING = re.compile(r"Cargo\.(toml|lock)|rust-toolchain(\.toml)?|\.cargo/.*|mise\.toml")
+# Prose and other programs' files: a script that mentions one does not run it,
+# and no Rust test reads one that no Rust source names.
+ELSEWHERE = re.compile(r"(docs|website|mobile|\.github)/.*|([^/]+|vendor/[^/]+)\.md|\.gitignore")
+# What runs each lane's tests, and what builds the programs some of them run.
+LANE_RUNNER, PROGRAM_BUILDER = "scripts/cargo-lane", "scripts/cargo-host-test-helper.py"
+# Where a script can name another file that a Rust test then depends on.
+SCRIPTS_IN = re.compile(r"(tests|scripts|fixtures|packaging|assets)/.*|[^/]+\.sh")
+SCRIPT_NAME = re.compile(r"(.*/)?[^/.]+|.*\.(py|sh|js)")
+BUILD_SCRIPT = re.compile(r"(.*/)?build\.rs|build/.*")
+# The package at the top of a lane, which nearly every change to it tests.
+TOPS = {"host": "cagents-host", "ui": "cagents-ui"}
+PROGRAM_SOURCE = re.compile(r"((?:.*/)?)src/bin/([^/]+)\.rs")
+# Cargo arguments that choose targets.
+TARGETS = re.compile(r"--(lib|bins?|tests?|examples?|bench(es)?|doc|all-targets)(=|$)")
+# Targets of a package that no other package builds.
+OWN_TARGETS = ("tests/", "examples/", "benches/")
+OWN_KINDS = ("test", "example", "bench")
+# What stops a run, as scripts/cargo-lane passes it on to the build gate.
+FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+# The root package's directory is the repository; these are its own.
+ROOT_PACKAGE = re.compile(r"(src|build|examples|benches)/.*|build\.rs|tests/.*\.rs")
+
+STRING = r'"((?:[^"\\\n]|\\.)*)"'
+INCLUDED = re.compile(r'\binclude(?:_str|_bytes)?!\s*\(\s*' + STRING)
+FROM_MANIFEST = re.compile(r'env!\(\s*"CARGO_MANIFEST_DIR"\s*,?\s*\)\s*,\s*' + STRING)
+PATH_ATTRIBUTE = re.compile(r'#\[path\s*=\s*' + STRING + r'\s*\]')
+LITERAL = re.compile(STRING)
+JOINED = re.compile(r'(?:\.join\(\s*"[^"\\\n]+"\s*,?\s*\)\s*){2,}')
+# A source's inline test modules, and the modules only its tests have.
+ATTRIBUTE = r"#\[(?:[^\]\"]|\"(?:[^\"\\]|\\.)*\")*\]\s*"
+FOR_TESTS = (r"(?m:^([ \t]*))#\[cfg\((?:test|all\(test\b[^\]]*)\)\]\s*((?:" + ATTRIBUTE + r")*)"
+             r"(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*")
+INLINE_TESTS = re.compile(FOR_TESTS + r"\{")
+TEST_MODULE = re.compile(FOR_TESTS + ";")
+DECLARED = re.compile(r"//!?\s*test-plan reads:\s*(.+)")
+# A path, or a name distinct enough to be one. Tests write many a README.md of
+# their own, so prose counts only with its directory.
+FILE_NAME = re.compile(r"/|\.(?!md$)")
+WORD = re.compile(r"[\w-]+")
+
+
+class Source:
+    """What one Rust file names. Judged from its text alone, so it is kept by blob."""
+
+    def __init__(self, text):
+        self.from_manifest = FROM_MANIFEST.findall(text)
+        # (its file when a #[path] names one, its name)
+        self.test_modules = [(next(iter(PATH_ATTRIBUTE.findall(attributes)), None), name)
+                             for _, attributes, name in TEST_MODULE.findall(text)]
+        for_tests = {file for file, _ in self.test_modules}
+        self.included = [*INCLUDED.findall(text),
+                         *(file for file in PATH_ATTRIBUTE.findall(text) if file not in for_tests)]
+        self.declared = [glob for line in DECLARED.findall(text) for glob in line.split()]
+        shipped, tests = split_tests(text)
+        # A test module's #[path] is named by the test build alone.
+        self.strings = named(TEST_MODULE.sub("", shipped)) if self.declared != ["nothing"] else set()
+        self.test_strings = named(tests) if self.declared != ["nothing"] else set()
+
+
+def split_tests(text):
+    """TEXT without its inline test modules, and those. As rustfmt lays it out,
+    a module ends at the first closing brace under its attribute; anything that
+    looks like one earlier only leaves more of the text counted as shipped."""
+    shipped, tests, position = [], [], 0
+    while module := INLINE_TESTS.search(text, position):
+        close = re.compile(rf"^{module[1]}\}}", re.MULTILINE).search(text, module.end())
+        end = close.end() if close else len(text)
+        shipped.append(text[position:module.start()])
+        tests.append(text[module.start():end])
+        position = end
+    return "".join([*shipped, text[position:]]), "".join(tests)
+
+
+def named(text):
+    """The string literals that could be a path, joined ones as one."""
+    found = set()
+    for literal in [*LITERAL.findall(text), *("/".join(LITERAL.findall(chain)) for chain in JOINED.findall(text))]:
+        if "{" in literal:
+            # Only the directory above a part filled in at run time.
+            literal = literal[:literal.index("{")].rpartition("/")[0]
+        if 2 < len(literal) <= 200 and FILE_NAME.search(literal) and not re.search(r"\s", literal):
+            found.add(literal.rstrip("/"))
+    return found
+
+
+def spoken(path, text):
+    """What a script says outside its comments: (text, imported modules)."""
+    if path.endswith(".py") or re.match(r"#!.*python", text):
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError):
+            return text, frozenset()
+        prose = {id(node.value) for node in ast.walk(tree)
+                 if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)}
+        said, modules = [], set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose:
+                # A sentence mentions a script; a command or a script within runs it.
+                if "\n" in node.value or "/" in node.value.split(" ")[0] or " " not in node.value.strip():
+                    said.append(f'"{node.value}"')
+            elif isinstance(node, ast.Import):
+                modules |= {part for alias in node.names for part in alias.name.split(".")}
+            elif isinstance(node, ast.ImportFrom):
+                modules |= {*(node.module or "").split("."), *(alias.name for alias in node.names)}
+        return "\n".join(said), frozenset(modules)
+    return re.sub(r"(?m)^\s*(#|//).*$", "", text), frozenset()
+
+
+# The repository's or a crate's root as a program finds it, and the path it
+# then takes: `env!("CARGO_MANIFEST_DIR"), "/../x"` or `.join("x").join("y")`.
+FROM_ROOT = re.compile(r'"CARGO_MANIFEST_DIR"([\s),]*(?:(?:\.join\(\s*)?"[^"\\\n]*"[\s),]*)*)')
+
+
+def suffixes(path, least=1):
+    parts = path.split("/")
+    return {"/".join(parts[start:]) for start in range(len(parts) - least + 1)}
+
+
+def above(path, least=2):
+    """The directories over PATH, down to those LEAST parts deep."""
+    parts = path.split("/")[:-1]
+    return ["/".join(parts[:end]) for end in range(len(parts), least - 1, -1)]
+
+
+def select(packages, features, lane, flag="-p"):
+    return [*(["--no-default-features"] if lane.no_default_features else []),
+            *(argument for package in packages for argument in (flag, package)),
+            *(["--features", ",".join(features)] if features else [])]
+
+
+class Tree:
+    """The repository's files at one commit or tree."""
+
+    blobs = {}
+    sources = {}
+    said = {}
+    mentioned = {}
+
+    def __init__(self, root, revision):
+        self.root, self.revision = root, revision
+        self.files = {}
+        for entry in git(root, "ls-tree", "-r", "-z", revision).stdout.split("\0"):
+            if entry:
+                details, path = entry.split("\t", 1)
+                mode, _, blob = details.split()
+                if mode not in ("120000", "160000"):
+                    self.files[path] = blob
+
+    def load(self, paths):
+        wanted = [blob for blob in dict.fromkeys(self.files[path] for path in paths) if blob not in self.blobs]
+        if not wanted:
+            return
+        batch = git(self.root, "cat-file", "--batch", text=False,
+                    input="".join(f"{blob}\n" for blob in wanted).encode()).stdout
+        position = 0
+        for blob in wanted:
+            end = batch.index(b"\n", position)
+            size = int(batch[position:end].split()[2])
+            self.blobs[blob] = batch[end + 1:end + 1 + size].decode(errors="replace")
+            position = end + size + 2
+
+    def text(self, path):
+        return self.blobs[self.files[path]]
+
+    def source(self, path):
+        blob = self.files[path]
+        if blob not in self.sources:
+            self.sources[blob] = Source(self.text(path))
+        return self.sources[blob]
+
+    def spoken(self, path):
+        """(text, modules, words) of a script."""
+        blob = self.files[path]
+        if blob not in self.said:
+            text, modules = spoken(path, self.text(path))
+            self.said[blob] = text, modules, frozenset(WORD.findall(text))
+        return self.said[blob]
+
+
+class Plan:
+    def __init__(self, tree, lanes, changed=()):
+        """CHANGED adds the files a change deleted, which are still named."""
+        self.tree, self.lanes = tree, lanes
+        self.known = dict.fromkeys([*tree.files, *changed])
+        self.packages, self.lock = cargo_reach.workspace(tree.root, tree.revision)
+        self.owners = {package["directory"]: name for name, package in self.packages.items()}
+        # Targets a manifest places outside its package, such as a vendored
+        # crate's tests: {directory or file: {package: only its tests}}.
+        self.outside = collections.defaultdict(dict)
+        for name, package in self.packages.items():
+            for kind, _, path in package["targets"]:
+                if path and self.owner(path)[0] != name:
+                    # A target's modules and data are beside it.
+                    place = posixpath.dirname(path) or path
+                    self.outside[place][name] = self.outside[place].get(name, True) and kind in OWN_KINDS
+        self.rust = [path for path in tree.files if path.endswith(".rs") and (
+            not path.startswith("vendor/") or re.fullmatch(r"vendor/[^/]+/build\.rs", path) or self.lent(path))]
+        self.scripts = [path for path in tree.files if SCRIPTS_IN.fullmatch(path) and SCRIPT_NAME.fullmatch(path)]
+        tree.load([*self.rust, *self.scripts])
+        self.index_sources()
+        self.speakers, self.importers = collections.defaultdict(set), collections.defaultdict(set)
+        for path in self.scripts:
+            _, modules, words = tree.spoken(path)
+            for word in words:
+                self.speakers[word].add(path)
+            for module in modules:
+                self.importers[module].add(path)
+        self.reaches, self.programs_of = {}, {}
+        self.lane_runners = self.imported(LANE_RUNNER)
+        self.program_builders = self.imported(PROGRAM_BUILDER)
+        self.program_sources = [match.groups() for match in map(PROGRAM_SOURCE.fullmatch, tree.files) if match]
+
+    def imported(self, script):
+        """SCRIPT and the scripts it imports, whoever loads those."""
+        found, pending = set(), [script]
+        while pending:
+            path = pending.pop()
+            if path in self.tree.files and path not in found:
+                found.add(path)
+                pending += (f"scripts/{module}.py" for module in self.tree.spoken(path)[1])
+        return found
+
+    def placed_elsewhere(self, path):
+        """Whether PATH has readers, none of them Rust tests."""
+        if ELSEWHERE.fullmatch(path):
+            return True
+        return path.startswith(("scripts/", "tests/")) and (
+            path in (*contracts.UNSELECTED, *contracts.UNTESTED) or contracts.matches(path, contracts.RUNNER)
+            or any(contracts.declares(suite, path) for job in contracts.JOBS for suite in job.suites))
+
+    def index_sources(self):
+        """Which Rust sources include and name each file and directory."""
+        present = set(self.known)
+        unowned = collections.defaultdict(set)
+        for path in self.known:
+            present.update(above(path))
+            if SCRIPTS_IN.fullmatch(path) and not path.endswith(".rs"):
+                # Named from wherever the program finds the repository, so by
+                # any tail of its path; one bare word could be anything.
+                for place in (path, *above(path)):
+                    for tail in suffixes(place):
+                        if FILE_NAME.search(tail):
+                            unowned[tail].add(place)
+        self.includers, self.namers = collections.defaultdict(set), collections.defaultdict(dict)
+        self.declarers, self.test_modules = [], set()
+        for path in self.rust:
+            source = self.tree.source(path)
+            package = self.owner(path)[1] or "."
+            beside = posixpath.dirname(path) or "."
+            for literal in source.included:
+                self.includers[posixpath.normpath(posixpath.join(beside, literal))].add(path)
+            for literal in source.from_manifest:
+                self.includers[posixpath.normpath(posixpath.join(package, literal.lstrip("/")))].add(path)
+            home = beside if posixpath.basename(path) in ("lib.rs", "main.rs", "mod.rs", "modules.rs") else path[:-3]
+            for file, _ in source.test_modules:
+                if file:
+                    self.namers[posixpath.normpath(posixpath.join(beside, file))][path] = True
+            self.test_modules.update(posixpath.normpath(posixpath.join(beside, file[:-3]) if file
+                                                        else posixpath.join(home, name))
+                                     for file, name in source.test_modules)
+            for strings, tests in ((source.test_strings, True), (source.strings, False)):
+                for literal in strings:
+                    bare = literal.lstrip("/")
+                    places = {place for start in {".", package, beside}
+                              if (place := posixpath.normpath(posixpath.join(start, bare))) in present}
+                    for place in places | unowned.get(re.sub(r"^(\.{1,2}/)+", "", bare), set()):
+                        self.namers[place][path] = tests
+            self.declarers += [(re.compile(fnmatch.translate(glob)), path) for glob in source.declared
+                               if glob != "nothing"]
+
+    def only_tests(self, path):
+        """Whether PATH is compiled into its package's own tests alone."""
+        if path[len(self.owner(path)[1]):].lstrip("/").startswith(OWN_TARGETS):
+            return True
+        if not path.endswith(".rs"):
+            return False
+        module = path[:-3]
+        while module:
+            if module in self.test_modules:
+                return True
+            module = posixpath.dirname(module)
+        return False
+
+    def lent(self, path):
+        """{package: only its tests} for those with a target at or beside PATH
+        and outside their own directories."""
+        found = {}
+        for place in (path, *above(path, 1)):
+            for name, tests in self.outside.get(place, {}).items():
+                found[name] = found.get(name, True) and tests
+        return found
+
+    def builders(self, path):
+        """The packages PATH is part of, and whether only their own tests are."""
+        owner, _ = self.owner(path)
+        return [*([(owner, self.only_tests(path))] if owner is not None else []), *self.lent(path).items()]
+
+    def owner(self, path):
+        """The package whose directory holds PATH, and that directory."""
+        directory = posixpath.dirname(path)
+        while directory:
+            if directory in self.owners:
+                return self.owners[directory], directory
+            directory = posixpath.dirname(directory)
+        return (self.owners.get(""), "") if ROOT_PACKAGE.fullmatch(path) else (None, "")
+
+    def readers(self, path, edited):
+        """{file: (how, tests)} for every file that takes PATH in or names it;
+        TESTS is true when only the file's own test modules do. A PATH that is
+        not EDITED itself reads the same as before to what includes it."""
+        found = {}
+        if edited:
+            found = {reader: ("includes", False) for reader in self.includers.get(path, ())}
+        for place in (path, *above(path)):
+            for reader, tests in self.namers.get(place, {}).items():
+                found.setdefault(reader, ("names" if place == path else f"names in {place}/", tests))
+        for glob, reader in self.declarers:
+            if glob.match(path):
+                found.setdefault(reader, ("declares it reads", False))
+        if not path.endswith(".rs") and not ELSEWHERE.fullmatch(path):
+            for reader in self.mentions(path):
+                found.setdefault(reader, ("names", False))
+        found.pop(path, None)
+        return found
+
+    def mentions(self, path):
+        """The scripts that name PATH or a directory of fixtures it is in."""
+        for place in (path, *above(path, 3)):
+            parent, name = posixpath.split(place)
+            words = WORD.findall(name)
+            if not words:
+                continue
+            if place == path and "." in name:
+                pattern = r"(?<![\w-])" + re.escape(name) + r"(?![\w-])"
+            else:
+                # A bare word is a path only below its directory or a variable.
+                pattern = (r"(?:(?<![\w-])" + re.escape(posixpath.basename(parent)) + r"|[\"'}]|\$\w+)/"
+                           + re.escape(name) + r"(?![\w.-])|\"" + re.escape(name) + r"\"")
+            for script in set.intersection(*(self.speakers.get(word, set()) for word in words)):
+                key = self.tree.files[script], pattern
+                if key not in self.tree.mentioned:
+                    self.tree.mentioned[key] = re.search(pattern, self.tree.spoken(script)[0]) is not None
+                if self.tree.mentioned[key]:
+                    yield script
+        if path.endswith(".py"):
+            package = posixpath.dirname(path)
+            module = posixpath.basename(package) if f"{package}/__init__.py" in self.tree.files else path[:-3]
+            yield from self.importers.get(posixpath.basename(module), ())
+
+    def edited(self, changed):
+        """({package: reason} for packages whose library or programs the change
+        edits, the same for packages where it edits only what their own tests
+        build, and why everything must run, if it must)."""
+        built, tested = {}, {}
+        for path in changed:
+            if EVERYTHING.fullmatch(path):
+                return {}, {}, f"{path} changes every build"
+            if posixpath.basename(path) == "Cargo.toml":
+                return {}, {}, f"{path} can change the features other packages are built with"
+            if path in self.lane_runners:
+                return {}, {}, f"{path} runs every lane"
+            placed = False
+            pending, seen = [(path, path)], {path}
+            while pending:
+                file, story = pending.pop()
+                for package, alone in self.builders(file):
+                    placed = True
+                    (tested if alone else built).setdefault(package, story)
+                for reader, (how, tests) in self.readers(file, file == path or file.endswith(".rs")).items():
+                    told = f"{story}, which {reader} {how}"
+                    if reader.endswith(".rs") and how != "includes" and not BUILD_SCRIPT.fullmatch(reader):
+                        # Read when it runs: in its own package's tests, or in
+                        # any that call it. Nothing built from it changes.
+                        for package, alone in self.builders(reader):
+                            placed = True
+                            (tested if tests or alone else built).setdefault(package, told)
+                    elif reader not in seen:
+                        seen.add(reader)
+                        pending.append((reader, told))
+            if not placed and not self.placed_elsewhere(path):
+                return {}, {}, f"no rule says what reads {path}"
+        return built, tested, None
+
+    def reach(self, lane, package):
+        """Every package PACKAGE's tests are built from, with LANE's features."""
+        selection = select([package], lane.features, lane)
+        key = tuple(selection)
+        if key not in self.reaches:
+            self.reaches[key] = cargo_reach.lane_reach(self.packages, self.lock, selection)
+        return self.reaches[key]
+
+    def arguments(self, lane, packages, opt_in):
+        """The Cargo arguments that test PACKAGES as LANE builds them.
+
+        Naming fewer packages also stops the others from enabling features in
+        what these depend on, which would build all of it again another way.
+        So each feature that goes missing is asked for by name."""
+        everything = [package for package in lane.packages if package in self.packages]
+        opted = [feature for feature in opt_in if feature.split("/")[0] in packages]
+        if set(packages) == set(everything):
+            return [*lane.raw_args, *(["--features", ",".join(opted)] if opted else [])]
+        whole, _ = cargo_reach.lane_features(self.packages, select(everything, [*lane.features, *opt_in], lane))
+        nameable = {*packages, *(dependency["package"] for package in packages
+                                 for dependency in self.packages[package]["dependencies"])}
+        features = [feature for feature in lane.features if feature.split("/")[0] in nameable] + opted
+        while True:
+            built, _ = cargo_reach.lane_features(self.packages, select(packages, features, lane))
+            missing = [f"{package}/{feature}" for package in sorted(built) if package in nameable
+                       for feature in sorted(whole.get(package, set()) - built[package])
+                       if feature in self.packages.get(package, {"features": {}})["features"]
+                       and f"{package}/{feature}" not in opt_in]
+            if not missing:
+                return [*(["--locked"] if lane.locked else []), *select(packages, features, lane, "--package")]
+            # One at a time: a feature often brings the others with it.
+            features.append(max(missing, key=lambda name: len(self.brings(name))))
+
+    def brings(self, feature):
+        """The features of its own package that FEATURE turns on."""
+        package, name = feature.split("/")
+        table, found, pending = self.packages[package]["features"], set(), [name]
+        while pending:
+            name = pending.pop()
+            if name in table and name not in found:
+                found.add(name)
+                pending += table[name]
+        return found
+
+    def programs(self, lane, package):
+        """The packages whose programs the gate builds for PACKAGE's tests."""
+        described = {"packages": [
+            {"id": name, "name": name, "version": "0", "features": entry["features"],
+             "manifest_path": f"/{entry['directory']}/Cargo.toml",
+             "targets": [{"name": program, "kind": ["bin"]} for program in self.bins(name)]}
+            for name, entry in self.packages.items() if not entry["directory"].startswith("vendor/")],
+            "workspace_root": "/"}
+        parsed = [("-p", package, []), ("--no-default-features", None, []),
+                  ("--features", ",".join(lane.features), [])]
+        selected = host_helper.selected_host(described, parsed)
+        if selected is None:
+            return set()
+        daemon, _, cli, _ = selected
+        return {entry["name"] for entry in (daemon, cli) if entry is not None} - {package}
+
+    def bins(self, name):
+        """The programs of package NAME."""
+        if name not in self.programs_of:
+            directory = self.packages[name]["directory"]
+            prefix = f"{directory}/" if directory else ""
+            declared = {program for kind, program, _ in self.packages[name]["targets"] if kind == "bin"}
+            found = {program for home, program in self.program_sources if home == prefix}
+            if f"{prefix}src/main.rs" in self.tree.files:
+                found.add(name)
+            self.programs_of[name] = declared | found
+        return self.programs_of[name]
+
+    def whole(self, why):
+        return {name: {package: why for package in lane.packages if package in self.packages}
+                for name, lane in self.lanes.items()}
+
+    def choose(self, changed):
+        """{lane: {package: reason}} and why everything runs, or None."""
+        built, tested, everything = self.edited(changed)
+        if everything:
+            return self.whole(everything), everything
+        builder = next((path for path in changed if path in self.program_builders), None)
+        chosen = {}
+        for name, lane in self.lanes.items():
+            packages = [package for package in lane.packages if package in self.packages]
+            chosen[name] = {}
+            for package in packages:
+                reason = built.get(package) or tested.get(package)
+                reach = self.reach(lane, package)
+                if reason is None:
+                    reason = next((f"built from {edited}: {story}" for edited, story in sorted(built.items())
+                                   if edited in reach), None)
+                programs = sorted(self.programs(lane, package))
+                if reason is None and builder and programs:
+                    reason = f"runs the {programs[0]} program, which {builder} builds"
+                if reason is None:
+                    for program in programs:
+                        ran = self.reach(lane, program) | {program}
+                        reason = next((f"runs the {program} program, built from {edited}: {story}"
+                                       for edited, story in sorted(built.items()) if edited in ran), None)
+                        if reason:
+                            break
+                if reason is not None:
+                    chosen[name][package] = reason
+        return chosen, everything
+
+
+def working_tree(root):
+    """The checkout as a tree, uncommitted and untracked files included."""
+    index = Path(git(root, "rev-parse", "--path-format=absolute", "--git-path", "index").stdout.strip())
+    with tempfile.TemporaryDirectory(prefix="test-plan-") as directory:
+        copy = Path(directory) / "index"
+        if index.exists():
+            copy.write_bytes(index.read_bytes())
+        environment = {name: value for name, value in os.environ.items() if name not in cargo_reach.GIT_LOCATION}
+        environment["GIT_INDEX_FILE"] = str(copy)
+        for arguments in (["add", "--all"], ["write-tree"]):
+            result = subprocess.run(["git", "-C", str(root), *arguments], env=environment,
+                                    capture_output=True, text=True)
+            if result.returncode:
+                raise GitError(f"git {arguments[0]} failed: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def test_lanes(root):
+    """The lanes main's test sentinel runs, as mise.toml selects them."""
+    lanes = lane_manifest.load_lanes(root)
+    return {name: lanes[name] for name in lane_manifest.sentinel_test_lanes(root)}
+
+
+def changed_files(root, before, after):
+    return [path for path in git(root, "diff", "--no-renames", "--name-only", "-z", before, after)
+            .stdout.split("\0") if path]
+
+
+def plan(root, base, head, only, whole):
+    """{lane: entry} for each test lane, and why every one is whole, or None."""
+    lanes = test_lanes(root)
+    unknown = [name for name in only if name not in lanes]
+    if unknown:
+        raise GitError(f"no test lane {', '.join(unknown)}; there are {', '.join(lanes)}")
+    opt_in = lane_manifest.opt_in_features(root)
+    after = git(root, "rev-parse", "--verify", f"{head}^{{commit}}").stdout.strip() if head else working_tree(root)
+    changed = [] if whole else changed_files(root, git(root, "merge-base", base, head or "HEAD").stdout.strip(), after)
+    planned = Plan(Tree(root, after), {name: lane for name, lane in lanes.items() if not only or name in only}, changed)
+    chosen, everything = (planned.whole(whole), whole) if whole else planned.choose(changed)
+    entries = {}
+    for name, packages in chosen.items():
+        lane = lanes[name]
+        entries[name] = {
+            "packages": packages,
+            "skipped": [package for package in lane.packages if package in planned.packages and package not in packages],
+            "arguments": planned.arguments(lane, list(packages), opt_in.get(name, ())) if packages else []}
+    return entries, everything
+
+
+def rebuilt(root, planned, cargo):
+    """Reports what an application or daemon change's narrowed tests would
+    build again because leaving packages out turned a feature off."""
+    def resolved(arguments):
+        listed = subprocess.run([cargo, "tree", "--offline", "--edges", "normal,build,dev", "--prefix", "none",
+                                 "--format", "{p}|{f}", *arguments], cwd=root, stdout=subprocess.PIPE, text=True)
+        if listed.returncode:
+            raise GitError("cargo tree failed, above")
+        features = {}
+        for line in listed.stdout.splitlines():
+            if "|" in line:
+                package, _, enabled = line.removesuffix(" (*)").rpartition("|")
+                features.setdefault(" ".join(package.split()[:2]), set()).update(enabled.split(","))
+        return features
+
+    problems, opt_in, lanes = [], lane_manifest.opt_in_features(root), test_lanes(root)
+    for name, top in TOPS.items():
+        lane = lanes[name]
+        whole = resolved(planned.arguments(lane, lane.packages, opt_in.get(name, ())))
+        narrowed = {tuple(package for package in lane.packages if edited == package
+                          or edited in planned.reach(lane, package)) for edited in lane.packages}
+        for packages in sorted(narrowed):
+            if top in packages and len(packages) < len(lane.packages):
+                for package, features in resolved(planned.arguments(lane, packages, opt_in.get(name, ()))).items():
+                    lost = whole.get(package, set()) - features
+                    if lost:
+                        problems.append(f"the {name} lane builds {package} with {', '.join(sorted(lost))}, which testing"
+                                        f" only {', '.join(packages)} turns off")
+    return sorted(set(problems))
+
+
+def declared_below(globs, place):
+    """Whether one of GLOBS can match something in the directory PLACE."""
+    return any(fnmatch.fnmatchcase(glob, f"{place}*") or f"{place}/".startswith(re.split(r"[*?[]", glob)[0])
+               for glob in globs)
+
+
+def verify(root, cargo=None):
+    """Reports each source that finds the repository when it runs and then
+    goes to a place its text does not name, or walks it from the top."""
+    planned = Plan(Tree(root, working_tree(root)), {})
+    # A directory at the top counts as going on from there: too much is in one.
+    present = set(planned.tree.files).union(*(above(path) for path in planned.tree.files))
+    problems = []
+    for path in planned.rust:
+        source = planned.tree.source(path)
+        if source.declared == ["nothing"] or path.startswith("vendor/") or BUILD_SCRIPT.fullmatch(path):
+            continue
+        text, package = planned.tree.text(path), planned.owner(path)[1]
+        for found in FROM_ROOT.finditer(text):
+            place = package or "."
+            for step in LITERAL.findall(found.group(1)):
+                place = posixpath.normpath(posixpath.join(place, step.lstrip("/")))
+            # From a package it can go up as well as down, so any declaration counts.
+            if (not source.declared if place in planned.owners or place == "."
+                    else place not in present and not declared_below(source.declared, place)):
+                line = text.count("\n", 0, found.start()) + 1
+                problems.append(f"{path}:{line}: starts from {place if place in present else package or 'the repository'}"
+                                " and then computes where to go")
+    if problems:
+        print("\n".join(problems), file=sys.stderr)
+        print("test-plan: say what each reads with `// test-plan reads: GLOB...`, from the repository's root"
+              " (`nothing` for no file in it), so a change to that runs its tests", file=sys.stderr)
+        return 1
+    if cargo and (problems := rebuilt(root, planned, cargo)):
+        print("\n".join(problems), file=sys.stderr)
+        return 1
+    print("test-plan: every source names the files its tests read")
+    return 0
+
+
+def show(entries, everything):
+    if everything:
+        print(f"Everything: {everything}")
+    for name, entry in entries.items():
+        chosen, skipped = entry["packages"], entry["skipped"]
+        if not chosen:
+            print(f"{name}: nothing it tests is affected")
+            continue
+        if everything:
+            print(f"{name}: all {len(chosen)} packages")
+            continue
+        print(f"{name}: {len(chosen)} of {len(chosen) + len(skipped)} packages")
+        for package, reason in chosen.items():
+            print(f"  {package}  {reason}")
+        if skipped:
+            print(f"  not affected: {', '.join(skipped)}")
+
+
+def matrix(entries, everything):
+    """For a CI job matrix: one entry for each lane with something to test."""
+    return {"everything": everything, "include": [
+        {"lane": name, "packages": list(entry["packages"]), "arguments": entry["arguments"]}
+        for name, entry in entries.items() if entry["packages"]],
+        "reasons": {name: entry["packages"] for name, entry in entries.items()},
+        "skipped": {name: entry["skipped"] for name, entry in entries.items()}}
+
+
+def run(root, entries, cargo):
+    """Tests each lane's chosen packages; returns the first failure's status."""
+    failed, started, stopped = 0, [], []
+
+    def forward(number, _frame):
+        # The lane cancels its build and exits. The next one never starts.
+        stopped.append(number)
+        for process in started:
+            if process.poll() is None:
+                process.send_signal(number)
+
+    previous = {number: signal.signal(number, forward) for number in FORWARDED}
+    try:
+        for name, entry in entries.items():
+            if stopped:
+                break
+            if not entry["packages"]:
+                continue
+            # As in the lanes' own tasks, named targets replace all of them.
+            own = cargo[:cargo.index("--")] if "--" in cargo else cargo
+            targets = [] if any(TARGETS.match(argument) for argument in own) else ["--all-targets"]
+            command = [str(root / "scripts/cargo-lane"), "test", "--no-fail-fast", *entry["arguments"], *targets, *cargo]
+            print(f"test-plan: testing {name}", flush=True)
+            process = subprocess.Popen(command, cwd=root)
+            started[:] = [process]
+            if stopped:
+                # It came while the lane was starting.
+                process.send_signal(stopped[-1])
+            status = process.wait()
+            failed = failed or (128 - status if status < 0 else status)
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    return 128 + stopped[0] if stopped else failed
+
+
+def arguments():
+    parser = argparse.ArgumentParser(prog="scripts/test-plan", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, about in (("show", "print the packages to test and why"), ("run", "test them")):
+        command = commands.add_parser(name, help=about)
+        command.add_argument("--base", default="origin/main", help="what the change is measured from")
+        command.add_argument("--lane", action="append", default=[], help="only this lane; may be repeated")
+        command.add_argument("--whole", metavar="WHY", help="every package of every lane, as main and the merge train test")
+        if name == "show":
+            command.add_argument("--head", help="a commit, in place of the checkout and its uncommitted files")
+            command.add_argument("--json", action="store_true", help="for a CI job matrix")
+    command = commands.add_parser("verify", help="refuse a source that reads files no rule here can see")
+    command.add_argument("--cargo", help="also compare the features of narrowed runs, with this Cargo")
+    own, cargo = sys.argv[1:], []
+    if "--" in own:
+        own, cargo = own[:own.index("--")], own[own.index("--") + 1:]
+    options = parser.parse_args(own)
+    if cargo and options.command != "run":
+        parser.error("Cargo arguments are for run")
+    return options, cargo
+
+
+def main():
+    options, cargo = arguments()
+    try:
+        if options.command == "verify":
+            return verify(ROOT, options.cargo)
+        entries, everything = plan(ROOT, options.base, getattr(options, "head", None), options.lane, options.whole)
+    except GitError as error:
+        print(f"test-plan: {error}", file=sys.stderr)
+        return 2
+    if options.command == "show" and options.json:
+        print(json.dumps(matrix(entries, everything), indent=2))
+        return 0
+    show(entries, everything)
+    return 0 if options.command == "show" else run(ROOT, entries, cargo)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -18,7 +18,8 @@ older-head applicability case to tolerate.
                     them; every job of a run plans alike. A pull request
                     gets the suites that declare a file it changes, or every
                     suite when it changes what runs them or a file that none
-                    declares; any other event gets every suite, and a pull
+                    declares. An edit here to suites' entries alone gets those
+                    suites; any other event gets every suite, and a pull
                     request whose change Git cannot say is refused. --base
                     previews the selection for HEAD's commits since it left
                     REV
@@ -45,6 +46,7 @@ older-head applicability case to tolerate.
 """
 
 import argparse
+import ast
 import collections
 import contextlib
 import hashlib
@@ -111,8 +113,8 @@ CARGO_GATE = ("scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/ca
 # What scripts/main-build-sentinel loads, and scripts/land-pr with it:
 SENTINEL = ("mise.toml", "scripts/main-build-sentinel", "scripts/cargo_warnings.py", "scripts/lane_manifest.py",
             "scripts/script_loader.py")
-LANDING = ("scripts/land-pr", "scripts/landing_checks.py", "scripts/script_reads.py", "scripts/check-older-clients",
-           "scripts/gh-pr-status", "scripts/cargo_artifacts.py", *SENTINEL)
+LANDING = ("scripts/land-pr", "scripts/landing_checks.py", "scripts/script_reads.py", "scripts/cargo_reach.py",
+           "scripts/check-older-clients", "scripts/gh-pr-status", "scripts/cargo_artifacts.py", *SENTINEL)
 # The tool rows' Codex peer, which other fixtures build on:
 CODEX_PEER = ("tests/fixtures/codex-tool-rows.py", "tests/fixtures/terminal-escape-codex.py", "scripts/fixture_home.py")
 # Every Cargo manifest, which `cargo metadata` and the lane manifest read:
@@ -191,6 +193,11 @@ JOBS = (
               sources=("scripts/test-lib", "scripts/rust_modules.py", "scripts/cargo_build_layout.py",
                        "scripts/lane_manifest.py", "mise.toml", "scripts/build-disk-guard", "scripts/build-host",
                        "scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/seed-build-dir")),
+        Suite("tests chosen by change", "tests/test_plan.py",
+              sources=("scripts/test-plan", "scripts/cargo_reach.py", "scripts/lane_manifest.py", "scripts/script_loader.py",
+                       "scripts/cargo-host-test-helper.py", "scripts/cargo_artifacts.py", "scripts/script-contracts",
+                       "mise.toml", "Cargo.toml"),
+              reads=("src/**.rs", "crates/**.rs", "tests/**.rs", "examples/**.rs")),
         Suite("lane isolation", "tests/check_lane_isolation.py",
               sources=("scripts/check-lane-isolation", "scripts/lane_manifest.py", "mise.toml")),
         Suite("lane manifest", "tests/lane_manifest.py",
@@ -795,10 +802,24 @@ def plan(jobs=JOBS, durations=None):
 # suite, so a new script or a new kind of dependency fails safe.
 UNREAD = ("src/**", "crates/**", "vendor/**", "examples/**", "tests/**.rs", "tests/fixtures/**", "mobile/**",
           "website/**", "**.md")
+# Scripts that no suite here runs: measurements, probes, and what only a Mac, an
+# emulator or a release runs. Suites that scan scripts still run when one changes,
+# and a suite whose own process comes to read one fails until it says so.
+UNTESTED = tuple(f"scripts/{name}" for name in (
+    "benchmark-terminal", "darwin-ar", "generate-bundled-sqlite", "hot-development", "measure-cagents-memory",
+    "measure-idle-actors", "measure-idle-wakeups", "measure-watch-wakeups", "mobile-emulator", "mobile-pair-fixture",
+    "package-appimage", "package-ceditor-linux.sh", "package-portable-linux", "package-release-linux",
+    "probe-editable-accessibility", "probe-terminal-accessibility", "qualify-macos-authorization.swift"))
+# The names above that only say what each suite is, or what the checks that
+# every run makes look at, with whatever they are written in terms of.
+DECLARATIONS = ("JOBS", "SOURCE_FIXTURES", "UNSCHEDULED", "SHELL_SYNTAX")
 # The plan's first job, which has the source checks too, and the rest.
 WORKFLOWS = (".github/workflows/script-contracts.yml", ".github/workflows/script-contracts-more.yml")
 # What runs the suites, which changes them all.
 RUNNER = ("scripts/script-contracts", *WORKFLOWS, ".github/actions/script-contracts-setup/**")
+# Paths that affect no suite here: the source checks run some on every run, CI
+# runs others never, and recorded durations only pack the plan.
+UNSELECTED = (*SOURCE_FIXTURES, *UNSCHEDULED, DURATIONS.relative_to(ROOT).as_posix())
 # What none of the source checks reads.
 UNCHECKED = ("website/**", "mobile/**", "docs/**.md", "*.md")
 
@@ -841,15 +862,60 @@ def changed_paths(root, base, merge_base=False, head="HEAD"):
     return sorted({os.fsdecode(path) for path in result.stdout.split(b"\0") if path})
 
 
-def select(jobs, changed, unselected=(*SOURCE_FIXTURES, *UNSCHEDULED, DURATIONS.relative_to(ROOT).as_posix())):
+def declarations(text):
+    """What a version of this script declares its suites with, and the rest of
+    it: ({name: its assignment}, the other statements). A statement that binds
+    more than its one name is not a declaration: the code may use the others."""
+    body = ast.parse(text).body
+    assigned = {node.targets[0].id: node for node in body
+                if isinstance(node, ast.Assign) and [type(target) for target in node.targets] == [ast.Name]
+                and not any(isinstance(inner, ast.NamedExpr) for inner in ast.walk(node))}
+    declared, pending = {}, list(DECLARATIONS)
+    while pending:
+        name = pending.pop()
+        if name in assigned and name not in declared:
+            declared[name] = assigned[name]
+            pending += [node.id for node in ast.walk(assigned[name].value) if isinstance(node, ast.Name)]
+    others = [node for node in body if node not in declared.values()]
+    used = {node.id for other in others for node in ast.walk(other) if isinstance(node, ast.Name)}
+    # What the code uses too is part of the code, whatever an entry makes of it.
+    others += [declared[name] for name in sorted(declared) if name in used and name not in DECLARATIONS]
+    return declared, [ast.dump(node) for node in others]
+
+
+def redeclared(root, base, head="HEAD"):
+    """The suites whose entries here differ between BASE and HEAD, when their
+    entries are all that does; None when anything else does or Git cannot say.
+    Comments count for nothing."""
+    texts = [subprocess.run(["git", "-C", str(root), "show", f"{revision}:{RUNNER[0]}"], capture_output=True, text=True)
+             for revision in (base, head)]
+    if any(shown.returncode for shown in texts):
+        return None
+    entries = []
+    try:
+        (before, rest), (after, same) = (declarations(shown.stdout) for shown in texts)
+        # With the same code around them, both versions' entries mean the same.
+        if rest != same:
+            return None
+        for declared in (before, after):
+            values = {"Suite": Suite, "Job": Job}
+            nodes = sorted(declared.values(), key=lambda node: node.lineno)
+            exec(compile(ast.Module(nodes, []), RUNNER[0], "exec"), values)
+            entries.append({suite.name: suite for job in values["JOBS"] for suite in job.suites})
+    except (SyntaxError, NameError, KeyError, TypeError, AttributeError):
+        return None
+    before, after = entries
+    return frozenset(name for name, suite in after.items() if before.get(name) != suite)
+
+
+def select(jobs, changed, unselected=UNSELECTED, entries=None):
     """The jobs and suites a change affects, and why.
 
     A suite runs when CHANGED holds a path it tests or reads, and a job left
     with none is dropped. Every suite runs when nothing says what changed, or
     when a path is the runner's own or one that no suite declares and that is
-    not known to be UNREAD. The UNSELECTED paths affect no suite here: the
-    source checks run some on every run, CI runs others never, and recorded
-    durations only pack the plan.
+    not known to be UNREAD. An edit to this script that changes only suites'
+    ENTRIES runs those, and any suite that reads this script.
     """
     if changed is None:
         return tuple(jobs), "no pull request change to select by, so every suite runs"
@@ -857,18 +923,30 @@ def select(jobs, changed, unselected=(*SOURCE_FIXTURES, *UNSCHEDULED, DURATIONS.
         return tuple(jobs), "no path changed, so every suite runs"
     suites = [suite for job in jobs for suite in job.suites]
     for path in changed:
+        if path == RUNNER[0] and entries is not None:
+            continue
         if matches(path, RUNNER):
             return tuple(jobs), f"{path} runs the suites, so every suite runs"
-        if path not in unselected and not matches(path, UNREAD) and not any(declares(suite, path) for suite in suites):
+        if path not in unselected and not matches(path, (*UNREAD, *UNTESTED)) and not any(declares(suite, path) for suite in suites):
             return tuple(jobs), f"no suite declares {path}, so every suite runs"
     selected = []
     for job in jobs:
-        affected = tuple(suite for suite in job.suites if any(affects(suite, path) for path in changed))
+        affected = tuple(suite for suite in job.suites
+                         if suite.name in (entries or ()) or any(affects(suite, path) for path in changed))
         if affected:
             selected.append(Job(job.name, affected))
     count = sum(len(job.suites) for job in selected)
     paths = f"{len(changed)} changed path{'' if len(changed) == 1 else 's'}"
-    return tuple(selected), f"{count} of {len(suites)} suites test or read {'it' if len(changed) == 1 else 'one'} ({paths})"
+    return tuple(selected), (f"{count} of {len(suites)} suites test or read {'it' if len(changed) == 1 else 'one'}"
+                             f"{' or have a new entry' if entries else ''} ({paths})")
+
+
+def compared(root, event=None, base=None):
+    """The commit that `changes` compares HEAD with, or None."""
+    if base is not None:
+        found = subprocess.run(["git", "-C", str(root), "merge-base", base, "HEAD"], capture_output=True, text=True)
+        return found.stdout.strip() or None
+    return protocol_base(root, event) if event == "pull_request" else None
 
 
 def changes(root, event=None, base=None):
@@ -1293,7 +1371,9 @@ def main():
             print(protocol_base(root, args.event, args.before))
             return 0
         if args.command == "plan":
-            jobs, reason = select(JOBS, changes(root, args.event, args.base))
+            changed = changes(root, args.event, args.base)
+            entries = redeclared(root, compared(root, args.event, args.base)) if RUNNER[0] in (changed or ()) else None
+            jobs, reason = select(JOBS, changed, entries=entries)
             print(f"Selected {sum(len(job.suites) for job in jobs)} suites: {reason}", file=sys.stderr)
             planned_jobs = plan(jobs)
             if args.job is not None:

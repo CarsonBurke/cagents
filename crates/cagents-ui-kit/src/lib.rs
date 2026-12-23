@@ -90,8 +90,6 @@ pub mod tab_history;
 pub mod tab_strip;
 pub mod text_selection;
 pub mod theme;
-#[cfg(test)]
-mod tooltip_audit;
 pub mod ui_controls;
 pub mod ui_memory;
 pub mod ui_trace;

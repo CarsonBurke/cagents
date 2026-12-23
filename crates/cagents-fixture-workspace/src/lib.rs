@@ -522,6 +522,7 @@ pub mod test_support {
     /// Looks above the package under test, which may be another one. `env!`
     /// would put the checkout's path in the library, and offload slots share
     /// only libraries that don't name theirs.
+    // test-plan reads: scripts/fixture-workspace
     fn generator() -> PathBuf {
         let package = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
             || std::env::current_dir().unwrap_or_else(|error| panic!("current directory: {error}")),

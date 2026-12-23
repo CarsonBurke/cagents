@@ -134,6 +134,9 @@ cagents-ui-accounts = { path = "../cagents-ui-accounts", features = ["test-suppo
 cagents-ui-composer = { path = "../cagents-ui-composer", features = ["test-support"] }
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
 cagents-ui-transcript = { path = "../cagents-ui-transcript", features = ["test-support"] }
+# The browser import's own tests turn this on for the whole UI lane. Without it
+# here, a run that leaves those tests out would build SQLite's users again.
+rusqlite = { workspace = true, features = ["hooks"] }
 tokio = { workspace = true, features = ["test-util"] }
 # Builds imported cookies in the browser's tests.
 zeroize.workspace = true

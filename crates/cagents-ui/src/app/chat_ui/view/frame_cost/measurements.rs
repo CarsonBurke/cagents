@@ -393,6 +393,8 @@ fn a_streaming_frame_of_a_long_answer() {
 #[test]
 #[ignore = "a measurement, not a check; see the module documentation"]
 fn a_streaming_frame_of_documentation() {
+    // An edit to the documentation fails nothing here.
+    // test-plan reads: nothing
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
     let source = ["performance.md", "fixtures.md"]
         .iter()
