@@ -39964,7 +39964,56 @@ fn a_waiting_queue_comes_back_through_shared_startup() {
         assert_eq!(runtime.unsent_text().trim_end(), "still writing");
         assert!(runtime.commands.in_flight().is_none(), "the turn runs");
         assert_eq!(next.persistent_workspace().chat_update_held[&card], held);
+
+        show_said(&mut next, card, &[("u-1", "Start")], |_| {});
+        drop(next.dispatch_queued(target));
+        let sent = chat_runtime(&next, card)
+            .commands
+            .in_flight()
+            .expect("the queue goes once the turn has ended")
+            .id;
+        drop(next.dispatch_queued(target));
+        let commands = &chat_runtime(&next, card).commands;
+        assert_eq!(commands.in_flight().map(|sent| sent.id), Some(sent));
+        assert_eq!(commands.iter().count(), 1, "{listed:?}: and only once");
     }
+}
+
+/// Another window can put the same conversation in a new pane while this
+/// window is closed. The old pane's queue is only saved text by then, so it
+/// moves to the new pane instead of holding back the whole channel.
+#[test]
+fn a_queue_waiting_to_connect_moves_to_the_pane_that_replaced_it() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let runtime = chat_runtime_mut(&mut app, card);
+    runtime.followups.push(followup(1, "first", &[]));
+    runtime
+        .followups
+        .push(followup(2, "second", &["/project/a.txt"]));
+    write(&mut app, card, "still writing");
+    assert!(
+        app.chat_alias_busy(card),
+        "a connected pane sends its queue"
+    );
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(uuid::Uuid::new_v4());
+
+    let mut next = reload_draft_model_workspace(&app.persistent_workspace());
+    assert!(next.chat_awaiting_admission(card));
+    assert_eq!(chat_runtime(&next, card).followups.len(), 2);
+    assert!(!next.chat_alias_busy(card));
+
+    let replacement = CardId::new();
+    next.move_unsent_chat(card, replacement);
+    assert_eq!(
+        next.chat_ui.drafts[&replacement].trim_end(),
+        "first\nsecond\nstill writing"
+    );
+    assert_eq!(
+        next.chat_ui.draft_attachments[&replacement],
+        [Attachment::file("/project/a.txt")]
+    );
+    assert!(!next.chat_ui.held_for_update.contains_key(&replacement));
 }
 
 /// What a stop left to the reader still waits for the reader in the next

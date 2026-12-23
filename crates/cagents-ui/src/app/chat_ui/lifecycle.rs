@@ -2002,7 +2002,9 @@ impl Cagents {
             || self.chat_ui.parked.contains_key(&card)
             || runtime.is_some_and(|runtime| {
                 runtime.closed_elsewhere
-                    || !runtime.followups.is_empty()
+                    // A pane that has not connected sends nothing: its queue is
+                    // only saved text, which can move with the draft.
+                    || (!runtime.followups.is_empty() && !runtime.awaiting_admission())
                     || runtime.transition_blocker().is_some()
             })
     }

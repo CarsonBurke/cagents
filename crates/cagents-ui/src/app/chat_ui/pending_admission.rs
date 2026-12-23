@@ -1130,7 +1130,8 @@ impl Cagents {
             .remove(&target.card);
         self.install_chat_session(target.card, session);
         self.persist();
-        Task::none()
+        // An idle conversation reports no change that would send its queue.
+        self.dispatch_queued(target)
     }
 
     fn restore_reopening_saved_queue(
@@ -1561,7 +1562,8 @@ impl Cagents {
             && matches!(&pane.kind, CardKind::Chat(session) if same_conversation(session, &runtime.session)
                 || self.workspace_model.chat_pane_keeps_draft(pane.id, &runtime.session, session));
         // What waited for the old conversation's turn must not go to another.
-        if !same_source && !same_conversation {
+        // What is already on its way is kept as unconfirmed instead.
+        if !same_source && !same_conversation && !runtime.followups_sending() {
             runtime.return_followups();
         }
         // The copy can only be read and copied, so only text and attachments
