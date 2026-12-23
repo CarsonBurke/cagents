@@ -373,6 +373,10 @@ private fun Transcript(
         key(selected) { TranscriptDetailDialog(vm, session, selected) { detail = null } }
     }
     LaunchedEffect(details) { if (!details) detail = null }
+    var opened by remember(session) { mutableStateOf<OpenFigures?>(null) }
+    val pictures = remember(vm, session) { ChatPictures(vm, session) { opened = it } }
+    opened?.let { figures -> key(figures) { PictureViewer(figures, pictures) { opened = null } } }
+    val updateForPictures = caps.updateFor(Feature.Pictures)
     // What this phone answered stays beneath the item it was answered after,
     // once its request is gone: the computer keeps no record of the answer.
     val allSettled by vm.settled.collectAsStateWithLifecycle()
@@ -388,8 +392,11 @@ private fun Transcript(
             ),
         ).asReversed()
     }
-    val rowContext = remember(details, updateOn, conversation.streamingTextId) {
-        TimelineContext(if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId)
+    val rowContext = remember(details, updateOn, conversation.streamingTextId, pictures, updateForPictures) {
+        TimelineContext(
+            if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId,
+            pictures.takeIf { updateForPictures == null }, updateForPictures,
+        )
     }
     val atEnd by remember {
         derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset <= END_SLOP_PX }
