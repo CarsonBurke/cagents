@@ -3732,6 +3732,8 @@ pub enum SidebarAction {
     FocusFirstSearchResult,
     ScrollProjects(f32),
     ToggleProjects,
+    /// Folds the pane to its rail or unfolds it, as dragging its edge does.
+    SetProjectsCollapsed(bool),
     RenameChannel(ChannelId),
     MarkChannelRead(ChannelId),
     SelectRows {

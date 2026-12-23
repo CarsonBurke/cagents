@@ -13966,7 +13966,7 @@ fn primary_worktree_matches_repository_root_or_git_directory() {
 fn the_resize_handle_is_a_named_focusable_splitter() {
     use iced_accessibility::accesskit::{Action, Role};
 
-    let handle: Element<'_, SidebarAction> = resize_handle(DEFAULT_EXPANDED_WIDTH, false).into();
+    let handle: Element<'_, SidebarAction> = resize_handle(DEFAULT_EXPANDED_WIDTH, false, false).into();
     assert_eq!(
         handle.as_widget().id().map(|id| id.to_string()),
         Some(resize_handle_id().to_string()),

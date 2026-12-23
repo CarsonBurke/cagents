@@ -345,14 +345,12 @@ pub(super) fn view_inner<'a>(
                 .height(Length::Fill)
                 .into(),
             // The pane's fill sets it apart from the content, as the
-            // inspector's does, so its edge draws no rule at rest. The compact
-            // rail has one width, so its edge has no handle either: a drag
-            // there would silently retune a width the rail does not render.
-            widget::container(if compact {
-                Element::from(cosmic::iced::widget::Space::new())
-            } else {
-                resize_handle(width, modal_open).into()
-            })
+            // inspector's does, so its edge draws no rule at rest.
+            widget::container(resize_handle(
+                clamp_expanded_width(persisted_width),
+                compact,
+                modal_open,
+            ))
             .align_x(Alignment::End)
             .width(Length::Fill)
             .height(Length::Fill)

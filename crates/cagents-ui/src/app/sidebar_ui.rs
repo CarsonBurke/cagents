@@ -474,6 +474,11 @@ impl Cagents {
         self.sidebar_state.apply(&action);
         let task = match action {
             SidebarAction::ToggleProjects => self.update_chrome(chrome_ui::Action::ToggleProjects),
+            // A step of a drag, whose end saves it.
+            SidebarAction::SetProjectsCollapsed(collapsed) => {
+                self.set_projects_collapsed(collapsed);
+                Task::none()
+            }
             SidebarAction::RenameChannel(id) => self.update_chrome(chrome_ui::Action::RenameChannel(id)),
             SidebarAction::MarkChannelRead(id) => {
                 let cards = self.durable.channels.iter().find(|channel| channel.id == id)

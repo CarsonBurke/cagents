@@ -186,8 +186,9 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `editor_font_size` | optional float | absent | Follows the terminal size when absent; otherwise `8.0` through `40.0` logical pixels |
 | `confirm_multiline_paste` | boolean | `true` | Confirm multiline terminal paste when bracketed paste is unavailable |
 | `browser_search_url` | string | `"https://duckduckgo.com/?q={query}"` | HTTP(S) search URL containing `{query}` |
-| `sidebar_width` | float | `260.0` | `220.0` through `420.0` |
-| `inspector_width` | float | `380.0` | `320.0` through `480.0` |
+| `sidebar_width` | float | `260.0` | `180.0` through `420.0` |
+| `inspector_width` | float | `380.0` | `200.0` through `480.0`. The widest an inspector gets, in a pane with room for it; see [Inspector width](#inspector-width) |
+| `inspector_fit` | table | see [Inspector width](#inspector-width) | How wide an inspector is where its pane has less room |
 | `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace every new pane takes beside others (Settings → Appearance → **New pane width**) |
 | `panes_side_by_side` | integer | `6` | `2` through `8`. The most panes **Fit panes to window** lays out across the workspace, and the narrowest **Cycle pane width** preset, one of this many. Fewer fit where a pane would be narrower than 480 logical pixels, so a 2560 px window with the sidebar open fits four |
 | `terminal_scrollback_mib` | integer | `16` | `0` through `1024` MiB, allocated lazily. Applies to terminals started after the change. Legacy line preferences migrate at 1 KiB per requested line, rounded up to MiB; an explicit MiB value wins |
@@ -275,6 +276,31 @@ modifiers, joined by `+`. Names are case-insensitive.
   including the command palette, pane actions and the six `review_*` actions
   can be empty lists (`[]`), which leaves
   them unbound.
+
+## Inspector width
+
+A pane gives its inspector part of its width, so a narrow pane has a narrow
+inspector:
+
+```toml
+inspector_width = 380.0
+
+[inspector_fit]
+share = 0.3
+narrow_width = 240.0
+floating_width = 300.0
+```
+
+- `share`, from `0.01` through `1.0`, is the part of the pane the inspector
+  takes. It takes no more than `inspector_width` and no less than
+  `narrow_width`.
+- `narrow_width`, from `200.0` through `480.0`, gives way only where the pane's
+  content would be left with less than 400 pixels.
+- `floating_width`, from `200.0` through `480.0`, is the width of an inspector
+  shown over a pane too narrow to dock it, up to `inspector_width`.
+
+Dragging an inspector's edge sets whichever of these decides the width in a
+pane of that size. `inspector_width` is also in **Settings → Inspector**.
 
 ## Terminal themes
 
@@ -394,7 +420,7 @@ cagents upgrades version 1 and version 2 files when it loads them. It writes
 them back as version 3 the next time it saves.
 
 - **Version 1:** a `sidebar_width` from 180 through 480 is clamped to the
-  current range of 220 through 420. Other values are kept as written.
+  current range of 180 through 420. Other values are kept as written.
 - **Version 2:** these files get the default `inspector_width` and the built-in
   language servers. A shortcut written as a single string becomes a list with
   one chord.

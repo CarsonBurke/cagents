@@ -236,6 +236,13 @@ Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
 remembers the order and which sections are expanded.
 
+An inspector takes about a third of its pane, and less of a wide one. In a pane
+too narrow to show both, it floats over the side instead. Drag its edge to
+change its width: panes of about that size keep what you chose. Drag it well
+past its narrowest to close it, and back out in the same movement to bring it
+back; double-click the edge for the default width. The sidebar's edge works the
+same way, and closes to its rail.
+
 - **Environment** always heads the inspector. Its header names the device the
   pane works on and ends with the pane's controls: a new terminal in its
   folder, open in your editor, show in the file manager, and the inspector

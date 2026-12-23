@@ -1195,10 +1195,7 @@ impl Cagents {
             // Whether the projects sidebar is folded belongs to the window's
             // view, saved with its settings, not to the workspace.
             Action::ToggleProjects => {
-                self.chrome_ui.projects_collapsed = !self.chrome_ui.projects_collapsed;
-                // The list is drawn afresh in its other form, which holds
-                // rows of its own once the pointer is over it.
-                self.sidebar_state.release_list_hold();
+                self.set_projects_collapsed(!self.chrome_ui.projects_collapsed);
                 self.save_settings_task(false)
             }
             Action::MergedWorktreeNoticeVisible(id) => {
