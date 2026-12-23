@@ -450,4 +450,26 @@ mod tests {
         chat.does(Action::HistoryNewer(chat.target));
         assert_eq!(chat.draft(), ("Smaller steps".into(), true, false));
     }
+    /// A question from a pull request's page joins what is written without
+    /// making it something else.
+    #[test]
+    fn what_is_added_to_a_draft_leaves_what_it_was_about() {
+        let mut chat = Chat::new();
+        chat.asks(vec![plan("plan", "# One")]);
+        chat.types("Smaller steps");
+        chat.app.add_to_draft(chat.card, "And this?");
+        assert_eq!(
+            chat.draft(),
+            ("Smaller steps\n\nAnd this?".into(), true, false)
+        );
+
+        let mut chat = Chat::new();
+        chat.types("Also update the docs");
+        chat.asks(vec![plan("plan", "# One")]);
+        chat.app.add_to_draft(chat.card, "And this?");
+        assert_eq!(
+            chat.draft(),
+            ("Also update the docs\n\nAnd this?".into(), false, true)
+        );
+    }
 }

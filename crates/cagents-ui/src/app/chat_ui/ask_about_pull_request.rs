@@ -11,6 +11,10 @@ use crate::{
     work::show::{Asked, Subject},
 };
 
+/// How long the page waits to hear whose work a pull request is before the
+/// question goes in a new chat instead.
+const LOOKUP: Duration = Duration::from_secs(3);
+
 impl Cagents {
     /// Looks up, off the UI thread, whose work the pull request is, for
     /// [`Self::put_in_agents_chat`].
@@ -24,9 +28,11 @@ impl Cagents {
                     number: ask.target.pull_request.number,
                 },
             };
-            let workers = tokio::task::spawn_blocking(move || workers(&context, asked))
+            let lookup = tokio::task::spawn_blocking(move || workers(&context, asked));
+            let workers = tokio::time::timeout(LOOKUP, lookup)
                 .await
-                .unwrap_or_else(|error| Err(error.to_string()))
+                .map_err(|elapsed| elapsed.to_string())
+                .and_then(|joined| joined.unwrap_or_else(|error| Err(error.to_string())))
                 .unwrap_or_else(|error| {
                     // A new chat can answer just as well.
                     tracing::debug!(%error, "could not look up who worked on a pull request");
@@ -42,7 +48,8 @@ impl Cagents {
 
     /// Puts `ask` in the first chat of `workers` that is open in this window
     /// and can take a message, or else in a new one, unless the page has gone
-    /// on to something else since. Nothing is sent.
+    /// on to something else since. The page keeps it if the person went to
+    /// another pane meanwhile. Nothing is sent.
     pub(in crate::app) fn put_in_agents_chat(
         &mut self,
         card: CardId,
@@ -55,6 +62,10 @@ impl Cagents {
         );
         if !waits {
             return Task::none();
+        }
+        if self.workspace.focused() != Some(card) {
+            let kept = discussion_ui::Action::HandedOver(None);
+            return self.apply_pull_request_review(card, ReviewAction::Discussion(kept));
         }
         let AgentAsk { target, text } = ask;
         let about = target
@@ -97,7 +108,7 @@ impl Cagents {
     }
 
     /// Writes `text` after whatever is written in the chat `card`.
-    fn add_to_draft(&mut self, card: CardId, text: &str) {
+    pub(super) fn add_to_draft(&mut self, card: CardId, text: &str) {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return;
         };
@@ -109,7 +120,12 @@ impl Cagents {
             written => text_editor::Content::with_text(&format!("{written}\n\n{text}")),
         };
         composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        // What was written about a plan that waits still is.
+        let plan = (!written.trim().is_empty()).then_some(runtime.draft_plan);
         runtime.replace_edited_draft(composer);
+        if let Some(plan) = plan {
+            runtime.draft_plan = plan;
+        }
         self.persist();
     }
 }
@@ -120,11 +136,7 @@ fn workers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
     // With no daemon running there is no agent to ask either.
     let mut client = context.connect_for(false, Purpose::Read, Activity::ViewWork)?;
     let shown = client
-        .work_show(
-            context.authority(),
-            asked,
-            cagents_work_client::BOARD_TIMEOUT,
-        )
+        .work_show(context.authority(), asked, LOOKUP)
         .map_err(|error| error.to_string())?
         .unwrap_or_default();
     Ok(shown
@@ -205,6 +217,7 @@ mod tests {
         let maker = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("maker"));
         let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
         write(&mut app, maker, "First this.");
+        drop(app.workspace.focus(card));
         let workers = [
             TerminalId::new(),
             session(&app, maker),
@@ -232,6 +245,7 @@ mod tests {
         let (mut app, card, ask) = asking("Why two reads?");
         let folder = tempfile::tempdir().unwrap();
         let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
+        drop(app.workspace.focus(card));
         drop(app.put_in_agents_chat(card, ask, &[TerminalId::new()]));
 
         assert_eq!(chat_runtime(&app, other).composer.text().trim(), "");
@@ -243,6 +257,33 @@ mod tests {
             runtime.composer.text().trim_end(),
             format!("{ABOUT}\n\nWhy two reads?")
         );
+    }
+
+    /// Whoever has gone to another pane isn't taken from it.
+    #[test]
+    fn a_question_stays_on_its_page_when_the_person_left_it() {
+        let (mut app, card, ask) = asking("Why two reads?");
+        let folder = tempfile::tempdir().unwrap();
+        let maker = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("maker"));
+        let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
+        drop(app.workspace.focus(other));
+        let workers = [session(&app, maker)];
+        drop(app.put_in_agents_chat(card, ask.clone(), &workers));
+
+        assert_eq!(app.workspace.focused(), Some(other));
+        assert_eq!(chat_runtime(&app, maker).composer.text().trim(), "");
+        assert_eq!(chats(&app), 2);
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+            panic!("a pull request pane");
+        };
+        assert!(!pane.review.is_asking(&ask.target));
+
+        // The words are still there to ask with.
+        press(&mut app, card, discussion_ui::Action::AskAgent);
+        drop(app.workspace.focus(card));
+        drop(app.put_in_agents_chat(card, ask, &workers));
+        let runtime = chat_runtime(&app, maker);
+        assert!(runtime.composer.text().contains("Why two reads?"));
     }
 
     #[test]
