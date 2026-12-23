@@ -3896,9 +3896,9 @@ impl RestoredWaiting {
             (RecoveredDelivery::HeldForUpdate, count) =>
                 format!("Back in your draft: {count} messages held for the update. cagents couldn’t tell whether they were already sent, so check the conversation before you send them."),
             (RecoveredDelivery::NeverArrived, 1) =>
-                "Back in your draft: a message the agent never received before the connection was lost.".to_owned(),
+                "Back in your draft: a message that isn’t in the conversation. The connection was lost while it was being sent.".to_owned(),
             (RecoveredDelivery::NeverArrived, count) =>
-                format!("Back in your draft: {count} messages the agent never received before the connection was lost."),
+                format!("Back in your draft: {count} messages that aren’t in the conversation. The connection was lost while they were being sent."),
             (RecoveredDelivery::Uncertain, 1) =>
                 "Back in your draft: a message that was still queued when this conversation stopped. It has not been resent; the agent may already have received it.".to_owned(),
             (RecoveredDelivery::Uncertain, count) =>

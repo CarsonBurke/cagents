@@ -91,7 +91,7 @@ impl Runtime {
             }
             return false;
         }
-        if delivery == Delivery::Unknown {
+        if matches!(delivery, Delivery::Unclear | Delivery::Unknown) {
             return false;
         }
         let Some((outgoing, _)) = self.commands.take_unconfirmed(key) else {

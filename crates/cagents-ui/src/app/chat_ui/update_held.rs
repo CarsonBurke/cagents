@@ -289,7 +289,7 @@ impl Runtime {
         }
         self.finish_restored_prompts(match in_view {
             InView::Shows(delivery) => delivery,
-            InView::NotYet | InView::Before => Delivery::Unknown,
+            InView::NotYet | InView::Before => Delivery::Unclear,
         })
     }
 
@@ -351,9 +351,11 @@ impl Runtime {
         let delivery = match (saved, in_view) {
             (Delivery::Sent, _) | (_, InView::Shows(Delivery::Sent)) => Delivery::Sent,
             // The conversation may show what its saved history has yet to.
-            (_, InView::Shows(Delivery::Unknown)) => Delivery::Unknown,
+            (_, InView::Shows(Delivery::Unclear | Delivery::Unknown)) | (Delivery::Unclear, _) => {
+                Delivery::Unclear
+            }
             (Delivery::NotSent, _) | (_, InView::Shows(Delivery::NotSent)) => Delivery::NotSent,
-            (Delivery::Unknown, InView::Before) => Delivery::Unknown,
+            (Delivery::Unknown, InView::Before) => Delivery::Unclear,
             (Delivery::Unknown, InView::NotYet) => {
                 self.restored_wait = Some(RestoredWait::Publication {
                     since: Instant::now(),
@@ -392,7 +394,7 @@ impl Runtime {
                 }
                 return Settled::Unchanged;
             }
-            Delivery::Unknown => self.return_restored_prompts(),
+            Delivery::Unclear | Delivery::Unknown => self.return_restored_prompts(),
         }
         let _ = self.present();
         Settled::Gone
@@ -445,7 +447,7 @@ impl Runtime {
             .all(|anchor| anchor.matches_session(&self.session))
         {
             // Held in another conversation: nothing here can show it.
-            return InView::Shows(Delivery::Unknown);
+            return InView::Shows(Delivery::Unclear);
         }
         let anchored = !batch.anchors.is_empty();
         let mut evidence = Evidence::new(&batch.text, batch.attachments);

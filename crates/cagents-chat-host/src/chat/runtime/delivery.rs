@@ -386,12 +386,13 @@ impl Ledger {
             }
         }
         // Apply the normal bounds to the combined history, keeping every
-        // outstanding reservation ahead of settled rows when pruning.
+        // outstanding reservation ahead of settled rows when pruning, and
+        // sends that may be asked for again ahead of those acknowledged.
         tx.execute(
             "DELETE FROM chat_deliveries WHERE ordinal IN (
                 SELECT ordinal FROM (
                     SELECT ordinal, row_number() OVER (
-                        PARTITION BY chat ORDER BY settled, ordinal DESC
+                        PARTITION BY chat ORDER BY settled, error IS NULL, ordinal DESC
                     ) AS position FROM chat_deliveries
                 ) WHERE position > ?1
              )",
@@ -400,7 +401,7 @@ impl Ledger {
         tx.execute(
             "DELETE FROM chat_deliveries WHERE ordinal IN (
                 SELECT ordinal FROM chat_deliveries
-                ORDER BY settled, ordinal DESC LIMIT -1 OFFSET ?1
+                ORDER BY settled, error IS NULL, ordinal DESC LIMIT -1 OFFSET ?1
              )",
             [KEPT_TOTAL],
         )?;
@@ -433,11 +434,13 @@ impl Ledger {
             [&chat],
             |row| row.get(0),
         )?;
+        // A message whose outcome is unknown is one its window still offers
+        // to send again, so its key goes last.
         if in_chat >= KEPT_PER_CHAT
             && transaction.execute(
                 "DELETE FROM chat_deliveries WHERE ordinal=(
                     SELECT ordinal FROM chat_deliveries WHERE chat=?1 AND settled=1
-                    ORDER BY ordinal LIMIT 1
+                    ORDER BY error IS NOT NULL, ordinal LIMIT 1
                  )",
                 [&chat],
             )? == 0
@@ -449,7 +452,8 @@ impl Ledger {
         if total >= KEPT_TOTAL
             && transaction.execute(
                 "DELETE FROM chat_deliveries WHERE ordinal=(
-                    SELECT ordinal FROM chat_deliveries WHERE settled=1 ORDER BY ordinal LIMIT 1
+                    SELECT ordinal FROM chat_deliveries WHERE settled=1
+                    ORDER BY error IS NOT NULL, ordinal LIMIT 1
                  )",
                 [],
             )? == 0
@@ -649,6 +653,28 @@ mod tests {
         assert_eq!(
             deliveries.deliver(chat, first, WAIT, unknown, admit),
             Ok(())
+        );
+    }
+
+    /// A window offers to send such a message again for as long as it shows it.
+    #[test]
+    fn a_send_never_confirmed_is_remembered_past_later_ones() {
+        let deliveries = Deliveries::in_memory().unwrap();
+        let chat = TerminalId::new();
+        let uncertain = DeliveryKey::new_v4();
+        let send = |key, outcome: Outcome| {
+            let (acknowledge, admit) = admitted();
+            acknowledge.send(outcome).unwrap();
+            deliveries.deliver(chat, key, WAIT, unknown, admit)
+        };
+        assert_eq!(send(uncertain, Err(unknown())), Err(unknown()));
+        for _ in 0..KEPT_PER_CHAT * 2 {
+            assert_eq!(send(DeliveryKey::new_v4(), Ok(())), Ok(()));
+        }
+        let resend = || -> Result<Reply, Rejection> { panic!("sent twice") };
+        assert_eq!(
+            deliveries.deliver(chat, uncertain, WAIT, unknown, resend),
+            Err(unknown())
         );
     }
 

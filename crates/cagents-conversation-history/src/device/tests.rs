@@ -411,7 +411,7 @@ fn a_device_reads_a_conversations_opening_and_checks_from_its_own_history() {
     };
     assert_eq!(delivery("Use the corrected figures", false), Delivery::Sent);
     assert_eq!(delivery("Something never sent", false), Delivery::NotSent);
-    assert_eq!(delivery("Something never sent", true), Delivery::Unknown);
+    assert_eq!(delivery("Something never sent", true), Delivery::Unclear);
     // A window from before the answer could be uncertain.
     assert!(matches!(
         held("Use the corrected figures", None),

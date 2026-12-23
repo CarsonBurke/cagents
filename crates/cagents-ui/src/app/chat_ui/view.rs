@@ -1602,7 +1602,7 @@ fn unconfirmed_detail(retry: bool) -> &'static str {
     if retry {
         "The agent hasn't confirmed it got this message, so it may still arrive. Sending it again won't deliver it twice."
     } else {
-        "The agent hasn't confirmed it got this message, so it may still arrive."
+        "The agent never confirmed it got this message. Check the conversation before sending it again."
     }
 }
 

@@ -192,9 +192,7 @@ impl PendingCommand {
     /// Whether the message this command carries is one sent again from
     /// not confirmed, as [`Outgoing::again`] says.
     pub(super) fn sent_again(&self) -> bool {
-        self.outgoing
-            .as_ref()
-            .is_some_and(|outgoing| outgoing.again.is_some())
+        self.outgoing.as_ref().is_some_and(Outgoing::sent_again)
     }
 
     pub(super) fn has_fresh_unsent_prompt(&self) -> bool {
@@ -301,6 +299,12 @@ pub(super) struct Outgoing {
     /// The reader's newest message the transcript held when this went to
     /// the provider. Another in its place is this one arriving.
     newest_user: Option<String>,
+    /// Whether that is where this went: the conversation's end was in view,
+    /// and its beginning where it showed no message of the reader's.
+    placed: bool,
+    /// The newest item of any kind the transcript held then, where its end
+    /// was in view.
+    newest_item: Option<String>,
     /// The messages the provider held for later when this went. A new one
     /// is this one arriving there.
     held: Vec<String>,
@@ -365,6 +369,8 @@ impl Outgoing {
             prompt: prompt::LocalPrompt::new(text, attachments),
             mode,
             newest_user: None,
+            placed: false,
+            newest_item: None,
             held: Vec::new(),
             turns: 0,
             error: None,
@@ -385,11 +391,24 @@ impl Outgoing {
     /// that what changes afterwards can be told apart as its doing.
     fn leaves_after(&mut self, snapshot: &Snapshot) {
         self.newest_user = newest_user_message(snapshot).map(|(id, _)| id.to_owned());
+        let at_end = !snapshot.history_loading && !snapshot.has_later;
+        self.placed = at_end && (self.newest_user.is_some() || !snapshot.has_earlier);
+        self.newest_item = snapshot
+            .items
+            .last()
+            .filter(|_| at_end)
+            .map(|item| item.id.as_str().to_owned());
         self.held = held_messages(snapshot).map(str::to_owned).collect();
         self.turns = snapshot.turn_generation;
         self.error = snapshot.error.clone();
         self.generation = snapshot.generation;
         self.busy_seen = false;
+    }
+
+    /// Whether this was sent again from not confirmed, and so is kept as
+    /// that rather than as something unsent.
+    pub(super) fn sent_again(&self) -> bool {
+        self.again.is_some()
     }
 
     /// Whether the transcript shows this message as its own: a message sent
@@ -462,15 +481,27 @@ impl Outgoing {
         if held || !items {
             return held;
         }
-        let since = match self.newest_user.as_deref().and_then(|last| {
-            snapshot
+        let after = |last: &Option<String>| {
+            let last = last.as_deref()?;
+            let index = snapshot
                 .items
                 .iter()
-                .rposition(|item| item.id.as_str() == last)
-        }) {
-            Some(last) => last + 1,
-            None if self.reattached => return false,
-            None => 0,
+                .rposition(|item| item.id.as_str() == last)?;
+            Some(index + 1)
+        };
+        let user = after(&self.newest_user);
+        let since = if !self.reattached {
+            user.unwrap_or(0)
+        } else if self.placed && self.newest_user.is_none() {
+            // The reader had written nothing before it.
+            0
+        } else if let Some(since) = user
+            .filter(|_| self.placed)
+            .or_else(|| after(&self.newest_item))
+        {
+            since
+        } else {
+            return false;
         };
         snapshot.items[since..].iter().any(|item| {
             item.role == chat::Role::User
@@ -1065,9 +1096,9 @@ impl Commands {
         let anchor = match outgoing.again.take() {
             Some(again) => again.anchor,
             None => outgoing
-                .newest_user
-                .clone()
-                .and_then(|last| HeldPromptAnchor::new(session, Some(last))),
+                .placed
+                .then(|| HeldPromptAnchor::new(session, outgoing.newest_user.clone()))
+                .flatten(),
         };
         self.unconfirmed.push(Unconfirmed {
             outgoing,
@@ -1083,16 +1114,42 @@ impl Commands {
         });
     }
 
-    /// The messages never confirmed, as they are saved with the window. A
-    /// command that is not a message can't be asked for again as one.
+    /// The messages never confirmed, as they are saved with the window, with
+    /// those being sent again, which are still not. A command that is not a
+    /// message can't be asked for again as one.
     pub(super) fn unconfirmed_prompts(&self) -> Vec<UnconfirmedPrompt> {
+        let again = self
+            .in_flight
+            .iter()
+            .filter_map(|pending| Some((pending, pending.message.as_ref()?)))
+            .chain(
+                self.waiting
+                    .iter()
+                    .map(|(pending, command)| (pending, command)),
+            )
+            .filter_map(|(pending, command)| {
+                let outgoing = pending.outgoing.as_ref()?;
+                let again = outgoing.again.as_ref()?;
+                Some((outgoing, command, &again.asked, &again.anchor))
+            })
+            .filter(|(outgoing, ..)| !outgoing.arrived);
         self.unconfirmed
             .iter()
             .map(|unconfirmed| {
-                let outgoing = &unconfirmed.outgoing;
-                let (text, mode, asked) = match &unconfirmed.command {
+                let Unconfirmed {
+                    outgoing,
+                    command,
+                    asked,
+                    anchor,
+                    ..
+                } = unconfirmed;
+                (outgoing, command, asked, anchor)
+            })
+            .chain(again)
+            .map(|(outgoing, command, asked, anchor)| {
+                let (text, mode, asked) = match command {
                     Command::Prompt { text, mode, .. } => {
-                        (text.as_str(), *mode, unconfirmed.asked.host.clone())
+                        (text.as_str(), *mode, asked.host.clone())
                     }
                     _ => (outgoing.prompt.text(), outgoing.mode, None),
                 };
@@ -1102,7 +1159,7 @@ impl Commands {
                     mode,
                     delivery: outgoing.delivery,
                     asked,
-                    anchor: unconfirmed.anchor.clone(),
+                    anchor: anchor.clone(),
                     held: outgoing.held.clone(),
                 }
             })
@@ -1132,6 +1189,8 @@ impl Commands {
                     .anchor
                     .as_ref()
                     .and_then(|anchor| anchor.last_user.clone());
+                outgoing.placed = prompt.anchor.is_some();
+                outgoing.newest_item = None;
                 outgoing.held = prompt.held;
                 outgoing.reattached = true;
                 Unconfirmed {

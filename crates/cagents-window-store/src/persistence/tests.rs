@@ -2111,7 +2111,7 @@ fn kept_chat_drafts_survive_a_restart() {
             text: "never confirmed".into(),
             attachments: Vec::new(),
             mode: crate::chat::PromptMode::Send,
-            delivery: crate::chat::DeliveryKey::new(),
+            delivery: crate::chat::DeliveryKey::new_v4(),
             asked: None,
             anchor: None,
             held: vec!["queued-1".into()],

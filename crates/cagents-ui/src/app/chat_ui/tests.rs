@@ -38837,6 +38837,67 @@ fn a_message_lost_with_its_connection_can_go_again_to_the_same_daemon() {
     );
 }
 
+/// A message sent again is still not confirmed until its answer comes, so a
+/// window that goes meanwhile saves it as that, not as something unsent.
+#[test]
+fn a_message_being_sent_again_is_still_saved_as_unconfirmed() {
+    let (mut app, card, _) = live_app_for(Provider::Codex, Some(KNOWN_THREAD));
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    send_text(&mut app, card, "Only once");
+    reconnect_after_losing_a_send(&mut app, card, "fixture");
+    let before = app.persistent_workspace().chat_unconfirmed[&card].clone();
+    let target = chat_runtime(&app, card).target;
+    drop(app.update(Message::ChatUi(Action::RetryUnconfirmed(
+        target,
+        before[0].delivery,
+    ))));
+    assert!(chat_runtime(&app, card).commands.unconfirmed().is_empty());
+
+    let saved = app.persistent_workspace();
+    assert_eq!(saved.chat_unconfirmed[&card], before);
+    assert!(!saved.chat_drafts.contains_key(&card));
+}
+
+/// A message that turns out to have arrived stops being shown as not
+/// confirmed after a reconnect, wherever the reader's last message was as it
+/// went: there may have been none, or a long turn may have moved it out of view.
+#[test]
+fn a_message_that_arrived_is_recognised_after_reconnecting() {
+    let first_message = (vec![], false);
+    let long_turn = (vec![("turn", None)], true);
+    for (shown, earlier) in [first_message, long_turn] {
+        let (mut app, card, _) = live_app_for(Provider::Codex, Some(KNOWN_THREAD));
+        let item = |id: &str, said: Option<&str>| {
+            let role = said.map_or(chat::Role::Assistant, |_| chat::Role::User);
+            Arc::new(test_support::said(id, role, said.unwrap_or("Working.")))
+        };
+        let items = |more: &[(&str, Option<&str>)]| {
+            shown
+                .iter()
+                .chain(more)
+                .map(|(id, said)| item(id, *said))
+                .collect::<Vec<_>>()
+        };
+        let show = |app: &mut Cagents, more: &[(&str, Option<&str>)]| {
+            let items = items(more);
+            show_said(app, card, &[], |snapshot| {
+                snapshot.items = items.into_iter().collect();
+                snapshot.has_earlier = earlier;
+            });
+        };
+        show(&mut app, &[]);
+        send_text(&mut app, card, "Only once");
+        reconnect_after_losing_a_send(&mut app, card, "restarted");
+        assert_eq!(chat_runtime(&app, card).commands.unconfirmed().len(), 1);
+
+        show(&mut app, &[("arrived", Some("Only once"))]);
+        assert!(
+            chat_runtime(&app, card).commands.unconfirmed().is_empty(),
+            "earlier messages out of view: {earlier}"
+        );
+    }
+}
+
 /// Another daemon can't say what became of a message, so it is never sent
 /// again from here. The provider's saved history settles it: gone where the
 /// message is there, back in the composer where it is not, and left as it
@@ -38866,12 +38927,14 @@ fn a_message_lost_with_its_daemon_is_settled_by_saved_history() {
         assert!(!runtime.can_retry(&runtime.commands.unconfirmed()[0]));
         let target = runtime.target;
         assert_eq!(app.persistent_workspace().chat_unconfirmed[&card].len(), 1);
-        // Attaching asked already; ask again to read the answer here.
-        app.chat_runtime_mut(target)
+        // Ask again to read the answer here.
+        let looked_for = &mut app
+            .chat_runtime_mut(target)
             .unwrap()
             .commands
             .unconfirmed_mut()[0]
-            .looked_for = false;
+            .looked_for;
+        assert!(std::mem::take(looked_for), "attaching asks by itself");
         let answer = held_history_check(app.dispatch_queued(target)).expect("history is asked");
         assert!(matches!(
             &answer,
@@ -39018,6 +39081,26 @@ fn held_prompts_with_inconclusive_saved_history_wait_for_provider_publication() 
             assert_eq!(runtime.composer.text().trim_end(), FOLLOWUP);
         }
     }
+}
+
+/// A saved history that may have a held prompt, such as on a branch gone back
+/// on, outweighs a conversation that doesn't show it: the reader decides.
+#[test]
+fn held_prompts_a_saved_history_may_have_are_not_sent() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut app, card) =
+        codex_chat_with_history(home.path(), &[("first", "Start"), ("part", "held one")]);
+    let target = chat_runtime(&app, card).target;
+    let start = history_input("first");
+    show_said(&mut app, card, &[(&start, "Start")], |_| {});
+    let held = held_after(&app, card, &start, &["held one\nheld two"]);
+    app.chat_ui.held_for_update.insert(card, held);
+    let dispatch = app.dispatch_queued(target);
+    drop(app.update(held_history_answer(dispatch, Delivery::Unclear)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.in_flight().is_none());
+    assert!(runtime.followups.is_empty());
+    assert_eq!(runtime.composer.text().trim_end(), "held one\nheld two");
 }
 
 /// Held prompts the conversation shows only before the message they were

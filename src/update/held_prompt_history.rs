@@ -18,7 +18,7 @@ const RECORD_LIMIT: u64 = 8 * 1024 * 1024;
 const CLAUDE_INDEX_LIMIT: usize = 200_000;
 
 /// What a conversation says of prompts held for it. Only the first two are
-/// an answer: a prompt whose delivery is unknown is the reader's to send.
+/// an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
@@ -27,6 +27,10 @@ pub enum Delivery {
     /// The conversation has moved past where they were held, or not moved,
     /// without them.
     NotSent,
+    /// Something after where they were held may be them, so sending them is
+    /// the reader's to decide, whatever else the conversation shows.
+    Unclear,
+    /// Its history couldn't be read, so something else may still say.
     #[serde(other)]
     Unknown,
 }
@@ -88,11 +92,25 @@ impl<'a> Evidence<'a> {
         let recorded_otherwise = self.attachments
             || self.prompt.is_empty()
             || self.prompt.trim_start().starts_with(['/', '!', '$', '@']);
-        if self.whole || self.unclear || self.inputs && recorded_otherwise {
-            Delivery::Unknown
+        if self.doubtful() || self.inputs && recorded_otherwise {
+            Delivery::Unclear
         } else {
             Delivery::NotSent
         }
+    }
+
+    /// What a history that can't be followed to its end comes to, where what
+    /// was read of it is known to be `after` where the prompt was held.
+    fn unfollowed(&self, after: bool) -> Delivery {
+        if after && self.doubtful() {
+            Delivery::Unclear
+        } else {
+            Delivery::Unknown
+        }
+    }
+
+    fn doubtful(&self) -> bool {
+        self.whole || self.unclear
     }
 
     fn holds(&self, text: &str, complete: bool) -> bool {
@@ -260,10 +278,11 @@ fn codex(
             texts(content).for_each(|text| evidence.input(text, true));
         }
     });
-    if read && exact && required.is_empty() {
+    let after = exact && required.is_empty();
+    if read && after {
         evidence.delivery(anchored)
     } else {
-        Delivery::Unknown
+        evidence.unfollowed(after)
     }
 }
 
@@ -385,7 +404,7 @@ fn claude(
     }) || ambiguous
         || !unread.is_empty()
     {
-        return Delivery::Unknown;
+        return evidence.unfollowed(unread.is_empty());
     }
     // Whatever the branch below doesn't prove, the file can still doubt.
     let otherwise = evidence.delivery(false);
@@ -573,17 +592,17 @@ mod tests {
         );
         assert_eq!(
             codex_after([item("other", "later", "held")], "held"),
-            Delivery::Unknown,
+            Delivery::Unclear,
             "another thread's copy settles nothing"
         );
         assert_eq!(
             codex_after([item(THREAD, "later", "first")], "first\nsecond"),
-            Delivery::Unknown,
+            Delivery::Unclear,
             "part of it was sent"
         );
         assert_eq!(
             codex_after([item(THREAD, "later", "reworded")], "/review the branch"),
-            Delivery::Unknown,
+            Delivery::Unclear,
             "a command may be kept in other words"
         );
         let model = json!({"type":"response_item","payload":{
@@ -591,7 +610,7 @@ mod tests {
         }});
         assert_eq!(
             codex_after([model], "held"),
-            Delivery::Unknown,
+            Delivery::Unclear,
             "it reached the model without its own item"
         );
     }
@@ -619,6 +638,17 @@ mod tests {
         assert_eq!(read(&torn), Delivery::NotSent);
         torn.extend(b"{\"type\":\"event_msg\"");
         assert_eq!(read(&torn), Delivery::Unknown);
+        let mut doubtful = lines([
+            json!({"type":"session_meta","payload":{"id":THREAD}}),
+            item(THREAD, "anchor", "start"),
+            item("other", "later", "held"),
+        ]);
+        doubtful.extend(b"{\"type\":\"event_msg\"");
+        assert_eq!(
+            read(&doubtful),
+            Delivery::Unclear,
+            "what could be read may be the prompt"
+        );
     }
 
     #[test]
@@ -636,10 +666,10 @@ mod tests {
                 false,
             )
         };
-        assert_eq!(read("held", false), Delivery::Unknown);
+        assert_eq!(read("held", false), Delivery::Unclear);
         assert_eq!(read("never sent", false), Delivery::NotSent);
-        assert_eq!(read("never sent", true), Delivery::Unknown);
-        assert_eq!(read("", true), Delivery::Unknown);
+        assert_eq!(read("never sent", true), Delivery::Unclear);
+        assert_eq!(read("", true), Delivery::Unclear);
     }
 
     #[test]
@@ -664,13 +694,13 @@ mod tests {
             )
         };
         assert_eq!(after(taken("held", "human")), Delivery::Sent);
-        assert_eq!(after(taken("held", "peer")), Delivery::Unknown);
+        assert_eq!(after(taken("held", "peer")), Delivery::Unclear);
         let waiting = json!({
             "type":"queue-operation","operation":"enqueue","sessionId":THREAD,"content":"held",
         });
         assert_eq!(
             claude_after(&lines([input("anchor", None, "start"), waiting]), "held"),
-            Delivery::Unknown,
+            Delivery::Unclear,
             "it was queued, and the history doesn't say it was read"
         );
         assert_eq!(
@@ -688,11 +718,11 @@ mod tests {
             input("branch", Some("anchor"), "another prompt"),
         ];
         let sibling = lines(start.clone());
-        assert_eq!(claude_after(&sibling, "held"), Delivery::Unknown);
+        assert_eq!(claude_after(&sibling, "held"), Delivery::Unclear);
         let mut meta = input("meta", Some("sibling"), "injected");
         meta["isMeta"] = json!(true);
         let hidden_tip = lines(start.clone().into_iter().chain([meta]));
-        assert_eq!(claude_after(&hidden_tip, "held"), Delivery::Unknown);
+        assert_eq!(claude_after(&hidden_tip, "held"), Delivery::Unclear);
         let mut child = input("child", Some("sent"), "side conversation");
         child["isSidechain"] = json!(true);
         let hidden_child = lines(
@@ -701,13 +731,13 @@ mod tests {
                 .into_iter()
                 .chain([input("sent", Some("anchor"), "held"), child]),
         );
-        assert_eq!(claude_after(&hidden_child, "held"), Delivery::Unknown);
+        assert_eq!(claude_after(&hidden_child, "held"), Delivery::Unclear);
         let rewritten = lines(start.clone().into_iter().chain([
             input("sent", Some("branch"), "held"),
             input("confirmed", Some("sent"), "unrelated"),
             input("sent", Some("branch"), "revised"),
         ]));
-        assert_eq!(claude_after(&rewritten, "held"), Delivery::Unknown);
+        assert_eq!(claude_after(&rewritten, "held"), Delivery::Unclear);
         let mut history = lines(
             start
                 .into_iter()

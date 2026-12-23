@@ -2034,7 +2034,7 @@ impl Runtime {
             .into_iter()
             .chain([QueueControl {
                 icon: Icon::Close,
-                label: "Stop showing this. It may still arrive.",
+                label: "Stop showing this. The agent may have received it.",
                 entry: "Stop showing this",
                 words: None,
                 action: Action::DismissUnconfirmed(self.target, key),
@@ -2065,10 +2065,13 @@ impl Runtime {
             );
         }
         controls.push(
-            crate::ui_controls::icon_button(Icon::Close, "Stop showing this. It may still arrive.")
-                .compact()
-                .on_press(action(Action::DismissUnconfirmed(self.target, key)))
-                .into(),
+            crate::ui_controls::icon_button(
+                Icon::Close,
+                "Stop showing this. The agent may have received it.",
+            )
+            .compact()
+            .on_press(action(Action::DismissUnconfirmed(self.target, key)))
+            .into(),
         );
         controls
     }

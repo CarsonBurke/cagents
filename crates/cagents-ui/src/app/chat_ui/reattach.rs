@@ -499,13 +499,20 @@ impl Cagents {
             .started_again
             .insert(card, proof.clone());
         // What refused it refused to start it, which has since been done.
-        self.chat_ui.blocked_starts.remove(&card);
+        let blocked = self.chat_ui.blocked_starts.remove(&card);
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return (true, Task::none());
         };
-        runtime.start_blocked = None;
+        let refused = runtime.start_blocked.take();
         if let Readiness::Never(why) = self.reattach_readiness(card) {
             tracing::debug!(%card, why, "a conversation started again is left to its pane");
+            // The pane keeps what it said, and what it offers.
+            if let Some(blocked) = blocked {
+                self.chat_ui.blocked_starts.insert(card, blocked);
+            }
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+                runtime.start_blocked = refused;
+            }
             return nothing;
         }
         let lost = self.chat_ui.reattach.chats.entry(card).or_insert(Lost {

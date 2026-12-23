@@ -1523,7 +1523,12 @@ impl Runtime {
         let held = queued
             .map(|queued| &queued.prompt)
             .into_iter()
-            .chain(self.commands.unsent().map(|outgoing| &outgoing.prompt))
+            .chain(
+                self.commands
+                    .unsent()
+                    .filter(|outgoing| !outgoing.sent_again())
+                    .map(|outgoing| &outgoing.prompt),
+            )
             .map(|prompt| (prompt.text(), prompt.attachments.as_slice()))
             .chain(
                 followups
