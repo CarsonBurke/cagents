@@ -1139,11 +1139,11 @@ impl Runtime {
                                     &self.changes.patch_view,
                                     patch_view::Options {
                                         width,
+                                        wrap: false,
                                         theme: self.syntax_theme,
                                         sides: patch_view::Sides::Change,
                                     },
                                     move |event| action(Action::ChangePatchView(target, event)),
-                                    patch_view::plain,
                                 )
                             });
                             if let Some(view) = view {
@@ -1382,6 +1382,9 @@ impl Cagents {
         if crate::device::is_remote() {
             // The owning daemon canonicalizes the directory before selecting
             // and reading this file; never resolve a device path on the UI host.
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                runtime.request_cards.note_opened(&path);
+            }
             return self.open_file_path_at(
                 target.card,
                 path,
@@ -1427,6 +1430,9 @@ impl Cagents {
             Ok(path) => {
                 if self.refuse_in_deleting_worktree(&path) {
                     return Task::none();
+                }
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.request_cards.note_opened(&reported);
                 }
                 if let Some(task) = self.try_open_worktree_diff(target.card, &path) {
                     return task;

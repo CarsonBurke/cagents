@@ -3,6 +3,7 @@
 //! https://github.com/openai/codex/tree/rust-v0.153.4/codex-rs/app-server-protocol
 //! Pending requests are replayed to joining connections with the original ID;
 //! the first answer wins (app-server/src/outgoing_message.rs). Never auto-answer.
+use super::change_description::{file_change_description, may_replace};
 use super::{
     Adapter, EmbeddedFrame, HeldStop, ProcessSpec, PromptAcknowledgement, ServerIdentity, Step,
     TransportSpec,
@@ -95,15 +96,42 @@ const COMMAND_APPROVAL_CONVEYED: [&str; 12] = [
 /// directory convey; see [`COMMAND_APPROVAL_CONVEYED`]. `kind: "command"`
 /// is what running the command already says.
 fn command_approval_details(params: &Value) -> serde_json::Map<String, Value> {
+    let mut details = details_beyond(&COMMAND_APPROVAL_CONVEYED, params);
+    details.retain(|key, value| !(key == "kind" && value == "command"));
+    details
+}
+
+/// What a file change approval says of itself, or shows as the changes and
+/// the folder it asks for.
+const FILE_APPROVAL_CONVEYED: [&str; 7] = [
+    "threadId",
+    "turnId",
+    "itemId",
+    "approvalId",
+    "startedAtMs",
+    "reason",
+    "grantRoot",
+];
+
+/// As [`FILE_APPROVAL_CONVEYED`], for a request for more access.
+const ACCESS_APPROVAL_CONVEYED: [&str; 7] = [
+    "threadId",
+    "turnId",
+    "itemId",
+    "approvalId",
+    "startedAtMs",
+    "reason",
+    "permissions",
+];
+
+/// What an approval carries that `conveyed` doesn't name, including anything
+/// a later Codex adds.
+fn details_beyond(conveyed: &[&str], params: &Value) -> serde_json::Map<String, Value> {
     params
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(key, value)| {
-            !value.is_null()
-                && !COMMAND_APPROVAL_CONVEYED.contains(&key.as_str())
-                && !(key.as_str() == "kind" && *value == "command")
-        })
+        .filter(|(key, value)| !value.is_null() && !conveyed.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }
@@ -656,6 +684,7 @@ fn create_inner(
             request_limit_notified: false,
             terminals: terminals::Terminals::new(joined_server),
             active_items: BTreeMap::new(),
+            unknown_kinds: BTreeMap::new(),
             output_streams: BTreeMap::new(),
             output_windows: BTreeMap::new(),
             models: Vec::new(),
@@ -1158,6 +1187,10 @@ struct Codex {
     request_limit_notified: bool,
     terminals: terminals::Terminals,
     active_items: BTreeMap<String, Item>,
+    /// For each running file change, the entries whose kind this version
+    /// doesn't know, by their place in its changes, with the kind as Codex
+    /// gave it. The transcript draws those as updates; an approval must not.
+    unknown_kinds: BTreeMap<String, Vec<(usize, String)>>,
     /// What is held of each running command's output between deltas: the
     /// start of an escape sequence the next delta finishes. An entry exists
     /// only for an item in `active_items`, and goes when the item does.
@@ -1840,6 +1873,62 @@ fn command_intent(actions: &Value) -> (CommandAction, String) {
     } else {
         unclassified
     }
+}
+/// Takes the changes `kinds` names out of `changes`, so that none is drawn as
+/// a kind it isn't: the kind and path of each, a line each, and then the text
+/// Codex sent for them.
+fn take_unknown(changes: &mut Vec<FileChange>, kinds: &[(usize, String)]) -> (String, String) {
+    const MAX_SHOWN: usize = 32 * 1024;
+    let (mut named, mut patches) = (Vec::new(), String::new());
+    // From the last, so that the places before it stay as they were.
+    for (at, kind) in kinds.iter().rev() {
+        if *at >= changes.len() {
+            continue;
+        }
+        let change = changes.remove(*at);
+        // Each is one line, whatever Codex put in it.
+        let line = format!("{kind}: {}", change.path).replace(char::is_control, "\u{fffd}");
+        let patch = if change.patch_too_large || patches.len() + change.diff.len() > MAX_SHOWN {
+            "Its patch is too large to show here."
+        } else {
+            change.diff.trim_end()
+        };
+        if !patch.is_empty() {
+            patches = format!("{line}\n{patch}\n{patches}");
+        }
+        named.push(line);
+    }
+    named.reverse();
+    (named.join("\n"), patches.trim_end().to_owned())
+}
+/// The entries of a file change that would do something [`file_changes`]
+/// doesn't read, by their place in it, each with its kind as Codex gave it: a
+/// kind this version doesn't know, or one that comes with more than it knows.
+fn unknown_kinds(value: &Value) -> Vec<(usize, String)> {
+    value["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(at, change)| {
+            let kind = &change["kind"];
+            let moves: &[&str] = match kind["type"].as_str() {
+                Some("update") => &["type", "move_path"],
+                _ => &["type"],
+            };
+            let mut beyond = details_beyond(&["path", "kind", "diff"], change);
+            beyond.extend(details_beyond(moves, kind));
+            match kind["type"].as_str() {
+                Some("add" | "delete" | "update") if beyond.is_empty() => None,
+                Some(known @ ("add" | "delete" | "update")) => {
+                    Some((at, format!("{known}, with {}", Value::Object(beyond))))
+                }
+                Some(other) => Some((at, other.to_owned())),
+                None if kind.is_null() => Some((at, "not stated".to_owned())),
+                None => Some((at, kind.to_string())),
+            }
+        })
+        .collect()
 }
 /// Codex keys a patch by the file it read, so an update's `move_path` is where
 /// the file ended up while the entry's own `path` is where it came from.

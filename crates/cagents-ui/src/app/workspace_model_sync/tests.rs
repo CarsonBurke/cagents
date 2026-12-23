@@ -7418,9 +7418,10 @@ fn git_checkout() -> Option<tempfile::TempDir> {
 /// The repository load is the whole subject here - the window does nothing
 /// observable until it finishes - so the test drives it rather than
 /// synthesising the message it produces, which is the one thing that would
-/// hide the flag under test.
+/// hide the flag under test. The start page follows an update with messages of
+/// its own, which are not the answer to it.
 fn first_message(task: Task<Message>) -> Option<Message> {
-    first_matching_message(task, |_| true)
+    first_matching_message(task, |message| !matches!(message, Message::Start(_)))
 }
 
 fn first_matching_message(

@@ -37,9 +37,9 @@ pub(in crate::app) fn too_narrow_to_dock(pane: f32, held: bool) -> bool {
 /// The pane widths an inspector's width is worked out at: up to the first it
 /// stays as narrow as there, and from the last as wide. Automatic widths have
 /// their corners at three of them, where the pane's part passes the narrowest,
-/// the default widest and the widest of all; 1000 keeps drags apart that are
-/// far apart.
-const KNOTS: [f32; 4] = [800.0, 1000.0, 1267.0, 1600.0];
+/// the default widest and the widest of all; the others keep drags apart that
+/// are far apart.
+const KNOTS: [f32; 5] = [800.0, 1000.0, 1267.0, 1600.0, 1900.0];
 
 /// Where an inspector is drawn in its pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +81,7 @@ impl InspectorWidths {
             self.fit.narrow_width.unwrap_or_else(|| part(KNOTS[0])),
             self.fit.medium_width.unwrap_or_else(|| part(KNOTS[1])),
             self.fit.wide_width.unwrap_or_else(|| part(KNOTS[2])),
+            self.fit.wider_width.unwrap_or_else(|| part(KNOTS[3])),
             self.widest,
         ]
     }
@@ -130,6 +131,7 @@ impl InspectorWidths {
                 0 => self.fit.narrow_width = width,
                 1 => self.fit.medium_width = width,
                 2 => self.fit.wide_width = width,
+                3 => self.fit.wider_width = width,
                 _ => self.widest = width.unwrap_or(design::INSPECTOR_DEFAULT_WIDTH),
             }
         }
@@ -294,6 +296,15 @@ mod tests {
                 to = to.dragged(pane, Place::Docked, width);
                 assert_eq!(docked(to, 1660.0), 380.0, "{pane} {width}");
                 assert_eq!(docked(to, 2300.0), 380.0, "{pane} {width}");
+            }
+        }
+        for pane in [1300.0, 1420.0, 1590.0] {
+            let mut to = widths(380.0);
+            for width in [470.0, 200.0, 306.0] {
+                to = to.dragged(pane, Place::Docked, width);
+                assert_eq!(docked(to, 1920.0), 380.0, "{pane} {width}");
+                assert_eq!(docked(to, 2300.0), 380.0, "{pane} {width}");
+                assert_eq!(docked(to, 1000.0), 300.0, "{pane} {width}");
             }
         }
         for pane in [1020.0, 1180.0, 1660.0, 2300.0] {

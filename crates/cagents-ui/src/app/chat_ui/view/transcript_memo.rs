@@ -207,7 +207,13 @@ struct TranscriptKey {
     edit_previews_version: u64,
     closing_answer_hash: Option<u64>,
     live_tail: (bool, Option<u64>),
-    strip_global: (bool, bool, bool, usize),
+    strip_global: (
+        bool,
+        bool,
+        bool,
+        Option<crate::sidebar::AttentionState>,
+        usize,
+    ),
 }
 
 #[derive(Clone)]
@@ -1207,6 +1213,7 @@ impl Runtime {
             self.snapshot.busy && !self.snapshot.has_later,
             self.work_shown(None),
             self.closing_spins(),
+            self.wait_on_newest_row(),
             self.snapshot.items.len(),
         );
 

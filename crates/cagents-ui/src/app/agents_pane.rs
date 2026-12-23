@@ -139,7 +139,11 @@ impl Cagents {
             .filter(|channel| !channel.title.is_empty())
             .map(|channel| (channel.id, channel.title.clone()))
             .collect();
-        Window { panes, channels }
+        Window {
+            panes,
+            channels,
+            settled: self.notification_ui.unfinished.settled().clone(),
+        }
     }
 
     /// The chat `card` shows, unless its first message is still to be sent.

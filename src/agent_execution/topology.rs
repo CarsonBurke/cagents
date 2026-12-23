@@ -109,10 +109,12 @@ pub struct Topology {
     pub active_sessions: usize,
     pub waiting_sessions: usize,
     pub idle_sessions: usize,
-    /// Those that do nothing themselves while something they started runs,
-    /// whether or not they wait for it.
+    /// Those that wait for something they started, and do nothing themselves.
     #[serde(default)]
     pub background_sessions: usize,
+    /// Those that finished and left something running.
+    #[serde(default)]
+    pub left_running_sessions: usize,
     /// Those that do nothing until a turn they scheduled is due.
     #[serde(default)]
     pub scheduled_sessions: usize,
@@ -137,6 +139,8 @@ pub struct ScopeRollup {
     /// See [`Topology::background_sessions`].
     #[serde(default)]
     pub background_sessions: usize,
+    #[serde(default)]
+    pub left_running_sessions: usize,
     #[serde(default)]
     pub scheduled_sessions: usize,
     pub exited_sessions: usize,
@@ -178,8 +182,10 @@ impl ScopeRollup {
             self.waiting_sessions += 1;
         } else if member.session.state == ActivityState::Working {
             self.active_sessions += 1;
-        } else if member.session.state.runs_in_background() {
+        } else if member.session.state == ActivityState::Background {
             self.background_sessions += 1;
+        } else if member.session.state == ActivityState::LeftRunning {
+            self.left_running_sessions += 1;
         } else if member.session.state == ActivityState::Scheduled {
             self.scheduled_sessions += 1;
         } else {
@@ -368,6 +374,7 @@ pub fn build_topology(sessions: &Sessions) -> Topology {
         waiting_sessions: totals.waiting_sessions,
         idle_sessions: totals.idle_sessions,
         background_sessions: totals.background_sessions,
+        left_running_sessions: totals.left_running_sessions,
         scheduled_sessions: totals.scheduled_sessions,
         exited_sessions: totals.exited_sessions,
         delegated_agents: totals.delegated_agents,
@@ -794,10 +801,11 @@ mod tests {
             (
                 totals.active_sessions,
                 totals.background_sessions,
+                totals.left_running_sessions,
                 totals.scheduled_sessions,
                 totals.idle_sessions
             ),
-            (0, 2, 1, 1)
+            (0, 1, 1, 1, 1)
         );
     }
 

@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     chat::{
         Session,
-        unfinished::{Chat, Fact, Request},
+        unfinished::{Chat, Fact, Reply, Request},
     },
     control::ControlError,
 };
@@ -15,11 +15,16 @@ pub(in crate::app) struct Unfinished {
     chats: Vec<Chat>,
     sessions: HashMap<TerminalId, usize>,
     conversations: HashMap<String, usize>,
+    /// Those the person marked as done, until each one's next turn.
+    settled: HashSet<TerminalId>,
 }
 
 impl Unfinished {
-    fn new(chats: Vec<Chat>) -> Self {
-        let mut unfinished = Self::default();
+    fn new(Reply { chats, settled, .. }: Reply) -> Self {
+        let mut unfinished = Self {
+            settled: settled.into_iter().collect(),
+            ..Self::default()
+        };
         for (index, chat) in chats.iter().enumerate() {
             unfinished.sessions.entry(chat.session).or_insert(index);
             // Newest first, so a conversation says what it left last.
@@ -42,6 +47,10 @@ impl Unfinished {
             .filter(|chat| chat.provider == session.launch.provider)
     }
 
+    pub(in crate::app) fn settled(&self) -> &HashSet<TerminalId> {
+        &self.settled
+    }
+
     /// What the chat `card` shows left unfinished: itself, or an earlier
     /// session of its conversation.
     pub(in crate::app) fn fact(&self, card: &CardState) -> Option<&Fact> {
@@ -57,28 +66,28 @@ impl Unfinished {
 pub(super) fn observe(
     client: &mut ControlClient,
     sender: &async_channel::Sender<Action>,
-    sent: &mut Vec<Chat>,
+    sent: &mut Reply,
 ) -> Result<(), String> {
-    let chats = match client.chat_unfinished(Request::Read) {
-        Ok(reply) => reply.unwrap_or_default().chats,
+    let unfinished = match client.chat_unfinished(Request::Read) {
+        Ok(reply) => reply.unwrap_or_default(),
         Err(error @ ControlError::Remote { .. }) => {
             tracing::debug!(%error, "the daemon did not say which chats are unfinished");
             return Ok(());
         }
         Err(error) => return Err(error.to_string()),
     };
-    if chats == *sent {
+    if unfinished == *sent {
         return Ok(());
     }
-    sent.clone_from(&chats);
+    sent.clone_from(&unfinished);
     sender
-        .send_blocking(Action::Unfinished(chats))
+        .send_blocking(Action::Unfinished(unfinished))
         .map_err(|error| error.to_string())
 }
 
 impl Cagents {
-    pub(super) fn unfinished_changed(&mut self, chats: Vec<Chat>) {
-        self.notification_ui.unfinished = Unfinished::new(chats);
+    pub(super) fn unfinished_changed(&mut self, reply: Reply) {
+        self.notification_ui.unfinished = Unfinished::new(reply);
         // Dealt with here, in another window or by carrying on: the
         // Attention filter keeps its row in place, as an answered wait's.
         let failing: BTreeSet<_> = self.failures().map(|(card, _)| card).collect();
@@ -175,17 +184,24 @@ impl Cagents {
             return;
         }
         // Shown at once; the daemon tells every window.
-        let chats = self
-            .notification_ui
-            .unfinished
+        let unfinished = &self.notification_ui.unfinished;
+        let (left, chats): (Vec<_>, Vec<_>) = unfinished
             .chats
             .iter()
-            .filter(|chat| !settled.contains(&chat.session))
             .cloned()
-            .collect();
+            .partition(|chat| settled.contains(&chat.session));
+        let reply = Reply {
+            chats,
+            settled: left
+                .iter()
+                .map(|chat| chat.session)
+                .chain(unfinished.settled.iter().copied())
+                .collect(),
+            ..Reply::default()
+        };
         self.notification_ui
             .changed(|pending| pending.settled.extend(settled));
-        self.unfinished_changed(chats);
+        self.unfinished_changed(reply);
     }
 
     /// The open chats outside the channels that `row` speaks for and that

@@ -388,7 +388,7 @@ fn present(host: &SharedHost, item: &Item, shown: &Shown) -> Result<Vec<Occupant
     if agents.is_empty() {
         return Ok(Vec::new());
     }
-    let sessions = Sessions::read(host)?;
+    let sessions = Sessions::read(host, [])?;
     Ok(agents
         .into_iter()
         .filter_map(|agent| sessions.occupant(agent))

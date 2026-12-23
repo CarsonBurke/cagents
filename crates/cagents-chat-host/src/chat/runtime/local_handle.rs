@@ -462,6 +462,7 @@ impl LocalHandle {
                     retained: 0,
                     history_error: None,
                     login_recovery: None,
+                    change_files: Default::default(),
                     login_probe,
                     dirty: false,
                     activity: ActivityState::Idle,

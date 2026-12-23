@@ -223,7 +223,7 @@ fn pull_with_grace<E: ProcessExecutor>(
             // changes, so any there are now may be someone's work.
             if operation == OperationKind::Rebase && changed()? {
                 return Ok(left(
-                    "The rebase was stopped partway. It wasn’t undone, because files have changed that undoing would reset. Keep what you need of them, then abort the rebase rather than continuing it, which could lose a commit.".into(),
+                    "The rebase was stopped partway. It wasn’t undone, because there are changes that undoing would reset. They may only be from the commit it was writing, or someone’s own. Keep what you need of them, then abort the rebase rather than continuing it, which could lose a commit.".into(),
                     failure,
                 ));
             }
@@ -313,6 +313,9 @@ fn ignored_in_the_way<E: ProcessExecutor>(
         cancellation,
     )?;
     let mut added = added.stdout;
+    if how == PullHow::Merge {
+        added = changed_since_merge_base(repository, worktree, upstream, added, cancellation)?;
+    }
     if how == PullHow::Rebase {
         // Its commits are applied one by one, and a file that one of them
         // adds is written even if a later one stops tracking it.
@@ -379,6 +382,58 @@ fn ignored_in_the_way<E: ProcessExecutor>(
         );
     }
     Ok(ignored)
+}
+
+/// Those of `added`, files `upstream` has and HEAD doesn't, that a merge
+/// writes. One that is the same in the merge base is gone because this side
+/// removed or stopped tracking it, which the merge keeps. Git merges several
+/// merge bases into one that no commit holds, so all of them count then.
+fn changed_since_merge_base<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    upstream: &str,
+    added: Vec<u8>,
+    cancellation: &CancellationToken,
+) -> Result<Vec<u8>, RepositoryError> {
+    if added.is_empty() {
+        return Ok(added);
+    }
+    let command = repository.git_literal_read(worktree, ["merge-base", "--all", "HEAD", upstream]);
+    let bases = repository.run(&command, cancellation)?;
+    // Git exits with 1 where there is none, and merges nothing then.
+    if !bases.success {
+        return Ok(added);
+    }
+    let bases = String::from_utf8_lossy(&bases.stdout);
+    let mut bases = bases.split_whitespace();
+    let (Some(base), None) = (bases.next(), bases.next()) else {
+        return Ok(added);
+    };
+    let listed = repository.run_checked(
+        &repository.git_literal_read(
+            worktree,
+            [
+                "diff-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                base,
+                upstream,
+            ],
+        ),
+        cancellation,
+    )?;
+    let changed: BTreeSet<_> = listed.stdout.split(|byte| *byte == 0).collect();
+    let mut written = Vec::with_capacity(added.len());
+    for name in added
+        .split(|byte| *byte == 0)
+        .filter(|name| changed.contains(name))
+    {
+        written.extend_from_slice(name);
+        written.push(0);
+    }
+    Ok(written)
 }
 
 fn rejected(reason: String) -> MutationOutcome {

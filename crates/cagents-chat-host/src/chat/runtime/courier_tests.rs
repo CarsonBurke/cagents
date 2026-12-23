@@ -103,6 +103,7 @@ impl Adapter for GatedAdapter {
                             description: String::new(),
                         })
                         .collect(),
+                    subject: None,
                 })]
             }
             Command::Answer {

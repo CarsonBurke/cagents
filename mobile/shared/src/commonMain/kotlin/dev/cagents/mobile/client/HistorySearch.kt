@@ -31,7 +31,11 @@ data class HistoryResults(
     val failure: Exception? = null,
     /** Whether [failure] is of the page after [conversations], rather than of the search itself. */
     val failedMore: Boolean = false,
-)
+) {
+    /** Whether what shows was found for something other than [query]. */
+    fun answersAnother(query: HistoryQuery): Boolean =
+        answers != null && (answers.project != query.project || answers.query.trim() != query.query.trim())
+}
 
 /**
  * Searches the computer's saved conversations as the person types: only once

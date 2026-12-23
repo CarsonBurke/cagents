@@ -181,7 +181,7 @@ last column.
 | Show or hide the inspector | `Alt+I` | `Cmd+Option+I` |
 | Show or hide every pane's inspector (also the inspectors button at the top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
-| Next decision: open the next chat or terminal waiting for you | `Alt+Shift+A` | `Cmd+Option+Shift+A` |
+| Next / previous agent to look at: waiting for you, failed, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
 | Open worktrees | `Ctrl+Shift+E` | `Cmd+Shift+E` |
 | Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` | `Cmd+Shift+K` |
 | Open settings | `Ctrl+Comma` | `Cmd+Comma` |
@@ -816,8 +816,8 @@ Its `holder` is the [session that holds it](#who-holds-a-card): `id`, `provider`
 `by_subagent` where only its subagents did the work, and `moved_on`. Its
 `state` is `working`, `waiting` for the user, `background` while something it
 started still runs, `scheduled` when it goes on by itself later, `idle`,
-`limited`, `exited` when only the agent is gone, `closed` when its tab is too,
-or `unknown`. Its `sent_back` says what became of its pull request's
+`limited`, `exited` when its agent has ended, `closed` when you closed it, its tab
+or its channel, or `unknown`. Its `sent_back` says what became of its pull request's
 [problems](#problems-go-back-to-the-agent): a `label` in words, and `needs_you`
 when nothing more happens without you.
 `--fields` names the fields of each card to keep and prints only the cards,
@@ -1085,7 +1085,9 @@ Agents** open it.
   says why.
 - **Working**: the line is what the agent last said, or what it waits for when
   only a command it left in the background is still going.
-- **Done**: how its answer opens, and the pull request the work is in. Answers
+- **Done**: how its answer opens, what it left running or when it runs again,
+  and the pull request the work is in. A chat that went wrong is here once you
+  **Mark as done** in the sidebar. Answers
   you haven't read are bold and always listed; past ten, the rest wait behind
   one line at the end.
 
@@ -1099,8 +1101,9 @@ helpers, and `Enter` opens the agent. Typing searches names, projects and what
 the lines say; `Esc` clears it.
 
 The daemon keeps the last line each agent was asked and said, beside its other
-chat records on this computer, so the view reads the same after a restart. An
-agent in a terminal shows its state and name only.
+chat records on this computer, so the view reads the same after a restart. They
+go when you end the chat, or after 180 days for one that ended with its
+project, channel or worktree. An agent in a terminal shows its state and name only.
 
 ## Preparing a worktree (`.cagents/worktree.toml`)
 
@@ -1447,7 +1450,8 @@ project you open, still off until you turn it on.
 They never race you. You can answer a prompt at any time, and if you answer
 first, the automation's answer is dropped. A prompt has no time limit: when many
 arrive at once, they wait their turn. One is left for you when the automation
-can't tell what you'd want, and when it was already waiting as you turned the
+can't tell what you'd want, when it asks about more than a run can read, such as
+a very large patch, and when it was already waiting as you turned the
 automation on. When a run fails, or is ended because it made no progress for six
 minutes, its prompts wait a minute and are then tried one at a time in a new
 conversation, taking turns with new prompts. While runs keep failing, as in an
@@ -1739,6 +1743,11 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   the code alone, without line numbers or signs, and includes the lines of a
   fold inside the selection. The arrow keys, **Home**, **End**, **Page Up** and
   **Page Down** move the caret, and select with **Shift**.
+- The changes listed in a chat, and a comparison of two copies of a file, can be
+  selected and copied with the pointer in the same way.
+- **Ctrl+F** finds text in a diff, in removed and added lines alike. A line both
+  sides share counts once. A match among folded lines opens just enough of the
+  fold, and a fold says how many matches it still hides.
 - Right-click a selection or a line of a diff for the rest. **Copy as patch**
   gives a patch of just those lines, which `git apply` takes on the old
   version. **Copy line reference** gives `path:12-18`, and says `(old)` for
@@ -2541,15 +2550,21 @@ preserving the original line wrapping and column coordinates.
   choose **Mark as done** in the row's menu.
 - **Next decision**, above the list, opens the next agent waiting for you, in a
   chat or a terminal; the red button beside it opens the next chat that failed.
-  Both are in the command palette too, and `Alt+Shift+A` is **Next decision**
-  from anywhere. Each goes down the sidebar from the pane you are in, folded
-  projects included, and around again. While the pointer is over the list they
-  hold still, so no row moves as you press it, and the bell counts what arrived
-  meanwhile.
+  Each goes down the sidebar from the pane you are in, folded projects included,
+  and around again. While the pointer is over the list they hold still, so no
+  row moves as you press it, and the bell counts what arrived meanwhile.
+- `Alt+Shift+A` goes through every agent to look at, in any project: those
+  waiting for you first, then the failed ones, then the finished ones you
+  haven't read, and around again. `Alt+Shift+Z` goes back. The command palette
+  has both, as **Next agent to look at** and **Previous agent to look at**.
+- **Mark as read** in a channel's or worktree's menu clears what is unread
+  there, and **Mark all as read** in the command palette clears all of it. A
+  failure stays until you deal with it.
 - The window's title starts with how many agents wait for you, as in **(2) Fix
   login**, so a task switcher or window list shows it too.
 - **Show projects needing attention** also lists agents at work, folded under
-  **Working** at the end of the list until you open it.
+  **Working** at the end of the list until you open it. One that finished isn't
+  listed there, whatever it left running.
 - Attention is tracked per pane: activating a pane reads only that pane, not
   every session in the worktree.
 - An agent that ended its turn with something still running says so wherever

@@ -6,7 +6,7 @@ use super::{Registry, pane_chat_starts::ResumePane};
 use crate::{
     agent_execution::{Agent, HostedSession, Lineage, Origin},
     chat::Session,
-    model::{ChannelId, TerminalId},
+    model::{CardId, ChannelId, TerminalId},
     terminal_ipc::PaneResumeOrigin,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -296,6 +296,25 @@ impl Registry {
         Ok(agents
             .into_iter()
             .max_by_key(|agent| (!agent.closed, agent.created_ms)))
+    }
+
+    /// Whether `agent` is not to go on by itself, for someone closed it, its
+    /// pane, or the channel or project it is in. One that merely ended, or
+    /// that no window ever showed, was not put away.
+    pub(in crate::host) fn was_put_away(&self, agent: &Agent) -> Result<bool, String> {
+        if agent.closed || !super::views::exists(&self.db, &agent.placement)? {
+            return Ok(true);
+        }
+        // Closing the pane of a chat that nothing runs can leave the agent's
+        // record open.
+        if !super::views::store::is_retired(&self.db, CardId::from_uuid(agent.id.as_uuid()))? {
+            return Ok(false);
+        }
+        // The person may have opened its conversation in another pane since.
+        Ok(match &agent.session {
+            Some(session) => self.chat_placement(session.id())?.panes.is_empty(),
+            None => true,
+        })
     }
 
     /// Whether a message to `agent`'s conversation becomes one of its runs;

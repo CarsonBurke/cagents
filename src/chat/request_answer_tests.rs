@@ -41,6 +41,7 @@ fn bash(command: &str) -> Request {
             choice("allow_session", "Allow for session"),
             choice("deny", "Deny"),
         ],
+        subject: None,
     }
 }
 
@@ -63,6 +64,7 @@ fn question(choices: Vec<Choice>) -> Request {
             choice("allow", "Submit answers"),
             choice("deny", "Skip question"),
         ],
+        subject: None,
     }
 }
 
@@ -81,6 +83,7 @@ fn codex_command(description: &str) -> Request {
             choice("cancel", "Cancel"),
             choice("decline", "Decline"),
         ],
+        subject: None,
     }
 }
 

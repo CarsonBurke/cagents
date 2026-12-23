@@ -110,7 +110,7 @@ fn window(panes: impl IntoIterator<Item = (u128, Pane)>) -> Window {
             .into_iter()
             .map(|(id, pane)| (session(id), pane))
             .collect(),
-        channels: HashMap::new(),
+        ..Window::default()
     }
 }
 
@@ -687,6 +687,32 @@ fn a_limit_is_told_in_words_that_stay_true_after_it_resets() {
     }
 }
 
+/// The listing says a chat failed until its next turn, so what the person
+/// marked as done is known from the window. A limit is nothing to mark: it
+/// shows until it resets.
+#[test]
+fn a_chat_marked_as_done_is_done_until_it_goes_wrong_again() {
+    let mut failed = chat(1, "Export taxes", ActivityState::Idle, 20);
+    failed.failure = Some("The provider refused the request".into());
+    let mut limited = chat(2, "Rank results", ActivityState::Idle, 30);
+    limited.limit = Some(UsageLimit {
+        summary: "Claude weekly limit reached".into(),
+        reset: None,
+        resets_at: None,
+    });
+    let mut state = listing(vec![failed, limited]);
+    let groups = |state: &State| ["Export taxes", "Rank results"].map(|t| row(state, t).group);
+    assert_eq!(groups(&state), [Group::NotFinished; 2]);
+    state.set_window(Window {
+        settled: [session(1), session(2)].into(),
+        ..Window::default()
+    });
+    assert_eq!(groups(&state), [Group::Done, Group::NotFinished]);
+    assert_eq!(row(&state, "Export taxes").mark, None);
+    state.set_window(Window::default());
+    assert_eq!(groups(&state), [Group::NotFinished; 2]);
+}
+
 #[test]
 fn right_and_left_show_and_hide_what_folds_into_a_row() {
     let mut state = listing(vec![
@@ -1051,6 +1077,14 @@ fn an_agent_with_something_in_the_background_says_what_and_whether_it_waits_for_
         left.goes_on.as_deref(),
         Some("A background command is still running: cargo build")
     );
+    assert_eq!(
+        left.goes_on_brief.as_deref(),
+        Some("Still running: cargo build")
+    );
+    let shows = |width, text: &str| draw(&state, width).iter().any(|drawn| drawn == text);
+    assert!(shows(700.0, "Still running: cargo build"));
+    assert!(shows(700.0, "Runs again by itself"));
+    assert!(!shows(400.0, "Still running: cargo build"));
     let loops = row(&state, "Loops");
     assert_eq!((loops.group, loops.mark), (Group::Done, None));
     assert_eq!(loops.goes_on.as_deref(), Some("Runs again by itself"));
