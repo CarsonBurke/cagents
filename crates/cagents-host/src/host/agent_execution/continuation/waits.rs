@@ -775,6 +775,11 @@ impl Attempt<'_> {
             Ok(None) => return Err(Outcome::after(After::Look).into()),
             Err(error) => {
                 tracing::warn!(chat = %session.id, %error, "a limited conversation doesn't have the settings it had yet");
+                let ended = handle.is_completed()
+                    || handle.snapshot(None).is_none_or(|snapshot| snapshot.exited);
+                if !runs && ended {
+                    self.owe_as_before(&conversation, owing);
+                }
                 return Err(Outcome::refused().into());
             }
         };

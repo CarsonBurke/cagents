@@ -1541,8 +1541,9 @@ impl<'a> Attempt<'a> {
         }
     }
 
-    /// No process was opened for `conversation`, so what an earlier one was
-    /// owed still is, unless the person chose another mode since.
+    /// No process that was opened for `conversation` is left, so what an
+    /// earlier one was owed still is, unless the person chose another mode
+    /// since.
     fn owe_as_before(&self, conversation: &str, owing: Owing) {
         if self.host.services().owed_modes().get(conversation) == owing.mode {
             self.note_owed(conversation, owing.before.as_deref());
