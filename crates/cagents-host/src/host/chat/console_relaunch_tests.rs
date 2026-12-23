@@ -295,6 +295,8 @@ fn assert_only_the_agent_is_held(
         assert_eq!(state.held_agent(id).unwrap().agent, Some(agent));
         // It keeps its place, as its provider still runs.
         assert_eq!(super::capacity::usage(&state), 1);
+        // The updater compares what this daemon records with what it lists.
+        assert!(state.listed_terminals().all(|listed| listed != id));
     }
     let retained = retained_actor::retained_runs(host);
     registry
@@ -330,19 +332,30 @@ fn assert_only_the_agent_is_held(
         );
     }
 
-    // Nor is its conversation reported as cut off, which it was not.
+    // Windows are told that only its console is disconnected and why, and not
+    // that its conversation was cut off, which it was not.
     {
         use super::super::unfinished;
         let working = {
             let state = host.lock().unwrap();
             let held = state.held_agent(id).unwrap();
+            assert_eq!(held.title.as_deref(), Some("Keep this title"));
             held.sources.last().unwrap().clone()
         };
         let (record, _writer) = unfinished::Handle::at(&root.join("chats.sqlite3")).unwrap();
         host.services().set_unfinished(Some(record.clone()));
         unfinished::activity(host, &working, crate::agent::ActivityState::Working);
         unfinished::restored(host);
-        assert!(record.chats(host).is_empty());
+        let told = record.chats(host);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].session, id);
+        assert_eq!(told[0].title.as_deref(), Some("Keep this title"));
+        assert_eq!(
+            told[0].fact.kind,
+            crate::chat::unfinished::CONSOLE_DISCONNECTED
+        );
+        assert!(told[0].fact.detail.is_some());
+        assert!(!told[0].fact.unfinished);
         host.services().set_unfinished(None);
     }
 

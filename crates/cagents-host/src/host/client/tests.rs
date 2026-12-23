@@ -6232,6 +6232,7 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
         source.id,
         super::super::state::HeldAgent {
             agent: None,
+            title: None,
             reason: "the console did not start".into(),
             helper: crate::daemon::holder_registry::Process {
                 pid: i32::MAX - 1,

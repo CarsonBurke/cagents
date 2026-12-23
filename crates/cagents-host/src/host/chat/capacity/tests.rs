@@ -742,6 +742,7 @@ fn hold_agent(state: &mut HostState, source: &Session, helper: i32) {
         source.id,
         super::super::super::state::HeldAgent {
             agent: None,
+            title: None,
             reason: "the console did not start".into(),
             helper: Process::read(helper).unwrap_or(Process {
                 pid: helper,

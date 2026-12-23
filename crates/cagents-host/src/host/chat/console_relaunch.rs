@@ -85,11 +85,16 @@ pub(super) fn hold(
             .flatten()
     };
     let agent = registry.as_ref().and_then(bound);
+    let title = registry.as_ref().and_then(|registry| {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry.saved_names(id).ok()?.name(None)
+    });
     tracing::warn!(session = %id, %reason, "an agent's console could not reconnect; only that agent is held");
     host.lock().unwrap_or_else(|p| p.into_inner()).hold_agent(
         id,
         super::super::state::HeldAgent {
             agent: agent.as_ref().map(|agent| agent.id),
+            title,
             reason: reason.to_owned(),
             helper: owner.holder.clone(),
             sources,

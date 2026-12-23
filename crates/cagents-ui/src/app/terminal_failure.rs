@@ -139,6 +139,14 @@ pub(super) fn runtime_error_code(message: &str, default: &'static str) -> &'stat
     missing_terminal_code(message).unwrap_or(default)
 }
 const RECONNECT: &str = "Reconnect to the existing terminal.";
+/// The daemon holds this terminal's agent, which runs on without its console.
+/// Whatever else the pane would say of the terminal is about a process that no
+/// longer matters.
+const CONSOLE_DISCONNECTED: (&str, &str) = (
+    crate::chat::unfinished::CONSOLE_DISCONNECTED,
+    "This agent is still running. Only its console is disconnected.",
+);
+const RETRY_CONSOLE: &str = "Retry reconnects the console. Nothing the agent did is run again.";
 const RETRY_AFTER_RESTORING: &str = "Once restoring has finished, Retry reconnects this terminal, or starts it again if it wasn't restored.";
 const RETRY_AFTER_RESTORING_RESUME: &str = "Once restoring has finished, Retry resumes the saved conversation in this pane, unless a restored terminal already holds it.";
 const RETRY_AFTER_RESTORING_SHELL: &str =
@@ -459,14 +467,18 @@ impl Details {
             )
     }
     fn attempt_title(&self) -> &'static str {
-        if self.expects_no_launch() || self.code == "terminals_restoring" {
+        if self.code == CONSOLE_DISCONNECTED.0 {
+            "Reconnecting console…"
+        } else if self.expects_no_launch() || self.code == "terminals_restoring" {
             "Checking terminal…"
         } else {
             "Launching terminal…"
         }
     }
     fn attempt_caption(&self) -> &str {
-        if self.code == "terminals_restoring" {
+        if self.code == CONSOLE_DISCONNECTED.0 {
+            "The agent keeps running meanwhile."
+        } else if self.code == "terminals_restoring" {
             // What it will do once restoring has finished isn't known yet.
             "Checking whether restoring has finished."
         } else if self.expects_no_launch() {
@@ -946,6 +958,15 @@ pub(super) fn terminal_diagnostic_controls_view(
 
 impl Cagents {
     pub(super) fn terminal_details(&self, card: CardId) -> Option<Details> {
+        let mut details = self.recorded_terminal_details(card)?;
+        if self.disconnected_console(card).is_some() {
+            (details.code, details.message) = CONSOLE_DISCONNECTED;
+            details.consequence = RETRY_CONSOLE.into();
+            details.retry_refusal = None;
+        }
+        Some(details)
+    }
+    fn recorded_terminal_details(&self, card: CardId) -> Option<Details> {
         let state = self
             .card_state(card)
             .filter(|state| state.existence.is_open())?;
@@ -1302,6 +1323,14 @@ impl Cagents {
     /// log is shared by every pane.
     pub(super) fn missing_terminal_notice(&self, card: CardId) -> Option<String> {
         match self.cards.get(&card) {
+            Some(CardRuntime::Failed(Failure::Terminal(_)))
+                if self.disconnected_console(card).is_some() =>
+            {
+                Some(terminal_notice(
+                    self.notice_pane_name(card).as_deref(),
+                    CONSOLE_DISCONNECTED.1,
+                ))
+            }
             Some(CardRuntime::Failed(Failure::Terminal(details)))
                 if pane_explains(details.code) =>
             {
@@ -1336,6 +1365,63 @@ impl Cagents {
             self.cards.get(&card),
             Some(CardRuntime::Failed(Failure::Terminal(details)))
                 if details.consequence == NATIVE_OWNER
+        )
+    }
+    /// The failed pane of an agent that runs on without its console: that it
+    /// does, why, and the Retry that reconnects it.
+    pub(super) fn disconnected_console_view(&self, card: CardId) -> Option<Element<'_, Message>> {
+        let reason = self.disconnected_console(card)?.detail.as_deref();
+        let wrapped = |text: String| -> Element<'static, Message> {
+            widget::selectable_text(text)
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .width(Length::Fill)
+                .into()
+        };
+        let mut rows: Vec<Element<'_, Message>> = vec![
+            widget::row::with_children(vec![
+                Icon::Warning
+                    .handle()
+                    .icon()
+                    .size(design::STATUS_ICON_SIZE)
+                    .into(),
+                design::title("Console disconnected").into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(space::S)
+            .into(),
+            wrapped(format!("{} {RETRY_CONSOLE}", CONSOLE_DISCONNECTED.1)),
+        ];
+        rows.extend(reason.map(|reason| wrapped(format!("Why it disconnected: {reason}"))));
+        rows.push(self.terminal_diagnostic_controls(card));
+        let takes_press = self.close_control_enabled(card);
+        rows.push(
+            widget::row::with_children(vec![
+                crate::ui_controls::button::primary("Retry")
+                    .id(card_control_id(card, "retry"))
+                    // Retry does nothing once Close owns the pane.
+                    .on_press_maybe(
+                        (!self.terminal_close_in_progress(card))
+                            .then_some(Message::RetryCard(card)),
+                    )
+                    .into(),
+                crate::ui_controls::button::secondary("Close")
+                    .instead("Checking…", !takes_press)
+                    .id(card_control_id(card, "failed.close"))
+                    .on_press_maybe(takes_press.then_some(Message::CloseCard(card)))
+                    .into(),
+            ])
+            .spacing(space::S)
+            .into(),
+        );
+        Some(
+            widget::container(
+                widget::container(widget::column::with_children(rows).spacing(space::L))
+                    .class(cosmic::theme::Container::Secondary)
+                    .max_width(520)
+                    .padding(space::XL),
+            )
+            .center(Length::Fill)
+            .into(),
         )
     }
     pub(super) fn terminal_retry_pending(&self, card: CardId) -> bool {
@@ -1586,6 +1672,20 @@ impl Cagents {
                     return task;
                 };
                 let pane = self.notice_pane_name(card);
+                if prior.code == CONSOLE_DISCONNECTED.0 {
+                    self.status = Some(
+                        TransientNotice::error(
+                            Raised::Asked,
+                            terminal_notice(
+                                pane.as_deref(),
+                                "Retry couldn't reconnect the console. The agent is still running.",
+                            ),
+                        )
+                        .with_details(refusal)
+                        .with_key(NoticeKey::TerminalStart(card)),
+                    );
+                    return task;
+                }
                 let Some(CardRuntime::Failed(Failure::Terminal(details))) =
                     self.cards.get_mut(&card)
                 else {
