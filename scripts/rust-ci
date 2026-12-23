@@ -94,8 +94,9 @@ WAITING = ("queued", "pending", "requested", "waiting")
 # The step that decides whether a lane has to run, and refuses a bad request.
 PLAN_STEP = "Decide whether the lane has to run"
 # Seconds a new job takes to start where a runner is free, those between looks at
-# what holds requests back, the longest one is held, and the longest GitHub gets.
-SETTLING, HOLD_INTERVAL, HOLD, GITHUB_TIMEOUT = 60, 120, 1800, 60
+# what holds requests back, the longest one is held, the longest GitHub gets, and
+# the longest it is given to list a run it has started.
+SETTLING, HOLD_INTERVAL, HOLD, GITHUB_TIMEOUT, LISTING = 60, 120, 1800, 60, 30
 # Tests bind sockets below this, so it is short; it is private and on disk.
 TEMPORARY = Path("/var/tmp/ct/t")
 # The daemon the `host` lane's tests start, which the build gate builds for them
@@ -231,6 +232,16 @@ class Requests:
                 if job["status"] != "completed" or job["conclusion"] not in ("cancelled", "skipped") and ran:
                     found.setdefault(lane, (run, job))
         return found
+
+    def wait_until_listed(self, sha, address):
+        """Until GitHub lists the run at ADDRESS among SHA's, which takes it some
+        seconds. A request made sooner would neither find that run nor replace it."""
+        deadline = time.time() + LISTING
+        try:
+            while all(run["html_url"] != address for run in self.runs(head_sha=sha)) and time.time() < deadline:
+                time.sleep(2)
+        except Unread:
+            pass  # It has started, and that is what was asked.
 
     def landing_waits(self):
         """What is about to land and has waited for a runner, each with its
@@ -373,6 +384,8 @@ def request(root, target, names):
                 print(f"cancelled {what}, which had not started")
         except Unread as error:
             print(f"could not cancel {what}, so it will run too: {error}")
+    if run:
+        ask.wait_until_listed(sha, run)
 
 
 def lane_command(root, lane, *options):
