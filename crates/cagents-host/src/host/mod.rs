@@ -743,9 +743,9 @@ fn start_runtime_collection(
                 }
             }
             if let Err(error) = service::attempt("account history staging cleanup", || {
-                crate::account::handoff::sweep_codex().map_err(|error| error.to_string())
+                crate::account::handoff::sweep_interrupted().map_err(|error| error.to_string())
             }) {
-                tracing::warn!(%error, "abandoned Codex account history copies were not fully swept");
+                tracing::warn!(%error, "abandoned account history copies were not fully swept");
             }
         }
         // On its own deadline, so a pass before the model opens does not
