@@ -6385,6 +6385,10 @@ fn real_unix_websocket_preserves_hidden_history_pongs_and_interrupts_before_clos
     ));
     assert!(matches!(
         notified.recv_timeout(Duration::from_secs(2)).unwrap(),
+        Update::Latest(_)
+    ));
+    assert!(matches!(
+        notified.recv_timeout(Duration::from_secs(2)).unwrap(),
         Update::Observed { .. }
     ));
     assert!(notified.try_recv().is_err());
