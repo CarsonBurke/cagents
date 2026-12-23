@@ -8,9 +8,14 @@ mod branch_ui;
 #[cfg(target_os = "linux")]
 mod browser_clipboard;
 #[cfg(target_os = "linux")]
+mod browser_dialog;
+#[cfg(target_os = "linux")]
 mod browser_import_ui;
 #[cfg(target_os = "linux")]
 mod browser_menu;
+#[cfg(target_os = "linux")]
+mod browser_view;
+mod browser_window;
 mod candidates_pane;
 mod card_index;
 #[cfg(test)]
@@ -193,6 +198,7 @@ mod worktrees_pane;
 use workspace_model_sync::{TestModelRequests, test_model_channel};
 mod slots;
 mod workspace_switcher;
+mod worktree_deletion;
 mod worktree_dialog;
 mod worktree_operations;
 mod worktree_ui;
@@ -554,6 +560,7 @@ pub struct Cagents {
     /// after every frame.
     sign_ins: account_ui::SignIns,
     automation_ui: crate::automation_ui::State,
+    automation_reads_ahead: automation_ui::ReadsAhead,
     commands: command_ui::Commands,
     prompt_answering: crate::prompt_answering_ui::State,
     work_ui: crate::work_ui::State,
@@ -1621,6 +1628,7 @@ impl Application for Cagents {
             account_ui: account_ui::State::installation().into(),
             sign_ins: account_ui::SignIns::default(),
             automation_ui: crate::automation_ui::State::default(),
+            automation_reads_ahead: automation_ui::ReadsAhead::default(),
             commands: command_ui::Commands::default(),
             prompt_answering: crate::prompt_answering_ui::State::default(),
             work_ui: crate::work_ui::State::default(),
@@ -2431,7 +2439,7 @@ impl Application for Cagents {
         let surface = crate::file_drop::surface(surface, self.core.scale_factor());
         let surface = crate::reorder::channel_scope(
             surface,
-            widget::Id::new("workspace.tabs"),
+            chrome_ui::tabs_id(),
             self.workspace_view_generation,
             !self.workspace_inputs_blocked(),
             |card, channel| {
@@ -2666,6 +2674,8 @@ fn pull_request_dialog_focus_id() -> widget::Id {
 struct BrowserStart<'a> {
     session: &'a BrowserSession,
     draft: Option<&'a Url>,
+    /// The window a page opened that it shows.
+    window: Option<crate::browser::PageWindow>,
 }
 
 #[cfg(target_os = "linux")]
@@ -2677,7 +2687,11 @@ fn spawn_browser(
     scale_factor: f32,
     fallback: Option<Arc<dyn WaylandSubsurfaceFactory>>,
 ) -> Result<BrowserRuntime, String> {
-    let BrowserStart { session, draft } = start;
+    let BrowserStart {
+        session,
+        draft,
+        window,
+    } = start;
     let restore = BrowserRestoreState {
         url: session.current_url.clone(),
         history: session.history.clone(),
@@ -2693,12 +2707,13 @@ fn spawn_browser(
         browser: session.id,
         driven,
     });
-    BrowserHandle::spawn(restore, agent, visible, fallback)
+    BrowserHandle::spawn(restore, agent, window, visible, fallback)
         .map(|handle| BrowserRuntime {
             profile,
             driven,
             agent_connected: false,
-            address_focused: false,
+            opener: None,
+            typing: None,
             address_error: false,
             cursor: None,
             handle,
@@ -2714,6 +2729,9 @@ fn spawn_browser(
             ),
             load_state: None,
             document: None,
+            find: None,
+            zoom: cagents_browser::zoom::FULL,
+            dialog: None,
         })
         .map_err(|error| error.to_string())
 }

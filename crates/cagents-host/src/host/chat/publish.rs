@@ -895,9 +895,8 @@ pub(super) fn start_publishing(
                 ));
             }
         }
-        if state.chat_spawning.iter().any(|(id, pending)| {
-            *id != session.id && same_conversation(&pending.launch, &session.launch)
-        }) || retained_actor::local_startup_conflicts(&state, &session, retrying)
+        if capacity::starting_elsewhere(&state, &session)
+            || retained_actor::local_startup_conflicts(&state, &session, retrying)
         {
             return Err(retryable_unavailable(
                 "This exact conversation is already starting",

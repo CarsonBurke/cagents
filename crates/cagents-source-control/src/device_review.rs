@@ -13,9 +13,9 @@ use cagents::github::{
 };
 use cagents::github_identity::{GitHubRepoKey, PullRequestKey};
 use cagents::repository::{
-    CancellationToken, DiffContent, DiffEntry, DiffRequest, Oid, PullRequestGit, PullRequestRange,
-    RemoteRecord, RepositoryError, RepositoryReply, RepositoryRequest, RepositoryService,
-    ReviewAnswer, ReviewFailure, ReviewOperation, ValidatedBranchName,
+    CancellationToken, DiffContent, DiffEntry, DiffRequest, Oid, PullRequestFetch, PullRequestGit,
+    PullRequestRange, RemoteRecord, RepositoryError, RepositoryReply, RepositoryRequest,
+    RepositoryService, ReviewAnswer, ReviewFailure, ReviewOperation,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -683,23 +683,27 @@ impl PullRequestGit for DeviceReview {
     fn fetch_pull_request_range(
         &self,
         worktree: &Path,
-        remote: &str,
-        number: u64,
-        base_branch: &ValidatedBranchName,
-        expected_head: &Oid,
+        fetch: &PullRequestFetch,
         cancellation: &CancellationToken,
     ) -> Result<PullRequestRange, RepositoryError> {
-        self.git(
+        let range: PullRequestRange = self.git(
             worktree,
-            ReviewOperation::FetchRange {
-                remote: remote.into(),
-                number,
-                base_branch: base_branch.clone(),
-                head: expected_head.clone(),
-            },
+            ReviewOperation::FetchRange(fetch.clone()),
             cancellation,
             answer!(Range),
-        )
+        )?;
+        // A device that predates `base` ignores it and answers with the
+        // branch's tip, which is another comparison once the branch moved on.
+        if fetch
+            .base
+            .as_ref()
+            .is_some_and(|base| *base != range.base_tip)
+        {
+            return Err(RepositoryError::Device(review_outdated(
+                self.device.as_deref(),
+            )));
+        }
+        Ok(range)
     }
 
     fn range_diff_entries(

@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.photoHint
 import dev.cagents.mobile.client.reasoningFor
+import dev.cagents.mobile.client.reasoningLabel
 import dev.cagents.mobile.protocol.FastModeState
 import dev.cagents.mobile.protocol.Feature
 
@@ -272,11 +273,4 @@ internal fun SheetChoice(
         leadingContent = { RadioButton(selected = selected, onClick = null, enabled = enabled) },
         modifier = Modifier.selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick),
     )
-}
-
-/** A reasoning level as the desktop names it: `xhigh` is "Extra high". */
-internal fun reasoningLabel(level: String): String = when (level.lowercase()) {
-    "xhigh" -> "Extra high"
-    "minimal" -> "Minimal"
-    else -> level.replaceFirstChar { it.uppercase() }
 }

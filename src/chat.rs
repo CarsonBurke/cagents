@@ -8,6 +8,8 @@ pub mod command_reading;
 pub mod compose;
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub mod coordination;
+#[cfg(any(test, feature = "ui", feature = "host"))]
+pub mod cut_markdown;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod draft_permission;
 pub mod edit_preview;
@@ -92,6 +94,19 @@ pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
 // option IDs and names are assigned by the provider.
 pub const ACP_ALLOW_ONCE_DESCRIPTION: &str = "Allow this time";
 pub const ACP_REJECT_ONCE_DESCRIPTION: &str = "Refuse this time";
+
+/// How a label starts for an answer that keeps a rule past its request. What
+/// the rule covers follows, in words of the provider's choosing, so what such
+/// an answer does is read from its start and never from the rest.
+pub const ALLOW_AND_REMEMBER: &str = "Allow and remember";
+pub const DENY_AND_REMEMBER: &str = "Deny and remember";
+
+/// Whether `choice` is a decision Codex offers with terms, so it does more
+/// than answer its request. Codex's decisions are numbered, and only one with
+/// terms is described; one this version can't read has no other sign of it.
+pub fn decides_with_terms(choice: &Choice) -> bool {
+    choice.id.starts_with("decision-") && !choice.description.is_empty()
+}
 
 /// Reserved prefix for daemon-originated sandbox-escape approval request IDs.
 /// Prompt-answering automations and `cagents agent answer` never see these
@@ -2546,14 +2561,15 @@ pub enum Role {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 pub enum Phase {
     /// The answer a turn was asked for, or the reader's message that began
-    /// one.
+    /// an exchange.
     #[default]
     Final,
     /// Progress narration emitted while the turn is still working.
     Commentary,
-    /// A reader's message that reached a turn the agent was already working
-    /// on: it steered that work rather than following it. What the agent
-    /// said before it is not its answer, as nothing had finished.
+    /// A reader's message that reached a turn the reader had begun and the
+    /// agent was still working on: it steered that work rather than following
+    /// it. What the agent said in that turn before it is not its answer, as
+    /// nothing had finished.
     ///
     /// Only a reader's message is marked so, and only where the daemon saw
     /// the turn at work when the message arrived or the provider's history
@@ -2670,6 +2686,15 @@ impl ToolStatus {
     }
 }
 
+/// Reads whether an image steered, which a source from before
+/// [`IMAGE_STEERS`](crate::terminal_ipc::IMAGE_STEERS) never encodes.
+fn image_steered<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    if crate::terminal_ipc::decoding_before(crate::terminal_ipc::IMAGE_STEERS) {
+        return Ok(false);
+    }
+    bool::deserialize(deserializer)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ItemContent {
     Text {
@@ -2718,6 +2743,14 @@ pub enum ItemContent {
         description: String,
         #[serde(default)]
         reference: Option<ImageReference>,
+        /// Whether the reader sent it into work they had already begun:
+        /// [`Phase::Steer`], for a picture rather than words.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::terminal_ipc::before_image_steers",
+            deserialize_with = "image_steered"
+        )]
+        steered: bool,
     },
     /// Something another agent or the provider harness delivered to this
     /// conversation: a report, a message, a background-work notice, or where
@@ -2970,6 +3003,7 @@ impl ItemContent {
                 path,
                 description,
                 reference,
+                ..
             } => path.len().saturating_add(description.len()).saturating_add(
                 reference.as_ref().map_or(0, |r| {
                     r.name
@@ -3051,12 +3085,13 @@ pub struct Item {
 }
 
 impl Item {
-    /// Whether this is a reader's message that reached a turn the agent was
-    /// already working on ([`Phase::Steer`]), rather than one that began a
-    /// turn. Unknown for a message from a daemon before protocol
-    /// [`READER_STEERS`](crate::terminal_ipc::READER_STEERS), or one whose
-    /// provider history does not record the turn it joined: such a message
-    /// reads as having begun a turn.
+    /// Whether this is a reader's message that reached work the reader had
+    /// begun ([`Phase::Steer`]), rather than one that began an exchange.
+    /// Unknown for a message from a daemon before protocol
+    /// [`READER_STEERS`](crate::terminal_ipc::READER_STEERS), an image from
+    /// one before [`IMAGE_STEERS`](crate::terminal_ipc::IMAGE_STEERS), or a
+    /// message whose provider history does not record the turn it joined:
+    /// such a message reads as having begun an exchange.
     pub fn steered(&self) -> bool {
         self.role == Role::User
             && matches!(
@@ -3065,15 +3100,13 @@ impl Item {
                     thinking: false,
                     phase: Phase::Steer,
                     ..
-                }
+                } | ItemContent::Image { steered: true, .. }
             )
     }
 
     /// Whether this is a message the reader wrote, or an image they sent
     /// with one, as against a delivery, a notice, or what the agent said or
-    /// did. Only its words can be placed as a steer: an image carries no
-    /// [`Phase`], so a message of images alone always reads as having begun
-    /// a turn.
+    /// did.
     pub fn reader_message(&self) -> bool {
         self.role == Role::User
             && matches!(
@@ -3086,17 +3119,20 @@ impl Item {
     }
 
     /// Places a reader's message as a steer ([`Phase::Steer`]) or as one that
-    /// began a turn. Anything else is left as it is.
+    /// began an exchange. Anything else is left as it is.
     #[cfg(feature = "host")]
-    pub fn set_steered(&mut self, steered: bool) {
-        if self.role == Role::User
-            && let ItemContent::Text {
+    pub fn set_steered(&mut self, steers: bool) {
+        if self.role != Role::User {
+            return;
+        }
+        match &mut self.content {
+            ItemContent::Text {
                 thinking: false,
                 phase,
                 ..
-            } = &mut self.content
-        {
-            *phase = if steered { Phase::Steer } else { Phase::Final };
+            } => *phase = if steers { Phase::Steer } else { Phase::Final },
+            ItemContent::Image { steered, .. } => *steered = steers,
+            _ => {}
         }
     }
 

@@ -1723,6 +1723,10 @@ fn ssh_command_hint(host: &str, executable: &str, arguments: &str) -> String {
 /// [`session_ssh`].
 fn ssh(control: Option<&str>) -> Command {
     let mut command = plain_ssh();
+    share_master(&mut command, control);
+    command
+}
+fn share_master(command: &mut Command, control: Option<&str>) {
     if let Some(control) = control {
         command.args([
             "-o",
@@ -1733,7 +1737,6 @@ fn ssh(control: Option<&str>) -> Command {
             &format!("ControlPersist={MASTER_PERSIST_SECONDS}"),
         ]);
     }
-    command
 }
 /// A multiplexed session's SSH, by its `route`: through the master every
 /// cagents process of this user and instance shares for its destination
@@ -1750,6 +1753,7 @@ fn session_ssh(route: &shared_ssh::Route) -> Command {
         Route::Join(_) | Route::Alone => Command::new("ssh"),
     };
     ssh_options(&mut command);
+    compress_stream(&mut command);
     match route {
         Route::Lead(master) => command.args([
             "-o",
@@ -1790,8 +1794,16 @@ fn ssh_options(command: &mut Command) {
         "ServerAliveCountMax=3",
     ]);
 }
+/// Conversations and terminals are text, which shrinks several times over,
+/// and a chat opens only once its window has crossed. Only the connections
+/// that carry them ask for this: an update is compressed already.
+fn compress_stream(command: &mut Command) {
+    command.args(["-o", "Compression=yes"]);
+}
 fn bridge_command(transport: &Transport, control: Option<&str>) -> Command {
-    let mut command = ssh(control);
+    let mut command = plain_ssh();
+    compress_stream(&mut command);
+    share_master(&mut command, control);
     command.args(["--", &transport.device.host]);
     let arguments = if transport.no_start {
         "--no-start daemon bridge"

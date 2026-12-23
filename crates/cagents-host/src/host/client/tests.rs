@@ -757,7 +757,7 @@ fn a_queued_account_switch_is_refused_if_the_workspace_is_reopening() {
     assert!(crate::chat::is_account_recovery(&source, &replacement));
     let gate = control_gate(&host);
     thread::scope(|scope| {
-        let slow = gate.shared();
+        let update = gate.exclusive();
         let switch = scope.spawn(|| {
             process_request(
                 &host,
@@ -770,9 +770,8 @@ fn a_queued_account_switch_is_refused_if_the_workspace_is_reopening() {
                 },
             )
         });
-        await_exclusive_queue(&gate);
         host.lock().unwrap().workspace_reopening = true;
-        drop(slow);
+        drop(update);
 
         let failure = switch.join().unwrap().unwrap_err();
         assert_eq!(failure.code, ProtocolErrorCode::NotAdmitted);
@@ -1007,7 +1006,7 @@ fn a_queued_account_switch_can_be_withdrawn_while_the_daemon_is_busy() {
         .unwrap()
         .into_handshaken_stream();
     let gate = control_gate(&host);
-    let slow = gate.shared();
+    let update = gate.exclusive();
     let (source, replacement) = account_switch_sessions(proof.clone());
     wire_control_request(
         &mut stream,
@@ -1020,7 +1019,6 @@ fn a_queued_account_switch_can_be_withdrawn_while_the_daemon_is_busy() {
             execution_environment: Default::default(),
         },
     );
-    await_exclusive_queue(&gate);
     stream.shutdown(Shutdown::Write).unwrap();
 
     let reply: ServerEnvelope = FrameCodec::new(MAX_FRAME_BYTES)
@@ -1033,8 +1031,7 @@ fn a_queued_account_switch_can_be_withdrawn_while_the_daemon_is_busy() {
     };
     assert_eq!(error.code, ProtocolErrorCode::NotAdmitted);
     assert!(!error.retryable);
-    assert!(gate.try_shared().is_some());
-    drop(slow);
+    drop(update);
     server.join().unwrap();
     let state = host.lock().unwrap();
     assert!(state.chats.is_empty());
@@ -6998,6 +6995,157 @@ fn only_a_live_agent_session_shows_a_page() {
     });
     serve(peer, 1, Arc::clone(&host));
     window.join().unwrap();
+}
+
+#[test]
+fn only_the_persons_connection_reaches_phone_access_and_a_removed_phones_closes() {
+    use crate::{
+        agent_execution::{Authority, Lineage},
+        control::{ControlClient, ControlError},
+        mobile::{
+            access::{Allowed, Claim, Reply, Request},
+            pairing::{AuthorizedKeys, PublicKey},
+        },
+    };
+
+    let (_, host) = panic_test_host("named-phone-access");
+    let data = tempfile::tempdir().unwrap();
+    host.phone_access().open(
+        data.path().join("phones.json"),
+        Ok(AuthorizedKeys::in_home(data.path())),
+    );
+    let phone = PublicKey::ed25519(&[1; 32]).fingerprint();
+    let connect = |client_id| {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        let daemon = thread::spawn(move || serve(peer, client_id, host));
+        (ControlClient::from_stream(client).unwrap(), daemon)
+    };
+
+    // An agent's own connection may neither allow a phone, remove one, act
+    // as one nor learn of them.
+    host.client_standing()
+        .bind_agent(1, Lineage(TerminalId::new()), Authority::default())
+        .unwrap();
+    let (mut agent, agent_daemon) = connect(1);
+    for request in [
+        Request::Allow {
+            phone: phone.clone(),
+            allowed: Allowed::asked(),
+        },
+        Request::Remove {
+            phone: phone.clone(),
+        },
+        Request::Connect {
+            claim: Claim::Phone(phone.clone()),
+        },
+        Request::List,
+    ] {
+        let error = agent.phone_access(request.clone()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ControlError::Remote {
+                    code: ProtocolErrorCode::PermissionDenied,
+                    ..
+                }
+            ),
+            "{request:?}: {error:?}"
+        );
+    }
+
+    let (mut person, person_daemon) = connect(2);
+    let allow = Request::Allow {
+        phone: phone.clone(),
+        allowed: Allowed::asked(),
+    };
+    assert_eq!(person.phone_access(allow).unwrap(), Some(Reply::Recorded));
+    let (mut bridge, bridge_daemon) = connect(3);
+    let claim = Claim::Phone(phone.clone());
+    assert_eq!(
+        bridge.phone_access(Request::Connect { claim }).unwrap(),
+        Some(Reply::Connected(Allowed::asked()))
+    );
+    let bridge = thread::spawn(move || bridge.wait_until_closed());
+    assert_eq!(
+        person.phone_access(Request::Remove { phone }).unwrap(),
+        Some(Reply::Recorded)
+    );
+    // Ends only because the daemon closed it.
+    bridge.join().unwrap();
+    drop((agent, person));
+    for daemon in [agent_daemon, person_daemon, bridge_daemon] {
+        daemon.join().unwrap();
+    }
+}
+
+/// When something else manages `authorized_keys`, the person can still allow
+/// a phone in it and cut one off.
+#[test]
+fn a_phone_in_a_linked_authorized_keys_can_be_allowed_and_cut_off() {
+    use crate::{
+        control::ControlClient,
+        mobile::{
+            access::{Allowed, Claim, Reply, Request},
+            pairing::{AuthorizedKeys, PublicKey},
+            phones,
+        },
+    };
+
+    let (_, host) = panic_test_host("phones-linked-keys");
+    let home = tempfile::tempdir().unwrap();
+    let keys = AuthorizedKeys::in_home(home.path());
+    let record = home.path().join("data").join("phones.json");
+    host.phone_access().open(record, Ok(keys.clone()));
+    let mut daemons = Vec::new();
+    let mut connect = |client_id| {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        daemons.push(thread::spawn(move || serve(peer, client_id, host)));
+        ControlClient::from_stream(client).unwrap()
+    };
+    let recorded = |daemon: &mut ControlClient| phones::recorded(daemon).unwrap().len();
+
+    let key = PublicKey::ed25519(&[1; 32]);
+    let cli = std::path::Path::new("/x/cagents");
+    keys.add_phone(&key, "Pixel 9", "/x/cagents daemon bridge --mobile")
+        .unwrap();
+    let managed = home.path().join("managed_keys");
+    std::fs::rename(keys.path(), &managed).unwrap();
+    std::os::unix::fs::symlink(&managed, keys.path()).unwrap();
+    let phone = keys.phones().unwrap().remove(0);
+
+    let mut person = connect(1);
+    let error =
+        phones::allow_paired(&mut person, &keys, &phone, &Allowed::asked(), cli).unwrap_err();
+    assert!(error.starts_with("Pixel 9 is allowed, but"), "{error}");
+    let mut bridge = connect(2);
+    let claim = Claim::Unnamed(Allowed::follow());
+    assert_eq!(
+        bridge.phone_access(Request::Connect { claim }).unwrap(),
+        Some(Reply::Connected(Allowed::follow()))
+    );
+
+    let error = phones::unpair(Ok(connect(3)), &keys, &key).unwrap_err();
+    assert!(
+        error.starts_with("The phone can no longer connect"),
+        "{error}"
+    );
+    bridge.wait_until_closed();
+    assert_eq!(recorded(&mut person), 0);
+    assert_eq!(keys.phones().unwrap(), [phone]);
+
+    // A pairing whose line can't be written allows nothing.
+    let error = phones::pair(&mut person, &key.fingerprint(), &Allowed::asked(), || {
+        Err::<(), _>("The line can't be written.".into())
+    })
+    .unwrap_err();
+    assert_eq!(error, "The line can't be written.");
+    assert_eq!(recorded(&mut person), 0);
+    drop(person);
+    for daemon in daemons {
+        daemon.join().unwrap();
+    }
 }
 
 #[test]

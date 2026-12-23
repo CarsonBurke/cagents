@@ -5,14 +5,14 @@ use crate::terminal_ipc::named::{
     AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow, AttachCheckedTerminal,
     AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
     AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
-    AutomationWithVisibilityReply, CandidateList, CandidateRevision, CandidateSteward,
-    CandidateStewardReply, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
-    ChatAutomations, ChatChildren, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
-    ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
-    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
+    CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
+    ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
+    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, MobileSessions,
+    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
+    PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
+    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
+    TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -501,11 +501,34 @@ fn dispatch(
                 | crate::candidates::StewardRequest::Cancel { .. }
                 | crate::candidates::StewardRequest::Retry { .. }
                 | crate::candidates::StewardRequest::ApplyToBacklog { .. } => {
-                    candidate_steward_writer(host, client_id, &request.authority)?
+                    candidate_writer(host, client_id, &request.authority)?
                 }
             };
             let response = candidates.process_steward(host, request.authority, request.request)?;
             reply::<CandidateSteward>(frame, proof, CandidateStewardReply(response), Vec::new())
+        }
+        Some(CandidateItems::CAPABILITY) => {
+            use crate::candidates::items::ItemRequest;
+            let mut request = payload::<CandidateItems>(frame)?;
+            if request.authority.presenter().is_none()
+                && let Some(presenter) = host.client_standing().presenter(client_id)
+            {
+                request.authority.presented_by(presenter);
+            }
+            let candidates = match &request.request {
+                ItemRequest::Read { .. } | ItemRequest::Waiting { .. } => {
+                    candidate_reader(host, client_id)?
+                }
+                ItemRequest::Comment { .. }
+                | ItemRequest::Reword { .. }
+                | ItemRequest::Remove { .. }
+                | ItemRequest::Give { .. }
+                | ItemRequest::Seen { .. } => {
+                    candidate_writer(host, client_id, &request.authority)?
+                }
+            };
+            let records = candidates.process_items(host, request.authority, request.request)?;
+            reply::<CandidateItems>(frame, proof, CandidateItemsReply(records), Vec::new())
         }
         Some(TerminalHookActivity::CAPABILITY) => {
             use crate::agent_execution::{Operation, mailbox::Hook};
@@ -960,6 +983,34 @@ fn dispatch(
             })?;
             reply::<Request>(frame, proof, outcome, Vec::new())
         }
+        Some(crate::work::PlanClearing::CAPABILITY) => {
+            let request = payload::<crate::work::PlanClearing>(frame)?;
+            {
+                let gate = control_gate(host);
+                let _shared = gate.shared();
+                admit_shared_request(
+                    host,
+                    client_id,
+                    &ClientRequest::Work(crate::work::Request::RemovalPlan {
+                        scope: request.scope.clone(),
+                        item: request.item.clone(),
+                        fetch: false,
+                    }),
+                )?;
+            }
+            // Reading the content can take minutes, which must not hold the
+            // fence that shutdown and upgrades take.
+            let invalid = |message: String| {
+                ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+            };
+            let plan = host
+                .services()
+                .work()
+                .ok_or_else(|| invalid("The Work board is unavailable".into()))?
+                .clearing_plan(host, &request)
+                .map_err(invalid)?;
+            reply::<crate::work::PlanClearing>(frame, proof, plan, Vec::new())
+        }
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
             use device_service::file_upload::TerminalFilePart;
             let part = payload::<TerminalFilePart>(frame)?;
@@ -1098,6 +1149,11 @@ fn dispatch(
             let shown = show_artifact(host, request)?;
             reply::<ArtifactShow>(frame, proof, shown, Vec::new())
         }
+        Some(crate::mobile::access::Request::CAPABILITY) => {
+            let request = payload::<crate::mobile::access::Request>(frame)?;
+            let answer = super::super::phone_access::process(host, client_id, request)?;
+            reply::<crate::mobile::access::Request>(frame, proof, answer, Vec::new())
+        }
         Some(PhoneWatching::CAPABILITY) => {
             let report = payload::<PhoneWatching>(frame)?;
             report_phone_watching(host, client_id, report)?;
@@ -1219,23 +1275,22 @@ fn candidate_reader(
         .ok_or_else(|| super::super::candidates::invalid("Candidates are unavailable"))
 }
 
-fn candidate_steward_writer(
+fn candidate_writer(
     host: &SharedHost,
     client: ClientId,
     authority: &crate::agent_execution::Authority,
 ) -> Result<super::super::candidates::Handle, ProtocolError> {
     let gate = control_gate(host);
     let _shared = gate.shared();
-    // Enforce the same user-only connection admission as Request::Queue.
+    // These writes are admitted as the baseline's that are only the person's.
     admit_shared_request(
         host,
         client,
         &ClientRequest::Candidates {
             authority: authority.clone(),
-            request: crate::candidates::Request::Queue {
+            request: crate::candidates::Request::MarkViewed {
                 id: uuid::Uuid::nil(),
-                mode: crate::candidates::StewardMode::Soft,
-                attempt: uuid::Uuid::nil(),
+                through_ms: 0,
             },
         },
     )?;

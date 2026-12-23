@@ -117,7 +117,8 @@ class FormatCheck(unittest.TestCase):
         os.environ.pop("CARGO_TARGET_DIR", None)
         self.temporary = tempfile.TemporaryDirectory(prefix="cagents-format-check-")
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        # Resolved, as rustfmt names the files it reports.
+        self.root = Path(self.temporary.name).resolve()
         self.write("scripts/check-format", CHECKER.read_text())
         self.write("scripts/check-format-cache.py", CACHE_HELPER.read_text())
         self.script = self.root / "scripts/check-format"
@@ -764,25 +765,28 @@ include!("../tests/support/iced_tree.rs");
 """)
         clean = self.run_checker(env)
         self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
-        for relative in ("src/gated.rs", *fragments):
-            with self.subTest(source=relative):
-                path = self.root / relative
-                original = path.read_text()
-                path.write_text(original + "fn   malformed( ) { }\n")
-                before = {path: path.read_bytes() for path in self.root.rglob("*.rs")}
-                cargo = subprocess.run(
-                    ["cargo", "fmt", "--check", *PACKAGE_FLAGS],
-                    cwd=self.root, env=env,
-                    capture_output=True, text=True, timeout=HANG_GUARD,
-                )
-                self.assertEqual(cargo.returncode, 0, cargo.stdout + cargo.stderr)
-                checked = self.run_checker(env)
-                self.assertNotEqual(checked.returncode, 0)
-                self.assertIn(path.name, checked.stdout + checked.stderr)
-                self.assertEqual(before, {path: path.read_bytes() for path in before})
-                path.write_text(original)
-                repaired = self.run_checker(env)
-                self.assertEqual(repaired.returncode, 0, repaired.stdout + repaired.stderr)
+        # All at once: the checker reports every file it reads that is malformed.
+        malformed = [self.root / relative for relative in ("src/gated.rs", *fragments)]
+        original = {path: path.read_text() for path in malformed}
+        for path, text in original.items():
+            path.write_text(text + "fn   malformed( ) { }\n")
+        before = {path: path.read_bytes() for path in self.root.rglob("*.rs")}
+        cargo = subprocess.run(
+            ["cargo", "fmt", "--check", *PACKAGE_FLAGS],
+            cwd=self.root, env=env,
+            capture_output=True, text=True, timeout=HANG_GUARD,
+        )
+        self.assertEqual(cargo.returncode, 0, cargo.stdout + cargo.stderr)
+        checked = self.run_checker(env)
+        self.assertNotEqual(checked.returncode, 0)
+        for path in malformed:
+            with self.subTest(source=path.relative_to(self.root)):
+                self.assertIn(f"Diff in {path}:", checked.stdout)
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+        for path, text in original.items():
+            path.write_text(text)
+        repaired = self.run_checker(env)
+        self.assertEqual(repaired.returncode, 0, repaired.stdout + repaired.stderr)
 
 
 if __name__ == "__main__":

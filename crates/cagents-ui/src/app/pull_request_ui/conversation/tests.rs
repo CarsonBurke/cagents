@@ -49,6 +49,9 @@ fn row(number: u64, relation: Relation) -> ConversationPullRequest {
             review: None,
             updated_at: String::new(),
             read: Some(crate::work::Read::new("reader", 0)),
+            size: None,
+            created_at: None,
+            mergeable: None,
         }),
         observed_at_unix_ms: None,
         diff: None,
@@ -116,7 +119,7 @@ fn lists_follow_the_inspected_conversation_and_its_revisions() {
         ),
         &Observations::default(),
     );
-    assert_eq!(state.work(None, &|_| true).len(), 1);
+    assert_eq!(state.work().len(), 1);
     assert!(state.mentioned(false).is_empty(), "unless the settings ask");
     assert_eq!(state.mentioned(true).len(), 1);
     assert!(state.lists_work());
@@ -230,22 +233,38 @@ fn with_worktrees(
     }
 }
 
-/// `watch` arriving and its rows placed, with no worktree of its own.
+/// `watch` arriving and its rows placed, with Projects listing every
+/// worktree.
 fn show(state: &mut State, watch: Watch) {
     state.update(watch, &Observations::default());
-    state.place(None, &|_| true);
+    state.place(&|_| true);
+}
+
+/// What a row goes by here: its pull request's number, or its worktree's
+/// branch.
+fn named(work: &Work<'_>) -> String {
+    match work {
+        Work::PullRequest { row, .. } => format!("#{}", row.number),
+        Work::Worktree(worktree) => worktree_branch(worktree),
+    }
 }
 
 /// What each Work row is, top to bottom.
 fn rows_of(state: &State) -> Vec<String> {
+    state.work().iter().map(named).collect()
+}
+
+/// The worktree the changes and files show, with the conversation running
+/// in `here` and Projects listing what `openable` says.
+fn changes_at(
+    state: &State,
+    choices: &Choices,
+    here: Option<&str>,
+    openable: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     state
-        .work(None, &|_| true)
-        .iter()
-        .map(|work| match work.pull_request() {
-            Some(row) => format!("#{}", row.number),
-            None => work.scope_label(),
-        })
-        .collect()
+        .changes(choices, &state.work(), here.map(Path::new), openable)
+        .map(|worktree| worktree.path.clone())
 }
 
 /// The rows go most recently changed first: a worktree by its files and
@@ -286,20 +305,14 @@ fn rows_go_most_recently_changed_first_and_hold_still_between_sorts() {
             ],
         )
     };
-    // The daemon lists pull requests first; the rows go by time.
+    // The daemon lists pull requests first; the rows go by time. The
+    // changes follow the daemon's first worktree, whichever row leads.
     show(&mut state, at(list(1, 1_000, 9_000), 10 * MINUTE));
     assert_eq!(rows_of(&state), ["docs", "#35", "#41"]);
 
-    let mut choices = Choices::default();
-    let shown_path = |state: &State, choices: &Choices| {
-        let work = state.work(None, &|_| true);
-        state
-            .shown(choices, &work, &[], None, &|_| true)
-            .and_then(Work::worktree)
-            .map(Path::to_path_buf)
-    };
-    assert_eq!(shown_path(&state, &choices), Some(PathBuf::from("/cache")));
-    state.choose(&mut choices, WorkKey::Worktree("/docs".into()), false);
+    let choices = Choices::default();
+    let followed = |state: &State| changes_at(state, &choices, None, &|_| true);
+    assert_eq!(followed(&state), Some(PathBuf::from("/cache")));
     // #41's worktree is edited now, and docs' again: nothing moves
     // within the minute.
     show(
@@ -321,7 +334,6 @@ fn rows_go_most_recently_changed_first_and_hold_still_between_sorts() {
         at(list(4, 11 * MINUTE, 10 * MINUTE + 2_000), 11 * MINUTE),
     );
     assert_eq!(rows_of(&state), ["#41", "docs", "#35"]);
-    assert_eq!(shown_path(&state, &choices), Some(PathBuf::from("/docs")));
     // And they hold again from there.
     show(
         &mut state,
@@ -331,6 +343,11 @@ fn rows_go_most_recently_changed_first_and_hold_still_between_sorts() {
         ),
     );
     assert_eq!(rows_of(&state), ["#41", "docs", "#35"]);
+    assert_eq!(
+        followed(&state),
+        Some(PathBuf::from("/cache")),
+        "however the rows are sorted, the changes stay where they were"
+    );
 }
 
 /// While GitHub answers, a list fills in: its worktrees are found to head
@@ -467,86 +484,6 @@ fn a_pull_request_keeps_its_row_when_its_worktree_moves_to_another() {
     assert_eq!(rows_of(&state), ["#1", "docs", "#2"]);
 }
 
-/// The conversation's own worktree, listed when none of its work is in
-/// a worktree Projects lists, keeps its row as work arrives after it,
-/// and when it is found to be work itself; while it isn't listed, it
-/// holds no row for later.
-#[test]
-fn the_conversations_own_worktree_keeps_its_row() {
-    let here = Path::new("/main");
-    let conversation = TerminalId::new();
-    // Projects lists the conversation's own worktree, and `/a` when
-    // `a_listed` says so.
-    let fill = |state: &mut State, watch: Watch, a_listed: bool| -> Vec<String> {
-        let openable = |path: &Path| path == here || (a_listed && path == Path::new("/a"));
-        state.update(watch, &Observations::default());
-        state.place(Some(here), &openable);
-        state
-            .work(Some(here), &openable)
-            .iter()
-            .map(|work| match work.pull_request() {
-                Some(row) => format!("#{}", row.number),
-                None => work.scope_label(),
-            })
-            .collect()
-    };
-
-    let mut state = State::default();
-    state.retarget(Some(conversation));
-    let list = |revision, rows, worktrees| with_worktrees(conversation, revision, rows, worktrees);
-    assert_eq!(
-        fill(
-            &mut state,
-            list(1, vec![row(1, Relation::Created)], Vec::new()),
-            false
-        ),
-        ["#1", "main"]
-    );
-    let both = || vec![row(1, Relation::Created), row(2, Relation::Pushed)];
-    assert_eq!(
-        fill(&mut state, list(2, both(), Vec::new()), false),
-        ["#1", "main", "#2"]
-    );
-    // The conversation edits its own worktree: the row is that work now.
-    assert_eq!(
-        fill(
-            &mut state,
-            list(3, both(), vec![worktree("/main", None)]),
-            false
-        ),
-        ["#1", "main", "#2"]
-    );
-
-    // Hidden while #1 is checked out where Projects lists it, it
-    // follows #2 once #1 is no longer checked out there.
-    let mut state = State::default();
-    state.retarget(Some(conversation));
-    assert_eq!(
-        fill(
-            &mut state,
-            list(
-                1,
-                vec![row(1, Relation::Created)],
-                vec![worktree("/a", Some(1))]
-            ),
-            true
-        ),
-        ["#1"]
-    );
-    assert_eq!(
-        fill(
-            &mut state,
-            list(2, both(), vec![worktree("/a", Some(1))]),
-            true
-        ),
-        ["#1", "#2"]
-    );
-    assert_eq!(
-        fill(&mut state, list(3, both(), Vec::new()), true),
-        ["#1", "#2", "main"]
-    );
-}
-
 fn merged_pull_request(number: u64) -> ConversationPullRequest {
     let mut merged = row(number, Relation::Created);
     merged.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
@@ -559,9 +496,7 @@ fn labels(entries: &[Entry<'_>]) -> Vec<String> {
     entries
         .iter()
         .map(|entry| match entry {
-            Entry::Work(work) => work
-                .pull_request()
-                .map_or_else(|| work.scope_label(), |row| format!("#{}", row.number)),
+            Entry::Work(work) => named(work),
             Entry::Merged { count, open } => format!("merged {count} {open}"),
         })
         .collect()
@@ -584,7 +519,7 @@ fn a_long_list_folds_its_many_merged_pull_requests_and_a_short_one_stays_flat() 
     // Five merged of seven stays flat: the list is short.
     let short: Vec<_> = open[..2].iter().chain(&merged).cloned().collect();
     let short = work(&short);
-    assert_eq!(entries(&short, None, None, false).len(), 7);
+    assert_eq!(entries(&short, None, false, &|_| false).len(), 7);
     // Four merged of eight stays flat: too few have merged.
     let few: Vec<_> = open
         .iter()
@@ -593,17 +528,17 @@ fn a_long_list_folds_its_many_merged_pull_requests_and_a_short_one_stays_flat() 
         .chain([row(4, Relation::Created)])
         .collect();
     let few = work(&few);
-    assert_eq!(entries(&few, None, None, false).len(), 8);
+    assert_eq!(entries(&few, None, false, &|_| false).len(), 8);
     // Five merged of eight fold into one row after the rest...
     let long: Vec<_> = open.iter().chain(&merged).cloned().collect();
     let long = work(&long);
     assert_eq!(
-        labels(&entries(&long, None, None, false)),
+        labels(&entries(&long, None, false, &|_| false)),
         ["#1", "#2", "#3", "merged 5 false"]
     );
     // ...which lists them beneath it while open.
     assert_eq!(
-        labels(&entries(&long, None, None, true)),
+        labels(&entries(&long, None, true, &|_| false)),
         [
             "#1",
             "#2",
@@ -616,22 +551,17 @@ fn a_long_list_folds_its_many_merged_pull_requests_and_a_short_one_stays_flat() 
             "#14"
         ]
     );
-    // The work the inspector shows is never folded away; the rest of
-    // the merged ones still fold while enough remain.
-    let more: Vec<_> = long
-        .iter()
-        .map(|work| work.pull_request().unwrap().clone())
-        .chain([merged_pull_request(15)])
-        .collect();
-    let more = work(&more);
-    let shown = more[4].key();
+    // One a pane shows is never folded away with its mark, and doesn't move
+    // in the fold it was pressed in.
+    let shown = |work: &Work<'_>| work.pull_request().is_some_and(|row| row.number == 12);
     assert_eq!(
-        labels(&entries(&more, Some(&shown), None, false)),
-        ["#1", "#2", "#3", "#11", "merged 5 false"]
+        labels(&entries(&long, None, false, &shown)),
+        ["#1", "#2", "#3", "#12", "merged 4 false"]
     );
-    // With four left, they stay listed.
-    let shown = long[4].key();
-    assert_eq!(entries(&long, Some(&shown), None, false).len(), 8);
+    assert_eq!(
+        labels(&entries(&long, None, true, &shown)),
+        labels(&entries(&long, None, true, &|_| false))
+    );
 }
 
 #[test]
@@ -653,23 +583,38 @@ fn a_search_finds_folded_work_by_title_number_or_branch() {
         .collect();
     work.push(Work::Worktree(&checkout));
     // The query arrives lowercased, and matches the folded #12.
-    assert_eq!(labels(&entries(&work, None, Some("retry"), false)), ["#12"]);
+    assert_eq!(
+        labels(&entries(&work, Some("retry"), false, &|_| false)),
+        ["#12"]
+    );
     // Digits, with or without #, find a number by its start.
     assert_eq!(
-        labels(&entries(&work, None, Some("#1"), false)),
+        labels(&entries(&work, Some("#1"), false, &|_| false)),
         ["#1", "#10", "#11", "#12", "#13", "#14"]
     );
-    assert_eq!(labels(&entries(&work, None, Some("13"), false)), ["#13"]);
+    assert_eq!(
+        labels(&entries(&work, Some("13"), false, &|_| false)),
+        ["#13"]
+    );
+    // The # typed on the way to one finds every pull request, and nothing
+    // else.
+    assert_eq!(
+        labels(&entries(&work, Some("#"), false, &|_| false)),
+        ["#1", "#2", "#3", "#10", "#11", "#12", "#13", "#14"]
+    );
     // Bare digits find a title holding them too; with # only a number.
-    assert_eq!(labels(&entries(&work, None, Some("2024"), false)), ["#10"]);
-    assert!(entries(&work, None, Some("#2024"), false).is_empty());
+    assert_eq!(
+        labels(&entries(&work, Some("2024"), false, &|_| false)),
+        ["#10"]
+    );
+    assert!(entries(&work, Some("#2024"), false, &|_| false).is_empty());
     // A worktree by its branch or folder.
     assert_eq!(
-        entries(&work, None, Some("docs-loc"), false).len(),
+        entries(&work, Some("docs-loc"), false, &|_| false).len(),
         1,
         "the worktree, by its folder"
     );
-    assert!(entries(&work, None, Some("nothing like it"), false).is_empty());
+    assert!(entries(&work, Some("nothing like it"), false, &|_| false).is_empty());
 }
 
 #[test]
@@ -689,7 +634,7 @@ fn a_worktree_with_its_pull_request_is_one_row() {
         ),
         &Observations::default(),
     );
-    let work = state.work(None, &|_| true);
+    let work = state.work();
     assert_eq!(work.len(), 2, "{work:?}");
     assert!(work.iter().any(|work| matches!(
         work,
@@ -702,7 +647,7 @@ fn a_worktree_with_its_pull_request_is_one_row() {
 }
 
 #[test]
-fn releasing_after_a_work_row_moves_does_not_choose_the_row_that_replaced_it() {
+fn releasing_after_a_work_row_moves_does_not_open_the_row_that_replaced_it() {
     use cosmic::iced::{
         Point, Rectangle, Size,
         advanced::{Layout, Shell, clipboard, layout, widget::Tree},
@@ -716,17 +661,16 @@ fn releasing_after_a_work_row_moves_does_not_choose_the_row_that_replaced_it() {
     let cache = worktree("/cache", None);
     let render = |work: &[Work<'_>]| {
         let entries: Vec<Entry<'_>> = work.iter().copied().map(Entry::Work).collect();
-        let (rows, _) = view(
+        let rows = view(
             card,
             &state,
             &choices,
             &entries,
-            None,
             false,
-            false,
+            &|_| false,
             &|_| true,
             &|_| None,
-            &|_, _| false,
+            &|_| false,
             &|_| false,
             &|_| None,
         );
@@ -769,7 +713,8 @@ fn releasing_after_a_work_row_moves_does_not_choose_the_row_that_replaced_it() {
     let messages = update(&mut after, &mut tree, release);
     assert!(matches!(
         messages.as_slice(),
-        [Action::Choose { key: WorkKey::Worktree(path), .. }] if path == Path::new("/cache")
+        [Action::OpenChanges { card: pressed, path }]
+            if *pressed == card && path == Path::new("/cache")
     ));
 }
 
@@ -842,19 +787,18 @@ fn a_pull_request_title_runs_under_its_hidden_actions() {
             with_worktrees(conversation, 1, vec![pull_request], Vec::new()),
             &Observations::default(),
         );
-        let work = state.work(None, &|_| true);
+        let work = state.work();
         let entries: Vec<Entry<'_>> = work.iter().copied().map(Entry::Work).collect();
-        let (rows, _) = view(
+        let rows = view(
             card,
             &state,
             &choices,
             &entries,
-            None,
             false,
-            false,
+            &|_| false,
             &|_| true,
             &|_| None,
-            &|_, _| true,
+            &|_| true,
             &|_| false,
             &|_| None,
         );
@@ -994,266 +938,173 @@ fn a_pull_request_title_runs_under_its_hidden_actions() {
     }
 }
 
-/// The height the list reports is the height it lays out at, so its
-/// section neither clips a row nor leaves a gap below the last.
+/// Work lists the pull requests the conversation worked on, each with the
+/// worktree that heads it, then the worktrees left over. A pull request it
+/// only mentioned is no work of its own.
 #[test]
-fn each_conversation_keeps_the_work_chosen_in_it() {
+fn work_lists_pull_requests_with_their_worktrees_then_lone_worktrees() {
     let mut state = State::default();
-    let mut choices = Choices::default();
-    let (first, second) = (TerminalId::new(), TerminalId::new());
-    let rows = || vec![row(1, Relation::Created), row(2, Relation::Pushed)];
-    let show = |state: &mut State, conversation| {
-        state.retarget(Some(conversation));
-        state.update(
-            listed(conversation, 1, rows(), true),
-            &Observations::default(),
-        );
-    };
-    let shown = |state: &State, choices: &Choices| {
-        let work = state.work(None, &|_| true);
-        state
-            .shown(choices, &work, &[], None, &|_| true)
-            .map(|work| work.key())
-    };
-    let number = |number| WorkKey::PullRequest {
-        repository: repo("me"),
+    let conversation = TerminalId::new();
+    state.retarget(Some(conversation));
+    show(
+        &mut state,
+        with_worktrees(
+            conversation,
+            1,
+            vec![
+                row(1, Relation::Created),
+                row(2, Relation::Pushed),
+                row(3, Relation::Mentioned),
+            ],
+            vec![worktree("/feature", Some(2)), worktree("/scratch", None)],
+        ),
+    );
+    assert_eq!(rows_of(&state), ["#1", "#2", "scratch"]);
+    assert_eq!(state.work_count(), 3);
+    let work = state.work();
+    assert_eq!(work[0].worktree(), None);
+    assert_eq!(work[1].worktree(), Some(Path::new("/feature")));
+    let mentioned = |number| PullRequestKey {
+        repository: repo("ME"),
         number,
     };
-    show(&mut state, first);
-    assert_eq!(shown(&state, &choices), Some(number(1)));
-    state.choose(&mut choices, number(2), false);
-    show(&mut state, second);
-    assert_eq!(
-        shown(&state, &choices),
-        Some(number(1)),
-        "a new conversation starts at its default"
+    assert!(work[1].is(&mentioned(2)), "in whatever case it is named");
+    assert!(!work[1].is(&mentioned(1)));
+
+    show(
+        &mut state,
+        listed(conversation, 2, vec![row(3, Relation::Mentioned)], false),
     );
-    show(&mut state, first);
-    assert_eq!(shown(&state, &choices), Some(number(2)));
+    assert!(state.work().is_empty());
+    assert!(!state.lists_work());
 }
 
-/// Work shown because the conversation runs there stays folded; choosing
-/// it unfolds its checks, and choosing it again while its changes are
-/// open folds them.
+/// The changes and files show the worktree asked for, else the one the
+/// conversation runs in when it edited that, else the first it edited, and
+/// only ever one Projects lists.
 #[test]
-fn choosing_shown_work_again_folds_its_details() {
+fn changes_show_the_worktree_asked_for_then_where_the_chat_runs_then_the_first() {
     let mut state = State::default();
     let mut choices = Choices::default();
     let conversation = TerminalId::new();
     state.retarget(Some(conversation));
-    let mut checked = row(1, Relation::Created);
-    checked.checks = vec![check("lint", CheckState::Pending)];
+    show(
+        &mut state,
+        with_worktrees(
+            conversation,
+            1,
+            vec![row(1, Relation::Created), row(2, Relation::Pushed)],
+            vec![worktree("/feature", Some(2)), worktree("/scratch", None)],
+        ),
+    );
+    let everywhere = |_: &Path| true;
+    let here = Some("/scratch");
+    assert_eq!(
+        changes_at(&state, &choices, here, &everywhere),
+        Some(PathBuf::from("/scratch"))
+    );
+    // Nor is a conversation held to a folder it has not edited.
+    for here in [None, Some("/main")] {
+        assert_eq!(
+            changes_at(&state, &choices, here, &everywhere),
+            Some(PathBuf::from("/feature"))
+        );
+    }
+    assert_eq!(
+        changes_at(&state, &choices, None, &|path| path
+            != Path::new("/feature")),
+        Some(PathBuf::from("/scratch"))
+    );
+    assert_eq!(changes_at(&state, &choices, here, &|_| false), None);
+
+    state.choose_changes(&mut choices, "/feature".into());
+    assert_eq!(
+        changes_at(&state, &choices, here, &everywhere),
+        Some(PathBuf::from("/feature"))
+    );
+    // One no longer listed gives way rather than showing nothing.
+    state.choose_changes(&mut choices, "/gone".into());
+    assert_eq!(
+        changes_at(&state, &choices, here, &everywhere),
+        Some(PathBuf::from("/scratch"))
+    );
+}
+
+/// Each conversation keeps the worktree asked for in it, and returning to
+/// it, in this pane or another, shows that one again.
+#[test]
+fn each_conversation_keeps_the_worktree_chosen_in_it() {
+    let mut state = State::default();
+    let mut choices = Choices::default();
+    let (first, second) = (TerminalId::new(), TerminalId::new());
+    let shown = |state: &mut State, choices: &Choices, conversation| {
+        state.retarget(Some(conversation));
+        show(
+            state,
+            with_worktrees(
+                conversation,
+                1,
+                Vec::new(),
+                vec![worktree("/a", None), worktree("/b", None)],
+            ),
+        );
+        changes_at(state, choices, None, &|_| true)
+    };
+    assert_eq!(shown(&mut state, &choices, first), Some("/a".into()));
+    state.choose_changes(&mut choices, "/b".into());
+    assert_eq!(
+        shown(&mut state, &choices, second),
+        Some("/a".into()),
+        "a conversation nothing was chosen in starts at its first"
+    );
+    assert_eq!(shown(&mut state, &choices, first), Some("/b".into()));
+}
+
+/// One pull request's checks are listed at a time, beneath its row, until
+/// asked for again; one with none has nothing to list.
+#[test]
+fn one_pull_requests_checks_are_listed_at_a_time() {
+    let mut state = State::default();
+    let mut choices = Choices::default();
+    let conversation = TerminalId::new();
+    state.retarget(Some(conversation));
+    let checked = |number| {
+        let mut checked = row(number, Relation::Created);
+        checked.checks = vec![check("lint", CheckState::Pending)];
+        checked
+    };
     state.update(
         listed(
             conversation,
             1,
-            vec![checked, row(2, Relation::Created)],
+            vec![checked(1), checked(2), row(3, Relation::Created)],
             true,
         ),
         &Observations::default(),
     );
-    // Work with nothing to fold unfolds, and so is reviewed, on every
-    // press.
-    let bare = WorkKey::PullRequest {
-        repository: repo("me"),
-        number: 2,
-    };
-    assert!(state.choose(&mut choices, bare.clone(), true));
-    assert!(state.choose(&mut choices, bare, true), "every press");
-    let worktree = WorkKey::Worktree("/repo/notes".into());
-    assert!(state.choose(&mut choices, worktree.clone(), true));
-    assert!(state.choose(&mut choices, worktree, true), "every press");
-    let key = WorkKey::PullRequest {
-        repository: repo("me"),
-        number: 1,
-    };
-    let open = |state: &State, choices: &Choices| {
-        let work = state.work(None, &|_| true);
-        state.details_open(choices, work[0])
-    };
-    assert!(!open(&state, &choices), "shown by default, folded");
-    assert!(state.choose(&mut choices, key.clone(), false), "unfolded");
-    assert!(open(&state, &choices));
-    // Choosing it again leaves its checks open so every row press reviews.
-    assert!(
-        state.choose(&mut choices, key.clone(), false),
-        "every row press keeps checks as-is and reviews"
-    );
-    assert!(open(&state, &choices));
-    // The dedicated checks toggle folds and unfolds checks independently.
-    assert!(!state.toggle_details(&mut choices, key.clone()));
-    assert!(!open(&state, &choices), "toggle hides checks");
-    // Choosing while hidden preserves hidden checks instead of popping them back open.
-    assert!(!state.choose(&mut choices, key.clone(), false));
-    assert!(!open(&state, &choices));
-    assert!(state.toggle_details(&mut choices, key.clone()));
-    assert!(open(&state, &choices), "toggle shows checks again");
-}
-
-/// The conversation's own worktree stays listed while none of its work
-/// can be shown here, so its changes are never out of reach.
-#[test]
-fn where_the_chat_runs_is_listed_while_no_work_is_in_projects() {
-    let mut state = State::default();
-    let conversation = TerminalId::new();
-    state.retarget(Some(conversation));
-    let Watch::Listed { list, .. } = listed(conversation, 1, Vec::new(), true) else {
-        unreachable!()
-    };
-    let mut list = Arc::unwrap_or_clone(list);
-    list.worktrees = vec![worktree("/elsewhere", None)];
-    state.update(
-        Watch::Listed {
-            conversation,
-            revision: 1,
-            list: Arc::new(list),
-            first: true,
-        },
-        &Observations::default(),
-    );
-    let here = Path::new("/scratch");
-    let listed = |openable: &dyn Fn(&Path) -> bool| {
+    let listed_for = |state: &State, choices: &Choices| {
         state
-            .work(Some(here), openable)
+            .rows()
             .iter()
-            .map(Work::key)
+            .filter(|row| state.checks_listed(choices, row))
+            .map(|row| row.number)
             .collect::<Vec<_>>()
     };
-    assert_eq!(
-        listed(&|path| path != Path::new("/elsewhere")),
-        [
-            WorkKey::Worktree(PathBuf::from("/elsewhere")),
-            WorkKey::Worktree(PathBuf::from("/scratch")),
-        ]
-    );
-    assert_eq!(
-        listed(&|_| true),
-        [WorkKey::Worktree(PathBuf::from("/elsewhere"))]
-    );
-}
-
-#[test]
-fn work_lists_pull_requests_then_lone_worktrees_and_shows_where_the_chat_runs() {
-    let mut state = State::default();
-    let mut choices = Choices::default();
-    let conversation = TerminalId::new();
-    state.retarget(Some(conversation));
-    let Watch::Listed { list, .. } = listed(
-        conversation,
-        1,
-        vec![
-            row(1, Relation::Created),
-            row(2, Relation::Pushed),
-            row(3, Relation::Mentioned),
-        ],
-        true,
-    ) else {
-        unreachable!()
+    let key = |number| PullRequestKey {
+        repository: repo("me"),
+        number,
     };
-    let mut list = Arc::unwrap_or_clone(list);
-    list.worktrees = vec![worktree("/feature", Some(2)), worktree("/scratch", None)];
-    state.update(
-        Watch::Listed {
-            conversation,
-            revision: 1,
-            list: Arc::new(list),
-            first: true,
-        },
-        &Observations::default(),
-    );
-    let here = Path::new("/scratch");
-    let work = state.work(Some(here), &|_| true);
-    // Mentions are not work, and #2's worktree is shown on its row.
-    let keys: Vec<WorkKey> = work.iter().map(Work::key).collect();
-    assert_eq!(
-        keys,
-        vec![
-            WorkKey::PullRequest {
-                repository: repo("me"),
-                number: 1
-            },
-            WorkKey::PullRequest {
-                repository: repo("me"),
-                number: 2
-            },
-            WorkKey::Worktree(PathBuf::from("/scratch")),
-        ]
-    );
-    assert_eq!(work[1].worktree(), Some(Path::new("/feature")));
-    // Until one is chosen, the work where the chat runs is shown.
-    assert_eq!(
-        state
-            .shown(&choices, &work, &[], Some(here), &|_| true)
-            .map(|work| work.key()),
-        Some(WorkKey::Worktree(PathBuf::from("/scratch")))
-    );
-    // Else the first checked out here, not a pull request with nothing
-    // local to show.
-    assert_eq!(
-        state
-            .shown(&choices, &work, &[], None, &|_| true)
-            .map(|work| work.key()),
-        Some(keys[1].clone())
-    );
-    // A worktree Projects does not list has nothing for the panel to
-    // show, so the default passes over it.
-    assert_eq!(
-        state
-            .shown(&choices, &work, &[], None, &|path| path
-                != Path::new("/feature"))
-            .map(|work| work.key()),
-        Some(keys[2].clone())
-    );
-    state.choose(&mut choices, keys[0].clone(), false);
-    let work = state.work(Some(here), &|_| true);
-    assert_eq!(
-        state
-            .shown(&choices, &work, &[], Some(here), &|_| true)
-            .map(|work| work.key()),
-        Some(keys[0].clone())
-    );
-    // A choice no longer listed gives way rather than showing nothing.
-    state.choose(
-        &mut choices,
-        WorkKey::Worktree(PathBuf::from("/gone")),
-        false,
-    );
-    let work = state.work(Some(here), &|_| true);
-    assert_eq!(
-        state
-            .shown(&choices, &work, &[], Some(here), &|_| true)
-            .map(|work| work.key()),
-        Some(WorkKey::Worktree(PathBuf::from("/scratch")))
-    );
-}
-
-#[test]
-fn where_the_chat_runs_is_listed_only_when_nothing_else_is_checked_out() {
-    let mut state = State::default();
-    let choices = Choices::default();
-    let conversation = TerminalId::new();
-    state.retarget(Some(conversation));
-    state.update(
-        listed(conversation, 1, vec![row(1, Relation::Created)], true),
-        &Observations::default(),
-    );
-    let here = Path::new("/main");
-    let work = state.work(Some(here), &|_| true);
-    assert_eq!(work.len(), 2);
-    assert!(matches!(work[1], Work::Here(path) if path == here));
-    assert_eq!(work[1].scope_label(), "main");
-    assert_eq!(
-        state
-            .shown(&choices, &work, &[], Some(here), &|_| true)
-            .map(|work| work.key()),
-        Some(WorkKey::Worktree(PathBuf::from("/main")))
-    );
-    // A conversation that worked on nothing has no Work at all.
-    state.update(
-        listed(conversation, 2, vec![row(1, Relation::Mentioned)], false),
-        &Observations::default(),
-    );
-    assert!(state.work(Some(here), &|_| true).is_empty());
+    assert!(listed_for(&state, &choices).is_empty(), "until asked for");
+    state.toggle_checks(&mut choices, key(1));
+    assert_eq!(listed_for(&state, &choices), [1]);
+    state.toggle_checks(&mut choices, key(2));
+    assert_eq!(listed_for(&state, &choices), [2]);
+    state.toggle_checks(&mut choices, key(3));
+    assert!(listed_for(&state, &choices).is_empty(), "it has none");
+    state.toggle_checks(&mut choices, key(2));
+    assert_eq!(listed_for(&state, &choices), [2]);
+    state.toggle_checks(&mut choices, key(2));
+    assert!(listed_for(&state, &choices).is_empty());
 }
 
 /// An open pull request's checks and review are glyphs that say in
@@ -1343,6 +1194,10 @@ fn a_rows_name_says_its_state_number_marks_and_changes() {
         additions: 8,
         deletions: 17,
     });
+    checked_out.head_comparison = Some(crate::work::HeadComparison {
+        unpushed: Some(true),
+        unpulled: None,
+    });
     let work = Work::PullRequest {
         row: &draft,
         worktree: Some(&checked_out),
@@ -1363,34 +1218,38 @@ fn a_rows_name_says_its_state_number_marks_and_changes() {
         Some("+120 −30"),
         "LOC counts sit on the second line"
     );
-    // The branch and folder are on the title's hover, the pull
-    // request's size on its number's.
+    // The branch and folder are on the title's hover and the counts' words
+    // on theirs, which leaves each mark to its own tooltip.
     assert_eq!(
         parts.label_tip.as_deref(),
         Some("Branch repo/fix-cache\n/repo/fix-cache")
     );
     assert_eq!(
-        parts.faint_tip.as_deref(),
-        Some("+120 −30 lines in the pull request")
+        parts.counts_tip.as_deref(),
+        Some("4 files changed\n+120 −30 lines in the pull request")
     );
     assert!(parts.uncommitted_mark, "its worktree's changes are a mark");
+    const DRAWN: &str = "4 files changed, Commits not pushed to the pull request, \
+         Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, \
+         +120 −30 lines in the pull request";
     assert_eq!(
-        parts.described(work, false, false),
-        "Show Change 9, draft, #9, 4 files changed, Checks: 1 running, \
-             Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
+        parts.described(false, false),
+        format!("Show Change 9, draft, #9, {DRAWN}")
     );
     assert_eq!(
-        parts.described(work, true, false),
-        "Change 9, draft, #9, shown below, \
-             4 files changed, Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
+        parts.described(false, true),
+        format!("Show Change 9, draft, #9 on GitHub, {DRAWN}")
     );
     assert_eq!(
-        parts.described(work, true, true),
-        "Change 9, draft, #9, shown below, \
-             4 files changed, Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
+        parts.described(true, false),
+        format!("Change 9, draft, #9, shown in a pane, {DRAWN}")
+    );
+    assert_eq!(
+        parts.described(true, true),
+        format!("Show Change 9, draft, #9 on GitHub, shown in a pane, {DRAWN}")
     );
 
-    // A merged one lists no checks, so pressing it unfolds nothing.
+    // A merged one says nothing of its checks.
     let mut merged = row(3, Relation::Created);
     merged.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
     merged.checks = vec![check("test", CheckState::Passed)];
@@ -1399,8 +1258,8 @@ fn a_rows_name_says_its_state_number_marks_and_changes() {
         worktree: None,
     };
     assert_eq!(
-        row_parts(list, 0, work, &|_| true, &|_| None).described(work, true, true),
-        "Change 3, merged, #3, shown below"
+        row_parts(list, 0, work, &|_| true, &|_| None).described(false, true),
+        "Show Change 3, merged, #3 on GitHub"
     );
     // Its glyph shows it finished, so the number stands alone; the
     // state is read out but not written beside the glyph.
@@ -1423,10 +1282,7 @@ fn a_rows_name_says_its_state_number_marks_and_changes() {
     let parts = row_parts(list, 0, work, &|_| true, &|_| None);
     assert_eq!(parts.subtitle_number.as_deref(), Some("#3"));
     assert_eq!(parts.subtitle_diff, None);
-    assert_eq!(
-        parts.described(work, false, false),
-        "Show Change 3, closed, #3"
-    );
+    assert_eq!(parts.described(false, false), "Show Change 3, closed, #3");
 
     // Another repository is named with its number, on the second line.
     let mut upstream = row(4, Relation::Reviewed);
@@ -1438,7 +1294,7 @@ fn a_rows_name_says_its_state_number_marks_and_changes() {
     let parts = row_parts(list, 0, work, &|_| true, &|_| None);
     assert_eq!(parts.subtitle_number.as_deref(), Some("upstream/repo#4"));
     assert_eq!(
-        parts.described(work, false, false),
+        parts.described(false, false),
         "Show Change 4, open, upstream/repo#4"
     );
     // Not yet read, it is named by its number, with no subtitle number
@@ -1451,7 +1307,7 @@ fn a_rows_name_says_its_state_number_marks_and_changes() {
     let parts = row_parts(list, 0, work, &|_| true, &|_| None);
     assert_eq!(parts.subtitle_number, None);
     assert_eq!(
-        parts.described(work, false, false),
+        parts.described(false, false),
         "Show upstream/repo#4, state unknown"
     );
 
@@ -1461,13 +1317,13 @@ fn a_rows_name_says_its_state_number_marks_and_changes() {
     let work = Work::Worktree(&edited);
     let parts = row_parts(list, 0, work, &|_| false, &|_| None);
     assert_eq!(
-        parts.described(work, true, false),
-        "repo/notes, shown below, 1 uncommitted change, not in Projects"
+        parts.described(true, false),
+        "repo/notes, shown in a pane, 1 uncommitted change, not in Projects"
     );
     let listed = row_parts(list, 0, work, &|_| true, &|_| None);
     assert_eq!(
-        listed.described(work, true, false),
-        "repo/notes, shown below, 1 uncommitted change"
+        listed.described(true, false),
+        "repo/notes, shown in a pane, 1 uncommitted change"
     );
     // A lone worktree counts its uncommitted files on its second line,
     // in full on hover, rather than marking them.
@@ -1475,7 +1331,7 @@ fn a_rows_name_says_its_state_number_marks_and_changes() {
         listed.files,
         Some((1, "1 file with uncommitted changes".to_owned()))
     );
-    assert_eq!(listed.faint_tip.as_deref(), Some("1 uncommitted change"));
+    assert_eq!(listed.counts_tip.as_deref(), Some("1 uncommitted change"));
     assert!(!listed.uncommitted_mark);
     assert!(
         parts
@@ -1565,7 +1421,7 @@ fn a_rows_menu_offers_what_the_row_has() {
         row: &pull_request,
         worktree: Some(&checked_out),
     };
-    let entries = menu_entries(card, work, true, false, None, None);
+    let entries = menu_entries(card, work, true, true, false, None, None);
     let expected: Vec<&str> = ["Review pull request", "Open in browser"]
         .into_iter()
         .chain(COPIES)
@@ -1588,7 +1444,7 @@ fn a_rows_menu_offers_what_the_row_has() {
             card: copied,
             copying: Copying::One(key),
             format: Some(CopyAs::Link),
-        }) if copied == card && key == work.key()
+        }) if copied == card && work.is(&key)
     ));
     assert!(matches!(
         action("Copy path"),
@@ -1600,8 +1456,18 @@ fn a_rows_menu_offers_what_the_row_has() {
     ));
     assert!(matches!(
         action("Show changes"),
-        Some(Action::ShowChanges { card: shown, key }) if shown == card && key == work.key()
+        Some(Action::ShowChanges { card: shown, path })
+            if shown == card && path == Path::new("/repo/fix-cache")
     ));
+
+    // Out of Projects' reach, its worktree has no changes to show here.
+    let unlisted = menu_entries(card, work, false, true, false, None, None);
+    let expected: Vec<&str> = ["Review pull request", "Open in browser"]
+        .into_iter()
+        .chain(COPIES)
+        .chain(["—", "Copy path", "Open folder"])
+        .collect();
+    assert_eq!(labels(&unlisted), expected);
 
     // Not reviewable here, with no worktree: only its link, and its
     // branch once GitHub names it.
@@ -1611,18 +1477,22 @@ fn a_rows_menu_offers_what_the_row_has() {
     };
     let expected: Vec<&str> = ["Open in browser"].into_iter().chain(COPIES).collect();
     assert_eq!(
-        labels(&menu_entries(card, elsewhere, false, true, None, None)),
+        labels(&menu_entries(
+            card, elsewhere, false, false, true, None, None
+        )),
         expected
     );
     assert_eq!(
-        labels(&menu_entries(card, elsewhere, false, false, None, None)),
+        labels(&menu_entries(
+            card, elsewhere, false, false, false, None, None
+        )),
         &expected[..expected.len() - 1],
         "no branch to copy"
     );
     // A worktree with no pull request copies its branch on its own.
     let mut notes = worktree("/repo/notes", None);
     notes.branch = Some("docs/notes".into());
-    let entries = menu_entries(card, Work::Worktree(&notes), false, false, None, None);
+    let entries = menu_entries(card, Work::Worktree(&notes), true, false, false, None, None);
     assert_eq!(
         labels(&entries),
         ["Show changes", "Copy branch", "Copy path", "Open folder"]
@@ -1638,6 +1508,7 @@ fn a_rows_menu_offers_what_the_row_has() {
         labels(&menu_entries(
             card,
             Work::Worktree(&detached),
+            true,
             false,
             false,
             None,
@@ -1650,6 +1521,7 @@ fn a_rows_menu_offers_what_the_row_has() {
     let entries = menu_entries(
         card,
         Work::Worktree(&detached),
+        true,
         false,
         false,
         Some(candidate),
@@ -1679,6 +1551,7 @@ fn a_device_windows_menu_browses_the_worktree_on_the_device() {
     let entries = menu_entries(
         CardId::new(),
         Work::Worktree(&detached),
+        true,
         false,
         false,
         None,
@@ -1758,13 +1631,13 @@ fn merged_pull_request_shows_changed_files_from_daemon_without_open_project() {
     let parts = row_parts(Some(&list), 0, work, &|_| false, &|row| row.changed_files);
     assert_eq!(parts.files, Some((5, "5 files changed".to_owned())));
     assert_eq!(
-        parts.described(work, false, false),
+        parts.described(false, false),
         "Show Change 42, merged, #42, 5 files changed, +18 −7 lines in the pull request"
     );
 }
 
 #[test]
-fn expired_conversation_checks_hide_details_and_accessible_name_uses_single_lowercase_sentence() {
+fn expired_checks_are_no_longer_listed_and_the_name_says_the_lapse_once() {
     use crate::sidebar::WorktreePullRequestState;
     use crate::work::{Check, CheckState, Read};
 
@@ -1789,12 +1662,13 @@ fn expired_conversation_checks_hide_details_and_accessible_name_uses_single_lowe
         &Observations::default(),
     );
     assert_eq!(state.hold_pull_requests(1_500), Some(first_lapse));
-    let key = WorkKey::PullRequest {
+    let mut choices = Choices::default();
+    let key = PullRequestKey {
         repository: pr.repository.clone(),
         number: 20,
     };
-    assert!(state.has_details(&key));
-    assert!(chosen_details(&state.rows()[0], 1_500).is_some());
+    state.toggle_checks(&mut choices, key);
+    assert!(state.checks_listed(&choices, &state.rows()[0]));
 
     // Extend only the lifecycle state via a newer credential-scoped read.
     let mut seen = Observations::default();
@@ -1813,10 +1687,10 @@ fn expired_conversation_checks_hide_details_and_accessible_name_uses_single_lowe
     assert_eq!(state.show_pull_requests(&seen), Some(conversation));
 
     // At `first_lapse`, state still holds (until `extended_lapse`), while
-    // checks have expired: marks, details toggle, and unfolded checks all hide.
+    // checks have expired: their marks, their toggle and their list all go.
     assert_eq!(state.hold_pull_requests(first_lapse), Some(extended_lapse));
-    assert!(!state.has_details(&key));
-    assert!(chosen_details(&state.rows()[0], first_lapse).is_none());
+    assert!(!lists_checks(&state.rows()[0], first_lapse));
+    assert!(!state.checks_listed(&choices, &state.rows()[0]));
 
     // At `extended_lapse`, the accessible name uses a single lowercase
     // lapsed sentence without duplicating a capitalized copy.
@@ -1832,7 +1706,7 @@ fn expired_conversation_checks_hide_details_and_accessible_name_uses_single_lowe
         &|_| false,
         &|_| None,
     );
-    let described = parts.described(work, false, false);
+    let described = parts.described(false, false);
     assert!(described.contains(", open as of "), "{described}");
     assert!(
         !described.contains("Open as of "),
@@ -1842,5 +1716,15 @@ fn expired_conversation_checks_hide_details_and_accessible_name_uses_single_lowe
         described.matches("not confirmed since").count(),
         1,
         "{described}"
+    );
+    // It draws no counts to point at, so its name says it on hover.
+    assert_eq!(parts.counts_tip, None);
+    assert!(
+        parts
+            .label_tip
+            .as_deref()
+            .is_some_and(|tip| tip.starts_with("Open as of ")),
+        "{:?}",
+        parts.label_tip
     );
 }

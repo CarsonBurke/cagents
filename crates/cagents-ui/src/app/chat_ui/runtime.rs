@@ -1652,6 +1652,7 @@ impl Runtime {
             preparation: preparation::State::default(),
             draft_permission: DraftPermissionPreview::default(),
             draft_model_chosen: false,
+            unlisted_preference: None,
             target,
             session,
             snapshot: Arc::new(Snapshot {
@@ -1691,7 +1692,6 @@ impl Runtime {
             complete_exit_queue: false,
             resend: None,
             restored_waiting: None,
-            account_route_notice: None,
             queue_draft_position: QueueDraftPosition::Beginning,
             parked_queue: Vec::new(),
             composer_actions: false,
@@ -1759,6 +1759,8 @@ impl Runtime {
             asked_after: HashSet::new(),
             asked: HashSet::new(),
             opened: Revised::default(),
+            settled_folds: HashSet::new(),
+            settled_generation: 0,
             kept_previews: Revised::default(),
             edits_unfolded: Revised::default(),
             tool_groups_expanded: false,
@@ -1787,6 +1789,7 @@ impl Runtime {
             child_unfolded: HashMap::new(),
             unfolded: Revised::default(),
             answers: HashMap::new(),
+            denial_notes: HashSet::new(),
             plans: HashMap::new(),
             commands: commands::Commands::default(),
             next_command: 0,
@@ -1829,6 +1832,7 @@ impl Runtime {
             sought: None,
             window_held: false,
             deferred_hold: false,
+            awaits_answer: None,
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,
@@ -1863,6 +1867,7 @@ impl Runtime {
         self.presentation_evicted = false;
         self.last_presented_tail = None;
         self.turns = Revised::default();
+        self.settled_folds.clear();
         self.reports.clear();
         self.selected_subagent = None;
         self.dismiss_image_viewer();
@@ -1904,6 +1909,7 @@ impl Runtime {
         self.child_expanded.clear();
         self.child_unfolded.clear();
         self.answers.clear();
+        self.denial_notes.clear();
         self.failures.clear();
         self.unplaced_failures.clear();
         self.failure_ui = failure::State::default();
@@ -1938,6 +1944,7 @@ impl Runtime {
                 working: working_on_newest(snapshot),
                 subagents: &snapshot.subagents,
                 addresses: &self.agent_addresses,
+                settled_folds: &self.settled_folds,
                 plan_pinned: view::pinned_plan(snapshot, self.plan_turn).is_some(),
                 directory: &self.session.launch.recipe.working_directory,
             },
@@ -1946,7 +1953,8 @@ impl Runtime {
     /// Groups the installed snapshot's items again, for a change to what
     /// grouping reads beside them, carrying the reader's disclosures over.
     pub(in crate::app) fn regroup(&mut self) {
-        let turns = self.transcript_turns(&self.snapshot);
+        let mut turns = self.transcript_turns(&self.snapshot);
+        self.keep_folds_in_view(&mut turns, &self.snapshot.items);
         carry_step_disclosures(
             &mut self.opened,
             &mut self.kept_previews,
@@ -2099,7 +2107,6 @@ impl Runtime {
     /// of anything written since, with its attachments.
     pub(in crate::app) fn unqueue(&mut self) -> Option<chat::Session> {
         let mut queued = self.queued.take()?;
-        self.account_route_notice = None;
         self.preparation.clear_local();
         // Nothing waits on the snapshot of a hidden card any more; a
         // connection that has gone has nothing to be told.
@@ -2188,6 +2195,24 @@ impl Runtime {
     ) -> bool {
         crate::chat::plan_approval_mode(action).is_some()
             && view::plan_revised(request, &self.answers)
+    }
+
+    /// What the reader has written or chosen for each of `request`'s fields,
+    /// as `action` sends it: a note goes only with the refusal it explains.
+    pub(super) fn answers_with(&self, request: &chat::Request, action: &str) -> Vec<chat::Answer> {
+        request
+            .fields
+            .iter()
+            .map(|field| chat::Answer {
+                field: field.id.clone(),
+                values: self
+                    .answers
+                    .get(&(request.id.clone(), field.id.clone()))
+                    .filter(|_| field.id != chat::DENIAL_NOTE || action == chat::DENY)
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -3376,6 +3401,7 @@ impl Runtime {
             id: item.id.clone(),
             item: owner.unwrap_or_default(),
             child: self.selected_subagent.clone(),
+            unique: !requires_row_identity(&self.colliding_row_ids, &item.id),
             #[cfg(test)]
             test_by_id: false,
         }

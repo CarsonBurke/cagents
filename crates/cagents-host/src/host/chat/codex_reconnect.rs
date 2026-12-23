@@ -396,7 +396,7 @@ impl Reconnect {
             registry.require_open_pane_resume_origin(pane)?;
         }
         if self.managed {
-            if !registry.adopt_successor(&self.previous, session)? {
+            if !registry.adopt_successor(&self.previous, session, None)? {
                 return Err(
                     "The restarted Codex conversation could not take over the agent".into(),
                 );

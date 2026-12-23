@@ -218,6 +218,10 @@ with open({str(self.prunes)!r}, 'a') as out:
     out.write(json.dumps([sys.argv[1:], os.environ.get('CAGENTS_BUILD_PRUNE_ROOTS')]) + '\\n')
 ''')
         pruner.chmod(0o755)
+        # Never the host's own bundles.
+        prebuilt = patch.object(sentinel, "PREBUILD_STORE", self.root / "no-bundles")
+        prebuilt.start()
+        self.addCleanup(prebuilt.stop)
         self.pruner = patch.object(sentinel, "PRUNER", pruner)
         self.pruner.start()
         self.addCleanup(self.pruner.stop)
@@ -1946,6 +1950,53 @@ if Path('warning-' + lane).exists():
         self.assertEqual(json.loads((self.state / "watcher-issue.json").read_text()),
                          {"github_repository": "fixture/repository", "issue": 42})
 
+    def test_release_bundles_that_stopped_coming_are_reported_until_they_resume(self):
+        prebuilder = self.root / "prebuild-release"
+        answer = self.root / "answer"
+        prebuilder.write_text(f"""#!/bin/sh
+echo "$CAGENTS_PREBUILD_HANDED_OVER $*" >> {self.root}/asked
+cat {answer}
+""")
+        prebuilder.chmod(0o755)
+        store = self.root / "prebuilt"
+        self.tick()
+
+        def issues(problem=None, healthy=True, after=sentinel.PREBUILD_CHECK_SECONDS, text=None):
+            answer.write_text(text if text is not None else json.dumps(
+                {"healthy": healthy if problem is None else False, "problem": problem}))
+            before = len(self.recorded())
+            self.now += after
+            with patch.object(sentinel, "PREBUILDER", prebuilder), patch.object(sentinel, "PREBUILD_STORE", store):
+                self.tick()
+            return [entry for entry in self.recorded()[before:] if entry[0] == "issue"]
+
+        # A host that makes no bundles is not asked for any.
+        self.assertEqual(issues("nothing is built"), [])
+        self.assertFalse((self.root / "asked").exists())
+        store.mkdir()
+        self.assertEqual(issues(), [])
+        self.assertEqual((self.root / "asked").read_text(),
+                         f"1 --repository {self.repo} --store {store} --sentinel-state {self.state} status --json\n")
+        # Asked hourly, however often it ticks.
+        self.assertEqual(issues("the cache is refused", after=120), [])
+        opened = issues("the cache is refused")
+        self.assertEqual([entry[1] for entry in opened], ["list", "create"])
+        self.assertIn(sentinel.PREBUILD_TITLE, opened[1])
+        self.assertIn("the cache is refused", opened[1][opened[1].index("--body") + 1])
+        self.assertEqual(issues("the cache is refused"), [])
+        self.assertEqual([entry[1] for entry in issues("another reason")], ["edit", "reopen"])
+        self.assertEqual(issues(healthy=None), [])
+        self.assertEqual([entry[1] for entry in issues()], ["comment", "close"])
+        self.assertEqual(issues(), [])
+        # A prebuilder that can't answer is a problem of its own.
+        broken = issues(text="Traceback")
+        self.assertEqual([entry[1] for entry in broken], ["edit", "reopen"])
+        self.assertIn("status exited 0", broken[0][broken[0].index("--body") + 1])
+        prebuilder.chmod(0o644)
+        broken = issues()
+        self.assertEqual([entry[1] for entry in broken], ["edit", "reopen"])
+        self.assertIn("can't run: Permission denied", broken[0][broken[0].index("--body") + 1])
+
     def test_checkout_cannot_overwrite_an_ignored_file_that_the_new_tip_tracks(self):
         filename = "ignored-build-output"
         (self.origin / ".gitignore").write_text(f"/{filename}\n")
@@ -2186,6 +2237,205 @@ for name in BINS:
         self.tick()
         self.assertEqual(self.evidence_builds(), [sha])
 
+    def merging_during_checks(self, *commits):
+        """Merges a commit as each of the next ticks' checks end, by when a
+        fetch is due again. Returns the merged commits as they land."""
+        messages = list(commits)
+        merged = []
+        check = sentinel.check_commit
+
+        def check_then_merge(*args, **kwargs):
+            result = check(*args, **kwargs)
+            if messages:
+                merged.append(self.commit(messages.pop(0)))
+                self.now += sentinel.MAIN_FETCH_INTERVAL
+            return result
+
+        return merged, patch.object(sentinel, "check_commit", side_effect=check_then_merge)
+
+    def saved(self):
+        return json.loads((self.state / "state.json").read_text())
+
+    def test_a_commit_merged_during_a_check_is_checked_before_evidence_and_tests(self):
+        checked = self.with_evidence_tool()
+        merged, merging = self.merging_during_checks("lands during the check")
+        with merging:
+            self.tick()
+            self.assertEqual(self.saved()["checked"], checked)
+            self.assertEqual((self.evidence_builds(), self.recorded_tests()), ([], []))
+            # The next tick checks it even though main was only just fetched.
+            self.tick()
+        self.assertEqual(self.saved()["checked"], merged[0])
+        self.assertEqual(self.evidence_builds(), merged)
+        self.assertEqual(self.recorded_tests(), [[merged[0], lane] for lane in sentinel.TEST_LANES])
+
+    def test_a_commit_merged_during_the_evidence_build_is_checked_before_the_tests(self):
+        built = self.with_evidence_tool()
+        keep_build = sentinel.keep_main_build
+        merged = []
+
+        def keep_then_merge(*args):
+            keep_build(*args)
+            if not merged:
+                merged.append(self.commit("lands during the evidence build"))
+                self.now += sentinel.MAIN_FETCH_INTERVAL
+
+        with patch.object(sentinel, "keep_main_build", side_effect=keep_then_merge):
+            self.tick()
+            self.assertEqual((self.evidence_builds(), self.recorded_tests()), ([built], []))
+            self.tick()
+        self.assertEqual(self.saved()["checked"], merged[0])
+        self.assertEqual(self.recorded_tests(), [[merged[0], lane] for lane in sentinel.TEST_LANES])
+
+    def test_a_commit_merged_during_a_check_is_checked_before_a_started_pass_goes_on(self):
+        with self.slow_test_lanes():
+            self.tick()
+        first = next(iter(sentinel.TEST_LANES))
+        self.assertEqual(self.recorded_tests(), [[self.first, first]])
+        self.commit("merge between two lanes")
+        merged, merging = self.merging_during_checks("lands during its check")
+        with merging:
+            self.tick()
+            self.assertEqual(self.recorded_tests(), [[self.first, first]])
+            self.tick()
+        self.assertEqual(self.saved()["checked"], merged[0])
+        # The pass keeps its commit and the lane it finished.
+        self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
+
+    def test_merges_during_every_check_delay_tests_then_evidence_only_to_their_limits(self):
+        self.with_evidence_tool()
+        started = self.now
+        merged, merging = self.merging_during_checks(*(f"merge {number}" for number in range(6)))
+        with merging:
+            self.tick()
+            self.tick()
+            state = self.saved()
+            self.assertEqual((self.evidence_builds(), self.recorded_tests()), ([], []))
+            # Both ages count from the first time they gave way, not from each tip.
+            since = started + sentinel.MAIN_FETCH_INTERVAL
+            self.assertEqual((state["evidence_since"], state["background_tests"]["since"]), (since, since))
+            self.now = since + max(sentinel.EVIDENCE_YIELD_LIMIT, sentinel.TEST_PASS_YIELD_LIMIT)
+            self.tick()
+            tested = self.saved()["checked"]
+            self.assertEqual(tested, merged[1])
+            self.assertEqual(self.recorded_tests(), [[tested, lane] for lane in sentinel.TEST_LANES])
+            self.assertTrue(self.saved()["tested"] == self.saved()["tests_last_good"] == tested)
+            # Main is checked again between the two.
+            self.assertEqual(self.evidence_builds(), [])
+            self.now += sentinel.MAIN_FETCH_INTERVAL
+            self.tick()
+            self.assertEqual(self.saved()["checked"], merged[2])
+            self.assertEqual(self.evidence_builds(), [merged[2]])
+            self.assertNotIn("evidence_since", self.saved())
+            # The next one gives way afresh.
+            self.now += sentinel.MAIN_FETCH_INTERVAL
+            self.tick()
+        self.assertEqual(self.evidence_builds(), [merged[2]])
+
+    def test_main_is_checked_between_an_evidence_build_and_a_pass_that_turns_overdue_during_it(self):
+        built = self.with_evidence_tool()
+        keep_build = sentinel.keep_main_build
+        merged = []
+
+        def keep_slowly(*args):
+            keep_build(*args)
+            if not merged:
+                merged.append(self.commit("lands during the evidence build"))
+                self.now += sentinel.MAIN_FETCH_INTERVAL
+
+        self.state.mkdir()
+        (self.state / "state.json").write_text(json.dumps(
+            {"background_tests": {"since": self.now - sentinel.TEST_PASS_YIELD_LIMIT + 60}}))
+        with patch.object(sentinel, "keep_main_build", side_effect=keep_slowly):
+            self.tick()
+            self.assertEqual((self.evidence_builds(), self.recorded_tests()), ([built], []))
+            self.tick()
+        # Overdue from the start of this tick, the pass goes before evidence.
+        self.assertEqual(self.recorded_tests(), [[merged[0], lane] for lane in sentinel.TEST_LANES])
+        self.assertEqual(self.evidence_builds(), [built])
+
+    def test_a_failed_fetch_after_a_check_leaves_the_tests_running(self):
+        self.with_evidence_tool()
+        check = sentinel.check_commit
+        moved = self.root / "unreachable"
+
+        def check_then_lose_the_remote(*args, **kwargs):
+            result = check(*args, **kwargs)
+            self.origin.rename(moved)
+            self.now += sentinel.MAIN_FETCH_INTERVAL
+            return result
+
+        with patch.object(sentinel, "check_commit", side_effect=check_then_lose_the_remote):
+            self.tick()
+        self.assertEqual(self.evidence_builds(), [self.saved()["checked"]])
+        self.assertEqual([lane for _, lane in self.recorded_tests()], list(sentinel.TEST_LANES))
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.tick()
+
+    def test_main_is_not_fetched_again_before_a_verdict_is_reported(self):
+        self.with_evidence_tool()
+        with patch.object(sentinel, "keep_main_build"), \
+                patch.object(sentinel, "report_tests", side_effect=RuntimeError("API rate limit exceeded")), \
+                self.assertRaisesRegex(RuntimeError, "rate limit"):
+            self.tick()
+        tested = self.saved()["tests_pending"]
+        self.commit("lands before the verdict is reported")
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        with patch.object(sentinel, "report_tests", side_effect=RuntimeError("API rate limit exceeded")), \
+                self.assertRaisesRegex(RuntimeError, "rate limit"):
+            self.tick()
+        self.assertEqual(self.evidence_builds(), [tested])
+        self.assertFalse(self.saved()["queue"])
+
+    def test_an_evidence_build_that_got_no_slot_keeps_its_age_for_the_next_tip(self):
+        self.with_evidence_tool()
+        (self.origin / "busy-evidence").touch()
+        self.commit("no slot for evidence")
+        merged, merging = self.merging_during_checks(*(f"merge {number}" for number in range(3)))
+        with merging, patch.object(sentinel, "test_main"):
+            self.tick()
+            since = self.saved()["evidence_since"]
+            self.now = since + sentinel.EVIDENCE_YIELD_LIMIT
+            self.tick()
+            self.now += sentinel.MAIN_FETCH_INTERVAL
+            self.tick()
+        self.assertEqual(self.evidence_builds(), merged[:2])
+        self.assertEqual(self.saved()["evidence_since"], since)
+
+    def test_main_is_not_fetched_again_before_a_break_is_bisected(self):
+        self.with_evidence_tool()
+        self.tick()
+        self.commit("break a check", warning="host")
+        tip = self.commit("still broken")
+        merged, merging = self.merging_during_checks("lands during the check")
+        with merging, patch.object(sentinel, "bisect"), patch.object(sentinel, "test_main"):
+            self.now += sentinel.EVIDENCE_INTERVAL
+            self.tick()
+        self.assertEqual(self.saved()["queue"], [])
+        self.assertIn("bisect", self.saved())
+        self.assertEqual(self.evidence_builds()[-1], tip)
+        self.assertEqual(self.command("git", "-C", str(self.repo), "rev-parse", "origin/main"), tip)
+
+    def test_a_force_push_found_after_a_check_drops_the_pass_of_the_replaced_history(self):
+        with self.slow_test_lanes():
+            self.tick()
+        self.assertIn("lanes", self.saved()["background_tests"])
+        self.commit("merge between two lanes")
+        check = sentinel.check_commit
+
+        def check_then_replace(*args, **kwargs):
+            result = check(*args, **kwargs)
+            self.command("git", "-C", str(self.origin), "commit", "-q", "--amend", "--allow-empty", "-m", "replaced")
+            self.now += sentinel.MAIN_FETCH_INTERVAL
+            return result
+
+        self.command("git", "-C", str(self.repo), "config", "remote.origin.fetch",
+                     "+refs/heads/*:refs/remotes/origin/*")
+        with patch.object(sentinel, "check_commit", side_effect=check_then_replace):
+            self.tick()
+        self.assertEqual(self.saved()["background_tests"], {"since": self.now})
+
     def test_a_failing_commit_is_not_built_and_a_failed_build_is_not_retried(self):
         good = self.with_evidence_tool()
         self.tick()
@@ -2349,119 +2599,224 @@ for name in BINS:
         self.assertNotIn("inherited_from", rename_verdict)
         self.assertGreater(len(self.recorded_tests()), tests_before_rename)
 
-    def test_passing_main_tip_dispatches_release_qualification_once_and_respects_guardrails(self):
-        workflow_path = self.origin / ".github/workflows/release.yml"
-        workflow_path.parent.mkdir(parents=True, exist_ok=True)
-        workflow_path.write_text("name: Release\n")
-        passing = self.commit("feat: add release workflow")
-        self.tick()
-        dispatches = [call for call in self.recorded() if call[:2] == ["workflow", "run"]]
-        self.assertEqual(dispatches, [[
-            "workflow", "run", "release.yml", "-R", "fixture/repository",
-            "--ref", "main", "-f", "verify_macos=true",
-        ]])
-        state = json.loads((self.state / "state.json").read_text())
-        self.assertEqual(state["qualified_dispatched"], passing)
-        self.assertEqual(state["qualified_dispatched_at"], self.now)
+    def release_workflow(self, text="name: Release\n"):
+        path = self.origin / ".github/workflows/release.yml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        self.declare("0.2.11")
+        return self.commit("feat: release workflow")
 
-        # Re-ticking the same commit does not dispatch again.
+    def declare(self, version):
+        manifest = self.origin / "Cargo.toml"
+        workspace = manifest.read_text().partition("\n[package]\n")[0]
+        manifest.write_text(f'{workspace}\n[package]\nname = "cagents"\nversion = "{version}"\n')
+
+    def dispatched(self):
+        """The commits release qualification was asked for, in order."""
+        prefix = ["workflow", "run", "release.yml", "-R", "fixture/repository", "--ref", "main", "-f"]
+        calls = [call for call in self.recorded() if call[:2] == ["workflow", "run"]]
+        for call in calls:
+            self.assertEqual([*call[:8], *call[9:]], [*prefix, "-f", "verify_macos=true"])
+        return [call[8].removeprefix("commit=") for call in calls]
+
+    def next_tick(self, after=0):
+        self.now += max(after, sentinel.MAIN_FETCH_INTERVAL)
+        self.tick()
+
+    def rust_commit(self, text, **options):
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        (self.origin / "src.rs").write_text(text)
+        return self.commit(f"feat: {text}", **options)
+
+    def test_a_passing_commit_is_qualified_once(self):
+        passing = self.release_workflow()
+        self.tick()
+        self.assertEqual(self.dispatched(), [passing])
+        self.assertEqual(self.saved()["qualified_dispatched"], passing)
+        self.assertEqual(self.saved()["qualified_dispatched_at"], self.now)
+        self.next_tick(sentinel.QUALIFY_INTERVAL)
+        self.assertEqual(self.dispatched(), [passing])
+
+    def test_qualifications_start_an_interval_apart(self):
+        passing = self.release_workflow()
+        self.tick()
+        started = self.now
+        (self.origin / "docs").mkdir(exist_ok=True)
+        (self.origin / "docs/note.md").write_text("hello\n")
+        docs = self.commit("docs: note")
+        self.next_tick()
+        self.assertEqual(self.saved()["tests_last_good"], docs)
+        self.now = started + sentinel.QUALIFY_INTERVAL - sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        self.assertEqual(self.dispatched(), [passing])
         self.now += sentinel.MAIN_FETCH_INTERVAL
         self.tick()
-        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 1)
+        self.assertEqual(self.dispatched(), [passing, docs])
 
-        # A docs-only commit inherits the passing verdict immediately, but does
-        # not cancel an in-progress qualification within QUALIFY_INHERITED_COOLDOWN.
-        docs = self.origin / "docs"
-        docs.mkdir(exist_ok=True)
-        (docs / "note.md").write_text("hello\n")
-        docs_sha = self.commit("docs: note")
-        self.now += sentinel.MAIN_FETCH_INTERVAL
-        self.tick()
-        state = json.loads((self.state / "state.json").read_text())
-        self.assertEqual(state["tests_last_good"], docs_sha)
-        self.assertEqual(state["qualified_dispatched"], passing)
-        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 1)
-
-        # Once QUALIFY_INHERITED_COOLDOWN elapses, the docs tip dispatches.
-        self.now += sentinel.QUALIFY_INHERITED_COOLDOWN
-        self.tick()
-        state = json.loads((self.state / "state.json").read_text())
-        self.assertEqual(state["qualified_dispatched"], docs_sha)
-        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 2)
-
-        # A transient gh failure is fail-open and retries after QUALIFY_RETRY_COOLDOWN.
-        self.now += sentinel.TEST_PASS_COOLDOWN + sentinel.MAIN_FETCH_INTERVAL
-        (self.origin / "src.rs").write_text("fn ok() {}\n")
-        next_sha = self.commit("feat: next rust change")
-        with patch.dict(os.environ, SENTINEL_QUALIFY_FAIL="1"):
-            self.tick()
-        state = json.loads((self.state / "state.json").read_text())
-        self.assertEqual(state["tests_last_good"], next_sha)
-        self.assertEqual(state["qualified_dispatched"], docs_sha)
-        self.assertEqual(state["qualify_retry_after"], self.now + sentinel.QUALIFY_RETRY_COOLDOWN)
-        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 3)
-
-        # Before retry cooldown, does not retry.
-        self.now += sentinel.MAIN_FETCH_INTERVAL
-        self.tick()
-        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 3)
-
-        # After retry cooldown, succeeds and clears retry_after.
-        self.now += sentinel.QUALIFY_RETRY_COOLDOWN
-        self.tick()
-        state = json.loads((self.state / "state.json").read_text())
-        self.assertEqual(state["qualified_dispatched"], next_sha)
-        self.assertNotIn("qualify_retry_after", state)
-        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 4)
-
-    def test_release_qualification_skips_when_remote_main_moved_or_disabled(self):
-        workflow_path = self.origin / ".github/workflows/release.yml"
-        workflow_path.parent.mkdir(parents=True, exist_ok=True)
-        workflow_path.write_text("name: Release\n")
-        passing = self.commit("feat: add release workflow")
+        # A wall clock stepped back does not suppress the next one.
+        newer = self.rust_commit("fn newer() {}")
         with patch.dict(os.environ, CAGENTS_SENTINEL_NO_QUALIFY="1"):
-            self.tick()
-        self.assertEqual([call for call in self.recorded() if call[:2] == ["workflow", "run"]], [])
-        state = json.loads((self.state / "state.json").read_text())
-        self.assertEqual(state["tests_last_good"], passing)
-        self.assertNotIn("qualified_dispatched", state)
-
-        # Remote main moves past `passing` before qualification runs -> do not dispatch an untested tip.
-        self.commit("feat: newer untested commit on remote")
-        sentinel.dispatch_release_qualification(self.repo, self.state, state)
-        self.assertEqual([call for call in self.recorded() if call[:2] == ["workflow", "run"]], [])
-        self.assertNotIn("qualified_dispatched", state)
-
-    def test_release_qualification_handles_corrupt_verdict_and_backward_clock_fail_open(self):
-        workflow_path = self.origin / ".github/workflows/release.yml"
-        workflow_path.parent.mkdir(parents=True, exist_ok=True)
-        workflow_path.write_text("name: Release\n")
-        passing = self.commit("feat: add release workflow")
-        self.tick()
-        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 1)
-
-        # Corrupt verdict JSON on disk must not raise.
-        docs = self.origin / "docs"
-        docs.mkdir(exist_ok=True)
-        (docs / "clock.md").write_text("x\n")
-        docs_sha = self.commit("docs: clock test")
-        self.now += sentinel.MAIN_FETCH_INTERVAL
-        self.tick()
-        state = json.loads((self.state / "state.json").read_text())
-        self.assertEqual(state["tests_last_good"], docs_sha)
-        verdict_path = self.state / "verdicts" / f"{docs_sha}.json"
-        saved_verdict = verdict_path.read_text()
-        verdict_path.write_text("{not valid json")
-        sentinel.dispatch_release_qualification(self.repo, self.state, state)
-        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 1)
-
-        # Restore verdict and step wall clock backward -> does not stay suppressed forever.
-        verdict_path.write_text(saved_verdict)
-        self.now = state["qualified_dispatched_at"] - 60
+            self.next_tick()
+        state = self.saved()
+        self.assertEqual(state["tests_last_good"], newer)
+        state["qualified_dispatched_at"] = self.now + 60
         with patch.object(sentinel.time, "time", return_value=self.now):
             sentinel.dispatch_release_qualification(self.repo, self.state, state)
-        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 2)
-        self.assertEqual(state["qualified_dispatched"], docs_sha)
+        self.assertEqual(self.dispatched(), [passing, docs, newer])
+
+    def test_a_failed_qualification_dispatch_is_retried_after_a_pause(self):
+        passing = self.release_workflow()
+        with patch.dict(os.environ, SENTINEL_QUALIFY_FAIL="1"):
+            self.tick()
+        self.assertEqual(self.saved()["tests_last_good"], passing)
+        self.assertNotIn("qualified_dispatched", self.saved())
+        self.assertEqual(self.saved()["qualify_retry_after"], self.now + sentinel.QUALIFY_RETRY_COOLDOWN)
+        self.now += sentinel.QUALIFY_RETRY_COOLDOWN - sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        self.assertEqual(len(self.dispatched()), 1)
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        self.assertEqual(self.dispatched(), [passing, passing])
+        self.assertEqual(self.saved()["qualified_dispatched"], passing)
+        # A wall clock stepped back does not stretch the pause.
+        state = dict(self.saved(), qualify_retry_after=self.now + 2 * sentinel.QUALIFY_RETRY_COOLDOWN)
+        del state["qualified_dispatched"], state["qualified_dispatched_at"]
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            sentinel.dispatch_release_qualification(self.repo, self.state, state)
+        self.assertEqual(len(self.dispatched()), 3)
+        self.assertNotIn("qualify_retry_after", state)
+
+    def test_qualification_can_be_turned_off(self):
+        self.release_workflow()
+        with patch.dict(os.environ, CAGENTS_SENTINEL_NO_QUALIFY="1"):
+            self.tick()
+        self.assertEqual(self.dispatched(), [])
+
+    def test_the_newest_passing_commit_is_qualified_after_main_moves_past_it(self):
+        self.release_workflow()
+        with patch.dict(os.environ, CAGENTS_SENTINEL_NO_QUALIFY="1"):
+            self.tick()
+            passing = self.rust_commit("fn passing() {}")
+            self.next_tick()
+            self.assertEqual(self.saved()["tests_last_good"], passing)
+            broken = self.rust_commit("fn broken() {}", broken="ui")
+            self.next_tick()
+        self.assertEqual(self.saved()["checked"], broken)
+        self.commit("feat: a newer commit origin alone has")
+        sentinel.dispatch_release_qualification(self.repo, self.state, self.saved())
+        self.assertEqual(self.dispatched(), [passing])
+
+    def test_a_commit_that_passed_its_tests_but_not_every_check_is_not_qualified(self):
+        self.release_workflow()
+        with patch.dict(os.environ, CAGENTS_SENTINEL_NO_QUALIFY="1"):
+            self.tick()
+        passing = self.saved()["tests_last_good"]
+        warned = self.rust_commit("fn warned() {}", warning="ui")
+        self.next_tick()
+        self.assertEqual(self.saved()["tests_last_good"], warned)
+        self.assertEqual(self.saved()["last_good"], passing)
+        self.assertEqual(self.dispatched(), [passing])
+
+    def test_nothing_older_than_the_last_qualification_is_qualified(self):
+        older = self.release_workflow()
+        with patch.dict(os.environ, CAGENTS_SENTINEL_NO_QUALIFY="1"):
+            self.tick()
+        newer = self.rust_commit("fn newer() {}")
+        self.next_tick()
+        self.assertEqual(self.dispatched(), [newer])
+        self.assertIn(older, self.saved()["checks_passed"])
+        self.next_tick(sentinel.QUALIFY_INTERVAL)
+        self.assertEqual(self.dispatched(), [newer])
+
+    def test_a_commit_with_another_release_workflow_than_mains_is_not_qualified(self):
+        self.release_workflow()
+        with patch.dict(os.environ, CAGENTS_SENTINEL_NO_QUALIFY="1"):
+            self.tick()
+        # Origin alone has it, as after a merge during the test pass.
+        self.release_workflow("name: Release\n# changed\n")
+        sentinel.dispatch_release_qualification(self.repo, self.state, self.saved())
+        self.assertEqual(self.dispatched(), [])
+
+    def test_a_commit_without_the_release_workflow_is_not_qualified(self):
+        self.declare("0.2.11")
+        self.commit("feat: a version without a release workflow")
+        self.tick()
+        self.assertEqual(self.saved()["checks_passed"], [self.saved()["tests_last_good"]])
+        self.assertEqual(self.dispatched(), [])
+
+    def test_a_bounded_number_of_passing_commits_is_remembered(self):
+        with patch.object(sentinel, "CHECKS_PASSED_KEPT", 2):
+            self.tick()
+            newest = []
+            for name in ("one", "two"):
+                newest.append(self.rust_commit(f"fn {name}() {{}}"))
+                self.next_tick()
+        self.assertEqual(self.saved()["checks_passed"], newest)
+
+    def test_a_commit_no_longer_on_main_is_not_qualified(self):
+        self.release_workflow()
+        with patch.dict(os.environ, CAGENTS_SENTINEL_NO_QUALIFY="1"):
+            self.tick()
+            self.rust_commit("fn dropped() {}")
+            self.next_tick()
+        kept = self.saved()["checks_passed"][-2]
+        subprocess.run(["git", "-C", str(self.origin), "reset", "-q", "--hard", kept], check=True)
+        sentinel.dispatch_release_qualification(self.repo, self.state, self.saved())
+        self.assertEqual(self.dispatched(), [kept])
+
+    def test_only_a_version_newer_than_the_newest_release_is_qualified(self):
+        released = self.release_workflow()
+        tag = ["git", "-C", str(self.origin), "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+               "-c", "tag.gpgSign=false", "tag"]
+        # The newest by version, not by name.
+        subprocess.run([*tag, "-am", "v0.2.11", "v0.2.11", released], check=True)
+        for name in ("v0.2.9", "v0.3.0-rc1"):
+            subprocess.run([*tag, name, f"{released}~1"], check=True)
+        self.tick()
+        self.assertEqual(self.saved()["tests_last_good"], released)
+        self.assertEqual(self.dispatched(), [])
+        self.assertEqual(self.saved()["qualify_retry_after"], self.now + sentinel.QUALIFY_RETRY_COOLDOWN)
+        # Not in the release, but its version is taken.
+        after = self.rust_commit("fn after() {}")
+        self.next_tick(sentinel.QUALIFY_RETRY_COOLDOWN)
+        self.assertEqual(self.saved()["tests_last_good"], after)
+        self.assertEqual(self.dispatched(), [])
+        self.declare("0.2.12")
+        started = self.rust_commit("fn started() {}")
+        self.next_tick(sentinel.QUALIFY_RETRY_COOLDOWN)
+        self.assertEqual(self.dispatched(), [started])
+
+    def test_a_commit_declaring_no_version_is_not_qualified(self):
+        self.release_workflow()
+        self.declare("next")
+        self.commit("feat: no version")
+        self.tick()
+        self.assertEqual(self.dispatched(), [])
+
+    def test_an_unreadable_verdict_does_not_stop_qualification(self):
+        passing = self.release_workflow()
+        with patch.dict(os.environ, CAGENTS_SENTINEL_NO_QUALIFY="1"):
+            self.tick()
+            newer = self.rust_commit("fn newer() {}")
+            self.next_tick()
+        saved = self.saved()
+        for text in ("{not valid json", "[]", json.dumps({"sha": newer, "passed": False}),
+                     json.dumps({"sha": passing, "passed": True}),
+                     json.dumps({"sha": newer, "passed": True, "outside_code": ["x"]})):
+            (self.state / "verdicts" / f"{newer}.json").write_text(text)
+            state = dict(saved)
+            sentinel.dispatch_release_qualification(self.repo, self.state, state)
+            self.assertEqual(state.get("qualified_dispatched"), passing, text)
+
+    def test_state_from_before_the_list_still_names_its_last_passing_commit(self):
+        passing = self.release_workflow()
+        with patch.dict(os.environ, CAGENTS_SENTINEL_NO_QUALIFY="1"):
+            self.tick()
+        state = self.saved()
+        del state["checks_passed"]
+        (self.state / "state.json").write_text(json.dumps(state))
+        self.next_tick()
+        self.assertEqual(self.dispatched(), [passing])
 
 
 class HandOverTests(unittest.TestCase):

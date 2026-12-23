@@ -134,6 +134,7 @@ impl Store {
         )
         .map_err(database)?;
         super::steward_store::migrate(&tx)?;
+        super::item_store::migrate(&tx)?;
         tx.commit().map_err(database)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .map_err(database)?;

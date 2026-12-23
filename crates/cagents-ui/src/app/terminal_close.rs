@@ -829,6 +829,18 @@ impl Cagents {
         self.close_card_as(card, !self.asks(QUESTION), false)
     }
 
+    /// Closes `card` as its Close control does, for something else the reader
+    /// asked for that leaves it no purpose. Behind another pane's close it
+    /// waits its turn without saying so, as they pressed no Close.
+    pub(super) fn close_card_in_turn(&mut self, card: CardId) -> Task<Message> {
+        if self.chat_close_dialog_visible() || self.another_close_under_way(card) {
+            self.reset_shared_removal_for_new_close(card);
+            self.queue_card_close(card, false);
+            return Task::none();
+        }
+        self.begin_card_close(card)
+    }
+
     pub(super) fn reset_shared_removal_for_new_close(&mut self, card: CardId) {
         if !self.pane_close_owned(card) {
             self.shared_views.removals.remove(&card);
@@ -1373,13 +1385,15 @@ impl Cagents {
         let reservation = match self.workspace.pending_close() {
             Some(handoff) if handoff.unmounting == card => Ok(handoff),
             // An application page such as Settings is a visit: closing it
-            // takes the user back to the pane they came to it from.
+            // takes the user back to the pane they came to it from. A window
+            // a page opened gives way to that page.
             _ => {
                 let back = self
                     .card_state(card)
                     .is_some_and(|state| state.kind.is_utility())
                     .then(|| self.workspace.arrived_from(card))
-                    .flatten();
+                    .flatten()
+                    .or_else(|| self.page_opener(card));
                 self.workspace.request_close_returning_to(card, back)
             }
         };
@@ -1495,9 +1509,7 @@ impl Cagents {
             (!replacing || kept)
                 && !self.terminal_close_state.proven_gone_cards.remove(&id)
                 && !self.reopen_superseded(id)
-                && !matches!(&card.kind, CardKind::Chat(session)
-                    if session.launch.session_id.is_some()
-                        && self.existing_conversation_card(session, Some(id)).is_some())
+                && self.conversation_open_elsewhere(card).is_none()
         }) {
             // A pane closed again holding the same conversation, as one a
             // shared view put back is, is listed once, where it closed last.

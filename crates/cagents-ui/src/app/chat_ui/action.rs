@@ -438,10 +438,6 @@ pub enum Action {
     DismissRestoredWaiting(Target),
     /// Puts away the composer's note of something that didn't happen.
     DismissComposerNote(Target),
-    /// Shows or hides the capacity details on the account-routing notice.
-    ToggleRoutingNotice(Target),
-    /// Puts away the notice saying why a new chat started on another account.
-    DismissRoutingNotice(Target),
     /// The provider took a side question, by its identifier, or refused it.
     SideQuestionSent(Target, String, Result<(), String>),
     SideQuestionExpired(Target, String),
@@ -595,6 +591,9 @@ pub enum Action {
     /// An edit to what should change about a pending plan, in its request's
     /// field.
     PlanFeedback(Target, String, String, text_editor::Action),
+    /// Opens the box for the note a refusal of this request can carry, or
+    /// puts it away with what was written.
+    DenialNote(Target, String, bool),
     Choice(Target, String, String, String),
     Answer(Box<AnswerSubmission>),
     /// Turns answering its prompts off, or back on, for the conversation
@@ -963,8 +962,6 @@ impl Action {
             Self::SendQueuedNow(..) => "SendQueuedNow",
             Self::DismissRestoredWaiting(..) => "DismissRestoredWaiting",
             Self::DismissComposerNote(..) => "DismissComposerNote",
-            Self::ToggleRoutingNotice(..) => "ToggleRoutingNotice",
-            Self::DismissRoutingNotice(..) => "DismissRoutingNotice",
             Self::SideQuestionSent(..) => "SideQuestionSent",
             Self::SideQuestionExpired(..) => "SideQuestionExpired",
             Self::DismissSideQuestion(..) => "DismissSideQuestion",
@@ -1029,6 +1026,7 @@ impl Action {
             Self::PermissionSetting(..) => "PermissionSetting",
             Self::Field(..) => "Field",
             Self::PlanFeedback(..) => "PlanFeedback",
+            Self::DenialNote(..) => "DenialNote",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",
             Self::PromptAnswering(..) => "PromptAnswering",
@@ -1252,6 +1250,7 @@ impl Action {
             | Self::PermissionSetting(target, _)
             | Self::Field(target, _, _, _)
             | Self::PlanFeedback(target, _, _, _)
+            | Self::DenialNote(target, _, _)
             | Self::Choice(target, _, _, _)
             | Self::PromptAnswering(target, _)
             | Self::Complete(target, _, _)

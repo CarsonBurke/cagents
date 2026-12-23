@@ -40,7 +40,8 @@ sealed interface ServerLine {
     /**
      * An answer: [page] for a detail read, and for starting work what
      * `work.options` offers ([start]), the worktree, channel and agent
-     * made, and the agent's [session] once the computer has one.
+     * made, and the agent's [session] once the computer has one, or the
+     * [history] of a terminal.
      */
     data class Ok(
         val id: Long,
@@ -50,6 +51,7 @@ sealed interface ServerLine {
         val channel: String? = null,
         val agent: String? = null,
         val session: String? = null,
+        val history: TerminalHistory? = null,
     ) : ServerLine
 
     /** [id] is null for an error that answers no request. */
@@ -93,6 +95,7 @@ fun decodeServerLine(line: String): ServerLine {
             channel = obj.string("channel"),
             agent = obj.string("agent"),
             session = obj.string("session"),
+            history = obj["history"]?.let { WireJson.decodeFromJsonElement<TerminalHistory>(it) },
         )
         "error" -> ServerLine.Error(
             id = obj.long("id"),
@@ -250,6 +253,15 @@ sealed class Call(val op: String) {
     data class UnwatchConversation(override val session: String) : OnSession("conversation.unwatch")
     data class WatchTerminal(override val session: String) : OnSession("terminal.watch")
     data class UnwatchTerminal(override val session: String) : OnSession("terminal.unwatch")
+
+    /** Reads the newest rows of the terminal the phone watches, its screen's included, or those [above] a page read before, as [TerminalHistory.above] names it. */
+    data class ReadTerminalHistory(override val session: String, val above: String? = null) : OnSession("terminal.history") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            above?.let { put("above", it) }
+        }
+    }
+
     data class RefreshReadCheckpoint(override val session: String) : OnSession("conversation.read_checkpoint")
     data class ReadConversation(override val session: String, val checkpoint: String) : OnSession("conversation.read") {
         override fun params(): JsonObject = buildJsonObject {
@@ -448,6 +460,8 @@ sealed class Call(val op: String) {
         val model: String? = null,
         /** The reasoning effort shown with [model]; absent is the provider's own default. */
         val reasoning: String? = null,
+        /** The account shown, by its ID; absent lets the computer pick it. */
+        val account: String? = null,
     ) : Call("session.start") {
         override fun params() = buildJsonObject {
             put("channel", channel)
@@ -456,6 +470,7 @@ sealed class Call(val op: String) {
             permissionMode?.let { put("permission_mode", it) }
             model?.let { put("model", it) }
             reasoning?.let { put("reasoning", it) }
+            account?.let { put("account", it) }
             put("prompt", prompt)
             put("idempotency_key", idempotencyKey)
         }

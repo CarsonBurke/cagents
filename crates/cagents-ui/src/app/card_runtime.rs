@@ -114,7 +114,13 @@ pub(super) struct BrowserRuntime {
     pub(super) ime: Option<InputMethodState>,
     pub(super) lifecycle: BrowserLifecycle,
     pub(super) address: BrowserAddress,
-    pub(super) address_focused: bool,
+    /// Which of the pane's own controls has the keyboard, or `None` while its
+    /// page may take the typing. What moves the keyboard says so here at
+    /// once, and [`browser_view::reports_typing`] corrects it with what the
+    /// toolbar finds focused.
+    ///
+    /// [`browser_view::reports_typing`]: super::browser_view::reports_typing
+    pub(super) typing: Option<ChromeControl>,
     pub(super) address_error: bool,
     /// The pointer's shape over the page, from engines that report it.
     pub(super) cursor: Option<cosmic::iced::mouse::Interaction>,
@@ -122,12 +128,32 @@ pub(super) struct BrowserRuntime {
     /// A page the browser loaded and couldn't show, such as a PDF, which the
     /// pane shows in its place.
     pub(super) document: Option<Box<browser_document::BrowserDocument>>,
+    /// The find bar, while it is open over the page.
+    pub(super) find: Option<super::browser_view::Find>,
+    /// The dialog the page waits on.
+    pub(super) dialog: Option<super::browser_dialog::Asked>,
+    /// How large the page shows, in percent of its own size.
+    pub(super) zoom: u32,
     /// The agent profile the page runs in, or `None` for the person's.
     pub(super) profile: Option<crate::browser::Profile>,
     /// Its agent controls it, as the engine was last told.
     pub(super) driven: bool,
     /// An agent's DevTools connection is on the page now.
     pub(super) agent_connected: bool,
+    /// The pane whose page opened this one's as a window.
+    pub(super) opener: Option<CardId>,
+}
+
+/// A control of a browser pane's toolbar or find bar.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChromeControl {
+    /// The address field.
+    Address,
+    /// The find bar's field.
+    Find,
+    /// Any other, such as a button reached with Tab.
+    Other,
 }
 
 pub(super) enum CardRuntime {
@@ -390,11 +416,12 @@ pub(super) fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool
         .unwrap_or(width < 640.0 && pane.review.selected().is_some())
 }
 
-/// What a pull request pane with no file selected says in place of the
-/// diff, and the page it offers. With `explain`, a pane that can't list pull
-/// requests says why here, since the side panel that says so is folded away.
-/// Without a stated reason (a restored pane whose source is still being
-/// found) it keeps the ordinary prompt.
+/// What a pull request pane with no file selected, and nothing still
+/// opening, says in place of the diff, and the page it offers. With
+/// `explain`, a pane that can't list pull requests says why here, since the
+/// side panel that says so is folded away. Without a stated reason (a
+/// restored pane whose source is still being found) it keeps the ordinary
+/// prompt.
 pub(super) fn review_placeholder(
     review: &pull_request_review::State,
     explain: bool,

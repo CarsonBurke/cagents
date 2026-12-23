@@ -416,6 +416,9 @@ mod tests {
                             derived: Column::Active,
                             pinned: false,
                             head_comparison: None,
+                            subject: None,
+                            summary: None,
+                            size: None,
                         }))),
                     );
                 }

@@ -605,6 +605,13 @@ impl Cagents {
             Message::DeviceGitHubRead { project_id, result } => {
                 self.device_github_read(project_id, result)
             }
+            Message::RepositoryIdentified {
+                project_id,
+                repository,
+            } => {
+                self.repository_load.identify(project_id, repository);
+                Task::none()
+            }
             Message::RepositoryLoaded {
                 open_cards,
                 project_id,
@@ -988,6 +995,7 @@ impl Cagents {
             }
             Message::PaneWidgetFocused(id) => {
                 self.set_terminal_review_owner(None);
+                self.type_in_page(id);
                 self.focus_workspace_card(id)
             }
             Message::HoverKeyboardHeldOutside(card) => {
@@ -2050,6 +2058,14 @@ impl Cagents {
                 ])
             }
             Message::OpenBrowserFromPage(url) => self.add_browser(url),
+            #[cfg(target_os = "linux")]
+            Message::OpenPageWindow {
+                opener,
+                url,
+                window,
+            } => self.add_browser_pane(url, Some((opener, window))),
+            #[cfg(target_os = "linux")]
+            Message::PageClosed(card) => self.page_closed(card),
             Message::OpenBrowserInSystem(card) => self.open_browser_in_system(card),
             Message::BrowserSystemOpened {
                 card,
@@ -2175,12 +2191,16 @@ impl Cagents {
             #[cfg(target_os = "linux")]
             Message::FocusBrowserAddress(card) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
-                    browser.address_focused = true;
+                    browser.typing = Some(ChromeControl::Address);
                 }
                 iced::widget::operation::focus(card_control_id(card, "browser.address")).chain(
                     iced::widget::operation::select_all(card_control_id(card, "browser.address")),
                 )
             }
+            #[cfg(target_os = "linux")]
+            Message::BrowserView(card, action) => self.update_browser_view(card, action),
+            #[cfg(target_os = "linux")]
+            Message::BrowserDialog(card, action) => self.update_browser_dialog(card, action),
             Message::RetryCard(card) => self.retry_card(card),
             Message::RelaunchFromEndedScreen(card) => self.relaunch_from_ended_screen(card),
             #[cfg(target_os = "linux")]
@@ -2192,9 +2212,9 @@ impl Cagents {
                 Task::none()
             }
             #[cfg(target_os = "linux")]
-            Message::BrowserAddressFocus { card, focused } => {
+            Message::BrowserTyping { card, control } => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
-                    browser.address_focused = focused;
+                    browser.typing = control;
                 }
                 Task::none()
             }
@@ -2242,7 +2262,7 @@ impl Cagents {
                         // opened, as in other browsers, so Space or Page
                         // Down scrolls it rather than editing the address.
                         if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
-                            browser.address_focused = false;
+                            browser.typing = None;
                         }
                         Task::batch([
                             navigate,
@@ -3153,7 +3173,11 @@ impl Cagents {
             } => {
                 let read = key.clone();
                 let answered = result.is_ok();
-                let loaded = handled!(self.source_control_loaded(key, request, result));
+                let loaded = self.source_control_loaded(key, request, result);
+                if loaded.is_break() {
+                    self.drop_unread_review(&read);
+                }
+                let loaded = handled!(loaded);
                 let found = if answered {
                     self.find_lost_discards(&read)
                 } else {
@@ -3168,7 +3192,11 @@ impl Cagents {
             } => {
                 let read = key.clone();
                 let answered = result.is_ok();
-                let loaded = handled!(self.secondary_source_control_loaded(key, request, result));
+                let loaded = self.secondary_source_control_loaded(key, request, result);
+                if loaded.is_break() {
+                    self.drop_unread_review(&read);
+                }
+                let loaded = handled!(loaded);
                 let found = if answered {
                     self.find_lost_discards(&read)
                 } else {

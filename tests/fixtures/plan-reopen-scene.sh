@@ -36,6 +36,7 @@ require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.cla
 scene=${1:?usage: plan-reopen-scene.sh prepare|shots}
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
+. "$here/lib/palette.sh"
 : "${CAGENTS_EVIDENCE_TASK:?name a native-evidence task}"
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 config=$fixture/home/.claude
@@ -59,27 +60,9 @@ shot() {
     evidence shot "reopen-$1" >/dev/null && log "shot $1" || log "shot failed: $1"
 }
 
-# Open the channel titled $1 from the command palette. A session that has
-# only just started can miss the first shortcut, and text recognition reads
-# the palette's placeholder or an entry, depending on the theme.
+# Open the channel titled $1.
 open_channel() {
-    local opened=false words
-    for _ in 1 2 3 4 5; do
-        evidence drive key ctrl+shift+p >/dev/null
-        for words in 'Search commands' 'Open settings'; do
-            if evidence drive wait "$words" --timeout 3 >/dev/null 2>&1; then
-                opened=true
-                break
-            fi
-        done
-        [ "$opened" = true ] && break
-        # Close a palette that opened too late to be seen before trying again.
-        evidence drive key Escape >/dev/null
-        sleep 2
-    done
-    [ "$opened" = true ] || { log 'the command palette did not open'; return 1; }
-    evidence drive type "# $1" >/dev/null
-    evidence drive key Return >/dev/null
+    palette "# $1"
     sleep 3
 }
 

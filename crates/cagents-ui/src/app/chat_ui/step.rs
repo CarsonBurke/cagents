@@ -13,6 +13,7 @@
 use super::coordination::Coordinated;
 use super::*;
 use crate::chat::{ChangeKind, ToolStatus};
+use crate::interaction::Watch;
 
 /// The surface's spacing rhythm.
 ///
@@ -105,6 +106,16 @@ pub(super) fn group_line_id(target: Target, key: &str) -> widget::Id {
 /// rows that counts the rows it leaves out; see [`earlier_rows`].
 pub(super) fn earlier_line_id(target: Target, key: &str) -> widget::Id {
     card_control_id(target.card, &format!("chat-group-earlier-{key}"))
+}
+
+/// The keyboard's stop on the line that opens `row`, by which it keeps focus
+/// when its item is replaced, as a step's is once it finishes, or the row
+/// joins a group. A row that shares its ID with another has none.
+pub(super) fn row_line_id(target: Target, row: &RowTarget) -> Option<widget::Id> {
+    row.unique.then(|| {
+        let child = row.child.as_deref().unwrap_or_default();
+        card_control_id(target.card, &format!("chat-row-{child}-{}", row.id))
+    })
 }
 
 /// `content` set on the timeline's left edge; see [`TIMELINE_EDGE`].
@@ -284,6 +295,27 @@ pub(super) fn code_frame<'a>(
 /// How wide a code frame's header keeps clear for a control beside its
 /// Copy, such as Copy as sent.
 const ALSO_WIDTH: f32 = 112.0;
+
+/// Whether a command was turned away before it ran, so that its output is what
+/// the provider said of it rather than anything the command printed. One that
+/// failed by running usually left an exit status, but some agents report a
+/// failure without one, so output set in columns is taken to be printed.
+fn never_ran(content: &ItemContent) -> bool {
+    match content {
+        ItemContent::Command {
+            status: ToolStatus::Denied,
+            exit_code: None,
+            ..
+        } => true,
+        ItemContent::Command {
+            status: ToolStatus::Failed,
+            exit_code: None,
+            output,
+            ..
+        } => !output.contains('\t') && !output.contains("  "),
+        _ => false,
+    }
+}
 
 /// [`code_frame`] with `also` shown beside its Copy while it is hovered,
 /// and kept shown while it says what it did.
@@ -468,37 +500,19 @@ impl Runtime {
             _ => None,
         }
         .filter(|(raw, ..)| *block.text != ***raw);
-        // What a call was given wraps, and so does a result read as lines;
-        // what a call printed and a patch keep their columns and scroll
-        // sideways.
+        // What a call was given wraps, and so does a result read as lines and
+        // what is said of a command that never ran; what a call printed and a
+        // patch keep their columns and scroll sideways.
         let asks = matches!(&item.content, ItemContent::Tool { name, .. }
             if super::tool_title::asks_the_reader(name));
-        let view = if matches!(part, CopyPart::Input) || raw.is_some() || asks {
-            tool_text::ToolText::view_wrapped_with_reader
-        } else {
-            tool_text::ToolText::view_logical_with_reader
-        };
-        let raw = raw.map(|(_, part, description)| {
-            let state = self.row_copy_state(item, Some(&part));
-            let row = self.row_target(item);
-            (
-                crate::ui_controls::owned(
-                    (row.clone(), part.clone()),
-                    crate::ui_controls::button::quiet("Copy JSON")
-                        .instead(
-                            "Copied",
-                            matches!(state, super::text_copy::CopyState::Copied),
-                        )
-                        .instead(
-                            "Copy again",
-                            matches!(state, super::text_copy::CopyState::Refused(_)),
-                        )
-                        .description(description)
-                        .on_press(action(Action::Copy(target, row, part))),
-                ),
-                state.is_telling(),
-            )
-        });
+        let view =
+            if matches!(part, CopyPart::Input) || raw.is_some() || asks || never_ran(&item.content)
+            {
+                tool_text::ToolText::view_wrapped_with_reader
+            } else {
+                tool_text::ToolText::view_logical_with_reader
+            };
+        let raw = raw.map(|(_, part, description)| self.copy_json(item, part, description));
         code_frame_with(
             view(
                 block,
@@ -514,6 +528,35 @@ impl Runtime {
             Some(copy),
             self.row_copy_state(item, Some(&part)),
             raw,
+        )
+    }
+
+    /// The control that copies a call's input or result as the provider sent
+    /// it, and whether it is telling how the copy went.
+    fn copy_json(
+        &self,
+        item: &chat::Item,
+        part: CopyPart,
+        description: &'static str,
+    ) -> (Element<'static, Message>, bool) {
+        let state = self.row_copy_state(item, Some(&part));
+        let row = self.row_target(item);
+        (
+            crate::ui_controls::owned(
+                (row.clone(), part.clone()),
+                crate::ui_controls::button::quiet("Copy JSON")
+                    .instead(
+                        "Copied",
+                        matches!(state, super::text_copy::CopyState::Copied),
+                    )
+                    .instead(
+                        "Copy again",
+                        matches!(state, super::text_copy::CopyState::Refused(_)),
+                    )
+                    .description(description)
+                    .on_press(action(Action::Copy(self.target, row, part))),
+            ),
+            state.is_telling(),
         )
     }
 
@@ -1014,10 +1057,50 @@ impl Runtime {
         // losing focus with it and starting again from the window's top. A
         // pointer press hands nothing on. The wrapper stays whatever the
         // strip shows, so the header keeps its tree path.
+        let watch = match body {
+            StripBody::Preview { .. } => Watch::Leaving,
+            // The line gives way to its step's row; see [`Self::flat_view`].
+            StripBody::Closed if self.strip_stands_for_step(turn) => Watch::Leaving,
+            // A step at work is rebuilt as it finishes.
+            StripBody::Open if turn.live => Watch::Rebuilt,
+            StripBody::Closed | StripBody::Open => Watch::Off,
+        };
         crate::interaction::region_focus_fallback(
             strip,
-            matches!(body, StripBody::Preview { .. }),
+            watch,
             earlier_line.unwrap_or_else(|| group_line_id(target, key)),
+        )
+    }
+
+    /// The rows of a group drawn flat on the timeline, without a strip; see
+    /// [`Self::flat_steps`]. `line` is the row of its work step.
+    ///
+    /// While the agent is at work on it, a second step can put the strip in
+    /// their place, and so can thinking after the only one. The strip and
+    /// this are the same wrapper in the same place, so a reader whose
+    /// keyboard was on the step stays on it in the strip, or on the strip's
+    /// line while that stands for the step, and is back on the step when it
+    /// no longer does.
+    pub(super) fn flat_view(
+        &self,
+        turn: &turn::Turn,
+        rows: Vec<Element<'static, Message>>,
+        line: Option<widget::Id>,
+    ) -> Element<'static, Message> {
+        // A column even for one row, which so keeps its place in the widget
+        // tree as others join it.
+        let body = widget::column::with_children(rows)
+            .spacing(GAP_XS)
+            .width(Length::Fill);
+        let watch = if turn.live {
+            Watch::Leaving
+        } else {
+            Watch::Off
+        };
+        crate::interaction::region_focus_fallback(
+            body,
+            watch,
+            line.unwrap_or_else(|| group_line_id(self.target, &turn.key)),
         )
     }
 
@@ -1721,15 +1804,27 @@ impl Runtime {
                     ));
                     rows.extend(self.excerpt_note(item, CopyPart::Input));
                 }
-                if entered
-                    || plan.is_some()
-                    || cached
-                        .coordination
-                        .as_deref()
-                        .is_some_and(Coordinated::output_is_agent_states)
-                {
-                    // The agents' own rows say how each one is; the provider's
-                    // map of their states is not for a reader.
+                let agent_states = cached
+                    .coordination
+                    .as_deref()
+                    .is_some_and(Coordinated::output_is_agent_states);
+                if entered || plan.is_some() {
+                    // What the plan's own card says stands for the result.
+                } else if agent_states {
+                    // The agents' own rows say how each one is, so the
+                    // provider's map of their states isn't drawn. It can hold
+                    // a last message no row has, for an agent whose
+                    // transcript never arrived, so it stays a click away.
+                    if !output.is_empty() {
+                        rows.push(
+                            self.copy_json(
+                                item,
+                                CopyPart::Received,
+                                "Copy the agents' states exactly as the provider sent them",
+                            )
+                            .0,
+                        );
+                    }
                 } else if output.is_empty() {
                     rows.push(design::caption("No output.").into());
                 } else {
@@ -1918,6 +2013,79 @@ mod tests {
                     _ => panic!("the focused header must emit its own disclosure action"),
                 }
             }
+        }
+    }
+
+    fn command(status: ToolStatus, exit_code: Option<i32>) -> ItemContent {
+        ItemContent::Command {
+            label: String::new(),
+            command: "sleep 30".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status,
+            exit_code,
+            duration_ms: None,
+            output: "Blocked: standalone sleep 30.".into(),
+        }
+    }
+
+    /// What is said of a command that was turned away is a sentence and wraps;
+    /// what one that ran printed keeps its columns.
+    #[test]
+    fn only_a_command_that_never_ran_reads_as_a_sentence() {
+        assert!(never_ran(&command(ToolStatus::Failed, None)));
+        assert!(never_ran(&command(ToolStatus::Denied, None)));
+        assert!(!never_ran(&command(ToolStatus::Failed, Some(1))));
+        assert!(!never_ran(&command(ToolStatus::Succeeded, None)));
+        assert!(!never_ran(&command(ToolStatus::Running, None)));
+        // An agent that reports no exit status may have run it.
+        for printed in ["PID   COMMAND\n1     init", "a.rs\t12"] {
+            let mut printing = command(ToolStatus::Failed, None);
+            if let ItemContent::Command { output, .. } = &mut printing {
+                *output = printed.into();
+            }
+            assert!(!never_ran(&printing), "{printed:?}");
+        }
+    }
+
+    /// The agents' states a call came back with are not drawn, but an agent
+    /// whose transcript never arrived has its last message only there, so
+    /// they stay a click away.
+    #[test]
+    fn the_agents_states_behind_a_call_can_be_copied() {
+        let states = r#"{"thread-a":{"status":{"type":"completed"},"message":"Docs checked"}}"#;
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        for (output, offered) in [(states, true), ("", false)] {
+            let item = chat::Item {
+                id: "wait".into(),
+                role: chat::Role::Assistant,
+                content: ItemContent::Tool {
+                    name: "wait".into(),
+                    input: String::new(),
+                    output: output.into(),
+                    status: ToolStatus::Succeeded,
+                },
+                started_at: None,
+                at: None,
+            };
+            let (mut runtime, _handle) =
+                super::super::view::prepared_runtime_for_test(std::slice::from_ref(&item));
+            let readings = chat::coordination::recognize(&item, crate::agent::Provider::Codex);
+            runtime.cache.edit().get_mut(&item.id).unwrap().coordination =
+                Some(Coordinated::of(readings).into());
+            let rows = runtime.raw_detail(&item, &runtime.cache[&item.id], settings);
+            let mut detail: Element<'_, Message> = widget::column::with_children(rows).into();
+            let said =
+                super::super::test_support::texts(&mut detail, iced::Size::new(600.0, 400.0));
+            assert_eq!(
+                said.iter().any(|text| text == "Copy JSON"),
+                offered,
+                "{said:?}"
+            );
+            assert!(
+                !said.iter().any(|text| text.contains("thread-a")),
+                "{said:?}"
+            );
         }
     }
 }

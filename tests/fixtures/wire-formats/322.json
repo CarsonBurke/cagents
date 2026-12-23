@@ -4827,18 +4827,6 @@
         ]
       ]
     },
-    "cagents::automations::prompts::Left": {
-      "Struct": [
-        [
-          "session",
-          "Bytes"
-        ],
-        [
-          "request_id",
-          "Str"
-        ]
-      ]
-    },
     "cagents::automations::prompts::Outcome": {
       "Enum": [
         [
@@ -4875,6 +4863,18 @@
         ]
       ]
     },
+    "cagents::automations::prompts::PromptRef": {
+      "Struct": [
+        [
+          "session",
+          "Bytes"
+        ],
+        [
+          "request_id",
+          "Str"
+        ]
+      ]
+    },
     "cagents::automations::prompts::Status": {
       "Struct": [
         [
@@ -4889,7 +4889,7 @@
           "left",
           {
             "Seq": {
-              "Container": "cagents::automations::prompts::Left"
+              "Container": "cagents::automations::prompts::PromptRef"
             }
           }
         ]
@@ -6917,6 +6917,10 @@
                     "Container": "cagents::chat::ImageReference"
                   }
                 }
+              ],
+              [
+                "steered",
+                "Bool"
               ]
             ]
           }
@@ -18893,6 +18897,26 @@
               "Container": "cagents::work::HeadComparison"
             }
           }
+        ],
+        [
+          "subject",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "summary",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "size",
+          {
+            "Option": {
+              "Container": "cagents::work::Size"
+            }
+          }
         ]
       ]
     },
@@ -19056,6 +19080,26 @@
             "Option": {
               "Container": "cagents::work::Read"
             }
+          }
+        ],
+        [
+          "size",
+          {
+            "Option": {
+              "Container": "cagents::work::Size"
+            }
+          }
+        ],
+        [
+          "created_at",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "mergeable",
+          {
+            "Option": "Bool"
           }
         ]
       ]
@@ -19503,6 +19547,22 @@
           {
             "Container": "cagents::agent::ActivityState"
           }
+        ]
+      ]
+    },
+    "cagents::work::Size": {
+      "Struct": [
+        [
+          "additions",
+          "U64"
+        ],
+        [
+          "deletions",
+          "U64"
+        ],
+        [
+          "files",
+          "U64"
         ]
       ]
     },

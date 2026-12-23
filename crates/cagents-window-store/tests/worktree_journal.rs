@@ -86,10 +86,13 @@ fn configured_slash_remotes_support_publish_upstream_and_ref_lookup() {
     let range = service
         .fetch_pull_request_range(
             &fixture.work(),
-            "te/am",
-            1,
-            &ValidatedBranchName::parse("main").unwrap(),
-            &second,
+            &cagents::repository::PullRequestFetch {
+                remote: "te/am".into(),
+                number: 1,
+                base_branch: ValidatedBranchName::parse("main").unwrap(),
+                base: Some(initial),
+                head: second.clone(),
+            },
             &cancellation,
         )
         .unwrap();
