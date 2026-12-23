@@ -872,6 +872,8 @@ pub struct State {
     /// Marks GitHub answered for since the running read started, which may
     /// not have them yet. They hold until a read started later.
     viewed_after_load: BTreeMap<RepoPath, (bool, ViewedSync)>,
+    /// Files whose viewed mark GitHub took back because they changed since.
+    updated: BTreeSet<RepoPath>,
     load: LoadState,
     /// True while a refresh runs behind an already listed set of files.
     refreshing: bool,
@@ -1137,6 +1139,7 @@ impl State {
             viewed: viewed::Sending::default(),
             left_viewed: Vec::new(),
             viewed_after_load: BTreeMap::new(),
+            updated: BTreeSet::new(),
             load: LoadState::Idle,
             refreshing: false,
             context: None,
@@ -2545,6 +2548,7 @@ impl State {
         self.force_conversation = true;
         self.range = None;
         self.files.clear();
+        self.updated.clear();
         self.pages = file_pages::Pages::default();
         self.file_scroll_id = widget::Id::unique();
         self.reveal_row = None;
@@ -2787,6 +2791,7 @@ impl State {
         });
         if authority_changed {
             self.keep_viewed_of(&loaded.context);
+            self.updated.clear();
             self.pages = file_pages::Pages {
                 cursor: loaded.next_file_cursor.clone(),
                 offset: self.pages.offset,
@@ -2806,6 +2811,7 @@ impl State {
             self.pages.error = None;
         }
         self.files = join_files(&loaded.entries, &loaded.files);
+        self.read_updated(&loaded.files.files);
         if loaded.next_file_cursor.is_some() {
             let known: BTreeSet<&str> = loaded
                 .files
@@ -3483,6 +3489,9 @@ impl State {
         // Keep the scrollable in a stable child slot when pagination finishes
         // or fails. Moving it within the column discards its scroll state.
         let mut status = Vec::new();
+        if let Some(updated) = self.updated_notice() {
+            status.push(design::caption(updated).into());
+        }
         if unknown > 0 {
             status.push(design::caption(format!("{unknown} viewed states not loaded")).into());
         }
@@ -3647,12 +3656,23 @@ impl State {
     ) -> Element<'a, Action> {
         let selected = self.selected.as_ref() == Some(&row.path);
         let counts = line_change_counts(file.entry.added_lines, file.entry.removed_lines);
-        let mut trailing: Vec<Element<'a, Action>> = Vec::with_capacity(5);
+        let mut trailing: Vec<Element<'a, Action>> = Vec::with_capacity(6);
         if draft {
             trailing.push(
                 widget::tooltip(
                     design::caption("Draft"),
                     design::caption("Your comment here isn't sent yet"),
+                    widget::tooltip::Position::Top,
+                )
+                .into(),
+            );
+        }
+        let updated = self.updated_since_viewed(file);
+        if updated {
+            trailing.push(
+                widget::tooltip(
+                    design::caption("Updated"),
+                    design::caption("Changed since you viewed it"),
                     widget::tooltip::Position::Top,
                 )
                 .into(),
@@ -3732,7 +3752,11 @@ impl State {
         .height(Length::Fill);
         button::custom(content)
             .class(sidebar_button_style(selected))
-            .name(format!("Review {}", row.path.display()))
+            .name(if updated {
+                format!("Review {}, changed since you viewed it", row.path.display())
+            } else {
+                format!("Review {}", row.path.display())
+            })
             .selected(selected)
             .padding([0.0, space::XS])
             .height(Length::Fixed(design::DENSE_ROW_HEIGHT))

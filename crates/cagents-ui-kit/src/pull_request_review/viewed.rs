@@ -330,7 +330,10 @@ impl State {
             } else {
                 shortfall.record(&outcome);
                 match outcome {
-                    ViewedOutcome::Applied => (sent, ViewedSync::Settled),
+                    ViewedOutcome::Applied => {
+                        self.updated.remove(&path);
+                        (sent, ViewedSync::Settled)
+                    }
                     // The message may be a local refusal sent before GitHub
                     // was asked, so the notice names no actor.
                     ViewedOutcome::NotApplied(message) => {
@@ -367,6 +370,41 @@ impl State {
             self.notice = Some(shortfall.summary(total));
         }
         self.cache_dirty = true;
+    }
+
+    /// Notes which of `files`, as GitHub just gave them, changed after they
+    /// were marked viewed.
+    pub(super) fn read_updated(&mut self, files: &[crate::github::PullRequestFile]) {
+        for file in files {
+            let Ok(path) = RepoPath::parse(&file.path) else {
+                continue;
+            };
+            if file.viewer_viewed_state == FileViewedState::Dismissed {
+                self.updated.insert(path);
+            } else {
+                self.updated.remove(&path);
+            }
+        }
+    }
+
+    /// Whether `file` changed after it was marked viewed and hasn't been
+    /// marked again.
+    pub(super) fn updated_since_viewed(&self, file: &ReviewFile) -> bool {
+        !file.viewed && self.updated.contains(&file.entry.path)
+    }
+
+    /// How many files have to be looked at again, if any do.
+    pub(super) fn updated_notice(&self) -> Option<String> {
+        let updated = self
+            .files
+            .iter()
+            .filter(|file| self.updated_since_viewed(file))
+            .count();
+        match updated {
+            0 => None,
+            1 => Some("1 file changed since you viewed it".to_owned()),
+            _ => Some(format!("{updated} files changed since you viewed them")),
+        }
     }
 
     /// Lets the marks still on their way finish without the review.
