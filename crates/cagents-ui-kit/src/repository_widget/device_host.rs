@@ -24,9 +24,8 @@ use crate::{
     },
     fs_safety::FileRevision,
     repository::{
-        CancellationToken, DiffBasis, DiffContent, FileInventoryDigest, HeadState, HistoryRequest,
-        HistoryRevision, RepositoryReply, RepositoryRequest, SnapshotOptions, SnapshotRead,
-        ValidatedRefName,
+        DiffBasis, DiffContent, FileInventoryDigest, HeadState, HistoryRequest, HistoryRevision,
+        RepositoryReply, RepositoryRequest, SnapshotOptions, SnapshotRead, ValidatedRefName,
         editor_file::{
             FileReadReply, FileReadRequest, FileWriteOutcome, FileWriteRequest, SaveExpectation,
         },
