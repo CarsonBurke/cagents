@@ -901,6 +901,15 @@ impl Cagents {
     }
 
     pub(super) fn add_terminal_recipe(&mut self, launch: LaunchRecipe) -> Task<Message> {
+        self.add_terminal_recipe_as(launch, Self::new_terminal_id)
+    }
+
+    /// Opens a new terminal under the ID that `id` gives once it can open.
+    pub(super) fn add_terminal_recipe_as(
+        &mut self,
+        launch: LaunchRecipe,
+        id: impl FnOnce(&mut Self) -> TerminalId,
+    ) -> Task<Message> {
         if self.refuse_workspace_write()
             || self.refuse_launch_in_history_workspace()
             || self.refuse_in_deleting_worktree(&launch.working_directory)
@@ -908,7 +917,7 @@ impl Cagents {
             return Task::none();
         }
         let scope = self.new_pane_view(&launch.working_directory);
-        let id = self.new_terminal_id();
+        let id = id(self);
         Task::batch([
             scope,
             self.insert_terminal_card(terminal_session_with_id(launch, id), None),

@@ -8,6 +8,7 @@ use crate::digest::sha256_hex;
 use crate::{
     fs_safety,
     git_lock::{self, GitFileLock},
+    model::LaunchRecipe,
     process::{CancellationToken, ProcessExecutor, SystemProcessExecutor},
 };
 use serde::{Deserialize, Serialize};
@@ -390,6 +391,17 @@ pub struct SetupPlan {
 impl SetupPlan {
     pub fn requires_trust(&self) -> bool {
         !self.commands.is_empty()
+    }
+
+    /// The commands as one shell command that stops at the first failure.
+    fn command(&self) -> Option<String> {
+        self.requires_trust().then(|| {
+            self.commands
+                .iter()
+                .map(|command| format!("/bin/sh -c '{}'", command.replace('\'', "'\\''")))
+                .collect::<Vec<_>>()
+                .join(" && ")
+        })
     }
 }
 
@@ -877,14 +889,54 @@ fn prepare_with_checkpoints(
     if !is_trusted(primary, plan, cancel)? {
         return Err(SetupError::TrustRequired);
     }
-    result.command = (!plan.commands.is_empty()).then(|| {
-        plan.commands
-            .iter()
-            .map(|command| format!("/bin/sh -c '{}'", command.replace('\'', "'\\''")))
-            .collect::<Vec<_>>()
-            .join(" && ")
-    });
+    result.command = plan.command();
     Ok(result)
+}
+
+/// The terminal that runs `command`, from [`SetupPreparation::command`], in
+/// `worktree`. Its mark, `CAGENTS_WORKTREE_SETUP=1`, keeps an upgrade or
+/// recovery from ever running it again.
+pub fn launch_recipe(worktree: PathBuf, command: String) -> LaunchRecipe {
+    LaunchRecipe {
+        program: "/bin/sh".to_owned(),
+        arguments: vec!["-c".to_owned(), command],
+        working_directory: worktree,
+        environment: [("CAGENTS_WORKTREE_SETUP".to_owned(), "1".to_owned())].into(),
+        unset_environment: [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_PREFIX",
+        ]
+        .map(str::to_owned)
+        .into(),
+    }
+}
+
+/// Reads the setup file and its trust again from the primary checkout, and
+/// succeeds only if `recipe` is exactly what they set up in its worktree now.
+pub fn confirm(recipe: &LaunchRecipe, cancel: &CancellationToken) -> Result<(), SetupError> {
+    let worktree = &recipe.working_directory;
+    let primary = primary_checkout(worktree, cancel)?;
+    let common = git_lock::common_dir(&primary, cancel).map_err(error)?;
+    // Also refuses the primary checkout, which is not a linked one.
+    let checkout = SetupCheckout::capture(worktree, &common)?;
+    let plan = load(&primary)?.ok_or(SetupError::ConfigChanged)?;
+    if !is_trusted(&primary, &plan, cancel)? {
+        return Err(SetupError::TrustRequired);
+    }
+    let expected = plan
+        .command()
+        .map(|command| launch_recipe(worktree.clone(), command));
+    if expected.as_ref() != Some(recipe) {
+        return Err(SetupError::ConfigChanged);
+    }
+    // The trust was read after the file: neither may have changed since.
+    current(&primary, &plan)?;
+    checkout.check()
 }
 
 /// Generated `.cagents/worktree.toml` starter configuration inferred from a

@@ -633,7 +633,7 @@ pub enum Message {
     },
     WorktreeSetupPrepared {
         worktree: PathBuf,
-        result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
+        result: Result<Box<worktree_dialog::PreparedWorktreeSetup>, String>,
     },
     WorktreeInputResolved {
         project_id: ProjectId,

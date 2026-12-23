@@ -43,6 +43,7 @@ mod retention;
 pub(super) mod services;
 pub(super) use retention::{Retirement, TerminalRetirements};
 mod setup_restore;
+mod setup_start;
 mod subscriptions;
 mod transcript;
 pub(in crate::host) mod watchers;

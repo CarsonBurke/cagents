@@ -621,6 +621,8 @@ pub(super) fn start_terminal_view_owned_reserved(
     } else {
         None
     };
+    let is_setup = crate::upgrade::is_worktree_setup_recipe(&session.launch) && adoption.is_none();
+    let first_setup = is_setup && setup_start::may_start(shared, client_id, &session, pending_pane);
     let mut original_reservation = None;
     let (holder_recovery, publication_source, pending_reservation) = {
         let mut registry = pending_writer
@@ -702,15 +704,12 @@ pub(super) fn start_terminal_view_owned_reserved(
                 ));
             }
         }
-        // A saved setup recipe is evidence, never automatic replay permission.
+        // A saved setup recipe is evidence, never automatic replay permission:
+        // only its first start goes on, to be confirmed right before it runs.
         // Existing actor attachment above and authenticated holder adoption
         // below keep their original ownership paths; neither spawns a recipe.
-        if crate::upgrade::is_worktree_setup_recipe(&session.launch) && adoption.is_none() {
-            return Err(ProtocolError::new(
-                ProtocolErrorCode::InvalidRequest,
-                "Worktree setup was interrupted; review and explicitly resume it instead of replaying its saved recipe",
-                false,
-            ));
+        if is_setup && !first_setup {
+            return Err(setup_start::interrupted());
         }
         if let Some((_, predecessor)) = retry
             && (state.is_live(&predecessor.id)
@@ -889,8 +888,16 @@ pub(super) fn start_terminal_view_owned_reserved(
                             Some(&pin.directory),
                         )?;
                     }
+                    if first_setup {
+                        setup_start::confirm(&session.launch)?;
+                    }
                     let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(owner) = owner {
+                    if first_setup {
+                        store
+                            .only_start_authority(source)
+                            .map_err(model_unavailable)?
+                            .ok_or_else(setup_start::interrupted)
+                    } else if let Some(owner) = owner {
                         store
                             .fresh_scoped_terminal_authority(source, owner)
                             .map_err(model_unavailable)?
@@ -916,7 +923,7 @@ pub(super) fn start_terminal_view_owned_reserved(
                     }
                 }
             }
-            Err(error) if owner.is_some() => {
+            Err(error) if owner.is_some() || first_setup => {
                 shared
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())

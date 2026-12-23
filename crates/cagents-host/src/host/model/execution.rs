@@ -2372,6 +2372,30 @@ impl Registry {
         authority
     }
 
+    /// Whether this daemon reserved `id` and nothing has started under it.
+    pub(crate) fn terminal_id_unused(&self, id: TerminalId) -> bool {
+        self.reserved_terminal_ids.contains(&id)
+    }
+
+    /// The authority for the only start `session` may ever have, or None if
+    /// its reservation is spent or another daemon's. It is spent before the
+    /// process starts, so a start that fails halfway isn't tried again.
+    pub(crate) fn only_start_authority(
+        &mut self,
+        session: crate::model::TerminalSession,
+    ) -> Result<Option<Authority>, String> {
+        let Some(index) = self
+            .reserved_terminal_ids
+            .iter()
+            .position(|id| *id == session.id)
+        else {
+            return Ok(None);
+        };
+        self.reserved_terminal_ids.remove(index);
+        self.fresh_agent_authority(&HostedSession::Terminal(session))
+            .map(Some)
+    }
+
     /// An agent may claim only an unused ID. Recheck inside the writer
     /// transaction because another connection may have reserved it since
     /// admission. Record the capability, ID fence and owner together.

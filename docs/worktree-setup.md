@@ -14,6 +14,12 @@ The new worktree dialog then shows a **Worktree setup** section with what it wil
 copy and run. Choose **Trust commands** once you have read them; they run in a
 terminal in the new worktree. **Skip setup** leaves both out for that worktree.
 
+The commands run there once. Right before they do, cagents reads the setup file
+and its trust in the primary checkout again. If either changed, or can't be
+read, the terminal says so and nothing runs. If the background service restarts
+before they start, they don't run either. In each case, `cagents work setup run`
+runs them once you have read them.
+
 ## CLI commands
 
 Inspect, trust, and prepare a worktree's setup from the command line (add
@@ -93,6 +99,13 @@ Creation requests can retain `WorktreeSetupIntent`: the reviewed plan, primary
 checkout, Skip choice, setup run identity, and completed-copy checkpoint. Legacy
 requests default to no intent. This metadata never authorizes automatic shell
 replay after restart or an uncertain creation result.
+
+The window asks the daemon to reserve the setup terminal's ID, then saves its
+pane. The daemon starts a setup recipe only from that saved pane, for the
+person, under an ID it reserved and nothing has used, and only while the recipe
+is exactly what the primary checkout's trusted file gives for that worktree. It
+spends the ID before the process starts. A restarted daemon knows no earlier
+reservations, so it refuses every saved setup recipe.
 
 `RepositoryService::update_worktree_setup_intent` changes only a settled Created
 journal. Callers supply the exact prior intent and the updated intent; both this

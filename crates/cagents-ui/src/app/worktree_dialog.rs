@@ -194,6 +194,14 @@ pub struct LoadedWorktreeSetup {
     pub trusted: bool,
 }
 
+/// A new worktree's copied files, and the terminal its commands run in.
+#[derive(Debug, Clone)]
+pub struct PreparedWorktreeSetup {
+    preparation: crate::worktree_setup::SetupPreparation,
+    /// The command and the terminal ID reserved for it, if there is one.
+    command: Option<(String, TerminalId)>,
+}
+
 /// Worktree setup state shown inside the creation dialog when a repository
 /// defines `.cagents/worktree.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -518,8 +526,18 @@ impl Cagents {
             let target = worktree.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let token = CancellationToken::new();
-                crate::worktree_setup::prepare(&primary, &target, &plan, false, &token)
-                    .map_err(|error| error.to_string())
+                let mut preparation =
+                    crate::worktree_setup::prepare(&primary, &target, &plan, false, &token)
+                        .map_err(|error| error.to_string())?;
+                let command = preparation
+                    .command
+                    .take()
+                    .map(|command| Ok::<_, String>((command, reserve_setup_terminal()?)))
+                    .transpose()?;
+                Ok(PreparedWorktreeSetup {
+                    preparation,
+                    command,
+                })
             })
             .await
             .map_err(|error| error.to_string())
@@ -534,10 +552,13 @@ impl Cagents {
     pub(super) fn finish_worktree_setup_prepare(
         &mut self,
         worktree: PathBuf,
-        result: Result<crate::worktree_setup::SetupPreparation, String>,
+        result: Result<PreparedWorktreeSetup, String>,
     ) -> Task<Message> {
         match result {
-            Ok(prepared) => {
+            Ok(PreparedWorktreeSetup {
+                preparation: prepared,
+                command,
+            }) => {
                 if prepared.skipped {
                     return Task::none();
                 }
@@ -557,9 +578,11 @@ impl Cagents {
                         TransientNotice::success(Raised::Asked, summary)
                     });
                 }
-                if let Some(command) = prepared.command {
-                    return self
-                        .add_terminal_recipe(worktree_setup_launch_recipe(worktree, command));
+                if let Some((command, id)) = command {
+                    return self.add_terminal_recipe_as(
+                        crate::worktree_setup::launch_recipe(worktree, command),
+                        |_| id,
+                    );
                 }
                 Task::none()
             }
@@ -1033,33 +1056,21 @@ fn load_worktree_setup_task(
     })
 }
 
-/// Builds the canonical setup terminal recipe marked with
-/// `CAGENTS_WORKTREE_SETUP=1` so upgrade/recovery never replays it automatically.
-pub(super) fn worktree_setup_launch_recipe(
-    working_directory: PathBuf,
-    command: String,
-) -> LaunchRecipe {
-    let mut environment = BTreeMap::new();
-    environment.insert("CAGENTS_WORKTREE_SETUP".to_owned(), "1".to_owned());
-    let unset_environment = [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_PREFIX",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    LaunchRecipe {
-        program: "/bin/sh".to_owned(),
-        arguments: vec!["-c".to_owned(), command],
-        working_directory,
-        environment,
-        unset_environment,
-    }
+/// An ID the local daemon reserves for the setup terminal, just before it
+/// opens. That daemon starts setup commands only under an ID it reserved
+/// itself and hasn't used, so the pool's, which can be empty or an earlier
+/// daemon's, won't do.
+fn reserve_setup_terminal() -> Result<TerminalId, String> {
+    crate::terminal::connect_ready_daemon_at(
+        crate::device::registry().primary(),
+        crate::notifications::Application::Cagents,
+    )
+    .map_err(|error| error.to_string())?
+    .client
+    .reserve_terminal_ids()
+    .map_err(|error| error.to_string())?
+    .pop()
+    .ok_or_else(|| "The background service reserved no terminal.".to_owned())
 }
 
 fn worktree_setup_summary(plan: &crate::worktree_setup::SetupPlan) -> String {
@@ -2541,12 +2552,42 @@ mod tests {
         assert!(dialog.setup_intent().is_none());
         assert!(fixture.app.worktree_dialog_view().is_some());
 
-        let recipe = worktree_setup_launch_recipe(
+        let recipe = crate::worktree_setup::launch_recipe(
             PathBuf::from("/tmp/worktree"),
             "mise trust && npm ci".into(),
         );
         assert!(crate::upgrade::is_worktree_setup_recipe(&recipe));
         assert_eq!(recipe.program, "/bin/sh");
         assert_eq!(recipe.arguments, vec!["-c", "mise trust && npm ci"]);
+    }
+
+    /// The daemon starts setup commands only under the ID it just reserved
+    /// for them, never one from the pool.
+    #[test]
+    fn setup_commands_open_in_the_terminal_reserved_for_them() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let pooled = TerminalId::new();
+        app.terminal_ids
+            .reserved(crate::device::DeviceKey::Primary, vec![pooled]);
+        let reserved = TerminalId::new();
+        let recipe = crate::app::tests::launch_recipe("/elsewhere");
+        drop(app.finish_worktree_setup_prepare(
+            recipe.working_directory.clone(),
+            Ok(PreparedWorktreeSetup {
+                preparation: Default::default(),
+                command: Some(("npm ci".into(), reserved)),
+            }),
+        ));
+
+        let opened = app.workspace.focused().unwrap();
+        let CardKind::Terminal(session) = &app.card_state(opened).unwrap().kind else {
+            panic!("setup opens in a terminal");
+        };
+        assert_eq!(session.id, reserved);
+        assert_eq!(
+            session.launch,
+            crate::worktree_setup::launch_recipe(recipe.working_directory, "npm ci".into())
+        );
+        assert_eq!(app.new_terminal_id(), pooled);
     }
 }
