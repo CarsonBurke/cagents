@@ -105,6 +105,7 @@ fn a_person_sees_what_holds_a_place_and_closes_an_interrupted_agent() {
             root: helper,
         };
         let holders = directory(Kind::Native).unwrap();
+        crate::secure_file::prepare_private_directory(&holders).unwrap();
         record.create(&holders).unwrap();
         let error =
             super::super::places::answer(&host, Some(Change::CloseInterrupted { agent, run }))
