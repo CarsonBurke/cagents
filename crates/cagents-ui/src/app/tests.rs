@@ -16923,7 +16923,7 @@ fn failed_terminal_hydration_frees_budget_for_an_immediate_sweep() {
 }
 
 /// Four terminal panes with the first focused, as the window restores them.
-fn four_terminals() -> (Cagents, Vec<CardId>) {
+pub(super) fn four_terminals() -> (Cagents, Vec<CardId>) {
     let mut app = context_inspector_test_app(false);
     let cards: Vec<CardState> = (0..4).map(|_| terminal_card_state()).collect();
     let ids: Vec<CardId> = cards.iter().map(|card| card.id).collect();

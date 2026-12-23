@@ -306,6 +306,11 @@ pub(super) fn background_poll(message: &Message) -> bool {
 }
 
 pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
+    // The page's browser is about to go, and the window with it.
+    #[cfg(target_os = "linux")]
+    if let Message::OpenPageWindow { .. } = message {
+        return true;
+    }
     user_workspace_message_blocked_while_modal(message)
         || matches!(
             message,
@@ -484,6 +489,10 @@ pub(super) fn defers_repository_reconciliation(message: &Message) -> bool {
 }
 
 pub(super) fn completion_navigates(message: &Message) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Message::OpenPageWindow { .. } | Message::PageClosed(_) = message {
+        return true;
+    }
     matches!(
         message,
         Message::PullRequestCheckoutReady { .. }
