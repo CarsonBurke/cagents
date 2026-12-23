@@ -393,9 +393,7 @@ fn a_close_waits_for_a_conversation_that_is_about_to_change_accounts() {
 /// had seen the new one.
 #[test]
 fn a_conversation_that_would_not_close_where_it_went_is_not_closed() {
-    use crate::terminal::ipc::{
-        ClientRequest, ProtocolError, ProtocolErrorCode, ServerMessage, ServerResponse,
-    };
+    use crate::terminal::ipc::{ClientRequest, ProtocolError, ProtocolErrorCode, ServerMessage};
     let source = captured_source();
     let next = source.account_successor();
     let answer = |response| ServerMessage::Response { response };
@@ -434,11 +432,14 @@ fn a_conversation_that_would_not_close_where_it_went_is_not_closed() {
     let socket = directory.path().join("daemon.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let source = &source;
     let closed = std::thread::scope(|scope| {
-        scope.spawn(|| answer_with(peer, &source, before));
+        scope.spawn(|| answer_with(peer, source, before));
         scope.spawn(|| {
+            // The close leaves a connection only once the next one answered.
             for steps in [during, after] {
-                answer_with(listener.accept().unwrap().0, &source, steps);
+                let peer = listener.accept().unwrap().0;
+                scope.spawn(move || answer_with(peer, source, steps));
             }
         });
         close_sessions_through(
