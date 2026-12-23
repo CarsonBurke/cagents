@@ -1813,6 +1813,7 @@ fn a_move_never_admitted_reopens_nothing() {
         begin: &begin,
         first: None,
         reopened: None,
+        mode: None,
     };
     let mut replacement = source.account_successor();
     chat.accounts
