@@ -2511,6 +2511,9 @@ pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
     }
     drop(registry);
     super::automations::wake(host);
+    if let Some(work) = host.services().work() {
+        work.agents_changed();
+    }
     // A run that ended may let the prompt waiting behind it start.
     mailbox::wake(host);
     continuation::give_up_undecided(host);
@@ -3601,16 +3604,29 @@ pub(super) fn process(
             process_request(host, authority, operation).map_err(String::from)
         }
         Operation::Status(id) => {
-            status(host, &authority, id).map(|(agent, run)| Reply::Status { agent, run })
+            let (agent, run) = status(host, &authority, id)?;
+            if run.state.is_terminal() {
+                let given = registry(host)?
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .last_given_run(id)?;
+                owner_read_end(host, &agent, given);
+            }
+            Ok(Reply::Status { agent, run })
         }
         Operation::Run(id) => {
             let origin = origin(host, &authority)?;
-            let registry = registry(host)?;
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let run = registry.agent_run(id)?;
-            let agent = registry.agent(run.agent)?;
+            let (agent, run) = {
+                let registry = registry(host)?;
+                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                let run = registry.agent_run(id)?;
+                (registry.agent(run.agent)?, run)
+            };
             if agent.origin != origin {
                 return Err("This caller does not own the agent".into());
+            }
+            if run.state.is_terminal() {
+                owner_read_end(host, &agent, Some(id));
             }
             Ok(Reply::Status { agent, run })
         }
@@ -3659,9 +3675,22 @@ pub(super) fn process(
             account_info::read(host, &authority, query).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
-            let (_, _, handle) = owned_provider(host, &authority, id)?;
+            let (agent, _, handle) = owned_provider(host, &authority, id)?;
             refresh_retained_requests(&handle);
-            Ok(Reply::Requests(displayed_requests(&handle)))
+            let requests = displayed_requests(&handle);
+            if !requests.is_empty()
+                && matches!(agent.origin, Origin::Child { .. })
+                && let Some(work) = host.services().work()
+            {
+                let waiting = registry(host)?
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .waiting_run(id)?;
+                if let Some(run) = waiting {
+                    work.owner_read_requests(run, &requests);
+                }
+            }
+            Ok(Reply::Requests(requests))
         }
         Operation::Control { agent, command } => {
             control(host, &authority, agent, command).map(Reply::Requests)
@@ -3867,6 +3896,62 @@ pub(super) fn answers_grant(
 /// leaves the cached requests, which the actor's own pump keeps converging.
 fn refresh_retained_requests(handle: &chat::runtime::Handle) {
     let _ = handle.refresh_retained_state();
+}
+
+/// The session that started `agent` read how `run` ended, so nothing is to
+/// tell it.
+fn owner_read_end(host: &SharedHost, agent: &Agent, run: Option<RunId>) {
+    if matches!(agent.origin, Origin::Child { .. })
+        && let Some(run) = run
+        && let Some(work) = host.services().work()
+    {
+        work.owner_read_end(run);
+    }
+}
+
+/// What `child` waits for that the chat `owner`, whose agent it is, could
+/// answer: a question, but an approval only where [`Control::Answer`] would
+/// take one from it. `None` while its provider says nothing of what it asks.
+pub(super) fn requests_for_owner(
+    host: &SharedHost,
+    owner: TerminalId,
+    child: &Agent,
+) -> Option<Vec<chat::Request>> {
+    let Some(HostedSession::Chat(session)) = &child.session else {
+        return None;
+    };
+    let mut requests = host
+        .chat_presentation()
+        .non_completed_handle_for_process(session)
+        .map(|handle| displayed_requests(&handle))
+        .filter(|requests| !requests.is_empty())?;
+    let provider = child.spec.provider;
+    if requests
+        .iter()
+        .any(|request| answer_grants(provider, request.kind))
+    {
+        let ceiling = host.chat_presentation().session(owner).and_then(|owner| {
+            session_ceiling(
+                host,
+                HostedSession::Chat(owner),
+                None,
+                crate::agent_execution::MAX_PARENT_DEPTH,
+            )
+            .ok()
+        });
+        requests.retain(|request| {
+            !answer_grants(provider, request.kind)
+                || ceiling.as_ref().is_some_and(|ceiling| {
+                    ceiling.may_approve()
+                        || request.kind == chat::RequestKind::Plan
+                            && request.actions.iter().any(|action| {
+                                chat::plan_approval_mode(&action.id)
+                                    .is_some_and(|mode| ceiling.may_approve_plan(provider, mode))
+                            })
+                })
+        });
+    }
+    Some(requests)
 }
 
 /// Pending requests as a caller may see them: a secret field's prefilled

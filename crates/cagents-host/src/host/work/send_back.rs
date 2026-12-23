@@ -51,7 +51,8 @@ mod decide;
 #[cfg(test)]
 mod tests;
 
-use decide::{Problem, body, decide, quotable, reading};
+pub(super) use decide::quotable;
+use decide::{Problem, body, decide, reading};
 
 /// Changes that arrive together are looked at once.
 const FLOOR: Duration = Duration::from_secs(10);

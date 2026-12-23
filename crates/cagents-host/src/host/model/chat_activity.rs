@@ -1,13 +1,15 @@
 //! What a conversation started and what will bring it back: the agents its
 //! lineage spawned and the automations related to it. Both are keyed by
 //! lineage, so a relaunched conversation keeps what its predecessors began.
-use rusqlite::params;
+use std::collections::BTreeSet;
+
+use rusqlite::{OptionalExtension as _, params};
 
 use super::{Registry, execution::decode};
 use crate::{
-    agent_execution::{Agent, Lineage, Origin, Run, Submit},
+    agent_execution::{Agent, Lineage, MESSAGE_RUN_KEY, Origin, Run, Submit},
     automations::{MAX_RELATED, RelatedAutomation, RelatedAutomations, Relation, Summary},
-    model::{ChannelId, TerminalId},
+    model::{AgentId, ChannelId, RunId, TerminalId},
 };
 
 /// An agent a lineage started, the prompt of its first run and its standing
@@ -17,6 +19,18 @@ pub(crate) struct ChildRecord {
     pub task: Option<String>,
     pub run: Run,
 }
+
+/// An open agent `parent` started, and one of its runs.
+pub(in crate::host) struct ChildRun {
+    pub parent: Lineage,
+    pub agent: Agent,
+    pub run: Run,
+}
+
+/// Agents another session started, as their saved origin begins.
+const STARTED_BY_SESSION: &str = "a.origin LIKE '{\"Child\":%'";
+/// Run `r` was given to its agent, rather than made of a message to it.
+const GIVEN: &str = "substr(r.idempotency_key, 1, length(:message)) <> :message";
 
 /// A value as the JSON of a saved record spells it, for `json_extract`.
 fn json_text(value: &impl serde::Serialize) -> Result<String, String> {
@@ -70,6 +84,152 @@ impl Registry {
             })
             .collect::<Result<_, String>>()?;
         Ok((children, truncated))
+    }
+
+    /// The last run each open agent was given by the session that started it,
+    /// of those agents that have no work left and whose run ended since
+    /// `since_ms`. A run made of a message is none: nobody waits for it.
+    pub(in crate::host) fn ended_child_runs(&self, since_ms: u64) -> Result<Vec<ChildRun>, String> {
+        self.child_runs(
+            &format!(
+                "SELECT a.record, r.record FROM live_agents a JOIN agent_runs r
+                     ON r.rowid = (SELECT max(r.rowid) FROM agent_runs r
+                                   WHERE r.agent = a.id AND {GIVEN})
+                 WHERE {STARTED_BY_SESSION}
+                   AND NOT EXISTS (SELECT 1 FROM agent_runs u WHERE u.agent = a.id
+                       AND u.state IN ('accepted', 'running', 'waiting'))
+                   AND CASE WHEN json_valid(r.record)
+                       THEN json_extract(r.record, '$.finished_ms') END >= :since
+                 ORDER BY r.rowid"
+            ),
+            rusqlite::named_params! {
+                ":message": MESSAGE_RUN_KEY,
+                ":since": i64::try_from(since_ms).unwrap_or(i64::MAX),
+            },
+        )
+    }
+
+    /// The runs of open agents a session started that wait for an answer.
+    pub(in crate::host) fn waiting_child_runs(&self) -> Result<Vec<ChildRun>, String> {
+        self.child_runs(
+            &format!(
+                "SELECT a.record, r.record FROM agent_runs r JOIN live_agents a ON a.id = r.agent
+                 WHERE r.state = 'waiting' AND {STARTED_BY_SESSION} ORDER BY r.rowid"
+            ),
+            &[],
+        )
+    }
+
+    fn child_runs(
+        &self,
+        query: &str,
+        parameters: &[(&str, &dyn rusqlite::ToSql)],
+    ) -> Result<Vec<ChildRun>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached(query)
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(parameters, |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        let mut runs = Vec::with_capacity(rows.len());
+        for (agent, run) in rows {
+            let agent: Agent = decode(&agent)?;
+            if let Origin::Child { parent } = agent.origin {
+                runs.push(ChildRun {
+                    parent,
+                    agent,
+                    run: decode(&run)?,
+                });
+            }
+        }
+        Ok(runs)
+    }
+
+    /// The lineages that started an open agent which has work left.
+    pub(in crate::host) fn parents_of_agents_at_work(&self) -> Result<BTreeSet<Lineage>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT DISTINCT a.origin FROM agent_runs r JOIN live_agents a ON a.id = r.agent
+                 WHERE r.state IN ('accepted', 'running', 'waiting') AND {STARTED_BY_SESSION}"
+            ))
+            .map_err(|error| error.to_string())?;
+        let origins = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        let mut parents = BTreeSet::new();
+        for origin in origins {
+            if let Origin::Child { parent } = decode(&origin)? {
+                parents.insert(parent);
+            }
+        }
+        Ok(parents)
+    }
+
+    /// The last run `agent` was given, rather than took as a message.
+    pub(in crate::host) fn last_given_run(&self, agent: AgentId) -> Result<Option<RunId>, String> {
+        self.agent_run_id(
+            &format!(
+                "SELECT r.id FROM agent_runs r WHERE r.agent = :agent AND {GIVEN}
+                 ORDER BY r.rowid DESC LIMIT 1"
+            ),
+            rusqlite::named_params! {
+                ":agent": agent.to_string(),
+                ":message": MESSAGE_RUN_KEY,
+            },
+        )
+    }
+
+    /// The run of `agent` that waits for an answer.
+    pub(in crate::host) fn waiting_run(&self, agent: AgentId) -> Result<Option<RunId>, String> {
+        self.agent_run_id(
+            "SELECT r.id FROM agent_runs r WHERE r.agent = :agent AND r.state = 'waiting'
+             ORDER BY r.rowid LIMIT 1",
+            rusqlite::named_params! { ":agent": agent.to_string() },
+        )
+    }
+
+    fn agent_run_id(
+        &self,
+        query: &str,
+        parameters: &[(&str, &dyn rusqlite::ToSql)],
+    ) -> Result<Option<RunId>, String> {
+        self.db
+            .prepare_cached(query)
+            .and_then(|mut statement| {
+                statement
+                    .query_row(parameters, |row| row.get::<_, String>(0))
+                    .optional()
+            })
+            .map_err(|error| error.to_string())?
+            .map(|id| {
+                id.parse()
+                    .map_err(|_| "Stored agent run ID is invalid".to_owned())
+            })
+            .transpose()
+    }
+
+    /// What `agent` was first asked to do.
+    pub(in crate::host) fn agent_task(&self, agent: AgentId) -> Result<Option<String>, String> {
+        let request: Option<String> = self
+            .db
+            .prepare_cached(
+                "SELECT request FROM agent_runs WHERE agent = ?1 ORDER BY rowid LIMIT 1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row([agent.to_string()], |row| row.get(0))
+                    .optional()
+            })
+            .map_err(|error| error.to_string())?;
+        request
+            .map(|request| Ok(decode::<Submit>(&request)?.subject().to_owned()))
+            .transpose()
     }
 
     /// The automations related to the conversation `chat` of `lineage`: those
