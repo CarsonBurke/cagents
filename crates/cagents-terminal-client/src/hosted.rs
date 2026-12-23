@@ -267,6 +267,10 @@ struct HostedPublishedState {
     // At most one coalesced local refusal outlives a full semantic inbox. No
     // input bytes, daemon error payload or unbounded per-request list is kept.
     input_rejection: Mutex<Option<(Sender<TerminalEvent>, &'static str, InputRejectionReason)>>,
+    /// Whether input was refused and none has been taken since.
+    input_was_rejected: AtomicBool,
+    /// Whether input was taken after a refusal, for the UI to read once.
+    input_resumed: AtomicBool,
     scrollback_clear: Mutex<ScrollbackClearUpdates>,
     output_observation: Mutex<OutputObservation>,
     visibility: AtomicU8,
@@ -311,6 +315,8 @@ impl HostedPublishedState {
             announced_generation: AtomicU64::new(0),
             semantic_wake_pending: AtomicBool::new(false),
             input_rejection: Mutex::new(None),
+            input_was_rejected: AtomicBool::new(false),
+            input_resumed: AtomicBool::new(false),
             scrollback_clear: Mutex::default(),
             output_observation: Mutex::new(OutputObservation::default()),
             visibility: AtomicU8::new(Self::visibility_code(if visible {
@@ -585,6 +591,8 @@ impl HostedPublishedState {
         operation: &'static str,
         reason: InputRejectionReason,
     ) {
+        self.input_was_rejected.store(true, Ordering::Release);
+        self.input_resumed.store(false, Ordering::Release);
         let mut pending = self
             .input_rejection
             .lock()
@@ -608,6 +616,23 @@ impl HostedPublishedState {
         drop(pending);
         // Never wait on the UI here: Stop and queued ShutdownTerminal must
         // remain serviceable while its bounded event channel is full.
+        self.request_semantic_wake();
+    }
+
+    /// The terminal took input. The first after a refusal says so, or a later
+    /// one while the refusal itself still waits to be told.
+    fn accept_input(&self) {
+        if !self.input_was_rejected.load(Ordering::Acquire)
+            || self
+                .input_rejection
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
+        {
+            return;
+        }
+        self.input_was_rejected.store(false, Ordering::Release);
+        self.input_resumed.store(true, Ordering::Release);
         self.request_semantic_wake();
     }
 
@@ -1324,6 +1349,15 @@ impl HostedTerminalHandle {
 
     pub fn take_observed_output(&self) -> bool {
         self.inner.published.take_observed_output()
+    }
+
+    /// Whether the terminal took input since it last refused some. Read it
+    /// after the events, which tell of the refusal.
+    pub fn take_input_resumed(&self) -> bool {
+        self.inner
+            .published
+            .input_resumed
+            .swap(false, Ordering::AcqRel)
     }
 
     /// Acknowledge the scope even if this terminal never became onscreen.
@@ -2981,8 +3015,10 @@ fn serve_connection(
                     (PendingRequest::ConversationRead, ServerResponse::Accepted)
                     | (PendingRequest::Acknowledge, ServerResponse::Accepted)
                     | (PendingRequest::Command(_), ServerResponse::Accepted)
-                    | (PendingRequest::CopySelection(_), ServerResponse::Accepted)
-                    | (PendingRequest::Input(_), ServerResponse::Accepted) => {}
+                    | (PendingRequest::CopySelection(_), ServerResponse::Accepted) => {}
+                    (PendingRequest::Input(_), ServerResponse::Accepted) => {
+                        published.accept_input();
+                    }
                     (PendingRequest::ClearScrollback(_), ServerResponse::Accepted) => {
                         published.publish_scrollback_clear(Ok(()));
                     }

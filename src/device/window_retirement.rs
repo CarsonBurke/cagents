@@ -215,8 +215,9 @@ fn archive_entry(
     Ok(())
 }
 
+const WINDOW_DB_FILE: &str = "sessions.sqlite3";
 const KNOWN_WINDOW_DB_FILES: &[&str] = &[
-    "sessions.sqlite3",
+    WINDOW_DB_FILE,
     "sessions.sqlite3-wal",
     "sessions.sqlite3-shm",
     "sessions.sqlite3-journal",
@@ -225,8 +226,9 @@ const KNOWN_WINDOW_DB_FILES: &[&str] = &[
 /// Safely reap empty `device-*` window directories and stale, closed fresh
 /// (`device-w*`) window directories that are unheld and older than their
 /// respective grace periods. Never touches active windows, named device
-/// windows that still hold a database, symlinks, foreign-owned entries, or
-/// directories containing unexpected files.
+/// windows that still hold a database, windows that hold text the person did
+/// not send, symlinks, foreign-owned entries, or directories containing
+/// unexpected files.
 pub(crate) fn reap_stale_device_windows(
     data_dir: &Path,
     runtime_dir: &Path,
@@ -278,7 +280,7 @@ pub(crate) fn reap_stale_device_windows(
             Ok(lock) => lock,
             Err(_) => continue,
         };
-        let mut child_names = Vec::new();
+        let mut modified = Vec::new();
         let Ok(children) = fs::read_dir(&path) else {
             continue;
         };
@@ -304,7 +306,7 @@ pub(crate) fn reap_stale_device_windows(
                 safe_children = false;
                 break;
             }
-            child_names.push((child.path(), child_meta.modified().ok()));
+            modified.push(child_meta.modified().ok());
         }
         if !safe_children {
             continue;
@@ -316,7 +318,7 @@ pub(crate) fn reap_stale_device_windows(
         if device_file_present {
             continue;
         }
-        if child_names.is_empty() {
+        if modified.is_empty() {
             if !is_older_than(metadata.modified().ok(), now, empty_min_age) {
                 continue;
             }
@@ -330,17 +332,21 @@ pub(crate) fn reap_stale_device_windows(
         if !super::is_fresh_window_slot(slot) {
             continue;
         }
-        let newest = child_names
-            .iter()
-            .filter_map(|(_, modified)| *modified)
+        let newest = modified
+            .into_iter()
+            .flatten()
             .chain(metadata.modified().ok())
             .max();
         if !is_older_than(newest, now, fresh_min_age) {
             continue;
         }
+        if may_hold_unsent_text(&path.join(WINDOW_DB_FILE)) {
+            continue;
+        }
         let mut removed_all = true;
-        for (child_path, _) in &child_names {
-            if let Err(error) = fs::remove_file(child_path)
+        // Reading it can have left files beside it that weren't listed.
+        for name in KNOWN_WINDOW_DB_FILES {
+            if let Err(error) = fs::remove_file(path.join(name))
                 && error.kind() != io::ErrorKind::NotFound
             {
                 removed_all = false;
@@ -352,6 +358,52 @@ pub(crate) fn reap_stale_device_windows(
         }
     }
     Ok(reaped)
+}
+
+/// Whether the window database at `path` holds something typed and not sent,
+/// or can't be read to tell. One that is no database holds nothing.
+#[cfg(any(feature = "ui", feature = "host"))]
+fn may_hold_unsent_text(path: &Path) -> bool {
+    use rusqlite::{Connection, OpenFlags};
+    use std::io::Read;
+
+    let mut header = [0; 16];
+    match fs::File::open(path).and_then(|mut file| file.read_exact(&mut header)) {
+        Ok(()) if header != *b"SQLite format 3\0" => return false,
+        Ok(()) => {}
+        Err(error) => {
+            return !matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
+            );
+        }
+    }
+    let read = || -> rusqlite::Result<Vec<String>> {
+        let connection = Connection::open_with_flags(
+            crate::secure_file::sqlite_path(path),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let mut statement = connection.prepare(
+            "SELECT value FROM metadata WHERE key LIKE 'workspace:%:navigation:unsent_text'",
+        )?;
+        let values = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(values)
+    };
+    !read().is_ok_and(|values| {
+        values.iter().all(|value| {
+            serde_json::from_str::<crate::model::UnsentText>(value)
+                .is_ok_and(|unsent| unsent.is_empty())
+        })
+    })
+}
+
+/// Only the UI opens windows; a build that can't read their stores removes
+/// none.
+#[cfg(not(any(feature = "ui", feature = "host")))]
+fn may_hold_unsent_text(_path: &Path) -> bool {
+    true
 }
 
 fn is_older_than(modified: Option<SystemTime>, now: SystemTime, min_age: Duration) -> bool {
@@ -539,6 +591,61 @@ mod tests {
         assert!(data.path().join("windows").join(slot).is_dir());
     }
 
+    /// The last place that has what was typed in a window nothing reopens.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_window_that_holds_unsent_text_is_not_reaped() {
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let store = |unsent: &str| {
+            let directory = data
+                .path()
+                .join("windows")
+                .join(super::super::fresh_window_slot());
+            fs::create_dir_all(&directory).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            let store = rusqlite::Connection::open(directory.join(WINDOW_DB_FILE)).unwrap();
+            store
+                .execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+                )
+                .unwrap();
+            store
+                .execute(
+                    "INSERT INTO metadata VALUES('workspace:1:navigation:unsent_text', ?1)",
+                    [unsent],
+                )
+                .unwrap();
+            directory
+        };
+        let written = store(
+            &serde_json::to_string(&crate::model::UnsentText {
+                runs: std::collections::BTreeMap::from([(
+                    uuid::Uuid::from_u128(1),
+                    crate::commands::UnsentRun {
+                        subject: None,
+                        input: "why is CI red".into(),
+                        project: None,
+                        unconfirmed: None,
+                    },
+                )]),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let newer = store(r#"{"feedback":"kept in a way this build can't read"}"#);
+        let empty = store(&serde_json::to_string(&crate::model::UnsentText::default()).unwrap());
+        let reaped =
+            reap_stale_device_windows(data.path(), runtime.path(), Duration::ZERO, Duration::ZERO)
+                .unwrap();
+        assert_eq!(reaped, 1);
+        assert!(written.join(WINDOW_DB_FILE).is_file());
+        assert!(newer.join(WINDOW_DB_FILE).is_file());
+        assert!(!empty.exists());
+    }
+
+    #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
     fn reaps_empty_and_stale_fresh_device_dirs_while_preserving_active_and_named() {
         let data = private_tempdir();

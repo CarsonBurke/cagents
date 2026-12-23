@@ -147,6 +147,7 @@ impl RepositoryRuntime {
             preview_user_scrolled: Cell::new(false),
             pending_preview_scroll: None,
             preview_block_bounds: std::cell::RefCell::new(Vec::new()),
+            diff_find: Default::default(),
             preview_find: preview_find::PreviewFind::default(),
             preview_find_reveal: preview_find::Reveal::Nothing,
             preview_find_target: widget::Id::new(format!("repository.preview.find.{identity}")),
@@ -839,7 +840,7 @@ impl RepositoryRuntime {
         runtime.set_diff_state(
             DiffBasis::IndexToWorktree,
             DiffState::ready(RenderedDiff::Text {
-                model: crate::diff_view::build_diff("removed\nkept\n", "added\nkept\n"),
+                model: crate::diff_view::build_diff("removed\nkept\n", "added\nkept\n").into(),
                 old_label: "Index".into(),
                 new_label: "Working tree".into(),
             }),
@@ -1870,7 +1871,14 @@ impl RepositoryRuntime {
     pub fn content_focus_target(&self, card: CardId) -> Option<widget::Id> {
         self.editor_focus_target(card)
             .or_else(|| self.preview_arrival_target(card))
-            .or_else(|| self.diff_focus_target(card))
+            .or_else(|| {
+                let diff = self.diff_focus_target(card)?;
+                Some(if self.find_open {
+                    find_focus_id(card)
+                } else {
+                    diff
+                })
+            })
     }
 
     /// The preview's keyboard target for a reader arriving at it, except
@@ -2032,11 +2040,13 @@ impl RepositoryRuntime {
             && !preview::standalone(&document.path)
     }
 
-    /// Whether Find has text on screen to search: the buffer, or its
-    /// rendered preview. A shell disables its Find command otherwise.
+    /// Whether Find has text on screen to search: the buffer, its rendered
+    /// preview, or a comparison. A shell disables its Find command otherwise.
     #[must_use]
     pub fn find_available(&self) -> bool {
-        self.editable_surface_visible() || self.preview_surface_visible()
+        self.editable_surface_visible()
+            || self.preview_surface_visible()
+            || self.diff_text_visible()
     }
 
     /// Gives the keyboard to the editable buffer.
@@ -2101,6 +2111,12 @@ impl RepositoryRuntime {
             self.find_open = true;
             self.set_search_mode(true);
             self.preview_find_reveal = preview_find::Reveal::FromView;
+            return iced::widget::operation::focus(find_focus_id(card));
+        }
+        if self.diff_text_visible() {
+            self.open_diff_find();
+            self.find_open = true;
+            self.set_search_mode(true);
             return iced::widget::operation::focus(find_focus_id(card));
         }
         if let Some(selection) = self.selected_text()
@@ -2183,6 +2199,7 @@ impl RepositoryRuntime {
         self.find_selection_revision = None;
         self.find_selection_candidate = None;
         self.find_select_on_finish = false;
+        self.diff_find = Default::default();
         self.preview_find = preview_find::PreviewFind::default();
         self.preview_find_reveal = preview_find::Reveal::Nothing;
         if let Some(active) = &self.find_active {
@@ -2224,9 +2241,9 @@ impl RepositoryRuntime {
         let DocumentState::Editable(document) = &self.document else {
             return None;
         };
-        // Over the preview, the buffer is not what Find searches; Edit
-        // searches it again on the way back.
-        if self.preview_surface_visible() {
+        // Over the preview or a comparison, the buffer is not what Find
+        // searches; Edit searches it again on the way back.
+        if self.preview_surface_visible() || self.diff_text_visible() {
             return None;
         }
         self.find_open.then(|| FindKey {
@@ -2786,6 +2803,10 @@ impl RepositoryRuntime {
             }
             return;
         }
+        if self.diff_text_visible() {
+            self.step_diff_find(forward);
+            return;
+        }
         if self.find_total == 0 {
             return;
         }
@@ -3255,6 +3276,13 @@ impl RepositoryRuntime {
             self.preview_find_reveal = preview_find::Reveal::Nothing;
             return Task::none();
         }
+        self.count_find_from_caret();
+        self.find_task(card)
+    }
+
+    /// Counts the matches in the buffer and says which the caret is at,
+    /// without moving it.
+    pub(super) fn count_find_from_caret(&mut self) {
         if let Some((start, _)) = self.caret_range() {
             self.find_origin = Some((start.line, start.column));
         }
@@ -3265,7 +3293,6 @@ impl RepositoryRuntime {
             }
             self.find_origin = None;
         }
-        self.find_task(card)
     }
 
     /// Opens Markdown Preview for the current document scrolled to `scroll`
@@ -4163,7 +4190,7 @@ impl RepositoryRuntime {
                     self.set_diff_state(
                         DiffBasis::IndexToWorktree,
                         DiffState::ready(RenderedDiff::Text {
-                            model,
+                            model: Arc::new(model),
                             old_label: "Index".into(),
                             new_label: "Working buffer".into(),
                         }),

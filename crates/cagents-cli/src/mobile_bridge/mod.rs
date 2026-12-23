@@ -733,6 +733,10 @@ struct Bridge {
     scope: Scope,
     /// Held while work the phone asked to start is being started.
     work_slot: Arc<()>,
+    /// Held while a saved conversation is being gone on with, apart from
+    /// [`Self::work_slot`]: finding it and seeing it start can take over a
+    /// minute, and nothing else has to wait for that.
+    resume_slot: Arc<()>,
     /// Held by each read of what can start, apart from [`Self::work_slot`]:
     /// the phone asks again as the person changes checkout, without waiting
     /// for the read it no longer needs.
@@ -807,6 +811,7 @@ impl Bridge {
             upload_slot: Arc::new(()),
             answer_slot: Arc::new(()),
             work_slot: Arc::new(()),
+            resume_slot: Arc::new(()),
             options_slots: Arc::new(()),
             fresh_slots: Arc::new(()),
             board_slots: Arc::new(()),
@@ -1286,10 +1291,17 @@ impl Bridge {
     }
 
     /// Carries out a start-work request. Changes go one at a time, which
-    /// keeps a retry from racing the request it repeats; reads of what can
-    /// start, a few at a time beside them.
+    /// keeps a retry from racing the request it repeats; going on with a
+    /// saved conversation, one at a time beside those; and reads of what can
+    /// start, a few at a time beside them all.
     fn start_work(&self, id: u64, request: work::Request) -> Result<Answered, Failure> {
-        let slot = if request.changes() {
+        let slot = if request.goes_on() {
+            Slot::take(
+                &self.resume_slot,
+                1,
+                "Another conversation is still being resumed; try again shortly.",
+            )
+        } else if request.changes() {
             Slot::take(
                 &self.work_slot,
                 1,

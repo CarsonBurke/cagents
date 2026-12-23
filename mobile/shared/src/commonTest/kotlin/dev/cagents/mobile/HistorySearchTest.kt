@@ -70,6 +70,20 @@ class HistorySearchTest {
     }
 
     @Test
+    fun whatShowsIsToldApartFromWhatOtherWordsWouldFind() = runTest {
+        val search = search()
+        assertFalse(search.results.value.answersAnother(HistoryQuery("invoice")))
+        search.ask(HistoryQuery("invoice"))
+        runCurrent()
+        asked.single().answer.complete(found("invoice"))
+        runCurrent()
+        // Typed on while nothing can be asked, as when disconnected.
+        assertTrue(search.results.value.answersAnother(HistoryQuery("invoice rounding")))
+        assertTrue(search.results.value.answersAnother(HistoryQuery("invoice", project = "shop")))
+        assertFalse(search.results.value.answersAnother(HistoryQuery("invoice ")))
+    }
+
+    @Test
     fun asksAgainWhileTheComputerReadsItsHistories() = runTest {
         val search = search()
         search.ask(HistoryQuery("totals"))

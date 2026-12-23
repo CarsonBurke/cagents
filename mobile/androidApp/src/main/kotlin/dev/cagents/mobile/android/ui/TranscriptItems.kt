@@ -328,13 +328,14 @@ internal fun MarkdownText(
     MarkdownBlocks(remember(text, finished, appendOrigin) { markdown.blocks(text, finished, appendOrigin) }, modifier, style, color)
 }
 
-/** [blocks] one beneath the other, as [MarkdownText] sets them. */
+/** [blocks] one beneath the other, as [MarkdownText] sets them; [whole], none of a block is left to scroll to or passed over: code and tables wrap, and stars stay. */
 @Composable
 internal fun MarkdownBlocks(
     blocks: List<MarkdownBlock>,
     modifier: Modifier = Modifier,
     style: TextStyle = MaterialTheme.typography.bodyLarge,
     color: Color = MaterialTheme.colorScheme.onSurface,
+    whole: Boolean = false,
 ) {
     // A list item's marker takes a column of its own, wide enough for the
     // answer's longest number, and a nested list's marker sits where its
@@ -345,12 +346,12 @@ internal fun MarkdownBlocks(
     val markerWidth = with(LocalDensity.current) { (style.fontSize * maxOf(1.5f, 0.62f * longestMarker)).toDp() }
     val step = markerWidth + MARKER_GAP
     SelectionContainer {
-        MarkdownColumn(blocks, style, color, markerWidth, step, modifier)
+        MarkdownColumn(blocks, style, color, markerWidth, step, modifier, whole)
     }
 }
 
 @Composable
-private fun MarkdownColumn(blocks: List<MarkdownBlock>, style: TextStyle, color: Color, markerWidth: Dp, step: Dp, modifier: Modifier = Modifier) {
+private fun MarkdownColumn(blocks: List<MarkdownBlock>, style: TextStyle, color: Color, markerWidth: Dp, step: Dp, modifier: Modifier, whole: Boolean) {
     Column(modifier) {
         blocks.forEachIndexed { index, block ->
             if (index > 0) {
@@ -359,26 +360,27 @@ private fun MarkdownColumn(blocks: List<MarkdownBlock>, style: TextStyle, color:
                 Spacer(Modifier.height(if (tight) 4.dp else 8.dp))
             }
             // Its own scope, so a block already shown is skipped as the answer streams on.
-            MarkdownBlockView(block, style, color, markerWidth, step)
+            MarkdownBlockView(block, style, color, markerWidth, step, whole)
         }
     }
 }
 
 @Composable
-private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Color, markerWidth: Dp, step: Dp) {
+private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Color, markerWidth: Dp, step: Dp, whole: Boolean) {
     when (block) {
         is MarkdownBlock.Code -> Code(
             block.text,
             modifier = Modifier.padding(start = step * block.depth),
             caption = block.language.ifEmpty { "Code" },
             copyable = true,
+            whole = whole,
         )
         is MarkdownBlock.Heading -> Text(
-            inlineMarkdown(block.text),
+            inlineMarkdown(block.text, whole),
             style = if (block.level <= 2) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
             color = color,
         )
-        is MarkdownBlock.Paragraph -> Text(inlineMarkdown(block.text), style = style, color = color)
+        is MarkdownBlock.Paragraph -> Text(inlineMarkdown(block.text, whole), style = style, color = color)
         is MarkdownBlock.ListItem -> Row(Modifier.padding(start = step * block.depth)) {
             Text(
                 when (val marker = block.marker) {
@@ -393,7 +395,7 @@ private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Col
                 modifier = Modifier.widthIn(min = markerWidth),
             )
             Spacer(Modifier.width(MARKER_GAP))
-            Text(inlineMarkdown(block.text), style = style, color = color, modifier = Modifier.weight(1f))
+            Text(inlineMarkdown(block.text, whole), style = style, color = color, modifier = Modifier.weight(1f))
         }
         is MarkdownBlock.Quote -> {
             // The bar drawn rather than laid out, so the quote measures no
@@ -414,27 +416,29 @@ private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Col
                         drawRoundRect(bar, Offset(x, 0f), Size(width, size.height), CornerRadius(2.dp.toPx()))
                     }
                     .padding(start = QUOTE_BAR + 12.dp),
+                whole,
             )
         }
         MarkdownBlock.Rule -> HorizontalDivider(Modifier.padding(vertical = 4.dp))
-        is MarkdownBlock.Table -> MarkdownTable(block, Modifier.padding(start = step * block.depth))
+        is MarkdownBlock.Table -> MarkdownTable(block, Modifier.padding(start = step * block.depth), whole)
     }
 }
 
 /**
  * A pipe table: each column as wide as its widest cell, up to a limit past
  * which its cells wrap. Wider than the screen, columns give up their room
- * down to their longest words before the whole scrolls sideways.
+ * down to their longest words before the whole scrolls sideways; a [whole]
+ * one breaks those words instead.
  */
 @Composable
-private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier = Modifier) {
+private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier, whole: Boolean) {
     val colors = MaterialTheme.colorScheme
     val style = MaterialTheme.typography.bodyMedium
     val horizontal = rememberScrollState()
     val rule = colors.outlineVariant
     val cell = @Composable { text: String, column: Int, header: Boolean ->
         Text(
-            inlineMarkdown(text),
+            inlineMarkdown(text, whole),
             style = style,
             fontWeight = if (header) FontWeight.SemiBold else null,
             textAlign = when (table.alignments[column]) {
@@ -457,8 +461,15 @@ private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier = Modif
             },
             modifier = Modifier
                 .fillMaxWidth()
-                .sidewaysScrollAffordance(horizontal, colors.background, colors.onSurfaceVariant.copy(alpha = 0.45f))
-                .horizontalScroll(horizontal)
+                .then(
+                    if (whole) {
+                        Modifier
+                    } else {
+                        Modifier
+                            .sidewaysScrollAffordance(horizontal, colors.background, colors.onSurfaceVariant.copy(alpha = 0.45f))
+                            .horizontalScroll(horizontal)
+                    },
+                )
                 .padding(bottom = 8.dp),
         ) { measurables, _ ->
             val columns = table.header.size
@@ -466,7 +477,9 @@ private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier = Modif
             fun widest(column: Int, width: (Measurable) -> Int) =
                 (column until measurables.size step columns).maxOf { width(measurables[it]) }.coerceAtMost(limit)
             val wanted = IntArray(columns) { column -> widest(column) { it.maxIntrinsicWidth(Constraints.Infinity) } }
-            val least = IntArray(columns) { column -> widest(column) { it.minIntrinsicWidth(Constraints.Infinity) } }
+            val least = IntArray(columns) { column ->
+                widest(column) { it.minIntrinsicWidth(Constraints.Infinity) }.let { if (whole) minOf(it, available / columns) else it }
+            }
             val widths = fitColumns(wanted, least, available)
             val heights = measurables.indices.chunked(columns).map { row ->
                 row.maxOf { measurables[it].minIntrinsicHeight(widths[it % columns]) }
@@ -610,7 +623,8 @@ private fun Delivery(id: String, body: ItemBody.Delivery) {
  * than wrapping; while more of it lies past an edge, that edge fades out
  * and a thin bar beneath shows how much there is and where the view is.
  * A [caption] heads it, as a code block's language does, with a copy
- * button when [copyable].
+ * button when [copyable]. A [whole] one is laid out in full instead, its
+ * long lines wrapped, so none of it is out of sight.
  */
 @Composable
 fun Code(
@@ -620,6 +634,7 @@ fun Code(
     modifier: Modifier = Modifier,
     caption: String? = null,
     copyable: Boolean = false,
+    whole: Boolean = false,
 ) {
     val background = MaterialTheme.colorScheme.surfaceContainerHigh
     val thumb = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
@@ -632,7 +647,7 @@ fun Code(
     ) {
         Column {
             if (caption != null) {
-                CodeCaption(caption, shown.takeIf { copyable })
+                CodeCaption(caption, shown.takeIf { copyable }, whole)
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
             }
             if (clipped) {
@@ -644,17 +659,21 @@ fun Code(
                 )
             }
             Box(
-                Modifier
-                    .heightIn(max = 360.dp)
-                    .sidewaysScrollAffordance(horizontal, background, thumb)
-                    .verticalScroll(rememberScrollState())
-                    .horizontalScroll(horizontal),
+                if (whole) {
+                    Modifier
+                } else {
+                    Modifier
+                        .heightIn(max = 360.dp)
+                        .sidewaysScrollAffordance(horizontal, background, thumb)
+                        .verticalScroll(rememberScrollState())
+                        .horizontalScroll(horizontal)
+                },
             ) {
                 Text(
                     shown,
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
-                    softWrap = false,
+                    softWrap = whole,
                     modifier = Modifier.padding(10.dp).widthIn(min = 0.dp),
                 )
             }
@@ -664,7 +683,7 @@ fun Code(
 
 /** A code frame's heading: its language, or what it holds, and a button that copies [copy] when given. */
 @Composable
-private fun CodeCaption(caption: String, copy: String?) {
+private fun CodeCaption(caption: String, copy: String?, whole: Boolean = false) {
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     var copied by remember { mutableStateOf(false) }
@@ -682,7 +701,7 @@ private fun CodeCaption(caption: String, copy: String?) {
             caption,
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
+            maxLines = if (whole) Int.MAX_VALUE else 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
@@ -746,15 +765,15 @@ private fun Modifier.sidewaysScrollAffordance(state: ScrollState, background: Co
     )
 }
 
-/** [text] set as [inlineRuns] reads it, a link to the web opening in the browser; others, as to a file, are only words here. */
+/** [text] set as [inlineRuns] reads it, a link to the web opening in the browser; others, as to a file, are only words here. [whole], the stars of bold and emphasis stay: they may be a glob's. */
 @Composable
-private fun inlineMarkdown(text: String): AnnotatedString {
+private fun inlineMarkdown(text: String, whole: Boolean): AnnotatedString {
     val codeBackground = MaterialTheme.colorScheme.surfaceContainerHigh
     val linkColor = MaterialTheme.colorScheme.primary
-    return remember(text, codeBackground, linkColor) {
+    return remember(text, whole, codeBackground, linkColor) {
         val links = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
         buildAnnotatedString {
-            for (run in inlineRuns(text)) {
+            for (run in inlineRuns(text, stars = whole)) {
                 val style = SpanStyle(
                     fontFamily = FontFamily.Monospace.takeIf { run.code },
                     background = if (run.code) codeBackground else Color.Unspecified,

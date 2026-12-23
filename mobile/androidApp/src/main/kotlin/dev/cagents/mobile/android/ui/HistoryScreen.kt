@@ -1,5 +1,6 @@
 package dev.cagents.mobile.android.ui
 
+import android.content.ClipData
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -62,6 +63,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -69,6 +71,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -76,12 +80,13 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.HistoryQuery
 import dev.cagents.mobile.client.HistoryResults
@@ -90,6 +95,8 @@ import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.protocol.SavedConversation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 
 /**
@@ -126,6 +133,7 @@ internal fun HistoryScreen(
     val agents by vm.agents.collectAsStateWithLifecycle()
     var chosen by rememberSaveable(stateSaver = ChosenSaver) { mutableStateOf<SavedConversation?>(null) }
     val focus = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
     chosen?.let { kept ->
         SavedConversationSheet(
             vm = vm,
@@ -218,6 +226,13 @@ internal fun HistoryScreen(
         },
     ) { padding ->
         when {
+            // Nothing was looked for since the words changed, so what shows would pass for what they match.
+            !link.live && results.answersAnother(wanted) -> EmptyState(
+                Icons.Outlined.History,
+                "Not connected",
+                "Your search runs once $computer is connected again.",
+                Modifier.padding(padding),
+            )
             results.conversations.isNotEmpty() -> Conversations(
                 results, showProject = within == null && projects.size > 1, padding,
                 onMore = search::more,
@@ -226,7 +241,18 @@ internal fun HistoryScreen(
                 onChoose = { conversation ->
                     focus.clearFocus()
                     val open = conversation.session?.takeIf { agents?.tree?.placeOf(it) != null }
-                    if (open != null) onOpen(open) else chosen = conversation
+                    if (open == null) {
+                        chosen = conversation
+                    } else {
+                        scope.launch {
+                            // The sheet shows a message that can't go along.
+                            if (vm.resumeMessages.staysBehind(conversation.id, open)) {
+                                chosen = conversation
+                            } else {
+                                onOpen(open)
+                            }
+                        }
+                    }
                 },
             )
             results.failure != null -> EmptyState(
@@ -425,18 +451,23 @@ private fun SavedConversationSheet(
     val goingOn by vm.goingOn.collectAsStateWithLifecycle()
     val going = goingOn?.takeIf { it.conversation == conversation.id }
     val busy = going?.busy == true
-    val latestOpen by rememberUpdatedState(onOpen)
-    val latestBusy by rememberUpdatedState(busy)
-    LaunchedEffect(going?.session) {
-        val session = going?.session ?: return@LaunchedEffect
+    val message = remember(conversation.id) { vm.resumeMessages.open(conversation.id) }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { message.keep() }
+    val dictating = rememberDictating(message, { message.input }) { message.input = it }
+    val opened = { session: String ->
+        dictating.stop()
+        vm.resumeMessages.opened(conversation.id, session)
         vm.wentOn()
-        latestOpen(session)
+        onOpen(session)
     }
-    var message by rememberSaveable(conversation.id, stateSaver = MessageSaver) { mutableStateOf(TextFieldValue()) }
-    val dictating = rememberDictating(conversation.id, { message }) { message = it }
+    val latestOpened by rememberUpdatedState(opened)
+    val latestBusy by rememberUpdatedState(busy)
+    LaunchedEffect(going?.session) { going?.session?.let { latestOpened(it) } }
     val focus = LocalFocusManager.current
     val dismiss = {
         if (!latestBusy) {
+            dictating.stop()
+            vm.resumeMessages.close()
             vm.wentOn()
             onDismiss()
         }
@@ -487,11 +518,9 @@ private fun SavedConversationSheet(
                 !link.startWork -> if (link.startWorkWithheld) pairAgainToStartWork(computer) else "Resume it on $computer."
                 else -> null
             }
+            if ((open != null || cant != null || conversation.session != null) && !busy) WrittenBefore(message)
             when {
-                open != null -> GoOnButton("Open", "Opening…", busy, enabled = true) {
-                    vm.wentOn()
-                    onOpen(open)
-                }
+                open != null -> GoOnButton("Open", "Opening…", busy, enabled = true) { opened(open) }
                 cant != null -> SheetNote(cant)
                 conversation.session != null -> {
                     SheetNote("It's open on $computer, but its agent has stopped.")
@@ -505,10 +534,11 @@ private fun SavedConversationSheet(
                     DictationStatus(dictating)
                     Spacer(Modifier.height(8.dp))
                     MessageField(
-                        value = message,
-                        onValueChange = { message = it },
+                        value = message.input,
+                        onValueChange = { message.input = it },
                         placeholder = "What should it do next?",
                         dictating = dictating,
+                        readOnly = !message.restored,
                         enabled = !busy,
                         isError = tooLong,
                         minLines = 2,
@@ -519,10 +549,47 @@ private fun SavedConversationSheet(
                     GoOnButton("Resume", "Resuming…", busy, enabled = link.live && message.text.isNotBlank() && !tooLong) {
                         dictating.stop()
                         focus.clearFocus()
+                        message.keep()
                         vm.goOn(conversation, message.text)
                     }
                 }
             }
+        }
+    }
+}
+
+/** The message written to resume a conversation that can't be resumed with it now, to take elsewhere or let go. */
+@Composable
+private fun WrittenBefore(message: ResumeMessage) {
+    if (message.text.isBlank()) return
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+    Column(Modifier.padding(horizontal = 16.dp)) {
+        Text(
+            if (message.mayBeSent) "Your message, which may have been sent" else "Your message, not sent",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Text(
+            message.text,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState()),
+        )
+        Row {
+            TextButton(onClick = {
+                scope.launch {
+                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Message", message.text)))
+                    copied = true
+                }
+            }) { Text(if (copied) "Copied" else "Copy") }
+            TextButton(onClick = { message.input = TextFieldValue() }) { Text("Discard") }
         }
     }
 }
@@ -557,17 +624,6 @@ private fun SheetNote(text: String) {
         modifier = Modifier.padding(horizontal = 16.dp),
     )
 }
-
-/**
- * The message as the sheet's saved state keeps it, only while it is short: all
- * of an app's saved state shares Binder's limit of about a megabyte.
- */
-private val MessageSaver: Saver<TextFieldValue, String> = Saver(
-    save = { it.text.takeIf { text -> text.encodeToByteArray().size <= MAX_SAVED_BYTES } },
-    restore = { TextFieldValue(it, TextRange(it.length)) },
-)
-
-private const val MAX_SAVED_BYTES = 32 * 1024
 
 /** Why the last search failed, above what the one before found, or the next page did, below what was read. */
 @Composable

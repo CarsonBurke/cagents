@@ -1395,6 +1395,12 @@ impl SidebarProject {
         }
     }
 
+    /// Whether a device has yet to say where this project's checkouts are. One
+    /// that couldn't says so in `unreachable`.
+    pub fn awaits_device_checkouts(&self) -> bool {
+        self.kind == ProjectKind::Git && self.device_primary.is_none()
+    }
+
     pub fn primary_worktree(&self) -> &Path {
         self.device_primary
             .as_deref()
@@ -3998,6 +4004,9 @@ pub enum SidebarAction {
     SetProjectsCollapsed(bool),
     RenameChannel(ChannelId),
     MarkChannelRead(ChannelId),
+    /// Reads the news a worktree's row, or a Folder's header, shows.
+    MarkWorktreeRead(ProjectId, WorktreeId),
+    MarkAllRead,
     /// The person says the row's stopped chats left nothing to do, whatever
     /// the row says of them; see [`Unfinished`].
     MarkDone(SelectionRow),

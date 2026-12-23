@@ -151,6 +151,7 @@ review_previous_change = ["Alt+K"]
 toggle_tab_focus = ["Ctrl+Shift+M"]
 next_decision = ["Alt+Shift+A"]
 end_chat = []
+previous_decision = ["Alt+Shift+Z"]
 
 [notifications]
 enabled = true
@@ -233,8 +234,9 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `experiments.*` | boolean | absent (off) | Features still being worked out, turned on under **Settings → Experimental**. Each key names one experiment, such as `multi_device_window`, `workspace_view` or `sidebar_checkouts`; turning one off removes its key. A key this version does not offer, from a newer version or a retired experiment, is kept and ignored. See [Experiments](experiments.md) |
 | `new_agents.start_with` | string | `"last_used"` | Whether new chats start with what you used last (`"last_used"`) or with choices that stay put (`"fixed"`). See [New chats](#new-chats) |
 | `new_agents.harness` | string | absent | The agent new chats start on, by its command, such as `"claude"`: the one last used, or with `"fixed"` the one chosen. A name this version doesn't know is ignored and kept |
+| `new_agents.permission_modes.<harness>` | string | absent | With `new_agents.start_with = "fixed"`, the permission mode that harness's new chats start in. It has a table of its own so that a window still on an older version, which records the last mode picked in a chat in `chat_permission_modes`, can't change it. When the table is absent, the modes in `chat_permission_modes` are taken into it |
 | `chat_model_preferences.<harness>` | table | absent | The model (`model`) and reasoning effort (`reasoning`) that harness's new chats start with: the last chosen in one of its chats, or with `new_agents.start_with = "fixed"` the ones chosen for them. A model the harness no longer lists starts on its default instead |
-| `chat_permission_modes.<harness>` | string | absent | The permission mode that harness's new chats start in, as its picker names it, kept as `chat_model_preferences` is. One the harness no longer offers, or that policy forbids, gives way to the nearest stricter one; see [New chats](#new-chats) |
+| `chat_permission_modes.<harness>` | string | absent | The permission mode last chosen in one of that harness's chats, as its picker names it, which its new chats start in unless `new_agents.start_with` is `"fixed"`. One the harness no longer offers, or that policy forbids, gives way to the nearest stricter one; see [New chats](#new-chats) |
 | `notifications.enabled` | boolean | `true` | Enables desktop agent alerts |
 | `notifications.success` | boolean | `true` | Alerts for explicit successful turn completion |
 | `notifications.failure` | boolean | `true` | Alerts for failures and cancellations |
@@ -298,8 +300,9 @@ modifiers, joined by `+`. Names are case-insensitive.
   **Alt+R** to move to the previous and next pane, **Alt+W** to cycle pane
   width, **Alt+I** to toggle the inspector, **Alt+Shift+I** to show or hide every
   pane's inspector at once, **Alt+A** to show only projects
-  needing attention, **Alt+Shift+A** to open the next chat or terminal waiting
-  for you, and **Ctrl+T** to create a native thread tab.
+  needing attention, **Alt+Shift+A** and **Alt+Shift+Z** to go to the next and
+  previous agent waiting, failed or unread, and **Ctrl+T** to create a native
+  thread tab.
 - `find_in_pane` (**Ctrl+F**) finds in the focused editor, chat transcript or
   terminal scrollback. `search_projects` (**Ctrl+Shift+F**) searches projects.
   File and hunk navigation also works in local diff panes. Viewed-file commands
@@ -340,11 +343,15 @@ inspector_width = 380.0
 narrow_width = 220.0    # panes up to 800 pixels wide
 medium_width = 260.0    # about 1000 pixels
 wide_width = 320.0      # about 1270 pixels
+wider_width = 350.0     # about 1600 pixels
 floating_width = 280.0  # floating over a pane too narrow to dock it
 ```
 
-A pane between two of these sizes gets a width between theirs. Double-clicking
-the edge removes what was chosen for panes of that size.
+A pane between two of these sizes gets a width between theirs, and one 1900
+pixels or wider gets `inspector_width`. Double-clicking the edge removes what
+was chosen for panes of that size. Lowering the width in Settings also narrows
+the inspectors dragged wider than it, while a later drag can go past it in a
+narrower pane.
 
 ## Terminal themes
 
@@ -520,8 +527,8 @@ them back as version 3 the next time it saves.
   `review_toggle_viewed` (Alt+V), `review_next_file` (Alt+Down),
   `review_previous_file` (Alt+Up), `review_next_unviewed` (Alt+Shift+Down),
   `review_next_change` (Alt+J), `review_previous_change` (Alt+K),
-  `fit_panes` (Alt+Shift+W), `toggle_tab_focus` (Ctrl+Shift+M), and
-  `next_decision` (Alt+Shift+A). If
+  `fit_panes` (Alt+Shift+W), `toggle_tab_focus` (Ctrl+Shift+M),
+  `next_decision` (Alt+Shift+A), and `previous_decision` (Alt+Shift+Z). If
   another action already uses that chord, the existing binding is kept and the
   new action stays unbound (`[]`) until you give it a free chord.
 - **Your bindings:** any binding you set yourself is kept, including an empty

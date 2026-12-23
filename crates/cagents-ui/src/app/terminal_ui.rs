@@ -1240,11 +1240,7 @@ impl Cagents {
                     });
                 }
             }
-            return Task::batch([
-                iced::widget::operation::focus(workspace_widget::card_focus_id(*card))
-                    .map(cosmic::Action::App),
-                error_notice,
-            ]);
+            return Task::batch([self.focus_after_dialog(), error_notice]);
         }
         // The menu closes even when its terminal has gone meanwhile.
         let action = match action {

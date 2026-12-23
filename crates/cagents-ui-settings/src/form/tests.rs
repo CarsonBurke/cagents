@@ -366,6 +366,10 @@ fn newer_shortcuts_are_listed_beside_the_ones_they_belong_with() {
             SettingsField::ShortcutFilterAttention,
             SettingsField::ShortcutNextDecision,
         ),
+        (
+            SettingsField::ShortcutNextDecision,
+            SettingsField::ShortcutPreviousDecision,
+        ),
     ] {
         let at = listed.iter().position(|field| *field == beside).unwrap();
         assert_eq!(listed[at + 1], placed);
@@ -505,5 +509,24 @@ fn every_choice_saved_by_0_2_19_keeps_its_value() {
             ),
             "{field:?}: {value} is the default, so losing it would go unnoticed"
         );
+    }
+}
+
+/// Lowering the inspector width also narrows one dragged wider in a narrower
+/// pane; raising it leaves that one alone.
+#[test]
+fn only_a_lower_inspector_width_narrows_dragged_ones() {
+    let mut settings = AppSettings {
+        inspector_width: 380.0,
+        ..AppSettings::default()
+    };
+    settings.inspector_fit.medium_width = Some(460.0);
+    for (chosen, kept) in [("400", 460.0), ("250", 250.0)] {
+        let SettingsDecision::Persist(updated) =
+            settings_update(&settings, SettingsField::InspectorWidth, chosen)
+        else {
+            panic!("{chosen} is a width");
+        };
+        assert_eq!(updated.inspector_fit.medium_width, Some(kept), "{chosen}");
     }
 }

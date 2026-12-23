@@ -255,7 +255,7 @@ fn a_cards_sessions_are_counted_busiest_first() {
             session(Scheduled),
             session(LeftRunning),
         ]),
-        "2 working, 1 waiting, 2 background, 1 scheduled, 2 idle, 1 running"
+        "2 working, 1 waiting, 1 background, 1 left running, 1 scheduled, 2 idle, 1 running"
     );
 }
 

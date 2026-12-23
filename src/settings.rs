@@ -1335,18 +1335,35 @@ pub struct InspectorFit {
     /// In a pane about 1270 pixels wide.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wide_width: Option<f32>,
+    /// In a pane about 1600 pixels wide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wider_width: Option<f32>,
     /// Floating over a pane too narrow to dock it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub floating_width: Option<f32>,
 }
 
 impl InspectorFit {
+    /// These widths, none of them over `widest`.
+    #[must_use]
+    pub fn at_most(self, widest: f32) -> Self {
+        let within = |width: Option<f32>| width.map(|width| width.min(widest));
+        Self {
+            narrow_width: within(self.narrow_width),
+            medium_width: within(self.medium_width),
+            wide_width: within(self.wide_width),
+            wider_width: within(self.wider_width),
+            floating_width: within(self.floating_width),
+        }
+    }
+
     /// Whether every width is one an inspector can have.
     pub fn is_valid(&self) -> bool {
         [
             self.narrow_width,
             self.medium_width,
             self.wide_width,
+            self.wider_width,
             self.floating_width,
         ]
         .into_iter()
@@ -1372,6 +1389,16 @@ pub struct NewAgents {
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
+    /// The permission modes chosen for new agents while [`Self::start_with`]
+    /// is [`StartWith::Fixed`], by [`Provider::executable`] key. A window from
+    /// before that choice writes every mode picked in a chat to
+    /// [`AppSettings::chat_permission_modes`], which the command line and the
+    /// phone would then start in, so the modes chosen for them are kept here
+    /// too, and read from here. `None` in a file from before this table.
+    ///
+    /// [`Provider::executable`]: crate::agent::Provider::executable
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_modes: Option<BTreeMap<String, String>>,
 }
 
 /// Whether new agents start with what was last chosen in a conversation, or
@@ -2080,7 +2107,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 56] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 57] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -2137,6 +2164,7 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 56] = [
     "toggle_tab_focus",
     "next_decision",
     "end_chat",
+    "previous_decision",
 ];
 
 /// Introduced actions that every build writing a table at the paired
@@ -2498,10 +2526,20 @@ impl AppSettings {
         }
     }
 
-    /// The permission mode last chosen in a conversation of `provider`,
-    /// which a new one starts in where the provider still offers it.
+    /// The permission mode each provider's new agents start in: the one last
+    /// chosen in a conversation of it, or the one chosen for new agents.
+    pub fn new_agent_permission_modes(&self) -> &BTreeMap<String, String> {
+        self.new_agents
+            .permission_modes
+            .as_ref()
+            .filter(|_| self.new_agents.start_with == StartWith::Fixed)
+            .unwrap_or(&self.chat_permission_modes)
+    }
+
+    /// The permission mode a new conversation of `provider` starts in where
+    /// the provider still offers it; see [`Self::new_agent_permission_modes`].
     pub fn chat_permission_mode(&self, provider: crate::agent::Provider) -> Option<&str> {
-        self.chat_permission_modes
+        self.new_agent_permission_modes()
             .get(provider.executable())
             .map(String::as_str)
     }
@@ -2516,9 +2554,46 @@ impl AppSettings {
         if self.chat_permission_mode(provider) == Some(mode) {
             return false;
         }
+        self.keep_fixed_permission_modes();
+        let key = provider.executable();
+        if let Some(fixed) = &mut self.new_agents.permission_modes {
+            fixed.insert(key.to_owned(), mode.to_owned());
+        }
         self.chat_permission_modes
-            .insert(provider.executable().to_owned(), mode.to_owned());
+            .insert(key.to_owned(), mode.to_owned());
         true
+    }
+
+    /// Leaves `provider`'s new agents to its own permission mode.
+    pub fn clear_chat_permission_mode(&mut self, provider: crate::agent::Provider) {
+        self.keep_fixed_permission_modes();
+        let key = provider.executable();
+        if let Some(fixed) = &mut self.new_agents.permission_modes {
+            fixed.remove(key);
+        }
+        self.chat_permission_modes.remove(key);
+    }
+
+    /// Starts new agents with what was last chosen or with fixed choices.
+    /// Either begins from the permission modes the other had.
+    pub fn set_new_agents_start_with(&mut self, start_with: StartWith) {
+        if self.new_agents.start_with == start_with {
+            return;
+        }
+        self.chat_permission_modes = self.new_agent_permission_modes().clone();
+        self.new_agents.permission_modes = None;
+        self.new_agents.start_with = start_with;
+        self.keep_fixed_permission_modes();
+    }
+
+    /// Keeps the modes chosen for new agents where only a window that knows
+    /// they are fixed changes them.
+    fn keep_fixed_permission_modes(&mut self) {
+        if self.new_agents.start_with == StartWith::Fixed
+            && self.new_agents.permission_modes.is_none()
+        {
+            self.new_agents.permission_modes = Some(self.chat_permission_modes.clone());
+        }
     }
 
     /// Whether a choice made in a conversation changes what new agents
@@ -3024,11 +3099,23 @@ pub fn save_merged_with_chat_preferences(
                 &desired.chat_model_preferences,
                 provider,
             ),
-            ChatPreference::PermissionMode(provider) => copy_chat_preference(
-                &mut merged.chat_permission_modes,
-                &desired.chat_permission_modes,
-                provider,
-            ),
+            ChatPreference::PermissionMode(provider) => {
+                copy_chat_preference(
+                    &mut merged.chat_permission_modes,
+                    &desired.chat_permission_modes,
+                    provider,
+                );
+                if let Some(fixed) = &desired.new_agents.permission_modes {
+                    copy_chat_preference(
+                        merged
+                            .new_agents
+                            .permission_modes
+                            .get_or_insert_with(|| fixed.clone()),
+                        fixed,
+                        provider,
+                    );
+                }
+            }
             ChatPreference::Harness => {
                 merged
                     .new_agents
@@ -3360,8 +3447,10 @@ fn load_current_toml(document: &str) -> Result<Loaded, SettingsError> {
     let mut table = toml::from_str::<toml::Table>(document)?;
     normalize_current(&mut table);
     let decoded = decode_current(table)?;
+    let mut settings = decoded.settings;
+    settings.keep_fixed_permission_modes();
     Ok(Loaded {
-        settings: decoded.settings,
+        settings,
         foreign: decoded.foreign,
     })
 }

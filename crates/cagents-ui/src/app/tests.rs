@@ -7539,7 +7539,8 @@ fn context_inspector_resize_persists_only_when_the_gesture_finishes() {
     let path = writable_settings(&mut app, directory.path());
 
     let card = app.workspace.focused().unwrap();
-    drop(app.workspace.resize_viewport(1600.0));
+    // Wide enough for the drag to set the widest an inspector gets.
+    drop(app.workspace.resize_viewport(2400.0));
     let _live_resize = app.update(Message::ContextInspector(InspectorAction::Resize {
         card,
         width: 384.0,
@@ -15141,7 +15142,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         device_update_ui: device_update_ui::State::default(),
         device_github: device_github::State::default(),
         phone_ui: phone_ui::State::default(),
-        start_ui: start_ui::State::default(),
+        start_ui: start_ui::State::seen(),
         account_ui: account_ui::Accounts::default(),
         sign_ins: account_ui::SignIns::default(),
         automation_ui: crate::automation_ui::State::default(),
@@ -15150,6 +15151,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         work_ui: crate::work_ui::State::default(),
         worktrees_ui: crate::worktrees_ui::State::default(),
         candidates_ui: crate::candidates_ui::State::default(),
+        window_comes_back: true,
         agents_ui: crate::agents_ui::State::default(),
         automation_approval: automation_approval::State::default(),
         active_workspace: None,

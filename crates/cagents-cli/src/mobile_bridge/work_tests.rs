@@ -976,6 +976,45 @@ fn an_agent_starts_in_its_channels_worktree_as_cagents_agent_spawn_starts_one() 
     assert_eq!(spec.reasoning_effort.as_deref(), Some("high"));
 }
 
+/// The sheet was open, or its phone too old to say, when the person set a
+/// default for new chats: the agent never starts in a mode they weren't shown.
+#[test]
+fn a_start_that_never_showed_the_default_permission_mode_is_refused() {
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    // Used last, it is never the default elsewhere.
+    let (done, _) = computer.ask("session.start", start_params(channel, "claude"));
+    assert!(done.is_ok(), "{done:?}");
+
+    computer
+        .settings
+        .set_new_agents_start_with(cagents::settings::StartWith::Fixed);
+    computer
+        .settings
+        .set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+    let (done, asked) = computer.ask("session.start", start_params(channel, "claude"));
+    let refused = done.unwrap_err();
+    assert_eq!(refused.code, api::ErrorCode::NotAllowed);
+    assert!(
+        refused.message.contains("Choose its permissions to start"),
+        "{}",
+        refused.message
+    );
+    assert!(only_reads(&asked), "{asked:?}");
+
+    // Chosen from what the sheet lists, any mode starts it.
+    for mode in ["bypassPermissions", "manual"] {
+        let mut params = start_params(channel, "claude");
+        params["permission_mode"] = json!(mode);
+        let (done, _) = computer.ask("session.start", params);
+        assert!(done.is_ok(), "{mode}: {done:?}");
+    }
+    // Another harness has no default to miss.
+    let (done, _) = computer.ask("session.start", start_params(channel, "codex"));
+    assert!(done.is_ok(), "{done:?}");
+}
+
 /// The phone names a Codex mode as the desktop's draft does, and the agent
 /// starts in that mode's launch spelling, which the daemon takes (#7749).
 #[test]
@@ -1431,6 +1470,53 @@ fn a_start_while_another_is_under_way_waits_its_turn() {
     };
     assert_eq!(id, Some(9));
     assert_eq!(error.code, api::ErrorCode::Unavailable);
+    drop(bridge);
+    assert!(main.join().unwrap().is_empty());
+}
+
+#[test]
+fn going_on_with_a_conversation_and_starting_other_work_do_not_wait_for_each_other() {
+    use super::super::{Bridge, Outbox, Outgoing};
+    let computer = Computer::new();
+    let (bridge_end, daemon_end) = UnixStream::pair().unwrap();
+    let main = computer.daemon(daemon_end);
+    let control = ControlClient::from_stream(bridge_end).unwrap();
+    let (outbox, lines) = Outbox::new();
+    // Nothing listens here, so one that gets its turn fails for that instead.
+    let root = tempfile::tempdir().unwrap();
+    let mut bridge = Bridge::new(root.path().join("daemon"), ALL, control, outbox, None);
+    let refused_for_its_turn = |bridge: &mut Bridge, op: &str, params: &serde_json::Value| {
+        let line = json!({"type": "request", "id": 1, "op": op, "params": params}).to_string();
+        assert_eq!(bridge.handle(line.as_bytes()), None);
+        let Outgoing::Line(api::ServerLine::Error { error, .. }) = lines
+            .outgoing
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+        else {
+            panic!("expected an error for the phone");
+        };
+        error.message.contains("still being")
+    };
+    let start = start_params(ChannelId::new(), "claude");
+    let reopen = json!({"session": TerminalId::new().to_string()});
+
+    let resuming = bridge.resume_slot.clone();
+    assert!(refused_for_its_turn(
+        &mut bridge,
+        "history.resume",
+        &history::resume_params()
+    ));
+    assert!(refused_for_its_turn(&mut bridge, "history.reopen", &reopen));
+    assert!(!refused_for_its_turn(&mut bridge, "session.start", &start));
+    drop(resuming);
+
+    let _starting = bridge.work_slot.clone();
+    assert!(refused_for_its_turn(&mut bridge, "session.start", &start));
+    assert!(!refused_for_its_turn(
+        &mut bridge,
+        "history.reopen",
+        &reopen
+    ));
     drop(bridge);
     assert!(main.join().unwrap().is_empty());
 }

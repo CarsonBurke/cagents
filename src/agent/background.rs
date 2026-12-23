@@ -125,6 +125,21 @@ impl Background {
         }
     }
 
+    /// What an agent that finished left going, in a few words for beside what
+    /// else a line says of it: "Still running: cargo build".
+    pub fn brief(&self, state: ActivityState, now: u64) -> String {
+        match (self.tasks.listed.as_slice(), self.tasks.len()) {
+            (_, 0) => self.headline(state, now),
+            ([task], 1) if !task.label.is_empty() => format!("Still running: {}", task.label),
+            (tasks, count) => {
+                let commands = tasks.iter().all(|task| task.command);
+                let noun = if commands { "command" } else { "task" };
+                let plural = if count == 1 { "" } else { "s" };
+                format!("{count} {noun}{plural} still running")
+            }
+        }
+    }
+
     /// What goes on, in a line that names it: "Waiting for a background
     /// command: cargo build".
     pub fn sentence(&self, state: ActivityState, now: u64) -> String {
@@ -215,6 +230,22 @@ mod tests {
         assert_eq!(
             running(Tasks::new([command(" \n")])).sentence(ActivityState::LeftRunning, 0),
             "A background command is still running"
+        );
+    }
+
+    #[test]
+    fn a_few_words_name_one_command_and_count_more() {
+        let brief = |tasks| running(Tasks::new(tasks)).brief(ActivityState::LeftRunning, 0);
+        assert_eq!(
+            brief(vec![command("npm run dev")]),
+            "Still running: npm run dev"
+        );
+        assert_eq!(brief(vec![command("")]), "1 command still running");
+        let watch = Task::new(None, "watch the log", false);
+        assert_eq!(brief(vec![command("make"), watch]), "2 tasks still running");
+        assert_eq!(
+            Background::default().brief(ActivityState::Scheduled, 0),
+            "Runs again by itself"
         );
     }
 

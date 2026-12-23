@@ -37,10 +37,14 @@ pub(super) struct State {
     /// A saved command being run, which the palette shows instead of its
     /// results.
     command_run: Option<command_run::Flow>,
-    /// A saved command's run whose argument was being typed as the palette
-    /// closed or went to another page, as its shortcut sends it: the
-    /// commands' page opens on it again, as it was left.
-    run_aside: Option<command_run::Flow>,
+    /// Saved commands' runs whose arguments were being typed as the palette
+    /// closed or went to another page, as its shortcut sends it, one for each
+    /// command, the last left last. The commands' page opens on one again, as
+    /// it was left, and choosing its command finds what was typed for it.
+    runs_aside: Vec<command_run::Flow>,
+    /// What was typed for saved commands before this window last closed,
+    /// until each is chosen again.
+    unsent_runs: BTreeMap<uuid::Uuid, crate::commands::UnsentRun>,
     /// Counts the pages the palette has opened on, for [`Page`].
     pages: u64,
     /// Where the results are scrolled, and how tall their view is.
@@ -259,6 +263,7 @@ enum EntryIdentity {
     ResumeConversation,
     Workboard,
     NextFailed,
+    MarkAllRead,
     Agents,
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
@@ -288,6 +293,7 @@ impl EntryIdentity {
             Message::ResumeConversation(resume_ui::Action::Open) => Self::ResumeConversation,
             Message::Sidebar(SidebarAction::OpenWork) => Self::Workboard,
             Message::Sidebar(SidebarAction::NextFailed) => Self::NextFailed,
+            Message::Sidebar(SidebarAction::MarkAllRead) => Self::MarkAllRead,
             Message::AgentsUi(crate::agents_ui::Action::Open) => Self::Agents,
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
             Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
@@ -320,6 +326,7 @@ impl EntryIdentity {
             }
             (Self::Workboard, Message::Sidebar(SidebarAction::OpenWork)) => true,
             (Self::NextFailed, Message::Sidebar(SidebarAction::NextFailed)) => true,
+            (Self::MarkAllRead, Message::Sidebar(SidebarAction::MarkAllRead)) => true,
             (Self::Agents, Message::AgentsUi(crate::agents_ui::Action::Open)) => true,
             (Self::ResumeConversation, Message::ResumeConversation(resume_ui::Action::Open)) => {
                 true
@@ -469,6 +476,7 @@ enum RecentKey {
     ResumeConversation,
     OpenWork,
     NextFailed,
+    MarkAllRead,
     OpenAgents,
     SavedCommand(uuid::Uuid),
     NewSavedCommand,
@@ -496,6 +504,7 @@ impl RecentKey {
             Self::ResumeConversation => "command:resume_conversation".into(),
             Self::OpenWork => "command:open_work".into(),
             Self::NextFailed => "command:next_failed".into(),
+            Self::MarkAllRead => "command:mark_all_read".into(),
             Self::OpenAgents => "command:open_agents".into(),
             Self::SavedCommand(id) => format!("saved-command:{id}"),
             Self::NewSavedCommand => "command:new_saved_command".into(),
@@ -523,6 +532,7 @@ impl RecentKey {
             Message::ResumeConversation(resume_ui::Action::Open) => Some(Self::ResumeConversation),
             Message::Sidebar(SidebarAction::OpenWork) => Some(Self::OpenWork),
             Message::Sidebar(SidebarAction::NextFailed) => Some(Self::NextFailed),
+            Message::Sidebar(SidebarAction::MarkAllRead) => Some(Self::MarkAllRead),
             Message::AgentsUi(crate::agents_ui::Action::Open) => Some(Self::OpenAgents),
             Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
                 Some(Self::SavedCommand(*id))
@@ -550,6 +560,7 @@ impl RecentKey {
                 "resume_conversation" => Some(Self::ResumeConversation),
                 "open_work" => Some(Self::OpenWork),
                 "next_failed" => Some(Self::NextFailed),
+                "mark_all_read" => Some(Self::MarkAllRead),
                 "open_agents" => Some(Self::OpenAgents),
                 "new_saved_command" => Some(Self::NewSavedCommand),
                 "manage_saved_commands" => Some(Self::ManageSavedCommands),
@@ -720,7 +731,7 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
     match command {
         Command::ToggleProjects => Icon::Sidebar,
         Command::FilterAttention => Icon::Filter,
-        Command::NextDecision => Icon::Attention,
+        Command::NextDecision | Command::PreviousDecision => Icon::Attention,
         Command::EndChat => Icon::Stop,
         Command::ToggleCheckouts | Command::OpenWorktrees => Icon::Worktree,
         Command::OpenProject => Icon::OpenFolder,
@@ -931,7 +942,7 @@ impl Cagents {
                     return Task::none();
                 }
                 // A run whose argument was being typed comes back as it was.
-                if let Some(resumed) = self.resume_command_run() {
+                if let Some(resumed) = self.resume_command_run(None) {
                     return resumed;
                 }
                 let focus = self.show_palette_page("/".into());
@@ -1208,13 +1219,14 @@ impl Cagents {
             };
             return self.open_palette_pane_in_slot(card, placement);
         }
-        if matches!(message, Message::RunCommand(Command::NextDecision)) {
-            let summary = self.sidebar_state.decisions();
-            if summary.pending == 0 && summary.needs_refresh == 0 {
-                self.status = Some(super::decision_inbox::none_waiting_notice());
-                self.refuse_in_palette();
-                return Task::none();
-            }
+        if matches!(
+            message,
+            Message::RunCommand(Command::NextDecision | Command::PreviousDecision)
+        ) && self.agents_to_look_at().stop_count() == 0
+        {
+            self.status = Some(super::decision_inbox::none_to_look_at_notice());
+            self.refuse_in_palette();
+            return Task::none();
         }
         if matches!(message, Message::Sidebar(SidebarAction::NextFailed))
             && self.sidebar_state.decisions().failed == 0
@@ -2246,6 +2258,7 @@ impl Cagents {
         if let Some(pick) = self.palette.slot_pick {
             return self.slot_pick_palette_entries(pick, live_status);
         }
+        let to_look_at = self.agents_to_look_at().stop_count();
         let mut entries: Vec<_> = workspace_widget::GLOBAL_SHORTCUT_DESCRIPTORS
             .iter()
             // The palette is open already, and lists the saved commands
@@ -2282,15 +2295,11 @@ impl Cagents {
                     }
                     _ => descriptor.label,
                 };
-                // Offered while something waits, with how much.
                 let label = match descriptor.action {
-                    Command::NextDecision => {
-                        let decisions = self.sidebar_state.decisions();
-                        if decisions.pending == 0 && decisions.needs_refresh == 0 {
-                            return None;
-                        }
-                        super::decision_inbox::palette_label(decisions)
+                    Command::NextDecision | Command::PreviousDecision if to_look_at == 0 => {
+                        return None;
                     }
+                    Command::NextDecision => format!("{label} ({to_look_at})"),
                     _ => label.to_owned(),
                 };
                 Some((descriptor, label))
@@ -2351,6 +2360,14 @@ impl Cagents {
             super::decision_inbox::failed_detail(self.sidebar_state.decisions()).into(),
             Message::Sidebar(SidebarAction::NextFailed),
         ));
+        let unread = self.sidebar_state.unread_updates().len();
+        if unread > 0 {
+            entries.push((
+                "Mark all as read".into(),
+                format!("{unread} unread").into(),
+                Message::Sidebar(SidebarAction::MarkAllRead),
+            ));
+        }
         entries.push((
             "Resume conversation".into(),
             "Search saved native chats".into(),
@@ -2963,6 +2980,7 @@ impl Cagents {
             Message::ResumeConversation(_) => Icon::History,
             Message::Sidebar(SidebarAction::OpenWork) => Icon::Board,
             Message::Sidebar(SidebarAction::NextFailed) => Icon::Warning,
+            Message::Sidebar(SidebarAction::MarkAllRead) => Icon::Check,
             Message::AgentsUi(crate::agents_ui::Action::Open) => Icon::Agent,
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),
@@ -3286,7 +3304,12 @@ impl Cagents {
             Command::OpenSettings => self.dispatch(Message::Sidebar(SidebarAction::OpenSettings)),
             Command::OpenWorktrees => self.open_worktrees(),
             Command::OpenCandidates => self.open_candidates(None),
-            Command::NextDecision => self.dispatch(Message::Sidebar(SidebarAction::NextDecision)),
+            Command::NextDecision => self.dispatch(Message::DecisionInbox(
+                super::decision_inbox::Action::Go(super::decision_inbox::Way::Next),
+            )),
+            Command::PreviousDecision => self.dispatch(Message::DecisionInbox(
+                super::decision_inbox::Action::Go(super::decision_inbox::Way::Previous),
+            )),
             Command::RunSavedCommand => self.update_palette(Action::OpenCommands),
             Command::NewTerminal => self.dispatch(Message::NewTerminal),
             Command::NewEditor => self.dispatch(Message::NewEditor),

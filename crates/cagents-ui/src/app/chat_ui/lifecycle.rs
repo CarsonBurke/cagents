@@ -791,6 +791,10 @@ impl Cagents {
         // Durable holds what was last saved of these too, as it does unread
         // state: a draft written once would otherwise differ from durable at
         // every later save, each of which then copied the whole workspace.
+        let unsent_text = self.unsent_text();
+        if unsent_text != self.durable.unsent_text {
+            Arc::make_mut(&mut self.durable).unsent_text = unsent_text;
+        }
         if chat_drafts != self.durable.chat_drafts {
             Arc::make_mut(&mut self.durable).chat_drafts = chat_drafts;
         }

@@ -3,6 +3,7 @@ package dev.cagents.mobile.client
 import dev.cagents.mobile.protocol.Choice
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.PendingRequest
+import dev.cagents.mobile.protocol.RequestDetail
 import dev.cagents.mobile.protocol.RequestField
 import dev.cagents.mobile.protocol.RequestKind
 
@@ -67,12 +68,28 @@ fun buttonRows(actions: List<Choice>): List<List<Choice>> =
         if (open == null) rows + listOf(listOf(action)) else rows.dropLast(1) + listOf(listOf(open, action))
     }
 
-// What an ACP agent's answers say when they settle this request alone
-// (`ACP_ALLOW_ONCE_DESCRIPTION` in src/chat.rs).
-private val ONCE = setOf("Allow this time", "Refuse this time")
+// What an ACP agent's kinds of answer say, and the words on a button that
+// already say it (`says_more` in src/chat/subject.rs).
+private val SAID_BY = mapOf(
+    "allowthistime" to listOf("allowonce"),
+    "refusethistime" to listOf("deny"),
+    "rememberedafterthisrequest" to listOf("always", "never", "session"),
+)
+
+/** Whether the description tells the person something the label doesn't, as the desktop decides it. */
+internal val Choice.saysMore: Boolean
+    get() {
+        fun plain(text: String) = text.filter { it.isLetterOrDigit() }.lowercase()
+        val terms = plain(description)
+        val name = plain(label)
+        return terms.isNotEmpty() && terms != name && SAID_BY[terms].orEmpty().none { it in name }
+    }
 
 /** The prefix of a plan's approving actions, as `approve:acceptEdits` (`PLAN_APPROVAL` in src/chat.rs). */
 private const val PLAN_APPROVAL = "approve:"
+
+/** Approving a plan by going back to a mode that never asks. */
+private const val NEVER_ASKS = "approve:bypassPermissions"
 
 /** What the person is deciding. The API sends a plan as an approval; its actions tell it apart. */
 enum class DecisionKind { Approval, Plan, Question, Consent }
@@ -102,14 +119,25 @@ class Decision(val request: PendingRequest, directory: String? = null) {
         else -> DecisionKind.Approval
     }
 
-    /** Whether a child agent asks, which a Codex title leads with. */
-    val fromChildAgent: Boolean = request.title.startsWith(CHILD_PREFIX)
+    /**
+     * What an approval or a plan asks, as the computer took it apart; null
+     * from one that doesn't. An approval's parts without a heading come from
+     * a computer that doesn't send its command apart either.
+     */
+    private val asked = request.parts?.takeIf {
+        (kind == DecisionKind.Approval && it.heading.isNotBlank()) || kind == DecisionKind.Plan
+    }
+    private val heading: String = asked?.heading?.trim().orEmpty().takeIf { kind == DecisionKind.Approval }.orEmpty()
+
+    /** Whether a child agent asks, which a Codex title leads with, unless the headline says so itself. */
+    val fromChildAgent: Boolean = heading.isEmpty() && request.title.startsWith(CHILD_PREFIX)
     private val title = request.title.removePrefix(CHILD_PREFIX).trim()
 
-    private val parts: DescriptionParts = when (kind) {
+    /** The request read back out of its description, all that an older computer sends. */
+    private val text: DescriptionParts = when (kind) {
         // A plan is Markdown to read whole, fences and all.
         DecisionKind.Plan -> DescriptionParts(request.description.trim(), null, null)
-        else -> DescriptionParts.of(request.description, codexCommand = title == CODEX_COMMAND)
+        else -> DescriptionParts.of(request.description, codexCommand = asked == null && title == CODEX_COMMAND)
     }
 
     /**
@@ -117,7 +145,14 @@ class Decision(val request: PendingRequest, directory: String? = null) {
      * file and what else they need on lines of their own, which stay apart
      * rather than run together as one sentence. A plan is Markdown as written.
      */
-    val prose: String = if (kind == DecisionKind.Plan) parts.prose else parts.prose.keepingLines()
+    val prose: String = when {
+        kind == DecisionKind.Plan -> text.prose
+        asked != null -> asked.reason.trim()
+        else -> text.prose.keepingLines()
+    }
+
+    /** Whether [prose] is Markdown; a reason sent apart is plain, and drawn as written so nothing in it is hidden. */
+    val proseIsMarkdown: Boolean = kind == DecisionKind.Plan || asked == null
 
     /**
      * What a question says beyond its questions, such as that the agent can
@@ -126,18 +161,43 @@ class Decision(val request: PendingRequest, directory: String? = null) {
      */
     val questionNote: String? = request.description.trim().takeIf { kind == DecisionKind.Question && it.isNotEmpty() && !WAITING.matches(it) }
 
-    /** The command, patch or arguments, when the request carries them. */
-    val material: Material? = parts.material
+    /** The command or a tool's arguments, when the request carries them. */
+    val literal: Material? = when {
+        asked == null -> text.material?.takeUnless { it.isDiff }
+        asked.literal.isBlank() -> null
+        else -> Material(asked.literal, if (title == CODEX_COMMAND || text.material?.isCommand == true || namesFolder) "sh" else "text")
+    }
+
+    /** The patch of every file it would change. */
+    val patch: Material? = text.material?.takeIf { it.isDiff && (asked == null || asked.files.isNotEmpty()) }
+
+    /** What it is about, first of all: the command or arguments, else the patch. */
+    val material: Material? get() = literal ?: patch
+
+    /** The files it would change, where the computer names them apart. */
+    val files: List<String> = asked?.files.orEmpty()
+
+    /** What else would happen that the command or the patch doesn't show. */
+    val notes: List<String> = asked?.notes.orEmpty()
+
+    /** Facts with a name, such as the folder a command runs in. */
+    val details: List<RequestDetail> = asked?.details.orEmpty()
+    private val namesFolder: Boolean get() = asked?.details.orEmpty().any { it.label == FOLDER }
+
+    /** What of the request can't be shown here, as a sentence; empty when all of it is. */
+    val unshown: String = asked?.unshown?.trim().orEmpty().ifEmpty { if (files.isNotEmpty() && patch == null) UNSEEN_PATCH else "" }
 
     /** Where a command would run: the request's own, else the session's (see [directoryIsSessions]). */
-    val workingDirectory: String? = (parts.directory ?: directory?.takeIf { material?.isCommand == true })
-        ?.takeIf { it.isNotBlank() }
+    val workingDirectory: String? = (
+        text.directory.takeIf { asked == null }
+            ?: directory?.takeIf { literal?.isCommand == true && !namesFolder }
+        )?.takeIf { it.isNotBlank() }
 
     /**
      * Whether [workingDirectory] is only the session's, the request naming
      * none: Claude doesn't, and a command may run where an earlier one moved.
      */
-    val directoryIsSessions: Boolean = workingDirectory != null && parts.directory.isNullOrBlank()
+    val directoryIsSessions: Boolean = workingDirectory != null && (asked != null || text.directory.isNullOrBlank())
 
     /** The question the sheet asks, in a few words. */
     val headline: String = when (kind) {
@@ -145,6 +205,7 @@ class Decision(val request: PendingRequest, directory: String? = null) {
         DecisionKind.Question -> title
         DecisionKind.Consent -> title.ifBlank { "Waiting for you" }
         DecisionKind.Approval -> when {
+            heading.isNotEmpty() -> heading
             material?.isCommand == true || title == CODEX_COMMAND -> "Run this command?"
             material?.isDiff == true || title == CODEX_FILE_CHANGE -> "Make this change?"
             else -> PROVIDER_TOOL.matchEntire(title)?.let { "Allow ${it.groupValues[1]}?" }
@@ -156,14 +217,31 @@ class Decision(val request: PendingRequest, directory: String? = null) {
     val answerable: Boolean get() = request.actions.isNotEmpty()
 
     /**
-     * The one safe affirmative action, drawn as the primary: allowing this
-     * once, approving the plan in the first mode offered, or sending answers.
-     * Never a broader grant, and none where the provider offers no such action.
+     * The one safe affirmative action, given first: allowing this once,
+     * approving the plan, or sending answers. Never a broader grant, and none
+     * where no action is known to be that. The computer says which it is; its
+     * words tell only for an older one.
      */
-    val primary: Choice? = when (kind) {
-        DecisionKind.Plan -> request.actions.firstOrNull { it.id.startsWith(PLAN_APPROVAL) }
+    val primary: Choice? = when {
+        asked != null -> request.actions.firstOrNull { it.id == (asked.allows ?: asked.main) }
+        kind == DecisionKind.Plan -> request.actions.firstOrNull { it.id.startsWith(PLAN_APPROVAL) }
         else -> request.actions.firstOrNull { it.stake == Stake.Once }
     }
+
+    /**
+     * Whether [primary] may be drawn as the answer to give: for an approval,
+     * only when the computer vouches for it and all of the request can be
+     * shown.
+     */
+    val recommendsPrimary: Boolean =
+        primary != null && unshown.isEmpty() &&
+            if (asked != null) primary.id == asked.main else kind != DecisionKind.Approval && primary.id != NEVER_ASKS
+
+    /** Whether the request has to be read to its end before allowing it is recommended. */
+    val readFirst: Boolean get() = kind == DecisionKind.Approval || kind == DecisionKind.Plan
+
+    /** The way to refuse this request and nothing more, where the computer says which it is. */
+    private val refuses: Choice? = asked?.refuses?.let { id -> request.actions.firstOrNull { it.id == id && it != primary } }
 
     /**
      * The other affirmative actions, in the provider's order with the narrow
@@ -171,11 +249,18 @@ class Decision(val request: PendingRequest, directory: String? = null) {
      * exactly as the provider offers them.
      */
     val alternatives: List<Choice> = request.actions
-        .filter { it != primary && it.stake != Stake.Refuse }
+        .filter { it != primary && it != refuses && it.stake != Stake.Refuse }
         .sortedBy { if (kind == DecisionKind.Plan) 0 else it.stake.ordinal }
 
     /** The ways to refuse, in the provider's order. */
-    val refusals: List<Choice> = request.actions.filter { it != primary && it.stake == Stake.Refuse }
+    val refusals: List<Choice> = request.actions.filter { it != primary && (it == refuses || it.stake == Stake.Refuse) }
+
+    /**
+     * The answers after [primary], in the order they are given: the plain
+     * refusal beside it, where the computer says which that is, then what
+     * covers more, then any other way to refuse.
+     */
+    val others: List<Choice> = listOfNotNull(refuses) + alternatives + (refusals - setOfNotNull(refuses))
 
     /**
      * The answers whose descriptions say more than their labels, such as what
@@ -184,9 +269,10 @@ class Decision(val request: PendingRequest, directory: String? = null) {
      */
     val described: List<Choice> = when (kind) {
         DecisionKind.Question -> emptyList()
-        DecisionKind.Plan -> alternatives
-        else -> listOfNotNull(primary) + alternatives + refusals
-    }.filter { it.description.isNotBlank() && it.description !in ONCE }
+        // An older computer's label says what approving allows.
+        DecisionKind.Plan -> if (asked == null) alternatives else listOfNotNull(primary) + others
+        else -> listOfNotNull(primary) + others
+    }.filter { it.saysMore }
 
     /** The questions asked, for a question; a form's fields, for consent; a plan's feedback. */
     val fields: List<RequestField> get() = request.fields
@@ -248,6 +334,10 @@ class Decision(val request: PendingRequest, directory: String? = null) {
         const val CODEX_COMMAND = "Command approval"
         const val CODEX_FILE_CHANGE = "File change approval"
 
+        /** The detail that says where a command runs. */
+        const val FOLDER = "Folder"
+        const val UNSEEN_PATCH = "This change can\u2019t be shown here. See it on the computer before you allow it."
+
         /** What a question says when it only says the agent waits for the answer. */
         val WAITING = Regex("""\S+ is waiting for your answers?\.""")
 
@@ -307,6 +397,9 @@ fun type(answers: Answers, field: RequestField, text: String): Answers {
  * first fence that opens a line is what the agent says; the fence holds the
  * material, running to the last fence. Codex sends a command approval
  * unfenced, as its reason, the command and `Working directory: …`.
+ *
+ * A computer that sends [dev.cagents.mobile.protocol.RequestParts] says all of
+ * this apart, and only the patch is still read from here.
  */
 internal data class DescriptionParts(val prose: String, val material: Material?, val directory: String?) {
     companion object {

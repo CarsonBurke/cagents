@@ -471,10 +471,21 @@ impl Cagents {
         let target = match self.top_modal() {
             Some(ModalLayer::DaemonHealth) => return self.focus_daemon_health_after_cover(),
             Some(covered) => self.modal_focus_target(covered),
-            None => Some(self.workspace.focused().map_or_else(
-                || widget::Id::new(TOOLBAR_FOCUS_ID),
-                |card| self.card_keyboard_focus(card),
-            )),
+            // A chat still loading has no input yet; it takes the keyboard
+            // once that is drawn.
+            None => match self.workspace.focused() {
+                Some(card) => {
+                    self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+                    Some(self.card_keyboard_focus(card))
+                }
+                // A button, which is ringed only for someone on the keyboard.
+                None => {
+                    return crate::interaction::leave_keyboard_on(widget::Id::new(
+                        TOOLBAR_FOCUS_ID,
+                    ))
+                    .map(cosmic::Action::App);
+                }
+            },
         };
         target.map_or_else(Task::none, |target| {
             iced::widget::operation::focus(target).map(cosmic::Action::App)
@@ -710,12 +721,15 @@ impl Cagents {
             }
         }
         if self.feedback_close_blocker().is_some() {
-            controls.push(
-                crate::ui_controls::button::primary("Return to feedback")
-                    .on_press(Message::ReturnToFeedbackBeforeClose)
-                    .into(),
-            );
-            if self.candidates_ui.can_discard_draft() {
+            // Turned off, candidates are nowhere to return to.
+            if self.candidates_enabled() {
+                controls.push(
+                    crate::ui_controls::button::primary("Return to feedback")
+                        .on_press(Message::ReturnToFeedbackBeforeClose)
+                        .into(),
+                );
+            }
+            if self.candidates_ui.close_blocker().is_none() {
                 controls.push(
                     crate::ui_controls::button::destructive(
                         if self.candidates_ui.unsent_candidates().nth(1).is_some() {

@@ -1687,9 +1687,7 @@ impl Cagents {
                 let Some(window) = self.dialogs.transient_work_close else {
                     return Task::none();
                 };
-                if self.feedback_close_blocker().is_none()
-                    || !self.candidates_ui.discard_draft_before_close()
-                {
+                if self.feedback_close_blocker().is_none() || !self.candidates_ui.discard_unsent() {
                     return Task::none();
                 }
                 self.dialogs.transient_work_close = None;
@@ -2398,8 +2396,12 @@ impl Cagents {
             Message::BrowserAgent(action) => self.update_browser_agent(action),
             Message::ClipboardReadFailed => {
                 self.status = Some(
-                    TransientNotice::error(Raised::Asked, iced::runtime::clipboard::ReadError.to_string())
-                        .with_key(NoticeKey::ClipboardRead),
+                    TransientNotice::error(
+                        Raised::Asked,
+                        "Couldn't read the clipboard. Copy it again, then paste.",
+                    )
+                    .with_details(iced::runtime::clipboard::ReadError.to_string())
+                    .with_key(NoticeKey::ClipboardRead),
                 );
                 Task::none()
             }

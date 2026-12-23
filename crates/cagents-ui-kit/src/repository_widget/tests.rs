@@ -9849,9 +9849,9 @@ fn diff_runtime(card: CardId) -> (RepositoryRuntime, AsyncIdentity) {
 }
 
 /// A ready text diff carrying the labels the staged basis produces.
-fn staged_text_diff(model: DiffModel) -> RenderedDiff {
+pub(super) fn staged_text_diff(model: DiffModel) -> RenderedDiff {
     RenderedDiff::Text {
-        model,
+        model: Arc::new(model),
         old_label: "HEAD".into(),
         new_label: "Index".into(),
     }
@@ -13345,7 +13345,7 @@ fn find_navigation_reuses_cached_match_storage_and_open_starts_from_selection() 
     }
 }
 
-fn settle_find_tasks(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) {
+pub(super) fn settle_find_tasks(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) {
     use cosmic::iced::futures::StreamExt;
     tokio::runtime::Builder::new_current_thread()
         .build()
@@ -13361,6 +13361,7 @@ fn settle_find_tasks(runtime: &mut RepositoryRuntime, task: Task<RepositoryActio
                         assert!(matches!(
                             &action,
                             RepositoryAction::FindLoaded { .. }
+                                | RepositoryAction::DiffFindLoaded { .. }
                                 | RepositoryAction::FindReplacementLoaded { .. }
                         ));
                         pending.push(runtime.update(action));
@@ -15381,6 +15382,7 @@ fn fold_label_ink(font_size: f32, line_height: f32) -> (f32, (usize, usize)) {
             fold,
             hidden: rows,
             discussions: 1,
+            matches: 0,
         },
         gutter,
         width as f32,

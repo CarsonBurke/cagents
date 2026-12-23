@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     agent::ActivityState,
-    agent_execution::{Lineage, directory::Member},
+    agent_execution::{HostedSession, Lineage, directory::Member},
     chat::Launch,
     github::PullRequest,
     github_identity::GitHubRepoKey,
@@ -26,7 +26,7 @@ use crate::{
 };
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -223,7 +223,7 @@ impl Handle {
                 }
             }
         }
-        let sessions = Sessions::read(host)?;
+        let sessions = Sessions::read(host, worked.iter().map(|one| one.lineage))?;
         Ok(names
             .map(|names| {
                 shares(names, &by_name, &within)
@@ -506,13 +506,22 @@ pub(in super::super) struct Sessions<'a> {
     host: &'a SharedHost,
     /// One per lineage: a live one, if there is one.
     members: HashMap<Lineage, Member>,
-    /// Locates the chats that only a saved pane holds.
+    /// Agents of the lineages asked about that no window shows and this
+    /// daemon isn't hosting, by the session each was last in: they finished
+    /// before it started, say. Nobody put them away.
+    ended: HashMap<Lineage, TerminalId>,
+    /// Locates the chats that this daemon isn't hosting.
     saved: HashMap<TerminalId, Launch>,
 }
 
 impl<'a> Sessions<'a> {
-    pub(in super::super) fn read(host: &'a SharedHost) -> Result<Self, String> {
-        let (listed, saved) = agent_execution::sessions(host, true)?;
+    /// Reads every session there is, and what became of the agents of
+    /// `lineages` that have none now. It takes the registry's lock.
+    pub(in super::super) fn read(
+        host: &'a SharedHost,
+        lineages: impl IntoIterator<Item = Lineage>,
+    ) -> Result<Self, String> {
+        let (listed, mut saved) = agent_execution::sessions(host, true)?;
         let mut members = HashMap::new();
         for member in listed {
             match members.entry(member.session.lineage) {
@@ -526,18 +535,45 @@ impl<'a> Sessions<'a> {
                 }
             }
         }
+        let unlisted = lineages
+            .into_iter()
+            .filter(|lineage| !members.contains_key(lineage))
+            .collect::<BTreeSet<_>>();
+        let mut ended = HashMap::new();
+        if !unlisted.is_empty() {
+            let registry = agent_execution::registry(host)?;
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            for lineage in unlisted {
+                let Some(agent) = registry.agent_of_lineage(lineage)? else {
+                    continue;
+                };
+                if registry.was_put_away(&agent)? {
+                    continue;
+                }
+                let Some(session) = agent.session else {
+                    continue;
+                };
+                ended.insert(lineage, session.id());
+                if let HostedSession::Chat(session) = session {
+                    saved.insert(session.id, session.launch);
+                }
+            }
+        }
         Ok(Self {
             host,
             members,
+            ended,
             saved,
         })
     }
 
     /// What the newest session of `lineage` is doing.
     pub(in super::super) fn standing_of(&self, lineage: Lineage) -> Standing {
-        self.members
-            .get(&lineage)
-            .map_or(Standing::Closed, standing)
+        match self.members.get(&lineage) {
+            Some(member) => standing(member),
+            None if self.ended.contains_key(&lineage) => Standing::Exited,
+            None => Standing::Closed,
+        }
     }
 
     /// The agent in `session`, which is in a card's worktree.
@@ -566,7 +602,11 @@ impl<'a> Sessions<'a> {
                 },
         } = *share;
         let member = self.members.get(&last.lineage);
-        let session = member.map_or(last.session, |member| member.session.id);
+        let ended = self.ended.get(&last.lineage).copied();
+        let session = member
+            .map(|member| member.session.id)
+            .or(ended)
+            .unwrap_or(last.session);
         let moved_on =
             agent_execution::conversation_id(self.host, session, self.saved.get(&session))
                 .map_or(last.left, |now| now != last.conversation);
@@ -583,7 +623,9 @@ impl<'a> Sessions<'a> {
             state: match member {
                 Some(member) => standing(member),
                 // A shell its agent has left.
-                None if agent_execution::live_session(self.host, session).is_some() => {
+                None if ended.is_some()
+                    || agent_execution::live_session(self.host, session).is_some() =>
+                {
                     Standing::Exited
                 }
                 None => Standing::Closed,

@@ -24,6 +24,9 @@
 #       someone who can push unless authorCanPushToRepository is false.
 #       fixtureCommits lists its commits' IDs, oldest first, or else it has
 #       only its head.
+#   home/.config/fixture-forge-base-checks.json  An array of checks in the
+#       shape of a seed's statusCheckRollup, which the last commit of every
+#       base branch has. Without it, that commit has none.
 #   home/.config/fixture-forge-issues.json  An array of issues, each with
 #       number, url (https://github.com/OWNER/NAME/issues/N), title, state
 #       (OPEN or CLOSED) and updatedAt, and optionally stateReason
@@ -921,6 +924,20 @@ api() {
                     {data: {repository: {pullRequest: {commits: {nodes: [{commit: {oid: .headRefOid,
                         statusCheckRollup: {contexts: (.statusCheckRollup // [] | contexts($from)
                             | del(.totalCount))}}}]}}}}}'
+                ;;
+            'query CagentsBaseChecks('*)
+                # How a pull request's checks fare without its changes.
+                check_seed
+                base_checks=$config/fixture-forge-base-checks.json
+                [ -f "$base_checks" ] || base_checks=/dev/null
+                ! "$include" || headers '200 OK' graphql
+                jq -cn --slurpfile checks "$base_checks" "$checks_jq"'
+                    ($checks[0] // []) as $checks
+                    | {data: {repository: {
+                        ref: {target: {history: {nodes: [{statusCheckRollup:
+                            (if ($checks | length) == 0 then null
+                             else {contexts: ($checks | contexts(0))} end)}]}}},
+                        pullRequest: {commits: {nodes: []}}}}}'
                 ;;
             'query('*'pullRequest(number:$number){headRefName headRefOid maintainerCanModify '*) review_read checkout ;;
             'query('*'pullRequest(number:$number){'*'reviews(first:10,'*) review_read context ;;
