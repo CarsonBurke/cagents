@@ -422,7 +422,9 @@ impl RepositoryRuntime {
                             document.device_revision = device_revision;
                             return self.reload_in_place(identity.card, text, content_hash);
                         }
-                        if unavailable || held {
+                        // Text whose file went away or stopped being text is
+                        // nowhere else, so nothing but text replaces it.
+                        if unavailable || held || document.disk_problem.is_some() {
                             if let Ok(LoadedFile {
                                 content: FileContent::Editable { content_hash, .. },
                                 ..

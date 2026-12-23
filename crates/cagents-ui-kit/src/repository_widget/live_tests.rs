@@ -223,13 +223,14 @@ async fn unavailable_clean_buffer_retention_contract(selected: &str) {
             runtime
                 .save_error()
                 .unwrap()
-                .contains("Your text is preserved")
+                .contains("Your text is kept here")
         );
         if linked {
             assert!(
-                runtime.save_error().unwrap().contains(
-                    "link.txt is a symbolic link to target/live.txt, which does not exist."
-                )
+                runtime
+                    .save_error()
+                    .unwrap()
+                    .contains("link.txt was deleted or moved")
             );
             #[cfg(target_os = "linux")]
             assert_eq!(
@@ -247,9 +248,8 @@ async fn unavailable_clean_buffer_retention_contract(selected: &str) {
             settle(&mut runtime, task).await;
             assert!(runtime.is_dirty());
         } else {
-            // A stale/no-op Save must not orphan the observer diagnostic.
-            assert!(!runtime.can_save());
-            drop(runtime.request_save(card, false));
+            // Its text is nowhere else now, so it can be saved unedited.
+            assert!(runtime.can_save());
         }
         drop(runtime.auto_save_task(card));
         assert!(runtime.auto_save_pending.is_none());
@@ -374,9 +374,8 @@ async fn unavailable_symlink_target_stays_watched_after_a_failed_explicit_reload
         &original,
         &runtime.retained_editor_root().unwrap()
     ));
-    // A watcher recovery clears only its own warning; the failed foreground
-    // Reload keeps its established explicit recovery semantics.
-    assert!(runtime.save_error().is_some());
+    // The file is back as it was, so nothing is left to say about it.
+    assert!(runtime.save_error().is_none());
     let task = runtime.update(RepositoryAction::Reload { card });
     settle(&mut runtime, task).await;
     assert_eq!(runtime.editor_text().as_deref(), Some("saved text"));
@@ -784,7 +783,7 @@ async fn dirty_buffer_survives_change_deletion_and_explicit_reload() {
         runtime
             .save_error()
             .unwrap()
-            .contains("your edits were kept")
+            .contains("Your text is kept here")
     );
     assert_eq!(runtime.cursor_position(), cursor);
     assert_eq!(runtime.find_query, "unsaved");
@@ -846,7 +845,7 @@ async fn dirty_buffer_survives_change_deletion_and_explicit_reload() {
         runtime
             .save_error()
             .unwrap()
-            .contains("your edits were kept")
+            .contains("Your text is kept here")
     );
     assert!(
         watch.error().is_none(),

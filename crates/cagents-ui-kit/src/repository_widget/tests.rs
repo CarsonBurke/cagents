@@ -3011,15 +3011,20 @@ fn failed_or_noneditable_reload_keeps_unsaved_text_selection_and_history() {
         assert!(document.dirty);
         assert!(document.history.can_undo() && !document.history.can_redo());
         let detail = runtime.save_error().unwrap();
-        assert!(detail.contains("your edits were kept"), "{detail}");
+        assert!(detail.contains("Your text is kept here"), "{detail}");
+        let problem = document.disk_problem.as_ref().unwrap();
         let expected = match replacement {
-            "deleted" => "on this device",
+            "deleted" => {
+                assert_eq!(*problem, DiskProblem::Deleted);
+                ""
+            }
             "binary" => "binary data",
             "invalid utf8" => "not valid UTF-8",
             "oversize" => "editable files are limited",
             _ => unreachable!(),
         };
-        assert!(detail.contains(expected), "{replacement}: {detail}");
+        let cause = problem.cause().unwrap_or_default();
+        assert!(cause.contains(expected), "{replacement}: {cause}");
         assert!(runtime.is_dirty() && runtime.blocks_navigation());
         assert!(
             matches!(runtime.take_lsp_intents().as_slice(), [LspIntent::Open { text, version: open_version, .. }] if text == &LspChangeText::from(edited.as_str()) && *open_version == version)
@@ -3438,7 +3443,7 @@ fn reload_and_overwrite_resolve_post_persist_durability_warning_explicitly() {
             .error
             .as_deref()
             .unwrap()
-            .contains("your edits were kept")
+            .contains("Your text is kept here")
     );
 
     let mut reloaded = RepositoryRuntime::post_persist_warning_fixture(card);
