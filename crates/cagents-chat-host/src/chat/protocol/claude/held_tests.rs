@@ -279,7 +279,7 @@ fn messages_a_stop_is_still_withdrawing_keep_their_order_over_a_reset() {
     }
     adapter.interrupt_by_reader().unwrap();
     let reset = adapter
-        .receive(json!({"type":"conversation_reset","session_id":"s2"}))
+        .receive(json!({"type":"conversation_reset","session_id":"5f0c1d52-6a55-4c1e-9b51-0f2f3a7f3c02"}))
         .unwrap();
     assert_eq!(
         listed(&reset),
@@ -293,7 +293,7 @@ fn a_command_leaves_what_a_stop_left_waiting() {
     let (mut adapter, _) = stopped();
     assert_eq!(written(&send(&mut adapter, "/clear")), ["/clear"]);
     let reset = adapter
-        .receive(json!({"type":"conversation_reset","session_id":"s2"}))
+        .receive(json!({"type":"conversation_reset","session_id":"5f0c1d52-6a55-4c1e-9b51-0f2f3a7f3c02"}))
         .unwrap();
     assert_eq!(listed(&reset), Some(vec!["first", "second"]));
     assert_eq!(adapter.held.len(), 2);
