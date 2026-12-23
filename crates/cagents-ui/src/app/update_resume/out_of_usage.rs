@@ -148,7 +148,10 @@ impl Cagents {
     }
 
     /// Those at `state` that this window holds a tab for.
-    pub(super) fn resting_here(&self, state: LimitWaitState) -> impl Iterator<Item = &LimitWaitView> {
+    pub(super) fn resting_here(
+        &self,
+        state: LimitWaitState,
+    ) -> impl Iterator<Item = &LimitWaitView> {
         let waits = &self.update_resume.waits;
         waits.resting.iter().filter(move |wait| {
             wait.state == state
