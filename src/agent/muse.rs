@@ -499,7 +499,11 @@ mod tests {
         let duplicate = log_path(directory.path(), "2026", SESSION);
         fs::create_dir_all(duplicate.parent().unwrap()).unwrap();
         fs::write(duplicate, "duplicate").unwrap();
-        assert!(open_session_log(&root, SESSION).unwrap_err().contains("more than one"));
+        assert!(
+            open_session_log(&root, SESSION)
+                .unwrap_err()
+                .contains("more than one")
+        );
     }
 
     #[test]

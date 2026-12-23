@@ -3204,8 +3204,9 @@ impl ChannelNameObservation {
         *source == crate::model::ChannelTitleSource::Provider
             || self.replaces
             // What builds before this one saved may be a name Muse picked at
-            // random, which only the conversation tells from a title.
-            || provider == Provider::Muse
+            // random. `check_muse_titles` tells those from a name the person
+            // gave by Muse's log, which is out of reach on another device.
+            || (provider == Provider::Muse && crate::device::is_remote())
             || crate::workspace_model::is_unnamed_chat(current, provider)
             || current.eq_ignore_ascii_case(title)
             || self

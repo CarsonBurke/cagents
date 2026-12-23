@@ -541,10 +541,10 @@ impl Cagents {
         // A terminal retitled, moved or closed can make another's title
         // ambiguous or plain again, which only the full pass renumbers.
         let mut retitled = false;
-        let titles = {
+        let (titles, names) = {
             let roots = self.indexed_worktree_roots();
             let channeled = worktree_ui::channeled_cards(&self.durable);
-            cards
+            let titles = cards
                 .iter()
                 .map(|id| {
                     let title = self.card_state(*id).and_then(|card| {
@@ -552,25 +552,8 @@ impl Cagents {
                     });
                     (*id, title)
                 })
-                .collect::<Vec<_>>()
-        };
-        for (id, title) in titles {
-            let id = &id;
-            if self.chrome_ui.terminal_titles.get(id) != title.as_ref() {
-                retitled = true;
-                match title {
-                    Some(title) => self.chrome_ui.terminal_titles.insert(*id, title),
-                    None => self.chrome_ui.terminal_titles.remove(id),
-                };
-            }
-        }
-        if retitled && self.find_ambiguous_terminals() {
-            return self.sync_chrome();
-        }
-        // So can a chat, for the chats beside it.
-        let names = {
-            let roots = self.indexed_worktree_roots();
-            cards
+                .collect::<Vec<_>>();
+            let names = cards
                 .iter()
                 .map(|id| {
                     let name = self.card_state(*id).and_then(|card| {
@@ -588,8 +571,23 @@ impl Cagents {
                     });
                     (*id, name)
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (titles, names)
         };
+        for (id, title) in titles {
+            let id = &id;
+            if self.chrome_ui.terminal_titles.get(id) != title.as_ref() {
+                retitled = true;
+                match title {
+                    Some(title) => self.chrome_ui.terminal_titles.insert(*id, title),
+                    None => self.chrome_ui.terminal_titles.remove(id),
+                };
+            }
+        }
+        if retitled && self.find_ambiguous_terminals() {
+            return self.sync_chrome();
+        }
+        // So can a chat, for the chats beside it.
         let mut renamed = false;
         for (id, name) in names {
             renamed |= self.chrome_ui.chat_names.set(id, name);

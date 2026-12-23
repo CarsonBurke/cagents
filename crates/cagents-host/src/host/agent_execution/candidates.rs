@@ -47,9 +47,13 @@ pub(in crate::host) fn author(
         }
         snapshot.items.last().map(|item| item.id.clone())
     });
-    let identity = super::directory::live_session(host, session).map(|live| identity(&live));
+    let live = super::directory::live_session(host, session);
     let registry = registry(host)?;
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let identity = live.map(|live| AuthorIdentity {
+        title: live.shown_name(&registry),
+        provider: live.provider,
+    });
     let saved_channel = registry
         .session_channels(&[session])?
         .remove(&session)

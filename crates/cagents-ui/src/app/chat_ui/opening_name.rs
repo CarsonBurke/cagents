@@ -36,7 +36,7 @@ fn read(launch: &chat::Launch) -> Result<Option<String>, ReadFailure> {
 
 /// A pane saved under a name Muse picked, and what to call it instead.
 #[derive(Debug, Clone)]
-pub(super) struct Retitle {
+pub struct Retitle {
     card: CardId,
     picked: String,
     title: String,
