@@ -3039,9 +3039,10 @@ impl Cagents {
             .find_map(|runtime| runtime.restart_blocker())
     }
     /// The conversation a close of `card` would stop while it is working, or
-    /// while something it left running goes on, and whether that is known. This window may be unable to tell: it is still
-    /// attaching, failed to attach to a start made elsewhere, or still holds
-    /// the draft that start came from.
+    /// while something it left running goes on, and whether that is known.
+    /// This window may be unable to tell: it is still attaching, failed to
+    /// attach to a start made elsewhere, or still holds the draft that start
+    /// came from.
     pub(in crate::app) fn chat_working_session(&self, card: CardId) -> Option<(TerminalId, bool)> {
         let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| &state.kind) else {
             return None;
