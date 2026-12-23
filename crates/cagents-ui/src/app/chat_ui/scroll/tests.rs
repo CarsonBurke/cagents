@@ -5236,10 +5236,9 @@ fn moving_while_a_message_is_prepared_keeps_the_conversation_on_screen() {
             pending,
             ..Observed::new(target)
         }
-        .view(widget::column::with_children(
-            ids.map(|id| item(id, widget::Space::new().height(500).width(Length::Fill)))
-                .into(),
-        ))
+        .view(widget::column::with_children(ids.map(|id| {
+            item(id, widget::Space::new().height(500).width(Length::Fill))
+        })))
     };
     let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, 400.0));
     assert!(memory.unread(None));

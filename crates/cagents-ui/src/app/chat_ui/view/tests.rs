@@ -5144,7 +5144,7 @@ fn a_conversation_opened_for_the_first_time_shows_its_messages_together() {
     drop(reader.fresh_frame());
     reader.publish(|snapshot| {
         snapshot.items = vec![
-            Arc::new(said("asked", chat::Role::User, "Read it to me".into())),
+            Arc::new(said("asked", chat::Role::User, "Read it to me")),
             Arc::new(cold_rich()),
         ];
     });
@@ -5172,7 +5172,7 @@ fn a_conversation_opened_for_the_first_time_shows_its_messages_together() {
 
 #[test]
 fn an_answer_that_arrives_while_read_hides_nothing() {
-    let mut reader = NativeReader::new(&[said("asked", chat::Role::User, "Read it to me".into())]);
+    let mut reader = NativeReader::new(&[said("asked", chat::Role::User, "Read it to me")]);
     reader.drain();
     drop(reader.fresh_frame());
     reader.publish(|snapshot| snapshot.items.push(Arc::new(cold_rich())));
