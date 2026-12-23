@@ -12,6 +12,7 @@ registered, or else every steps file its branch changes. A steps file is what
 `native-evidence pair --steps` takes, with these comment lines in it:
 
   # evidence options: --width 1200 --codex tool-rows   (required; may be empty)
+  # evidence both: list menu                           pictures both sides must have
   # evidence after-only: undone undone-new             pictures Before can't have
   # evidence before-only: old-notice                   and those After can't
   # evidence optional: tooltip                         fine to miss on either side
@@ -60,12 +61,13 @@ from dataclasses import dataclass, field
 ROOT = Path(__file__).resolve().parents[1]
 STATE = Path(os.environ.get("CAGENTS_EVIDENCE_BATCH_STATE") or Path.home() / ".local/state")
 REGISTERED = STATE / "cev-steps" / "batch"
-KEYS = ("options", "after-only", "before-only", "optional", "before")
+KEYS = ("options", "both", "after-only", "before-only", "optional", "before")
 HEADER = re.compile(r"^#\s*evidence ([a-z-]+):[ \t]*(.*?)\s*$", re.MULTILINE)
 SHOT = re.compile(r"(before|after)-(.+)\.webp")
 STOPPED = "steps-stopped"
 TASK_LENGTH = 18  # What native-evidence-remote accepts.
 SHEET_HEIGHT = 16000  # WebP holds at most 16383 pixels a side.
+WARNINGS = 8  # Problems a sheet lists; the report has them all.
 FEW = 200  # Pixels: a caret or a digit rather than a change.
 
 
@@ -312,7 +314,7 @@ class Pair:
             self.problems.append(f"the capture failed with status {status}: {last_line(self.log)}")
         only = {"after": self.steps.names("after-only"), "before": self.steps.names("before-only")}
         optional = self.steps.names("optional")
-        for name in sorted((only["after"] | only["before"]) - taken.keys()):
+        for name in sorted((self.steps.names("both") | only["after"] | only["before"]) - taken.keys()):
             taken[name] = {}
         # In the order After took them, which is the order of its steps.
         rows = []
@@ -344,7 +346,7 @@ class Pair:
         # Where a side stopped is for finding out why, not for publishing.
         shown = [path for row in rows if row.name != STOPPED for path in row.sides.values()]
         self.problems += self.identities(shown) if shown else []
-        self.sheets = sheets(self.directory / f"{self.name}.webp", self.heading(revisions), rows)
+        self.sheets = sheets(self.directory / f"{self.name}.webp", self.heading(revisions), rows, self.problems)
 
     def heading(self, revisions: dict[str, str]) -> str:
         sides = (f"{side.capitalize()}: {revisions[side][:10]}" for side in ("before", "after") if side in revisions)
@@ -419,8 +421,8 @@ def font() -> list[str]:
     return []
 
 
-def sheets(target: Path, heading: str, rows: list[Row]) -> list[Path]:
-    """The rows at full size under each other, on as many sheets as they need."""
+def sheets(target: Path, heading: str, rows: list[Row], problems: list[str]) -> list[Path]:
+    """What is wrong, then the rows at full size under each other, on as many sheets as they need."""
     for old in target.parent.glob(f"{target.stem}*.webp"):
         if re.fullmatch(rf"{re.escape(target.stem)}(-sheet\d+)?", old.stem):
             old.unlink()
@@ -443,18 +445,23 @@ def sheets(target: Path, heading: str, rows: list[Row]) -> list[Path]:
         return ["(", "-size", f"{width}x{height}", f"xc:{'#7a1f1f' if text == 'MISSING' else '#3c4043'}", *face,
                 "-fill", "white", "-pointsize", "36", "-gravity", "center", "-annotate", "0", f" {text}", ")"]
 
+    warnings = []
+    if problems:
+        shown = problems if len(problems) <= WARNINGS else [*problems[:WARNINGS - 1], "and more; see the report"]
+        for text in ("NOT COMPLETE", *shown):
+            warnings += strip(text, 28, "#7a1f1f")
     pages: list[list[Row]] = [[]]
     used = 0
     for row in rows:
         height = max((sizes[path][1] for path in row.sides.values()), default=120) + 60
-        if pages[-1] and used + height > SHEET_HEIGHT - 80:
+        if pages[-1] and used + height > SHEET_HEIGHT - 80 - 56 * (WARNINGS + 1):
             pages.append([])
             used = 0
         pages[-1].append(row)
         used += height
     made = []
     for number, page in enumerate(pages, 1):
-        command = ["-background", "#202124", *strip(f"{heading}   Before left, After right", 28)]
+        command = ["-background", "#202124", *strip(f"{heading}   Before left, After right", 28), *warnings]
         for row in page:
             height = max((sizes[path][1] for path in row.sides.values()), default=120)
             command += [*strip(f"{row.name}   {row.note}", 22),

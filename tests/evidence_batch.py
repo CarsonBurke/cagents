@@ -192,6 +192,17 @@ class EvidenceBatch(unittest.TestCase):
         self.change("11", {"a.sh": "# evidence options:\n# evidence after-only: undone\nshot list $side\n"})
         self.assertIn("after-undone is missing", self.run_batch("11", status=1))
 
+    def test_a_sheet_says_what_is_wrong_and_shows_what_was_never_taken(self) -> None:
+        self.change("11", {"a.sh": "# evidence options:\n# evidence both: list\ndrive click Missing button\n"
+                                   "shot list $side\n"})
+        report = self.run_batch("11", status=1)
+        self.assertIn("before-list is missing", report)
+        self.assertIn("after-list is missing", report)
+        sheet = self.sheet("b1-11")
+        self.assertIn("NOT COMPLETE", sheet)
+        self.assertIn("the after side stopped at: click Missing button", sheet)
+        self.assertEqual(sheet.count("MISSING"), 2)
+
     def test_a_pair_that_shows_no_difference_is_said_and_does_not_fail(self) -> None:
         self.change("11", {"a.sh": "# evidence options:\nshot same x\nshot blink \"caret $side\"\nshot list $side\n"})
         report = self.run_batch("11")

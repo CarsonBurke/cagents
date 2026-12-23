@@ -4084,19 +4084,22 @@ ordinary steps file with its session's options in a comment:
 
 ```sh
 # evidence options: --width 1200 --codex tool-rows
+# evidence both: list menu
 # evidence after-only: undone
 ```
 
-`after-only` and `before-only` name the pictures the other side can't have, so
-that any other missing picture counts as missing. `optional` names pictures that
+`both` names the pictures each side must have: without it, one that neither side
+reached goes unnoticed. `after-only` and `before-only` name those the other side
+can't have. `optional` names pictures that
 may be missing, and `before: REV` gives the file a before revision of its own.
 `scripts/evidence-batch steps CHANGE...` prints what a run would use.
 
 Before anything runs, the command refuses a change with no steps, or that isn't
-in the union, and it says when the union has an earlier head of one. It reports each change as it finishes: where a side
-stopped, which pictures are missing, which pairs show no difference, and
-which may show an identity. It makes a contact sheet for each, Before left and
-After right, in `~/.local/state/cev-batch/BATCH` here and on the build host.
+in the union, and it says when the union has an earlier head of one. It reports
+each change as it finishes: where a side stopped, which pictures are missing,
+which pairs show no difference, and which may show an identity. It makes a
+contact sheet for each, Before left and After right, with anything wrong in red
+at the top, in `~/.local/state/cev-batch/BATCH` here and on the build host.
 Running it again takes only what wasn't complete. Look at every sheet before
 publishing: the command can't tell whether a picture shows the change.
 Say in each pull request that its After images show the union, and what is in it.
