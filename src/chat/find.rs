@@ -108,9 +108,9 @@ pub struct Found {
     /// [`Request::known`].
     #[serde(default)]
     pub known: Option<u64>,
-    /// The place before the newest item this answer covered. Asking for what
-    /// comes after it finds what has been added since, that item's own
-    /// growth among it.
+    /// Where in the newest item this answer covered a search goes on once it
+    /// has grown. Asking for what comes after it finds what has been added
+    /// since.
     #[serde(default)]
     pub newest: Option<Place>,
     /// When the oldest item this answer covered that has a time was written,

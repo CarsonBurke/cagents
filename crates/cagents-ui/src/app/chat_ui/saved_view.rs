@@ -552,6 +552,28 @@ mod tests {
         assert_eq!(runtime.snapshot.items.len(), 3);
     }
 
+    /// Find goes through the saved conversation too, and brings in a match
+    /// that isn't loaded.
+    #[test]
+    fn find_steps_through_the_saved_conversation() {
+        let (mut app, card, target) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        let mut loaded = page("The shed is tidy.");
+        loaded.history.before = 200;
+        let handle = saved(&app, card, loaded);
+        answer(&mut app, view, Ok(handle));
+        drop(find_navigation::find_for_test(
+            &mut app,
+            target,
+            "needle".into(),
+        ));
+        drop(found_before_the_window(&mut app, target));
+        drop(find_navigation::step_for_test(&mut app, target, true));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.find_count(), "1 of 1");
+        assert!(runtime.commands.repeats(&Command::Seek { index: 100 }));
+    }
+
     /// Sending connects the chat once, then delivers the message once.
     #[test]
     fn sending_connects_first_and_delivers_once() {

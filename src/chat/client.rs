@@ -3294,6 +3294,10 @@ impl ClientHandle {
             .remove(&id);
         result
     }
+    /// The conversation this connection is attached to, as its daemon knows it.
+    pub fn id(&self) -> TerminalId {
+        self.inner.id
+    }
     /// Whether this chat's daemon finds text in a conversation.
     pub fn finds(&self) -> bool {
         self.inner.can_find

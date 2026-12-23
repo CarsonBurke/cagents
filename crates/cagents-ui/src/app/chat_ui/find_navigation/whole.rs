@@ -9,7 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How soon the provider's earlier messages are looked for again.
+/// How soon the provider's earlier messages are looked for again, and a
+/// conversation that lost items is searched again.
 const EARLIER_PAUSE: Duration = Duration::from_millis(250);
 /// How often what an agent adds outside the loaded window is searched.
 const NEWER_PAUSE: Duration = Duration::from_secs(2);
@@ -70,6 +71,8 @@ pub(in crate::app::chat_ui) enum Loaded {
     Whole,
     /// The daemon or the chat's own process predates the search.
     Older,
+    /// The chat isn't connected, and nothing else reads its conversation.
+    Unconnected,
     Failed,
 }
 
@@ -81,8 +84,20 @@ pub(in crate::app::chat_ui) enum Missing {
     Unread(Option<u64>),
     NeedsResume,
     Older,
+    Unconnected,
     Failed,
 }
+
+/// What a search that starts over goes back to once it is found again.
+#[derive(Debug)]
+struct Again {
+    /// The current match, and where it was.
+    current: Option<(String, u64)>,
+    want: Option<Want>,
+}
+
+/// Which match the reader is at, from one, and of how many.
+pub(in crate::app::chat_ui) type Count = (Option<usize>, usize);
 
 /// What to ask the daemon next, and how long to wait before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,8 +112,9 @@ pub(in crate::app::chat_ui) struct Whole {
     hits: BTreeMap<u64, Hit>,
     current: Option<u64>,
     want: Option<Want>,
-    /// The first and last item on screen when the reader began to type.
-    /// `None` inside where the screen told nothing.
+    /// The first and last item on screen when the reader began to type, or
+    /// the match they have stepped to since. `None` inside where the screen
+    /// told nothing.
     origin: Option<Option<(u64, u64)>>,
     /// Where the window is brought for a match outside it, and how often it
     /// has been asked for.
@@ -121,6 +137,11 @@ pub(in crate::app::chat_ui) struct Whole {
     /// What the conversation's generation was when its end was last asked for.
     newer: Option<(u64, Instant)>,
     retry: bool,
+    /// Set while a conversation that lost items is searched again, with the
+    /// count to show until there is a new one and how long to wait first.
+    again: Option<Again>,
+    last: Option<Count>,
+    pause: Duration,
     /// The search in flight, by its query's epoch, and whether it is waiting
     /// rather than searching.
     asked: Option<(u64, bool)>,
@@ -149,8 +170,58 @@ impl Whole {
             asked: self.asked,
             current: current.as_ref().map(|(at, _)| *at),
             hits: current.into_iter().collect(),
+            again: self.again.take(),
+            last: self.last,
+            pause: self.pause,
             ..Self::default()
         };
+    }
+    /// Searches again where items went and nothing known can be placed any
+    /// more. A window yet to hear of it would find the same, so one that
+    /// comes to nothing waits longer.
+    fn lost(&mut self) {
+        let pause = if self.again.is_some() {
+            NEWER_PAUSE
+        } else {
+            EARLIER_PAUSE
+        };
+        let last = self.count();
+        let again = self.again.take().unwrap_or_else(|| Again {
+            current: self.current().map(|hit| hit.item.clone()).zip(self.current),
+            want: self.want.or(self.arriving.map(|_| Want::Nearest)),
+        });
+        *self = Self {
+            want: self.want.filter(|_| again.current.is_none()),
+            origin: self.origin,
+            asked: self.asked,
+            again: Some(again),
+            last,
+            pause,
+            ..Self::default()
+        };
+    }
+    /// Goes back to the match a search that started over had come to, once
+    /// it is found or known to be gone.
+    fn found_again(&mut self) {
+        let settled = self.settled();
+        if settled {
+            self.last = None;
+        }
+        let Some(again) = &self.again else {
+            return;
+        };
+        if let Some((item, was)) = &again.current {
+            let at = self.hits.iter().find(|(_, hit)| hit.item == *item);
+            let at = at.map(|(at, _)| *at);
+            if at.is_none() && !settled {
+                return;
+            }
+            self.current = at.or(Some(*was));
+            self.want = again.want.or(at.is_none().then_some(Want::Nearest));
+        } else if !settled {
+            return;
+        }
+        self.again = None;
     }
     pub(in crate::app::chat_ui) fn clear(&mut self) {
         *self = Self {
@@ -163,6 +234,9 @@ impl Whole {
         self.want = None;
         self.arriving = None;
         self.origin = None;
+        if let Some(again) = &mut self.again {
+            again.want = None;
+        }
     }
     pub(super) fn needs_origin(&self) -> bool {
         self.origin.is_none()
@@ -172,11 +246,15 @@ impl Whole {
     }
     pub(super) fn step(&mut self, forward: bool) {
         self.arriving = None;
-        self.want = Some(match self.current {
-            None => Want::First,
-            Some(_) if forward => Want::Next,
-            Some(_) => Want::Previous,
-        });
+        let next = if forward { Want::Next } else { Want::Previous };
+        if let Some(again) = self.again.as_mut().filter(|again| again.current.is_some()) {
+            again.want = Some(next);
+            return;
+        }
+        if let Some(at) = self.current {
+            self.origin = Some(Some((at, at)));
+        }
+        self.want = Some(self.current.map_or(Want::First, |_| next));
     }
 
     /// Brings what is known up to `places`, the window's, where earlier
@@ -312,10 +390,12 @@ impl Whole {
         loaded: Option<Loaded>,
         now: Instant,
     ) -> Option<Ask> {
-        if let Some(loaded) = loaded
-            && self.progress == Progress::Unasked
-        {
-            self.progress = Progress::Loaded(loaded);
+        if let Some(loaded) = loaded {
+            if !matches!(self.progress, Progress::Done(..)) {
+                self.progress = Progress::Loaded(loaded);
+            }
+            self.retry = false;
+            return None;
         }
         if self.busy(epoch) {
             return None;
@@ -323,7 +403,7 @@ impl Whole {
         let retry = self.retry;
         let ask = |from, after| Ask { from, retry, after };
         let ask = match self.progress {
-            Progress::Unasked => ask(Start::Newest, Duration::ZERO),
+            Progress::Unasked => ask(Start::Newest, std::mem::take(&mut self.pause)),
             Progress::Searching(place) => ask(Start::Before(place), Duration::ZERO),
             Progress::Waiting(place, _) => ask(Start::Before(place), EARLIER_PAUSE),
             Progress::Done(place, _) if retry => {
@@ -392,11 +472,16 @@ impl Whole {
         };
         if let Some((was, now)) = placed {
             if now < was {
-                // Items went, so nothing known can be placed any more.
-                self.clear();
+                self.lost();
                 return;
             }
             self.shift(now - was);
+        }
+        if ask.from == Start::Newest && self.again.is_some() {
+            // A window that had not heard of the lost items found these where
+            // nothing is now.
+            let window = &self.window.items;
+            self.hits.retain(|at, _| window.contains(at));
         }
         let reading = self.current().map(|hit| hit.item.clone());
         for found in found.matches {
@@ -479,6 +564,7 @@ impl Whole {
 
     /// The match the reader goes to now, once no nearer one can turn up.
     pub(super) fn go(&mut self) -> Option<u64> {
+        self.found_again();
         let want = self.want?;
         let key = |found: Option<(&u64, &Hit)>| found.map(|(at, _)| *at);
         let first = key(self.hits.first_key_value());
@@ -486,9 +572,8 @@ impl Whole {
         let settled = self.settled();
         let to = match want {
             Want::First => {
-                let (top, bottom) = self.origin?.unwrap_or((u64::MAX, u64::MAX));
                 let end = self.window.items.end.saturating_sub(1);
-                let (top, bottom) = (top.min(end), bottom.min(end));
+                let (top, bottom) = self.origin?.unwrap_or((end, end));
                 key(self.hits.range(..=bottom).next_back())
                     .filter(|at| self.covers(*at, bottom))
                     .or_else(|| {
@@ -523,7 +608,11 @@ impl Whole {
             }
             return None;
         }
+        if want != Want::First {
+            self.origin = Some(to.map(|at| (at, at)));
+        }
         self.want = None;
+        self.last = None;
         self.current = to;
         to
     }
@@ -551,6 +640,19 @@ impl Whole {
         self.arriving = None;
     }
 
+    /// The match the reader is at or on the way to.
+    pub(super) fn place(&self) -> Option<u64> {
+        self.arriving().or(self.current)
+    }
+    /// What the search came to, once it is known. While a conversation that
+    /// lost items is searched again, what it came to before.
+    pub(in crate::app::chat_ui) fn count(&self) -> Option<Count> {
+        if self.settled() {
+            Some((self.rank(), self.len()))
+        } else {
+            self.last
+        }
+    }
     pub(in crate::app::chat_ui) fn hit(&self, at: u64) -> Option<&Hit> {
         self.hits.get(&at)
     }
@@ -578,6 +680,7 @@ impl Whole {
             Progress::Done(_, Earlier::Failed) => Some(Missing::Unread(self.since)),
             Progress::Done(_, Earlier::NeedsResume) => Some(Missing::NeedsResume),
             Progress::Loaded(Loaded::Older) if partial => Some(Missing::Older),
+            Progress::Loaded(Loaded::Unconnected) if partial => Some(Missing::Unconnected),
             Progress::Loaded(Loaded::Failed) if partial => Some(Missing::Failed),
             _ => None,
         }

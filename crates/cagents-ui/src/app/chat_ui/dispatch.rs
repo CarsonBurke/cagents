@@ -2046,6 +2046,7 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.keep_find_place();
                     runtime.find_navigation.cancel_all();
+                    runtime.cancel_find_jump();
                     runtime.find_navigation.whole.clear();
                     runtime.restore_find_disclosures();
                     runtime.find = None;

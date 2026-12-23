@@ -4655,21 +4655,12 @@ fn publish_live_history(app: &mut Cagents, target: Target, handle: &ClientHandle
     });
 }
 
-#[test]
-fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
+/// Has the daemon find one match, a hundred items before the loaded part.
+pub(super) fn found_before_the_window(app: &mut Cagents, target: Target) -> Task<Message> {
     use chat::find::{Earlier, Found, Match, Place, Start};
 
-    let (mut app, card, target, handle) = history_app();
-    publish_live_history(&mut app, target, &handle);
-    drop(find_navigation::find_for_test(
-        &mut app,
-        target,
-        "needle".into(),
-    ));
-    assert_eq!(chat_runtime(&app, card).find_count(), "No matches");
-
-    // The daemon finds one a hundred items before the loaded part.
-    let epoch = find_navigation::query_epoch_for_test(chat_runtime(&app, card));
+    let runtime = app.chat_runtime(target).unwrap();
+    let epoch = find_navigation::query_epoch_for_test(runtime);
     let ask = find_navigation::whole::Ask {
         from: Start::Newest,
         retry: false,
@@ -4693,7 +4684,21 @@ fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
         done: true,
         earlier: Earlier::None,
     };
-    drop(app.handle_chat_ui(Action::FindWhole(target, epoch, ask, Some(Ok(Some(found))))));
+    app.handle_chat_ui(Action::FindWhole(target, epoch, ask, Some(Ok(Some(found)))))
+}
+
+#[test]
+fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "needle".into(),
+    ));
+    assert_eq!(chat_runtime(&app, card).find_count(), "No matches");
+
+    drop(found_before_the_window(&mut app, target));
     assert_eq!(chat_runtime(&app, card).find_count(), "1 match");
     drop(find_navigation::step_for_test(&mut app, target, true));
     let runtime = chat_runtime(&app, card);
@@ -4731,6 +4736,34 @@ fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
         "the match is gone to once it is loaded"
     );
     assert!(runtime.commands.is_idle(), "and asked for only once");
+}
+
+#[test]
+fn closing_find_on_the_way_to_a_match_leaves_the_reader_where_they_are() {
+    for close in [Action::CloseFind as fn(Target) -> Action, |target| {
+        Action::Find(target, String::new())
+    }] {
+        let (mut app, card, target, handle) = history_app();
+        publish_live_history(&mut app, target, &handle);
+        drop(find_navigation::find_for_test(
+            &mut app,
+            target,
+            "needle".into(),
+        ));
+        drop(found_before_the_window(&mut app, target));
+        drop(find_navigation::step_for_test(&mut app, target, true));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.sought, Some(100));
+        assert_eq!(runtime.scroll_memory.landing(), Some(100));
+
+        drop(app.handle_chat_ui(close(target)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.sought, None);
+        assert_eq!(runtime.scroll_memory.landing(), None);
+        assert_eq!(runtime.deferred_page, None);
+        settle(&mut app, card, Ok(()));
+        assert!(chat_runtime(&app, card).commands.is_idle());
+    }
 }
 
 #[test]

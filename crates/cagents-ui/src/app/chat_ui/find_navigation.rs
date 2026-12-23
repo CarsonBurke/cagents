@@ -445,6 +445,9 @@ impl Cagents {
         };
         runtime.find_navigation.cancel_all();
         runtime.restore_find_disclosures();
+        if query.is_empty() {
+            runtime.cancel_find_jump();
+        }
         runtime.find = Some(query);
         runtime.find_navigation.whole.begin();
         runtime.refresh_find();
@@ -496,7 +499,7 @@ impl Cagents {
             return Task::none();
         }
         let handle = runtime
-            .handle()
+            .reader()
             .filter(|handle| handle.is_connected())
             .cloned();
         let loaded = if runtime.selected_subagent.is_some() {
@@ -505,7 +508,7 @@ impl Cagents {
             Some(Loaded::Failed)
         } else {
             match &handle {
-                None => Some(Loaded::Failed),
+                None => Some(Loaded::Unconnected),
                 Some(handle) if !handle.finds() => Some(Loaded::Older),
                 Some(_) => None,
             }
@@ -529,7 +532,7 @@ impl Cagents {
             return Task::none();
         };
         let request = chat::find::Request {
-            chat: runtime.session.id,
+            chat: handle.id(),
             query,
             from: ask.from,
             directory: runtime
@@ -657,7 +660,7 @@ impl Cagents {
         // once it has arrived.
         if !runtime.commands.is_idle()
             || runtime.queued.is_some()
-            || runtime.disconnected
+            || !runtime.can_page()
             || runtime.snapshot.history_loading
             || runtime.sought == Some(at)
             || find_places(runtime).0.items.contains(&at)
@@ -1305,6 +1308,21 @@ impl Runtime {
     }
     /// Counts the matches of the last scan of the window among those of the
     /// whole conversation.
+    /// Leaves the reader where they are, though the window may already be on
+    /// its way to a match.
+    pub(super) fn cancel_find_jump(&mut self) {
+        let Some(at) = self.find_navigation.whole.place() else {
+            return;
+        };
+        if self.scroll_memory.landing() == Some(at) {
+            self.scroll_memory.cancel_landing();
+        }
+        if self.sought == Some(at) {
+            self.sought = None;
+            self.deferred_page = None;
+        }
+    }
+
     fn take_window_matches(&mut self) {
         let Some(accepted) = self.find_navigation.raw.accepted.clone() else {
             return;

@@ -94,14 +94,12 @@ impl Runtime {
         if self.find.as_ref().is_none_or(|query| query.is_empty()) || self.find_error().is_some() {
             return String::new();
         }
-        if !whole.settled() {
-            return "Searching…".to_owned();
-        }
-        match (whole.rank(), whole.len()) {
-            (_, 0) => "No matches".to_owned(),
-            (Some(rank), len) => format!("{rank} of {len}"),
-            (None, 1) => "1 match".to_owned(),
-            (None, len) => format!("{len} matches"),
+        match whole.count() {
+            None => "Searching…".to_owned(),
+            Some((_, 0)) => "No matches".to_owned(),
+            Some((Some(rank), len)) => format!("{rank} of {len}"),
+            Some((None, 1)) => "1 match".to_owned(),
+            Some((None, len)) => format!("{len} matches"),
         }
     }
 
@@ -151,6 +149,10 @@ impl Runtime {
             Missing::Older => (
                 "Only the loaded part is searched. This chat runs on an older version of cagents."
                     .to_owned(),
+                None,
+            ),
+            Missing::Unconnected => (
+                "Only the loaded part is searched until this chat connects.".to_owned(),
                 None,
             ),
             Missing::Failed => (

@@ -91,12 +91,17 @@ impl Budget {
     }
 }
 
-/// What looking through one item came to.
+/// A byte of one of an item's fields.
+type Inside = (u8, u64);
+
+/// What looking through one item came to. Each says where in it to go on once
+/// the item has grown, or once there is a new budget.
 enum Outcome {
-    Absent,
-    Holds(Option<String>),
-    /// The budget ran out at this field and byte.
-    Unfinished(u8, u64),
+    Absent(Option<Inside>),
+    /// With the words around the text where the item doesn't show it.
+    Holds(Option<Inside>, Option<String>),
+    /// The budget ran out here.
+    Unfinished(Inside),
 }
 
 fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found, StoreError> {
@@ -118,9 +123,9 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
         Start::After(place) => (place, true),
     };
     // A place inside an item goes on in it; any other is between items.
-    let within = from.inside.filter(|_| !newer);
+    let within = from.inside;
     let start: u64 = db.query_row(
-        if newer || within.is_some() {
+        if newer != within.is_some() {
             "SELECT COUNT(*) FROM items WHERE ordinal<=?1"
         } else {
             "SELECT COUNT(*) FROM items WHERE ordinal<?1"
@@ -142,12 +147,19 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
         })
         .transpose()?
         .flatten();
-    let mut statement = db.prepare(if newer {
-        "SELECT id,ordinal,metadata,len0,len1 FROM items WHERE ordinal>?1 ORDER BY ordinal"
-    } else if within.is_some() {
-        "SELECT id,ordinal,metadata,len0,len1 FROM items WHERE ordinal<=?1 ORDER BY ordinal DESC"
-    } else {
-        "SELECT id,ordinal,metadata,len0,len1 FROM items WHERE ordinal<?1 ORDER BY ordinal DESC"
+    let mut statement = db.prepare(match (newer, within.is_some()) {
+        (true, true) => {
+            "SELECT id,ordinal,metadata,len0,len1 FROM items WHERE ordinal>=?1 ORDER BY ordinal"
+        }
+        (true, false) => {
+            "SELECT id,ordinal,metadata,len0,len1 FROM items WHERE ordinal>?1 ORDER BY ordinal"
+        }
+        (false, true) => {
+            "SELECT id,ordinal,metadata,len0,len1 FROM items WHERE ordinal<=?1 ORDER BY ordinal DESC"
+        }
+        (false, false) => {
+            "SELECT id,ordinal,metadata,len0,len1 FROM items WHERE ordinal<?1 ORDER BY ordinal DESC"
+        }
     })?;
     let mut rows = statement.query([from.item])?;
     let mut found = Found {
@@ -161,7 +173,6 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
         done: false,
         earlier: Earlier::None,
     };
-    let mut resume = within;
     loop {
         // An answer always covers something, so that asking again ends.
         if found.next != from && (budget.spent() || found.matches.len() >= MATCH_LIMIT) {
@@ -178,7 +189,9 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
             .map_err(|error| error.to_string())?;
         let lengths: [usize; 2] = [row.get(3)?, row.get(4)?];
         budget.take(metadata.len() + 128);
-        let resumed = resume.take();
+        let resumed = within.filter(|_| ordinal == from.item);
+        // Where a later search of what has been added goes on.
+        let mut grows = None;
         let index = if newer { found.end } else { found.end - 1 };
         // An item this version can't read is passed over: the window can't
         // show it either.
@@ -190,35 +203,28 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
                 .get_ref(0)?
                 .as_str()
                 .map_err(|error| error.to_string())?;
-            let captioned = resumed.is_none()
-                && captions(&item.content, directory, home)
-                    .iter()
-                    .any(|text| holds(text, Reading::Written, &pattern, &|| true) == Some(true));
+            let captioned = captions(&item.content, directory, home)
+                .iter()
+                .any(|text| holds(text, Reading::Written, &pattern, &|| true) == Some(true));
             let outcome = if captioned {
-                Outcome::Holds(None)
+                Outcome::Holds(None, None)
             } else {
-                in_bodies(
-                    db,
-                    id,
-                    &item,
-                    lengths,
-                    resumed,
-                    &pattern,
-                    &mut budget,
-                    !newer,
-                )?
+                in_bodies(db, id, &item, lengths, resumed, &pattern, &mut budget)?
             };
             match outcome {
-                Outcome::Absent => {}
-                Outcome::Holds(hidden) => found.matches.push(Match {
-                    item: id.to_owned(),
-                    index,
-                    hidden,
-                }),
-                Outcome::Unfinished(field, byte) => {
+                Outcome::Absent(at) => grows = at,
+                Outcome::Holds(at, hidden) => {
+                    grows = at;
+                    found.matches.push(Match {
+                        item: id.to_owned(),
+                        index,
+                        hidden,
+                    });
+                }
+                Outcome::Unfinished(at) => {
                     found.next = Place {
                         item: ordinal,
-                        inside: Some((field, byte)),
+                        inside: Some(at),
                     };
                     return Ok(found);
                 }
@@ -231,31 +237,33 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
         };
         if newer || found.newest.is_none() {
             found.newest = Some(Place {
-                item: ordinal - 1,
-                inside: None,
+                item: if grows.is_some() {
+                    ordinal
+                } else {
+                    ordinal - 1
+                },
+                inside: grows,
             });
         }
     }
 }
 
-/// Looks through an item's bodies. Only a search toward the oldest item is
-/// `pausable`: the other covers what has been added since, whole.
-#[allow(clippy::too_many_arguments)]
+/// Looks through an item's bodies, from `resumed` on where that is given.
 fn in_bodies(
     db: &Connection,
     id: &str,
     item: &Item,
     lengths: [usize; 2],
-    resumed: Option<(u8, u64)>,
+    resumed: Option<Inside>,
     pattern: &Pattern,
     budget: &mut Budget,
-    pausable: bool,
 ) -> Result<Outcome, StoreError> {
     // A step's long output is one row that shows its first and last lines.
     let excerpted = matches!(
         item.content,
         ItemContent::Tool { .. } | ItemContent::Command { .. }
     );
+    let mut grows = None;
     let mut hidden = None;
     for (field, reading) in crate::chat::find::bodies(item).into_iter().enumerate() {
         let length = lengths[field];
@@ -264,58 +272,78 @@ fn in_bodies(
         };
         let start = match resumed {
             Some((at, _)) if field < usize::from(at) => continue,
-            Some((at, byte)) if field == usize::from(at) => byte as usize,
+            // Text that came to be shorter was replaced.
+            Some((at, byte)) if field == usize::from(at) && byte < length as u64 => byte as usize,
             _ => 0,
         };
+        let tail = length.saturating_sub(EXCERPT_TAIL_BYTES);
+        let shows = |from, to| -> Result<bool, StoreError> {
+            let bytes = read_field(db, id, field as i64, from, to)?;
+            Ok(Stream::new(pattern, from).feed(&bytes).is_some())
+        };
+        // With text found in a part left out, only what the step shows is
+        // still worth looking in.
+        if hidden.is_some() {
+            budget.take(length.min(EXCERPT_BYTES));
+            if shows(0, length.min(EXCERPT_HEAD_BYTES))? || shows(tail, length)? {
+                return Ok(Outcome::Holds(grows, None));
+            }
+            continue;
+        }
         let whole = match reading {
             Reading::Written => 0,
             Reading::Prose => PROSE_BYTES,
             Reading::Input | Reading::Output => EXCERPT_BYTES,
         };
         if length <= whole {
+            grows = Some((field as u8, 0));
             let text =
                 String::from_utf8_lossy(&read_field(db, id, field as i64, 0, length)?).into_owned();
             budget.take(length);
             if holds(&text, reading, pattern, &|| true) == Some(true) {
-                return Ok(Outcome::Holds(None));
+                return Ok(Outcome::Holds(grows, None));
             }
             continue;
         }
-        let pausable = pausable && hidden.is_none();
-        let written = match written(db, id, field, start, length, pattern, budget, pausable)? {
-            Ok(written) => written,
-            Err(byte) => return Ok(Outcome::Unfinished(field as u8, byte)),
+        let at = match written(db, id, field, start, length, pattern, budget)? {
+            Written::Holds(at) => at,
+            Written::Absent => {
+                let back = length.saturating_sub(pattern.reach()).max(start);
+                grows = Some((field as u8, back as u64));
+                continue;
+            }
+            Written::Unfinished(byte) => {
+                return Ok(Outcome::Unfinished((field as u8, byte)));
+            }
         };
-        let Some(at) = written else { continue };
-        let (head, tail) = (
-            EXCERPT_HEAD_BYTES,
-            length.saturating_sub(EXCERPT_TAIL_BYTES),
-        );
-        if !excerpted || length <= EXCERPT_BYTES || at.end <= head || at.start >= tail {
-            return Ok(Outcome::Holds(None));
-        }
-        // The first one is left out of what is shown; the last lines may
-        // still show another.
-        let mut last = Stream::new(pattern, tail);
-        if last
-            .feed(&read_field(db, id, field as i64, tail, length)?)
-            .is_some()
+        grows = Some((field as u8, at.start as u64));
+        // The first one may be left out of what is shown while the last lines
+        // show another.
+        if !excerpted
+            || length <= EXCERPT_BYTES
+            || at.end <= EXCERPT_HEAD_BYTES
+            || at.start >= tail
+            || shows(tail, length)?
         {
-            return Ok(Outcome::Holds(None));
+            return Ok(Outcome::Holds(grows, None));
         }
-        if hidden.is_none() {
-            hidden = Some(quote(db, id, field, at, length)?);
-        }
+        hidden = Some(quote(db, id, field, at, length)?);
     }
     Ok(match hidden {
-        Some(quote) => Outcome::Holds(Some(quote)),
-        None => Outcome::Absent,
+        Some(quote) => Outcome::Holds(grows, Some(quote)),
+        None => Outcome::Absent(grows),
     })
 }
 
-/// The first match in a field from byte `start` on, reading it a chunk at a
-/// time, or the byte to go on at once the budget is spent.
-#[allow(clippy::too_many_arguments)]
+/// What reading a field a chunk at a time came to.
+enum Written {
+    Absent,
+    Holds(std::ops::Range<usize>),
+    /// The budget ran out, and the field goes on at this byte.
+    Unfinished(u64),
+}
+
+/// The first match in a field from byte `start` on.
 fn written(
     db: &Connection,
     id: &str,
@@ -324,8 +352,7 @@ fn written(
     length: usize,
     pattern: &Pattern,
     budget: &mut Budget,
-    pausable: bool,
-) -> Result<Result<Option<std::ops::Range<usize>>, u64>, StoreError> {
+) -> Result<Written, StoreError> {
     let mut stream = Stream::new(pattern, start);
     let mut at = start;
     while at < length {
@@ -337,17 +364,17 @@ fn written(
         at += bytes.len();
         budget.take(bytes.len());
         if let Some(found) = stream.feed(&bytes) {
-            return Ok(Ok(Some(found)));
+            return Ok(Written::Holds(found));
         }
-        if pausable && at < length && budget.spent() {
+        if at < length && budget.spent() {
             // Text that spans the pause is matched from its start again.
             let back = at.saturating_sub(pattern.reach()).max(start);
             if back > start {
-                return Ok(Err(back as u64));
+                return Ok(Written::Unfinished(back as u64));
             }
         }
     }
-    Ok(Ok(None))
+    Ok(Written::Absent)
 }
 
 /// The words around `at`, on one line.
@@ -545,6 +572,86 @@ mod tests {
             found
         };
         assert_eq!(found.matches[0].hidden, None);
+    }
+
+    #[test]
+    fn a_growing_output_is_searched_only_where_it_grew() {
+        let mut store = store(
+            vec![
+                text("before", "linker"),
+                tool("log", &"a line\n".repeat(200_000)),
+            ],
+            false,
+        );
+        let grow = |store: &mut Store, offset: &mut usize, delta: &str| {
+            store
+                .apply(Event::OutputDelta {
+                    id: "log".into(),
+                    offset: *offset,
+                    delta: delta.into(),
+                })
+                .unwrap();
+            store.window().unwrap();
+            *offset += delta.len();
+        };
+        let mut offset = "a line\n".len() * 200_000;
+
+        // An answer toward the newest end stops as soon as any other does.
+        let (mut from, mut answers) = (
+            Start::After(Place {
+                item: i64::MIN,
+                inside: None,
+            }),
+            0,
+        );
+        let covered = loop {
+            let found = within(&store, "exited with 1", from, PART_BYTES);
+            answers += 1;
+            assert!(found.matches.is_empty());
+            if found.done {
+                break found;
+            }
+            if found.next.inside.is_some() {
+                assert_eq!(found.end, 1, "the output still has text to search");
+            }
+            from = Start::After(found.next);
+        };
+        assert!(answers > 5);
+        assert_eq!((covered.start, covered.end), (1, 2));
+
+        // What it gains is searched from just before its old end.
+        grow(&mut store, &mut offset, "linker exi");
+        let grown = within(
+            &store,
+            "exited with 1",
+            Start::After(covered.newest.unwrap()),
+            PART_BYTES,
+        );
+        assert!(grown.done, "one answer covers what was added");
+        assert!(grown.matches.is_empty());
+        grow(&mut store, &mut offset, "ted with 1\n");
+        let found = within(
+            &store,
+            "exited with 1",
+            Start::After(grown.newest.unwrap()),
+            PART_BYTES,
+        );
+        assert!(found.done);
+        assert_eq!(ids(&found), [("log", 1)]);
+        assert_eq!(found.matches[0].hidden, None);
+
+        // A match already found is found again from where it is.
+        grow(&mut store, &mut offset, &"a line\n".repeat(100_000));
+        let again = within(
+            &store,
+            "exited with 1",
+            Start::After(found.newest.unwrap()),
+            PART_BYTES,
+        );
+        assert!(again.done);
+        assert_eq!(ids(&again), [("log", 1)]);
+        assert!(again.matches[0].hidden.is_some(), "more lines came after");
+        assert_eq!(again.newest, found.newest);
     }
 
     #[test]

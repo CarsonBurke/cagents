@@ -2376,7 +2376,9 @@ and path so the producer can supply a concrete supported image.
   focus. Each code block also has its own **Copy** button.
 - With chat focused, `Ctrl+F` searches the whole conversation: messages,
   commands and tool input and output, changes, reasoning and agents' reports.
-  The count is of messages and steps that contain the text. Enter visits the
+  The count is of messages and steps that contain the text. The title a pull
+  request or issue link shows, and formatted text inside steps that start or
+  message agents, count once that part is loaded. Enter visits the
   next match, Shift+Enter the previous one, and Escape closes find. The match
   you are at opens if it is folded, and folds again when you move on. A line
   below the text says when part of the conversation isn't searched.
