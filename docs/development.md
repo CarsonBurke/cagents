@@ -1172,6 +1172,21 @@ across commits. It records the fourth such failure and names the stray marker
 as a possible cause in the issue. A recorded verdict or a change in the marker
 set starts a new count. Other outside-code stops preserve the count.
 
+The sentinel also reads GitHub's own runs on `main`, which test what landed but
+tell nobody when they fail. For each of the Rust, Script contracts, Script
+contracts, more and Mobile app workflows whose newest finished run failed, it
+keeps an issue titled **Main GitHub sentinel: WORKFLOW failed**, with a link to
+the run, the jobs and steps that failed, their failed tests or errors, and the
+commits since the last run that passed. A later run that passes closes it; a
+cancelled or replaced run changes nothing. It reads at the start of a tick and
+after each lane, at most once in five minutes, with one conditional request that
+covers every workflow and one more for a failed run's jobs and each failed job's
+log. When GitHub limits requests, it waits as long as the answer says. What it
+last read is in `github-runs.json` in the state directory. See
+`scripts/github_runs.py`. These runs hold no landing back: `scripts/land-pr`
+goes by the build host's own tests, and hosted runners also fail for reasons of
+their own.
+
 An error that stops the watcher itself opens a separate issue, **Main Rust
 build sentinel: watcher error**. The next completed tick comments and closes it.
 
@@ -3319,7 +3334,8 @@ or no merge base with `main` does not block the landing; the script says so. A
 snapshot kept from an earlier read still applies while a refresh fails.
 
 Only the sentinel closes its issues (this one, **Main Rust build sentinel:
-compilation failure** and **Main Rust build sentinel: watcher error**), once
+compilation failure**, **Main Rust build sentinel: watcher error** and the
+**Main GitHub sentinel** ones), once
 `main` passes. A fix that lands may not be enough, and an issue closed early
 says `main` is healthy when nobody has checked. `Fixes #3839` still works as a
 way to say so: the script changes a closing keyword for one of these issues to

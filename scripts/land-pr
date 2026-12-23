@@ -75,7 +75,8 @@ sentinel = script_module("main_build_sentinel", "main-build-sentinel")
 # Each test lane's package and feature selection, as main's test sentinel runs it.
 SENTINEL_LANES = sentinel.TEST_LANES
 # The issues the sentinel keeps, opening and closing each as main breaks and recovers.
-SENTINEL_TITLES = {sentinel.TITLE, sentinel.TEST_TITLE, sentinel.WATCHER_TITLE, sentinel.PREBUILD_TITLE}
+SENTINEL_TITLES = {sentinel.TITLE, sentinel.TEST_TITLE, sentinel.WATCHER_TITLE, sentinel.PREBUILD_TITLE,
+                   *sentinel.github_runs.TITLES.values()}
 TEST_LANES = set(SENTINEL_LANES)
 BASE = "main"
 MINIMUM_WAIT = 15
