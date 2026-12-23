@@ -1033,7 +1033,7 @@ impl Cagents {
     fn chat_title<'a>(
         &'a self,
         card: &CardState,
-        session: &chat::Session,
+        session: &crate::chat::Session,
         own: &'a str,
         leads: Option<&'a crate::model::ProjectChannel>,
     ) -> &'a str {
