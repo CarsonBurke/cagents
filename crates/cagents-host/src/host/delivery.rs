@@ -1040,6 +1040,7 @@ mod tests {
             chat_id,
             state: ActivityState::Working,
             generation,
+            background: None,
         };
         publish(&proof, queues.iter(), || activity(1));
         assert_eq!(queues[0].queued(), 1);
@@ -1545,6 +1546,7 @@ mod tests {
                 chat_id,
                 state,
                 generation,
+                background: None,
             };
             queue.push(envelope.clone()).unwrap();
         }

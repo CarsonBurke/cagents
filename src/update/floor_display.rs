@@ -470,7 +470,7 @@ mod tests {
                 ),
                 item(
                     impact::SessionKind::NativeChat,
-                    "Untitled conversation in beta, started 9 Nov 14:02",
+                    "New chat in beta, started 9 Nov 14:02",
                     "Claude chat, working (can't be resumed)",
                     "the transcript stays visible; start a new conversation",
                 ),
@@ -498,7 +498,7 @@ mod tests {
                 "  console · General · alpha\n",
                 "      idle shell (since 13:35)\n",
                 "      after the update: screen and directory kept; press Restart in the pane\n",
-                "  Untitled conversation in beta, started 9 Nov 14:02\n",
+                "  New chat in beta, started 9 Nov 14:02\n",
                 "      Claude chat, working (can't be resumed)\n",
                 "      after the update: the transcript stays visible; start a new conversation\n",
                 "  review · General · alpha\n",
@@ -593,8 +593,7 @@ mod tests {
         assert_eq!(recorded.running, "Claude chat, working");
         assert_eq!(recorded.recovery, "press Resume in the pane");
         let (source, impact) = chat(false);
-        let unrecorded =
-            chat_item_with_state(&source, &impact, "Untitled conversation in beta", "working");
+        let unrecorded = chat_item_with_state(&source, &impact, "New chat in beta", "working");
         assert_eq!(
             unrecorded.running,
             "Claude chat, working (can't be resumed)"

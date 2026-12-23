@@ -39,7 +39,8 @@ pub struct Child {
     pub agent: AgentId,
     /// The handle it was spawned with, if any.
     pub name: Option<String>,
-    /// The line of its first task that names it; see [`super::task_line`].
+    /// The line of its first task that names it; see
+    /// [`request_title`](crate::workspace_model::request_title).
     /// [`super::agent_label_parts`] composes it with the name.
     pub task: Option<String>,
     pub provider: Provider,
@@ -93,7 +94,7 @@ impl Child {
         Self {
             agent: agent.id,
             name: agent.name,
-            task: task.and_then(super::task_line),
+            task: task.and_then(crate::workspace_model::request_title),
             provider: agent.spec.provider,
             model: agent.spec.model,
             reasoning_effort: agent.spec.reasoning_effort,

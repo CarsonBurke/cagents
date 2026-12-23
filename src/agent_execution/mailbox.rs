@@ -550,12 +550,10 @@ fn open_recorded(mut text: &str, lengths: &[u32]) -> Option<Vec<Opened>> {
 
 /// The title heuristic only needs the shape of a frame. Presentation always
 /// requires authenticated evidence.
-#[cfg(feature = "host")]
 pub(crate) fn looks_like_delivery(text: &str) -> bool {
     looks_like_recorded(text) || open_all(text, &SealShaped).is_some()
 }
 
-#[cfg(feature = "host")]
 fn looks_like_recorded(text: &str) -> bool {
     text.starts_with(OPENING)
         && text.lines().next_back().is_some_and(|line| {

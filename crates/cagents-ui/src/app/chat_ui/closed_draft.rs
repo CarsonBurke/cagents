@@ -78,7 +78,7 @@ impl Cagents {
             return Task::none();
         }
         let task = self.handle_chat_ui(Action::CopyLiteral(text));
-        self.status = Some(TransientNotice::success("Copied draft"));
+        self.status = Some(TransientNotice::success(Raised::Asked, "Copied draft"));
         task
     }
 

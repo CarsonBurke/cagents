@@ -1061,7 +1061,9 @@ class TestLib(unittest.TestCase):
         state = lambda pid: Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
         os.write(controller, b"\x1a")
         self.wait_for(lambda: state(process.pid) == "T", "test-lib to stop with its job")
-        self.assertEqual(state(harness), "T")
+        # test-lib waits for its own child to stop. The terminal signals the
+        # whole group at once, but the harness acts on it when it next runs.
+        self.wait_for(lambda: state(harness) == "T", "the harness to stop too")
         os.kill(process.pid, signal.SIGCONT)
         self.wait_for(lambda: state(harness) != "T", "the job to continue")
         (self.root / "release").touch()

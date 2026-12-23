@@ -4,10 +4,10 @@ use super::*;
 use crate::{
     chat::{
         Session,
-        unfinished::{CUT_OFF, Chat, Fact},
+        unfinished::{CUT_OFF, Chat, FAILED, Fact},
     },
     model::WorktreeId,
-    sidebar::{ChatRow, SelectionRow, SidebarFilter, SidebarWorktree},
+    sidebar::{AttentionState, ChatRow, Failure, SelectionRow, SidebarFilter, SidebarWorktree},
 };
 
 const CONVERSATION: &str = "0199a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6b";
@@ -83,7 +83,7 @@ impl Window {
         self.app.sidebar_model.projects[0].channels[0]
             .unfinished
             .as_ref()
-            .map(|left| &*left.words)
+            .map(|left| &*left.described)
     }
 
     fn outside(&self) -> [Option<&str>; 2] {
@@ -95,7 +95,7 @@ impl Window {
             self.app
                 .sidebar_state
                 .row_unfinished(row)
-                .map(|left| &*left.words)
+                .map(|left| &*left.described)
         })
     }
 
@@ -135,8 +135,8 @@ fn a_chats_row_shows_what_it_left_unfinished() {
     let session = window.session();
     let provider = session.launch.provider;
     window.told(vec![cut_off(session.id, provider, None)]);
-    assert_eq!(window.channel(), Some("cut off"));
-    assert_eq!(window.outside(), [None, Some("cut off")]);
+    assert_eq!(window.channel(), Some("Cut off"));
+    assert_eq!(window.outside(), [None, Some("Cut off")]);
 
     window.told(vec![cut_off(TerminalId::new(), provider, None)]);
     assert_eq!(window.channel(), None);
@@ -148,7 +148,7 @@ fn a_chats_row_shows_what_it_left_unfinished() {
         session.launch.session_id.as_deref(),
     )]);
     assert_eq!(session.launch.session_id.as_deref(), Some(CONVERSATION));
-    assert_eq!(window.channel(), Some("cut off"));
+    assert_eq!(window.channel(), Some("Cut off"));
     window.told(vec![cut_off(
         TerminalId::new(),
         Provider::Claude,
@@ -158,7 +158,7 @@ fn a_chats_row_shows_what_it_left_unfinished() {
 
     Arc::make_mut(&mut window.app.durable).channels.clear();
     window.told(vec![cut_off(session.id, provider, None)]);
-    assert_eq!(window.outside(), [Some("cut off"), Some("cut off")]);
+    assert_eq!(window.outside(), [Some("Cut off"), Some("Cut off")]);
     window.told(Vec::new());
     assert_eq!(window.outside(), [None, None]);
 }
@@ -179,7 +179,7 @@ fn only_mark_as_done_settles_what_a_row_shows() {
             .app
             .update(Message::Sidebar(SidebarAction::MarkChannelRead(channel))),
     );
-    assert_eq!(window.channel(), Some("cut off"));
+    assert_eq!(window.channel(), Some("Cut off"));
     assert_eq!(window.settled(), BTreeSet::new());
 
     let done = |window: &mut Window, row| {
@@ -195,7 +195,7 @@ fn only_mark_as_done_settles_what_a_row_shows() {
 
     Arc::make_mut(&mut window.app.durable).channels.clear();
     window.told(left);
-    assert_eq!(window.outside(), [Some("cut off"), Some("cut off")]);
+    assert_eq!(window.outside(), [Some("Cut off"), Some("Cut off")]);
     let checkout = SelectionRow::Worktree(window.project, window.checkout);
     done(&mut window, checkout);
     assert_eq!(window.outside(), [None, None]);
@@ -219,7 +219,7 @@ fn stopped_chats_are_known_by_their_sessions_and_settled_by_their_records() {
         .collect();
     assert_eq!(known, BTreeSet::from([earlier, elsewhere, session.id]));
 
-    window.app.mark_chats_done(&[session.id]);
+    drop(window.app.mark_chats_done(&[session.id]));
     assert!(window.settled().contains(&earlier));
     let left: Vec<_> = window
         .app
@@ -227,4 +227,129 @@ fn stopped_chats_are_known_by_their_sessions_and_settled_by_their_records() {
         .map(|(chat, _)| chat)
         .collect();
     assert_eq!(left, [elsewhere]);
+}
+
+/// Looking at a failed chat leaves its mark, in the row and on its tab, and
+/// "Next failed" keeps going to it. Trying again ends both, and the filter
+/// keeps the row where it was; so does "Mark as done".
+#[test]
+fn a_failed_chat_stays_marked_until_it_is_dealt_with() {
+    use crate::agent::{Activity, ActivityState};
+    let mut window = Window::new();
+    let session = window.session();
+    let mut fact = cut_off(session.id, session.launch.provider, None);
+    fact.fact.kind = FAILED.into();
+    fact.fact.words = "failed".into();
+    let marks = |window: &Window| {
+        let attention = window.app.sidebar_state.card_attention(window.card);
+        let row = window.app.sidebar_model.projects[0].channels[0].attention;
+        assert_eq!(row.failure(), attention.failure(), "row and tab agree");
+        assert_eq!(
+            window.app.sidebar_state.decisions().failed,
+            usize::from(attention.failure().is_some()),
+        );
+        attention.failure()
+    };
+    let channel = SelectionRow::Channel(window.app.durable.channels[0].id);
+    for retry in [true, false] {
+        drop(window.app.update(Message::Sidebar(SidebarAction::SetFilter(
+            SidebarFilter::Attention,
+        ))));
+        assert!(!window.app.visible_sidebar_rows().contains(&channel));
+        window.told(vec![fact.clone()]);
+        assert_eq!(marks(&window), Some(Failure::Failed));
+
+        drop(
+            window
+                .app
+                .update(Message::Sidebar(SidebarAction::NextFailed)),
+        );
+        assert_eq!(window.app.workspace.focused(), Some(window.card));
+        drop(window.app.mark_cards_read(vec![window.card]));
+        assert_eq!(marks(&window), Some(Failure::Failed), "it was only read");
+        assert!(window.app.visible_sidebar_rows().contains(&channel));
+
+        if retry {
+            window.app.observe_agent_activity_for_card(
+                window.card,
+                Some(Activity::new(Provider::Codex, ActivityState::Working)),
+            );
+            window.app.refresh_sidebar_channels();
+            window.app.sync_decision_inbox_summary();
+            assert_eq!(marks(&window), None, "it is being tried again");
+            // The background service says so a moment later.
+            window.told(Vec::new());
+            window.app.observe_agent_activity_for_card(
+                window.card,
+                Some(Activity::new(Provider::Codex, ActivityState::Idle)),
+            );
+            window.app.refresh_sidebar_channels();
+            let attention = window.app.sidebar_state.card_attention(window.card);
+            assert_ne!(attention.state(), Some(AttentionState::Failed));
+        } else {
+            drop(
+                window
+                    .app
+                    .update(Message::Sidebar(SidebarAction::MarkDone(channel))),
+            );
+            assert_eq!(window.settled(), BTreeSet::from([session.id]));
+        }
+        assert_eq!(marks(&window), None);
+        assert!(
+            window.app.visible_sidebar_rows().contains(&channel),
+            "its row holds its place, retry={retry}"
+        );
+        drop(
+            window
+                .app
+                .update(Message::Sidebar(SidebarAction::HideReadAttention)),
+        );
+    }
+}
+
+/// A chat's row says which command its resting agent left running, wherever
+/// the row is, until the command ends or the agent is at work again.
+#[test]
+fn a_chats_row_says_what_its_agent_left_running() {
+    use crate::agent::{
+        Activity, ActivityState,
+        background::{Background, Task, Tasks},
+    };
+    let mut window = Window::new();
+    let left = Background {
+        tasks: Tasks::new([Task::new(None, "cargo build", true)]),
+        ..Default::default()
+    };
+    let observe = |window: &mut Window, state, background| {
+        let activity = Activity::new(Provider::Codex, state);
+        let card = window.card;
+        window
+            .app
+            .observe_agent_status_for_card(card, Some(activity), background);
+        window.app.refresh_sidebar_channels();
+    };
+    let says = |window: &Window| {
+        let channels = &window.app.sidebar_model.projects[0].channels;
+        let row = |row| {
+            let state = &window.app.sidebar_state;
+            state.row_background(row).map(str::to_owned)
+        };
+        (
+            channels.first().and_then(|row| row.background.clone()),
+            row(ChatRow::Worktree(window.project, window.checkout)),
+            row(ChatRow::Project(window.project)),
+        )
+    };
+    let waits = || Some("Waiting for a background command: cargo build".to_owned());
+    observe(&mut window, ActivityState::Background, Some(left.clone()));
+    assert_eq!(says(&window), (waits(), None, waits()));
+    observe(&mut window, ActivityState::Working, None);
+    assert_eq!(says(&window), (None, None, None));
+
+    Arc::make_mut(&mut window.app.durable).channels.clear();
+    observe(&mut window, ActivityState::LeftRunning, Some(left));
+    let runs = || Some("A background command is still running: cargo build".to_owned());
+    assert_eq!(says(&window), (None, runs(), runs()));
+    observe(&mut window, ActivityState::Idle, None);
+    assert_eq!(says(&window), (None, None, None));
 }

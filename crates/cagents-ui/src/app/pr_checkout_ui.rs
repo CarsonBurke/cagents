@@ -30,7 +30,7 @@ impl Cagents {
             self.worktree_operations
                 .values()
                 .any(|operation| operation.pr_creation_running(card))
-                .then_some("Wait for the PR worktree creation to settle before closing its review.")
+                .then_some("This pull request's worktree is still being created. Try again once it's done.")
         }?;
         Some(match self.notice_pane_name(card) {
             Some(pane) => format!("{pane}: {reason}"),
@@ -89,6 +89,7 @@ impl Cagents {
         let generation = pane.review.selection_generation();
         if !pane.review.checkout_target_is_current(&target) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "The reviewed PR branch or source is unavailable or changed. Check it out again once the review updates.",
             ));
             return Task::none();
@@ -96,6 +97,7 @@ impl Cagents {
         let preparation = crate::model::OperationId::new();
         self.preparing_pr_checkouts.insert(card, preparation);
         self.status = Some(TransientNotice::progress(
+            Raised::Asked,
             NoticeKey::PrCheckout(card),
             "Preparing PR checkout…",
         ));
@@ -169,7 +171,7 @@ impl Cagents {
                 if self.workspace.focused() != Some(card)
                     || self.pane_content_inputs_blocked(card)
                     || !matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(pane))
-                        if self.pull_request_side_shown(card, pane)
+                        if self.review_summary_shown(card, pane)
                             && pane.review.review_escape().is_none())
                 {
                     return Task::none();
@@ -309,6 +311,7 @@ mod tests {
         let mut app = super::super::tests::context_inspector_test_app(true);
         let card = CardId::new();
         app.report_notice(TransientNotice::progress(
+            Raised::Background,
             NoticeKey::PrCheckout(card),
             "Preparing PR checkout…",
         ));

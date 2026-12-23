@@ -12,7 +12,6 @@ use crate::candidates_ui::{
     Action, Dismissals, Effect, Halt, LIST_ID, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
     page::{Action as PageAction, Effect as PageEffect, Shown},
 };
-use crate::ui_controls::Calendar;
 use crate::work_ui::{CardRef, Destination};
 
 /// How much of the list stays in view over the old rows' line as it unfolds
@@ -160,6 +159,26 @@ impl Cagents {
         Task::batch([layout, opened, shown, page])
     }
 
+    /// Why the window can't go yet without losing feedback written on a
+    /// candidate. Turned off, candidates are nowhere to send it from.
+    pub(super) fn feedback_close_blocker(&self) -> Option<&'static str> {
+        self.candidates_enabled()
+            .then(|| self.candidates_ui.draft_close_blocker())
+            .flatten()
+    }
+
+    /// Shows the unsent feedback where it was written.
+    pub(super) fn return_to_feedback(&mut self) -> Task<Message> {
+        let Some(candidate) = self.candidates_ui.unsent_candidates().next() else {
+            return self.open_candidates(None);
+        };
+        let open = self.open_candidates(Some(candidate));
+        Task::batch([
+            open,
+            self.update_candidates_ui(Action::Page(PageAction::FocusUnsent)),
+        ])
+    }
+
     /// Reads what the view shows when it comes on screen.
     pub(super) fn candidates_shown(&mut self) -> Task<Message> {
         if !self.candidates_enabled() {
@@ -188,13 +207,6 @@ impl Cagents {
         }
     }
 
-    /// Marks a chat's agent as stopped by a usage limit, or no longer, where
-    /// the window shows it.
-    pub(super) fn chat_limited(&mut self, card: CardId, limited: bool) {
-        self.sidebar_state.set_card_limited(card, limited);
-        self.refresh_candidate_halts();
-    }
-
     /// Hands the view what keeps each chat's agent from finishing its work,
     /// from what the window is told anyway.
     pub(super) fn refresh_candidate_halts(&mut self) {
@@ -206,15 +218,13 @@ impl Cagents {
             .map(|(chat, fact)| (chat, Halt::Stopped(fact.clone())))
             .collect();
         // A turn its limit failed is over for want of usage.
-        let calendar = Calendar::now();
         halts.extend(self.cards.values().filter_map(|runtime| {
             let CardRuntime::Chat(runtime) = runtime else {
                 return None;
             };
-            let limit = runtime.standing_limit()?;
             Some((
                 runtime.session.id,
-                Halt::OutOfUsage(out_of_usage(limit, &calendar)),
+                Halt::OutOfUsage(runtime.out_of_usage()?),
             ))
         }));
         self.candidates_ui.set_halts(halts);
@@ -362,10 +372,7 @@ impl Cagents {
             Effect::OpenChat(chat) => {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(chat.to_string()))
             }
-            Effect::Settle(chats) => {
-                self.mark_chats_done(&chats);
-                Task::none()
-            }
+            Effect::Settle(chats) => self.mark_chats_done(&chats),
             Effect::ConfirmDismiss(targets) => self.ask_candidates_dismissal(targets),
             Effect::Discard {
                 ids,
@@ -383,9 +390,9 @@ impl Cagents {
                 warning,
             } => {
                 let notice = if warning {
-                    TransientNotice::warning(text)
+                    TransientNotice::warning(Raised::Asked, text)
                 } else {
-                    TransientNotice::success(text)
+                    TransientNotice::success(Raised::Asked, text)
                 };
                 self.status = Some(match details {
                     Some(details) => notice.with_details(details),
@@ -574,6 +581,7 @@ impl Cagents {
                     }
                     None => {
                         self.status = Some(TransientNotice::warning(
+                            Raised::Asked,
                             "The candidate was dismissed; its worktree isn’t open in this window, so it was kept",
                         ));
                         Task::none()
@@ -621,6 +629,7 @@ impl Cagents {
             .map(|project| project.id)
         else {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Open the candidate’s project in this window to open its pull request",
             ));
             return Task::none();
@@ -719,27 +728,6 @@ fn list(
     }
     candidates.truncate(MAX_LISTED);
     Ok(Some(Listed::new(candidates, sessions(client), revision)))
-}
-
-/// What a row says of an agent whose account has no usage left.
-fn out_of_usage(
-    limit: &crate::agent_execution::directory::UsageLimit,
-    calendar: &Calendar,
-) -> String {
-    match limit
-        .resets_at
-        .and_then(|at| jiff::Timestamp::from_second(at).ok())
-    {
-        Some(at) => {
-            let at = calendar.compact(at).in_sentence();
-            // "until Tue", where a past day reads "on Tue".
-            format!(
-                "Out of usage until {}",
-                at.strip_prefix("on ").unwrap_or(&at)
-            )
-        }
-        None => "Out of usage".to_owned(),
-    }
 }
 
 /// One candidate, its newest events and who is working; `None` when
@@ -1029,6 +1017,52 @@ mod tests {
         assert_eq!(app.candidates_ui.page().map(|page| page.id()), Some(id));
         drop(app.update_candidates_ui(Action::Back));
         assert!(app.candidates_ui.page().is_none());
+    }
+
+    /// Only the window has feedback that isn't sent, so neither closing it
+    /// nor an update takes it without asking.
+    #[test]
+    fn closing_the_window_asks_about_feedback_that_is_not_sent() {
+        use cosmic::iced::widget::text_editor;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.candidates_enabled = true;
+        let window = window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        let id = CandidateId::from(uuid::Uuid::from_u128(7));
+        drop(app.open_candidates(Some(id)));
+        assert_eq!(app.draft_blocker(), None);
+        drop(app.update_candidates_ui(Action::Page(PageAction::Compose(
+            text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
+                "Split this function".into(),
+            ))),
+        ))));
+        drop(app.update_candidates_ui(Action::Back));
+        assert!(app.draft_blocker().is_some());
+        assert_eq!(app.window_update_blocker(), app.draft_blocker());
+
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        drop(app.update(Message::ReturnToFeedbackBeforeClose));
+        assert_eq!(app.dialogs.transient_work_close, None);
+        let page = app
+            .candidates_ui
+            .page()
+            .expect("the page it was written on");
+        assert_eq!(page.id(), id);
+        assert_eq!(page.composer_text().trim(), "Split this function");
+
+        drop(app.update(Message::WindowCloseRequested(window)));
+        let asked = app.dialogs.automation_close_generation;
+        drop(app.update(Message::DiscardFeedbackAndClose(asked - 1)));
+        assert_eq!(
+            app.dialogs.transient_work_close,
+            Some(window),
+            "an answer to an earlier question discards nothing"
+        );
+        drop(app.update(Message::DiscardFeedbackAndClose(asked)));
+        assert_eq!(app.dialogs.transient_work_close, None);
+        assert_eq!(app.draft_blocker(), None);
+        assert_eq!(app.window_update_blocker(), None);
     }
 
     /// The list opens on pull requests. Another choice stays when the pane is

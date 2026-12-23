@@ -79,12 +79,42 @@ pub(super) fn observe(
 impl Cagents {
     pub(super) fn unfinished_changed(&mut self, chats: Vec<Chat>) {
         self.notification_ui.unfinished = Unfinished::new(chats);
+        // Dealt with here, in another window or by carrying on: the
+        // Attention filter keeps its row in place, as an answered wait's.
+        let failing: BTreeSet<_> = self.failures().map(|(card, _)| card).collect();
+        let settled: Vec<_> = self
+            .sidebar_state
+            .failed_cards()
+            .filter(|card| !failing.contains(card))
+            .collect();
+        if !settled.is_empty() {
+            let listed = self.attention_listed_rows();
+            for card in settled {
+                let placement = self.attention_placement(card, &listed);
+                self.sidebar_state.settle_failed_agent(card, &placement);
+            }
+        }
         self.refresh_sidebar_channels();
         self.refresh_candidate_halts();
+        self.sync_decision_inbox_summary();
     }
 
-    /// The person says `row`'s stopped chats left nothing to do.
-    pub(in crate::app) fn mark_row_done(&mut self, row: sidebar::SelectionRow) {
+    /// Every open chat whose last run went wrong, and how, until it is
+    /// tried again, carries on or is marked as done.
+    fn failures(&self) -> impl Iterator<Item = (CardId, sidebar::Failure)> {
+        self.unfinished_cards()
+            .filter_map(|(card, fact)| Some((card, sidebar::Failure::of(fact)?)))
+    }
+
+    /// Gives the sidebar the failures its marks and rows show.
+    pub(in crate::app) fn sync_failures(&mut self) {
+        let failures = self.failures().collect();
+        self.sidebar_state.set_failures(failures);
+    }
+
+    /// The person says `row`'s stopped chats left nothing to do, which also
+    /// says they know of them: their news is read.
+    pub(in crate::app) fn mark_row_done(&mut self, row: sidebar::SelectionRow) -> Task<Message> {
         let cards: BTreeSet<_> = match row {
             sidebar::SelectionRow::Channel(id) => self
                 .durable
@@ -99,8 +129,19 @@ impl Cagents {
             sidebar::SelectionRow::Card(card) => {
                 self.row_unfinished_cards(sidebar::ChatRow::Card(card))
             }
-            _ => return,
+            _ => return Task::none(),
         };
+        let done: Vec<_> = self
+            .unfinished_cards()
+            .map(|(card, _)| card)
+            .filter(|card| cards.contains(card))
+            .collect();
+        self.settle_cards(&cards);
+        self.mark_cards_read(done)
+    }
+
+    /// The person says the chats `cards` show left nothing to do.
+    pub(in crate::app) fn settle_cards(&mut self, cards: &BTreeSet<CardId>) {
         let unfinished = &self.notification_ui.unfinished;
         let settled: BTreeSet<_> = self
             .durable
@@ -116,14 +157,17 @@ impl Cagents {
     }
 
     /// The person says these chats, or earlier sessions of their
-    /// conversations, left nothing to do.
-    pub(in crate::app) fn mark_chats_done(&mut self, chats: &[TerminalId]) {
-        let left_by_open = self
+    /// conversations, left nothing to do. Their news is read, as
+    /// [`Self::mark_row_done`]'s is.
+    pub(in crate::app) fn mark_chats_done(&mut self, chats: &[TerminalId]) -> Task<Message> {
+        let (cards, left_by_open): (Vec<_>, Vec<_>) = self
             .open_chats_left()
-            .filter(|(session, _)| chats.contains(session))
-            .map(|(_, chat)| chat.session);
+            .filter(|(_, session, _)| chats.contains(session))
+            .map(|(card, _, chat)| (card, chat.session))
+            .unzip();
         let settled = chats.iter().copied().chain(left_by_open).collect();
         self.settle_chats(settled);
+        self.mark_cards_read(cards)
     }
 
     fn settle_chats(&mut self, settled: BTreeSet<TerminalId>) {
@@ -168,21 +212,27 @@ impl Cagents {
             .chats
             .iter()
             .map(|chat| (chat.session, chat))
-            .chain(self.open_chats_left())
+            .chain(
+                self.open_chats_left()
+                    .map(|(_, session, chat)| (session, chat)),
+            )
             .filter(|(_, chat)| chat.fact.unfinished)
             .map(|(session, chat)| (session, &chat.fact))
     }
 
-    /// The open chats that left something, each with whose record that is.
-    fn open_chats_left(&self) -> impl Iterator<Item = (TerminalId, &Chat)> {
+    /// The open chats that left something, by pane and session, each with
+    /// the record of it, which can be an earlier session's.
+    fn open_chats_left(&self) -> impl Iterator<Item = (CardId, TerminalId, &Chat)> {
         self.durable
             .cards
             .iter()
             .filter(|card| card.existence.is_open())
             .filter_map(|card| match &card.kind {
-                CardKind::Chat(session) => {
-                    Some((session.id, self.notification_ui.unfinished.chat(session)?))
-                }
+                CardKind::Chat(session) => Some((
+                    card.id,
+                    session.id,
+                    self.notification_ui.unfinished.chat(session)?,
+                )),
                 _ => None,
             })
     }

@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use cosmic::app::Task;
 
-use crate::design;
 use crate::model::{CardId, CardKind, Exposure, Residency, TerminalContinuity, TerminalSession};
 use crate::workspace::{ViewportUpdate, Workspace};
 use crate::workspace_widget::WorkspaceViewportEvent;
@@ -40,14 +39,6 @@ pub(super) enum Projection {
     TranscriptProbes,
     /// Anything else, including every user action.
     Full,
-}
-
-/// A dragged inspector width as the inspector takes it: whole pixels, as
-/// Settings shows and steps them, within the inspector's bounds.
-pub(super) fn inspector_width(width: f32) -> f32 {
-    width
-        .round()
-        .clamp(design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_MAX_WIDTH)
 }
 
 impl Projection {

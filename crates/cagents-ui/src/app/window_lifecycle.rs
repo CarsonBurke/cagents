@@ -61,7 +61,7 @@ impl StripAttempt {
             Some(why) => format!("Couldn't {verb} {pane}. {why}"),
             None => format!("Couldn't {verb} {pane}."),
         };
-        TransientNotice::failure(message, error)
+        TransientNotice::failure(Raised::asked_if(self != Self::Restore), message, error)
     }
 }
 
@@ -283,6 +283,9 @@ impl Cagents {
     pub(super) fn resolve_card_notices(&mut self) {
         self.prune_terminal_save_notices();
         self.resolve_worktree_close_notices();
+        if !self.slots_full() {
+            self.notices.resolve(NoticeKey::SlotLimit);
+        }
         let closed = self
             .notices
             .entries
@@ -489,7 +492,7 @@ impl Cagents {
             (false, _) => format!("{subject} may keep updating while hidden."),
         };
         self.status = Some(
-            TransientNotice::warning(message)
+            TransientNotice::warning(Raised::Background, message)
                 .with_details(error)
                 .with_key(NoticeKey::SurfaceVisibility),
         );
@@ -533,13 +536,7 @@ impl Cagents {
     pub(super) fn chrome_popup_answers(&self, message: &Message) -> bool {
         match message {
             Message::ChromeUi(_) => true,
-            Message::AccountUi(action) => {
-                action.sent_by_popover()
-                    && matches!(
-                        self.chrome_ui.open_popup(),
-                        Some(chrome_ui::Popup::Account(_))
-                    )
-            }
+            Message::AccountUi(action) => action.sent_by_popover() && self.accounts_popup_is_open(),
             _ => false,
         }
     }
@@ -563,7 +560,7 @@ impl Cagents {
         let Some(reason) = self.workspace_write_hold_reason() else {
             return false;
         };
-        self.status = Some(TransientNotice::warning(reason));
+        self.status = Some(TransientNotice::warning(Raised::Asked, reason));
         true
     }
 
@@ -699,11 +696,16 @@ impl Cagents {
         action: InspectorAction,
     ) -> Task<Message> {
         match action {
-            InspectorAction::Resize { width } => {
-                self.settings.inspector_width = inspector_width(width);
+            InspectorAction::Resize { card, width } => {
+                self.resize_pane_inspector(card, width);
                 Task::none()
             }
+            InspectorAction::SetOpen { card, open: false } => self.close_pane_inspector(card),
+            InspectorAction::SetOpen { card, open: true } => {
+                self.set_pane_inspector_open(card, true)
+            }
             InspectorAction::ResizeFinished => {
+                self.pane_inspectors.finish_drag();
                 // Settings, if open, steps from the dragged width.
                 self.settings_ui.draft.set(
                     SettingsField::InspectorWidth,
@@ -767,7 +769,8 @@ impl Cagents {
     pub(super) fn exit_after_language_servers(&mut self) -> Task<Message> {
         if crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery) {
             self.status = Some(TransientNotice::error(
-                "Finish or resolve retained file operations before closing this window.",
+                Raised::Asked,
+                "A file change didn't finish. Wait for it, or choose Retry file recovery, before closing this window.",
             ));
             return Task::none();
         }
@@ -869,11 +872,11 @@ impl Cagents {
         };
         self.report_notice(
             TransientNotice::error(
+                Raised::Asked,
                 "Window could not close because the workspace could not be saved.",
             )
             .with_details(format!("{error} {next}"))
-            .with_key(NoticeKey::WindowCloseSave)
-            .answering_request(),
+            .with_key(NoticeKey::WindowCloseSave),
         );
         self.open_chrome_popup_by_itself(chrome_ui::Popup::Notices);
     }
@@ -1137,15 +1140,23 @@ impl Cagents {
         }
     }
 
+    /// What the person wrote that only this window has, which would go with
+    /// it however it goes: closed, or restarted by an update.
+    pub(super) fn draft_blocker(&self) -> Option<&'static str> {
+        self.automation_ui
+            .draft_close_blocker()
+            .or_else(|| self.commands.pane.draft_close_blocker())
+            .or_else(|| self.feedback_close_blocker())
+    }
+
     pub(super) fn window_close_transient_blocker(&self) -> Option<&'static str> {
         if self.operation_recovery_pending() {
-            return Some("Finish or resolve the retained file operations.");
+            return Some(
+                "A file change didn't finish. Wait for it, or choose Retry file recovery.",
+            );
         }
 
-        if let Some(blocker) = self.automation_ui.draft_close_blocker() {
-            return Some(blocker);
-        }
-        if let Some(blocker) = self.commands.pane.draft_close_blocker() {
+        if let Some(blocker) = self.draft_blocker() {
             return Some(blocker);
         }
         if self.device_ui.dirty() {
@@ -1281,31 +1292,6 @@ impl Cagents {
             }
             self.notices.record(notice);
         }
-    }
-
-    /// The latest notice answering a gesture on the spot, such as a paste
-    /// that could not read the clipboard, until it retires.
-    pub(super) fn gesture_notice_banner(&self) -> Element<'_, Message> {
-        let Some(entry) = self
-            .notices
-            .entries
-            .iter()
-            .rev()
-            .find(|entry| entry.notice.answers_gesture)
-        else {
-            return iced::widget::Space::new().into();
-        };
-        let severity = entry.notice.severity;
-        let message = design::body(entry.notice.message.as_str()).width(Length::Fill);
-        let body = match entry.notice.details.as_deref() {
-            Some(details) => widget::column::with_children(vec![
-                message.into(),
-                notice_surface_detail(severity, details),
-            ])
-            .into(),
-            None => message.into(),
-        };
-        notice_surface(severity, body, None, true)
     }
 
     pub(super) fn report_status_notice(&mut self) {

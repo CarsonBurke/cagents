@@ -1945,13 +1945,20 @@ fn compact_attention_failed_news_is_distinct_from_working_and_unconfirmed_loss()
         summary.unread, 1,
         "three journal events still name one conversation"
     );
-    assert_eq!(summary.failed, 1);
+    assert_eq!(summary.failed, 0, "working again, it was tried again");
     assert_eq!(
         summary.working, 1,
         "historical failure does not stop live work"
     );
-    assert_eq!(summary.state(), Some(sidebar::AttentionState::Failed));
+    assert_eq!(summary.state(), Some(sidebar::AttentionState::Working));
     assert_eq!(app.sidebar_model.projects[0].channels[0].attention, summary);
+    let activity = |state| crate::agent::Activity::new(crate::agent::Provider::Codex, state);
+    app.sidebar_state
+        .set_card_activity(card, activity(crate::agent::ActivityState::Idle));
+    app.refresh_sidebar_channels();
+    let summary = app.sidebar_state.project_attention(project);
+    assert_eq!((summary.failed, summary.unread), (1, 1));
+    assert_eq!(summary.state(), Some(sidebar::AttentionState::Failed));
     let mut read_failed = failed;
     read_failed.acknowledged = true;
     drop(
@@ -1965,7 +1972,12 @@ fn compact_attention_failed_news_is_distinct_from_working_and_unconfirmed_loss()
         summary.failed, 0,
         "an empty failed projection replaces the old one"
     );
-    assert_eq!(summary.unread, 1);
+    assert_eq!((summary.unconfirmed, summary.unread), (1, 1));
+    app.sidebar_state
+        .set_card_activity(card, activity(crate::agent::ActivityState::Working));
+    app.refresh_sidebar_channels();
+    let summary = app.sidebar_state.project_attention(project);
+    assert_eq!((summary.unconfirmed, summary.unread), (0, 1));
     assert_eq!(summary.state(), Some(sidebar::AttentionState::Working));
     assert_eq!(
         app.sidebar_state.card_activity(card).unwrap().state,
@@ -2700,7 +2712,10 @@ fn a_stale_lifecycle_refusal_does_not_replace_the_current_notice() {
             replacement.host_incarnation = crate::model::HostIncarnation::new("new backend");
             drop(app.update_notifications(Action::HostBound(replacement)));
         }
-        app.status = Some(TransientNotice::success("Current action completed"));
+        app.status = Some(TransientNotice::success(
+            Raised::Background,
+            "Current action completed",
+        ));
         let refusal = Failure::permission_denied(
             &crate::control::ControlError::Remote {
                 code: crate::terminal_ipc::ProtocolErrorCode::PermissionDenied,

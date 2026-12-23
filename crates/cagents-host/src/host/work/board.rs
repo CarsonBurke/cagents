@@ -7,7 +7,7 @@ use std::{
 
 use super::{forge, scan, sizes::Sizes, store::Ticket};
 use crate::{
-    agent::{ActivityState, Provider},
+    agent::{ActivityState, Provider, background::Background},
     model::TerminalId,
     work::{
         Activity, ActivitySource, Board, Column, Forge, Head, Item, ItemKey, LinearTicket, Project,
@@ -22,6 +22,7 @@ pub(super) struct LiveSession {
     pub provider: Option<Provider>,
     pub title: Option<String>,
     pub state: ActivityState,
+    pub background: Option<Background>,
     pub directory: PathBuf,
 }
 
@@ -214,6 +215,7 @@ fn project_items(
                     provider: session.provider,
                     title: session.title.clone(),
                     state: session.state,
+                    background: session.background.clone(),
                 })
                 .collect();
             item.last_activity = crate::work::last_activity(
@@ -829,6 +831,7 @@ mod tests {
             provider: Some(Provider::Claude),
             title: Some("fix".into()),
             state: ActivityState::Working,
+            background: None,
             directory: "/repo/.worktrees/landed/src".into(),
         });
         fixture.sessions.push(LiveSession {
@@ -836,6 +839,7 @@ mod tests {
             provider: None,
             title: None,
             state: ActivityState::Unknown,
+            background: None,
             directory: "/repo/docs".into(),
         });
         let board = fixture.board();
@@ -857,6 +861,7 @@ mod tests {
             provider: Some(Provider::Codex),
             title: None,
             state: ActivityState::Idle,
+            background: None,
             directory: "/repo".into(),
         });
         assert_eq!(

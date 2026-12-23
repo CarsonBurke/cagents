@@ -41,13 +41,15 @@ struct Sequence {
     skip_child: Option<String>,
 }
 
-pub(super) enum Read {
+/// What one frame off the wire completes.
+pub enum Read {
     Pending,
     Frame(Value),
     SkippedChild(String),
 }
 
-pub(super) struct Reader {
+/// Assembles chunked frames; any other frame passes through.
+pub struct Reader {
     pending: Option<Sequence>,
     limits: Limits,
 }
@@ -62,8 +64,8 @@ impl Default for Reader {
 }
 
 impl Reader {
-    #[cfg(test)]
-    pub(super) fn with_limits(frame: usize, chunk: usize, child_history: usize) -> Self {
+    /// A reader for smaller frames than Omp's, which tests can fill.
+    pub fn with_limits(frame: usize, chunk: usize, child_history: usize) -> Self {
         Self {
             pending: None,
             limits: Limits {
@@ -74,7 +76,10 @@ impl Reader {
         }
     }
 
-    pub(super) fn read(
+    /// Takes the next frame Omp wrote. `optional_child` names the request a
+    /// frame too long to keep answers, from its first bytes, if its body can
+    /// be skipped.
+    pub fn read(
         &mut self,
         frame: Value,
         optional_child: impl Fn(&[u8]) -> Option<String>,

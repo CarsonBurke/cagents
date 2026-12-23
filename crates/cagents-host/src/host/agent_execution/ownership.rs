@@ -18,12 +18,12 @@ pub(in crate::host) enum Reconciliation {
     UserOwned,
 }
 
-pub(in crate::host) fn interactive(
+pub(in crate::host) fn interactive<R: From<ServerResponse>>(
     host: &SharedHost,
     client: ClientId,
     request: ClientRequest,
-    apply: impl FnOnce(ClientRequest) -> Result<ServerResponse, ProtocolError>,
-) -> Result<ServerResponse, ProtocolError> {
+    apply: impl FnOnce(ClientRequest) -> Result<R, ProtocolError>,
+) -> Result<R, ProtocolError> {
     if client == EXECUTION_CLIENT {
         return apply(request);
     }
@@ -133,7 +133,7 @@ pub(in crate::host) fn interactive(
         } = &request
             && withdraw_undelivered(host, &mut dispatch, None).map_err(unavailable)?
         {
-            return Ok(ServerResponse::Accepted);
+            return Ok(ServerResponse::Accepted.into());
         }
     }
     apply(request)
@@ -570,6 +570,8 @@ pub(in crate::host) fn cancel_agent_run_under_control(
             .map(|record| record.handle())
             .ok_or("The exact provider ownership is unavailable for cancellation")?
     };
-    crate::host::unfinished::stopping(host, Some(source.id), || handle.interrupt_run(expected.id))
-        .map_err(String::from)
+    crate::host::unfinished::stopping(host, Some(source.id), &handle, || {
+        handle.interrupt_run(expected.id)
+    })
+    .map_err(String::from)
 }

@@ -92,6 +92,9 @@ pub(super) struct State {
     /// their number: on a tab whose title tells it apart, a number reads as
     /// a count ("4 fish") rather than which one it is.
     pub(super) ambiguous_terminals: HashSet<CardId>,
+    /// The numbers that tell apart chats titled alike in one channel or
+    /// checkout.
+    pub(super) chat_names: super::same_names::SameNames<ChatPlace, CardId>,
     /// Tab visibility follows pane focus even when a creation path already
     /// updated durable focus before applying its viewport changes.
     pub(super) tabs_focus: Option<CardId>,
@@ -239,8 +242,8 @@ pub enum Popup {
     Device,
     /// The status bar's phone pairing and connections.
     Phone,
-    /// The status bar's usage and accounts for a provider, from its chip.
-    Account(crate::agent::Provider),
+    /// The status bar's list of accounts, and the details of one of them.
+    Accounts,
 }
 
 impl Popup {
@@ -252,7 +255,7 @@ impl Popup {
             Self::Update => super::update_ui::WAITING_CONTROL_ID,
             Self::Device => super::device_ui::MENU_CONTROL_ID,
             Self::Phone => super::phone_ui::CONTROL_ID,
-            Self::Account(provider) => return super::account_ui::chip_id(provider),
+            Self::Accounts => super::account_ui::BAR_CONTROL_ID,
         })
     }
 
@@ -267,30 +270,27 @@ impl Popup {
             Self::NewTab => Some(widget::Id::new("chrome.new-tab.menu")),
             Self::Device => Some(widget::Id::new("device.menu.popover")),
             Self::Phone => Some(widget::Id::new("phone.popover")),
-            Self::Account(provider) => Some(widget::Id::new(format!(
-                "account.popover.{}",
-                provider.executable()
-            ))),
+            Self::Accounts => Some(widget::Id::new("account.popover")),
         }
     }
 
     /// Which side of its opener the popup opens on: above the status bar's
     /// controls, below the title bar's.
     pub(super) fn opens_above(self) -> bool {
-        matches!(self, Self::Device | Self::Phone | Self::Account(_))
+        matches!(self, Self::Device | Self::Phone | Self::Accounts)
     }
 
     /// Whether the popup's body scrolls as a whole, in a
     /// [`crate::ui_controls::scrolling_popover`]'s frame.
     pub(super) fn scrolls(self) -> bool {
-        matches!(self, Self::Phone | Self::Account(_))
+        matches!(self, Self::Phone | Self::Accounts)
     }
 
     /// How the popup closes: see [`crate::ui_controls::Close`]. An account
     /// popover's Escape first withdraws a question it asks.
     pub(super) fn close(self) -> crate::ui_controls::Close<Message> {
         let dismiss: fn(widget::Id) -> Message = match self {
-            Self::Account(_) => {
+            Self::Accounts => {
                 |opener| Message::AccountUi(super::account_ui::Action::Escape(opener))
             }
             _ => |opener| Message::ChromeUi(Action::Dismiss(opener)),
@@ -431,6 +431,13 @@ enum PaneMenuCommand {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PaneMenu(CardId, PaneMenuCommand);
+
+/// Where a chat is listed beside others.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) enum ChatPlace {
+    Channel(crate::model::ChannelId),
+    Checkout(PathBuf),
+}
 
 /// What a card of `kind` is titled before its runtime names it: a chat's
 /// provider default, nothing for a terminal, which then shows its command
@@ -587,15 +594,15 @@ fn notice_expiry_stream(
     })
 }
 
-fn notice_dismiss_id(id: u64) -> String {
+pub(super) fn notice_dismiss_id(id: u64) -> String {
     format!("chrome.notices.dismiss.{id}")
 }
 
-fn notice_retry_close_id(id: u64) -> String {
+pub(super) fn notice_retry_close_id(id: u64) -> String {
     format!("chrome.notices.retry-close.{id}")
 }
 
-fn notice_device_copy_id(id: u64, choice: &str) -> String {
+pub(super) fn notice_device_copy_id(id: u64, choice: &str) -> String {
     format!("chrome.notices.device-copy.{choice}.{id}")
 }
 
@@ -650,7 +657,7 @@ impl Cagents {
         }
         if is_escape_press(event) {
             let task = match popup {
-                Popup::Account(_) => self.escape_account_popup(popup.opener()),
+                Popup::Accounts => self.escape_account_popup(popup.opener()),
                 _ => self.update_chrome(Action::Dismiss(popup.opener())),
             };
             return Some((task, Projection::Full));
@@ -698,23 +705,35 @@ impl Cagents {
     fn popup_focus_ring(&self, popup: Popup) -> Vec<Cow<'static, str>> {
         match popup {
             Popup::Notices => {
+                let listed = self.listed_notices();
                 let mut ring = Vec::new();
-                if !self.notices.is_empty() {
+                if !listed.is_empty() {
                     ring.push(Cow::Borrowed(NOTICES_DISMISS_ALL_ID));
                 }
                 ring.push(Cow::Borrowed(NOTICES_CLOSE_ID));
-                // Each notice's Dismiss, then, under it, the copy control of
-                // the command it ends with.
-                for entry in self.notices.recent() {
+                ring.extend(self.terminal_save_focus_ids().into_iter().map(Cow::Owned));
+                ring.extend(
+                    self.stop_notices()
+                        .into_iter()
+                        .flat_map(|(_, notice)| notice.focus_ids())
+                        .map(Cow::Owned),
+                );
+                // Each notice's Dismiss, then, under it, what it offers and
+                // the copy control of the command it ends with.
+                for listed in &listed {
+                    let entry = match listed {
+                        Listed::One(entry) => *entry,
+                        Listed::Joined(joined) => {
+                            ring.push(Cow::Owned(notice_dismiss_id(joined[0].id)));
+                            continue;
+                        }
+                    };
                     ring.push(Cow::Owned(notice_dismiss_id(entry.id)));
-                    if entry.worktree_close_retry().is_some() {
-                        ring.push(Cow::Owned(notice_retry_close_id(entry.id)));
-                    }
-                    if let Some(NoticeKey::DeviceCopy(copy)) = entry.notice.key {
-                        ring.extend(self.device_copy_choices(copy).into_iter().map(
-                            |(_, _, _, choice)| Cow::Owned(notice_device_copy_id(entry.id, choice)),
-                        ));
-                    }
+                    ring.extend(
+                        self.logged_actions(entry)
+                            .into_iter()
+                            .map(|action| Cow::Owned(action.id)),
+                    );
                     if let Some(NoticeKey::UpdateVerification(job_id)) = &entry.notice.key {
                         ring.extend(self.update_notice_focus_ids(entry.id, job_id));
                     }
@@ -743,7 +762,7 @@ impl Cagents {
             }
             Popup::Update => self.waiting_focus_ring(),
             // Their Tab walks what they draw: see `Popup::focus_scope`.
-            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Account(_) => Vec::new(),
+            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Accounts => Vec::new(),
         }
     }
 
@@ -838,7 +857,8 @@ impl Cagents {
         };
         self.chrome_ui.focus_index = self.chrome_ui.focus_index.min(last);
         let id = ring[self.chrome_ui.focus_index].clone();
-        iced::widget::operation::focus(widget::Id::new(id)).map(cosmic::Action::App)
+        iced::widget::operation::focus(widget::Id::new(id))
+            .chain(crate::interaction::reveal_focused())
     }
 
     /// Gives an open popup sole ownership of Tab, and hands it back to the
@@ -983,6 +1003,15 @@ impl Cagents {
         })
     }
 
+    /// Folds the projects pane to its rail, or unfolds it. The caller saves
+    /// it.
+    pub(super) fn set_projects_collapsed(&mut self, collapsed: bool) {
+        self.chrome_ui.projects_collapsed = collapsed;
+        // The list is drawn afresh in its other form, which holds rows of
+        // its own once the pointer is over it.
+        self.sidebar_state.release_list_hold();
+    }
+
     pub(super) fn update_chrome(&mut self, action: Action) -> Task<Message> {
         // Ending a hover is never refused: a dialog that opens while a tab is
         // hovered would otherwise leave it drawn hovered once it closes. Nor
@@ -1061,7 +1090,7 @@ impl Cagents {
             Action::AgentNameRemoved(result) => {
                 if let Err(failure) = result {
                     self.status = Some(
-                        TransientNotice::error("Couldn't remove the agent's name.")
+                        TransientNotice::error(Raised::Asked, "Couldn't remove the agent's name.")
                             .with_details(failure.cause()),
                     );
                 }
@@ -1200,10 +1229,7 @@ impl Cagents {
             // Whether the projects sidebar is folded belongs to the window's
             // view, saved with its settings, not to the workspace.
             Action::ToggleProjects => {
-                self.chrome_ui.projects_collapsed = !self.chrome_ui.projects_collapsed;
-                // The list is drawn afresh in its other form, which holds
-                // rows of its own once the pointer is over it.
-                self.sidebar_state.release_list_hold();
+                self.set_projects_collapsed(!self.chrome_ui.projects_collapsed);
                 self.save_settings_task(false)
             }
             Action::MergedWorktreeNoticeVisible(id) => {
@@ -1437,7 +1463,7 @@ impl Cagents {
         // first stop when "Dismiss all" precedes it.
         let ring = self.popup_focus_ring(popup);
         self.chrome_ui.focus_index = match popup {
-            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Account(_) => 0,
+            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Accounts => 0,
             Popup::Notices => ring
                 .iter()
                 .position(|id| id == NOTICES_CLOSE_ID)
@@ -1502,12 +1528,11 @@ impl Cagents {
                     .focus_scope()
                     .expect("the phone popover has a scope"))
                 .into(),
-            Popup::Account(provider) => widget::container(
-                self.account_popover_content(provider)
-                    .unwrap_or_else(|| iced::widget::Space::new().into()),
-            )
-            .id(popup.focus_scope().expect("an account popover has a scope"))
-            .into(),
+            Popup::Accounts => widget::container(self.account_popover_content())
+                .id(Popup::Accounts
+                    .focus_scope()
+                    .expect("the accounts popup has a scope"))
+                .into(),
         }
     }
 
@@ -1585,7 +1610,7 @@ impl Cagents {
         !self.notices.is_empty()
             || self.has_terminal_save_notices()
             || self.has_close_failure_notices()
-            || self.has_parked_stop_notices()
+            || self.unsettled_stop_severity().is_some()
             || self.has_refused_view_seeds()
             || self
                 .save_health
@@ -1606,13 +1631,17 @@ impl Cagents {
 
     /// Confirmations count down only while someone could be reading them as
     /// they appear: with the main window in the foreground and the notices
-    /// closed. While the notices are open nothing retires, so an entry does
-    /// not vanish from under the pointer or the keyboard; and a confirmation
-    /// raised behind another window is still there when the user returns.
+    /// closed. While the notices are open, or the pointer or the keyboard is
+    /// on the status bar's answer, nothing retires, so none vanishes from
+    /// under either; and a confirmation raised behind another window is still
+    /// there when the user returns.
     /// Either way the countdown carries on from where it stopped.
     pub(super) fn sync_notice_countdown(&mut self) {
         let now = Instant::now();
-        if self.refresh_ui.focused && self.chrome_ui.popup != Some(Popup::Notices) {
+        if self.refresh_ui.focused
+            && self.chrome_ui.popup != Some(Popup::Notices)
+            && !self.notice_row.is_attended()
+        {
             self.notices.resume(now);
         } else {
             self.notices.pause(now);
@@ -1704,7 +1733,7 @@ impl Cagents {
         }
         // The anchor must carry the actual severity. Collapsing it to a binary
         // `error` flag rendered a completed pull request as an amber warning
-        // triangle labelled "Application notices", and `NoticeSeverity`
+        // triangle labelled "Notices", and `NoticeSeverity`
         // already owns the per-severity glyph.
         let health_severity = self.save_health.as_ref().and_then(|health| {
             (matches!(
@@ -1716,8 +1745,10 @@ impl Cagents {
         // From the log, not `self.status`: `update` drains that slot into the
         // log on every message, so reading it here would almost always see
         // `None` and fall back to a warning glyph for an error.
-        let seed_severity = (self.has_refused_view_seeds() || self.has_parked_stop_notices())
-            .then_some(NoticeSeverity::Warning);
+        let seed_severity = self
+            .has_refused_view_seeds()
+            .then_some(NoticeSeverity::Warning)
+            .max(self.unsettled_stop_severity());
         let recorded_severity = self
             .notices
             .severity()
@@ -1791,7 +1822,7 @@ impl Cagents {
         let label = workspace_widget::shortcut_tooltip_named(
             workspace_widget::GlobalShortcut::RunSavedCommand,
             &self.settings.keyboard_shortcuts,
-            "Commands",
+            "Saved commands",
         );
         crate::ui_controls::icon_button(Icon::Command, label)
             .id(widget::Id::new("commands.control"))
@@ -1818,7 +1849,8 @@ impl Cagents {
             workspace_widget::GlobalShortcut::OpenCandidates,
             &self.settings.keyboard_shortcuts,
             "Candidates",
-        );
+        )
+        .note("Work agents have put up for your review");
         Some(
             crate::ui_controls::icon_button(Icon::DraftPullRequest, label)
                 .id(widget::Id::new("candidates.control"))
@@ -1835,10 +1867,10 @@ impl Cagents {
             .notice_control_severity()
             .or(self.chrome_ui.retiring_notice_control)?;
         let label = match severity {
-            NoticeSeverity::Success => "Application notices: success",
-            NoticeSeverity::Progress => "Application notices: in progress",
-            NoticeSeverity::Warning => "Application notices",
-            NoticeSeverity::Error => "Application errors",
+            NoticeSeverity::Success => "Notices: done",
+            NoticeSeverity::Progress => "Notices: in progress",
+            NoticeSeverity::Warning => "Notices: needs attention",
+            NoticeSeverity::Error => "Notices: something failed",
         };
         let tone = match severity {
             NoticeSeverity::Success => design::success_color,
@@ -1879,17 +1911,26 @@ impl Cagents {
         ))
     }
 
-    /// The application notices popup's content: the heading with its
+    /// The Notices popup's content: the heading with its
     /// controls, over the notices, newest first.
     pub(super) fn notices_list(&self) -> Element<'_, Message> {
         let mut notices = Vec::with_capacity(self.notices.len() + 1);
         notices.extend(self.terminal_save_notice_views());
-        notices.extend(self.close_failure_notice_views());
-        for entry in self.notices.recent() {
-            if matches!(entry.notice.key, Some(NoticeKey::TerminalSave(_, _))) {
-                continue;
-            }
-            let severity = entry.notice.severity;
+        notices.extend(
+            self.stop_notices()
+                .into_iter()
+                .map(|(_, notice)| notice.view()),
+        );
+        let listed = self.listed_notices();
+        let dismissible = !listed.is_empty();
+        for listed in listed {
+            let entry = match listed {
+                Listed::One(entry) => entry,
+                Listed::Joined(joined) => {
+                    notices.push(self.joined_notices_view(&joined));
+                    continue;
+                }
+            };
             let trailing = super::command_text::trailing_command(&entry.notice.message);
             let mut lines = Vec::new();
             // A closing command takes the notice's whole width, under
@@ -1903,61 +1944,27 @@ impl Cagents {
                 None => lines.push(super::notice_body(&entry.notice.message)),
             }
             let mut extra = Vec::new();
-            if entry.worktree_close_retry().is_some() {
-                extra.push(super::notice_surface_action(
-                    severity,
-                    "Retry close",
-                    "Retry closing this pane in other windows",
-                    widget::Id::new(notice_retry_close_id(entry.id)),
-                    Message::RetrySharedWorktreeClose(entry.id),
-                ));
-            }
-            if let Some(NoticeKey::DeviceCopy(copy)) = entry.notice.key {
-                let choices = self.device_copy_choices(copy);
-                if !choices.is_empty() {
-                    // The choices wrap rather than squeeze one another in
-                    // the notice's narrow column.
-                    extra.push(
-                        widget::flex_row(
-                            choices
-                                .into_iter()
-                                .map(|(label, name, message, choice)| {
-                                    super::notice_surface_action(
-                                        severity,
-                                        label,
-                                        name,
-                                        widget::Id::new(notice_device_copy_id(entry.id, choice)),
-                                        message,
-                                    )
-                                })
-                                .collect(),
-                        )
-                        .spacing(space::XS as u16)
-                        .into(),
-                    );
-                }
-            }
+            extra.extend(actions_view(self.logged_actions(entry)));
             let mut has_update_disclosure = false;
             if let Some(NoticeKey::UpdateVerification(job_id)) = &entry.notice.key {
-                let disclosure = self.update_notice_disclosure_views(entry.id, severity, job_id);
+                let disclosure = self.update_notice_disclosure_views(entry.id, job_id);
                 has_update_disclosure = !disclosure.is_empty();
                 extra.extend(disclosure);
             }
             if let Some(trailing) = &trailing {
                 extra.push(super::notice_command(
-                    severity,
                     trailing.command,
                     widget::Id::new(notice_copy_id(entry.id)),
                 ));
             }
             if let Some(details) = &entry.notice.details {
-                extra.push(super::notice_surface_details(severity, details));
+                extra.push(super::notice_surface_details(details));
             }
             if entry.repeats > 1 {
-                extra.push(super::notice_surface_detail(
-                    severity,
-                    format!("Repeated {} times", entry.repeats),
-                ));
+                extra.push(super::notice_detail(format!(
+                    "Repeated {} times",
+                    entry.repeats
+                )));
             }
             let footer = if trailing.is_some() || has_update_disclosure {
                 Some(
@@ -2010,10 +2017,9 @@ impl Cagents {
             notices.push(super::notice_surface_with_footer(
                 entry.notice.severity,
                 body,
-                Some(super::notice_surface_action(
-                    entry.notice.severity,
+                Some(super::notice_surface_quiet_action(
                     "Dismiss",
-                    "Dismiss application notice",
+                    "Dismiss notice",
                     widget::Id::new(notice_dismiss_id(entry.id)),
                     Message::DismissNotice(entry.id),
                 )),
@@ -2032,29 +2038,21 @@ impl Cagents {
             ));
         }
         notices.extend(self.refused_view_seeds_notice());
-        let mut heading_children = vec![
-            design::heading("Application notices")
-                .width(Length::Fill)
-                .into(),
-        ];
+        let mut heading_children = vec![design::heading("Notices").width(Length::Fill).into()];
         // Persistent save health resolves through saving, like the
         // session writer's notice; Dismiss all applies to the log.
-        if self
-            .notices
-            .recent()
-            .any(|entry| !matches!(entry.notice.key, Some(NoticeKey::TerminalSave(_, _))))
-        {
+        if dismissible {
             heading_children.push(
                 crate::ui_controls::button::quiet("Dismiss all")
                     .id(widget::Id::new(NOTICES_DISMISS_ALL_ID))
-                    .name("Dismiss every application notice")
+                    .name("Dismiss every notice")
                     .on_press(Message::DismissAllNotices)
                     .into(),
             );
         }
         heading_children.push(command(
             Icon::Close,
-            "Close application notices",
+            "Close notices",
             widget::Id::new(NOTICES_CLOSE_ID),
             Some(Popup::Notices.close().dismiss()),
         ));
@@ -2987,10 +2985,10 @@ impl Cagents {
             .map(|chrome| Cow::Borrowed(chrome.caption.as_str()))
             .or_else(|| card.map(|card| card_kind_caption(&card.kind)));
         let compact = width < design::TAB_MIN_WIDTH;
-        // A terminal's number, which only a tab titled as another shows,
+        // A tab's number, which only one titled as another shows,
         // stays in sight after its title at every width while the title
         // fades, as "(4)" rather than leading it, where it read as a count.
-        let suffix = chrome.and_then(|chrome| chrome.terminal_ordinal_suffix.as_deref());
+        let suffix = chrome.and_then(|chrome| chrome.number_suffix.as_deref());
         let visible_title = suffix
             .and_then(|suffix| title.strip_suffix(suffix))
             .unwrap_or(title);
@@ -3012,11 +3010,12 @@ impl Cagents {
                 self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into()
             }
         };
+        let attention = self.sidebar_state.card_attention(id);
         let mut title_children = vec![
             widget::container(mark)
                 .center_x(f32::from(design::ROW_ICON_SIZE))
                 .into(),
-            crate::ui_controls::fade_text(visible_title)
+            sidebar::news_title(visible_title, attention.unread != 0)
                 .width(Length::Fill)
                 .into(),
         ];
@@ -3059,7 +3058,6 @@ impl Cagents {
             },
             |chrome| Cow::Borrowed(chrome.tooltip.as_str()),
         );
-        let attention = self.sidebar_state.card_attention(id);
         let tip = if attention != sidebar::AttentionSummary::default() {
             let mut tip = format!("{tip}\n{}", attention.description());
             if attention.unread != 0

@@ -313,7 +313,8 @@ impl Editor {
     ) -> Task<Message> {
         if self
             .tab(card)
-            .is_some_and(|tab| tab.mutation == Some(MutationKind::Discard))
+            .and_then(|tab| tab.mutation)
+            .is_some_and(MutationKind::rewrites_files)
         {
             return Task::none();
         }

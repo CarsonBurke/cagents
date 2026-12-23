@@ -118,8 +118,9 @@ impl Cagents {
         let Some(handle) = runtime.handle() else {
             return;
         };
-        let activity = Activity::new(runtime.session.launch.provider, handle.take_activity());
-        self.observe_agent_activity_for_card(target.card, Some(activity));
+        let (state, background) = handle.take_activity();
+        let activity = Activity::new(runtime.session.launch.provider, state);
+        self.observe_agent_status_for_card(target.card, Some(activity), background);
     }
     /// The chat runtime the card `target` names shows, never one parked
     /// behind the terminal it went back to, whose card is that terminal now.
@@ -139,11 +140,37 @@ impl Cagents {
                 .channel_names
                 .retain(|previous, _| previous.card != target.card);
         }
-        self.chat_ui
-            .channel_names
-            .entry(target)
-            .or_default()
-            .observe(snapshot)
+        // A pane whose conversation gave way to another keeps the first one's
+        // title until the second has one.
+        let replaced = self.card_state(target.card).is_some_and(|card| {
+            matches!(&card.kind, CardKind::Chat(session)
+                if session.launch.session_id.is_some()
+                    && snapshot.session_id.is_some()
+                    && session.launch.session_id != snapshot.session_id)
+        });
+        let observation = self.chat_ui.channel_names.entry(target).or_default();
+        let name = observation.observe(snapshot);
+        observation.replaces |= replaced;
+        name
+    }
+
+    /// Titles `target`'s pane as its conversation is now called. Whether that
+    /// changed its title.
+    pub(super) fn adopt_conversation_title(
+        &mut self,
+        target: Target,
+        name: (String, crate::model::ChannelTitleSource),
+    ) -> bool {
+        let retitles = self.card_state(target.card).is_none_or(|card| {
+            let CardKind::Chat(session) = &card.kind else {
+                return true;
+            };
+            self.chat_ui
+                .channel_names
+                .get(&target)
+                .is_none_or(|known| known.retitles(&card.title, session.launch.provider, &name))
+        });
+        retitles && self.apply_reported_title(target.card, name.0)
     }
 
     pub(super) fn publish_observed_channel_name(
@@ -190,7 +217,11 @@ impl Cagents {
             channel.cards.contains(&target.card)
                 && (channel.title_source == crate::model::ChannelTitleSource::Manual
                     && !channel.title.is_empty()
-                    || channel.title == title && channel.title_source == source)
+                    || channel.title == title && channel.title_source == source
+                    // One that names no task is only for a channel with none.
+                    || source == crate::model::ChannelTitleSource::Prompt
+                        && !channel.title.is_empty()
+                        && !crate::workspace_model::names_task(&title))
         });
         if (settled || self.suggest_channel_title(target.card, title, source))
             && let Some(observation) = self.chat_ui.channel_names.get_mut(&target)
@@ -256,8 +287,7 @@ impl Cagents {
         if !self.channel_lacks_name(target.card) {
             return;
         }
-        let Some(title) =
-            crate::workspace_model::channel_title_from_prompt_with_images(prompt, has_image)
+        let Some(title) = crate::workspace_model::request_title_with_images(prompt, has_image)
         else {
             return;
         };
@@ -273,8 +303,7 @@ impl Cagents {
             return;
         }
         let source = crate::model::ChannelTitleSource::Prompt;
-        observation.title = Some((title.clone(), source));
-        observation.pending = true;
+        observation.take_request(title.clone());
         self.publish_observed_channel_name(target, title, source);
     }
 
@@ -323,7 +352,7 @@ impl Cagents {
     pub(in crate::app) fn refresh_channel_naming(&mut self) -> Task<Message> {
         let task = self.refresh_channel_title_suggestions();
         self.restore_channel_names();
-        task
+        task.chain(self.check_muse_titles())
     }
 
     pub(in crate::app) fn refresh_channel_title_suggestions(&mut self) -> Task<Message> {
@@ -618,6 +647,10 @@ impl Cagents {
         candidate.id = id;
         let provider = candidate.launch.provider;
         let recipe = &mut candidate.launch.recipe;
+        // A draft with this isn't sent; no launch has it either way.
+        recipe
+            .environment
+            .remove(super::new_chat_scope::PROJECT_UNCHOSEN);
         let mut verify_route = None;
         let mut verify_local = None;
         let mut expected_permission = None;
@@ -1185,10 +1218,10 @@ impl Cagents {
             runtime.note_attempt(note);
         } else {
             let pane = self.pane_name(target.card);
-            self.status = Some(TransientNotice::warning(format!(
-                "Couldn’t send from {pane}. {}",
-                note.into()
-            )));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                format!("Couldn’t send from {pane}. {}", note.into()),
+            ));
         }
         Task::none()
     }
@@ -1898,9 +1931,12 @@ impl Cagents {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
+        // Stopped somewhere else, the turn leaves them to the reader.
+        runtime.observe_stopped_followups(&latest);
         // Held follow-ups wait until a message just sent has shown, which
         // is when the turn it starts can be seen.
         if latest.ready
+            && !runtime.followups_stopped
             && !latest.busy
             && !latest.exited
             && !(latest.history_loading && !runtime.resume_guards.is_empty())
@@ -3146,13 +3182,27 @@ impl Cagents {
                 forget_evicted_position,
             );
         }
-        let Some(dispatch) = runtime.commands.next(&snapshot) else {
+        let items = !runtime.presentation_evicted;
+        let Some(mut dispatch) = runtime.commands.next(&snapshot, items) else {
             return Task::none();
         };
+        let withdrawn = std::mem::take(&mut dispatch.withdrawn);
+        if !withdrawn.outgoing.is_empty() || withdrawn.followups {
+            runtime.take_back_lined_up(withdrawn.outgoing);
+            runtime.prepare_local_prompt();
+        } else if withdrawn.unconfirmed {
+            runtime.prepare_local_prompt();
+        }
+        if withdrawn.schedule_stop {
+            runtime.schedule_stops.clear();
+            runtime.note_attempt(
+                "The agent was stopped before it could cancel what's scheduled. It's still scheduled.",
+            );
+        }
         let handle =
             provided_handle.or_else(|| runtime.handle().cloned().filter(|_| !runtime.disconnected));
         if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
-            runtime.commands.forget_draft_position();
+            runtime.commands.forget_draft_position(dispatch.id);
         }
         run_chat_command(target, dispatch, handle)
     }
@@ -3407,7 +3457,8 @@ impl Cagents {
             }
             _ => {
                 self.status = Some(TransientNotice::error(
-                    "Only explicit HTTP, HTTPS, and local file links can be opened from chat.",
+                    Raised::Asked,
+                    "Chat can only open web links and files.",
                 ));
                 Task::none()
             }
@@ -3425,8 +3476,13 @@ impl Cagents {
         {
             return open;
         }
+        let changed = action.mutation_target();
         let task = self.apply_chat_ui_action(action);
         self.unfold_emptied_queues();
+        // Its account may be pinned now, or what it says keep it there.
+        if let Some(target) = changed {
+            self.note_unlisted_models(Some(target.card));
+        }
         task
     }
 

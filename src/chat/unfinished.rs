@@ -9,6 +9,9 @@ use crate::model::TerminalId;
 pub const CUT_OFF: &str = "cut_off";
 /// The provider ended by itself while the agent was working.
 pub const CRASHED: &str = "crashed";
+/// The agent's last turn failed, and nobody asked it to stop. The provider
+/// may still be there, ready for another try.
+pub const FAILED: &str = "failed";
 
 /// The one thing to know about a chat that has stopped. When several are
 /// true the daemon sends the most important.

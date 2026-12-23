@@ -4361,7 +4361,16 @@ impl RepositoryRuntime {
     }
 
     pub fn has_durability_warning(&self) -> bool {
-        matches!(&self.document, DocumentState::Editable(document) if document.durability_warning().is_some())
+        self.unconfirmed_save_cause().is_some()
+    }
+
+    /// Why the disk didn't confirm the last save, as it reported it, which
+    /// is a technical line beneath [`Self::save_error`].
+    pub fn unconfirmed_save_cause(&self) -> Option<&str> {
+        match &self.document {
+            DocumentState::Editable(document) => document.durability_warning(),
+            _ => None,
+        }
     }
 
     pub fn inspector_context(&self) -> RepositoryInspectorContext {
@@ -4378,7 +4387,7 @@ impl RepositoryRuntime {
             DocumentState::Editable(_) if self.is_saving() => "Saving",
             DocumentState::Editable(document) if document.conflict => "Save conflict",
             DocumentState::Editable(document) if document.durability_warning().is_some() => {
-                "Durability warning"
+                "Save not confirmed"
             }
             DocumentState::Editable(document) if document.error.is_some() => "Save failed",
             DocumentState::Editable(_) if self.is_dirty() => "Unsaved changes",
@@ -4390,13 +4399,9 @@ impl RepositoryRuntime {
             DocumentState::Failed { .. } => "Unavailable",
         };
         let (document_error, conflict) = match &self.document {
-            DocumentState::Editable(document) => (
-                document
-                    .error
-                    .clone()
-                    .or_else(|| document.durability_warning.clone()),
-                document.conflict,
-            ),
+            DocumentState::Editable(document) => {
+                (self.save_error().map(str::to_owned), document.conflict)
+            }
             DocumentState::Failed { message, .. } => (Some(message.clone()), false),
             _ => (None, false),
         };
@@ -4556,10 +4561,10 @@ impl RepositoryRuntime {
 
     pub fn save_error(&self) -> Option<&str> {
         match &self.document {
-            DocumentState::Editable(document) => document
-                .error
-                .as_deref()
-                .or(document.durability_warning.as_deref()),
+            DocumentState::Editable(document) => document.error.as_deref().or(document
+                .durability_warning
+                .is_some()
+                .then_some(UNCONFIRMED_SAVE)),
             _ => None,
         }
     }

@@ -9,7 +9,7 @@ use crate::chat::{
     self, Command, Snapshot,
     protocol::{Adapter, ProcessSpec, Step},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone)]
 pub struct Handle(Owner);
 
@@ -274,7 +274,7 @@ impl Handle {
     /// Recognize older inline frames the helper projects as plain text.
     pub fn open_retained_mailbox(
         &self,
-        recognizer: std::sync::Arc<crate::agent_execution::mailbox::Recognizer>,
+        recognizer: Arc<crate::agent_execution::mailbox::Recognizer>,
     ) {
         if let Owner::Remote(remote) = &self.0 {
             remote.open_mailbox_frames(recognizer);
@@ -464,17 +464,24 @@ impl Handle {
     /// Delivers work through the daemon's ledger, which outlives this owner.
     /// The callback starts only on a fresh attempt and reports whether the
     /// work was accepted or may already have reached the provider.
-    pub fn deliver<F: FnOnce(bool)>(
+    ///
+    /// Returns once the provider has the work, which may be before it
+    /// answers. A caller that settles the delivery `aside`, rather than here,
+    /// is not kept waiting for an earlier sending's answer either.
+    pub fn deliver<F: FnOnce(bool) + Send + 'static>(
         &self,
-        deliveries: &super::Deliveries,
+        deliveries: &Arc<super::Deliveries>,
         chat: crate::model::TerminalId,
         command: Command,
         key: chat::DeliveryKey,
+        aside: bool,
         begin_work: impl FnOnce() -> Result<F, Rejection>,
-    ) -> Result<(), Rejection> {
+    ) -> super::Delivery {
         match &self.0 {
-            Owner::Local(local) => local.deliver(deliveries, chat, command, key, begin_work),
-            Owner::Remote(remote) => remote.deliver(deliveries, chat, command, key, begin_work),
+            Owner::Local(local) => local.deliver(deliveries, chat, command, key, aside, begin_work),
+            Owner::Remote(remote) => {
+                remote.deliver(deliveries, chat, command, key, aside, begin_work)
+            }
         }
     }
     /// Gives the courier's prompt to the conversation as `entry` says: to
@@ -544,7 +551,7 @@ impl Handle {
 
     pub fn compaction_owner(&self) -> CompactionOwner {
         CompactionOwner(match &self.0 {
-            Owner::Local(local) => WeakOwner::Local(std::sync::Arc::downgrade(&local.0)),
+            Owner::Local(local) => WeakOwner::Local(Arc::downgrade(&local.0)),
             Owner::Remote(remote) => WeakOwner::Remote(remote.downgrade()),
         })
     }
@@ -659,16 +666,30 @@ impl Handle {
         }
     }
     pub fn interrupt_run(&self, run: crate::model::RunId) -> Result<(), Rejection> {
-        self.interrupt_owned(Some(run), false)
+        self.interrupt_for_daemon(Some(run))
     }
+    /// Stops the turn for the daemon's own ends, such as an update: what the
+    /// person queued is not told to wait for them.
+    pub fn interrupt_for_daemon(&self, run: Option<crate::model::RunId>) -> Result<(), Rejection> {
+        self.interrupt(run, false, false)
+    }
+    /// Stops the turn as someone asked, from outside the conversation.
     pub fn interrupt_owned(
         &self,
         run: Option<crate::model::RunId>,
         including_subagents: bool,
     ) -> Result<(), Rejection> {
+        self.interrupt(run, including_subagents, true)
+    }
+    fn interrupt(
+        &self,
+        run: Option<crate::model::RunId>,
+        including_subagents: bool,
+        by_owner: bool,
+    ) -> Result<(), Rejection> {
         match &self.0 {
-            Owner::Local(local) => local.interrupt_owned(run, including_subagents),
-            Owner::Remote(remote) => remote.interrupt(run, including_subagents),
+            Owner::Local(local) => local.interrupt_owned(run, including_subagents, by_owner),
+            Owner::Remote(remote) => remote.interrupt(run, including_subagents, by_owner),
         }
     }
     pub fn interactive_turn(&self) -> Option<InteractiveTurn> {
@@ -1119,7 +1140,21 @@ impl Handle {
     pub fn activity(&self) -> crate::agent::ActivityState {
         match &self.0 {
             Owner::Local(local) => local.activity(),
-            Owner::Remote(remote) => remote.state().activity,
+            Owner::Remote(remote) => remote.state().status().0,
+        }
+    }
+
+    /// [`Self::activity`], with what goes on for an agent that does nothing
+    /// itself, sampled together.
+    pub fn status(
+        &self,
+    ) -> (
+        crate::agent::ActivityState,
+        Option<crate::agent::background::Background>,
+    ) {
+        match &self.0 {
+            Owner::Local(local) => local.status(),
+            Owner::Remote(remote) => remote.state().status(),
         }
     }
 
@@ -1390,6 +1425,13 @@ impl Handle {
             Owner::Local(_) => panic!("only a retained actor has a helper"),
         }
     }
+    /// See [`chat::Snapshot::latest`]. A helper that predates it knows none.
+    pub fn latest(&self) -> Arc<chat::latest::Latest> {
+        match &self.0 {
+            Owner::Local(local) => local.latest(),
+            Owner::Remote(remote) => remote.state().latest.clone(),
+        }
+    }
     /// Until when what the provider scheduled may still start a turn, if it
     /// scheduled anything; see [`chat::Schedule::pending_until`].
     pub fn schedule_pending_until(&self) -> Option<u64> {
@@ -1464,10 +1506,12 @@ impl Handle {
             Owner::Remote(remote) => remote.state().agent_addresses.clone(),
         }
     }
+    /// What the conversation is called: the title its provider wrote, else
+    /// one from what it opened with ([`super::ConversationNaming::title`]).
     pub fn title(&self) -> Option<String> {
         match &self.0 {
             Owner::Local(local) => local.title(),
-            Owner::Remote(remote) => remote.state().title.clone(),
+            Owner::Remote(remote) => remote.title(),
         }
     }
     #[cfg(any(test, feature = "test-support"))]

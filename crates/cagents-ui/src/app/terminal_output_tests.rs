@@ -416,7 +416,10 @@ fn grid_output_keeps_workspace_and_protection_preparation_idle() {
             .insert(PathBuf::from(format!("/output-fixture/root-{index}")));
     }
     let durable = Arc::clone(&app.durable);
-    app.status = Some(TransientNotice::warning("output test notice"));
+    app.status = Some(TransientNotice::warning(
+        Raised::Background,
+        "output test notice",
+    ));
     for _ in 0..32 {
         apply(&mut app, card, &mut peer, None);
     }
@@ -2066,7 +2069,10 @@ fn delayed_input_rejection_cannot_replace_a_newer_fatal_or_completed_terminal_ou
             );
             thread::yield_now();
         }
-        app.status = Some(TransientNotice::warning("preserve existing notice"));
+        app.status = Some(TransientNotice::warning(
+            Raised::Background,
+            "preserve existing notice",
+        ));
         drop(app.update(Message::TerminalWake { card, generation }));
         if completed {
             assert!(app.ended_terminal(card).is_some());

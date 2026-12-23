@@ -39,7 +39,7 @@ const CACHE_LIMIT: usize = 131_072;
 const STORE_LIMIT: u64 = 256 << 20;
 /// Changes when what a saved catalog holds changes meaning, so an older one
 /// is read again from the transcripts rather than misread.
-const STORE_FORMAT: u32 = 2;
+const STORE_FORMAT: u32 = 3;
 
 /// A transcript found by its file alone, before anything in it is read.
 pub struct Candidate {
@@ -453,7 +453,7 @@ impl Cache {
             path: candidate.path.clone(),
             titled: title.is_some(),
             named: summary.name.is_some(),
-            title: title.unwrap_or_else(|| format!("{} conversation", provider.label())),
+            title: title.unwrap_or_else(|| crate::workspace_model::NEW_CHAT.to_owned()),
             summary: Arc::new(summary.clone()),
             bytes: candidate.version.len,
             updated_at_unix_ms: candidate.modified_ms,

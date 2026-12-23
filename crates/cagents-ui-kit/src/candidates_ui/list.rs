@@ -609,7 +609,7 @@ impl<'a> View<'a> {
             .into(),
         ];
         let touched = entry.touched(calendar);
-        let name = self.name(&entry, words.as_ref(), touched.as_ref());
+        let name = self.name(&entry, halt.is_some(), words.as_ref(), touched.as_ref());
         title.extend(touched.map(|touched| {
             tooltip(
                 design::caption(touched.short)
@@ -741,11 +741,18 @@ impl<'a> View<'a> {
         let (text, class): (Cow<'a, str>, TextClass) = if let Some(waiting) = waiting {
             (waiting.look().label.into(), design::warning_text)
         } else if let Some(halt) = halt {
-            (halt_words(halt, calendar).into(), design::warning_text)
+            let class: TextClass = match halt {
+                // It goes on without the person once there is usage again.
+                Halt::OutOfUsage(_) => design::muted_text,
+                Halt::Stopped(_) => design::warning_text,
+            };
+            (halt_words(halt, calendar).into(), class)
         } else if let Some(trouble) = entry.trouble().into_iter().next() {
             (trouble.into(), design::destructive_text)
         } else if let Some(unsent) = unsent {
-            let words = if unsent.has_drafts() {
+            let words = if unsent.is_sending() {
+                "Sending your feedback…"
+            } else if unsent.has_drafts() {
                 "You have review comments you haven’t sent"
             } else {
                 "You have feedback you haven’t sent"
@@ -832,7 +839,7 @@ impl<'a> View<'a> {
         if let Some((chat, halt)) = halt {
             let (state, more) = match halt {
                 Halt::OutOfUsage(_) => (AttentionState::Limited, None),
-                Halt::Stopped(fact) => (AttentionState::Failed, fact.detail.as_deref()),
+                Halt::Stopped(fact) => (AttentionState::of_left(fact), fact.detail.as_deref()),
             };
             if let Some(icon) = state.glyph() {
                 let mut tip = RichTip::new("Open its chat");
@@ -878,6 +885,7 @@ impl<'a> View<'a> {
     fn name(
         &self,
         entry: &Entry<'a>,
+        halted: bool,
         words: Option<&Words<'a>>,
         touched: Option<&Touched>,
     ) -> String {
@@ -895,12 +903,14 @@ impl<'a> View<'a> {
             )),
             None => name.push("local".to_owned()),
         }
+        // What keeps the agent from going on is among the words.
         if row.worked_on
-            && let Some(AttentionState::Working) = entry
+            && !halted
+            && let Some(state @ (AttentionState::Working | AttentionState::Background)) = entry
                 .agent()
                 .and_then(|session| AttentionState::of_activity(session.state))
         {
-            name.push("an agent is working".to_owned());
+            name.push(format!("an agent is {}", state.in_sentence()));
         }
         if let Some(words) = words {
             name.extend((!words.lead.is_empty()).then(|| words.lead.clone()));

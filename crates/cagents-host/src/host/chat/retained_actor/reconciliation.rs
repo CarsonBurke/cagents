@@ -12,6 +12,10 @@ use super::*;
 /// and its runs stay protected for the helper's outcome. Every adopted helper's
 /// descriptors are listed too, whether or not it owns a run, so a conversation
 /// whose helper is missing from them is one this daemon did not adopt.
+///
+/// An agent held because its console could not reconnect keeps its runs too:
+/// its helper was authenticated and still owns them. It is not listed as an
+/// adopted one, since a prompt it never reported starting may be with it.
 pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::Retained {
     let actors = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -63,6 +67,68 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
                 .extend(aliases.iter().map(|alias| (run, alias.clone())));
         }
         retained.actors.extend(aliases);
+    }
+    retained.runs.extend(held_runs(host, registry.as_ref()));
+    retained
+}
+
+/// The runs each agent held by itself owns, paired with every descriptor its
+/// conversation goes by. The durable binding is read here rather than when the
+/// hold began, because the registry may only have opened since.
+fn held_runs(
+    host: &SharedHost,
+    registry: Option<&crate::host::agent_execution::SharedRegistry>,
+) -> Vec<(crate::model::RunId, crate::agent_execution::HostedSession)> {
+    use crate::agent_execution::HostedSession;
+    let agents = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .held_agents()
+            .map(|(id, held)| (id, held.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut retained = Vec::new();
+    for (id, held) in agents {
+        let registry = registry.map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
+        let agent = registry
+            .as_ref()
+            .and_then(|registry| registry.agent_for_session(id).ok()?);
+        let bound = agent.as_ref().and_then(|agent| match &agent.session {
+            Some(HostedSession::Chat(bound))
+                if held
+                    .sources
+                    .iter()
+                    .any(|source| crate::agent_execution::same_chat_process(bound, source)) =>
+            {
+                Some(bound.clone())
+            }
+            _ => None,
+        });
+        // Its helper could not say which runs it owns, but the relaunch this
+        // agent's console owes is durable evidence that it still has them.
+        let runs = held.runs.unwrap_or_else(|| {
+            registry
+                .as_ref()
+                .zip(agent.as_ref())
+                .and_then(|(registry, agent)| registry.unfinished_agent_runs(agent.id).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|run| run.id)
+                .collect()
+        });
+        let mut sources = held.sources;
+        if let Some(bound) = bound
+            && !sources.contains(&bound)
+        {
+            sources.push(bound);
+        }
+        for run in runs {
+            retained.extend(
+                sources
+                    .iter()
+                    .map(|source| (run, HostedSession::Chat(source.clone()))),
+            );
+        }
     }
     retained
 }

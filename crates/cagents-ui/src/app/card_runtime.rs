@@ -406,28 +406,32 @@ impl PullRequestPane {
     }
 }
 
-/// Whether a pull request card `width` wide hides its side panel: the
-/// person's choice, or else whether a narrow card needs the room for a file's
-/// diff. Until a file is chosen the panel holds what to choose from, the
-/// pull requests or the review's files, and the rest of the card is empty, so
-/// it is never folded away unasked.
-pub(super) fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool {
-    pane.file_panel_collapsed
-        .unwrap_or(width < 640.0 && pane.review.selected().is_some())
+/// Whether a pull request card is too narrow to show its side panel beside
+/// what is being read.
+pub(super) fn narrow_review(width: f32) -> bool {
+    width < 640.0
 }
 
-/// What a pull request pane with no file selected, and nothing still
-/// opening, says in place of the diff, and the page it offers. With
-/// `explain`, a pane that can't list pull requests says why here, since the
-/// side panel that says so is folded away. Without a stated reason (a
-/// restored pane whose source is still being found) it keeps the ordinary
-/// prompt.
+/// Whether a pull request card `width` wide hides its side panel: the
+/// person's choice, or else whether a narrow card needs the room for the
+/// pull request's description or a file's diff. Until one is chosen the panel
+/// holds the pull requests to choose from, and the rest of the card is empty,
+/// so it is never folded away unasked.
+pub(super) fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool {
+    pane.file_panel_collapsed
+        .unwrap_or(narrow_review(width) && pane.review.is_open())
+}
+
+/// What a pull request pane with no review open says in place of one, and
+/// the page it offers. With `explain`, a pane that can't list pull requests
+/// says why here, since the side panel that says so is folded away. Without
+/// a stated reason (a restored pane whose source is still being found) it
+/// keeps the ordinary prompt.
 pub(super) fn review_placeholder(
     review: &pull_request_review::State,
     explain: bool,
 ) -> (&str, Option<&Url>) {
     match review.unavailable() {
-        _ if review.is_open() => ("Select a file", None),
         (Some(reason), link) if explain && review.source().is_none() => (reason, link),
         _ => ("Select a pull request", None),
     }
@@ -516,7 +520,8 @@ pub(super) struct CardChrome {
     pub(super) type_label: &'static str,
     pub(super) title: String,
     pub(super) title_width: f32,
-    pub(super) terminal_ordinal_suffix: Option<String>,
+    /// The number at the end of `title`, for one titled as another beside it.
+    pub(super) number_suffix: Option<String>,
     pub(super) terminal_title_source: Option<TerminalTitleSource>,
     pub(super) focused_name: String,
     pub(super) caption: String,
@@ -557,7 +562,7 @@ impl CardChrome {
             type_label,
             title: title.to_owned(),
             title_width: chrome_ui::measure_tab_title(title),
-            terminal_ordinal_suffix: None,
+            number_suffix: None,
             terminal_title_source: None,
             caption: caption.to_owned(),
             caption_source: None,
@@ -648,6 +653,7 @@ pub(super) struct SourceControlMutation {
     pub(super) commit_revision: Option<u64>,
     pub(super) cancellation: CancellationToken,
     pub(super) wait: sidebar::MutationWait,
+    pub(super) queue: super::index_changes::IndexQueue,
 }
 
 /// Focus that the pointer passing over a pane gave it. The person has not

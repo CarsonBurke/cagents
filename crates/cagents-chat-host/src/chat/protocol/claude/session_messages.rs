@@ -26,6 +26,7 @@ impl Claude {
         if let Some(version) = data["claude_code_version"].as_str() {
             self.async_input = supports_async_input(version);
             self.side_questions = supports_side_questions(version);
+            self.spares_background = spares_background(version);
         }
         if let Some(models) = data["models"].as_array() {
             self.models = models.iter().filter_map(Model::from_claude).collect();
@@ -335,6 +336,9 @@ impl Claude {
         let track_refusals = !history || child.is_some();
         if !history {
             self.observe_schedule(frame);
+        }
+        if child.is_none() {
+            self.login.said(None);
         }
         let event_start = step.events.len();
         let mut global_task_removals = Vec::new();
@@ -1423,11 +1427,12 @@ impl Claude {
                 step.events.push(Event::Usage(self.usage.clone()));
             }
             if let Some(error) = frame["error"].as_str() {
+                let message = self.login.report(error, &content_text(&message["content"]));
+                if child.is_none() {
+                    self.login.said(Some(&message));
+                }
                 step.events.push(Event::Error {
-                    message: chat::failure::claude_error_report(
-                        error,
-                        &content_text(&message["content"]),
-                    ),
+                    message,
                     fatal: false,
                 });
             }
