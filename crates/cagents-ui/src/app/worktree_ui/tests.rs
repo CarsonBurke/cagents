@@ -322,6 +322,93 @@ fn returning_to_a_channel_lands_on_its_chosen_pane_not_the_last_hovered() {
     assert_eq!(app.remembered_focus(), Some(chosen.id));
 }
 
+/// A channel's row stands for its conversation: choosing it while a shell or
+/// a sign-in is in front of the chat goes to the chat, and leaves a reader in
+/// another conversation where they are.
+#[test]
+fn a_channels_row_goes_to_its_chat_from_a_pane_beside_it() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    register_worktrees(&mut app, &["/repo"]);
+    let project_id = app.sidebar_model.projects[0].id;
+    let running = |program: &str, arguments: &[&str]| {
+        let mut card = terminal("/repo");
+        let CardKind::Terminal(session) = &mut card.kind else {
+            unreachable!()
+        };
+        session.launch.program = program.into();
+        session.launch.arguments = arguments.iter().map(|part| (*part).into()).collect();
+        card
+    };
+    let shell = terminal("/repo");
+    let agent = running("claude", &[]);
+    let sign_in = running("claude", &["auth", "login"]);
+    let mut chat = terminal("/repo");
+    let CardKind::Terminal(source) = chat.kind else {
+        unreachable!()
+    };
+    chat.kind = CardKind::Chat(crate::chat::Session {
+        native_continuity: Default::default(),
+        owned_codex_listener: None,
+        id: source.id,
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Omp,
+            recipe: source.launch.clone(),
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: Some(Box::new(source)),
+    });
+    let elsewhere = terminal("/repo");
+    let (a, b) = (ChannelId::new(), ChannelId::new());
+    let channel = |id, title: &str, cards: Vec<CardId>| ProjectChannel {
+        title_source: Default::default(),
+        id,
+        project_id,
+        title: title.into(),
+        ordinal: 0,
+        shared: false,
+        focused: cards.first().copied(),
+        cards,
+        checkout: None,
+    };
+    app.durable = Arc::new(WorkspaceState {
+        cards: vec![
+            chat.clone(),
+            shell.clone(),
+            agent.clone(),
+            sign_in.clone(),
+            elsewhere.clone(),
+        ]
+        .into(),
+        active_channel: Some(a),
+        channels: vec![
+            channel(a, "A", vec![chat.id, shell.id, agent.id, sign_in.id]),
+            channel(b, "B", vec![elsewhere.id]),
+        ],
+        ..WorkspaceState::default()
+    });
+    app.workspace.resize_viewport(4_000.0);
+    let _ = app.restore_worktree_scope();
+    let open = |app: &mut Cagents, front, id| {
+        drop(app.choose_workspace_card(front));
+        assert_eq!(app.workspace.focused(), Some(front));
+        drop(app.handle_channel_ui(channel_ui::Action::Open(id)));
+        app.workspace.focused()
+    };
+    assert_eq!(open(&mut app, shell.id, a), Some(chat.id));
+    assert_eq!(open(&mut app, sign_in.id, a), Some(chat.id));
+    assert_eq!(open(&mut app, agent.id, a), Some(agent.id));
+
+    // From another channel, the pane last chosen comes back, unless it was
+    // only a sign-in.
+    for (front, back) in [(shell.id, shell.id), (sign_in.id, chat.id)] {
+        assert_eq!(open(&mut app, front, b), Some(elsewhere.id));
+        drop(app.handle_channel_ui(channel_ui::Action::Open(a)));
+        assert_eq!(app.workspace.focused(), Some(back));
+    }
+}
+
 /// A pane the pointer stops on to read is remembered as one chosen is,
 /// while one it only crosses on the way out is not. Workspace home keeps
 /// no channel or worktree record, so the window's saved focus is what it

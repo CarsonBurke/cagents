@@ -1157,6 +1157,41 @@ mod tests {
         }
     }
 
+    /// Signing in never ends in "Claude Code exited" and Restart.
+    #[test]
+    fn an_ended_sign_in_says_whether_it_worked_and_what_comes_next() {
+        for (code, signal, headline, action) in [
+            (Some(0), None, "Signed in to Claude", "Done"),
+            (
+                Some(1),
+                None,
+                "Signing in to Claude didn't finish",
+                "Try signing in again",
+            ),
+            (
+                Some(130),
+                Some("Interrupt"),
+                "Signing in to Claude didn't finish",
+                "Try signing in again",
+            ),
+        ] {
+            let (mut app, card, _) = ended_claude(&["auth", "login"], 3);
+            let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+                panic!("terminal fixture");
+            };
+            session.continuity = TerminalContinuity::Exited {
+                last_exit: TerminalExit {
+                    code,
+                    signal: signal.map(str::to_owned),
+                    occurred_at_unix_ms: 1,
+                },
+            };
+            let session = app.ended_terminal(card).unwrap().clone();
+            assert_eq!(terminal_end_report(&session).headline, headline);
+            assert_eq!(app.terminal_relaunch(card, &session).label(), action);
+        }
+    }
+
     #[test]
     fn enter_on_an_agent_that_cant_restart_opens_a_new_terminal_beside_it() {
         let (mut app, card, terminal) = ended_claude(

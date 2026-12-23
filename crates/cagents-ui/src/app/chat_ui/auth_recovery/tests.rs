@@ -272,3 +272,147 @@ fn a_message_that_never_reached_the_chat_leaves_the_turn_before_it_answered() {
     assert_eq!(runtime.signed_in_turn, Some(1));
     assert_eq!(runtime.unanswered(), None);
 }
+
+/// Presses "Sign in again" in `target` and opens the terminal it runs in,
+/// as finding the provider's program does, answering its card.
+fn open_sign_in(app: &mut Cagents, target: Target, id: &account::AccountId) -> CardId {
+    let account = Account::system(Provider::Claude);
+    drop(app.update(Message::ChatUi(Action::SignIn(target, account))));
+    let owner = app.account_ui.probe_owner(id).unwrap();
+    drop(
+        app.update(Message::AccountUi(account_ui::Action::LoginReady {
+            owner,
+            id: id.clone(),
+            provider: Provider::Claude,
+            device: false,
+            program: Ok(("/tools/claude".into(), None)),
+        })),
+    );
+    let sign_in = app.workspace.focused().unwrap();
+    assert_eq!(app.card_signs_in_to(sign_in), Some(Provider::Claude));
+    sign_in
+}
+
+/// Ends the terminal `sign_in` runs in, and what the window then does.
+fn end_sign_in(app: &mut Cagents, sign_in: CardId, code: u32) {
+    app.retire_ended_terminal(sign_in, code, None, false);
+    let taken_up = app.sync_sign_ins().units();
+    assert_eq!(
+        taken_up,
+        usize::from(code == 0),
+        "only one that worked is taken up"
+    );
+    assert_eq!(app.sync_sign_ins().units(), 0, "and only once");
+    if code == 0 {
+        drop(
+            app.update(Message::AccountUi(account_ui::Action::SignInWorked(
+                sign_in,
+            ))),
+        );
+    }
+}
+
+fn is_open(app: &Cagents, card: CardId) -> bool {
+    app.card_state(card)
+        .is_some_and(|state| state.existence.is_open())
+        && !app.closes_out_of_sight(card)
+}
+
+fn offers_relaunch(app: &Cagents, card: CardId) -> &'static str {
+    let session = app.ended_terminal(card).unwrap();
+    app.terminal_relaunch(card, session).label()
+}
+
+/// Signing in from a chat ends in that chat, with the keyboard on what sends
+/// its message again.
+#[test]
+fn a_finished_sign_in_goes_back_to_the_chat_it_was_started_from() {
+    let (mut app, card, target, handle, id) = expired();
+    let sign_in = open_sign_in(&mut app, target, &id);
+    // Its program names itself and where it runs, which isn't what it's for.
+    assert!(!app.apply_reported_title(sign_in, "bash · home".into()));
+    assert_eq!(app.card_state(sign_in).unwrap().title, "Sign in to Claude");
+    assert_eq!(
+        app.workspace.card(sign_in).unwrap().accessible_name,
+        "Sign in to Claude"
+    );
+
+    end_sign_in(&mut app, sign_in, 0);
+    assert_eq!(app.workspace.focused(), Some(card));
+    assert!(!is_open(&app, sign_in));
+    assert_eq!(
+        app.settle_sign_in_return().units(),
+        0,
+        "nothing to press yet"
+    );
+
+    read(&mut app, &id, UsageStatus::Ok);
+    check_answered(&mut app, card, target, Ok(()));
+    publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+    assert!(offers_to_send_again(&app, card));
+    // Until the transcript has drawn it.
+    assert_eq!(app.settle_sign_in_return().units(), 1);
+    assert_eq!(app.settle_sign_in_return().units(), 1);
+    let shown = account_ui::Action::SendAgainShown(Some(card));
+    assert_eq!(app.update_account_ui(shown).units(), 1);
+    assert_eq!(app.settle_sign_in_return().units(), 0);
+}
+
+/// What the reader began meanwhile keeps the keyboard.
+#[test]
+fn a_draft_begun_after_signing_in_keeps_the_keyboard() {
+    let (mut app, card, target, handle, id) = expired();
+    let sign_in = open_sign_in(&mut app, target, &id);
+    end_sign_in(&mut app, sign_in, 0);
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Something else"));
+    read(&mut app, &id, UsageStatus::Ok);
+    check_answered(&mut app, card, target, Ok(()));
+    publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+    assert_eq!(app.settle_sign_in_return().units(), 0);
+}
+
+/// A reader who has gone elsewhere isn't fetched back; the tab says that it
+/// worked, and leads back when asked to.
+#[test]
+fn a_sign_in_that_finishes_out_of_view_leaves_the_focus_alone() {
+    let (mut app, card, target, _, id) = expired();
+    let sign_in = open_sign_in(&mut app, target, &id);
+    drop(app.open_utility_card(CardKind::Settings));
+    let elsewhere = app.workspace.focused().unwrap();
+    assert!(elsewhere != sign_in && elsewhere != card);
+
+    end_sign_in(&mut app, sign_in, 0);
+    assert_eq!(app.workspace.focused(), Some(elsewhere));
+    assert!(is_open(&app, sign_in));
+    assert_eq!(offers_relaunch(&app, sign_in), "Back to chat");
+    assert_eq!(
+        crate::app::terminal_end_ui::terminal_end_report(app.ended_terminal(sign_in).unwrap())
+            .headline,
+        "Signed in to Claude"
+    );
+
+    drop(app.update(Message::AccountUi(account_ui::Action::LeaveSignIn(sign_in))));
+    assert_eq!(app.workspace.focused(), Some(card));
+    assert!(!is_open(&app, sign_in));
+}
+
+/// A sign-in that failed or was called off stays where it is and offers to
+/// start over, and leads back to the chat once that works.
+#[test]
+fn a_sign_in_that_did_not_finish_stays_and_offers_to_start_over() {
+    let (mut app, card, target, _, id) = expired();
+    let sign_in = open_sign_in(&mut app, target, &id);
+    app.status = None;
+    end_sign_in(&mut app, sign_in, 1);
+    assert_eq!(app.workspace.focused(), Some(sign_in));
+    assert!(app.status.is_none(), "its tab already says so");
+    assert_eq!(offers_relaunch(&app, sign_in), "Try signing in again");
+    assert_eq!(
+        crate::app::terminal_end_ui::terminal_end_report(app.ended_terminal(sign_in).unwrap())
+            .headline,
+        "Signing in to Claude didn't finish"
+    );
+    assert!(app.sign_in_origin_chat(sign_in) == Some(card));
+}
