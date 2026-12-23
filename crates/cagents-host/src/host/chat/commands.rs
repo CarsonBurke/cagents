@@ -793,12 +793,27 @@ pub(super) fn archive_completed_queue(
     archive.retain(original.clone(), current, execution, identity, &bytes)
 }
 
-pub(super) fn completed_queue_owner(
-    record: &Record,
-    source: &Session,
-    execution: Option<uuid::Uuid>,
-) -> bool {
-    record.stream().completed_queue_owner(source, execution)
+/// Saves what a provider ended holding before its exit is announced, so a
+/// daemon crash cannot lose it before a window has it. A refused write leaves
+/// it in memory, where closing the chat saves it again. A daemon shutting down
+/// ends its own providers, and hands on what they held as it always has.
+pub(super) fn save_ended_queue(
+    host: &SharedHost,
+    original: &Session,
+    current: Session,
+    execution: uuid::Uuid,
+    handle: &Handle,
+) {
+    if host.shutting_down() {
+        return;
+    }
+    if let Err(error) = archive_completed_queue(host, original, current, execution, handle) {
+        tracing::warn!(
+            error = %error.message,
+            chat = %original.id,
+            "queued messages of an ended agent are only in memory"
+        );
+    }
 }
 
 pub(super) fn completed_queue_source(
@@ -831,7 +846,7 @@ pub(super) fn commit_completed_queue(
     let identity = chat::exited_queue_fingerprint(queue_ids.iter().map(String::as_str));
     let archive = host.exited_queue_archive();
     let verified = if completed_queue_source(source, host.proof())?.is_none() {
-        host.chat_presentation().completed_queue_owner(source, None)
+        host.chat_presentation().ended_queue_owner(source, None)
     } else {
         None
     };
@@ -845,8 +860,9 @@ pub(super) fn commit_completed_queue(
     if let Some((instance, handle)) = resident {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.chats.get(&source.id).is_some_and(|record| {
-            completed_queue_owner(record, source, Some(instance))
-                && record.handle().same_attachment(&handle)
+            // Reading the handle takes the stream's lock again.
+            let owns = record.stream().ended_queue_owner(source, Some(instance));
+            owns && record.handle().same_attachment(&handle)
         }) {
             // Order the resident mark with removal. The durable receipt is
             // unlinked outside HostState and serialized with publication.

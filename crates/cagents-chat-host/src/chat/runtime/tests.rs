@@ -811,6 +811,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -838,6 +839,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -4722,6 +4724,7 @@ impl Adapter for Echo {
             execution_capture: None,
             prompt_acknowledgement: None,
             follow_ups: Vec::new(),
+            held_prompt: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -4742,6 +4745,7 @@ impl Adapter for Echo {
             execution_capture: None,
             prompt_acknowledgement: None,
             follow_ups: Vec::new(),
+            held_prompt: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -4759,6 +4763,7 @@ impl Adapter for Echo {
             execution_capture: None,
             prompt_acknowledgement: None,
             follow_ups: Vec::new(),
+            held_prompt: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -5616,6 +5621,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5636,6 +5642,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5800,6 +5807,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5825,6 +5833,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5943,6 +5952,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5964,6 +5974,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -6138,6 +6149,7 @@ impl Adapter for WebSocketFixture {
                 execution_capture: None,
                 prompt_acknowledgement: None,
                 follow_ups: Vec::new(),
+                held_prompt: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -6428,6 +6440,7 @@ fn real_unix_websocket_preserves_hidden_history_pongs_and_interrupts_before_clos
             | Update::ConversationNameChanged
             | Update::RecordChanged
             | Update::FailureChanged
+            | Update::QueueEnded
             | Update::TurnStarted { .. }
             | Update::SideAnswer(_)
             | Update::Schedule { .. }
