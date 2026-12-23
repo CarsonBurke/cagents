@@ -130,6 +130,8 @@ impl Acp {
                     .as_mut()
                     .filter(|turn| turn.phase != TurnPhase::Cancelling)
                 else {
+                    // Stopped again, what was written since waits too.
+                    self.send_after_stop(false, &mut step);
                     return Ok(step);
                 };
                 turn.phase = TurnPhase::Cancelling;
@@ -143,6 +145,14 @@ impl Acp {
                     &mut step,
                 );
                 step.events.push(self.activity.status(chat::TURN_STOPPING));
+                // A stop forgets what the agent has yet to read, so it waits
+                // like the rest, and the reader can take it back.
+                for steered in &mut self.steered {
+                    steered.message.input.preview.delivery = chat::QueueDelivery::NextTurn;
+                }
+                if self.listed_steers().next().is_some() {
+                    self.queue_changed(&mut step);
+                }
                 Ok(step)
             }
             Command::Answer {
@@ -352,11 +362,23 @@ impl Acp {
                 if let Some(position) = position {
                     self.queued.remove(position);
                 }
+                // A turn being stopped gives up what it has yet to read.
+                let stopping = self
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.phase == TurnPhase::Cancelling);
+                let withdrawn = self
+                    .steered
+                    .iter_mut()
+                    .filter(|steered| stopping && !steered.courier && !steered.withdrawn)
+                    .find(|steered| steered.message.input.preview.id == id);
+                let removed = position.is_some() || withdrawn.is_some();
+                if let Some(steered) = withdrawn {
+                    steered.withdrawn = true;
+                }
                 // One already sent has left the queue without being removed.
-                step.events.push(Event::QueueRemoval(chat::QueueRemoval {
-                    id,
-                    removed: position.is_some(),
-                }));
+                step.events
+                    .push(Event::QueueRemoval(chat::QueueRemoval { id, removed }));
                 self.queue_changed(&mut step);
                 Ok(step)
             }
@@ -398,6 +420,15 @@ impl Acp {
                     .iter()
                     .any(|steered| steered.message.input.preview.id == id)
                 {
+                    if self
+                        .turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.phase == TurnPhase::Cancelling)
+                    {
+                        return Err(format!(
+                            "{label} is stopping this turn; send the message once it has stopped."
+                        ));
+                    }
                     return Err(format!(
                         "{label} already has that message; it reads it at its next step."
                     ));
@@ -894,7 +925,7 @@ impl Adapter for Acp {
         }
         let target = self.restart_to.take()?;
         let restarted = self.restarted(&target);
-        if restarted.is_err() && !self.queued.is_empty() {
+        if restarted.is_err() && !self.queued.is_empty() && !self.queue_held {
             // The turn this change waited on held the queue back for it.
             self.activity.set_reserved(true);
             self.queued_turn_reserved = true;
