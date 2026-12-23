@@ -45,7 +45,7 @@ pub fn says_nothing_left(text: &str) -> bool {
 }
 
 /// Whether `text` may be the start of that answer.
-fn may_say_nothing_left(text: &str) -> bool {
+pub fn may_say_nothing_left(text: &str) -> bool {
     bare(NOTHING_LEFT).starts_with(bare(text))
 }
 
