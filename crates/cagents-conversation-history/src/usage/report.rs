@@ -624,6 +624,11 @@ fn week<'a>(
     }
     let work = |from_ms: i64, until_ms: i64| {
         let mut work = vec![0.0; groups.len()];
+        // Readings taken while the clock was set back can end a period
+        // before it began.
+        if until_ms <= from_ms {
+            return work;
+        }
         for (slot_ms, used) in slots.range(from_ms - SLOT_MS..until_ms) {
             let within = (slot_ms + SLOT_MS).min(until_ms) - (*slot_ms).max(from_ms);
             if within > 0 {

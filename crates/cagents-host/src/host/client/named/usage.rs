@@ -10,6 +10,17 @@ pub(super) fn report(
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::agent_execution::{Operation, directory::Scope};
     let UsageReport { authority, query } = payload::<UsageReport>(frame)?;
+    let refused =
+        |message: String| ProtocolError::new(ProtocolErrorCode::PermissionDenied, message, false);
+    // It covers what was done outside cagents too, and where this computer
+    // keeps its accounts, which another computer's agents have no need of.
+    if crate::host::device_trust::peer_origin(host, &authority).is_some() {
+        return Err(refused(
+            "A linked computer can't read what this one used. Run cagents usage on this computer."
+                .into(),
+        ));
+    }
+    crate::host::agent_execution::caller(host, &authority).map_err(refused)?;
     {
         let gate = control_gate(host);
         let _shared = gate.shared();
