@@ -10,10 +10,7 @@ import java.security.PublicKey
 import java.util.Base64
 
 /** A trusted host key's fingerprint and its [type], such as `ssh-ed25519`; null in a pin saved before types were. */
-data class PinnedKey(val fingerprint: String, val type: String?) {
-    /** Its fingerprint when it is, or may be, an Ed25519 key. */
-    val ed25519: String? get() = fingerprint.takeIf { type == null || type == HostKeyStore.ED25519 }
-}
+data class PinnedKey(val fingerprint: String, val type: String?)
 
 /**
  * The host keys the phone trusts, one per computer address, shown as
@@ -35,11 +32,21 @@ class HostKeyStore(context: Context) {
 
     fun pinnedKey(hostKeyId: String): PinnedKey? = pinned(hostKeyId)?.let { PinnedKey(it, pinnedType(hostKeyId)) }
 
+    /** The key's type and fingerprint. One pinned before types were kept is taken for Ed25519, asked for first. */
+    fun typedKey(hostKeyId: String): Pair<String, String>? = pinnedKey(hostKeyId)?.let { (it.type ?: ED25519) to it.fingerprint }
+
     fun pin(hostKeyIds: Collection<String>, fingerprint: String, keyType: String) {
         val edit = prefs.edit()
         for (id in hostKeyIds) edit.putString("$id/fingerprint", fingerprint).putString("$id/type", keyType)
         edit.apply()
         _revision.value++
+    }
+
+    /** Trusts at each new address ID what is trusted at the one it stands in for. */
+    fun carry(hostKeyIds: Map<String, String>) {
+        for ((from, to) in hostKeyIds) {
+            if (from != to) pinnedKey(from)?.let { pin(listOf(to), it.fingerprint, it.type ?: ED25519) }
+        }
     }
 
     fun forget(hostKeyIds: Collection<String>) {

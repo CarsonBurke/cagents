@@ -1,13 +1,12 @@
 package dev.cagents.mobile.android.data
 
 import android.content.Context
-import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/** The saved [Computers]. */
-class SettingsStore(context: Context) {
+/** The saved [Computers]. [trusted] is the host key trusted at an address, by type, from before computers kept theirs. */
+class SettingsStore(context: Context, private val trusted: (hostKeyId: String) -> Pair<String, String>?) {
     private val prefs = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
     private val _computers = MutableStateFlow(read())
     val computers: StateFlow<Computers> = _computers.asStateFlow()
@@ -17,14 +16,14 @@ class SettingsStore(context: Context) {
     private val _settings = MutableStateFlow(_computers.value.current ?: ConnectionSettings())
 
     private fun read(): Computers {
-        val stored = prefs.getString(COMPUTERS, null) ?: return Computers.before(readOne())
+        val stored = prefs.getString(COMPUTERS, null) ?: return Computers.before(readOne(), trusted)
         Computers.of(stored)?.let { return it }
-        // The one that showed is still readable; the list stays aside rather than being written over.
+        // Set aside rather than written over.
         prefs.edit().putString(UNREADABLE, stored).apply()
-        return Computers.before(readOne())
+        return Computers.before(readOne(), trusted)
     }
 
-    /** The one computer, as kept before there could be several. */
+    /** The one computer, as kept before there could be several. It stays as it was, for an earlier version of the app. */
     private fun readOne() = ConnectionSettings(
         // "host" alone is how settings were kept before there could be several addresses.
         hosts = ConnectionSettings.storedHosts(prefs.getString("hosts", null), prefs.getString("host", null)),
@@ -38,20 +37,9 @@ class SettingsStore(context: Context) {
     fun update(change: (Computers) -> Computers) {
         val next = change(_computers.value)
         if (next == _computers.value) return
-        prefs.edit().putString(COMPUTERS, next.stored()).keepOne(next.current).apply()
+        prefs.edit().putString(COMPUTERS, next.stored()).apply()
         _computers.value = next
         _settings.value = next.current ?: ConnectionSettings()
-    }
-
-    /** Keeps the one that shows as an earlier version of the app reads it, for someone who goes back to that. */
-    private fun SharedPreferences.Editor.keepOne(current: ConnectionSettings?): SharedPreferences.Editor {
-        val one = current ?: ConnectionSettings()
-        return putString("hosts", one.hosts.joinToString("\n"))
-            .putString("host", one.host)
-            .putInt("port", one.port)
-            .putString("user", one.user)
-            .putString("command", one.command)
-            .putString("name", one.name)
     }
 
     private companion object {

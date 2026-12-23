@@ -2,29 +2,34 @@ package dev.cagents.mobile.android
 
 import dev.cagents.mobile.android.data.Computers
 import dev.cagents.mobile.android.data.ConnectionSettings
+import dev.cagents.mobile.android.ssh.names
+import dev.cagents.mobile.pairing.PairingCode
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class ComputersTest {
     private val workstation = ConnectionSettings(hosts = listOf("workstation.example", "192.168.1.20"), user = "sam", name = "workstation")
-    private val studio = ConnectionSettings(hosts = listOf("studio.example", "192.168.1.20"), user = "sam", name = "studio")
+    private val studio = ConnectionSettings(hosts = listOf("studio.example", "192.168.1.20"), user = "sam", name = "studio", hostKeys = mapOf(ED to "SHA256:studio"))
+    private val trusted = mapOf("workstation.example:22" to (ED to "SHA256:workstation"))::get
 
     @Test
     fun theOnePairedComputerStaysItselfWithoutPairingAgain() {
-        val kept = Computers.before(workstation).current!!
+        val kept = Computers.before(workstation, trusted).current!!
         // Drafts, notifications and what was seen are kept under these two.
         assertEquals(workstation.computer, kept.computer)
         assertEquals(workstation.computerId, kept.computerId)
         // And the trusted keys under these.
         assertEquals(listOf("workstation.example:22", "192.168.1.20:22"), kept.hostKeyIds)
-        assertEquals(Computers(), Computers.before(ConnectionSettings()))
+        assertEquals(Computers(), Computers.before(ConnectionSettings(), trusted))
     }
 
     @Test
     fun anotherComputerIsAddedBesideTheFirst() {
-        val both = Computers.before(workstation).saving(studio)
+        val both = Computers.before(workstation, trusted).saving(studio)
         assertEquals(listOf("workstation", "studio"), both.all.map { it.name })
         assertEquals("studio", both.current?.name)
         // The same address on another network is another computer's, with a key of its own.
@@ -33,22 +38,71 @@ class ComputersTest {
 
     @Test
     fun aComputerReachedAnotherWayIsStillTheSameOne() {
-        val both = Computers.before(workstation).saving(studio)
-        val moved = both.saving(workstation.copy(hosts = listOf("10.0.0.7"), command = " "), known = both.all[0])
+        val both = Computers.before(workstation, trusted).saving(studio)
+        val moved = both.saving(both.all[0].copy(hosts = listOf("10.0.0.7"), name = "Desk"), known = both.all[0])
         assertEquals(2, moved.all.size)
         assertEquals(listOf("10.0.0.7"), moved.all[0].hosts)
-        assertEquals(ConnectionSettings.DEFAULT_COMMAND, moved.all[0].command)
         assertEquals(both.all[0].computerId, moved.all[0].computerId)
-        assertEquals("workstation", moved.current?.name)
-        // One then set up at the first's old addresses isn't taken for it.
-        val again = moved.saving(workstation.copy(name = "new"))
-        assertEquals(3, again.all.size)
-        assertNotEquals(again.all[0].computerId, again.all[2].computerId)
+        assertEquals("Desk", moved.current?.name)
+        // Its own key at the new address says it is the one it was.
+        assertEquals(moved, moved.trusting(moved.all[0].key, ED, "SHA256:workstation"))
+        // As does a key of a type not seen before: a computer has one of each.
+        assertEquals(both.all[0].computerId, moved.trusting(moved.all[0].key, "ecdsa", "SHA256:e").all[0].computerId)
+    }
+
+    @Test
+    fun anotherHostKeyIsAnotherComputerEvenAtTheSameAddress() {
+        val both = Computers.before(workstation, trusted).saving(studio)
+        val replaced = both.trusting(both.all[0].key, ED, "SHA256:replacement")
+        assertNotEquals(both.all[0].computerId, replaced.all[0].computerId)
+        assertEquals(both.all[1], replaced.all[1])
+        assertEquals("studio", replaced.current?.name)
+        // Shown, it still shows.
+        val shown = both.choosing(both.all[0].key)
+        assertEquals("workstation", shown.trusting(both.all[0].key, ED, "SHA256:replacement").current?.name)
+    }
+
+    @Test
+    fun aKeyOnceTrustedForAnotherComputerDoesNotVouchForThisOne() {
+        val pins = mapOf("workstation.example:22" to (ED to "SHA256:workstation"), "old.example:22" to (ED to "SHA256:old"))
+        val one = Computers.before(workstation, pins::get).current!!
+        val moved = one.copy(hosts = one.hosts + "old.example" + "new.example")
+        assertEquals(listOf("old.example:22"), moved.strangers(besides = one.hostKeyIds, pins::get))
+        assertEquals(emptyList(), moved.strangers(besides = moved.hostKeyIds, pins::get))
+    }
+
+    @Test
+    fun anotherAccountThereIsAnotherComputer() {
+        val one = Computers.before(workstation, trusted)
+        assertNotEquals(one.current?.computerId, one.saving(one.current!!.copy(user = "kim"), one.current).current?.computerId)
+        assertNotEquals(one.current?.computerId, one.saving(one.current!!.copy(command = "other"), one.current).current?.computerId)
+    }
+
+    @Test
+    fun twoWithTheSameNameAndAddressesStayApart() {
+        val both = Computers().saving(studio).saving(studio.copy(hostKeys = mapOf(ED to "SHA256:twin")))
+        assertEquals(2, both.all.map { it.computerId }.toSet().size)
+        assertEquals(emptySet(), both.all[0].hostKeyIds.toSet() intersect both.all[1].hostKeyIds.toSet())
+        // Paired again after it was removed, one is the computer it was.
+        assertEquals(both.all[0].computerId, both.removing(both.all[0].key).saving(studio).all[1].computerId)
+    }
+
+    @Test
+    fun aPairingCodeIsForTheComputerWithItsHostKey() {
+        val one = Computers.before(workstation, trusted).current!!
+        fun code(hostKey: String, user: String = "sam", hosts: List<String> = listOf("workstation.example")) =
+            PairingCode("workstation", user, 22, hostKey, hosts, ByteArray(32), 1_800_000_300)
+        assertTrue(code("SHA256:workstation", hosts = listOf("10.9.9.9")).names(one))
+        assertFalse(code("SHA256:other").names(one))
+        assertFalse(code("SHA256:workstation", user = "kim").names(one))
+        // With no such key known, by where it is.
+        assertTrue(code("SHA256:any").names(one.copy(hostKeys = emptyMap())))
+        assertFalse(code("SHA256:any", hosts = listOf("10.9.9.9")).names(one.copy(hostKeys = emptyMap())))
     }
 
     @Test
     fun removingTheOneThatShowsLeavesAnother() {
-        val both = Computers.before(workstation).saving(studio)
+        val both = Computers.before(workstation, trusted).saving(studio)
         assertEquals("workstation", both.removing(both.current!!.key).current?.name)
         assertEquals("studio", both.removing(both.all[0].key).current?.name)
         assertNull(both.removing(both.all[0].key).removing(both.all[1].key).current)
@@ -56,7 +110,7 @@ class ComputersTest {
 
     @Test
     fun aNameIsThePhonesOwn() {
-        val named = Computers.before(workstation).let { it.naming(it.all[0].key, " Desk ") }
+        val named = Computers.before(workstation, trusted).let { it.naming(it.all[0].key, " Desk ") }
         assertEquals("Desk", named.current?.name)
         assertEquals(named, named.naming(named.all[0].key, "  "))
         assertEquals(workstation.computerId, named.current?.computerId)
@@ -64,9 +118,13 @@ class ComputersTest {
 
     @Test
     fun whatWasSavedComesBack() {
-        val saved = Computers.before(workstation).saving(studio).let { it.choosing(it.all[0].key) }
+        val saved = Computers.before(workstation, trusted).saving(studio).let { it.choosing(it.all[0].key) }
         assertEquals(saved, Computers.of(saved.stored()))
         assertEquals(Computers(), Computers.of(Computers().stored()))
         assertNull(Computers.of("{"))
+    }
+
+    private companion object {
+        const val ED = "ssh-ed25519"
     }
 }

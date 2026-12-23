@@ -6,8 +6,8 @@ import kotlinx.serialization.json.Json
 /**
  * The computers this phone follows, in the order they were added, and the
  * one Projects and Work show. A computer is known by its
- * [ConnectionSettings.key], which stays the same when its addresses or its
- * name change, so what the phone keeps for it stays with it.
+ * [ConnectionSettings.key], which follows its host key rather than its name
+ * or addresses, so what the phone keeps for it stays with it, and only it.
  */
 data class Computers(val all: List<ConnectionSettings> = emptyList(), private val chosen: String? = null) {
     /** The computer Projects and Work show; null before any is set up. */
@@ -19,24 +19,56 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
     fun choosing(key: String): Computers = if (all.any { it.key == key }) copy(chosen = key) else this
 
     /**
-     * Adds [settings] and shows it. In place of [known], one of these, it is
-     * the same computer reached another way: it keeps its place and
-     * everything kept for it.
+     * Adds [settings] and shows it. In place of [known], one of these, it
+     * keeps its place, and everything kept for it as long as it is still the
+     * same account and command there. Whether another address is the same
+     * computer shows once its host key is known; see [trusting].
      */
     fun saving(settings: ConnectionSettings, known: ConnectionSettings? = null): Computers {
         val clean = settings.cleaned()
-        val before = known?.let { old -> all.firstOrNull { it.key == old.key } } ?: all.firstOrNull { it.reach == clean.reach }
+        val before = known?.let { old -> all.firstOrNull { it.key == old.key } }
+        val same = before != null && before.user == clean.user && before.command == clean.command
+        val hostKeys = before?.hostKeys.orEmpty() + clean.hostKeys
         val saved = clean.copy(
-            key = before?.key ?: unusedKey(clean.reach),
-            ownPins = before?.ownPins ?: true,
+            key = if (same) before.key else unusedKey(clean.copy(hostKeys = hostKeys)),
+            hostKeys = hostKeys,
+            ownPins = if (same) before.ownPins else true,
         )
-        return Computers(if (before == null) all + saved else all.map { if (it.key == before.key) saved else it }, saved.key)
+        return putting(saved, before?.key)
     }
 
-    /** One set up where another computer was first is still another computer. */
-    private fun unusedKey(reach: String): String = generateSequence(0) { it + 1 }
-        .map { if (it == 0) reach else "$reach\u0000$it" }
-        .first { candidate -> all.none { it.key == candidate } }
+    /**
+     * The person trusts the host key [fingerprint] of [type] for the
+     * computer [key]. One that had another of that type is another computer
+     * now, so nothing written for the old one can reach it.
+     */
+    fun trusting(key: String, type: String, fingerprint: String): Computers {
+        val before = all.firstOrNull { it.key == key } ?: return this
+        val had = before.hostKeys[type]
+        if (had == fingerprint) return this
+        if (had == null) return putting(before.copy(hostKeys = before.hostKeys + (type to fingerprint)), key, show = false)
+        val other = before.copy(hostKeys = mapOf(type to fingerprint), ownPins = true)
+        return putting(other.copy(key = unusedKey(other)), key, show = false)
+    }
+
+    /** [saved] in place of the one at [key], or after the rest. */
+    private fun putting(saved: ConnectionSettings, key: String?, show: Boolean = true) = Computers(
+        if (key == null) all + saved else all.map { if (it.key == key) saved else it },
+        if (show || chosen == key) saved.key else chosen,
+    )
+
+    /** Named by the host key and account, or, before a key is known, by how it is reached. */
+    private fun unusedKey(settings: ConnectionSettings): String {
+        val identity = settings.hostKeys.entries.minByOrNull { it.key }
+            ?.let { listOf(it.key, it.value, settings.user, settings.command).joinToString("\u0000") }
+            ?: settings.reach
+        return generateSequence(0) { it + 1 }
+            .map { if (it == 0) identity else "$identity\u0000$it" }
+            .first { candidate -> all.none { it.key == candidate } }
+    }
+
+    /** With only the one that shows. */
+    fun onlyCurrent(): Computers = Computers(listOfNotNull(current), current?.key)
 
     /** Calls the computer [key] [name], or, when that is blank, leaves its name. */
     fun naming(key: String, name: String): Computers {
@@ -60,12 +92,13 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
         val user: String,
         val command: String = ConnectionSettings.DEFAULT_COMMAND,
         val name: String = "",
+        val hostKeys: Map<String, String> = emptyMap(),
         val ownPins: Boolean = true,
     ) {
         constructor(saved: ConnectionSettings) :
-            this(saved.key, saved.hosts, saved.port, saved.user, saved.command, saved.name, saved.ownPins)
+            this(saved.key, saved.hosts, saved.port, saved.user, saved.command, saved.name, saved.hostKeys, saved.ownPins)
 
-        fun settings() = ConnectionSettings(hosts, port, user, command, name, key, ownPins)
+        fun settings() = ConnectionSettings(hosts, port, user, command, name, key, hostKeys, ownPins)
     }
 
     companion object {
@@ -79,10 +112,15 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
 
         /**
          * The one computer an app from before there could be several was
-         * paired with, under the names everything was already kept under.
+         * paired with, under the names everything was already kept under,
+         * with the host keys [trusted] at its addresses.
          */
-        fun before(one: ConnectionSettings): Computers =
-            if (one.isComplete) Computers(listOf(one.copy(key = one.reach, ownPins = false))) else Computers()
+        fun before(one: ConnectionSettings, trusted: (hostKeyId: String) -> Pair<String, String>?): Computers {
+            if (!one.isComplete) return Computers()
+            // Its first address's key of a type counts, should an address have been another computer's.
+            val keys = one.hostKeyIds.mapNotNull(trusted).asReversed().toMap()
+            return Computers(listOf(one.copy(key = one.reach, hostKeys = keys, ownPins = false)))
+        }
     }
 }
 

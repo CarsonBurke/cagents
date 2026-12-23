@@ -19,11 +19,17 @@ data class ConnectionSettings(
     /** What to call the computer, from its pairing code; empty when set up by hand. */
     val name: String = "",
     /**
-     * What everything the phone keeps for this computer goes under: the
-     * [reach] it was first saved with, so it stays the same computer when its
-     * addresses change. Empty until it is saved; see [Computers].
+     * What everything the phone keeps for this computer goes under. It
+     * stands for one account on the computer with one host key, whatever its
+     * name and addresses. Empty until it is saved; see [Computers].
      */
     val key: String = "",
+    /**
+     * The computer's host keys the person trusted or a pairing code named,
+     * by type. They are what tells it from another computer, and stay when
+     * the pins that let the phone connect are forgotten.
+     */
+    val hostKeys: Map<String, String> = emptyMap(),
     /**
      * Whether its trusted host keys are its own. The one computer from before
      * there could be several shares none, and its keys are kept by address
@@ -47,13 +53,21 @@ data class ConnectionSettings(
     val hostKeyIds: List<String> get() = hosts.map(::hostKeyId)
 
     /**
-     * Whether [other] reaches the same computer, the same way: what it
-     * sends belongs to both. Trying the same addresses in another order,
-     * or renaming it, doesn't make it another computer.
+     * The [hostKeyIds], but for those [besides], where a key other than this
+     * computer's own is [trusted]: the person is asked before it is taken
+     * for this computer.
+     */
+    fun strangers(besides: List<String>, trusted: (hostKeyId: String) -> Pair<String, String>?): List<String> =
+        (hostKeyIds - besides.toSet()).filter { id -> trusted(id)?.let { (type, key) -> hostKeys[type] != key } == true }
+
+    /**
+     * Whether [other] is the same computer, so what it sends belongs to
+     * both. Another name, or addresses in another order, doesn't make it
+     * another computer.
      */
     fun sameComputer(other: ConnectionSettings): Boolean = computer == other.computer
 
-    /** Which computer and account these settings reach, whatever order its addresses are in. */
+    /** Which computer and account these are; [reach] until it is saved. */
     val computer: String get() = key.ifEmpty { reach }
 
     /** Its addresses, account and command, which name a computer before it is saved. */
