@@ -531,3 +531,28 @@ fn an_approval_reads_as_its_provider_states_it_not_as_its_text() {
         "Bash: /work/shop/run.sh"
     );
 }
+
+#[test]
+fn one_tap_never_answers_what_its_card_cannot_show() {
+    let mut asked = request(
+        RequestKind::Approval,
+        "Command approval",
+        "ls\nWorking directory: /work/shop",
+    );
+    let mut reading = stated("Run", ApprovalTarget::Command("ls".into()), true);
+    reading.answers.insert("allow".into(), PlainAnswer::Allow);
+    asked.actions = vec![crate::chat::Choice {
+        id: "allow".into(),
+        label: "Allow once".into(),
+        description: String::new(),
+    }];
+    let mut offered = |unshown: &str| {
+        asked.subject = Some(Box::new(crate::chat::Subject {
+            unshown: unshown.into(),
+            ..crate::chat::Subject::default()
+        }));
+        asked.summary(None, Some(&reading)).unwrap().quick.len()
+    };
+    assert_eq!(offered(""), 1);
+    assert_eq!(offered("Something is missing."), 0);
+}

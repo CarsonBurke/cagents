@@ -146,6 +146,7 @@ impl<'a> RequestCard<'a> {
             .and_then(|card| card.subject.as_ref())
             .map(|subject| subject.heading.as_str())
             .filter(|heading| !heading.is_empty())
+            .or(self.card.map(|card| card.title.as_str()))
             .unwrap_or(&self.request.title);
         let mut rows: Vec<Element<'a, Message>> = Vec::new();
         if self.surface == RequestSurface::TranscriptOverSubagent {
@@ -177,7 +178,10 @@ impl<'a> RequestCard<'a> {
     /// The request as its description says it: the question set at prose
     /// width, and the material it refers to as the literal text it is.
     fn described(&self) -> Vec<Element<'a, Message>> {
-        let (question, context) = question_and_context(&self.request.description);
+        let (question, context) = question_and_context(
+            self.card
+                .map_or(&self.request.description, |card| &card.description),
+        );
         let mut rows = Vec::new();
         if !question.is_empty() {
             rows.push(
@@ -637,7 +641,14 @@ impl<'a> RequestCard<'a> {
             .into();
         }
         let main = self.main_answer().map(|choice| &choice.id);
-        let ordered = ordered_answers(request);
+        let ordered: Vec<_> = ordered_answers(request)
+            .into_iter()
+            .map(|choice| {
+                self.card
+                    .and_then(|card| card.answer(&choice.id))
+                    .unwrap_or(choice)
+            })
+            .collect();
         let mut terms: Vec<Element<'a, Message>> = ordered
             .iter()
             .filter(|choice| lists_terms(request, choice))
@@ -1059,6 +1070,39 @@ mod tests {
             "{said:?}"
         );
         assert_eq!(buttons, ["Allow once", "Deny"], "nowhere else shows it");
+    }
+
+    /// What an older daemon asks has no parts, and its words are the agent's
+    /// as much as a command is.
+    #[test]
+    fn nothing_a_card_says_hides_a_character() {
+        let answers = Answers::new();
+        let mut request = asks(Vec::new());
+        request.title = "Run\u{202e}".into();
+        request.description = "Why\u{200b}\n\n```sh\nls \u{202e}x\n```".into();
+        request.actions[0] = choice("yes", "Yes\u{200b}", "Allows\u{202e} all");
+        let mut asked = plan(1);
+        asked.description = "Delete\u{200b} it".into();
+        for request in [
+            chat::Request {
+                subject: None,
+                ..request
+            },
+            asked,
+        ] {
+            let (said, buttons) = read(on(&cards(&request), &answers));
+            let said: Vec<_> = said.into_iter().chain(buttons).collect();
+            assert!(
+                said.iter().any(|text| text.contains("\\u{200b}")),
+                "{said:?}"
+            );
+            assert!(
+                !said
+                    .iter()
+                    .any(|text| text.contains(['\u{200b}', '\u{202e}'])),
+                "{said:?}"
+            );
+        }
     }
 
     #[test]

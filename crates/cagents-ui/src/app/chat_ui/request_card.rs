@@ -47,6 +47,11 @@ pub(super) struct Card {
     /// that it can only be given to what the card shows.
     pub(super) request: Arc<chat::Request>,
     pub(super) serial: u64,
+    /// The request's own words as they are drawn, with hidden characters
+    /// written out: its title, its description and what its answers say.
+    pub(super) title: String,
+    pub(super) description: String,
+    answers: Vec<chat::Choice>,
     /// The request's parts as they are drawn, with hidden characters written
     /// out and without the patches, which are in `changes`.
     pub(super) subject: Option<chat::Subject>,
@@ -187,34 +192,42 @@ fn opened(drawn: &[Drawn]) -> Vec<FileView> {
 
 impl Card {
     fn new(request: &chat::Request, theme: SyntaxTheme) -> Self {
+        let shown = |text: &str| spelled_out(text).into_owned();
+        let description = shown(&request.description);
         let plan = (request.kind == chat::RequestKind::Plan).then(|| {
-            let items = crate::code_fence::parse(&request.description);
+            let items = crate::code_fence::parse(&description);
             let mut fences = crate::code_fence::Fences::default();
             fences.sync(theme, [&items]);
             Plan { items, fences }
         });
-        let subject = request.subject.as_deref().map(|subject| {
-            let shown = |text: &str| spelled_out(text).into_owned();
-            chat::Subject {
-                heading: shown(&subject.heading),
-                reason: shown(&subject.reason),
-                literal: shown(&subject.literal),
-                changes: Vec::new(),
-                notes: subject.notes.iter().map(|note| shown(note)).collect(),
-                details: subject
-                    .details
-                    .iter()
-                    .map(|detail| chat::Detail {
-                        label: shown(&detail.label),
-                        value: shown(&detail.value),
-                    })
-                    .collect(),
-                unshown: shown(&subject.unshown),
-                whole: subject.whole.clone(),
-                allows: subject.allows.clone(),
-                refuses: subject.refuses.clone(),
-            }
+        let subject = request.subject.as_deref().map(|subject| chat::Subject {
+            heading: shown(&subject.heading),
+            reason: shown(&subject.reason),
+            literal: shown(&subject.literal),
+            changes: Vec::new(),
+            notes: subject.notes.iter().map(|note| shown(note)).collect(),
+            details: subject
+                .details
+                .iter()
+                .map(|detail| chat::Detail {
+                    label: shown(&detail.label),
+                    value: shown(&detail.value),
+                })
+                .collect(),
+            unshown: shown(&subject.unshown),
+            whole: subject.whole.clone(),
+            allows: subject.allows.clone(),
+            refuses: subject.refuses.clone(),
         });
+        let answers = request
+            .actions
+            .iter()
+            .map(|choice| chat::Choice {
+                id: choice.id.clone(),
+                label: shown(&choice.label),
+                description: shown(&choice.description),
+            })
+            .collect();
         let changes = if request
             .subject
             .as_ref()
@@ -231,6 +244,9 @@ impl Card {
         Self {
             request: Arc::new(request.clone()),
             serial: NEXT_CARD.fetch_add(1, Ordering::Relaxed),
+            title: shown(&request.title),
+            description,
+            answers,
             subject,
             plan,
             changes,
@@ -242,6 +258,11 @@ impl Card {
     /// that stay in view. One drawn as its description alone doesn't.
     pub(super) fn keeps_answers_in_view(&self) -> bool {
         self.plan.is_some() || self.subject.is_some()
+    }
+
+    /// An answer the request offers, as its button and its terms say it.
+    pub(super) fn answer(&self, id: &str) -> Option<&chat::Choice> {
+        self.answers.iter().find(|choice| choice.id == id)
     }
 
     /// The files the request would change, in its order.

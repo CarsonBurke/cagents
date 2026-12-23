@@ -143,6 +143,10 @@ impl Request {
         let whole = whole
             && more == 0
             && self.shows_plainly()
+            && self
+                .subject
+                .as_ref()
+                .is_none_or(|subject| subject.is_whole())
             && presentation::line(&text, SUMMARY_CHARS * 64) == summary;
         let read = |action: &str| reading.and_then(|reading| reading.answers.get(action).copied());
         (!summary.is_empty() && !text.is_empty()).then(|| RequestSummary {

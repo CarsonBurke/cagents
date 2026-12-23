@@ -112,6 +112,16 @@ impl Cagents {
         };
         let text = text.trim_end().to_owned();
         let attachments = runtime.attachments.clone();
+        // A plan without its parts comes from a daemon that can't take files
+        // with an answer to it.
+        if submission.request.subject.is_none() && !attachments.is_empty() {
+            return Some(self.decline_send(
+                target,
+                SendRefusal::SubmissionRejected,
+                "The cagents running this chat is too old to take files with changes to a plan. \
+                 Remove them, or update it.",
+            ));
+        }
         if let Err(rejection) = self.validate_answer_submission(&submission) {
             let (reason, note) = match rejection {
                 AnswerRejection::Settling => (
@@ -327,6 +337,23 @@ mod tests {
             })
         );
         assert!(chat.runtime().attachments.is_empty());
+    }
+
+    #[test]
+    fn files_wait_when_the_plans_daemon_cannot_take_them() {
+        let mut chat = Chat::new();
+        chat.asks(vec![chat::Request {
+            subject: None,
+            ..plan("plan", "# One")
+        }]);
+        chat.types("Like this");
+        let runtime = chat.app.chat_runtime_mut(chat.target).unwrap();
+        runtime.attachments.push(Attachment::file("sketch.png"));
+        chat.sends();
+        let runtime = chat.runtime();
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.attachments.len(), 1);
+        assert_eq!(chat.draft(), ("Like this".into(), true, false));
     }
 
     #[test]

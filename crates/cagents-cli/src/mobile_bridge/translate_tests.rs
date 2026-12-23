@@ -440,6 +440,20 @@ fn an_approval_reaches_the_phone_in_parts() {
         })),
     };
     let mut held = snapshot(Vec::new());
+    let hidden = chat::Request {
+        kind: chat::RequestKind::Plan,
+        title: "Plan\u{200b}".into(),
+        actions: vec![chat::Choice {
+            label: "Yes\u{202e}".into(),
+            ..choice("yes")
+        }],
+        ..approval(Vec::new(), "")
+    };
+    held.requests = vec![hidden];
+    let shown = conversation_state(&held).requests.remove(0);
+    assert_eq!(shown.title, "Plan\\u{200b}");
+    assert_eq!(shown.description, "Fix\\u{202e} it");
+    assert_eq!(shown.actions[0].label, "Yes\\u{202e}");
     held.requests = vec![
         approval(vec![change("src/__init__.py", false)], ""),
         approval(vec![change("src/lock.json", true)], ""),

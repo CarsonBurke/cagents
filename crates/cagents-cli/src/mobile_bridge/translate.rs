@@ -465,14 +465,9 @@ fn request(request: &chat::Request) -> api::PendingRequest {
     api::PendingRequest {
         id: request.id.clone(),
         kind: request_kind(request.kind),
-        title: request.title.clone(),
-        // What is being allowed holds nothing the person can't see. A plan is
-        // prose, whose every mark is its own.
-        description: if request.kind == chat::RequestKind::Approval {
-            spelled_out(&request.description).into_owned()
-        } else {
-            request.description.clone()
-        },
+        // What is being allowed holds nothing the person can't see.
+        title: spelled_out(&request.title).into_owned(),
+        description: spelled_out(&request.description).into_owned(),
         // A note to the agent rides on the action it goes with, not as a field
         // to fill in beside the answer.
         fields: request
@@ -495,6 +490,8 @@ fn request(request: &chat::Request) -> api::PendingRequest {
             .iter()
             .map(|action| api::Choice {
                 note: action.id == chat::DENY && request.takes_denial_note(),
+                label: spelled_out(&action.label).into_owned(),
+                description: spelled_out(&action.description).into_owned(),
                 ..choice(action)
             })
             .collect(),
