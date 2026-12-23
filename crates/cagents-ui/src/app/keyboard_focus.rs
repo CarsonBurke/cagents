@@ -787,8 +787,8 @@ impl Cagents {
         if !captured && let Some(task) = self.chat_scroll_key(&event) {
             return (task, Projection::Full);
         }
-        // The candidates list walks with j and k and opens with Enter; a
-        // page goes back with Escape and writes feedback with c.
+        // The arrows walk the candidates, Space selects one and Enter opens
+        // it; a page goes back with Escape and writes feedback with c.
         if !captured
             && let Some(card) = self.workspace.focused()
             && !self.pane_content_inputs_blocked(card)
