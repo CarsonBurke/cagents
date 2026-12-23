@@ -492,7 +492,7 @@ fn a_failed_read_is_unknown_beside_what_was_last_read() {
 #[test]
 fn one_number_that_fails_waits_by_itself() {
     let shared = Shared::new("issue-status-one-failed");
-    let reply = |number| {
+    let reply = |number: u64| {
         Ok(if number == 2 {
             Err("Something went wrong".to_owned())
         } else {

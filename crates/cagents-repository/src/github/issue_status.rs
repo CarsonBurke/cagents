@@ -457,7 +457,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let names = (0..numbers.len())
             .map(|index| format!("p{index}"))
             .collect::<Vec<_>>();
-        let mut variables = vec![
+        let mut variables: Vec<(&str, GraphQlValue)> = vec![
             ("owner", repository.owner.as_str().into()),
             ("name", repository.name.as_str().into()),
         ];
