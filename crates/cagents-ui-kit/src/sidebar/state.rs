@@ -1665,6 +1665,45 @@ impl SidebarState {
         self.discard.as_ref()
     }
 
+    /// The latest discard in this worktree that can still be undone.
+    pub fn discard_undo(&self, key: &ActiveWorktreeKey) -> Option<&SavedDiscard> {
+        self.discard_undos.get(key)?.last()
+    }
+
+    /// Offers to undo a finished discard. An earlier one is offered again
+    /// once this one is undone or dismissed.
+    pub fn offer_discard_undo(&mut self, key: &ActiveWorktreeKey, undo: SavedDiscard) {
+        let undos = self.discard_undos.entry(key.clone()).or_default();
+        undos.retain(|offered| offered.recovery != undo.recovery);
+        undos.push(undo);
+    }
+
+    /// Records what undoing the discard `recovery` names put back. What it
+    /// refused stays on offer while its copies are kept.
+    pub fn settle_discard_undo(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        recovery: &str,
+        undone: &Discarded,
+    ) {
+        let Some(undos) = self.discard_undos.get_mut(key) else {
+            return;
+        };
+        if undone.recovery.is_none() {
+            undos.retain(|undo| undo.recovery != recovery);
+        } else if let Some(undo) = undos.iter_mut().find(|undo| undo.recovery == recovery) {
+            let restored = undone
+                .outcome
+                .applied_paths()
+                .iter()
+                .collect::<HashSet<_>>();
+            undo.paths.retain(|path| !restored.contains(path));
+        }
+        if undos.is_empty() {
+            self.discard_undos.remove(key);
+        }
+    }
+
     /// The Git command awaiting confirmation, which the application mounts
     /// with [`git_confirmation_dialog`].
     pub fn pending_git_confirmation(&self) -> Option<&GitConfirmation> {
@@ -2198,6 +2237,11 @@ impl SidebarState {
             SidebarAction::ConfirmDiscard { .. } | SidebarAction::CancelDiscard => {
                 self.discard = None;
             }
+            SidebarAction::DismissDiscardUndo { key } => {
+                if let Some(undos) = self.discard_undos.get_mut(key) {
+                    undos.pop();
+                }
+            }
             SidebarAction::RequestStageConflictMarkers {
                 key,
                 selection,
@@ -2293,6 +2337,7 @@ impl SidebarState {
             | SidebarAction::Stage { .. }
             | SidebarAction::ContinueOperation { .. }
             | SidebarAction::SkipOperation { .. }
+            | SidebarAction::UndoDiscard { .. }
             | SidebarAction::ChangeGroup { .. }
             | SidebarAction::Unstage { .. }
             | SidebarAction::Commit { .. }

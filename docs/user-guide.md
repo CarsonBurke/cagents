@@ -332,8 +332,9 @@ one file, and click the **+** that appears to stage it. Then write a **Commit
 subject** and choose **Commit**.
 
 To undo a file's changes instead, point at it and click the undo arrow,
-**Discard**. It asks first, because Git can't bring back what you discard, and it
-deletes a file that was untracked. Unstage a staged file with its **−** before you
+**Discard**. It asks first, and it also removes a file that was untracked. To take a
+discard back, choose **Undo** in the panel before you close the window. A file that
+has changed since is left alone. Unstage a staged file with its **−** before you
 discard it.
 
 The Source control and Files views:

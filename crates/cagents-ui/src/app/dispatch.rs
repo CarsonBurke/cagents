@@ -3172,12 +3172,18 @@ impl Cagents {
                 result,
             } => {
                 let read = key.clone();
+                let answered = result.is_ok();
                 let loaded = self.source_control_loaded(key, request, result);
                 if loaded.is_break() {
                     self.drop_unread_review(&read);
                 }
                 let loaded = handled!(loaded);
-                Task::batch([loaded, self.review_read_changes(&read)])
+                let found = if answered {
+                    self.find_lost_discards(&read)
+                } else {
+                    Task::none()
+                };
+                Task::batch([loaded, found, self.review_read_changes(&read)])
             }
             Message::SecondarySourceControlLoaded {
                 key,
@@ -3185,12 +3191,18 @@ impl Cagents {
                 result,
             } => {
                 let read = key.clone();
+                let answered = result.is_ok();
                 let loaded = self.secondary_source_control_loaded(key, request, result);
                 if loaded.is_break() {
                     self.drop_unread_review(&read);
                 }
                 let loaded = handled!(loaded);
-                Task::batch([loaded, self.review_read_changes(&read)])
+                let found = if answered {
+                    self.find_lost_discards(&read)
+                } else {
+                    Task::none()
+                };
+                Task::batch([loaded, found, self.review_read_changes(&read)])
             }
             Message::SecondaryDirectoryFilesLoaded {
                 key,
@@ -3213,6 +3225,62 @@ impl Cagents {
             Message::SourceControlMutationSlow { key, operation } => {
                 self.source_control_mutation_slow(&key, operation);
                 Task::none()
+            }
+            Message::SourceControlDiscarded {
+                key,
+                operation,
+                report,
+                undo,
+            } => {
+                match undo {
+                    Ok(Some(undo)) => self.sidebar_state.offer_discard_undo(&key, undo),
+                    Ok(None) => {}
+                    Err(mut lost) => {
+                        lost.problem = report.as_ref().map(sidebar::MutationReport::problem);
+                        self.lost_discards
+                            .entry(key.clone())
+                            .or_default()
+                            .push(*lost);
+                    }
+                }
+                handled!(self.index_mutation_settled(key, operation, report, false))
+            }
+            Message::LostDiscardsRead { key, lost, result } => {
+                match result {
+                    Ok(saved) => {
+                        for lost in lost {
+                            let Some(undo) = lost.find(&saved) else {
+                                continue;
+                            };
+                            self.sidebar_state.offer_discard_undo(&key, undo);
+                            // The panel said these files weren't discarded.
+                            if let Some(source) = self.source_control_model_mut(&key)
+                                && source.error == lost.problem
+                            {
+                                source.set_error(None);
+                            }
+                        }
+                    }
+                    // The next read of the worktree asks again.
+                    Err(_) => self.lost_discards.entry(key).or_default().extend(lost),
+                }
+                Task::none()
+            }
+            Message::SourceControlDiscardUndone {
+                key,
+                operation,
+                recovery,
+                outcome,
+            } => {
+                if let Ok(outcome) = &outcome {
+                    self.sidebar_state
+                        .settle_discard_undo(&key, &recovery, outcome);
+                }
+                let report = sidebar::mutation_report(
+                    sidebar::MutationOperation::RestoreDiscarded,
+                    outcome.map(|undone| undone.outcome),
+                );
+                handled!(self.index_mutation_settled(key, operation, report, false))
             }
             Message::StageNeedsConfirmation {
                 key,
