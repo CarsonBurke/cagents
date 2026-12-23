@@ -29,6 +29,7 @@ const ENTER: &str = "EnterPlanMode";
 /// Where the pending request keeps the modes it offered, which are the only
 /// ones an answer may approve the plan in.
 const OFFERED: &str = "_cagents_plan_modes";
+const TITLE: &str = "Claude proposed a plan";
 const FEEDBACK: &str = "feedback";
 /// The most of a plan shown. A plan is Markdown a person reads; anything
 /// longer is cut short with a note, and Claude still has all of it.
@@ -81,28 +82,43 @@ fn modes(before: Option<&str>) -> Vec<&'static str> {
     modes
 }
 
-/// The answer that approves a plan into `mode`; `kept` for the mode the
-/// session had before it planned.
-fn approval(mode: &str, kept: bool) -> chat::Choice {
+/// What approving a plan into a mode does to the session's setting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// It is the mode the session had before it planned.
+    Known,
+    /// It is the mode that asks first, for a session whose earlier mode
+    /// isn't known or can't be returned to.
+    Assumed,
+    /// The person chooses another.
+    Changed,
+}
+
+/// The answer that approves a plan into `mode`.
+fn approval(mode: &str, kept: Kept) -> chat::Choice {
     let after = match mode {
         "bypassPermissions" => "Claude won\u{2019}t ask before any action",
         "auto" => "Claude asks only before actions that look risky",
         "acceptEdits" => "Claude edits files without asking and still asks before other actions",
         _ => "Claude asks before each edit",
     };
-    let (label, description) = if kept {
-        let name = chat::permission_mode::label(crate::agent::Provider::Claude, mode);
-        (
-            "Approve",
-            format!("Keeps the permission setting from before the plan, {name}: {after}."),
-        )
-    } else {
-        let label = if mode == "acceptEdits" {
-            "Approve and accept edits automatically"
-        } else {
-            "Approve and ask before edits"
-        };
-        (label, format!("{after}, from now on in this chat."))
+    let (label, description) = match kept {
+        Kept::Known => {
+            let name = chat::permission_mode::label(crate::agent::Provider::Claude, mode);
+            (
+                "Approve",
+                format!("Keeps the permission setting from before the plan, {name}: {after}."),
+            )
+        }
+        Kept::Assumed => ("Approve", format!("{after}, from now on in this chat.")),
+        Kept::Changed if mode == "acceptEdits" => (
+            "Approve and accept edits automatically",
+            format!("{after}, from now on in this chat."),
+        ),
+        Kept::Changed => (
+            "Approve and ask before edits",
+            format!("{after}, from now on in this chat."),
+        ),
     };
     let mut choice = choice(&format!("{}{mode}", chat::PLAN_APPROVAL), label);
     choice.description = description;
@@ -120,7 +136,25 @@ pub(super) fn request(
 ) -> (Request, Proposal) {
     let modes = modes(before);
     raw[OFFERED] = json!(modes);
-    let plan = text(&raw["request"]["input"], plans);
+    let known = matches!(
+        before,
+        Some("bypassPermissions" | "auto" | "acceptEdits" | "manual" | "default")
+    );
+    let (plan, cut) = text(&raw["request"]["input"], plans).unzip();
+    let unshown = match cut {
+        Some(false) => "",
+        Some(true) => "The plan is too long to show in full.",
+        None => "Claude didn\u{2019}t include its plan.",
+    };
+    let subject = chat::Subject {
+        heading: TITLE.into(),
+        unshown: unshown.into(),
+        allows: modes
+            .first()
+            .map(|mode| format!("{}{mode}", chat::PLAN_APPROVAL)),
+        refuses: Some(chat::DENY.into()),
+        ..chat::Subject::default()
+    };
     let proposal = Proposal {
         call: string(&raw["request"], "tool_use_id").into(),
         plan: plan.clone(),
@@ -132,7 +166,14 @@ pub(super) fn request(
     let mut actions: Vec<_> = modes
         .into_iter()
         .enumerate()
-        .map(|(index, mode)| approval(mode, index == 0))
+        .map(|(index, mode)| {
+            let kept = match index {
+                0 if known => Kept::Known,
+                0 => Kept::Assumed,
+                _ => Kept::Changed,
+            };
+            approval(mode, kept)
+        })
         .collect();
     let mut keep = choice("deny", "Keep planning");
     keep.description = "Claude stays in plan mode and revises the plan.".into();
@@ -140,7 +181,7 @@ pub(super) fn request(
     let request = Request {
         kind: chat::RequestKind::Plan,
         id: id.into(),
-        title: "Claude proposed a plan".into(),
+        title: TITLE.into(),
         description,
         fields: vec![Field {
             id: FEEDBACK.into(),
@@ -153,7 +194,7 @@ pub(super) fn request(
             choices_only: false,
         }],
         actions,
-        subject: None,
+        subject: Some(Box::new(subject)),
     };
     (request, proposal)
 }
@@ -333,7 +374,8 @@ fn kept_planning(text: &str) -> Option<&str> {
 
 /// The plan to show: the input's own, which Claude Code reads from the plan
 /// file, or else that file, when it lies in the account's `plans` directory.
-fn text(input: &Value, plans: Option<&Path>) -> Option<String> {
+/// Also whether it was cut short.
+fn text(input: &Value, plans: Option<&Path>) -> Option<(String, bool)> {
     let plan = match input["plan"]
         .as_str()
         .filter(|plan| !plan.trim().is_empty())
@@ -342,13 +384,14 @@ fn text(input: &Value, plans: Option<&Path>) -> Option<String> {
         None => read(plans?, Path::new(string(input, "planFilePath")))?,
     };
     let shown = plan.len().min(MAX_PLAN);
+    let cut = shown < plan.len();
     let mut text = String::from_utf8_lossy(&plan[..shown]).into_owned();
-    if shown < plan.len() {
+    if cut {
         // A cut through a character leaves its replacement at the end.
         text.truncate(text.trim_end_matches('\u{FFFD}').len());
         text.push_str("\n\n*The plan continues beyond what cagents shows; Claude has all of it.*");
     }
-    (!text.trim().is_empty()).then_some(text)
+    (!text.trim().is_empty()).then_some((text, cut))
 }
 
 /// At most one byte more than [`MAX_PLAN`] of the Markdown file at `path`,
@@ -625,7 +668,8 @@ mod tests {
         let other = plans.join("notes.txt");
         std::fs::write(&other, "notes").unwrap();
 
-        let shown = |path: &Path| text(&json!({"planFilePath": path}), Some(&plans));
+        let shown =
+            |path: &Path| text(&json!({"planFilePath": path}), Some(&plans)).map(|(plan, _)| plan);
         assert_eq!(shown(&inside).as_deref(), Some("# Plan\n\n1. Do it"));
         assert_eq!(shown(&outside), None);
         assert_eq!(shown(&link), None, "a link out of the plans directory");
@@ -659,16 +703,16 @@ mod tests {
             text(
                 &json!({"plan": "Inline", "planFilePath": inside}),
                 Some(&plans)
-            )
-            .as_deref(),
-            Some("Inline")
+            ),
+            Some(("Inline".into(), false))
         );
     }
 
     #[test]
     fn a_long_plan_is_cut_short_on_a_character() {
         let plan = format!("{}é", "a".repeat(MAX_PLAN - 1));
-        let shown = text(&json!({ "plan": plan }), None).unwrap();
+        let (shown, cut) = text(&json!({ "plan": plan }), None).unwrap();
+        assert!(cut, "a card must know it isn't the whole plan");
         assert!(shown.starts_with(&"a".repeat(MAX_PLAN - 1)));
         assert!(!shown.contains('\u{FFFD}'), "no broken character");
         assert!(

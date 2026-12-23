@@ -730,7 +730,8 @@ pub fn may_choose(request: &chat::Request, action: &chat::Choice) -> bool {
     {
         return false;
     }
-    if chat::decides_with_terms(action) {
+    // "Allow these 3 files in this chat" names what it covers first.
+    if chat::decides_with_terms(action) || action.label.ends_with(chat::FOR_THIS_CHAT) {
         return false;
     }
     match chat::plan_approval_mode(&action.id) {

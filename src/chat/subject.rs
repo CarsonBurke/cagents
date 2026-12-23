@@ -236,16 +236,19 @@ pub fn says_more(label: &str, terms: &str) -> bool {
             .flat_map(char::to_lowercase)
             .collect::<String>()
     };
-    let terms = plain(terms);
-    !terms.is_empty()
-        && terms != plain(label)
-        && ![
-            super::ACP_ALLOW_ONCE_DESCRIPTION,
-            super::ACP_REJECT_ONCE_DESCRIPTION,
-            super::ACP_LASTING_DESCRIPTION,
-        ]
-        .iter()
-        .any(|once| plain(once) == terms)
+    let (label, terms) = (plain(label), plain(terms));
+    // What an ACP agent's kinds of answer mean, where the button's own words
+    // already do. A button whose words don't, or say the opposite, keeps it.
+    let said: &[&str] = if terms == plain(super::ACP_ALLOW_ONCE_DESCRIPTION) {
+        &["allowonce"]
+    } else if terms == plain(super::ACP_REJECT_ONCE_DESCRIPTION) {
+        &["deny"]
+    } else if terms == plain(super::ACP_LASTING_DESCRIPTION) {
+        &["always", "never", "session"]
+    } else {
+        &[]
+    };
+    !terms.is_empty() && terms != label && !said.iter().any(|said| label.contains(said))
 }
 
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]

@@ -20,6 +20,8 @@ pub(super) const MAX_CALLS: usize = 128;
 /// with a note, since every revision of a call resends all of it.
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_DIFFS: usize = 64;
+/// The most of what an agent says about a call that its request repeats.
+const MAX_REASON: usize = 4 * 1024;
 
 /// Why the adapter is ending a group of calls.
 #[derive(Clone, Copy)]
@@ -473,7 +475,7 @@ impl Calls {
         {
             said.push(output);
         }
-        subject.reason = said.join("\n");
+        subject.reason = bounded_to(said.join("\n"), MAX_REASON);
         let readable = |input: &Value| {
             let empty = input.is_null() || crate::chat::readable::is_empty(&input.to_string());
             if empty {

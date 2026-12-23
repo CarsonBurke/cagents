@@ -222,8 +222,11 @@ fn a_plan_is_approved_only_into_the_mode_that_asks_before_each_edit() {
                 "approve:bypassPermissions",
                 "Approve and bypass permissions",
             ),
-            choice("approve:acceptEdits", "Approve and auto-accept edits"),
-            choice("approve:manual", "Approve and review edits"),
+            choice(
+                "approve:acceptEdits",
+                "Approve and accept edits automatically",
+            ),
+            choice("approve:manual", "Approve"),
             choice("keep_planning", "Keep planning"),
         ],
         subject: None,
@@ -406,10 +409,19 @@ fn a_lasting_permission_is_never_chosen_or_offered() {
         choice("allow", "Allow once"),
         choice("allow_session", "Allow for this session"),
         choice("decision-1", "Allow for session"),
+        choice("decision-5", "Allow in this chat"),
+        choice("decision-6", "Allow these 3 files in this chat"),
+        choice("decision-7", "Always allow \u{201c}npm install\u{201d}"),
+        choice("decision-8", "Always deny registry.npmjs.org"),
         chat::Choice {
             id: "proceed_always".into(),
             label: "Always".into(),
             description: "Allow from now on".into(),
+        },
+        chat::Choice {
+            id: "proceed_always_server".into(),
+            label: "Yes, for all of its tools".into(),
+            description: chat::ACP_LASTING_DESCRIPTION.into(),
         },
         // Codex names what it would remember.
         choice("decision-2", "Allow and remember npm install"),
@@ -427,6 +439,11 @@ fn a_lasting_permission_is_never_chosen_or_offered() {
         "decision-2",
         "decision-3",
         "decision-4",
+        "decision-5",
+        "decision-6",
+        "decision-7",
+        "decision-8",
+        "proceed_always_server",
     ];
     for lasting in lasting {
         let lasting = verdict(&format!(

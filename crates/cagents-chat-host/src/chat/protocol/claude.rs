@@ -1871,6 +1871,9 @@ fn permission_subject(name: &str, request: &Value, sentences: &[&str]) -> chat::
         if !crate::chat::readable::is_empty(&input.to_string()) {
             subject.literal = crate::chat::readable::value(input);
         }
+        if name == "Bash" {
+            subject.unshown = "Claude didn\u{2019}t say which command it wants to run.".into();
+        }
     }
     subject.reason = reason.join("\n");
     subject

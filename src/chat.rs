@@ -105,6 +105,8 @@ pub const ACP_LASTING_DESCRIPTION: &str = "Remembered after this request";
 /// an answer does is read from its start and never from the rest.
 pub const ALLOW_AND_REMEMBER: &str = "Always allow";
 pub const DENY_AND_REMEMBER: &str = "Always deny";
+/// How a label ends for an answer that lasts until its conversation closes.
+pub const FOR_THIS_CHAT: &str = " in this chat";
 
 /// Whether `choice` is a decision Codex offers with terms, so it does more
 /// than answer its request. Codex's decisions are numbered, and only one with

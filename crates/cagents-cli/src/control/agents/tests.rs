@@ -1319,7 +1319,7 @@ fn requests_say_what_each_action_does() {
             choices_only: false,
         }],
         actions: vec![
-            choice("approve:manual", "Approve and review edits", "Asks first."),
+            choice("approve:manual", "Approve", "Asks first."),
             choice("deny", "Deny", ""),
         ],
         subject: None,
@@ -1340,7 +1340,7 @@ fn requests_say_what_each_action_does() {
     let text = requests_lines(agent, std::slice::from_ref(&request), Handles::default());
     assert!(
         text.starts_with(
-            "request plan-1: Claude proposed a plan\n  # Plan\n\n  1. Edit\n  actions:\n    approve:manual  Approve and review edits: Asks first.\n    deny\n  --field feedback=…  What should change? Optional.\n"
+            "request plan-1: Claude proposed a plan\n  # Plan\n\n  1. Edit\n  actions:\n    approve:manual  Approve: Asks first.\n    deny\n  --field feedback=…  What should change? Optional.\n"
         ),
         "{text}"
     );

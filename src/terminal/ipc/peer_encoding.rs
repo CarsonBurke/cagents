@@ -1314,6 +1314,47 @@ mod tests {
         assert_eq!(decoded_current_summary, (summary, 4));
     }
 
+    /// An approval crosses the protocol that gave it its parts both ways: an
+    /// older peer is sent it without them, and one read from an older peer
+    /// has none. What follows it stays in place, and an answer to what that
+    /// peer read still names the request that waits.
+    #[test]
+    fn approvals_cross_the_request_subject_protocol_in_both_directions() {
+        use crate::chat::{Choice, Request, RequestKind, Subject};
+        let older = REQUEST_SUBJECTS - 1;
+        let request = Request {
+            kind: RequestKind::Approval,
+            id: "ask".into(),
+            title: "Claude: Bash".into(),
+            description: "```sh\nls\n```".into(),
+            fields: Vec::new(),
+            actions: vec![Choice {
+                id: "allow".into(),
+                label: "Allow once".into(),
+                description: String::new(),
+            }],
+            subject: Some(Box::new(Subject {
+                heading: "Claude wants to run a command".into(),
+                literal: "ls".into(),
+                allows: Some("allow".into()),
+                ..Subject::default()
+            })),
+        };
+        let bytes = encoding_for(older, || postcard::to_stdvec(&(&request, 7u8)).unwrap());
+        let (read, after): (Request, u8) =
+            decoding_from(older, || postcard::from_bytes(&bytes)).unwrap();
+        assert_eq!(after, 7);
+        assert_eq!(read.subject, None);
+        assert_eq!(read.description, request.description);
+        assert!(request.reads_as(&read));
+        let mut other = read;
+        other.description.push_str("rm");
+        assert!(!request.reads_as(&other));
+        let bytes = postcard::to_stdvec(&(&request, 7u8)).unwrap();
+        let current: (Request, u8) = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(current, (request, 7));
+    }
+
     /// A chat launch crosses the protocol that added its draft model both
     /// ways: a request or reply for an older peer leaves the choice out, and
     /// one read from an older peer has none. What follows it stays in place.

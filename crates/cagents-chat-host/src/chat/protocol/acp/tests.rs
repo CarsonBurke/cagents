@@ -1289,7 +1289,30 @@ fn a_permission_is_declined_by_its_kind_never_its_label() {
         .unwrap();
     assert_eq!(request.kind, RequestKind::Approval);
     assert_eq!(request.title, "Edit config.toml");
-    assert_eq!(request.description, "/work/project/config.toml");
+    assert_eq!(
+        request.description,
+        "/work/project/config.toml\n\n```diff\n@@ -1,1 +1,1 @@\n-a\n+b\n```"
+    );
+    let subject = request.subject.as_ref().unwrap();
+    assert_eq!(subject.heading, "Fake ACP agent wants to edit a file");
+    assert_eq!(subject.changes[0].diff, "@@ -1,1 +1,1 @@\n-a\n+b\n");
+    assert_eq!(request.main_answer().unwrap().id, "yes");
+    assert_eq!(
+        request
+            .actions
+            .iter()
+            .map(|action| (action.label.as_str(), action.description.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("Allow once", chat::ACP_ALLOW_ONCE_DESCRIPTION),
+            ("Allow (not really)", chat::ACP_REJECT_ONCE_DESCRIPTION),
+            (
+                chat::DENY_AND_REMEMBER,
+                "Remembered after this request. Fake ACP agent doesn\u{2019}t say what this covers or how long it lasts."
+            ),
+        ]
+    );
+    assert_eq!(subject.refuses.as_deref(), Some("allow"));
     assert_eq!(
         request
             .actions
@@ -6046,6 +6069,68 @@ fn request(step: &Step) -> Request {
             _ => None,
         })
         .expect("a request")
+}
+
+/// An agent sends of a call what it chooses to. The card shows that, and
+/// says what is missing instead of passing part of it off as all.
+#[test]
+fn an_approval_says_what_the_agent_left_out() {
+    let asked = |call: Value| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "work");
+        let request = request(&acp.receive(asks(&session, "ask", call)).unwrap());
+        let main = request.main_answer().is_some();
+        (*request.subject.unwrap(), main)
+    };
+    let (command, main) = asked(
+        json!({"toolCallId": "run", "kind": "execute", "title": "npm test",
+        "status": "pending", "rawInput": {"CommandLine": "npm test", "Cwd": "/work", "WaitMsBeforeAsync": 500}}),
+    );
+    assert_eq!(command.heading, "Fake ACP agent wants to run a command");
+    assert_eq!(command.literal, "npm test");
+    // The title only repeats the command.
+    assert_eq!(command.reason, "");
+    let details: Vec<_> = command
+        .details
+        .iter()
+        .map(|detail| (detail.label.as_str(), detail.value.as_str()))
+        .collect();
+    assert_eq!(
+        details,
+        [
+            ("Folder", "/work"),
+            ("Other settings", "WaitMsBeforeAsync: 500")
+        ]
+    );
+    assert!(main);
+    // An edit named without its patch, as Muse asks, can't be the main answer.
+    let (edit, main) = asked(
+        json!({"toolCallId": "edit", "kind": "edit", "title": "Edit a.rs",
+        "status": "pending", "locations": [{"path": "/work/a.rs"}]}),
+    );
+    assert_eq!(edit.heading, "Fake ACP agent wants to edit a file");
+    assert_eq!(edit.details[0].value, "/work/a.rs");
+    assert!(!edit.unshown.is_empty() && !main, "{edit:?}");
+    let (none, main) = asked(
+        json!({"toolCallId": "run", "kind": "execute", "title": "Run it",
+        "status": "pending"}),
+    );
+    assert!(!none.unshown.is_empty() && !main, "{none:?}");
+    // Files past the most a call keeps are counted.
+    let many: Vec<_> = (0..70)
+        .map(|index| json!({"type": "diff", "path": format!("/work/{index}"), "newText": "x\n"}))
+        .collect();
+    let (many, main) = asked(
+        json!({"toolCallId": "edit", "kind": "edit", "title": "Edit",
+        "status": "pending", "content": many}),
+    );
+    assert_eq!(many.changes.len(), 64);
+    assert_eq!(
+        many.unshown,
+        "6 more of its changes can\u{2019}t be shown here."
+    );
+    assert!(!main);
 }
 
 #[test]
