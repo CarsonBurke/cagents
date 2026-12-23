@@ -3270,6 +3270,7 @@ fn run_chat_command(
         id,
         command,
         delivery,
+        ..
     } = dispatch;
     cosmic::task::future(async move {
         let prompt = matches!(
