@@ -824,6 +824,14 @@ fn a_kept_release_is_quiet_only_while_its_terminal_runs_or_the_daemon_is_away() 
         );
         assert_eq!(
             quiet(super::kept_release_outcome(
+                kept_for_its_agent(),
+                probe_only
+            )),
+            Some(true),
+            "its agent runs on without it"
+        );
+        assert_eq!(
+            quiet(super::kept_release_outcome(
                 kept("Cagents needs an update to reach this device's daemon."),
                 probe_only
             )),
@@ -849,10 +857,8 @@ fn a_kept_release_is_quiet_only_while_its_terminal_runs_or_the_daemon_is_away() 
     );
 }
 
-/// #8982: Close asks before it ends an agent that runs on without its
-/// console. Once the person agreed, a failure is told rather than asked again.
-#[test]
-fn a_pane_kept_for_its_running_agent_asks_as_a_working_agent_does() {
+/// A pane that can't be closed because its agent runs on without it.
+fn kept_for_its_agent() -> KeptPane {
     let agent = crate::agent_execution::Agent {
         name: None,
         id: crate::model::AgentId::new(),
@@ -876,13 +882,19 @@ fn a_pane_kept_for_its_running_agent_asks_as_a_working_agent_does() {
         created_ms: 1,
         closed: false,
     };
-    let held = || KeptPane::from(crate::close_proof::held_agent_refusal(&agent));
+    KeptPane::from(crate::close_proof::held_agent_refusal(&agent))
+}
+
+/// #8982: Close asks before it ends an agent that runs on without its
+/// console. Once the person agreed, a failure is told rather than asked again.
+#[test]
+fn a_pane_kept_for_its_running_agent_asks_as_a_working_agent_does() {
     assert!(matches!(
-        super::kept_or_active(held(), false),
+        super::kept_or_active(kept_for_its_agent(), false),
         CloseOutcome::Active
     ));
     assert!(matches!(
-        super::kept_or_active(held(), true),
+        super::kept_or_active(kept_for_its_agent(), true),
         CloseOutcome::Kept(_)
     ));
     let other = KeptPane::from(crate::close_proof::unadopted_refusal(4242));
