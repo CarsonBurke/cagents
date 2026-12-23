@@ -3562,6 +3562,7 @@ impl Runtime {
             ))
             .width(Length::Fill),
             menu,
+            card_control_id(target.card, "chat-composer"),
             action(Action::ComposerActions(target, false)),
         ));
         let usage = &snapshot.usage;

@@ -2072,12 +2072,13 @@ impl Cagents {
             }
             Action::LinkCommit => self.link_account_home(),
             Action::LinkCancel => {
-                if !self.account_ui.table.linking {
-                    self.account_ui.table.link = None;
-                    // Giving up on the link is an answer to why it failed.
-                    self.resolve_notice(NoticeKey::AccountLink);
+                if self.account_ui.table.linking {
+                    return Task::none();
                 }
-                Task::none()
+                self.account_ui.table.link = None;
+                // Giving up on the link is an answer to why it failed.
+                self.resolve_notice(NoticeKey::AccountLink);
+                crate::ui_controls::return_focus(table::add_id()).map(cosmic::Action::App)
             }
             Action::LinkReady { key, result } => {
                 let result = result.map(|registry| *registry);
@@ -2105,8 +2106,17 @@ impl Cagents {
                             .iter()
                             .find(|state| state.account.registry_key() == Some(key))
                             .map(|state| state.id.clone());
-                        id.and_then(|id| self.probe_account(&id, Trigger::Manual, now_ms()))
-                            .unwrap_or_else(Task::none)
+                        let probe = id
+                            .and_then(|id| self.probe_account(&id, Trigger::Manual, now_ms()))
+                            .unwrap_or_else(Task::none);
+                        if crate::interaction::pointer_pressed_last() {
+                            return probe;
+                        }
+                        // The keyboard was left in the form, unless it has
+                        // moved on while the home was read.
+                        let focus = workspace_widget::focus_if_unheld(table::add_id())
+                            .map(cosmic::Action::App);
+                        Task::batch([probe, focus])
                     }
                     // Refused before anything was read or added; the form
                     // stays open to add it again.
@@ -2381,14 +2391,18 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
+                let focus = crate::ui_controls::return_focus(table::menu_id(&id));
+                let save = self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
                     registry.set_label(&account, Some(draft))
-                })
+                });
+                Task::batch([save, focus.map(cosmic::Action::App)])
             }
-            Action::RenameCancel => {
-                self.account_ui.table.rename = None;
-                Task::none()
-            }
+            Action::RenameCancel => match self.account_ui.table.rename.take() {
+                Some((id, _)) => {
+                    crate::ui_controls::return_focus(table::menu_id(&id)).map(cosmic::Action::App)
+                }
+                None => Task::none(),
+            },
             Action::Remove(id) => {
                 if self
                     .account_ui

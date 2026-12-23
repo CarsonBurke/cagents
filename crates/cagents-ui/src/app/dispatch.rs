@@ -2583,13 +2583,18 @@ impl Cagents {
             Message::KeyEvent { event, captured } => {
                 #[cfg(any(test, feature = "development"))]
                 let check = key_filter::take().map(|label| self.key_filter_check(label));
+                let answered = captured && is_enter_press(&event);
                 let (task, key_projection) = self.key_event(event, captured);
                 #[cfg(any(test, feature = "development"))]
                 if let Some(check) = check {
                     self.verify_key_filtered(check, &task, &key_projection);
                 }
                 projection = key_projection;
-                task
+                if answered {
+                    Task::batch([task, self.keep_keyboard()])
+                } else {
+                    task
+                }
             }
             #[cfg(feature = "latency-harness")]
             Message::LatencyRedraw { generation, at } => {

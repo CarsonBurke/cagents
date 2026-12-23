@@ -3444,6 +3444,7 @@ fn a_front_taking_the_keyboard_closes_the_popups_raised_beneath() {
         let composer = composer_popover(
             widget::button::text("+"),
             popups_open.then(content),
+            Id::new("raised.composer"),
             Seen::ComposerClosed,
         );
         // One opened while the front is up, as a dialog's over it would be.

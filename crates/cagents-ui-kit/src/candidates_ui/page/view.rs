@@ -954,6 +954,7 @@ impl Page {
                 .padding(Padding::from([space::S, space::L]))
                 .width(Length::Fill),
             menu,
+            widget::Id::new(DESTINATION_CONTROL_ID),
             Action::DestinationMenu(false),
         )
     }
