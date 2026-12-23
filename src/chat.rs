@@ -4141,9 +4141,8 @@ pub fn claude_command_parts(content: &str) -> Option<(&str, &str, &str)> {
     Some((name, arguments, rest))
 }
 
-#[cfg(feature = "host")]
+/// A provider-independent title inferred from what the person asked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-/// A provider-independent title inferred from user content on the daemon.
 pub enum OpeningTitle {
     /// It opened with something no words describe, such as a document.
     Conversation,
@@ -4152,7 +4151,6 @@ pub enum OpeningTitle {
     Prompt(String),
 }
 
-#[cfg(feature = "host")]
 impl OpeningTitle {
     pub fn text(&self) -> &str {
         match self {
@@ -4214,7 +4212,6 @@ impl OpeningTitle {
     }
 }
 
-#[cfg(feature = "host")]
 fn mailbox_prompt(text: &str) -> bool {
     crate::agent_execution::mailbox::looks_like_delivery(text)
 }

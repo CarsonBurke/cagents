@@ -1028,10 +1028,16 @@ impl State {
 impl Cagents {
     /// Utility panes and closed chats do not own the channel conversation name.
     pub(super) fn channel_primary_chat(&self, channel: &ProjectChannel) -> Option<CardId> {
-        channel.cards.iter().copied().find(|id| {
-            self.card_state(*id).is_some_and(|card| {
-                card.existence.is_open() && matches!(card.kind, CardKind::Chat(_))
-            })
+        channel
+            .cards
+            .iter()
+            .copied()
+            .find(|id| self.is_open_chat(*id))
+    }
+
+    pub(super) fn is_open_chat(&self, card: CardId) -> bool {
+        self.card_state(card).is_some_and(|card| {
+            card.existence.is_open() && matches!(card.kind, CardKind::Chat(_))
         })
     }
 

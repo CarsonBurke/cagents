@@ -186,7 +186,7 @@ impl Cagents {
             // destination moving into itself.
             let pane = self
                 .card_state(departure.card)
-                .map(|card| self.card_display_title_with_chat_title(card, || None))
+                .map(|card| self.card_display_title_in_channel(card, || None))
                 .filter(|title| !title.is_empty())
                 .unwrap_or("A pane");
             format!("{pane} moved to {place}")

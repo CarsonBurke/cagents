@@ -3063,30 +3063,54 @@ impl CachedItem {
 fn snapshot_channel_name(
     snapshot: &Snapshot,
 ) -> Option<(String, crate::model::ChannelTitleSource)> {
+    provider_name(snapshot).or_else(|| {
+        snapshot_opening(snapshot)
+            .title
+            .map(|title| (title, crate::model::ChannelTitleSource::Prompt))
+    })
+}
+
+fn provider_name(snapshot: &Snapshot) -> Option<(String, crate::model::ChannelTitleSource)> {
     snapshot
         .title
         .as_deref()
         .and_then(crate::workspace_model::channel_title)
         .map(|title| (title, crate::model::ChannelTitleSource::Provider))
-        .or_else(|| {
-            // A bounded recent window cannot establish the conversation's
-            // first task. Keep its saved name until the actual head or a
-            // supported provider title is available; never page just to name.
-            if snapshot.has_earlier {
-                return None;
-            }
-            snapshot
-                .items
-                .iter()
-                .take(128)
-                .find_map(|item| match (&item.role, &item.content) {
-                    (chat::Role::User, ItemContent::Text { text, .. }) => {
-                        crate::workspace_model::channel_title_from_prompt(text)
-                            .map(|title| (title, crate::model::ChannelTitleSource::Prompt))
-                    }
-                    _ => None,
-                })
-        })
+}
+
+/// What a conversation's first messages call it.
+#[derive(Default)]
+struct Opening {
+    title: Option<String>,
+    /// What it was called until a message named a task, such as by the
+    /// greeting it opened with.
+    before_task: Option<String>,
+}
+
+fn snapshot_opening(snapshot: &Snapshot) -> Opening {
+    // A bounded recent window cannot establish the conversation's
+    // first task. Keep its saved name until the actual head or a
+    // supported provider title is available; never page just to name.
+    if snapshot.has_earlier {
+        return Opening::default();
+    }
+    let shown = |title: &chat::OpeningTitle| {
+        (!matches!(title, chat::OpeningTitle::Conversation)).then(|| title.text().to_owned())
+    };
+    let mut opening = None;
+    let mut before_task = None;
+    for item in snapshot.items.iter().take(128) {
+        chat::OpeningTitle::observe(&mut opening, item);
+        match &opening {
+            Some(title) if title.provisional() => before_task = shown(title),
+            Some(_) => break,
+            None => {}
+        }
+    }
+    Opening {
+        title: opening.as_ref().and_then(shown),
+        before_task,
+    }
 }
 
 /// Prompt discovery is bounded and runs once per turn/history edge, rather
@@ -3097,6 +3121,11 @@ struct ChannelNameObservation {
     session: Option<String>,
     scanned: Option<(u64, usize, Option<String>, bool)>,
     title: Option<(String, crate::model::ChannelTitleSource)>,
+    /// What the conversation was called until a message named a task.
+    before_task: Option<String>,
+    /// Whether `title` takes the place of whatever the pane was called: that
+    /// was a title its provider withdrew, or another conversation's.
+    replaces: bool,
     pending: bool,
     last_view: Option<(crate::model::ChannelId, u64)>,
 }
@@ -3112,26 +3141,62 @@ impl ChannelNameObservation {
             };
         }
         let previous = self.title.clone();
-        if let Some(title) = snapshot
-            .title
-            .as_deref()
-            .and_then(crate::workspace_model::channel_title)
-        {
-            self.title = Some((title, crate::model::ChannelTitleSource::Provider));
-        } else if self.title.is_none() {
+        if let Some(title) = provider_name(snapshot) {
+            self.title = Some(title);
+        } else {
+            if matches!(
+                self.title,
+                Some((_, crate::model::ChannelTitleSource::Provider))
+            ) {
+                self.title = None;
+                self.scanned = None;
+                self.replaces = true;
+            }
             let stamp = (
                 snapshot.turn_generation,
                 snapshot.items.len(),
                 snapshot.items.first().map(|item| item.id.clone()),
                 snapshot.has_earlier,
             );
-            if self.scanned.as_ref() != Some(&stamp) {
+            // A title that names no task stands until a later message does.
+            if self
+                .title
+                .as_ref()
+                .is_none_or(|(title, _)| Some(title) == self.before_task.as_ref())
+                && self.scanned.as_ref() != Some(&stamp)
+            {
                 self.scanned = Some(stamp);
-                self.title = snapshot_channel_name(snapshot);
+                let opening = snapshot_opening(snapshot);
+                if let Some(title) = opening.title {
+                    self.title = Some((title, crate::model::ChannelTitleSource::Prompt));
+                    self.before_task = opening.before_task;
+                }
             }
         }
         self.pending |= self.title != previous;
         self.pending.then(|| self.title.clone()).flatten()
+    }
+
+    /// Whether a pane saved as `current` takes `title`, so that a title once
+    /// shown changes only when the conversation gives it a reason to: its
+    /// provider wrote one, or a message is the first to name a task.
+    fn retitles(
+        &self,
+        current: &str,
+        provider: Provider,
+        (title, source): &(String, crate::model::ChannelTitleSource),
+    ) -> bool {
+        *source == crate::model::ChannelTitleSource::Provider
+            || self.replaces
+            // What builds before this one saved may be a name Muse picked at
+            // random, which only the conversation tells from a title.
+            || provider == Provider::Muse
+            || crate::workspace_model::is_unnamed_chat(current, provider)
+            || current.eq_ignore_ascii_case(title)
+            || self
+                .before_task
+                .as_deref()
+                .is_some_and(|before| before.eq_ignore_ascii_case(current))
     }
 }
 

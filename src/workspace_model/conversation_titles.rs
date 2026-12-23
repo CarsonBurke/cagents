@@ -870,7 +870,6 @@ impl CodeSpans {
     }
 }
 
-#[cfg(feature = "host")]
 pub fn image_placeholder_prompt(text: &str) -> bool {
     // Most prompts have no attachment marker. Bound the detection the same way
     // the title parser bounds ordinary prompt text.

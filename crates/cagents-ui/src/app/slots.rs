@@ -1658,23 +1658,14 @@ impl Cagents {
         let Some(state) = self.card_state(card) else {
             return "Pane".into();
         };
-        let channel_title = || {
-            let CardKind::Chat(session) = &state.kind else {
-                return None;
-            };
-            let channel = channels_holding(&self.durable.channels, card)
-                .find(|channel| !channel.title.is_empty())?;
-            let is_primary = channel.title_source == crate::model::ChannelTitleSource::Manual
-                && channel.cards.iter().copied().find(|id| {
-                    self.card_state(*id).is_some_and(|candidate| {
-                        candidate.existence.is_open() && matches!(candidate.kind, CardKind::Chat(_))
-                    })
-                }) == Some(card);
-            (state.title == session.launch.provider.chat_title() || is_primary)
-                .then_some(channel.title.as_str())
-        };
-        self.card_display_title_with_chat_title(state, channel_title)
-            .to_owned()
+        self.card_display_title_in_channel(state, || {
+            self.leading_channel(
+                state,
+                channels_holding(&self.durable.channels, card)
+                    .find(|channel| !channel.title.is_empty()),
+            )
+        })
+        .to_owned()
     }
 
     /// Concise origin metadata for `card` beside its `title`, deduplicating

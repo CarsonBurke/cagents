@@ -2039,15 +2039,11 @@ impl Cagents {
             .collect();
         let mut pane_channels = HashMap::new();
         for (channel, place) in self.durable.channels.iter().zip(&channel_places) {
-            let primary = if channel.title_source == crate::model::ChannelTitleSource::Manual {
-                channel.cards.iter().copied().find(|id| {
-                    cards.get(id).is_some_and(|card| {
-                        card.existence.is_open() && matches!(card.kind, CardKind::Chat(_))
-                    })
+            let primary = channel.cards.iter().copied().find(|id| {
+                cards.get(id).is_some_and(|card| {
+                    card.existence.is_open() && matches!(card.kind, CardKind::Chat(_))
                 })
-            } else {
-                None
-            };
+            });
             for id in &channel.cards {
                 let entry = pane_channels.entry(*id).or_insert((place.as_str(), None));
                 // Empty channels count for ownership but never supply a title.
@@ -2062,15 +2058,9 @@ impl Cagents {
             .iter()
             .filter(|card| card.existence.is_open())
             .map(|card| {
-                let title = self.card_display_title_with_chat_title(card, || {
-                    let CardKind::Chat(session) = &card.kind else {
-                        return None;
-                    };
+                let title = self.card_display_title_in_channel(card, || {
                     let (channel, primary) = pane_channels.get(&card.id)?.1?;
-                    (card.title == session.launch.provider.chat_title()
-                        || (channel.title_source == crate::model::ChannelTitleSource::Manual
-                            && primary == Some(card.id)))
-                    .then_some(channel.title.as_str())
+                    (primary == Some(card.id)).then_some(channel)
                 });
                 let checkout = (!pane_channels.contains_key(&card.id))
                     .then(|| self.unchanneled_card_worktree_indexed(card, &roots))

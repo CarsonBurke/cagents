@@ -17,7 +17,8 @@ pub(in crate::host) struct SavedNames {
     agent: Option<String>,
     channel: Option<String>,
     started_as: Option<String>,
-    /// The title the channel took from its first chat, which is this one.
+    /// The title the channel took from its first chat, which is this one. A
+    /// chat that has not begun gave it none: an earlier one did.
     learned: Option<String>,
 }
 
@@ -57,7 +58,8 @@ impl Registry {
             let row = self
                 .db
                 .prepare_cached(
-                    "SELECT p.user_title, p.agent_title, c.title, c.title_source
+                    "SELECT p.user_title, p.agent_title, c.title, c.title_source,
+                            p.provider_session IS NOT NULL
                        FROM panes p
                        JOIN view_scopes s ON s.id = p.scope
                        LEFT JOIN channels c ON c.id = s.channel AND c.title <> ''
@@ -75,16 +77,17 @@ impl Registry {
                         row.get(1)?,
                         row.get::<_, Option<String>>(2)?,
                         row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, bool>(4)?,
                     ))
                 })
                 .optional()
                 .map_err(error)?;
-            if let Some((person, agent, title, source)) = row {
+            if let Some((person, agent, title, source, begun)) = row {
                 names.person = person;
                 names.agent = agent;
                 if source == Some(crate::model::ChannelTitleSource::Manual as i64) {
                     names.channel = title;
-                } else {
+                } else if begun && source != Some(crate::model::ChannelTitleSource::Agent as i64) {
                     names.learned = title.filter(|title| title != UNNAMED_CONVERSATION);
                 }
             }

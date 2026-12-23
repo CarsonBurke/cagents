@@ -3331,8 +3331,6 @@ impl Cagents {
                     self.workspace_holds_chat_start(card),
                     self.composer_send_refusal(runtime.target),
                     self.chat_provider_available(current),
-                    self.card_state(card)
-                        .map(|state| self.card_display_title(state)),
                     self.prompt_answering_for(runtime.session.id),
                     self.automation_request_cards(card),
                     effective_surface_scale(
@@ -3461,13 +3459,6 @@ pub(super) fn family_label(provider: Provider) -> &'static str {
         Provider::Antigravity => "Antigravity",
         Provider::Muse => "Muse",
     }
-}
-
-/// Whether a provider's conversation `title` reads as the pane header's
-/// `shown` name, as it does once it has become the channel's name.
-fn names_same_pane(title: &str, shown: &str) -> bool {
-    title.trim() == shown.trim()
-        || crate::workspace_model::channel_title(title).is_some_and(|named| named == shown)
 }
 
 /// Where a conversation runs, as its footer names it.
@@ -4632,28 +4623,5 @@ mod prepared_disclosure_tests {
             assert!(cached.fences.palette(false).ptr_eq(&palettes[0]));
             assert!(cached.fences.palette(true).ptr_eq(&palettes[1]));
         }
-    }
-}
-
-#[cfg(test)]
-mod pane_heading_tests {
-    use super::names_same_pane;
-
-    #[test]
-    fn a_conversation_named_like_its_pane_is_not_repeated() {
-        assert!(names_same_pane(
-            "Take Over Claude Lead",
-            "Take Over Claude Lead"
-        ));
-        assert!(names_same_pane(
-            "  Take Over Claude Lead\n",
-            "Take Over Claude Lead"
-        ));
-    }
-
-    #[test]
-    fn a_renamed_pane_keeps_the_conversation_heading() {
-        assert!(!names_same_pane("Take Over Claude Lead", "Release review"));
-        assert!(!names_same_pane("Take Over Claude Lead", "Claude"));
     }
 }

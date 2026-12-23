@@ -139,11 +139,37 @@ impl Cagents {
                 .channel_names
                 .retain(|previous, _| previous.card != target.card);
         }
-        self.chat_ui
-            .channel_names
-            .entry(target)
-            .or_default()
-            .observe(snapshot)
+        // A pane whose conversation gave way to another keeps the first one's
+        // title until the second has one.
+        let replaced = self.card_state(target.card).is_some_and(|card| {
+            matches!(&card.kind, CardKind::Chat(session)
+                if session.launch.session_id.is_some()
+                    && snapshot.session_id.is_some()
+                    && session.launch.session_id != snapshot.session_id)
+        });
+        let observation = self.chat_ui.channel_names.entry(target).or_default();
+        let name = observation.observe(snapshot);
+        observation.replaces |= replaced;
+        name
+    }
+
+    /// Titles `target`'s pane as its conversation is now called. Whether that
+    /// changed its title.
+    pub(super) fn adopt_conversation_title(
+        &mut self,
+        target: Target,
+        name: (String, crate::model::ChannelTitleSource),
+    ) -> bool {
+        let retitles = self.card_state(target.card).is_none_or(|card| {
+            let CardKind::Chat(session) = &card.kind else {
+                return true;
+            };
+            self.chat_ui
+                .channel_names
+                .get(&target)
+                .is_none_or(|known| known.retitles(&card.title, session.launch.provider, &name))
+        });
+        retitles && self.apply_reported_title(target.card, name.0)
     }
 
     pub(super) fn publish_observed_channel_name(
@@ -190,7 +216,11 @@ impl Cagents {
             channel.cards.contains(&target.card)
                 && (channel.title_source == crate::model::ChannelTitleSource::Manual
                     && !channel.title.is_empty()
-                    || channel.title == title && channel.title_source == source)
+                    || channel.title == title && channel.title_source == source
+                    // One that names no task is only for a channel with none.
+                    || source == crate::model::ChannelTitleSource::Prompt
+                        && !channel.title.is_empty()
+                        && !crate::workspace_model::names_task(&title))
         });
         if (settled || self.suggest_channel_title(target.card, title, source))
             && let Some(observation) = self.chat_ui.channel_names.get_mut(&target)
@@ -257,7 +287,7 @@ impl Cagents {
             return;
         }
         let Some(title) =
-            crate::workspace_model::channel_title_from_prompt_with_images(prompt, has_image)
+            crate::workspace_model::request_title_with_images(prompt, has_image)
         else {
             return;
         };

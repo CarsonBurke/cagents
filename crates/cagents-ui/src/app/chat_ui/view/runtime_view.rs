@@ -1971,7 +1971,6 @@ impl Runtime {
             self.send_refusal(fresh_available).map(|(_, note)| note),
             true,
             None,
-            None,
             Vec::new(),
             1.0,
         )
@@ -1999,7 +1998,6 @@ impl Runtime {
         waiting_for_workspace: bool,
         send_refusal: Option<String>,
         provider_available: bool,
-        pane_title: Option<&str>,
         prompt_answering: Option<crate::prompt_answering_ui::SessionReview>,
         // Requests this conversation's agent made of the person outside its
         // provider's prompts, such as for scheduled work, drawn by the
@@ -2289,27 +2287,13 @@ impl Runtime {
                 reset_controls.as_ref(),
             ));
         }
-        // A chat's heading is the conversation's own name or nothing at all.
-        //
-        // It used to be followed by the newest system item's first line,
-        // pinned on every frame. That row was status narration of the kind
-        // this surface has been shedding: it cost the transcript a row
-        // whatever the provider had put in it, a reader could not act on it,
-        // and a genuine failure reaches them through the error surface
-        // further down. Notices are prose in the transcript now, beside the
-        // rest of what the session said.
-        //
-        // The pane's header names the pane, and a provider's name for its
-        // conversation becomes that name, so repeating it here stacked the
-        // same words twice. The heading stays only where it says something
-        // the header doesn't: a pane the user renamed, or the primary chat of
-        // a channel the user named.
-        let mut content: Vec<Element<'_, Message>> = snapshot
-            .title
-            .iter()
-            .filter(|title| !pane_title.is_some_and(|shown| names_same_pane(title, shown)))
-            .map(|title| -> Element<'_, Message> { design::heading(title.as_str()).into() })
-            .collect();
+        // The pane's tab says what the chat is called, so nothing here does: a
+        // heading could only repeat the tab, or the message it is a short form
+        // of, or call the chat something else. Nor is the newest notice pinned
+        // here. Notices are prose in the transcript, beside the rest of what
+        // the session said, and a genuine failure reaches the reader through
+        // the error surface further down.
+        let mut content: Vec<Element<'_, Message>> = Vec::new();
         if self.changes.open {
             content.push(self.changes_view(content_width));
         }
