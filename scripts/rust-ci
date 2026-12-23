@@ -46,6 +46,8 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  while building: run it again, and blame no change
   step           the step that decided it: null, `setup`, `build`, `tests`,
                  or `lint` when only warnings failed the lane
+  note           for `none`, why the lane was not judged and how to run it again,
+                 else null
   diagnostics    [{level, message, path, line}] from the compiler
   failed_tests   [{target, test}]; `target` is Cargo's selection of the
                  harness, or null when the log does not settle which it was
@@ -675,11 +677,25 @@ def missed_scripts(hidden, log):
             if re.search(rf"{re.escape(script)}(?![\w-])|No module named '{re.escape(Path(script).stem)}'", log)]
 
 
+UNJUDGED = {"setup": "its setup failed before anything was compiled, as when a download fails",
+            "build": "the build was stopped, or the machine ran out of memory or disk",
+            "tests": "the tests did not run to their end"}
+
+
+def unjudged(step):
+    """What to tell someone whose lane has no result because of STEP."""
+    run, repository = os.environ.get("GITHUB_RUN_ID"), os.environ.get("GITHUB_REPOSITORY")
+    again = f": `gh run rerun {run} -R {repository} --failed`" if run and repository else ""
+    return (f"Not judged: {UNJUDGED[step]}. No test or lint found fault with the change. Once the whole run has ended, "
+            f"run the lane again{again}. If it ends like this again, read the step that failed.")
+
+
 def verdict(sha, lane, out):
     build_log, test_log = read(out / "build.log"), read(out / "test.log")
     result, step = judge(ended(out, "build"), ended(out, "test"), build_log, test_log)
     tests, targets = failures(test_log)
-    return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log),
+    return {"sha": sha, "lane": lane, "result": result, "step": step,
+            "note": unjudged(step) if result == "none" else None, "diagnostics": diagnostics(build_log),
             "failed_tests": tests, "failed_targets": targets, "skipped_tests": skips(test_log),
             "repeats": repeats(out),
             "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log)
@@ -688,7 +704,7 @@ def verdict(sha, lane, out):
 
 def summary(found):
     lines = [f"### {found['lane']}: {found['result']}" + (f" ({found['step']})" if found["step"] else ""), "",
-             f"Tested {found['sha']}", ""]
+             found["note"] or f"Tested {found['sha']}", ""]
     lines += [f"- {entry['level']}: {entry['path']}:{entry['line']}: {entry['message']}" for entry in found["diagnostics"]]
     lines += [f"- test `{entry['test']}`" + (f" in `{entry['target']}`" if entry["target"] else "")
               for entry in found["failed_tests"]]

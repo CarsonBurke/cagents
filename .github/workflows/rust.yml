@@ -104,6 +104,9 @@ jobs:
           contains(inputs.lanes, 'ui') && contains(inputs.lanes, 'host') && '[{"lane":"ui"},{"lane":"host"}]' ||
           contains(inputs.lanes, 'ui') && '[{"lane":"ui"}]' ||
           contains(inputs.lanes, 'host') && '[{"lane":"host"}]' || '[]') }}
+    # One failed download costs the whole lane, so each is tried again: curl by its
+    # own options, also after a dropped or stalled connection, and Cargo by
+    # CARGO_NET_RETRY. apt-get and rustup are run again whole.
     steps:
       - name: Check out the tested revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -131,14 +134,23 @@ jobs:
       - name: Install native build and test dependencies
         if: steps.plan.outputs.needed == 'true'
         run: |
-          sudo apt-get -qq update
-          sudo apt-get -qq install --yes --no-install-recommends \
+          tries=0
+          until sudo apt-get -qq update && sudo apt-get -qq install --yes --no-install-recommends \
             bubblewrap gnome-keyring libasound2-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev \
             libgbm-dev libgl1-mesa-dev libsecret-tools libssl-dev libudev-dev libwayland-dev libxkbcommon-dev xdg-utils
+          do
+            ((++tries < 4)) || exit 1
+            sleep $((tries * 10))
+          done
 
       - name: Install the pinned toolchain
         if: steps.plan.outputs.needed == 'true'
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+        run: |
+          tries=0
+          until rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update; do
+            ((++tries < 4)) || exit 1
+            sleep $((tries * 10))
+          done
 
       # The tests start services under a user manager, and sandbox processes in
       # user namespaces, which Ubuntu otherwise refuses to unconfined programs.
@@ -160,7 +172,8 @@ jobs:
       - name: Make fish the login shell
         if: steps.plan.outputs.needed == 'true'
         run: |
-          curl --proto '=https' -fsSL https://github.com/fish-shell/fish-shell/releases/download/4.6.0/fish-4.6.0-linux-x86_64.tar.xz -o "$RUNNER_TEMP/fish.tar.xz"
+          curl --proto '=https' -fsSL --retry 6 --retry-all-errors --connect-timeout 20 --speed-time 30 --speed-limit 1000 \
+            https://github.com/fish-shell/fish-shell/releases/download/4.6.0/fish-4.6.0-linux-x86_64.tar.xz -o "$RUNNER_TEMP/fish.tar.xz"
           echo "497c9c4e3fb3c006fe9d2c9a5a5447c1c90490b6b4ce6bfaf75e53b495c82f36  $RUNNER_TEMP/fish.tar.xz" | sha256sum --check --strict
           sudo tar -xJf "$RUNNER_TEMP/fish.tar.xz" --no-same-owner -C /usr/bin fish
           sudo usermod --shell /usr/bin/fish "$USER"
@@ -168,7 +181,8 @@ jobs:
       - name: Install the pinned Zig
         if: steps.plan.outputs.needed == 'true' && matrix.lane == 'host'
         run: |
-          curl --proto '=https' -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+          curl --proto '=https' -fsSL --retry 6 --retry-all-errors --connect-timeout 20 --speed-time 30 --speed-limit 1000 \
+            https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
           echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
           tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
@@ -177,8 +191,13 @@ jobs:
       - name: Install the fonts the UI's tests lay text out in
         if: steps.plan.outputs.needed == 'true' && matrix.lane == 'ui'
         run: |
-          sudo apt-get -qq install --yes --no-install-recommends \
+          tries=0
+          until sudo apt-get -qq install --yes --no-install-recommends \
             fonts-noto-core fonts-noto-mono fonts-noto-color-emoji fonts-open-sans
+          do
+            ((++tries < 4)) || exit 1
+            sleep $((tries * 10))
+          done
           install -d ~/.config/fontconfig
           cat > ~/.config/fontconfig/fonts.conf <<'EOF'
           <?xml version="1.0"?>
@@ -201,6 +220,8 @@ jobs:
 
       - name: Download crates
         if: steps.plan.outputs.needed == 'true'
+        env:
+          CARGO_NET_RETRY: "6"
         run: cargo fetch --locked
 
       # The build runs offline, and the terminal library's build script compiles
@@ -214,7 +235,8 @@ jobs:
           cd "$archives"
           while read -r _ name; do
             version=${name#libghostty-vt-} version=${version%.tar.gz} version=${version%-deps}
-            curl --proto '=https' -fsSL --retry 3 "https://release.files.ghostty.org/libghostty-vt/$version/$name" -o "$name"
+            curl --proto '=https' -fsSL --retry 6 --retry-all-errors --connect-timeout 20 --speed-time 30 --speed-limit 1000 \
+              "https://release.files.ghostty.org/libghostty-vt/$version/$name" -o "$name"
           done < SHA256SUMS
           sha256sum --check --strict SHA256SUMS
           printf '%s\n' "GHOSTTY_VT_ARCHIVE_DIR=$archives" >> "$GITHUB_ENV"

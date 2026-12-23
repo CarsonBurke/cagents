@@ -702,6 +702,25 @@ class Verdicts(unittest.TestCase):
             with self.subTest(steps=steps):
                 self.assertEqual(self.judged(*steps), ("none", step))
 
+    def test_a_lane_that_was_not_judged_says_why_and_how_to_run_it_again(self):
+        with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "7", "GITHUB_REPOSITORY": "o/r"}):
+            for steps, why in (((None, None), "setup failed"), ((101, None, "signal: 9, SIGKILL"), "build was stopped"),
+                               ((0, None), "tests did not run to their end")):
+                found = self.verdict(*steps)
+                self.assertIn(why, found["note"])
+                self.assertIn("`gh run rerun 7 -R o/r --failed`", found["note"])
+                self.assertIn(found["note"], ci.summary(found))
+            for steps in ((0, 0), (101, None, BROKEN), (0, 101)):
+                self.assertIsNone(self.verdict(*steps)["note"])
+
+    def test_every_download_of_the_workflow_is_tried_again(self):
+        curls = re.findall(r"^ *curl (.*?[^\\])$", WORKFLOW, re.MULTILINE | re.DOTALL)
+        self.assertEqual(len(curls), 3)
+        for curl in curls:
+            self.assertRegex(curl, r"--retry \d+ --retry-all-errors --connect-timeout \d+ --speed-time \d+ --speed-limit \d+")
+        for command in ("apt-get -qq install", "rustup toolchain install"):
+            self.assertNotRegex(WORKFLOW, rf"(?m)^(?! *until ).*{command}")
+
     def test_a_lane_that_does_not_compile_names_the_errors(self):
         self.assertEqual(self.judged(101, None, BROKEN), ("failed", "build"))
         for quoted in ("No space left on device", "signal: 9"):

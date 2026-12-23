@@ -2736,8 +2736,10 @@ gh pr close NUMBER -R CarsonBurke/cagents && gh pr reopen NUMBER -R CarsonBurke/
 
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
-`verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a
-read-only token, no secrets and no cache. They wait only for a runner, which they
+`verdict.json`, whose fields `scripts/rust-ci --help` describes. A result of
+`none` means the lane was not judged, as when a download failed during setup: the
+summary and `note` say why, and give the `gh run rerun` command that runs it
+again. The jobs have a read-only token, no secrets and no cache. They wait only for a runner, which they
 share with releases, Pages and the script contracts.
 
 #### Script contracts
