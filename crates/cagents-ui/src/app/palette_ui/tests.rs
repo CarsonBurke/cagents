@@ -2430,7 +2430,7 @@ fn work_board_entry_remains_an_actionable_typed_palette_row() {
     drop(app.update_palette(Action::Query(">work board".into())));
     let entries = app.palette_entries();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].0, "Open Work board");
+    assert_eq!(entries[0].0, "Open Work");
     assert!(EntryIdentity::Workboard.matches(&entries[0].2));
     assert_eq!(app.palette.selected, Some(EntryIdentity::Workboard));
     let renderer = crate::app::tests::headless_renderer();

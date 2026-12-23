@@ -67,6 +67,11 @@ impl Region {
         self.0.hovered.get() || self.0.focused.get()
     }
 
+    #[cfg(test)]
+    pub(super) fn set_lit(&self, lit: bool) {
+        self.0.focused.set(lit);
+    }
+
     /// Whether hover-revealed controls have been shown for at least a frame
     /// and may therefore accept a pointer press.
     pub(super) fn actions_live(&self) -> bool {
@@ -716,6 +721,63 @@ mod tests {
         ) {
             self.0.push(bounds);
         }
+    }
+
+    /// A row is lit while the pointer or the keyboard is on it, and no longer:
+    /// what stands out on it says which row the person is on.
+    #[test]
+    fn a_row_is_lit_while_the_pointer_or_the_keyboard_is_on_it() {
+        use cosmic::iced::advanced::{clipboard, widget::Id};
+        let row = Region::new();
+        let action = || {
+            widget::button::custom(widget::Space::new().width(24).height(24))
+                .id(Id::new("action"))
+                .on_press(())
+        };
+        let mut element: Element<'_, ()> = lit_region(action(), &row);
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let size = Size::new(200.0, 40.0);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let away = mouse::Cursor::Available(Point::new(190.0, 39.0));
+        let over = mouse::Cursor::Available(Point::new(5.0, 5.0));
+        let mut redraw = |tree: &mut Tree, cursor| {
+            element.as_widget_mut().update(
+                tree,
+                &Event::Window(cosmic::iced::window::Event::RedrawRequested(
+                    std::time::Instant::now(),
+                )),
+                Layout::new(&node),
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &Rectangle::with_size(size),
+            );
+            row.lit()
+        };
+        assert!(!redraw(&mut tree, away));
+        assert!(redraw(&mut tree, over));
+        assert!(!redraw(&mut tree, away));
+        let mut again: Element<'_, ()> = lit_region(action(), &Region::new());
+        again.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::focus::<()>(Id::new("action")),
+        );
+        assert!(redraw(&mut tree, away));
+        again.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::unfocus::<()>(),
+        );
+        assert!(!redraw(&mut tree, away));
     }
 
     #[test]

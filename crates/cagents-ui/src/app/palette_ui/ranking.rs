@@ -188,7 +188,14 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
             "saved chats",
         ],
         Message::Sidebar(SidebarAction::MarkAllRead) => &["mark read", "clear unread"],
-        Message::Sidebar(SidebarAction::OpenWork) => &["board", "work", "branches"],
+        Message::Sidebar(SidebarAction::OpenWork) => &[
+            "board",
+            "work",
+            "work board",
+            "open work board",
+            "next step",
+            "branches",
+        ],
         Message::AgentsUi(_) => &["agents", "running agents"],
         _ => &[],
     }

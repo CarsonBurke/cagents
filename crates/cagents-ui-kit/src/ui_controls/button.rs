@@ -300,10 +300,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
                 .center_x(width)
                 .center_y(Length::Fill),
         )
-        .class(style_of(move || match &lit {
-            Some(row) if row.lit() => Weight::Primary,
-            _ => weight,
-        }))
+        .class(style_of(on_lit_row(weight, lit)))
         .padding([0.0, padding])
         .width(width)
         .height(design::DENSE_ROW_HEIGHT)
@@ -519,6 +516,14 @@ fn style(weight: Weight) -> cosmic::theme::Button {
     style_of(move || weight)
 }
 
+/// `weight`, or the primary one while the person is on `row`.
+fn on_lit_row(weight: Weight, row: Option<Region>) -> impl Fn() -> Weight {
+    move || match &row {
+        Some(row) if row.lit() => Weight::Primary,
+        _ => weight,
+    }
+}
+
 /// The look of the weight `weight` gives each time the button is drawn.
 fn style_of(weight: impl Fn() -> Weight + 'static) -> cosmic::theme::Button {
     let appearance = move |status: Status, focused: bool, theme: &cosmic::Theme| {
@@ -570,6 +575,26 @@ fn style_of(weight: impl Fn() -> Weight + 'static) -> cosmic::theme::Button {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In a list that offers the same action on every row, only the row the
+    /// person is on has the strongest button.
+    #[test]
+    fn a_rows_button_is_the_primary_one_only_while_the_row_is_lit() {
+        let theme = cosmic::Theme::dark();
+        let fill = |class: cosmic::theme::Button| {
+            let cosmic::theme::Button::Custom { active, .. } = class else {
+                panic!("a custom style");
+            };
+            active(false, &theme).background
+        };
+        let row = Region::new();
+        let on_row = || fill(style_of(on_lit_row(Weight::Secondary, Some(row.clone()))));
+        assert_eq!(on_row(), fill(style(Weight::Secondary)));
+        row.set_lit(true);
+        assert_eq!(on_row(), fill(style(Weight::Primary)));
+        row.set_lit(false);
+        assert_eq!(on_row(), fill(style(Weight::Secondary)));
+    }
 
     /// The button made with `labels[0]`, offering the rest `instead`, while
     /// it shows `current`.

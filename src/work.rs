@@ -19,7 +19,7 @@ pub use cagents_repository::work::{
     Keep, LinearTicket, MAX_STALE_AFTER_DAYS, PlanClearing, Project, PullRequest, PullRequestState,
     Read, Relation, Removal, RemovalPlan, Removed, Request, Review, SavedSnapshot, Scope, Size,
     TicketSource, TranscriptCoverage, WorkSession, Worktree, branch_display, branch_identity,
-    branch_name, first_sentence, last_activity, ticket_from_branch,
+    branch_name, checks_may_start, first_sentence, last_activity, ticket_from_branch,
 };
 
 pub type Board = cagents_repository::work::Board<Session>;

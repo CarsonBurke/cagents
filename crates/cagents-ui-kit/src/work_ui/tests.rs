@@ -1,6 +1,13 @@
 use super::*;
 use crate::work::{Comparison, Dirty, Project, PullRequest};
 
+/// The pane on its columns, which these tests are about.
+fn on_board() -> State {
+    let mut state = State::default();
+    state.show(Layout::Board);
+    state
+}
+
 /// Keyboard focus rings a card and leaves its fill alone, so the card
 /// the keyboard is on never looks like the one under the pointer, and
 /// a focused card whose menu is open still shows both (#3660).
@@ -40,7 +47,7 @@ fn a_focused_card_is_ringed_not_lifted() {
     }
 }
 
-fn item(branch: &str, project: &str) -> Item {
+pub(super) fn item(branch: &str, project: &str) -> Item {
     Item {
         project: PathBuf::from(format!("/repos/{project}/.git")),
         project_name: project.to_owned(),
@@ -69,7 +76,7 @@ fn item(branch: &str, project: &str) -> Item {
     }
 }
 
-fn board(items: Vec<Item>) -> Arc<Board> {
+pub(super) fn board(items: Vec<Item>) -> Arc<Board> {
     let mut projects = items
         .iter()
         .map(|item| Project {
@@ -92,7 +99,7 @@ fn board(items: Vec<Item>) -> Arc<Board> {
     })
 }
 
-fn version(revision: u64) -> BoardVersion {
+pub(super) fn version(revision: u64) -> BoardVersion {
     BoardVersion {
         daemon: Arc::new(HostSessionProof {
             host_session_id: crate::model::HostSessionId::from("board-test"),
@@ -103,7 +110,7 @@ fn version(revision: u64) -> BoardVersion {
     }
 }
 
-fn watched(state: &mut State, revision: u64, board: Arc<Board>) {
+pub(super) fn watched(state: &mut State, revision: u64, board: Arc<Board>) {
     state.update(Action::Watched(
         state.watch_generation(),
         Watch::Board {
@@ -114,7 +121,7 @@ fn watched(state: &mut State, revision: u64, board: Arc<Board>) {
     ));
 }
 
-fn connected(state: &mut State, revision: u64, board: Arc<Board>) {
+pub(super) fn connected(state: &mut State, revision: u64, board: Arc<Board>) {
     state.update(Action::Watched(
         state.watch_generation(),
         Watch::Board {
@@ -214,7 +221,7 @@ fn one_outage_s_request_details_do_not_make_it_many_problems() {
 
 #[test]
 fn one_rate_limit_reads_once_however_many_projects_it_stops() {
-    let mut state = State::default();
+    let mut state = on_board();
     connected(&mut state, 1, rate_limited(16));
     let problems = problems(state.board.as_ref().unwrap(), None);
     assert_eq!(problems.len(), 1, "{problems:?}");
@@ -319,7 +326,7 @@ fn distinct_reasons_stay_distinct_and_the_widest_leads() {
             ),
         ],
     );
-    let mut state = State::default();
+    let mut state = on_board();
     connected(&mut state, 1, board);
     assert_eq!(
         texts(state.status().unwrap())[1..],
@@ -354,7 +361,7 @@ fn problems_of(state: &State) -> Vec<Problem<'_>> {
 fn a_lone_problem_names_its_project_and_a_scope_shows_only_its_own() {
     let limited = rate_limited(3);
     let scope = limited.projects[1].repository.clone();
-    let mut state = State::default();
+    let mut state = on_board();
     connected(&mut state, 1, limited);
     state.update(Action::Scope(Some(scope)));
     // Still a button: its details hold the whole reason, however narrow.
@@ -369,7 +376,7 @@ fn a_lone_problem_names_its_project_and_a_scope_shows_only_its_own() {
 
 #[test]
 fn a_failed_pins_warning_lasts_until_the_next_choice() {
-    let mut state = State::default();
+    let mut state = on_board();
     connected(&mut state, 1, rate_limited(2));
     let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
     let Some(Effect::Pin { ticket, .. }) =
@@ -396,7 +403,7 @@ fn a_failed_pins_warning_lasts_until_the_next_choice() {
 
 #[test]
 fn in_a_narrow_window_the_count_keeps_its_room() {
-    let mut state = State::default();
+    let mut state = on_board();
     connected(&mut state, 1, rate_limited(16));
     state.update(Action::Watched(
         state.watch_generation(),
@@ -434,7 +441,7 @@ fn in_a_narrow_window_the_count_keeps_its_room() {
     // Disconnection is shown as a dedicated stale notice beneath the status row
     // so it keeps full width and Try again without crowding the count.
     let shortcuts = crate::settings::KeyboardShortcuts::default();
-    let health = crate::daemon_health::State::default();
+    let health = crate::daemon_health::on_board();
     let header_texts: Vec<String> = self::laid_out(state.header(false, &shortcuts, &health), 400.0)
         .into_iter()
         .map(|(text, _)| text)
@@ -453,7 +460,7 @@ fn in_a_narrow_window_the_count_keeps_its_room() {
 
 #[test]
 fn the_details_close_when_nothing_is_left_to_detail() {
-    let mut state = State::default();
+    let mut state = on_board();
     connected(&mut state, 1, rate_limited(4));
     state.update(Action::Problems(true));
     // Still a problem: the open details follow the board.
@@ -478,7 +485,7 @@ fn the_details_close_when_nothing_is_left_to_detail() {
 
 #[test]
 fn an_older_board_never_replaces_a_newer_one() {
-    let mut state = State::default();
+    let mut state = on_board();
     connected(&mut state, 2, board(vec![item("new", "cagents")]));
     watched(&mut state, 1, board(vec![item("old", "cagents")]));
     assert_eq!(
@@ -514,7 +521,7 @@ fn an_older_board_never_replaces_a_newer_one() {
 
 #[test]
 fn scope_and_query_filter_cards_and_a_closed_project_leaves_scope() {
-    let mut state = State::default();
+    let mut state = on_board();
     let mut reviewed = item("fix/login", "redact");
     reviewed.pull_request = Some(PullRequest {
         number: 42,
@@ -568,7 +575,7 @@ fn header_controls(state: &State, width: f32) -> HashMap<String, iced::Rectangle
 #[test]
 fn the_card_filter_opens_from_its_button_and_folds_away_only_when_empty() {
     let focuses = |effect: Option<Effect>, name: &'static str| matches!(effect, Some(Effect::Focus(id)) if id == widget::Id::new(name));
-    let mut state = State::default();
+    let mut state = on_board();
     // Before there are cards, the shortcut is as inert as the button.
     assert!(state.update(Action::Filter(SearchEvent::Open)).is_none());
     assert!(!state.filter_shown());
@@ -625,8 +632,8 @@ fn the_card_filter_opens_from_its_button_and_folds_away_only_when_empty() {
     state.update(Action::Layout(Layout::Board));
     assert!(!state.filter_shown());
     state.update(Action::Filter(SearchEvent::Open));
-    state.show(true);
-    state.show(false);
+    state.show(Layout::Worktrees);
+    state.show(Layout::Board);
     assert!(!state.filter_shown());
 
     // Escape clears and folds it, and the keyboard returns to its button.
@@ -647,7 +654,7 @@ fn the_card_filter_opens_from_its_button_and_folds_away_only_when_empty() {
 /// picker, down to the narrowest pane.
 #[test]
 fn the_folded_filter_stays_in_any_pane() {
-    let mut state = State::default();
+    let mut state = on_board();
     watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
     for width in [1600.0, 720.0, 560.0, 540.0, 360.0] {
         let controls = header_controls(&state, width);
@@ -664,7 +671,7 @@ fn the_folded_filter_stays_in_any_pane() {
 /// the title rather than run past the pane's edge.
 #[test]
 fn every_toolbar_control_stays_whole_inside_a_narrow_pane() {
-    let mut state = State::default();
+    let mut state = on_board();
     watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     let health = crate::daemon_health::State::Responsive;
@@ -680,7 +687,7 @@ fn every_toolbar_control_stays_whole_inside_a_narrow_pane() {
 
 #[test]
 fn the_open_filter_takes_only_its_width_beside_the_picker_in_any_pane() {
-    let mut state = State::default();
+    let mut state = on_board();
     watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
     state.update(Action::Filter(SearchEvent::Open));
     // Down to the narrowest pane a card is given.
@@ -733,7 +740,7 @@ fn cards_hold_their_order_between_sorts() {
             .map(|item| item.branch.clone().unwrap())
             .collect::<Vec<_>>()
     };
-    let mut state = State::default();
+    let mut state = on_board();
     connected(&mut state, 1, at(&["a", "b"], 10 * MINUTE));
     assert_eq!(shown(&state), ["a", "b"]);
     watched(&mut state, 2, at(&["b", "a"], 10 * MINUTE + 1_000));
@@ -752,7 +759,7 @@ fn cards_hold_their_order_between_sorts() {
 
 #[test]
 fn a_pin_moves_the_card_at_once_and_names_it_to_the_daemon() {
-    let mut state = State::default();
+    let mut state = on_board();
     watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
     let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
     let effect = state.update(Action::Pin(card.clone(), Some(Column::Stale)));
@@ -790,7 +797,7 @@ fn non_utf8_branch_copy_is_disabled_without_affecting_the_literal_label() {
         locked: false,
         created_at_unix_ms: None,
     });
-    let mut state = State::default();
+    let mut state = on_board();
     watched(&mut state, 1, board(vec![invalid.clone(), literal]));
     let effect = state.update(Action::Pin(CardRef::of(&invalid), Some(Column::Stale)));
     assert!(matches!(
@@ -811,7 +818,7 @@ fn non_utf8_branch_copy_is_disabled_without_affecting_the_literal_label() {
 
 #[test]
 fn a_refused_pin_returns_the_card() {
-    let mut state = State::default();
+    let mut state = on_board();
     watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
     let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
     let Some(Effect::Pin { ticket, .. }) =
@@ -830,7 +837,7 @@ fn a_refused_pin_returns_the_card() {
 
 #[test]
 fn a_refused_pin_preserves_the_confirmed_pin_and_derived_state() {
-    let mut state = State::default();
+    let mut state = on_board();
     let mut pinned = item("feat/board", "cagents");
     pinned.column = Column::Stale;
     pinned.pinned = true;
@@ -868,7 +875,7 @@ fn a_refused_pin_preserves_the_confirmed_pin_and_derived_state() {
 
 #[test]
 fn pin_replies_respect_card_pane_and_publication_order() {
-    let mut state = State::default();
+    let mut state = on_board();
     let a = item("fix", "app");
     let b = item("fix", "docs");
     let card = CardRef::of(&a);
@@ -932,7 +939,7 @@ fn pin_replies_respect_card_pane_and_publication_order() {
 
 #[test]
 fn an_old_failure_cannot_settle_a_new_selection_of_the_same_column() {
-    let mut state = State::default();
+    let mut state = on_board();
     let item = item("fix", "app");
     let card = CardRef::of(&item);
     connected(&mut state, 1, board(vec![item]));
@@ -956,7 +963,7 @@ fn an_old_failure_cannot_settle_a_new_selection_of_the_same_column() {
 
 #[test]
 fn stale_work_actions_cannot_retarget_a_destination_or_reopened_pane() {
-    let mut state = State::default();
+    let mut state = on_board();
     let mut a = item("fix", "app");
     let b = item("fix", "docs");
     let old_path = PathBuf::from("/repos/old");
@@ -1009,7 +1016,7 @@ fn stale_work_actions_cannot_retarget_a_destination_or_reopened_pane() {
 
 #[test]
 fn a_card_menu_closes_when_its_card_leaves_the_board() {
-    let mut state = State::default();
+    let mut state = on_board();
     watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
     let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
     state.update(Action::Menu(card.clone(), true));
@@ -1142,7 +1149,7 @@ fn a_card_says_what_became_of_its_pull_requests_problems() {
     });
     let mut other = card.clone();
     other.project = PathBuf::from("/repos/atlas/.git");
-    let mut state = State::default();
+    let mut state = on_board();
     connected(&mut state, 1, board(vec![card.clone(), other.clone()]));
     let told = |state: &mut State, became: SendBack| {
         state.update(Action::Watched(
@@ -1276,7 +1283,7 @@ fn words(mut element: Element<'_, ()>, width: f32) -> (Vec<String>, Vec<String>)
 /// column its glyph already implies are not drawn.
 #[test]
 fn a_list_row_leads_with_its_pull_request_and_marks_what_needs_the_user() {
-    let mut state = State::default();
+    let mut state = on_board();
     let mut card = item("feat/android", "cagents");
     card.worktree = Some(crate::work::Worktree {
         path: "/repos/cagents/.worktrees/android".into(),
@@ -1394,11 +1401,11 @@ fn a_list_row_leads_with_its_pull_request_and_marks_what_needs_the_user() {
     assert_eq!(texts, ["fix/login", "Landed", "—"]);
 }
 
-fn terminal(id: u128) -> TerminalId {
+pub(super) fn terminal(id: u128) -> TerminalId {
     TerminalId::from_uuid(uuid::Uuid::from_u128(id))
 }
 
-fn session(
+pub(super) fn session(
     id: u128,
     provider: Option<crate::agent::Provider>,
     state: ActivityState,
@@ -1477,7 +1484,7 @@ fn a_card_says_which_command_its_agent_left_running() {
 /// its glyph and in its name, and its search finds it by either.
 #[test]
 fn a_detached_checkout_is_called_by_its_folder() {
-    let mut state = State::default();
+    let mut state = on_board();
     let path = PathBuf::from("/repos/atlas/.worktrees/pr-207-review");
     let mut card = item("unused", "atlas");
     card.key = ItemKey::Worktree(path.clone());
@@ -1539,7 +1546,7 @@ fn a_detached_checkout_is_called_by_its_folder() {
 /// agent says the work is, and names its branch or folder beneath it.
 #[test]
 fn a_card_leads_with_the_words_its_commits_or_its_agent_have_for_it() {
-    let mut state = State::default();
+    let mut state = on_board();
     let mut card = item("feat/search", "atlas");
     connected(&mut state, 1, board(vec![card.clone()]));
     let (texts, _) = card_words(&state, &card);
@@ -1598,7 +1605,7 @@ fn a_card_leads_with_the_words_its_commits_or_its_agent_have_for_it() {
 /// names its number, branch and project quietly beneath it, with its age.
 #[test]
 fn a_card_leads_with_its_pull_request_like_its_list_row() {
-    let mut state = State::default();
+    let mut state = on_board();
     let mut card = item("feat/search", "atlas");
     card.pull_request = Some(PullRequest {
         number: 212,
@@ -1637,7 +1644,7 @@ fn a_card_leads_with_its_pull_request_like_its_list_row() {
 #[test]
 fn a_cards_pull_request_state_lapses_with_its_projects_last_poll() {
     use crate::sidebar::WorktreePullRequestState;
-    let mut state = State::default();
+    let mut state = on_board();
     let mut card = item("feat/search", "atlas");
     card.pull_request = Some(PullRequest {
         number: 212,
@@ -1695,7 +1702,7 @@ fn cached_branch_lookup_is_not_extended_by_project_sync_but_same_credential_obse
     use crate::sidebar::WorktreePullRequestState;
     use crate::work::Read;
 
-    let mut state = State::default();
+    let mut state = on_board();
     let mut card = item("feat/other", "atlas");
     let first_read = 1_000;
     let later_sync = 10_000;
@@ -1791,7 +1798,7 @@ fn cached_branch_lookup_is_not_extended_by_project_sync_but_same_credential_obse
 #[test]
 fn a_cards_agents_are_one_counted_mark_that_focuses_the_most_urgent() {
     use crate::agent::Provider;
-    let mut state = State::default();
+    let mut state = on_board();
     let mut card = item("feat/search", "atlas");
     card.column = Column::Active;
     card.sessions = vec![
@@ -1866,7 +1873,7 @@ fn a_cards_agents_are_one_counted_mark_that_focuses_the_most_urgent() {
 #[test]
 fn untitled_agents_are_named_by_their_channel_and_numbered_among_namesakes() {
     use crate::agent::Provider;
-    let mut state = State::default();
+    let mut state = on_board();
     let mut card = item("feat/search", "atlas");
     card.column = Column::Active;
     card.sessions = vec![
@@ -1939,7 +1946,7 @@ fn untitled_agents_are_named_by_their_channel_and_numbered_among_namesakes() {
 
 #[test]
 fn untitled_agents_skip_names_used_as_session_titles() {
-    let mut state = State::default();
+    let mut state = on_board();
     let mut card = item("feat/search", "atlas");
     card.sessions = (1..=7)
         .map(|id| {
@@ -2091,7 +2098,7 @@ fn board_frame_workload() {
                 item
             })
             .collect();
-        let mut state = State::default();
+        let mut state = on_board();
         connected(&mut state, 1, board(items));
         // Within the first lane, and within the list.
         for (name, list, pointer) in [
@@ -2107,7 +2114,7 @@ fn board_frame_workload() {
             let mut stages = [Duration::ZERO; 2];
             for frame in 0..WARMUP + FRAMES {
                 let clock = Instant::now();
-                let health = crate::daemon_health::State::default();
+                let health = crate::daemon_health::on_board();
                 let mut ui = UserInterface::build(
                     state.view(false, &shortcuts, &health),
                     SCREEN,
@@ -2132,7 +2139,7 @@ fn board_frame_workload() {
             }
             let [build, draw] = stages.map(|stage| millis(stage) / FRAMES as f64);
 
-            let health = crate::daemon_health::State::default();
+            let health = crate::daemon_health::on_board();
             let view = state.view(false, &shortcuts, &health);
             let mut ui = UserInterface::build(view, SCREEN, cache, &mut renderer);
             let cursor = iced::mouse::Cursor::Available(pointer);
@@ -2231,12 +2238,12 @@ fn the_wheel_scrolls_the_lane_under_the_pointer_when_the_board_scrolls_sideways(
     let items = (0..30)
         .map(|index| item(&format!("feature/change-{index}"), "cagents"))
         .collect();
-    let mut state = State::default();
+    let mut state = on_board();
     connected(&mut state, 1, board(items));
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
     // Too narrow for every lane, so the board scrolls sideways.
-    let health = crate::daemon_health::State::default();
+    let health = crate::daemon_health::on_board();
     let mut ui = UserInterface::build(
         state.view(false, &shortcuts, &health),
         iced::Size::new(1000.0, 700.0),
@@ -2297,7 +2304,7 @@ fn an_age_reads_inside_a_sentence() {
 fn dismissing_a_popover_returns_to_what_opened_it() {
     let item = item("fix", "cagents");
     let card = CardRef::of(&item);
-    let mut state = State::default();
+    let mut state = on_board();
     connected(&mut state, 1, board(vec![item]));
     let dismissed = |state: &mut State, opener: widget::Id| {
         assert!(matches!(
@@ -2338,7 +2345,7 @@ fn failed_and_stale_work_board_defer_to_daemon_health_outage_and_offer_retry_oth
     // 1. Empty board failed with a daemon transport error defers to the bottom
     // daemon banner when daemon_health is unavailable, omitting raw socket
     // details and a duplicate Try again button.
-    let mut empty = State::default();
+    let mut empty = on_board();
     let generation = empty.watch_generation();
     empty.update(Action::Watched(
         generation,
@@ -2392,7 +2399,7 @@ fn failed_and_stale_work_board_defer_to_daemon_health_outage_and_offer_retry_oth
 
     // 2. Loaded board preserves all cards on disconnect and shows stale age;
     // defers to daemon banner on outage, offers Try again otherwise.
-    let mut loaded = State::default();
+    let mut loaded = on_board();
     connected(&mut loaded, 1, board(vec![item("fix", "cagents")]));
     assert!(loaded.last_read_ms.is_some());
     let loaded_gen = loaded.watch_generation();
@@ -2433,7 +2440,7 @@ fn failed_and_stale_work_board_defer_to_daemon_health_outage_and_offer_retry_oth
 
     // Detaching (e.g. hidden/unfocused/asleep) clears watch_live so a failed
     // reconnect preserves the older last_read_ms instead of resetting it to now.
-    let mut detached = State::default();
+    let mut detached = on_board();
     connected(&mut detached, 1, board(vec![item("fix", "cagents")]));
     let three_hours_ago = crate::live_read::now_ms().saturating_sub(3 * 60 * 60 * 1_000);
     detached.last_read_ms = Some(three_hours_ago);

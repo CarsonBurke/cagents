@@ -1037,8 +1037,8 @@ fn utility_controls<'a>(
     );
     let work = crate::ui_controls::icon_button(
         Icon::Board,
-        crate::interaction::RichTip::new("Work board")
-            .note("Every worktree and branch in progress"),
+        crate::interaction::RichTip::new("Work")
+            .note("What needs you, and everything in progress"),
     )
     .on_press_maybe(gated(SidebarAction::OpenWork, modal_open))
     .id(stable_id("work"))
