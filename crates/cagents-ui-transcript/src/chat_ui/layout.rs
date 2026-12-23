@@ -331,7 +331,7 @@ mod tests {
             // The middle of the composer is the middle of the pane.
             (100.0, 30.0, 250.0),
             // Too tall for that, it keeps its footer in the pane.
-            (540.0, 30.0, 600.0 - 20.0 - space::S - 540.0),
+            (555.0, 10.0, 600.0 - 20.0 - space::S - 555.0),
         ] {
             let mut element = centred_pane::<Message>(
                 widget::column::with_children(vec![block(over), block(composer)])
