@@ -30814,7 +30814,7 @@ fn capacity_refusal_labels(app: &mut Cagents, card: CardId) -> Vec<String> {
     labels
 }
 
-pub(super) fn recovery_labels(mut element: Element<'_, Message>) -> Vec<String> {
+fn recovery_labels(mut element: Element<'_, Message>) -> Vec<String> {
     use iced::advanced::{Layout, layout, widget::Tree};
     let renderer = crate::app::tests::headless_renderer();
     let mut tree = Tree::new(element.as_widget());

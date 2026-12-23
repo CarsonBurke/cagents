@@ -1,5 +1,8 @@
 use super::{
-    super::tests::{chat_runtime, limited_automatic_chat, recovery_labels, report_codex_quota},
+    super::{
+        test_support::{a11y_nodes, laid_out},
+        tests::{chat_runtime, limited_automatic_chat, report_codex_quota},
+    },
     *,
 };
 use account::routing::Hold;
@@ -9,13 +12,29 @@ fn keep_account(app: &mut Cagents, target: Target) {
     Hold::Pinned.record(recipe);
 }
 
-/// What the control and its open list say.
+/// The names of the buttons in `element`.
+fn buttons(mut element: Element<'_, Message>) -> Vec<String> {
+    let renderer = crate::app::tests::headless_renderer();
+    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(600.0, 800.0));
+    let accessible = element.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    a11y_nodes(&accessible)
+        .map(iced_accessibility::A11yNode::node)
+        .filter(|node| node.role() == iced_accessibility::accesskit::Role::Button)
+        .map(|node| node.label().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// The buttons of the control and its open list.
 fn labels(app: &Cagents, target: Target) -> Vec<String> {
     let Some(offer) = app.accounts_to_continue_on(chat_runtime(app, target.card)) else {
         return Vec::new();
     };
-    let mut labels = recovery_labels(offer.button(target));
-    labels.extend(offer.list(target).into_iter().flat_map(recovery_labels));
+    let mut labels = buttons(offer.button(target));
+    labels.extend(offer.list(target).into_iter().flat_map(buttons));
     labels
 }
 
