@@ -3417,7 +3417,7 @@ fn commit_description_style(
 /// Whether the working tree offers a commit: it has changes, or a commit
 /// draft is under way, which stays on screen rather than vanishing with the
 /// last change it was written for.
-fn offers_commit(state: &SidebarState, source: &SourceControlModel) -> bool {
+pub fn offers_commit(state: &SidebarState, source: &SourceControlModel) -> bool {
     let draft = state.commit_draft_for(&source.key);
     source.has_uncommitted_changes()
         || source.concludes_operation()

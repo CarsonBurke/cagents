@@ -14656,6 +14656,14 @@ fn sidebar_checkouts_wait_for_their_experiment() {
     let mut app = context_inspector_test_app(false);
     let path = writable_settings(&mut app, directory.path());
     let project = ProjectId::new();
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "Fixture".into(),
+        "/fixture".into(),
+        Vec::new(),
+        Vec::new(),
+    ));
     let offers_toggle = |app: &Cagents| {
         app.palette_entries().iter().any(|(_, _, message)| {
             matches!(
@@ -15517,6 +15525,17 @@ fn attention_lists(app: &Cagents, row: sidebar::SelectionRow) -> bool {
     sidebar::visible_selection_rows(&app.sidebar_model, &app.sidebar_state, false).contains(&row)
 }
 
+/// The unread updates of `cards` say nothing of how their runs ended, so they
+/// need the user. The Attention list has no row for a finished chat that is
+/// only unread.
+fn end_without_outcome(app: &mut Cagents, cards: &[CardId]) {
+    let concerns = cards
+        .iter()
+        .map(|card| (*card, sidebar::UpdateConcern::Unconfirmed))
+        .collect();
+    app.sidebar_state.set_update_concerns(concerns);
+}
+
 /// Moves `card` out of `channel` onto a new worktree of the channel's
 /// project, as an unchanneled pane scoped to it, which the Attention list
 /// names on a pane row of its own. A channel's own panes never get one.
@@ -15583,6 +15602,7 @@ fn attention_forgets_kept_rows_once_their_surface_is_gone() {
     let (mut app, card, channel) = attention_channel_test_app();
     let channel_row = sidebar::SelectionRow::Channel(channel);
     app.sidebar_state.observe_card_update(card);
+    end_without_outcome(&mut app, &[card]);
     app.refresh_sidebar_channels();
     assert!(attention_lists(&app, channel_row));
     drop(app.update(Message::Sidebar(SidebarAction::MarkChannelRead(channel))));
@@ -15617,6 +15637,7 @@ fn attention_forgets_kept_rows_once_their_surface_is_gone() {
     let (project, worktree) = add_attention_worktree(&mut app, card, channel);
     app.sidebar_state
         .observe_agent_update(card, project, worktree);
+    end_without_outcome(&mut app, &[card]);
     app.refresh_sidebar_channels();
     assert!(attention_lists(&app, card_row));
     app.read_card_update(card);
@@ -15658,6 +15679,7 @@ fn attention_does_not_keep_the_row_of_a_closed_unread_pane() {
     let (project, worktree) = add_attention_worktree(&mut app, card, channel);
     app.sidebar_state
         .observe_agent_update(card, project, worktree);
+    end_without_outcome(&mut app, &[card]);
     app.refresh_sidebar_channels();
     assert!(attention_lists(&app, card_row));
     app.workspace.request_close(card).unwrap();
@@ -15681,6 +15703,9 @@ fn attention_lists_unchanneled_panes_without_checkout_rows() {
         .card_state(card)
         .map(|state| app.card_display_title(state).to_owned())
         .unwrap();
+    let news =
+        sidebar::AttentionSummary::card(None, true, Some(sidebar::UpdateConcern::Unconfirmed))
+            .description();
     offer_sidebar_checkouts(&mut app);
     for display in [
         settings::SidebarWorktrees::Grouped,
@@ -15689,6 +15714,7 @@ fn attention_lists_unchanneled_panes_without_checkout_rows() {
         app.sidebar_state.set_sidebar_worktrees(display);
         app.sidebar_state
             .observe_agent_update(card, project, worktree);
+        end_without_outcome(&mut app, &[card]);
         app.refresh_sidebar_channels();
         let rows = sidebar::visible_selection_rows(&app.sidebar_model, &app.sidebar_state, false);
         assert_eq!(
@@ -15703,8 +15729,7 @@ fn attention_lists_unchanneled_panes_without_checkout_rows() {
         assert!(
             names
                 .iter()
-                .any(|name| name
-                    == &format!("Open pane {title} in feature, 1 unread conversation")),
+                .any(|name| name == &format!("Open pane {title} in feature, {news}")),
             "{display:?}: {names:?}"
         );
         assert!(
@@ -15727,6 +15752,7 @@ fn opening_a_pane_row_focuses_and_reads_the_pane() {
     let (project, worktree) = add_attention_worktree(&mut app, card, channel);
     app.sidebar_state
         .observe_agent_update(card, project, worktree);
+    end_without_outcome(&mut app, &[card]);
     app.refresh_sidebar_channels();
     assert!(attention_lists(&app, card_row));
     drop(app.update(Message::Sidebar(SidebarAction::NavigateRow {
@@ -15770,6 +15796,7 @@ fn opening_a_pane_row_reads_every_card_of_its_conversation() {
         app.sidebar_state
             .observe_agent_update(id, project, worktree);
     }
+    end_without_outcome(&mut app, &[card, alias_id]);
     drop(app.update(Message::Sidebar(
         SidebarAction::SearchChanged(String::new()),
     )));
@@ -15801,6 +15828,7 @@ fn revealing_a_pane_under_attention_targets_its_row() {
     let (project, worktree) = add_attention_worktree(&mut app, card, channel);
     app.sidebar_state
         .observe_agent_update(card, project, worktree);
+    end_without_outcome(&mut app, &[card]);
     app.refresh_sidebar_channels();
     app.sidebar_state
         .apply(&SidebarAction::ToggleProject(project));
@@ -15983,6 +16011,7 @@ fn renaming_a_pane_retitles_its_attention_row() {
     let (project, worktree) = add_attention_worktree(&mut app, card, channel);
     app.sidebar_state
         .observe_agent_update(card, project, worktree);
+    end_without_outcome(&mut app, &[card]);
     app.refresh_sidebar_channels();
     let _ = app.update_chrome(chrome_ui::Action::Rename(card));
     let _ = app.update_chrome(chrome_ui::Action::RenameChanged("Release review".into()));
@@ -16131,6 +16160,7 @@ fn attention_keeps_channels_the_user_dealt_with_until_hidden() {
     let (mut app, card, channel) = attention_channel_test_app();
     let hide = || Message::Sidebar(SidebarAction::HideReadAttention);
     app.observe_agent_update_for_card(card);
+    end_without_outcome(&mut app, &[card]);
     app.refresh_sidebar_channels();
     assert!(attention_lists_channel(&app, channel));
     drop(app.update(Message::Sidebar(SidebarAction::MarkChannelRead(channel))));
@@ -16168,6 +16198,7 @@ fn attention_keeps_channels_the_user_dealt_with_until_hidden() {
         "answering a waiting agent keeps its channel"
     );
     drop(app.update(hide()));
+    app.sidebar_state.unfold_in_progress();
     assert_eq!(
         sidebar::visible_selection_rows(&app.sidebar_model, &app.sidebar_state, false),
         vec![sidebar::SelectionRow::Channel(channel)],

@@ -75,6 +75,7 @@ mod native_actor;
 mod native_actor_collection;
 mod native_actor_retirement;
 mod pane_chat_starts;
+pub(in crate::host) mod usage;
 pub(super) use native_actor::NativeActorEvent;
 pub(in crate::host) use native_actor_collection::collectable as collectable_native_actors;
 pub(super) use native_actor_retirement::{

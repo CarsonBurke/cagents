@@ -2602,12 +2602,22 @@ impl Application for Cagents {
             task
         };
         self.cancel_stale_terminal_transfers();
+        // An agent can come to wait, or be answered, without owing the
+        // projection that names the window.
+        let task = match self.sync_waiting_in_title() {
+            Some(title) => Task::batch([task, title]),
+            None => task,
+        };
         // After every handler has placed its panes, as for the slots.
         let task = match (self.dispatching == 0)
             .then(|| self.catch_up_panes_shown_again())
             .flatten()
         {
             Some(catch_up) => Task::batch([task, catch_up]),
+            None => task,
+        };
+        let task = match self.commit_box_due() {
+            Some(focus) => Task::batch([task, focus]),
             None => task,
         };
         self.sync_refresh_reconciliation_deadline();

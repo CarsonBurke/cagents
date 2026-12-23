@@ -171,6 +171,7 @@ last column.
 | Show or hide the inspector | `Alt+I` | `Cmd+Option+I` |
 | Show or hide every pane's inspector (also the inspectors button at the top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
+| Next decision: open the next chat or terminal waiting for you | `Alt+Shift+A` | `Cmd+Option+Shift+A` |
 | Open worktrees | `Ctrl+Shift+E` | `Cmd+Shift+E` |
 | Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` | `Cmd+Shift+K` |
 | Open settings | `Ctrl+Comma` | `Cmd+Comma` |
@@ -234,8 +235,13 @@ determine which models and permission modes are available.
 
 ### Command palette
 
-- Use the command palette to search actions, saved commands, panes, channels
-  and workspaces. Start the search with `>` for actions only, `/` for saved
+- Use the command palette to search actions, pages of Settings, saved commands,
+  panes, channels and workspaces. What matches best comes first, and of results
+  that match alike, a command comes before a page of Settings, an open pane and
+  a channel or workspace, in that order: `commit` goes to the commit message,
+  not to a channel with the word in its title. Common other words for a command
+  find it too, such as `theme` or `new chat`, and a command that would do
+  nothing now is left out. Start the search with `>` for actions only, `/` for saved
   commands, `@` for panes, or `#` for workspaces. **Up** and **Down**, or
   **Tab** and **Shift+Tab**, move the highlight while you keep typing;
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
@@ -1366,7 +1372,7 @@ open.
 
 A saved command is instructions you start an agent on again and again, such as
 "review this pull request" or "triage this issue". Press **Ctrl+P**, or the
-**Commands** button beside **Worktrees** at the top right, to open the palette
+**Saved commands** button beside **Worktrees** at the top right, to open the palette
 on them. Choose one and press **Enter**: it runs in the current project, on the
 pull request of the current worktree when it needs one. A command that needs
 something the palette cannot tell from where you are, such as an issue number
@@ -1386,6 +1392,37 @@ accounts lets the daemon pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead.
 Commands an agent asks to save wait under **Waiting for approval** until you
 approve or decline them.
+
+## What agents used
+
+`cagents usage` shows what agents used in the last seven days, by project.
+Every chat on this computer counts, open or closed, with its helpers, whether
+it ran in a chat, in a terminal or outside cagents.
+
+- `--by model` breaks the total down by model instead of project.
+- `--days N` counts N days, today among them.
+- `--account ACCOUNT` counts one account, and `--cagents-only` counts only
+  cagents chats, not terminal sessions or what ran outside cagents.
+- `--json` gives scripts the same figures, with the use of every day and each
+  account.
+
+**Share** adds up different agents and models by weighing each response's
+tokens by their API prices. **Reported cost** is what an agent said its work
+cost. **At API prices** is an estimate for the rest; a subscription isn't
+charged it. See [Cost estimates](codex-cost-estimates.md).
+
+An account's weekly limit is put down to projects or models only when the work
+on this computer explains how it filled up. Otherwise the report says it can't
+tell.
+
+The notes under the tables name what is missing: cagents chats whose agent
+keeps no figures or that were deleted before they were counted, and models
+without a known price. Antigravity and Muse sessions in a terminal leave
+nothing to count, and aren't named. The first time, older records are read slowly in the background,
+newest first, and the report says how far back it has got.
+
+Deleting a chat or a project keeps what it used in the totals, without its
+title or any of its text.
 
 ## Settings
 
@@ -2294,9 +2331,13 @@ preserving the original line wrapping and column coordinates.
   choose **Mark as done** in the row's menu.
 - **Next decision**, above the list, opens the next agent waiting for you, in a
   chat or a terminal; the red button beside it opens the next chat that failed.
-  Both are in the command palette too. While the pointer is over the list they
+  Both are in the command palette too, and `Alt+Shift+A` is **Next decision**
+  from anywhere. Each goes down the sidebar from the pane you are in, folded
+  projects included, and around again. While the pointer is over the list they
   hold still, so no row moves as you press it, and the bell counts what arrived
   meanwhile.
+- The window's title starts with how many agents wait for you, as in **(2) Fix
+  login**, so a task switcher or window list shows it too.
 - **Show projects needing attention** also lists agents at work, folded under
   **Working** at the end of the list until you open it.
 - Attention is tracked per pane: activating a pane reads only that pane, not

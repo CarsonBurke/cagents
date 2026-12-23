@@ -6734,6 +6734,57 @@ fn an_agent_is_recorded_on_the_account_its_conversation_moved_to() {
     }
 }
 
+/// What the usage counts are named and dated by reads two layouts of saved
+/// chats by their column and field names.
+#[test]
+fn conversations_ran_names_open_panes_and_dates_agents() {
+    use crate::host::model::usage::Ran;
+    use crate::workspace_model::views::Scope;
+    let (mut registry, _directory, mut request) = fixture();
+    request.name = Some("reviewer".into());
+    let accepted = registry.submit_agent(&Origin::User, &request, 7).unwrap();
+    let agent = source();
+    registry
+        .bind_agent(accepted.agent.id, None, agent.clone())
+        .unwrap();
+    registry
+        .db
+        .execute("UPDATE agents SET closed = 1", [])
+        .unwrap();
+    let (HostedSession::Chat(agent), HostedSession::Chat(open)) = (agent, source()) else {
+        unreachable!()
+    };
+    let mut fresh = open.clone();
+    fresh.launch.session_id = None;
+    let mut named = chat_pane(crate::model::CardId::new(), &open);
+    named.user_title = Some("Checkout".into());
+    named.agent_title = Some("Payments".into());
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: Scope::Channel(accepted.agent.channel().unwrap()),
+            panes: vec![named, chat_pane(crate::model::CardId::new(), &fresh)],
+            closed: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        registry.conversations_ran().unwrap(),
+        [
+            Ran {
+                provider: Provider::Claude,
+                session: open.launch.session_id.unwrap(),
+                title: Some("Checkout".into()),
+                created_ms: None,
+            },
+            Ran {
+                provider: Provider::Claude,
+                session: agent.launch.session_id.unwrap(),
+                title: Some("reviewer".into()),
+                created_ms: Some(7),
+            },
+        ]
+    );
+}
+
 /// `request` as one that goes on with `conversation` from the provider's
 /// history, under `key`.
 fn going_on(request: &Submit, conversation: &str, key: &str) -> Submit {

@@ -33,6 +33,9 @@ pub(super) struct State {
     /// The main window's latest input, whichever widget or overlay took it;
     /// hover activation reads it. See [`crate::input_trace`].
     pub(super) input_trace: crate::input_trace::InputTrace,
+    /// The pane whose commit box takes the keyboard once its changes are
+    /// read, and since when; see [`Cagents::commit_box_due`].
+    pub(super) commit_box: Option<(CardId, Instant)>,
 }
 
 /// A file's comparison and the pane whose inspector it was opened from. It
