@@ -7251,6 +7251,36 @@ fn fixture_accounts() -> ChatAccounts<'static> {
     }
 }
 
+/// A draft says why it won't start on the reader's default only while Send
+/// may choose its account: one that names a skill or a command starts on the
+/// account it shows, and a started chat has its account already.
+#[test]
+fn a_draft_says_why_it_leaves_the_default_while_send_may_choose() {
+    let (mut runtime, _handle) = furnished_runtime();
+    let accounts = ChatAccounts {
+        rerouted: Some("This account is out."),
+        ..fixture_accounts()
+    };
+    assert_eq!(runtime.rerouted(&accounts), None);
+
+    runtime.connection = Connection::Draft;
+    Arc::make_mut(&mut runtime.snapshot).skills = vec![chat::Skill {
+        name: "review".into(),
+        description: String::new(),
+        invocation: "/review".into(),
+    }];
+    for (draft, said) in [
+        ("", accounts.rerouted),
+        ("Fix the layout", accounts.rerouted),
+        ("/review the layout", None),
+        ("/resume layout", None),
+    ] {
+        runtime.replace_draft(text_editor::Content::with_text(draft));
+        assert_eq!(runtime.rerouted(&accounts), said, "{draft:?}");
+    }
+    assert_eq!(runtime.rerouted(&fixture_accounts()), None);
+}
+
 #[test]
 fn composer_offers_one_submit_for_a_draft_and_stop_only_without_one() {
     let send = Trailing::Submit {
