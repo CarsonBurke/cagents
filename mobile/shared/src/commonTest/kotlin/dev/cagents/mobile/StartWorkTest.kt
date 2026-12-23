@@ -557,6 +557,7 @@ class StartWorkTest {
         assertEquals(first["params"], again["params"])
         // Not again and again: this may be about something else.
         connection.error(again, "not_found", "The channel is no longer there")
+        connection.ok(connection.expect("file.discard"))
         val failed = start.await().exceptionOrNull() as StartFailed
         assertEquals(StartStep.Agent, failed.step)
         assertFalse(failed.uncertain)

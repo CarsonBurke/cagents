@@ -5860,6 +5860,147 @@ fn interactive_chat_streaming_reads_and_commands_do_not_block_on_host_mutex() {
     let _ = handle.close();
 }
 
+/// A Stop for a turn that ended meanwhile leaves the next one running. Any
+/// other Stop reaches the provider: one for the turn that runs, one that says
+/// nothing of what was on screen, and one for a provider whose turns can't be
+/// told apart.
+#[test]
+fn a_stop_for_a_turn_that_ended_leaves_the_next_one_running() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Turns(Arc<AtomicUsize>);
+    impl Turns {
+        fn start() -> [Event; 3] {
+            [
+                Event::Status {
+                    busy: true,
+                    detail: "Working".into(),
+                },
+                Event::TurnStarted,
+                Event::TurnStartConfirmed,
+            ]
+        }
+        fn end() -> [Event; 2] {
+            [
+                Event::TurnSettled,
+                Event::Status {
+                    busy: false,
+                    detail: "Ready".into(),
+                },
+            ]
+        }
+    }
+    impl Adapter for Turns {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            assert_eq!(command, Command::Interrupt);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Step {
+                events: Self::end().into(),
+                ..Step::default()
+            })
+        }
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            let mut events = Vec::new();
+            if frame == json!("next") {
+                events.extend(Self::end());
+            }
+            events.extend(Self::start());
+            Ok(Step {
+                events,
+                ..Step::default()
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Seen {
+        First,
+        Second,
+        Unsaid,
+    }
+    const CLIENT: ClientId = 1;
+    for (provider, seen, stopped) in [
+        (Provider::Claude, Seen::First, 0),
+        (Provider::Claude, Seen::Second, 1),
+        (Provider::Claude, Seen::Unsaid, 1),
+        (Provider::Omp, Seen::First, 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let host = completion_wake_host();
+        let chat = TerminalId::new();
+        let recipe = LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: vec![
+                "-c".into(),
+                "echo '\"first\"'; while [ ! -e next ]; do sleep 0.02; done; \
+                 echo '\"next\"'; exec cat"
+                    .into(),
+            ],
+            working_directory: dir.path().into(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        };
+        let spec = ProcessSpec::from(&recipe);
+        let mut initial = Step::default();
+        let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
+        let interrupts = Arc::new(AtomicUsize::new(0));
+        let handle = Handle::start(
+            spec,
+            Box::new(Turns(interrupts.clone())),
+            initial,
+            store,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        let launch = chat::Launch {
+            provider,
+            recipe,
+            session_id: None,
+            draft_model: None,
+        };
+        completion_wake_record(&host, chat, uuid::Uuid::new_v4(), handle.clone(), launch);
+        host.lock().unwrap().chats[&chat]
+            .stream()
+            .subscribers
+            .insert(CLIENT, true);
+        let turn = |turn| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while handle.turn_generation() != turn {
+                assert!(Instant::now() < deadline, "turn {turn} did not start");
+                thread::sleep(Duration::from_millis(5));
+            }
+            handle.snapshot(None).unwrap().generation
+        };
+        let first = turn(1);
+        std::fs::write(dir.path().join("next"), "").unwrap();
+        let second = turn(2);
+
+        let late = match seen {
+            Seen::First => stop_seen(&host, CLIENT, chat, first),
+            Seen::Second => stop_seen(&host, CLIENT, chat, second),
+            Seen::Unsaid => process(
+                &host,
+                CLIENT,
+                ClientRequest::ChatCommand {
+                    chat_id: chat,
+                    command: Command::Interrupt,
+                },
+            )
+            .map(|_| false),
+        }
+        .unwrap();
+        let case = format!("{provider:?}, {seen:?}");
+        assert_eq!(late, stopped == 0, "{case}");
+        assert_eq!(interrupts.load(Ordering::SeqCst), stopped, "{case}");
+        assert_eq!(handle.turn_generation(), 2, "{case}");
+        handle.close().unwrap();
+    }
+}
+
 #[test]
 fn chat_metadata_and_working_directory_queries_do_not_block_on_host_mutex() {
     let dir = tempfile::tempdir().unwrap();

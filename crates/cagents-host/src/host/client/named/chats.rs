@@ -169,6 +169,25 @@ pub(super) fn find(
     reply::<ChatFind>(frame, proof, ChatFindReply(found), Vec::new())
 }
 
+pub(super) fn stop(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatStop { chat, seen } = payload::<ChatStop>(frame)?;
+    // Admitted as the plain command is: it only says what it was for.
+    let request = ClientRequest::ChatCommand {
+        chat_id: chat,
+        command: crate::chat::Command::Interrupt,
+    };
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    admit_shared_request(host, client_id, &request)?;
+    let late = crate::host::chat::stop_seen(host, client_id, chat, seen)?;
+    reply::<ChatStop>(frame, proof, ChatStopReply { late }, Vec::new())
+}
+
 pub(super) fn open_history(
     host: &SharedHost,
     client_id: ClientId,
