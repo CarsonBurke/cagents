@@ -560,18 +560,20 @@ pub(in crate::host) fn cancel_agent_run_under_control(
         .unwrap_or_else(|p| p.into_inner())
         .agent_run_is_queued(expected.id)?;
     if waits {
-        // No provider has it: it waits to start, or to go on.
-        if let Some(HostedSession::Chat(source)) = &agent.session {
-            super::continuation::interrupted(host, source.id);
-        }
-        if finish_failure_registry(
+        // No provider has it: it waits to start, or to go on. It ends before
+        // the courier hears of it, which would end it as what stopped it did.
+        if !finish_failure_registry(
             &registry,
             expected.id,
             State::Cancelled,
             "Cancelled while it waited".into(),
         ) {
-            announce(host, &registry);
+            return Err("The requested active run changed before cancellation".into());
         }
+        if let Some(HostedSession::Chat(source)) = &agent.session {
+            super::continuation::interrupted(host, source.id);
+        }
+        announce(host, &registry);
         return Ok(());
     }
     let Some(HostedSession::Chat(source)) = agent.session else {
