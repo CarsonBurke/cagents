@@ -387,7 +387,7 @@ fn serving_actor_reaps_adopted_orphans_as_they_exit_and_idles_without_a_file_wat
         history.join(format!("{session_id}.jsonl")),
         format!(
             "{}\n",
-            serde_json::json!({"type":"custom-title","sessionId":session_id,"customTitle":"Saved"})
+            serde_json::json!({"type":"custom-title","sessionId":session_id,"cwd":cwd.canonicalize().unwrap(),"customTitle":"Saved"})
         ),
     )
     .unwrap();
