@@ -1755,8 +1755,8 @@ impl State {
     /// took the key. The arrows, Home and End walk the list, selecting with
     /// Shift; Enter opens the row, `c` the chat of its agent that stopped,
     /// Space selects it, Ctrl+A selects every row listed and Escape clears the
-    /// selection. On a candidate's page,
-    /// Escape goes back and `c` writes feedback.
+    /// selection. On a candidate's page, Escape goes back and `c` writes
+    /// feedback.
     pub fn key(&self, event: &iced::keyboard::Event) -> Option<Action> {
         use iced::keyboard::{Event, Key, key::Named};
         let Event::KeyPressed { key, modifiers, .. } = event else {
