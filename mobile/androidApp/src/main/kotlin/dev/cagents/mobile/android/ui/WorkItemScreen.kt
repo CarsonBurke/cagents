@@ -571,13 +571,13 @@ private fun LazyListScope.problems(item: WorkItem, page: PullRequestPage?, onOpe
     if (open && (page?.review ?: item.pullRequest?.review) == ReviewState.ChangesRequested) {
         item(key = "review", contentType = "problem") { ProblemRow("A reviewer asked for changes", onOpen = page?.url?.let { { onOpen(it) } }) }
     }
-    val sentBack = item.sentBackText()
-    if (open && sentBack != null) {
-        item(key = "sent back", contentType = "sent back") {
+    val step = item.stepText()
+    if (step != null && (open || item.pullRequest == null)) {
+        item(key = "step", contentType = "step") {
             Text(
-                sentBack,
+                step,
                 style = MaterialTheme.typography.bodyMedium,
-                color = if (item.sentBack?.needsYou == true) LocalStatusColors.current.attention else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (item.stepNeedsYou) LocalStatusColors.current.attention else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.clearOfSides().padding(horizontal = 16.dp, vertical = 8.dp),
             )
         }

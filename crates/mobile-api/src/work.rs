@@ -77,6 +77,36 @@ pub struct WorkItem {
     /// reviews that ask for changes, once the computer has dealt with them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_back: Option<SentBack>,
+    /// What comes next for it, for the person; absent when nothing is under
+    /// way and nothing waits, as for a draft no agent is on. A computer that
+    /// predates it says it of no item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<NextStep>,
+}
+
+/// What comes next for a piece of work, as every view of the computer says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextStep {
+    pub group: NextStepGroup,
+    /// Why it stands there, in the desktop's words; absent when the item says
+    /// so itself: by its pull request's review, checks and conflicts, or by its
+    /// `sessions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// What a next step takes, in the order a list shows them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextStepGroup {
+    /// Nothing more happens until the person does something.
+    NeedsYou,
+    /// Merging is all that is left.
+    ReadyToMerge,
+    /// It goes on without the person.
+    UnderWay,
+    #[serde(other)]
+    Unknown,
 }
 
 /// Whether a pull request's problems went back to its agent, or why they wait

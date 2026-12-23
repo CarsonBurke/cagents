@@ -1,7 +1,8 @@
 use std::{collections::VecDeque, path::Path};
 
 use cagents::{
-    agent::ActivityState,
+    agent::Provider,
+    agent_execution::Lineage,
     github,
     model::TerminalId,
     process::CancellationToken,
@@ -282,17 +283,20 @@ fn the_list_is_the_candidates_last_touched_first() {
         error: Some("no network".into()),
     };
 
-    let sent = |project: &str, number, state| SentBack {
+    let sent = |project: &str, number, state| work::holders::SentBack {
         project: computer.root().join(project),
         number,
         state,
     };
-    let sent_back = [
-        sent("another", 7, SendBack::Sent),
-        sent(".git", 8, SendBack::Refused),
-        sent(".git", 7, SendBack::AgentClosed),
-    ];
-    let work = list(&board, &sent_back);
+    let holders = Holders {
+        sent_back: vec![
+            sent("another", 7, SendBack::Sent),
+            sent(".git", 8, SendBack::Refused),
+            sent(".git", 7, SendBack::AgentClosed),
+        ],
+        ..Holders::default()
+    };
+    let work = list(&board, Some(&holders), 0);
 
     let project = translate::path_text(&computer.root().join(".git"));
     assert_eq!(
@@ -334,6 +338,10 @@ fn the_list_is_the_candidates_last_touched_first() {
                     text: "Needs you: its agent is closed".into(),
                     needs_you: true,
                 }),
+                next_step: Some(api::NextStep {
+                    group: api::NextStepGroup::NeedsYou,
+                    reason: Some("Its agent is closed".into()),
+                }),
             },
             api::WorkItem {
                 id: item_id(&branch),
@@ -349,6 +357,7 @@ fn the_list_is_the_candidates_last_touched_first() {
                 stale: true,
                 sessions: vec![session.to_string()],
                 sent_back: None,
+                next_step: None,
             },
         ]
     );
@@ -358,7 +367,7 @@ fn the_list_is_the_candidates_last_touched_first() {
     board.projects[0].forge = Forge::Unavailable {
         reason: "error connecting to api.github.com".into(),
     };
-    let problem = list(&board, &[]).projects.remove(0).problem.unwrap();
+    let problem = list(&board, None, 0).projects.remove(0).problem.unwrap();
     assert!(problem.ends_with(" can't reach GitHub."), "{problem}");
     assert!(!problem.contains("api.github.com"), "{problem}");
 
@@ -371,9 +380,91 @@ fn the_list_is_the_candidates_last_touched_first() {
     };
     let mut board = computer.board(vec![elsewhere]);
     board.projects[0].forge = Forge::Pending;
-    let work = list(&board, &[]);
+    let work = list(&board, None, 0);
     assert_eq!(work.items[0].branch, None);
+    assert_eq!(work.items[0].next_step, None, "nobody said whose it is");
     assert!(work.projects[0].reading, "GitHub hasn't answered yet");
+}
+
+/// The rule itself is tested where it is shared; what a phone is told of it
+/// here.
+#[test]
+fn what_comes_next_gives_a_reason_only_where_the_item_does_not() {
+    let computer = Computer::new();
+    let agent = |state| Session {
+        id: TerminalId::new(),
+        provider: Some(Provider::Claude),
+        title: None,
+        state,
+        background: None,
+    };
+    let now = 1_800_000_000_000;
+    let with = |change: &dyn Fn(&mut Item, &mut work::PullRequest)| {
+        let mut item = computer.item();
+        let mut pull_request = work::PullRequest {
+            mergeable: Some(true),
+            review: None,
+            read: Some(work::Read::new("someone", now)),
+            ..pull_request()
+        };
+        change(&mut item, &mut pull_request);
+        item.pull_request = Some(pull_request);
+        next(&item, &Holders::default(), now).map(|step| (step.group, step.reason))
+    };
+    use api::NextStepGroup::{NeedsYou, ReadyToMerge, UnderWay};
+
+    assert_eq!(with(&|_, _| ()), Some((ReadyToMerge, None)));
+    assert_eq!(
+        with(&|_, it| it.mergeable = Some(false)),
+        Some((NeedsYou, None))
+    );
+    assert_eq!(
+        with(&|_, it| it.review = Some(Review::Required)),
+        Some((UnderWay, Some("Waits for a review".into())))
+    );
+    assert_eq!(
+        with(&|item, _| item.sessions = vec![agent(ActivityState::Approval)]),
+        Some((NeedsYou, None)),
+        "its session's state says so"
+    );
+    assert_eq!(
+        with(&|_, it| it.contains_local_head = false),
+        Some((NeedsYou, Some("Has commits that aren't pushed".into())))
+    );
+    assert_eq!(with(&|_, it| it.draft = true), None);
+
+    // An agent at work on it from another checkout is on no row of it.
+    let session = TerminalId::new();
+    let holder = work::holders::Contributor {
+        session,
+        lineage: Lineage(session),
+        provider: Some(Provider::Claude),
+        title: None,
+        state: work::holders::Standing::Waiting,
+        account: None,
+        limit: None,
+        cache: None,
+        relation: work::Relation::Pushed,
+        first_at_unix_ms: 0,
+        last_at_unix_ms: 0,
+        by_subagent: false,
+        moved_on: false,
+    };
+    let item = computer.item();
+    let holders = Holders {
+        cards: vec![work::holders::Held {
+            project: item.project.clone(),
+            key: item.key.clone(),
+            holder,
+        }],
+        ..Holders::default()
+    };
+    let step = next(&item, &holders, now).unwrap();
+    assert_eq!(step.group, NeedsYou);
+    assert_eq!(
+        step.reason.as_deref(),
+        Some("Its agent waits for your answer")
+    );
 }
 
 #[test]

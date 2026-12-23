@@ -24,6 +24,8 @@ import dev.cagents.mobile.protocol.LimitWait
 import dev.cagents.mobile.protocol.LimitWaitChange
 import dev.cagents.mobile.protocol.LimitWaitState
 import dev.cagents.mobile.protocol.ModelChoice
+import dev.cagents.mobile.protocol.NextStep
+import dev.cagents.mobile.protocol.NextStepGroup
 import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.PullRequestOffer
@@ -681,6 +683,8 @@ class RecordedMessagesTest {
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome publish withheld")).welcome.withholds(Feature.Publish))
         val sentBack = event<Event.WorkUpdated>("event work sent back").work.items.single().sentBack
         assertEquals(SentBack("Needs you: its agent is closed", needsYou = true), sentBack)
+        val step = event<Event.WorkUpdated>("event work next step").work.items.single().nextStep
+        assertEquals(NextStep(NextStepGroup.UnderWay, "Waits for a review"), step)
 
         val next = assertNotNull(assertIs<ServerLine.Ok>(server("ok work next")).next)
         val commit = assertNotNull(next.commit)

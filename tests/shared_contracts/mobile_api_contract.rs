@@ -2392,6 +2392,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         stale: true,
                         sessions: vec![session()],
                         sent_back: None,
+                        next_step: None,
                     },
                     WorkItem {
                         id: "0c6b7e5a108d4f2a8e3c554b8e9d2a5f".into(),
@@ -2416,6 +2417,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         stale: false,
                         sessions: Vec::new(),
                         sent_back: None,
+                        next_step: None,
                     },
                 ],
             })),
@@ -2440,6 +2442,32 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     sent_back: Some(SentBack {
                         text: "Needs you: its agent is closed".into(),
                         needs_you: true,
+                    }),
+                    next_step: None,
+                }],
+            })),
+        ),
+        (
+            "event work next step",
+            event(Event::Work(Work {
+                projects: Vec::new(),
+                items: vec![WorkItem {
+                    id: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    project: "/home/person/shop/.git".into(),
+                    title: "Total invoices by currency".into(),
+                    summary: None,
+                    branch: None,
+                    pull_request: None,
+                    size: None,
+                    uncommitted: 0,
+                    unpushed: false,
+                    touched_at: None,
+                    stale: false,
+                    sessions: Vec::new(),
+                    sent_back: None,
+                    next_step: Some(NextStep {
+                        group: NextStepGroup::UnderWay,
+                        reason: Some("Waits for a review".into()),
                     }),
                 }],
             })),

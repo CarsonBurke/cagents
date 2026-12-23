@@ -40,9 +40,9 @@ pub use accounts::{
     LimitWaitState, SessionLimit, UsageWindow,
 };
 pub use work::{
-    Check, CheckCounts, CheckState, CommitOffer, PullRequestOffer, PullRequestPage,
-    PullRequestState, PushOffer, ReviewState, SentBack, Work, WorkChanges, WorkCommit, WorkDone,
-    WorkItem, WorkNext, WorkProject, WorkPullRequest, WorkSize,
+    Check, CheckCounts, CheckState, CommitOffer, NextStep, NextStepGroup, PullRequestOffer,
+    PullRequestPage, PullRequestState, PushOffer, ReviewState, SentBack, Work, WorkChanges,
+    WorkCommit, WorkDone, WorkItem, WorkNext, WorkProject, WorkPullRequest, WorkSize,
 };
 
 /// The newest API version this build speaks.

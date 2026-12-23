@@ -1688,6 +1688,12 @@ fn unconfirmed_answer(error: ControlError) -> api::Error {
     }
 }
 
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
 fn daemon_lost(error: cagents::control::ControlError) -> Failure {
     use cagents::control::ControlError;
     match error {
