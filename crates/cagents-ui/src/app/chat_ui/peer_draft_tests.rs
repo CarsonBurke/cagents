@@ -1811,13 +1811,13 @@ fn a_working_chat_close_answers_enter_and_escape_and_can_stop_asking() {
     let confirm = || widget::Id::new("dialog.chat-close.confirm");
     let card = working(&mut app, "first-thread");
 
-    // Closing stops the chat but keeps its conversation, so the question
-    // opens on its answer and Enter gives it.
+    // Closing would stop an agent at work, so the question opens on Cancel
+    // and an Enter pressed too soon keeps it.
     let opening = app.update(Message::EndCard(card));
     assert!(app.chat_close_dialog_visible());
     assert_eq!(
         crate::app::tests::focused_element(app.chat_close_dialog(), opening),
-        Some(confirm())
+        Some(widget::Id::new("dialog.chat-close.cancel"))
     );
     assert!(matches!(
         enter_control(app.chat_close_dialog(), confirm()),

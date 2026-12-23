@@ -2094,8 +2094,15 @@ fn enter_starting_a_narrowed_limit_card_focuses_its_rendered_confirmation() {
         .operate(&mut tree, Layout::new(&node), &renderer, &mut focused);
     assert_eq!(
         focused.0,
-        Some(reset_control_id(&id, surface, "confirm")),
+        Some(reset_control_id(&id, surface, "cancel")),
         "a single-scope card cannot focus the account's unmounted scope selector"
+    );
+    // Nothing gives a spent reset back, so using it is one Tab away.
+    confirmation.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut operation::focusable::focus::<()>(reset_control_id(&id, surface, "confirm")),
     );
     confirmation.as_widget_mut().update(
         &mut tree,

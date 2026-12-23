@@ -221,7 +221,7 @@ pub(in crate::app) mod tests {
         let opening = app.begin_sidebar_group_delete();
         assert_eq!(
             super::super::tests::focused_element(app.sidebar_selection_dialog().unwrap(), opening),
-            Some(focus_id())
+            Some(close_focus_id())
         );
         let dialog = app.sidebar_selection_ui.dialog.as_ref().unwrap();
         assert_eq!(dialog.targets.len(), 2);

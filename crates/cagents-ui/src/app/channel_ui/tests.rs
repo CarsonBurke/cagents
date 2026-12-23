@@ -153,14 +153,15 @@ fn dont_ask_again_sits_across_the_dialog_from_the_answers() {
     assert!((aside.center_y() - cancel.center_y()).abs() < 1.0);
 }
 
-/// Deleting is what the person asked for, so Enter does it.
+/// A channel can't be brought back, so Enter keeps it until the person moves
+/// to Delete.
 #[test]
-fn deletion_opens_on_delete_and_enter_deletes_the_channel() {
+fn deletion_opens_on_cancel_and_delete_deletes_the_channel() {
     let (mut app, channel, _survivor, _card) = channel_with_a_conversation();
     let opening = app.handle_channel_ui(Action::Delete(channel));
     assert_eq!(
         super::super::tests::focused_element(app.channel_dialog_view().unwrap(), opening),
-        Some(confirm_id())
+        Some(cancel_id())
     );
     let message = super::super::dialog_ui::tests::enter_control(
         app.channel_dialog_view().unwrap(),

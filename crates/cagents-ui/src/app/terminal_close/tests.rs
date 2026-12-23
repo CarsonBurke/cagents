@@ -2758,10 +2758,10 @@ fn completed_terminal_with_live_conversation_uses_fenced_close_confirmation() {
             allow_active: true,
             result: Ok(Box::new(CompletedCloseOutcome::Active(proof.clone()))),
         });
-        // A routine question opens on its answer, so Enter closes the pane.
+        // What runs in it would stop, so the question opens on Cancel.
         assert_eq!(
             super::super::tests::focused_element(app.terminal_close_dialog().unwrap(), opening),
-            Some(confirm_id())
+            Some(cancel_id())
         );
         assert!(matches!(
             super::super::dialog_ui::tests::enter_control(

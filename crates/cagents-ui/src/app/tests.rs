@@ -6420,7 +6420,7 @@ fn initial_native_window_size_replaces_the_estimated_geometry() {
 }
 
 #[test]
-fn reset_settings_dialog_starts_on_reset_cycles_within_and_escape_restores_origin() {
+fn reset_settings_dialog_starts_on_cancel_cycles_within_and_escape_restores_origin() {
     let mut app = context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     app.cards.insert(card, CardRuntime::Settings);
@@ -6430,7 +6430,7 @@ fn reset_settings_dialog_starts_on_reset_cycles_within_and_escape_restores_origi
     let task = app.update(Message::ResetSettings);
     assert_eq!(
         focused_element(cosmic::Application::dialog(&app).unwrap(), task),
-        Some(widget::Id::new("dialog.reset-settings.confirm"))
+        Some(widget::Id::new("dialog.reset-settings.cancel"))
     );
     assert!(!app.core.keyboard_nav());
     let press = |key, backwards| {
@@ -6443,8 +6443,8 @@ fn reset_settings_dialog_starts_on_reset_cycles_within_and_escape_restores_origi
             .shift(backwards)
             .event()
     };
-    // Resetting is what was asked for, so Enter on the opening focus does
-    // it, and Cancel is one Tab, Shift+Tab or arrow away. Either way focus
+    // Nothing brings the settings back, so Enter on the opening focus keeps
+    // them, and Reset is one Tab, Shift+Tab or arrow away. Either way focus
     // wraps within the two actions rather than reaching the window.
     let cancel = widget::Id::new("dialog.reset-settings.cancel");
     let reset = widget::Id::new("dialog.reset-settings.confirm");

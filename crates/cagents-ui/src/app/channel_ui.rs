@@ -2680,17 +2680,9 @@ impl Cagents {
         self.open_channel_deletion_dialog(id, consent, false)
     }
 
-    /// Where the delete confirmation takes the keyboard: Delete, or Cancel
-    /// when the channel changed under an answer already given, so that the
-    /// same key pressed again doesn't agree to what it now says.
+    /// Where the delete confirmation takes the keyboard.
     pub(super) fn channel_dialog_focus(&self) -> widget::Id {
-        let ready = !self.workspace_write_held()
-            && self
-                .channel_ui
-                .dialog
-                .as_ref()
-                .is_some_and(|dialog| !dialog.changed);
-        QUESTION.initial_focus_if(ready, cancel_id(), confirm_id())
+        QUESTION.initial_focus(cancel_id(), confirm_id())
     }
 
     /// Shows the delete confirmation for `consent`.

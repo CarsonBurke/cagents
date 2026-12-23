@@ -1741,7 +1741,7 @@ fn worktree_deletion_answers_stay_in_reach_beside_a_long_failure() {
 }
 
 #[test]
-fn project_and_worktree_deletion_start_on_the_deletion_and_cancel_keeps_them() {
+fn a_worktree_deletion_starts_on_delete_a_project_removal_on_cancel_and_cancel_keeps_them() {
     for remove in [false, true] {
         let repository = PathBuf::from("/repo");
         let primary = SidebarWorktree::from_durable(
@@ -1775,7 +1775,7 @@ fn project_and_worktree_deletion_start_on_the_deletion_and_cancel_keeps_them() {
         .map(widget::Id::new);
         assert_eq!(
             super::super::tests::focused_element(app.project_dialog_view().unwrap(), opening),
-            Some(confirm)
+            Some(if remove { cancel.clone() } else { confirm })
         );
         let message = super::super::dialog_ui::tests::enter_control(
             app.project_dialog_view().unwrap(),

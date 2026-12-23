@@ -743,10 +743,12 @@ fn every_question_opens_on_what_was_asked_for_or_its_safe_answer_and_escape_dism
             }
         }
         let expected = match question.consequence() {
-            Consequence::Routine(_) | Consequence::Requested => confirm.clone(),
-            Consequence::Unexpected | Consequence::Authorization | Consequence::Report => {
-                dismiss.clone()
-            }
+            Consequence::Requested => confirm.clone(),
+            Consequence::Routine(_)
+            | Consequence::Irreversible
+            | Consequence::Unexpected
+            | Consequence::Authorization
+            | Consequence::Report => dismiss.clone(),
         };
         assert_eq!(
             tests::focused_element(view(&app).unwrap(), opening),

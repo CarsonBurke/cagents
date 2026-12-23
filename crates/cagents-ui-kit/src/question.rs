@@ -10,14 +10,17 @@ use crate::settings;
 /// keyboard starts and whether the person may stop being asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Consequence {
-    /// Common, and what it ends can be opened again: the committing action
-    /// takes focus, so Enter answers the question the person meant to ask,
-    /// and the dialog offers "Don't ask again".
+    /// Common, but it may stop an agent or a process at work, or closes
+    /// something for good: the dismissal takes focus, so an Enter pressed too
+    /// soon stops nothing, and the dialog offers "Don't ask again".
     Routine(settings::Confirmation),
     /// Exactly what the person just asked for, by a control that names it,
-    /// but which can't be undone or shows outside the app: the committing
-    /// action takes focus, and the question is always asked.
+    /// which can be undone or done again, or shows outside the app: the
+    /// committing action takes focus, and the question is always asked.
     Requested,
+    /// What the person asked for, but nothing brings back what it takes: the
+    /// dismissal takes focus, and the question is always asked.
+    Irreversible,
     /// A cost of something else the person asked for, such as the draft a
     /// closing tab would lose, or a question that arrives in its own time:
     /// the dismissal takes focus, so a reflexive Enter keeps everything as it
@@ -37,8 +40,12 @@ impl Consequence {
     /// The control a confirmation opens with keyboard focus on.
     pub fn initial_focus(self, dismiss: widget::Id, confirm: widget::Id) -> widget::Id {
         match self {
-            Self::Routine(_) | Self::Requested => confirm,
-            Self::Unexpected | Self::Authorization | Self::Report => dismiss,
+            Self::Requested => confirm,
+            Self::Routine(_)
+            | Self::Irreversible
+            | Self::Unexpected
+            | Self::Authorization
+            | Self::Report => dismiss,
         }
     }
 }
@@ -86,7 +93,7 @@ questions! {
     TerminalPaneKept,
     /// Resetting every setting to its default.
     ResetSettings,
-    /// Discarding uncommitted changes, which Git can't bring back.
+    /// Discarding uncommitted changes, which the panel can undo.
     DiscardChanges,
     /// Abandoning a merge, rebase, cherry-pick or revert.
     AbortGitOperation,
@@ -167,17 +174,17 @@ impl Question {
                 Consequence::Routine(settings::Confirmation::DeleteSidebarSelection)
             }
             Self::TerminalPaneKept => Consequence::Report,
-            Self::ResetSettings
-            | Self::DiscardChanges
-            | Self::AbortGitOperation
+            Self::DiscardChanges
             | Self::DeleteSelectedWorktrees
             | Self::DeleteWorktree
             | Self::DismissCandidates
-            | Self::RemoveAutomation
             | Self::ForgetHome
+            | Self::SubmitReview => Consequence::Requested,
+            Self::ResetSettings
+            | Self::AbortGitOperation
+            | Self::RemoveAutomation
             | Self::DiscardPendingReview
-            | Self::SubmitReview
-            | Self::UseUsageReset => Consequence::Requested,
+            | Self::UseUsageReset => Consequence::Irreversible,
             Self::StopSendingFirstMessage
             | Self::DiscardUnsentMessage
             | Self::LeaveTerminalProcessesRunning
@@ -231,6 +238,7 @@ impl Question {
         match self.consequence() {
             Consequence::Routine(confirmation) => Some(confirmation),
             Consequence::Requested
+            | Consequence::Irreversible
             | Consequence::Unexpected
             | Consequence::Authorization
             | Consequence::Report => None,
