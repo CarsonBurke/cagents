@@ -2109,6 +2109,7 @@ fn kept_chat_drafts_survive_a_restart() {
         sent_after: SentAfter::Same("user-1".into()),
         closed_at_unix_ms: at,
         returned_terminal: None,
+        unconfirmed: Vec::new(),
     };
     let returned = KeptChatDraft {
         returned_terminal: Some(returned_terminal),
