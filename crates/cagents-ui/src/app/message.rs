@@ -441,6 +441,16 @@ pub enum Message {
         token: Option<String>,
     },
     OpenBrowserFromPage(Url),
+    /// Shows the window the page in pane `opener` opened, at its address.
+    #[cfg(target_os = "linux")]
+    OpenPageWindow {
+        opener: CardId,
+        url: Url,
+        window: crate::browser::PageWindow,
+    },
+    /// The page in this pane closed itself, as a sign-in's window does.
+    #[cfg(target_os = "linux")]
+    PageClosed(CardId),
     OpenBrowserInSystem(CardId),
     BrowserSystemOpened {
         card: CardId,
@@ -497,6 +507,12 @@ pub enum Message {
     BrowserStop(CardId),
     #[cfg(target_os = "linux")]
     FocusBrowserAddress(CardId),
+    /// Finds text in the page, or zooms it.
+    #[cfg(target_os = "linux")]
+    BrowserView(CardId, browser_view::Action),
+    /// Answers the dialog the page waits on.
+    #[cfg(target_os = "linux")]
+    BrowserDialog(CardId, browser_dialog::Action),
     #[cfg(target_os = "linux")]
     BrowserImport(browser_import_ui::Action),
     #[cfg(target_os = "linux")]
@@ -533,9 +549,10 @@ pub enum Message {
     #[cfg(target_os = "linux")]
     BrowserDocumentOpened(Result<(), String>),
     #[cfg(target_os = "linux")]
-    BrowserAddressFocus {
+    /// Which of the pane's own controls has the keyboard now.
+    BrowserTyping {
         card: CardId,
-        focused: bool,
+        control: Option<ChromeControl>,
     },
     #[cfg(target_os = "linux")]
     BrowserEvent {

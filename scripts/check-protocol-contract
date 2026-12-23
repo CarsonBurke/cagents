@@ -120,19 +120,26 @@ def capability_fixtures(root):
         if not re.fullmatch(r"[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+\.v[1-9][0-9]*\.json", path.name):
             raise ContractError(f"Unexpected capability fixture: {path}")
         fixture = json.loads(regular_file(root, path.relative_to(root)).read_text())
+        # Either one frame, or a list of them where a capability's requests or
+        # responses differ in kind.
+        frames = {
+            direction: [fixture[direction]] if direction in fixture else fixture.get(f"{direction}s")
+            for direction in ("request", "response")
+        } if isinstance(fixture, dict) else {}
         if (
-            not isinstance(fixture, dict)
-            or set(fixture) != {"feature", "request", "response"}
-            or fixture["feature"] != path.stem
+            len(frames) != 2
+            or len(fixture) != 3
+            or fixture.get("feature") != path.stem
+            or not all(isinstance(recorded, list) and recorded for recorded in frames.values())
         ):
             raise ContractError(f"Malformed capability fixture: {path}")
-        for direction in ("request", "response"):
-            frame = fixture[direction]
-            if not isinstance(frame, str) or not re.fullmatch(r"(?:[0-9a-f]{2})+", frame):
-                raise ContractError(f"{path}: {direction} must be a frame in lowercase hex")
-            data = bytes.fromhex(frame)
-            if len(data) <= 5 or data[4] != 0 or int.from_bytes(data[:4], "big") != len(data) - 4:
-                raise ContractError(f"{path}: {direction} is missing its length or capability marker")
+        for direction, recorded in frames.items():
+            for frame in recorded:
+                if not isinstance(frame, str) or not re.fullmatch(r"(?:[0-9a-f]{2})+", frame):
+                    raise ContractError(f"{path}: {direction} must be a frame in lowercase hex")
+                data = bytes.fromhex(frame)
+                if len(data) <= 5 or data[4] != 0 or int.from_bytes(data[:4], "big") != len(data) - 4:
+                    raise ContractError(f"{path}: {direction} is missing its length or capability marker")
 
 
 def real_directory(root, relative):

@@ -372,6 +372,7 @@ pub fn catalog(snapshot: &chat::Snapshot, provider: Provider) -> api::Catalog {
                     // Each model's own levels: whether the current model
                     // has any says nothing of another's.
                     reasoning: model.reasoning.clone(),
+                    default_reasoning: None,
                 })
                 .collect()
         } else {

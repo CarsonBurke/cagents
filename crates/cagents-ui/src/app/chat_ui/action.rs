@@ -591,6 +591,9 @@ pub enum Action {
     /// An edit to what should change about a pending plan, in its request's
     /// field.
     PlanFeedback(Target, String, String, text_editor::Action),
+    /// Opens the box for the note a refusal of this request can carry, or
+    /// puts it away with what was written.
+    DenialNote(Target, String, bool),
     Choice(Target, String, String, String),
     Answer(Box<AnswerSubmission>),
     /// Turns answering its prompts off, or back on, for the conversation
@@ -1026,6 +1029,7 @@ impl Action {
             Self::PermissionSetting(..) => "PermissionSetting",
             Self::Field(..) => "Field",
             Self::PlanFeedback(..) => "PlanFeedback",
+            Self::DenialNote(..) => "DenialNote",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",
             Self::PromptAnswering(..) => "PromptAnswering",
@@ -1251,6 +1255,7 @@ impl Action {
             | Self::PermissionSetting(target, _)
             | Self::Field(target, _, _, _)
             | Self::PlanFeedback(target, _, _, _)
+            | Self::DenialNote(target, _, _)
             | Self::Choice(target, _, _, _)
             | Self::PromptAnswering(target, _)
             | Self::Complete(target, _, _)

@@ -787,6 +787,11 @@ fn fit_case<'a>(text: &'a str, left: &str, is_name: impl FnOnce(&str) -> bool) -
     Cow::Owned(cased)
 }
 
+/// Gives the keyboard to `target`'s message box.
+pub(super) fn focus_composer(target: Target) -> Task<Message> {
+    focus(target, "chat-composer")
+}
+
 /// The end of the draft.
 fn last_position(content: &text_editor::Content<cosmic::Renderer>) -> text_editor::Position {
     let line = content.line_count().saturating_sub(1);
@@ -876,7 +881,7 @@ impl Cagents {
 
     fn dictation_focus_composer(target: DictationTarget) -> Task<Message> {
         match target {
-            DictationTarget::Chat(target) => focus(target, "chat-composer"),
+            DictationTarget::Chat(target) => focus_composer(target),
             DictationTarget::PullRequestBody => Task::none(),
         }
     }
@@ -931,7 +936,8 @@ impl Cagents {
             Some(Pane::Session(session)) => {
                 if session.phase != Phase::Finishing {
                     let id = session.id;
-                    return self.dictation_stop_target(target, id, send);
+                    self.dictation_stop_target(target, id, send);
+                    return Self::dictation_focus_composer(target);
                 }
                 return Task::none();
             }
@@ -1033,7 +1039,8 @@ impl Cagents {
             return Task::none();
         }
         let id = session.id;
-        self.dictation_stop_target(DictationTarget::PullRequestBody, id, None)
+        self.dictation_stop_target(DictationTarget::PullRequestBody, id, None);
+        Task::none()
     }
 
     pub(in crate::app) fn pull_request_dictation_discard(&mut self) -> Task<Message> {
@@ -1168,15 +1175,17 @@ impl Cagents {
     }
 
     /// Stops listening in `target`; `send` sends the draft that way once
-    /// the last words are in (only applicable to chat targets).
+    /// the last words are in (only applicable to chat targets). The keyboard
+    /// stays where it is: only a caller whose gesture was made in `target`
+    /// may move it there.
     fn dictation_stop_target(
         &mut self,
         target: DictationTarget,
         id: SessionId,
         send: Option<PromptMode>,
-    ) -> Task<Message> {
+    ) {
         let Some(session) = self.dictation_session_mut(target, id) else {
-            return Task::none();
+            return;
         };
         session.phase = Phase::Finishing;
         if matches!(target, DictationTarget::Chat(_)) {
@@ -1192,18 +1201,34 @@ impl Cagents {
         }
         self.chat_ui.dictation.held = None;
         self.chat_ui.dictation.client.stop(id);
-        Self::dictation_focus_composer(target)
     }
 
     /// Stops listening in `target`; `send` sends the draft that way once
-    /// the last words are in.
+    /// the last words are in. The keyboard stays where it is.
     pub(super) fn dictation_stop(
         &mut self,
         target: Target,
         id: SessionId,
         send: Option<PromptMode>,
-    ) -> Task<Message> {
-        self.dictation_stop_target(DictationTarget::Chat(target), id, send)
+    ) {
+        self.dictation_stop_target(DictationTarget::Chat(target), id, send);
+    }
+
+    /// Stop pressed for `target`: in its strip, on its tab, or in the banner
+    /// shown while it is out of sight. The keyboard goes to a message box
+    /// only where the reader can see it.
+    pub(super) fn dictation_stop_pressed(&mut self, target: Target) -> Task<Message> {
+        let Some(id) = self.dictation_listening(target) else {
+            return Task::none();
+        };
+        // Read first: a stopped microphone is no longer out of sight.
+        let seen = self.dictation_out_of_sight() != Some(target);
+        self.dictation_stop(target, id, None);
+        if seen {
+            focus_composer(target)
+        } else {
+            Task::none()
+        }
     }
 
     /// Whether a session waits for the helper to end it: one told to stop,
@@ -1295,7 +1320,8 @@ impl Cagents {
             return Some(Task::none());
         }
         let id = session.id;
-        Some(self.dictation_stop(target, id, Some(mode)))
+        self.dictation_stop(target, id, Some(mode));
+        Some(focus_composer(target))
     }
 
     /// The session dictating in `target`, if it is still listening.
@@ -1548,34 +1574,37 @@ impl Cagents {
         }
     }
 
-    /// A key let go: the end of push-to-talk if it is the one held.
-    pub(in crate::app) fn dictation_key_released(
-        &mut self,
-        key: keyboard::key::Physical,
-    ) -> Option<Task<Message>> {
-        let (held, since) = self.chat_ui.dictation.held?;
-        if held != key {
-            return None;
-        }
-        self.chat_ui.dictation.held = None;
+    /// A key let go: the end of push-to-talk if it is the one held. The
+    /// reader may have moved to another field while holding it, and keeps
+    /// typing there.
+    pub(in crate::app) fn dictation_key_released(&mut self, key: keyboard::key::Physical) -> bool {
+        let Some((_, since)) = self
+            .chat_ui
+            .dictation
+            .held
+            .take_if(|(held, _)| *held == key)
+        else {
+            return false;
+        };
         if since.elapsed() < HOLD {
-            return None;
+            return false;
         }
-        let (target, id) = self.chat_ui.dictation.active?;
+        let Some((target, id)) = self.chat_ui.dictation.active else {
+            return false;
+        };
         let send = self.dictation_default_send(target);
-        Some(self.dictation_stop_target(target, id, send))
+        self.dictation_stop_target(target, id, send);
+        true
     }
 
     /// The window lost the keyboard while the shortcut was held down, so
     /// its release will not arrive: push-to-talk ends here, keeping what
     /// was said without sending it.
-    pub(in crate::app) fn dictation_unfocused(&mut self) -> Task<Message> {
-        if self.chat_ui.dictation.held.take().is_none() {
-            return Task::none();
-        }
-        match self.chat_ui.dictation.active {
-            Some((target, id)) => self.dictation_stop_target(target, id, None),
-            None => Task::none(),
+    pub(in crate::app) fn dictation_unfocused(&mut self) {
+        if self.chat_ui.dictation.held.take().is_some()
+            && let Some((target, id)) = self.chat_ui.dictation.active
+        {
+            self.dictation_stop_target(target, id, None);
         }
     }
 
@@ -2755,9 +2784,63 @@ mod tests {
         assert_eq!(app.dictation_out_of_sight(), Some(target));
         assert_eq!(app.dictation_microphone_in(card), Some(target));
 
-        drop(app.handle_chat_ui(Action::DictationStop(target)));
+        // Stopped from the banner, it leaves the keyboard where it is.
+        let task = app.handle_chat_ui(Action::DictationStop(target));
+        let composer = card_control_id(card, "chat-composer");
+        assert_eq!(
+            crate::app::tests::task_focuses(task, &composer),
+            (false, true)
+        );
         assert_eq!(app.dictation_out_of_sight(), None);
         assert_eq!(app.dictation_microphone_in(card), None);
+    }
+
+    /// Stop pressed beside a message box in view returns there.
+    #[test]
+    fn stopping_in_view_returns_to_the_message_box() {
+        let (mut app, card, target) = dictating("Fix the build", 13);
+        app.workspace.resize_viewport(1600.0);
+        drop(app.workspace.focus(card));
+        assert_eq!(app.dictation_out_of_sight(), None);
+        let task = app.handle_chat_ui(Action::DictationStop(target));
+        let composer = card_control_id(card, "chat-composer");
+        assert!(crate::app::tests::task_focuses(task, &composer).0);
+    }
+
+    /// The shortcut can be let go after moving to another field: what was
+    /// said still lands in the chat it was said to, and the keyboard stays
+    /// in the field in use.
+    #[test]
+    fn letting_go_of_push_to_talk_leaves_the_keyboard_where_it_is() {
+        let key = keyboard::key::Physical::Code(keyboard::key::Code::F9);
+        let (mut app, card, target) = dictating("Fix the build", 13);
+        app.chat_ui.dictation.held = Some((key, Instant::now() - HOLD));
+        let (task, _) = app.answer_key(
+            keyboard::Event::KeyReleased {
+                key: keyboard::Key::Named(keyboard::key::Named::F9),
+                modified_key: keyboard::Key::Named(keyboard::key::Named::F9),
+                physical_key: key,
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+            },
+            false,
+            false,
+        );
+        let composer = card_control_id(card, "chat-composer");
+        assert_eq!(
+            crate::app::tests::task_focuses(task, &composer),
+            (false, true)
+        );
+        assert!(!super::super::tests::chat_runtime(&app, card).dictating());
+        drop(app.dictation_event(final_text("today")));
+        assert_eq!(
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .composer
+                .text()
+                .trim_end(),
+            "Fix the build today"
+        );
     }
 
     /// Leaving the window while holding the shortcut ends push-to-talk,
@@ -2771,7 +2854,7 @@ mod tests {
             keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
             std::time::Instant::now(),
         ));
-        drop(app.dictation_unfocused());
+        app.dictation_unfocused();
         assert!(app.chat_ui.dictation.held.is_none());
         assert!(app.chat_ui.dictation.active.is_none());
         let session = app
@@ -2782,7 +2865,7 @@ mod tests {
         assert!(session.phase == Phase::Finishing && session.send.is_none());
         // Without the key held, losing the window leaves dictation going.
         let (mut app, card, _) = dictating("Fix the build", 13);
-        drop(app.dictation_unfocused());
+        app.dictation_unfocused();
         assert!(super::super::tests::chat_runtime(&app, card).dictating());
     }
 

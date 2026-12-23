@@ -26,7 +26,11 @@ impl Cagents {
             Effect::Layout(layout) => self.update_work_ui(crate::work_ui::Action::Layout(layout)),
             Effect::Sidebar(action) => self.dispatch(Message::Sidebar(action)),
             Effect::FocusPane(card) => self.focus_attention_card(card),
-            Effect::SavePullRequestFilter(filter) => self.save_pull_request_filter(filter),
+            Effect::SavePullRequestFilter(filter) => {
+                self.refresh_worktrees_pane();
+                self.settings.work_pull_request_filter = filter;
+                self.save_settings_task(false)
+            }
             Effect::OpenCandidate(id) => self.open_candidates(Some(id)),
         }
     }

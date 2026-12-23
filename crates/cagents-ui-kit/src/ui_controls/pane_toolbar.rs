@@ -37,8 +37,21 @@ pub fn pane_toolbar<'a, Message: 'a>(
     }
 }
 
+/// The header of a pane that says what it is elsewhere: `field`, which fills
+/// the first line, before its controls. It is never narrower than
+/// `min_width`; controls that would make it so wrap beneath it.
+pub fn field_toolbar<'a, Message: 'a>(
+    field: impl Into<Element<'a, Message>>,
+    min_width: f32,
+) -> PaneToolbar<'a, Message> {
+    PaneToolbar {
+        flexible: vec![Some(min_width)],
+        ..pane_toolbar(field)
+    }
+}
+
 pub struct PaneToolbar<'a, Message> {
-    /// The title, then each control in order.
+    /// The title or field, then each control in order.
     children: Vec<Element<'a, Message>>,
     /// For each child, the narrowest a flexible one may become.
     flexible: Vec<Option<f32>>,
@@ -140,7 +153,7 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
             })
             .collect();
 
-        // Fill each line in order; the title always starts the first.
+        // Fill each line in order; the title or field always starts the first.
         let mut lines = vec![0..1];
         let mut used = widths[0];
         for (index, child_width) in widths.iter().enumerate().skip(1) {
@@ -155,9 +168,12 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
             }
         }
 
+        // A field that starts the header is laid out as its controls are.
+        let titled = self.flexible[0].is_none();
         let mut y = 0.0;
         for line in &lines {
-            let controls = if line.start == 0 { 1 } else { line.start }..line.end;
+            let first = titled && line.start == 0;
+            let controls = line.start + usize::from(first)..line.end;
             let natural = widths[line.clone()].iter().sum::<f32>()
                 + spacing * line.len().saturating_sub(1) as f32;
             let flexible = controls
@@ -203,7 +219,7 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
                 .sum::<f32>()
                 + spacing * controls.len().saturating_sub(1) as f32;
             let mut x = (width - controls_width).max(0.0);
-            if line.start == 0 {
+            if first {
                 let size = laid(0);
                 nodes[0]
                     .as_mut()
@@ -369,16 +385,25 @@ mod tests {
     /// The title's bounds, then each control's, in a header `width` wide: a
     /// 60px title, a filter resting at 20px, then `controls`.
     fn lay_out(controls: &[f32], width: f32) -> Vec<Rectangle> {
-        let renderer = headless_renderer();
         let filter = widget::container(control(20.0))
             .width(Length::Fill)
             .align_x(cosmic::iced::Alignment::End);
+        lay_out_after(
+            pane_toolbar(control(60.0)).push_flexible(filter, 20.0),
+            controls,
+            width,
+        )
+    }
+
+    fn lay_out_after(
+        toolbar: PaneToolbar<'static, ()>,
+        controls: &[f32],
+        width: f32,
+    ) -> Vec<Rectangle> {
+        let renderer = headless_renderer();
         let mut element: Element<'static, ()> = controls
             .iter()
-            .fold(
-                pane_toolbar(control(60.0)).push_flexible(filter, 20.0),
-                |toolbar, width| toolbar.push(control(*width)),
-            )
+            .fold(toolbar, |toolbar, width| toolbar.push(control(*width)))
             .spacing(4.0)
             .line_spacing(6.0)
             .into();
@@ -442,6 +467,36 @@ mod tests {
         assert_eq!(filter.x + filter.width, 90.0);
         assert_eq!(picker.x + picker.width, 90.0);
         assert_eq!(switch.x + switch.width, 90.0);
+    }
+
+    /// A field that needs 100px takes what its line's controls leave, and a
+    /// control that would leave it less goes beneath.
+    #[test]
+    fn a_field_fills_the_first_line_and_keeps_the_room_it_needs() {
+        let field = || {
+            let field = widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(20.0));
+            field_toolbar(field, 100.0)
+        };
+        let bounds = lay_out_after(field(), &[50.0, 80.0], 400.0);
+        let [wide, picker, switch] = bounds[..] else {
+            panic!("{bounds:?}");
+        };
+        assert_eq!((wide.x, wide.width), (0.0, 400.0 - 54.0 - 84.0));
+        assert_eq!(picker.x, wide.width + 4.0);
+        assert_eq!(switch.x + switch.width, 400.0);
+        assert_eq!((picker.y, switch.y), (wide.y, wide.y));
+
+        // 100 + 4 + 50 = 154 fits; the 80px switch does not.
+        let bounds = lay_out_after(field(), &[50.0, 80.0], 160.0);
+        let [narrow, picker, switch] = bounds[..] else {
+            panic!("{bounds:?}");
+        };
+        assert_eq!((narrow.x, narrow.width), (0.0, 160.0 - 54.0));
+        assert_eq!(picker.y, narrow.y);
+        assert_eq!(switch.y, narrow.height + 6.0);
+        assert_eq!(switch.x + switch.width, 160.0);
     }
 
     #[test]
