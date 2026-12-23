@@ -140,9 +140,7 @@ const COMMAND_ACKNOWLEDGEMENT: Duration = Duration::from_secs(10);
 
 /// A command the actor did not acknowledge in time, which it may still run.
 fn unacknowledged_command() -> Rejection {
-    Rejection::Unacknowledged(
-        "Provider command acknowledgement timed out; do not retry blindly".into(),
-    )
+    Rejection::Unacknowledged(crate::chat::failure::COMMAND_UNACKNOWLEDGED.into())
 }
 
 fn diagnostic_copy_item<'a>(

@@ -529,6 +529,8 @@ private fun BottomPanel(
 
                 if (blocked == null) limited()
 
+                if (blocked == null) UnconfirmedNotice(vm, session, watch, connected)
+
                 if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
 
                 if (blocked != null) {
@@ -622,6 +624,23 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
             }
         }
     }
+}
+
+/** Says of the draft below that it wasn't sent, or may have been, until it is sent again or the person knows. */
+@Composable
+private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: ConversationWatch, connected: Boolean) {
+    val left by vm.unconfirmed.left.collectAsStateWithLifecycle()
+    val unconfirmed = left.firstOrNull { it.message.session == session } ?: return
+    if (!watch.holds(unconfirmed.message) || watch.sending) return
+    val asking = unconfirmed.askable && connected && vm.remote.value.supports(Feature.MessageKeys)
+    Notice(
+        when {
+            asking -> "Checking whether this message was sent…"
+            unconfirmed.maybeSent -> "This message may have been sent. Check the chat before sending it again."
+            else -> "This message wasn’t sent. It is ready to send again."
+        },
+        action = "OK".takeUnless { asking },
+    ) { vm.unconfirmed.dismiss(unconfirmed.message.key) }
 }
 
 @Composable

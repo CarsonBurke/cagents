@@ -37,6 +37,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.LimitNotice
 import dev.cagents.mobile.client.LimitWaits
 import dev.cagents.mobile.client.limitNotice
+import dev.cagents.mobile.client.limitUnsure
 import dev.cagents.mobile.client.outOfUsage
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.startWarning
@@ -86,7 +87,7 @@ internal fun LimitNoticeBar(
         else -> return
     }
     val said = listOfNotNull(
-        "The answer was lost, so its agent may have been asked to go on. Look at its last messages before you start it again.".takeIf { state.unsure },
+        state.unsure?.let(::limitUnsure),
         state.refused?.let(vm::explainReading),
         notice.text,
         pairAgainToStartWork(caps.computer).takeIf { wait != null && view.startWorkWithheld },
@@ -100,7 +101,7 @@ internal fun LimitNoticeBar(
         AlertDialog(
             onDismissRequest = { confirming = false },
             title = { Text("${start.label}?") },
-            text = { Text(startWarning(wait, title, provider, state.unsure), Modifier.verticalScroll(rememberScrollState())) },
+            text = { Text(startWarning(wait, title, provider, state.unsure == LimitWaitChange.Start), Modifier.verticalScroll(rememberScrollState())) },
             confirmButton = {
                 TextButton(
                     onClick = {

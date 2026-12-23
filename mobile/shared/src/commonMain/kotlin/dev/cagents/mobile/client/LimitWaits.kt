@@ -1,6 +1,5 @@
 package dev.cagents.mobile.client
 
-import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.LimitWait
 import dev.cagents.mobile.protocol.LimitWaitChange
 import kotlinx.coroutines.CancellationException
@@ -23,8 +22,12 @@ data class LimitWaiting(
     val changing: LimitWaitChange? = null,
     /** It was just asked to go on, and is about to. */
     val starting: Boolean = false,
-    /** The answer to starting it was lost, so its agent may have been asked to go on. */
-    val unsure: Boolean = false,
+    /**
+     * The change whose answer was lost, so that it may have been made. How it
+     * goes on, once read again, settles that; except for starting it, which
+     * may have asked its agent to go on whatever the computer waits for now.
+     */
+    val unsure: LimitWaitChange? = null,
     /** Why what the person asked for wasn't done. */
     val refused: Exception? = null,
 )
@@ -64,7 +67,13 @@ class LimitWaits(
                     // It went on, or is about to.
                     LimitWaiting()
                 } else {
-                    shown.copy(wait = wait, starting = shown.starting && started?.let { it.elapsedNow() < STARTS } == true)
+                    shown.copy(
+                        wait = wait,
+                        starting = shown.starting && started?.let { it.elapsedNow() < STARTS } == true,
+                        unsure = shown.unsure.takeIf { it == LimitWaitChange.Start },
+                        // Connected again; what it said of itself stays until something else is asked.
+                        refused = shown.refused.takeUnless { it is ConnectionLost },
+                    )
                 }
             }
         }
@@ -84,18 +93,12 @@ class LimitWaits(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val lost = change == LimitWaitChange.Start && mayHaveBeenDone(e)
-                _state.value = LimitWaiting(shown.wait, unsure = lost, refused = e.takeUnless { lost })
+                val lost = mayHaveBeenDone(e)
+                _state.value = LimitWaiting(shown.wait, unsure = change.takeIf { lost }, refused = e.takeUnless { lost })
                 // What was refused may be why the answer it had is old, and a lost one may have been carried out.
                 read()
             }
         }
-    }
-
-    private fun mayHaveBeenDone(e: Exception): Boolean = when (e) {
-        is RequestFailed -> e.code == ErrorCode.OutcomeUnknown
-        is ConnectionLost -> !e.unsent
-        else -> false
     }
 
     private companion object {

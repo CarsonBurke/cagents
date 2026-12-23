@@ -253,6 +253,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     session: session(),
                     text: "Run the tests".into(),
                     mode: SendMode::Steer,
+                    key: None,
                 },
             ),
         ),
@@ -349,6 +350,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     name: "image.png".into(),
                     png_base64: "aW1hZ2U=".into(),
                     mode: SendMode::Send,
+                    key: None,
                 },
             ),
         ),
@@ -370,6 +372,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         },
                     ],
                     mode: SendMode::Queue,
+                    key: None,
                 },
             ),
         ),
@@ -380,9 +383,55 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.3.3".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![Feature::ConversationDetails, Feature::MultipleImages],
                 push: None,
                 withheld: Vec::new(),
+            })),
+        ),
+        (
+            "conversation.send keyed",
+            request(
+                94,
+                Call::Send {
+                    session: session(),
+                    text: "Run the tests".into(),
+                    mode: SendMode::Send,
+                    key: Some("0d5f5a63-52d1-4f6c-8f8e-6f3d3c0a7b11".into()),
+                },
+            ),
+        ),
+        (
+            "message.outcome",
+            request(
+                95,
+                Call::MessageOutcome {
+                    key: "0d5f5a63-52d1-4f6c-8f8e-6f3d3c0a7b11".into(),
+                    service: "service".into(),
+                },
+            ),
+        ),
+        (
+            "ok message",
+            server(ServerLine::Ok {
+                id: 95,
+                reply: Reply {
+                    message: Some(MessageOutcome::NotSent),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "welcome message keys",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.4.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::MessageKeys],
+                push: None,
+                withheld: Vec::new(),
+                service: Some("service".into()),
             })),
         ),
         (
@@ -410,6 +459,46 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             ),
         ),
         (
+            "file.resume",
+            request(
+                93,
+                Call::ResumeFile(FileToResume {
+                    upload: "5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10".into(),
+                    name: "build.log".into(),
+                    total: 11,
+                    sha256: "7ba4c6a4bc4d2b0cb0b1f5b2a62ae0ff6b8e0f3ab8e1f3bb1c1e1c1b7e3f9a55"
+                        .into(),
+                }),
+            ),
+        ),
+        (
+            "ok received",
+            server(ServerLine::Ok {
+                id: 93,
+                reply: Reply {
+                    received: Some(6),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "welcome resume uploads",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.4.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::AttachFiles,
+                    Feature::ResumeUploads,
+                ],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
             "conversation.send_files",
             request(
                 92,
@@ -422,6 +511,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     }],
                     files: vec!["5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10".into()],
                     mode: SendMode::Queue,
+                    key: None,
                 },
             ),
         ),
@@ -432,6 +522,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.4.0".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![Feature::ConversationDetails, Feature::AttachFiles],
                 push: None,
                 withheld: Vec::new(),
@@ -623,6 +714,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.1.3".into(),
                 host: Some("desktop".into()),
                 conversation_details: false,
+                service: None,
                 features: Vec::new(),
                 push: None,
                 withheld: Vec::new(),
@@ -635,6 +727,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.1.3".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: Vec::new(),
                 push: None,
                 withheld: Vec::new(),
@@ -647,6 +740,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.1.4".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![Feature::ConversationDetails],
                 push: None,
                 withheld: Vec::new(),
@@ -659,6 +753,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.1.5".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![Feature::ConversationDetails, Feature::Sidebar],
                 push: None,
                 withheld: Vec::new(),
@@ -671,6 +766,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.2.9".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![
                     Feature::ConversationDetails,
                     Feature::Sidebar,
@@ -687,6 +783,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.1.5".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![
                     Feature::ConversationDetails,
                     Feature::TypedAnswers,
@@ -764,6 +861,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.3.0".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![
                     Feature::ConversationDetails,
                     Feature::QueueControl,
@@ -1411,6 +1509,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.3.0".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![
                     Feature::ConversationDetails,
                     Feature::RequestSummaries,
@@ -1519,6 +1618,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.3.1".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![Feature::ConversationDetails, Feature::PushWake],
                 push: Some(PushKey {
                     vapid: "BDd3_hVL9fZi9Ybo2UUzA284WG5FZR30_95YeZJsiApwXKpNcF1rRPF3foIiBHXRdJI2Qhumhf6_LFTeZaNndIo".into(),
@@ -1534,6 +1634,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.3.2".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![Feature::ConversationDetails, Feature::StartWork],
                 push: None,
                 withheld: Vec::new(),
@@ -1736,6 +1837,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.3.2".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![Feature::ConversationDetails],
                 push: None,
                 withheld: vec![Feature::StartWork],
@@ -1804,6 +1906,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.2.20".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![
                     Feature::ConversationDetails,
                     Feature::StartWork,
@@ -1972,6 +2075,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.2.19".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![Feature::ConversationDetails, Feature::StepTitles],
                 push: None,
                 withheld: Vec::new(),
@@ -2095,6 +2199,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.2.20".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![Feature::ConversationDetails, Feature::TerminalHistory],
                 push: None,
                 withheld: Vec::new(),
@@ -2154,6 +2259,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.2.20".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![Feature::ConversationDetails, Feature::Work],
                 push: None,
                 withheld: Vec::new(),
@@ -2479,6 +2585,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.3.4".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![Feature::ConversationDetails, Feature::Work],
                 push: None,
                 withheld: vec![Feature::StartWork, Feature::Publish],
@@ -2627,6 +2734,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.2.21".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![Feature::ConversationDetails, Feature::History],
                 push: None,
                 withheld: Vec::new(),
@@ -2740,6 +2848,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.2.21".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                service: None,
                 features: vec![
                     Feature::ConversationDetails,
                     Feature::Usage,

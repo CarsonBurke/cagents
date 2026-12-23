@@ -1005,6 +1005,11 @@ macro_rules! delivery_notice {
     };
 }
 
+/// A command other than a message that the conversation took and did not
+/// answer in time: the provider may still carry it out.
+pub const COMMAND_UNACKNOWLEDGED: &str =
+    "Provider command acknowledgement timed out; do not retry blindly";
+
 /// Each outcome names whether the request may have gone through (`unknown`)
 /// or certainly did not (`refused`), and whether it answers one `send` or
 /// describes the `conversation`.

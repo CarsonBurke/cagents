@@ -6,11 +6,12 @@ import androidx.lifecycle.viewModelScope
 import dev.cagents.mobile.android.data.CollapsedGroups
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.DismissedProblems
-import dev.cagents.mobile.android.data.DraftFile
+import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.android.data.PreferencesSetStore
 import dev.cagents.mobile.android.data.PreferencesStartStore
 import dev.cagents.mobile.android.data.PreferencesTextStore
+import dev.cagents.mobile.android.data.SendsUnderWay
 import dev.cagents.mobile.android.data.SettledRequests
 import dev.cagents.mobile.android.data.StartsUnderWay
 import dev.cagents.mobile.android.data.SeenAlerts
@@ -38,6 +39,7 @@ import dev.cagents.mobile.client.StartMemory
 import dev.cagents.mobile.client.Started
 import dev.cagents.mobile.client.StepProblem
 import dev.cagents.mobile.client.WorkStarter
+import dev.cagents.mobile.client.mayHaveBeenDone
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.answerFailure
 import dev.cagents.mobile.client.computerName
@@ -47,7 +49,6 @@ import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.client.unknownOpHint
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
-import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Project
@@ -138,6 +139,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** What writes the draft of each conversation open now, by session. */
     internal val openDrafts = mutableListOf<Pair<String, () -> Unit>>()
 
+    /** What is being sent to each conversation, outliving its screens. Made before moves are followed, which it follows too. */
+    internal val outgoing = OutgoingMessages()
+
+    /** The messages that weren't sent or may not have been, also from before the app last ended. */
+    internal val unconfirmed = UnconfirmedMessages(
+        SendsUnderWay(PreferencesStartStore(app.getSharedPreferences("sends", android.content.Context.MODE_PRIVATE)), graph.scope),
+        graph.drafts,
+    ) { _messages.trySend(it) }
+
     /** The id [session] goes by now; null when it hasn't changed. */
     internal fun wentTo(session: String): String? = generateSequence(moved.value[session]) { moved.value[it] }.lastOrNull()
 
@@ -156,6 +166,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // What was typed a moment ago goes along.
                 openDrafts.filter { it.first == from }.forEach { (_, keep) -> keep() }
                 drafts.move(settings.value.computer, from, to)
+                outgoing.moved(from, to)
+                unconfirmed.moved(from, to)
             }
             // One that is back under an earlier id is there, so following never leads round in a circle.
             if (gone.isNotEmpty()) _moved.update { it - gone.values.toSet() + gone }
@@ -248,11 +260,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (notices.isEmpty()) return
         viewModelScope.launch {
             val acknowledging = Semaphore(ACKNOWLEDGING_AT_ONCE)
+            // Those the computer may have cleared are gone from its list once it is back, or still there to clear.
+            var unsure = 0
             val failures = notices
-                .map { notice -> async { acknowledging.withPermit { failureOf { controller.acknowledge(notice) } } } }
+                .map { notice ->
+                    async {
+                        acknowledging.withPermit {
+                            failureOf({ e -> if (mayHaveBeenDone(e)) "".also { unsure++ } else explain(e) }) { controller.acknowledge(notice) }
+                        }
+                    }
+                }
                 .awaitAll()
-                .filterNotNull()
-            if (failures.isEmpty()) return@launch
+                .filter { !it.isNullOrEmpty() }
+            if (failures.isEmpty()) {
+                if (unsure > 0) _messages.send("The answer was lost. What wasn’t cleared shows here once the computer is back.")
+                return@launch
+            }
             val why = failures.first()
             _messages.send(if (notices.size == 1) why else "Couldn't clear ${failures.size} of ${notices.size}. $why")
         }
@@ -272,7 +295,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 seenAlerts.load(computer, changes)
                 dismissedProblems.load(computer, changes)
                 settledRequests.load(computer, changes)
+                unconfirmed.load(computer)
             }
+            .launchIn(viewModelScope)
+        // Asked on each connection, until none is left that the computer can say of.
+        remote
+            .map { it.live && it.supports(Feature.MessageKeys) }
+            .combine(unconfirmed.left.map { left -> left.any { it.askable } }) { reachable, asking -> reachable && asking }
+            .distinctUntilChanged()
+            .onEach { if (it) unconfirmed.resolve(controller::messageOutcome) }
             .launchIn(viewModelScope)
         // A dismissed problem is forgotten once its session no longer
         // reports it, or works again, so the same one coming back later shows.
@@ -547,9 +578,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Why a step with a branch wasn't taken, or may not have been, for the person. */
     internal fun stepFailure(step: WorkStep, e: Exception): StepProblem {
-        val lost = e is ConnectionLost && !e.unsent || e is RequestFailed && e.code == ErrorCode.OutcomeUnknown
-        val unheard = e is ConnectionLost && !e.unsent
-        return StepProblem(step, if (unheard) "The answer was lost, so it may have been done." else explain(e), lost)
+        val lost = mayHaveBeenDone(e)
+        return StepProblem(step, if (lost && e is ConnectionLost) "The answer was lost, so it may have been done." else explain(e), lost)
     }
 
     private val workPrefs = app.getSharedPreferences("work", android.content.Context.MODE_PRIVATE)
@@ -578,30 +608,55 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         controller.readConversation(session, checkpoint)
     fun rewatch(session: String) = controller.rewatch(session)
 
-    /** What is being sent to each conversation, outliving its screens. */
-    internal val outgoing = OutgoingMessages()
+    /**
+     * Sends [draft]; [done] says whether the computer took it. Its files go to
+     * the computer first, which [progress] follows; see [RemoteController.sendFiles].
+     */
+    fun send(session: String, draft: Draft, mode: SendMode, progress: (Float?) -> Unit, done: (Boolean) -> Unit) = act(
+        onSuccess = { done(true) },
+        onFailure = { done(false) },
+        explain = { e ->
+            if (draft.files.isNotEmpty() && e is RequestFailed && !mayHaveBeenDone(e) && wentTo(session) != null) {
+                "The chat moved while your files were on their way, so your message wasn’t sent. Send it again."
+            } else {
+                explainUnsent(e)
+            }
+        },
+    ) {
+        val text = draft.text.trim()
+        val chat = remote.value.sessions?.firstOrNull { it.id == session }?.let(::sessionTitle) ?: "Conversation"
+        val key = unconfirmed.begin(settings.value.computer, session, chat, draft)
+        val goes: suspend (String?) -> Unit = { service -> unconfirmed.goes(key, service) }
+        try {
+            if (draft.files.isEmpty()) {
+                controller.send(session, text, mode, draft.images, key, goes)
+            } else {
+                controller.sendFiles(session, text, mode, draft.images, draft.files.map(drafts::outgoing), progress, key, goes)
+            }
+        } catch (e: CancellationException) {
+            // The app is closing, unless the person stopped it: next time it says so.
+            throw e
+        } catch (e: Exception) {
+            unconfirmed.ended(key, unknown = mayHaveBeenDone(e))
+            throw e
+        }
+        unconfirmed.ended(key, unknown = false)
+    }
 
-    /** Sends a message; [done] says whether the computer took it. */
-    fun send(session: String, text: String, mode: SendMode, images: List<ImageAttachment>, done: (Boolean) -> Unit) =
-        act(onSuccess = { done(true) }, onFailure = { done(false) }, explain = ::explainUnsent) { controller.send(session, text, mode, images) }
+    /** Stops the message to [session] while its files are still on their way; the draft stays. */
+    fun stopSending(session: String) {
+        if (outgoing.cancel(session)) unconfirmed.stopped(wentTo(session) ?: session)
+    }
 
-    /** [send] with [files], which go to the computer first; see [RemoteController.sendFiles]. */
-    fun sendFiles(
-        session: String,
-        text: String,
-        mode: SendMode,
-        images: List<ImageAttachment>,
-        files: List<DraftFile>,
-        progress: (Float?) -> Unit,
-        done: (Boolean) -> Unit,
-    ) = act(onSuccess = { done(true) }, onFailure = { done(false) }, explain = ::explainUnsent) {
-        controller.sendFiles(session, text, mode, images, files.map(drafts::outgoing), progress)
+    /** Forgets a message that wasn't sent, or may not have been, with its draft. */
+    fun discardUnsent(key: String) {
+        viewModelScope.launch { unconfirmed.discard(key) }
     }
 
     /** Why a message is still a draft: one the connection was lost under may have arrived. */
     private fun explainUnsent(e: Exception): String =
-        if (e is ConnectionLost && !e.unsent) {
-            "The connection was lost before the computer answered. Your message may have arrived: check the conversation before sending it again."
+        if (mayHaveBeenDone(e)) {
+            "Your message may have been sent: the computer didn’t confirm it. Check the chat before sending it again."
         } else {
             explain(e)
         }
@@ -612,14 +667,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun readDetail(request: Call.ReadDetail) = controller.readDetail(request)
 
 
-    fun interrupt(session: String) = act { controller.interrupt(session) }
+    fun interrupt(session: String) = change { controller.interrupt(session) }
 
-    fun removeQueued(session: String, id: String) = act { controller.removeQueued(session, id) }
-    fun sendQueuedNow(session: String) = act { controller.sendQueuedNow(session) }
-    fun setModel(session: String, model: String, reasoning: String?) = act { controller.setModel(session, model, reasoning) }
-    fun setPermissionMode(session: String, mode: String) = act { controller.setPermissionMode(session, mode) }
-    fun setFastMode(session: String, enabled: Boolean) = act { controller.setFastMode(session, enabled) }
-    fun compact(session: String) = act { controller.compact(session) }
+    fun removeQueued(session: String, id: String) = change { controller.removeQueued(session, id) }
+    fun sendQueuedNow(session: String) = change { controller.sendQueuedNow(session) }
+    fun setModel(session: String, model: String, reasoning: String?) = change { controller.setModel(session, model, reasoning) }
+    fun setPermissionMode(session: String, mode: String) = change { controller.setPermissionMode(session, mode) }
+    fun setFastMode(session: String, enabled: Boolean) = change { controller.setFastMode(session, enabled) }
+    fun compact(session: String) = change { controller.compact(session) }
+
+    /** Changes a watched conversation, which shows how it stands as soon as the computer is back. */
+    private fun change(block: suspend () -> Unit) = act(explain = ::explainChange, block = block)
 
     fun loadEarlier(session: String) = act { controller.loadEarlier(session) }
 
@@ -882,7 +940,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun goOnFailure(e: Exception): String =
-        if (mayHaveStarted(e)) "The answer was lost, so it may have started. Try again to find out; it won't start twice." else explain(e)
+        if (mayHaveBeenDone(e)) "The answer was lost, so it may have started. Try again to find out; it won't start twice." else explain(e)
 
     private fun computer(): String = settings.value.let { computerName(it.name, remote.value.welcome?.host, it.host) }
 
@@ -924,6 +982,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         throw e
     } catch (e: Exception) {
         explain(e)
+    }
+
+    /** Why a change wasn't made, or may have been. */
+    private fun explainChange(e: Exception): String = when {
+        mayHaveBeenDone(e) && e is ConnectionLost ->
+            "The answer was lost, so it may have been done. The chat shows how it stands once the computer is back."
+        else -> explain(e)
     }
 
     private fun explain(e: Exception): String = when {

@@ -85,7 +85,7 @@ class StartFailed(val step: StartStep, override val cause: Exception) : Exceptio
      * again with the same [WorkStarter] finds out without doing it twice.
      */
     val uncertain: Boolean
-        get() = (cause is ConnectionLost && !cause.unsent) || (cause as? RequestFailed)?.code == ErrorCode.OutcomeUnknown
+        get() = mayHaveBeenDone(cause)
 }
 
 /** What a start's agent is, apart from its first message. */
