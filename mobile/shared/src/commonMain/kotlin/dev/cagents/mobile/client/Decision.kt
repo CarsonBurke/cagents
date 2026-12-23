@@ -29,18 +29,47 @@ enum class Stake {
 }
 
 private val REFUSALS = listOf("deny", "decline", "reject", "cancel", "abort")
-// Codex's "Allow and remember" keeps a rule past the session.
 private val BREADTH = listOf("session", "always", "every", "remember")
+
+// How a label starts for an answer that keeps a rule past its request
+// (`ALLOW_AND_REMEMBER` in src/chat.rs). What follows names the rule, and a
+// command or a host can hold any of the words above.
+private const val ALLOW_AND_REMEMBER = "Allow and remember"
+private const val DENY_AND_REMEMBER = "Deny and remember"
+
+/** Whether this is a decision Codex offers with terms, so it does more than answer (`decides_with_terms` in src/chat.rs). */
+private val Choice.decidesWithTerms: Boolean
+    get() = id.startsWith("decision-") && description.isNotEmpty()
 
 /** Whether the ID or the label mentions [word]: a provider can leave the meaning in either. */
 private fun Choice.mentions(word: String) = id.contains(word, ignoreCase = true) || label.contains(word, ignoreCase = true)
 
 val Choice.stake: Stake
     get() = when {
+        label.startsWith(DENY_AND_REMEMBER) -> Stake.Refuse
+        label.startsWith(ALLOW_AND_REMEMBER) -> Stake.Session
         REFUSALS.any { mentions(it) } -> Stake.Refuse
-        BREADTH.any { mentions(it) } -> Stake.Session
+        decidesWithTerms || BREADTH.any { mentions(it) } -> Stake.Session
         else -> Stake.Once
     }
+
+/** Whether the label goes on to name the rule it keeps, so all of it has to be read. */
+private val Choice.namesRule: Boolean
+    get() = listOf(ALLOW_AND_REMEMBER, DENY_AND_REMEMBER).any { label.startsWith("$it ") }
+
+/**
+ * The rows [actions] are shown in, in their order: two to a row, except that
+ * one naming the rule it keeps has a row to itself, so its label fits.
+ */
+fun buttonRows(actions: List<Choice>): List<List<Choice>> =
+    actions.fold(emptyList()) { rows, action ->
+        val open = rows.lastOrNull()?.singleOrNull()?.takeUnless { it.namesRule || action.namesRule }
+        if (open == null) rows + listOf(listOf(action)) else rows.dropLast(1) + listOf(listOf(open, action))
+    }
+
+// What an ACP agent's answers say when they settle this request alone
+// (`ACP_ALLOW_ONCE_DESCRIPTION` in src/chat.rs).
+private val ONCE = setOf("Allow this time", "Refuse this time")
 
 /** The prefix of a plan's approving actions, as `approve:acceptEdits` (`PLAN_APPROVAL` in src/chat.rs). */
 private const val PLAN_APPROVAL = "approve:"
@@ -147,6 +176,17 @@ class Decision(val request: PendingRequest, directory: String? = null) {
 
     /** The ways to refuse, in the provider's order. */
     val refusals: List<Choice> = request.actions.filter { it != primary && it.stake == Stake.Refuse }
+
+    /**
+     * The answers whose descriptions say more than their labels, such as what
+     * a scoped grant would allow or a remembered refusal would block, so that
+     * none of them is a blind choice.
+     */
+    val described: List<Choice> = when (kind) {
+        DecisionKind.Question -> emptyList()
+        DecisionKind.Plan -> alternatives
+        else -> listOfNotNull(primary) + alternatives + refusals
+    }.filter { it.description.isNotBlank() && it.description !in ONCE }
 
     /** The questions asked, for a question; a form's fields, for consent; a plan's feedback. */
     val fields: List<RequestField> get() = request.fields

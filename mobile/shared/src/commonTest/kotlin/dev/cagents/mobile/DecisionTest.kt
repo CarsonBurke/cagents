@@ -4,6 +4,7 @@ import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.client.DecisionKind
 import dev.cagents.mobile.client.FieldValue
 import dev.cagents.mobile.client.Stake
+import dev.cagents.mobile.client.buttonRows
 import dev.cagents.mobile.client.choose
 import dev.cagents.mobile.client.initialAnswers
 import dev.cagents.mobile.client.stake
@@ -94,6 +95,54 @@ class DecisionTest {
         // Remembering a rule is as broad as the session or broader, never allowing once.
         assertEquals(listOf("decision-1", "decision-2"), decision.alternatives.map { it.id })
         assertEquals(listOf("decision-3", "decision-4"), decision.refusals.map { it.id })
+    }
+
+    @Test
+    fun aRememberedRuleIsReadByItsStartWhateverItNames() {
+        // terms.rs names the command or the host each rule covers.
+        val decision = Decision(
+            claudeBash.copy(
+                actions = listOf(
+                    choice("decision-0", "Allow once"),
+                    choice("decision-1", "Allow and remember npm run cancel-jobs", "Remembers commands starting with: npm run cancel-jobs"),
+                    choice("decision-2", "Deny and remember always.example.com", "Remembers to refuse network access to always.example.com"),
+                ),
+            ),
+        )
+        assertEquals("decision-0", decision.primary?.id)
+        assertEquals(listOf("decision-1"), decision.alternatives.map { it.id })
+        assertEquals(listOf("decision-2"), decision.refusals.map { it.id })
+        // What each rule covers is written out, a refusal's as well as a grant's.
+        assertEquals(listOf("decision-1", "decision-2"), decision.described.map { it.id })
+    }
+
+    @Test
+    fun anAnswerThatNamesItsRuleHasARowToItself() {
+        val npm = choice("decision-1", "Allow and remember npm install")
+        val host = choice("decision-2", "Allow and remember registry.npmjs.org")
+        val block = choice("decision-3", "Deny and remember registry.npmjs.org")
+        val deny = choice("decision-4", "Deny")
+        val stop = choice("decision-5", "Cancel")
+        assertEquals(listOf(listOf(npm), listOf(host), listOf(block), listOf(deny)), buttonRows(listOf(npm, host, block, deny)))
+        assertEquals(listOf(listOf(deny), listOf(npm), listOf(stop)), buttonRows(listOf(deny, npm, stop)))
+        assertEquals(listOf(listOf(deny, stop), listOf(npm)), buttonRows(listOf(deny, stop, npm)))
+        assertEquals(emptyList(), buttonRows(emptyList()))
+    }
+
+    @Test
+    fun aDecisionWithTermsThisVersionCannotReadIsNeverTheMainAnswer() {
+        val decision = Decision(
+            claudeBash.copy(
+                actions = listOf(
+                    choice("decision-0", "Accept for folder", "path: /srv"),
+                    choice("decision-1", "Allow once"),
+                    choice("decision-2", "Deny"),
+                ),
+            ),
+        )
+        assertEquals("decision-1", decision.primary?.id)
+        assertEquals(listOf("decision-0"), decision.alternatives.map { it.id })
+        assertEquals(listOf("decision-0"), decision.described.map { it.id })
     }
 
     @Test

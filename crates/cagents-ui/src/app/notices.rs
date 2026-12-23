@@ -862,6 +862,16 @@ pub(super) fn notice_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a,
         .width(Length::Fill)
         .into()
 }
+
+/// What a confirmation would lose, in the warning color.
+pub(super) fn notice_warning<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    widget::text::body(text)
+        .class(cosmic::theme::Text::Custom(design::warning_text))
+        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .into()
+}
+
 /// The command a notice ends with, on its own line across the notice's
 /// whole width, with a control, `copy_id`, that copies it (see
 /// [`command_text`]).
