@@ -520,7 +520,7 @@ mod tests {
                 report.as_ref(),
             )
             .unwrap()
-            .and_then(|hint| recipe_from_hint(&hint))
+            .and_then(|(hint, _)| recipe_from_hint(&hint))
         };
         assert_eq!(observe(None), Some(launch.clone()));
         let session = || {
@@ -629,7 +629,7 @@ mod tests {
             Some(&report),
         );
         assert_eq!(hint, Ok(None));
-        let (saved_hint, live_report) = recovery_evidence(hint, Some(report.clone()))
+        let (saved_hint, live_report) = recovery_evidence(Ok(None), Some(report.clone()))
             .resolve()
             .unwrap()
             .unwrap();

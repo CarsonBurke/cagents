@@ -10,8 +10,9 @@
 //!
 //! The automation's own prompt says how to judge; this module adds the
 //! prompts themselves and the reply contract after it, and checks the reply
-//! down to exactly one of the answers each prompt offers. A prompt not
-//! answered within [`ANSWER_WINDOW_MS`] stays the person's.
+//! down to exactly one of the answers each prompt offers. A prompt waits as
+//! long as its decision takes: the person can answer it at any time, and an
+//! answer is taken only while that very prompt still waits.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -22,9 +23,6 @@ use crate::{
     model::{AgentId, TerminalId},
 };
 
-/// A prompt not answered within this long after it first appeared stays for
-/// the person; a later answer is dropped.
-pub const ANSWER_WINDOW_MS: u64 = 60 * 1000;
 /// Prompts one run decides at most.
 pub const MAX_PROMPTS_PER_TURN: usize = 8;
 /// Decisions one history reply holds at most.
@@ -36,15 +34,58 @@ pub const NOTE_ID_PREFIX: &str = "permission-review:";
 
 /// Which automation answers each live session's prompts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Status {
     /// Every live session an enabled automation would answer, whether or
     /// not it is turned off for the session.
     pub sessions: Vec<Coverage>,
     /// The prompts no automation will answer, which stay the person's:
-    /// those left for them or not decided in time, and those already
+    /// those left for them or whose run failed, and those already
     /// waiting when the automation was turned on. Kept for a day after each
     /// was last seen.
-    pub left: Vec<Left>,
+    pub left: Vec<PromptRef>,
+    /// The prompts a run is deciding now. One an automation covers that is
+    /// in no list waits for its next run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deciding: Vec<PromptRef>,
+    /// The prompts whose run failed and that another will decide after a
+    /// while.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retrying: Vec<PromptRef>,
+}
+
+/// The layout the numbered protocol recorded. Postcard is positional, so a
+/// field added since travels only as the JSON a status is always sent as; see
+/// [`crate::terminal_ipc::named::AutomationJson`].
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Status", rename = "Status")]
+struct BaselineStatus {
+    sessions: Vec<Coverage>,
+    left: Vec<PromptRef>,
+    #[serde(skip)]
+    deciding: Vec<PromptRef>,
+    #[serde(skip)]
+    retrying: Vec<PromptRef>,
+}
+
+impl Serialize for Status {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            Status::serialize(self, serializer)
+        } else {
+            BaselineStatus::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Status {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            Status::deserialize(deserializer)
+        } else {
+            BaselineStatus::deserialize(deserializer)
+        }
+    }
 }
 
 /// The automation that answers one session's prompts.
@@ -59,9 +100,9 @@ pub struct Coverage {
     pub on: bool,
 }
 
-/// A prompt no automation will answer.
+/// A prompt waiting in a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Left {
+pub struct PromptRef {
     pub session: TerminalId,
     pub request_id: String,
 }
@@ -76,11 +117,25 @@ impl Status {
 
     /// The IDs of `session`'s prompts that no automation will answer.
     pub fn left_in(&self, session: TerminalId) -> impl Iterator<Item = &str> {
-        self.left
-            .iter()
-            .filter(move |left| left.session == session)
-            .map(|left| left.request_id.as_str())
+        requests_in(&self.left, session)
     }
+
+    /// The IDs of `session`'s prompts that a run is deciding now.
+    pub fn deciding_in(&self, session: TerminalId) -> impl Iterator<Item = &str> {
+        requests_in(&self.deciding, session)
+    }
+
+    /// The IDs of `session`'s prompts that wait to be tried again.
+    pub fn retrying_in(&self, session: TerminalId) -> impl Iterator<Item = &str> {
+        requests_in(&self.retrying, session)
+    }
+}
+
+fn requests_in(prompts: &[PromptRef], session: TerminalId) -> impl Iterator<Item = &str> {
+    prompts
+        .iter()
+        .filter(move |prompt| prompt.session == session)
+        .map(|prompt| prompt.request_id.as_str())
 }
 
 /// What an automation did about one prompt.
@@ -96,7 +151,8 @@ pub enum Outcome {
     Deferred,
     /// The person, or the provider, settled the prompt first.
     Superseded,
-    /// No answer came within [`ANSWER_WINDOW_MS`]; the prompt stays.
+    /// No answer came within the minute a prompt once had. Only in
+    /// decisions recorded before prompts waited for theirs.
     TimedOut,
     /// It could not answer; the prompt stays.
     Failed,
@@ -466,27 +522,46 @@ pub struct Verdict {
     pub reason: String,
 }
 
-#[derive(Deserialize)]
-struct Verdicts {
-    prompts: Vec<Verdict>,
+/// The reviewer's reply, each decision read on its own, so that one it got
+/// wrong leaves only that prompt for the person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdicts(Vec<serde_json::Value>);
+
+impl Verdicts {
+    /// The decision about the prompt the reply names `reference`.
+    pub fn get(&self, reference: &str) -> Result<Verdict, String> {
+        let mut entries = self
+            .0
+            .iter()
+            .filter(|entry| entry["ref"].as_str() == Some(reference));
+        let entry = entries
+            .next()
+            .ok_or("The automation did not decide this prompt")?;
+        if entries.next().is_some() {
+            return Err("The automation decided this prompt more than once".into());
+        }
+        Verdict::deserialize(entry)
+            .map_err(|error| format!("The automation's decision is malformed: {error}"))
+    }
 }
 
 /// The verdicts in the reviewer's reply: the last JSON object in it with a
 /// `prompts` list, whether or not it is fenced as code.
-pub fn parse_verdicts(reply: &str) -> Result<Vec<Verdict>, String> {
+pub fn parse_verdicts(reply: &str) -> Result<Verdicts, String> {
     let starts: Vec<_> = reply.match_indices('{').map(|(at, _)| at).collect();
     for start in starts.into_iter().rev() {
         let mut stream =
             serde_json::Deserializer::from_str(&reply[start..]).into_iter::<serde_json::Value>();
-        let Some(Ok(value)) = stream.next() else {
+        let Some(Ok(mut value)) = stream.next() else {
             continue;
         };
-        if value.get("prompts").is_none() {
+        let Some(prompts) = value.get_mut("prompts") else {
             continue;
-        }
-        return serde_json::from_value::<Verdicts>(value)
-            .map(|verdicts| verdicts.prompts)
-            .map_err(|error| format!("The automation's reply is malformed: {error}"));
+        };
+        return match prompts.take() {
+            serde_json::Value::Array(prompts) => Ok(Verdicts(prompts)),
+            _ => Err("The automation's reply is malformed: its decisions are not a list".into()),
+        };
     }
     Err("The automation's reply has no decisions".into())
 }

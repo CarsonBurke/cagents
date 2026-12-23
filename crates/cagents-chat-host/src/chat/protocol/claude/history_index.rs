@@ -407,12 +407,17 @@ pub(super) struct HistoryNode {
     pub(super) visible: bool,
     /// What the agent said or did.
     pub(super) assistant: bool,
-    /// The reader's message Claude Code took into a running turn.
+    /// The reader's message Claude Code took into a running turn, as against
+    /// one cagents delivered there.
     pub(super) queued_reader: bool,
     pub(super) message: bool,
     pub(super) task_notice: bool,
     pub(super) top_level: bool,
     pub(super) turn_boundary: bool,
+    /// Where the record begins or ends a turn, whether the reader's own
+    /// message began the work that follows. A compaction's summary does
+    /// neither: the turn it was made in goes on.
+    pub(super) asks: Option<bool>,
     pub(super) tool_result_carrier: bool,
     pub(super) range: (u64, u64, usize),
     pub(super) order: usize,
@@ -448,8 +453,15 @@ pub(super) struct Compaction {
 /// [`TurnWork`](crate::chat::turn_work::TurnWork) places them live. Claude
 /// Code writes the prompt that begins a turn as a `user` record and one it
 /// takes into a running turn as an attachment, so only an attachment, after
-/// something the agent said or did in that turn, is a steer.
-pub(super) fn index_steers(nodes: &HashMap<String, HistoryNode>, chain: &[Link]) -> HashSet<u64> {
+/// something the agent said or did in a turn the reader began, is a steer.
+///
+/// `branch` holds every record that leads to the newest: a turn can begin
+/// with one that is never shown, which `chain` leaves out.
+pub(super) fn index_steers(
+    nodes: &HashMap<String, HistoryNode>,
+    branch: &HashSet<&str>,
+    chain: &[Link],
+) -> HashSet<u64> {
     let mut steers = HashSet::new();
     if !nodes
         .values()
@@ -462,17 +474,32 @@ pub(super) fn index_steers(nodes: &HashMap<String, HistoryNode>, chain: &[Link])
         .filter(|node| node.visible && node.top_level)
         .map(|node| (node.range.0, node))
         .collect();
-    let mut worked = false;
+    let mut unshown: Vec<(u64, bool)> = branch
+        .iter()
+        .filter_map(|id| nodes.get(*id))
+        .filter(|node| !node.visible)
+        .filter_map(|node| Some((node.range.0, node.asks?)))
+        .collect();
+    unshown.sort_unstable();
+    let mut unshown = unshown.into_iter().peekable();
+    let (mut asked, mut worked) = (false, false);
     for offset in chain.iter().filter_map(Link::offset) {
+        while let Some((_, asks)) = unshown.next_if(|(at, _)| *at < offset) {
+            (asked, worked) = (asks, false);
+        }
         let Some(node) = by_offset.get(&offset) else {
             continue;
         };
-        if node.turn_boundary {
-            worked = false;
+        if let Some(asks) = node.asks {
+            (asked, worked) = (asks, false);
         } else if node.assistant {
             worked = true;
-        } else if node.queued_reader && worked {
-            steers.insert(offset);
+        } else if node.queued_reader {
+            if asked && worked {
+                steers.insert(offset);
+            } else {
+                (asked, worked) = (true, false);
+            }
         }
     }
     steers

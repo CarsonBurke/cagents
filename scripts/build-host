@@ -1236,13 +1236,31 @@ def build_environment(environment, auth):
     return environment
 
 
-def follow_parent(parent):
-    """A killed build-host takes its command with it."""
+@contextlib.contextmanager
+def signals_held():
+    """Holds back this thread's signals, and yields the mask to restore in a
+    command started meanwhile. One that arrives between the command's start
+    and what would end it, a handler or a `finally`, would otherwise leave
+    the command, or its background jobs, running."""
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    try:
+        # One already here can raise from this call, with the rest blocked.
+        signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+        yield mask
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def follow_parent(parent, mask=None):
+    """A killed build-host takes its command with it. `mask` is what
+    `signals_held` yielded, if the command starts within it."""
     import ctypes
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
     if os.getppid() != parent:
         os._exit(143)
+    if mask is not None:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
 MANAGER_VARIABLES = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
@@ -1410,27 +1428,7 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
     # builds, unscoped builds, and commands with no peak forecast.
     swap = SwapSampler() if sample_swap and peak_read is None and extra_share_count() else None
     parent = os.getpid()
-    try:
-        group = group and not scoped
-        child = subprocess.Popen(command, env=environment, close_fds=False,
-                                 stdout=subprocess.PIPE if capture else None,
-                                 process_group=0 if group else None,
-                                 preexec_fn=lambda: follow_parent(parent))
-    except BaseException as error:
-        if peak_read is not None:
-            os.close(peak_read)
-        if not isinstance(error, OSError):
-            raise
-        say(f"build-host: {command[0]}: {error.strerror}")
-        status = 127 if isinstance(error, FileNotFoundError) else 126
-        return (status, b"") if capture else status
-    finally:
-        if peak_write is not None:
-            os.close(peak_write)
-    output = []
-    if capture:
-        reader = threading.Thread(target=lambda: output.append(child.stdout.read()), daemon=True)
-        reader.start()
+    group = group and not scoped
     interrupted = []
 
     def signal_command(number):
@@ -1445,7 +1443,28 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
             signal_command(signal.SIGINT)
             interrupted.append((number, time.monotonic()))
 
-    previous = {number: signal.signal(number, forward) for number in SIGNALS}
+    with signals_held() as mask:
+        try:
+            child = subprocess.Popen(command, env=environment, close_fds=False,
+                                     stdout=subprocess.PIPE if capture else None,
+                                     process_group=0 if group else None,
+                                     preexec_fn=lambda: follow_parent(parent, mask))
+        except BaseException as error:
+            if peak_read is not None:
+                os.close(peak_read)
+            if not isinstance(error, OSError):
+                raise
+            say(f"build-host: {command[0]}: {error.strerror}")
+            status = 127 if isinstance(error, FileNotFoundError) else 126
+            return (status, b"") if capture else status
+        finally:
+            if peak_write is not None:
+                os.close(peak_write)
+        previous = {number: signal.signal(number, forward) for number in SIGNALS}
+        output = []
+        if capture:
+            reader = threading.Thread(target=lambda: output.append(child.stdout.read()), daemon=True)
+            reader.start()
     contended_since = None
     yielded_at = None
     started = now = time.monotonic()
@@ -1603,21 +1622,23 @@ class Probe:
             environment = {key: value for key, value in environment.items()
                            if key not in MANAGER_VARIABLES} | manager_environment_only()
         parent = os.getpid()
-        try:
-            child = subprocess.Popen(command, env=environment,
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, process_group=0,
-                                     preexec_fn=lambda: follow_parent(parent))
-        except OSError:
-            # The build with its shares reports it, as it would have.
-            raise Stale
+        child = None
         streams = {}
-        readers = [threading.Thread(target=lambda name=name, stream=stream:
-                                    streams.__setitem__(name, stream.read()), daemon=True)
-                   for name, stream in (("stdout", child.stdout), ("stderr", child.stderr))]
-        for reader in readers:
-            reader.start()
+        readers = []
         try:
+            with signals_held() as mask:
+                try:
+                    child = subprocess.Popen(command, env=environment,
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                             stderr=subprocess.PIPE, process_group=0,
+                                             preexec_fn=lambda: follow_parent(parent, mask))
+                except OSError:
+                    # The build with its shares reports it, as it would have.
+                    raise Stale
+                for name, stream in (("stdout", child.stdout), ("stderr", child.stderr)):
+                    readers.append(threading.Thread(target=lambda name=name, stream=stream:
+                                                    streams.__setitem__(name, stream.read()), daemon=True))
+                    readers[-1].start()
             while True:
                 try:
                     status = child.wait(timeout=PROBE_TICK)
@@ -1628,18 +1649,19 @@ class Probe:
                         or tree_memory(child.pid) > PROBE_MEMORY):
                     raise Stale
         finally:
-            # What it started, still running or left behind, ends with it.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(child.pid, signal.SIGKILL)
-            # The scope also holds what left the group, as with setsid.
-            if self.scoped:
-                with contextlib.suppress(OSError, subprocess.SubprocessError):
-                    systemctl("kill", "--signal=SIGKILL", unit)
-            child.wait()
-            for reader in readers:
-                reader.join()
-            child.stdout.close()
-            child.stderr.close()
+            if child is not None:
+                # What it started, still running or left behind, ends with it.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                # The scope also holds what left the group, as with setsid.
+                if self.scoped:
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        systemctl("kill", "--signal=SIGKILL", unit)
+                child.wait()
+                for reader in readers:
+                    reader.join()
+                child.stdout.close()
+                child.stderr.close()
         # The guard ends the probe's process group at a compile. Killed by
         # something else, such as the kernel out of memory, a probe says
         # nothing of the build either.

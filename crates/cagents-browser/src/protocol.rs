@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -123,6 +123,23 @@ pub const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PaneId(pub u64);
+
+impl PaneId {
+    /// The `number`th pane the host opened for a page. The UI numbers its
+    /// own from one, and never gets this far.
+    pub const fn opened(number: u64) -> Self {
+        Self(1 << 63 | number)
+    }
+}
+
+/// A pane the host opened for a page: see [`Event::Popup`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Opened {
+    pub pane: PaneId,
+    /// The page asked for a window of its own rather than a tab, as sign-ins
+    /// do, and most likely waits for its answer.
+    pub window: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Size {
@@ -390,6 +407,27 @@ pub enum Request {
     },
     Stop {
         pane: PaneId,
+    },
+    /// Finds `text` in the page and selects its first match, answered with
+    /// [`Event::Found`].
+    Find {
+        pane: PaneId,
+        text: String,
+        match_case: bool,
+        forward: bool,
+        /// Go to the match after the selected one, or before it, rather than
+        /// search anew.
+        next: bool,
+    },
+    /// Forgets what [`Request::Find`] found, leaving the match selected.
+    StopFinding {
+        pane: PaneId,
+    },
+    /// Shows the page one step larger (`1`) or smaller (`-1`), or at its own
+    /// size (`0`), answered with [`Event::Zoomed`].
+    Zoom {
+        pane: PaneId,
+        step: i8,
     },
     Resize {
         pane: PaneId,
@@ -918,6 +956,21 @@ pub enum Event {
         pane: PaneId,
         title: Option<String>,
     },
+    /// Match `current` of `total` is selected in the page, counted from one;
+    /// none has been until `current` is. Counts grow as a long page is
+    /// searched.
+    Found {
+        pane: PaneId,
+        current: u32,
+        total: u32,
+    },
+    /// The page now shows at `percent` of its own size. Chromium keeps a size
+    /// for each site, so zooming one pane says so for every pane on the site,
+    /// and a pane that goes to another site may change size.
+    Zoomed {
+        pane: PaneId,
+        percent: u32,
+    },
     Loading {
         pane: PaneId,
         loading: bool,
@@ -1006,10 +1059,15 @@ pub enum Event {
         pane: PaneId,
         id: u64,
     },
-    /// The page asked to open a window, which the host did not open.
+    /// The page asked to open a window. The person's page has it open
+    /// already, in a pane the host named with [`PaneId::opened`]: hidden,
+    /// with the opener's size, scale and frames, and reaching its opener as
+    /// `window.opener`. The UI shows that pane or closes it. An agent's page
+    /// has nothing open; its agent's daemon decides.
     Popup {
         pane: PaneId,
         url: Option<String>,
+        opened: Option<Opened>,
     },
     /// The person asked an agent's pane to go to, or open a window at, an
     /// address of `scheme` that it may not: by the address bar, or a press
@@ -1201,6 +1259,7 @@ impl Request {
                 clip(key, MAX_KEY_NAME);
                 clip(code, MAX_KEY_NAME);
             }
+            Self::Find { text, .. } => clip(text, MAX_TEXT),
             Self::Ime {
                 ime: Ime::Preedit { text, .. } | Ime::Commit { text },
                 ..
@@ -1306,6 +1365,8 @@ impl Event {
             | Self::Frame { pane, .. }
             | Self::Address { pane, .. }
             | Self::Title { pane, .. }
+            | Self::Found { pane, .. }
+            | Self::Zoomed { pane, .. }
             | Self::Loading { pane, .. }
             | Self::Document { pane, .. }
             | Self::History { pane, .. }
@@ -1741,6 +1802,7 @@ mod tests {
             Event::Popup {
                 pane: PaneId(1),
                 url: Some(huge.clone()),
+                opened: None,
             },
             Event::Failed {
                 pane: None,

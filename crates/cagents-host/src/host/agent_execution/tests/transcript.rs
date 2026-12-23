@@ -1371,3 +1371,78 @@ fn a_shell_keeps_the_conversation_of_the_agent_that_left_it() {
         other => Err(other),
     });
 }
+
+/// An agent on its way out lets go of its conversation before it is gone. A
+/// look in between finds it in none, or in the one its command line names,
+/// and must not lose the one it was in.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_keeps_a_conversation_its_agent_let_go_of_before_leaving() {
+    if isolated("host::agent_execution::tests::transcript::a_shell_keeps_a_conversation_its_agent_let_go_of_before_leaving").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    let agy = install_agy_terminal(root).to_string_lossy().into_owned();
+    let home = root.join("home");
+    let (id, terminal) = open_terminal(&host, root, "/bin/sh", &["-i"]);
+    let say = |text: &str| terminal.input(format!("{text}\r")).unwrap();
+    let session = id.to_string();
+    // Asking looks at once, where the worker's own looks space out.
+    let shows = |conversation: &str| {
+        let hint = terminal.observe_conversation().unwrap().hint;
+        hint.is_some_and(|hint| hint.contains(conversation))
+    };
+
+    let launched = "45b36806-695e-4c11-a704-bccc3406e757";
+    let mut known = Vec::new();
+    for command in [agy.clone(), format!("{agy} --conversation {launched}")] {
+        say(&command);
+        eventually(
+            || matches!(terminal.observe_agent(), Ok(Some(_))),
+            "agy was never recognized",
+        );
+        // The conversation it goes on to be in is not the one it was started
+        // with.
+        say("/clear");
+        let new = |known: &[String]| {
+            agy_conversations(&home)
+                .into_iter()
+                .find(|id| id != launched && !known.contains(id))
+        };
+        eventually(|| new(&known).is_some(), "agy never cleared");
+        let conversation = new(&known).unwrap();
+        say("Inspect the started conversation");
+        eventually(
+            || agy_steps(&home, &conversation) == 2,
+            "agy never answered",
+        );
+        let expected = [
+            "user: Inspect the started conversation".to_owned(),
+            format!(
+                "agent: Fixture reply in conversation {}.",
+                &conversation[..8]
+            ),
+        ];
+        eventually(|| shows(&conversation), "agy never showed its conversation");
+
+        say("/release");
+        eventually(|| !shows(&conversation), "agy never let go");
+        // It still runs, and is not in it now.
+        eventually(
+            || read(&host, &Authority::default(), query(&conversation, None, 10)).is_err(),
+            "the conversation agy let go of still names it",
+        );
+
+        say("/exit");
+        for handle in [&session, &conversation] {
+            let left = read_until(&host, handle, |reading| match reading {
+                Ok(page) if page.session.exited => Ok(page),
+                other => Err(other),
+            });
+            assert_eq!(left.session.session.id, id);
+            assert_eq!(texts(&left), expected);
+        }
+        known.push(conversation);
+    }
+}
