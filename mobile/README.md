@@ -53,6 +53,9 @@ What it does:
 - **Messages.** Send a message. While a turn runs, steer it now or queue the
   message for after it, or stop the turn. Use the attachment button to send
   a photo to a conversation that accepts images.
+- **Sharing.** Share text or files from another app to cagents and choose the
+  computer and chat they go to. They join the message you are writing there;
+  nothing is sent until you send it. Text can start a new chat instead.
 - **App lock.** Opening the app, or coming back to it after a minute away,
   asks for your fingerprint, face or screen lock. A link that opened the
   app, such as a pairing code, waits behind the lock. Turn it off under
