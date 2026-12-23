@@ -11,8 +11,10 @@ asks for the newest finished runs, at most once an INTERVAL, and keeps in
                    failing and that have not passed since
   recovery         what to say of the run that passed
 
-A cancelled run, or one GitHub replaced with a newer one, says nothing. Every
-push to main runs each workflow whole, so one pass clears all that failed.
+A cancelled run, or one GitHub replaced with a newer one, says nothing. Each run
+is of the whole workflow, so one pass clears all that failed. Some workflows run
+only for a push that touches what they cover: no other push has a run, and what
+the last one said stands, also once GitHub's list no longer reaches it.
 
 Beside them, `rust` keeps by commit how the Rust workflow's runs stand; see `rust`.
 
@@ -31,6 +33,7 @@ WORKFLOWS = {
     ".github/workflows/script-contracts.yml": "Script contracts",
     ".github/workflows/script-contracts-more.yml": "Script contracts, more",
     ".github/workflows/mobile.yml": "Mobile app",
+    ".github/workflows/pages.yml": "Deploy website to GitHub Pages",
 }
 TITLES = {path: f"Main GitHub sentinel: {name} failed" for path, name in WORKFLOWS.items()}
 RUST = ".github/workflows/rust.yml"
@@ -50,6 +53,8 @@ COMMITS_SHOWN = 30
 JOBS_SHOWN = 6
 LINES_SHOWN = 25
 LINE_CHARACTERS = 240
+# Of one failed `node --test` test, whose error can hold a whole page.
+ERROR_LINES = 12
 
 
 class Refused(Exception):
@@ -132,9 +137,44 @@ def verdict_lines(verdict):
 
 FAILED_SUITE = re.compile(r"(.+): FAIL \(exit \d+\)$")
 FAILED_TEST = re.compile(r"(FAIL|ERROR): \S")
+# As `node --test` says it, with the error a line or a block below.
+NODE_TEST = re.compile(r"not ok \d+ - \S")
+NODE_ERROR = re.compile(r"  error: (?:'(.*)'|\|-)$")
+# What a file printed while it could not be loaded.
+NODE_LOAD_ERROR = re.compile(r"# (\w*Error: .*)")
 # As the compilers, Gradle and the source checks say it.
 ERROR = re.compile(r"(e: |error(\[\w+\])?: |> Task .* FAILED$|.* > .* FAILED$|Execution failed for )")
 STEP, STEP_FAILED = "##[group]Run ", "##[error]"
+
+
+def node_lines(lines):
+    """The failed tests in what `node --test` printed, each error once."""
+    found, said_before = [], set()
+    for index, line in enumerate(lines):
+        if load := NODE_LOAD_ERROR.match(line):
+            # Its lines up to the stack, whose # is escaped.
+            message = [load[1]]
+            for more in lines[index + 1:]:
+                if not more.startswith("# ") or more.startswith(("#     at ", "# Node.js ", "# Subtest: ")):
+                    break
+                message.append(more[2:].replace("\\#", "#"))
+        elif NODE_TEST.match(line):
+            found.append(line)
+            continue
+        elif error := NODE_ERROR.match(line):
+            message = [error[1]] if error[1] is not None else []
+            for more in lines[index + 1:] if error[1] is None else []:
+                if not more.startswith("    "):
+                    break
+                message.append(more[4:])
+            if message == ["test failed"]:
+                continue
+        else:
+            continue
+        if (key := tuple(message[1:] or message)) not in said_before:
+            said_before.add(key)
+            found += [f"  {part}" for part in message[:ERROR_LINES]]
+    return found
 
 
 def step_lines(lines):
@@ -151,7 +191,7 @@ def step_lines(lines):
             # A suite whose tests passed says on the next line why it failed.
             if index + 1 < len(lines) and lines[index + 1].startswith(f"{suite[1]} reads "):
                 found.append(f"  {lines[index + 1]}")
-    return (found or tests or [line for line in lines if ERROR.match(line)]
+    return (found or tests or node_lines(lines) or [line for line in lines if ERROR.match(line)]
             or [line for line in lines if line.strip()][-LINES_SHOWN:])
 
 

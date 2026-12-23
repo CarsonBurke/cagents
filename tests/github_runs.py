@@ -19,6 +19,7 @@ import github_runs  # noqa: E402
 
 REPOSITORY = "fixture/repository"
 RUST, SCRIPTS = ".github/workflows/rust.yml", ".github/workflows/script-contracts.yml"
+WEBSITE = ".github/workflows/pages.yml"
 LIST = "actions/runs?"
 
 # Answers each request from a file of [part of the path, status, headers, body].
@@ -213,8 +214,23 @@ class Reading(unittest.TestCase):
         self.run_at(2, "cancelled")
         self.run_at(3, "success", event="workflow_dispatch")
         self.run_at(4, "success", head_repository={"full_name": "someone/fork"})
-        self.run_at(4, "success", path=".github/workflows/pages.yml")
+        self.run_at(4, "success", path=".github/workflows/release.yml")
         self.assertEqual(self.read()[0], {RUST: before})
+
+    def test_a_push_the_website_does_not_run_for_leaves_what_its_last_run_said(self):
+        self.run_at(0, "success", path=WEBSITE)
+        self.run_at(1, "failure", path=WEBSITE)
+        self.job(1, name="Build website", step="Test and build website", log=stamped("##[error]Out of time"))
+        failed = self.read()[0][WEBSITE]
+        self.assertIn(f"[Deploy website to GitHub Pages run 1](https://github.example/runs/101) of main failed", failed["opening"])
+        # Other workflows' runs, first beside it and then in its place on the list.
+        self.run_at(2, "success")
+        self.assertEqual(self.read()[0][WEBSITE], failed)
+        self.runs = []
+        self.run_at(3, "success")
+        self.assertEqual(self.read()[0][WEBSITE], failed)
+        self.run_at(4, "success", path=WEBSITE)
+        self.assertIsNone(self.read()[0][WEBSITE]["detail"])
 
     def test_a_run_going_again_neither_clears_nor_repeats_its_failure(self):
         self.run_at(1, "success")
@@ -326,6 +342,38 @@ BUILD FAILED in 1m
 ##[error]Process completed with exit code 1.
 Post job cleanup.""")), ["> Task :androidApp:compileDebugKotlin FAILED",
                          "e: file:///mobile/Sheet.kt:1185:52 Unresolved reference 'namesRule'."])
+
+    def test_a_node_failure_names_the_tests_and_says_each_error_once(self):
+        self.assertEqual(github_runs.failure_lines(stamped("""##[group]Run npm run build
+TAP version 13
+# Error: broken links in the docs:
+#   docs/guide.md: \\#gone names no heading of docs/guide.md
+#     at renderDocs (docs.js:708:30)
+# Subtest: test/docs.test.js
+not ok 1 - test/docs.test.js
+  ---
+  error: 'test failed'
+  ...
+ok 2 - fine
+not ok 3 - a page
+  ---
+  error: |-
+    broken links in the docs:
+      docs/guide.md: #gone names no heading of docs/guide.md
+  code: 'ERR_TEST_FAILURE'
+  ...
+not ok 4 - a title
+  ---
+  error: 'no title'
+  ...
+# fail 3
+##[error]Process completed with exit code 1.""")), [
+            "  Error: broken links in the docs:",
+            "    docs/guide.md: #gone names no heading of docs/guide.md",
+            "not ok 1 - test/docs.test.js",
+            "not ok 3 - a page",
+            "not ok 4 - a title",
+            "  no title"])
 
     def test_any_other_step_ends_with_what_it_printed_last(self):
         lines = "\n".join(f"line {index}" for index in range(100))

@@ -620,6 +620,26 @@ class LandTests(unittest.TestCase):
         self.assertIn("without a new protocol number", self.output)
         self.assertIsNone(self.merged())
 
+    def test_a_link_that_would_stop_the_website_is_refused_unless_main_has_it(self):
+        def guide(where, text):
+            (where / "docs").mkdir(exist_ok=True)
+            (where / "docs/guide.md").write_text(f"# Guide\n\n## Marks\n\n{text}\n")
+            (where / "website/lib").mkdir(parents=True, exist_ok=True)
+            (where / "website/lib/docs.js").write_text('file: "guide.md",\n')
+
+        guide(self.repo, "See [marks](#marks) and [more](#more).")
+        self.commit("docs: a guide")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("would stop the website deploying: docs/guide.md: #more names no heading of docs/guide.md", self.output)
+        self.assertIsNone(self.merged())
+        # Once main has that link, another change to the guide lands.
+        self.git(self.repo, "push", "-q", "origin", "feature:main")
+        guide(self.repo, "See [marks](#marks) and [more](#more), or not.")
+        self.commit("docs: say less")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land(), 0, self.output)
+
     def test_a_current_protocol_lands(self):
         self.protocol_feature()
         head = self.remote_head()
