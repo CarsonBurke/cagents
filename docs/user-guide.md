@@ -1191,6 +1191,36 @@ the time left in its window; you can pin it to chosen accounts instead.
 Commands an agent asks to save wait under **Waiting for approval** until you
 approve or decline them.
 
+## What agents used
+
+`cagents usage` shows what agents used in the last seven days, by project.
+Every chat on this computer counts, open or closed, with its helpers, whether
+it ran in a chat, in a terminal or outside cagents.
+
+- `--by model` breaks the total down by model instead of project.
+- `--days N` counts N days, today among them.
+- `--account ACCOUNT` counts one account, and `--cagents-only` leaves out what
+  ran outside cagents.
+- `--json` gives scripts the same figures, with the use of every day and each
+  account.
+
+**Share** adds up different agents and models by weighing each response's
+tokens by their API prices. **Reported cost** is what an agent said its work
+cost. **At API prices** is an estimate for the rest; a subscription isn't
+charged it. See [Cost estimates](codex-cost-estimates.md).
+
+An account's weekly limit is put down to projects or models only when the work
+on this computer explains how it filled up. Otherwise the report says it can't
+tell.
+
+The notes under the tables name what is missing: chats whose agent keeps no
+figures or that were deleted before they were counted, and models without a
+known price. The first time, older records are read slowly in the background,
+newest first, and the report says how far back it has got.
+
+Deleting a chat or a project keeps what it used in the totals, without its
+title or any of its text.
+
 ## Settings
 
 Open **Settings** from the gear in the lower-left corner. Valid changes save

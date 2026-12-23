@@ -171,7 +171,14 @@ fn claude(model: &str, speed: Speed, context: Context) -> Option<(Rates, u64)> {
     };
     let times = match speed {
         Speed::Standard => 1,
-        Speed::Fast if matches!(model, "fable-5-2" | "mythos-5-2" | "opus-5-5" | "opus-5") => 2,
+        Speed::Fast
+            if matches!(
+                model,
+                "fable-5-2" | "mythos-5-2" | "opus-5-6" | "opus-5-5" | "opus-5"
+            ) =>
+        {
+            2
+        }
         _ => return None,
     };
     Some((
@@ -317,7 +324,7 @@ mod tests {
         for (model, speed) in [
             ("claude-opus-9", Speed::Standard),
             ("claude-sonnet-5-6", Speed::Fast),
-            ("claude-opus-5-6", Speed::Fast),
+            ("claude-opus-4-8", Speed::Fast),
             ("claude-opus-5-6", Speed::Other),
             ("gpt-6.3-astra", Speed::Other),
             ("gemini-3-pro", Speed::Standard),
