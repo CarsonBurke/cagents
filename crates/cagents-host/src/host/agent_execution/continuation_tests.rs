@@ -1532,7 +1532,9 @@ fn a_refused_close_leaves_the_conversation_to_go_on() {
         .expect_err("its window is gone");
     chat.hold(false);
     chat.assert_moved();
-    assert_eq!(chat.prompts().len(), 2, "it is asked to go on");
+    eventually("the conversation being asked to go on", || {
+        chat.prompts().len() == 2
+    });
 }
 
 /// Not every close waits for the move. The process the conversation arrives
@@ -2699,6 +2701,11 @@ fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
     let run = agent.submit("HOLD_UNTIL_INTERRUPT");
     eventually("the turn beginning", || {
         agent.chat.root.join("turn-open").exists()
+    });
+    eventually("the turn being recorded", || {
+        let registry = registry(&agent.chat.host).unwrap();
+        let run = registry.lock().unwrap().agent_run(run).unwrap();
+        run.state == RunState::Running
     });
     agent.chat.keep_history(&[]);
     // Its mode is read from it too, as an approved plan changes that as well.

@@ -925,6 +925,8 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
                 "agents",
                 ", workspace_visible INTEGER NOT NULL DEFAULT 1 CHECK(workspace_visible IN (0,1))",
             ),
+            ("agent_runs", ", stop_asked INTEGER NOT NULL DEFAULT 0"),
+            ("agent_policies", ", permission_mode TEXT"),
             ("automation_firings", ", previous_firing TEXT"),
             ("automation_firings", ", input TEXT"),
             ("automations", ", builtin TEXT"),

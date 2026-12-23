@@ -466,7 +466,8 @@ mod tests {
         .unwrap();
         store_view(&db, &view);
         db.execute(
-            "INSERT INTO agent_runs VALUES('unfinished',?1,'user','test','{}','cancelled',1,'{}')",
+            "INSERT INTO agent_runs(id,agent,origin,idempotency_key,request,state,revision,record)
+             VALUES('unfinished',?1,'user','test','{}','cancelled',1,'{}')",
             [agent.id.to_string()],
         )
         .unwrap();

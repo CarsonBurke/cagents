@@ -558,10 +558,11 @@ fn a_cut_off_run_that_cannot_go_on_is_left_to_look_at() {
     assert!(registry.agent_has_unverified_run(ended.agent).unwrap());
 }
 
-/// A person who wrote to the agent, or stopped it, decides what it does next.
+/// A person who wrote to the agent decides what it does next, and one that may
+/// never have had its prompt has nothing to go on with.
 #[test]
 fn a_run_someone_else_decides_about_is_only_interrupted() {
-    for case in ["taken over", "stopped", "never sent"] {
+    for case in ["taken over", "never sent"] {
         let (mut registry, _directory, spawn) = fixture();
         let run = if case == "never sent" {
             let accepted = registry.submit_agent(&Origin::User, &spawn, 1).unwrap();
@@ -571,14 +572,8 @@ fn a_run_someone_else_decides_about_is_only_interrupted() {
             at_work(&mut registry, &spawn).0
         };
         let agent = registry.agent_run(run).unwrap().agent;
-        match case {
-            "taken over" => {
-                registry.claim_agent_interaction(agent, None).unwrap();
-            }
-            "stopped" => {
-                registry.forgo_update_continuations(agent, 5).unwrap();
-            }
-            _ => {}
+        if case == "taken over" {
+            registry.claim_agent_interaction(agent, None).unwrap();
         }
         assert_eq!(registry.cut_off_agent_runs(5).unwrap(), 0, "{case}");
         registry.interrupt_unproven_agent_runs(6).unwrap();
