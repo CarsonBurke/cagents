@@ -605,6 +605,13 @@ impl Cagents {
             Message::DeviceGitHubRead { project_id, result } => {
                 self.device_github_read(project_id, result)
             }
+            Message::RepositoryIdentified {
+                project_id,
+                repository,
+            } => {
+                self.repository_load.identify(project_id, repository);
+                Task::none()
+            }
             Message::RepositoryLoaded {
                 open_cards,
                 project_id,
@@ -3166,7 +3173,11 @@ impl Cagents {
             } => {
                 let read = key.clone();
                 let answered = result.is_ok();
-                let loaded = handled!(self.source_control_loaded(key, request, result));
+                let loaded = self.source_control_loaded(key, request, result);
+                if loaded.is_break() {
+                    self.drop_unread_review(&read);
+                }
+                let loaded = handled!(loaded);
                 let found = if answered {
                     self.find_lost_discards(&read)
                 } else {
@@ -3181,7 +3192,11 @@ impl Cagents {
             } => {
                 let read = key.clone();
                 let answered = result.is_ok();
-                let loaded = handled!(self.secondary_source_control_loaded(key, request, result));
+                let loaded = self.secondary_source_control_loaded(key, request, result);
+                if loaded.is_break() {
+                    self.drop_unread_review(&read);
+                }
+                let loaded = handled!(loaded);
                 let found = if answered {
                     self.find_lost_discards(&read)
                 } else {
