@@ -83,7 +83,7 @@ impl Cagents {
             .filter(|(card, runtime)| {
                 draft_choice::get(&runtime.session).is_none()
                     && !runtime.draft_mode_chosen
-                    && starts_as_a_new_one_would(&runtime.session, before)
+                    && nobody_picked_permissions(&runtime.session, before)
                     && self.chat_is_unused(*card)
                     && !self.pane_is_shared(*card)
             })
@@ -203,6 +203,18 @@ impl Cagents {
             self.read_startable_modes(),
         ])
     }
+}
+
+/// Whether the permissions of the draft `session` are none anyone picked for
+/// it. One that states none starts in what it was handed when it was made,
+/// which can be older than `defaults`: another chat may have been the last to
+/// choose since. One that states some has to state those of `defaults`.
+fn nobody_picked_permissions(session: &chat::Session, defaults: &Defaults) -> bool {
+    let launch = &session.launch;
+    matches!(
+        recipe_permission_mode(&launch.recipe, launch.provider),
+        PermissionPreview::ReadConfig
+    ) || starts_as_a_new_one_would(session, defaults)
 }
 
 /// Whether the draft `session` still has the permissions `defaults` gave it,
