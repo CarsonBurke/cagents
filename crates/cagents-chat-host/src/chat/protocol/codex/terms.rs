@@ -18,6 +18,8 @@ pub(super) enum Asked {
     Command,
     /// To change this many files; none when Codex didn't say which.
     Files(usize),
+    /// To change files, and to write anywhere in a folder from then on.
+    Folder,
     /// Network access, permissions or input for a running command.
     Other,
     /// To fill in a form, or to answer questions.
@@ -161,6 +163,12 @@ const TAKE_BACK: &str = "in this chat and every new one on this Codex account. \
 /// and where it applies; empty for one that only answers it.
 fn decision_terms(asked: Asked, id: &str, value: &Value) -> String {
     match (id, value.as_str()) {
+        // Codex's protocol leaves open which answers grant the folder.
+        (_, Some("accept")) if asked == Asked::Folder => {
+            return "Codex may also take this as leave to write in that folder until this chat \
+                    closes."
+                .into();
+        }
         ("grant-turn", _) => {
             return "Codex keeps this access until it finishes this turn.".into();
         }
@@ -178,6 +186,10 @@ fn decision_terms(asked: Asked, id: &str, value: &Value) -> String {
                     "Allows any further change to the same files until this chat closes. \
                      Codex didn't say which files those are."
                 }
+                Asked::Folder => {
+                    "Allows any further change to these files, and may allow any change in that \
+                     folder, until this chat closes."
+                }
                 Asked::Other | Asked::Form => {
                     "Allows the same request again until this chat closes."
                 }
@@ -190,7 +202,11 @@ fn decision_terms(asked: Asked, id: &str, value: &Value) -> String {
         return String::new();
     };
     if let Some(command) = command_rule(value) {
-        return format!("Allows every command that starts with {command}, {TAKE_BACK}");
+        // Codex runs a command its rules allow without its sandbox.
+        return format!(
+            "Allows every command that starts with {command} to run without asking and outside \
+             Codex's sandbox, {TAKE_BACK}"
+        );
     }
     if let Some(NetworkRule { host, action }) = network_rule(value) {
         return match action {
@@ -221,6 +237,9 @@ pub(super) fn approval_details(details: serde_json::Map<String, Value>) -> Strin
                 "Runs in environment: {}",
                 value.as_str().unwrap_or_default()
             ),
+            "cwd" if value.as_str().is_some_and(one_line) => {
+                format!("Working directory: {}", value.as_str().unwrap_or_default())
+            }
             "kind" if value == "writeStdin" => {
                 "Sends this as input to a command that is already running".into()
             }
@@ -249,6 +268,7 @@ pub(super) fn subject_details(
             "additionalPermissions" => {
                 subject.detail("Extra access", permissions_in_words(&value));
             }
+            "cwd" => subject.detail("Folder", crate::chat::readable::value(&value)),
             "environmentId" => subject.detail("Environment", crate::chat::readable::value(&value)),
             "kind" if value == "writeStdin" => subject
                 .notes

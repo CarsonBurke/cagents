@@ -96,15 +96,42 @@ const COMMAND_APPROVAL_CONVEYED: [&str; 12] = [
 /// directory convey; see [`COMMAND_APPROVAL_CONVEYED`]. `kind: "command"`
 /// is what running the command already says.
 fn command_approval_details(params: &Value) -> serde_json::Map<String, Value> {
+    let mut details = details_beyond(&COMMAND_APPROVAL_CONVEYED, params);
+    details.retain(|key, value| !(key == "kind" && value == "command"));
+    details
+}
+
+/// What a file change approval says of itself, or shows as the changes and
+/// the folder it asks for.
+const FILE_APPROVAL_CONVEYED: [&str; 7] = [
+    "threadId",
+    "turnId",
+    "itemId",
+    "approvalId",
+    "startedAtMs",
+    "reason",
+    "grantRoot",
+];
+
+/// As [`FILE_APPROVAL_CONVEYED`], for a request for more access.
+const ACCESS_APPROVAL_CONVEYED: [&str; 7] = [
+    "threadId",
+    "turnId",
+    "itemId",
+    "approvalId",
+    "startedAtMs",
+    "reason",
+    "permissions",
+];
+
+/// What an approval carries that `conveyed` doesn't name, including anything
+/// a later Codex adds.
+fn details_beyond(conveyed: &[&str], params: &Value) -> serde_json::Map<String, Value> {
     params
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(key, value)| {
-            !value.is_null()
-                && !COMMAND_APPROVAL_CONVEYED.contains(&key.as_str())
-                && !(key.as_str() == "kind" && *value == "command")
-        })
+        .filter(|(key, value)| !value.is_null() && !conveyed.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }

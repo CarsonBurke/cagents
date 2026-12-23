@@ -10749,12 +10749,12 @@ fn decisions_with_terms_read_as_words() {
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","push"]}}),
             "Always allow “git push”",
-            "Allows every command that starts with git push, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            "Allows every command that starts with git push to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","commit","-m","two words"]}}),
             "Always allow “git commit -m 'two words'”",
-            "Allows every command that starts with git commit -m 'two words', in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            "Allows every command that starts with git commit -m 'two words' to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             network("allow"),
@@ -11729,11 +11729,83 @@ fn a_file_change_approval_shows_the_patch_it_asks_about() {
             &several,
             json!({"grantRoot":"/work"})
         ),
-        "Requested root: /work\n/work/a.rs\n/work/b.rs\n/work/d.rs\n\n```diff\n\
+        "Codex also asks to write anywhere in the folder it names, until this chat closes.\n\
+         Requested root: /work\n/work/a.rs\n/work/b.rs\n/work/d.rs\n\n```diff\n\
          /work/a.rs\n@@ -1 +1 @@\n-old\n+new\n\
          /work/b.rs (new file)\n@@ -0,0 +1,1 @@\n+added\n\
          /work/c.rs \u{2192} /work/d.rs\n```"
     );
+}
+
+/// A request for more than its changes, or one with something this version
+/// doesn't know, never reads as the changes alone.
+#[test]
+fn an_approval_that_asks_for_more_than_it_shows_says_so() {
+    let mut codex = adapter();
+    codex
+        .receive(json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":"turn",
+            "item":{"id":"one","type":"fileChange","status":"inProgress","changes":[
+                {"path":"/work/a.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]}}}))
+        .unwrap();
+    let mut asked = |method: &str, params: Value| {
+        let mut params = params;
+        params["threadId"] = json!("thread-exact");
+        params["turnId"] = json!("turn");
+        params["itemId"] = json!("one");
+        codex
+            .receive(json!({"id":73,"method":method,"params":params}))
+            .unwrap()
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                Event::Request(request) => Some(request),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let files = "item/fileChange/requestApproval";
+    let plain = asked(files, json!({}));
+    assert_eq!(plain.main_answer().unwrap().id, "accept");
+    let root = asked(files, json!({"grantRoot":"/work"}));
+    assert!(
+        root.main_answer().is_none(),
+        "accepting may grant the folder"
+    );
+    for (id, label, says) in [
+        ("accept", "Allow once", "leave to write in that folder"),
+        (
+            "acceptForSession",
+            "Allow in this chat",
+            "any change in that folder",
+        ),
+    ] {
+        let choice = root.actions.iter().find(|choice| choice.id == id).unwrap();
+        assert_eq!(choice.label, label);
+        assert!(choice.description.contains(says), "{choice:?}");
+    }
+    let more = asked(files, json!({"environmentId":"remote","runsAfter":"make"}));
+    for said in ["environment: remote", "runsAfter: make"] {
+        assert!(more.description.contains(said), "{}", more.description);
+    }
+    assert_eq!(more.subject.unwrap().details.len(), 2);
+    let access = asked(
+        "item/permissions/requestApproval",
+        json!({"permissions":{"network":{"enabled":true}},"cwd":"/work","forAll":true}),
+    );
+    for said in [
+        "Use the network",
+        "Working directory: /work",
+        "forAll: true",
+    ] {
+        assert!(access.description.contains(said), "{}", access.description);
+    }
+    let unknown = asked(
+        "item/commandExecution/requestApproval",
+        json!({"command":"ls","cwd":"/work","kind":"scheduled"}),
+    );
+    let subject = unknown.subject.as_ref().unwrap();
+    assert_eq!(subject.heading, "Codex asks to continue");
+    assert!(!subject.is_whole() && unknown.main_answer().is_none());
 }
 
 #[test]

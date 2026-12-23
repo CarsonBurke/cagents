@@ -2211,8 +2211,14 @@ impl Codex {
                     format!("{agent} wants to use the network")
                 } else if runs {
                     format!("{agent} wants to run a command")
-                } else {
+                } else if details["kind"] == "writeStdin" {
                     format!("{agent} wants to continue a command")
+                } else {
+                    // A kind of request a later Codex adds is not known to
+                    // be about what its command says.
+                    subject.unshown =
+                        "This version of cagents doesn\u{2019}t know this kind of request.".into();
+                    format!("{agent} asks to continue")
                 };
                 subject.literal = params["command"].as_str().unwrap_or_default().to_owned();
                 if subject.literal.trim().is_empty() && !network {
@@ -2239,14 +2245,27 @@ impl Codex {
             "item/fileChange/requestApproval" => {
                 let root = params["grantRoot"].as_str();
                 let changes = self.asked_changes(params);
-                asked = terms::Asked::Files(changes.as_ref().map_or(0, Vec::len));
+                asked = if root.is_some() {
+                    terms::Asked::Folder
+                } else {
+                    terms::Asked::Files(changes.as_ref().map_or(0, Vec::len))
+                };
                 subject.heading =
                     chat::Subject::wants_changes(agent, changes.as_deref().unwrap_or_default());
                 if changes.is_none() {
                     subject.unshown = "Codex didn\u{2019}t say what it wants to change.".into();
                 }
                 if let Some(root) = root {
+                    let beyond = "Codex also asks to write anywhere in the folder it names, \
+                                  until this chat closes.";
+                    description = format!("{description}\n{beyond}");
+                    subject.notes.push(beyond.into());
                     subject.detail("Asks to write in", root);
+                }
+                let details = details_beyond(&FILE_APPROVAL_CONVEYED, params);
+                terms::subject_details(details.clone(), &mut subject);
+                if !details.is_empty() {
+                    description = format!("{description}\n{}", terms::approval_details(details));
                 }
                 description = match changes {
                     Some(changes) => {
@@ -2274,6 +2293,11 @@ impl Codex {
                     "Access",
                     terms::permissions_in_words(&params["permissions"]),
                 );
+                let details = details_beyond(&ACCESS_APPROVAL_CONVEYED, params);
+                terms::subject_details(details.clone(), &mut subject);
+                if !details.is_empty() {
+                    description = format!("{description}\n{}", terms::approval_details(details));
+                }
                 actions.insert(
                     "grant-turn".into(),
                     json!({"permissions":params["permissions"],"scope":"turn"}),
@@ -2359,6 +2383,11 @@ impl Codex {
         };
         let choices = terms::choices(asked, &actions);
         (subject.allows, subject.refuses) = terms::plain_answers(&actions);
+        if asked == terms::Asked::Folder {
+            // Accepting may cover more than these changes, so it is no main
+            // answer; see its terms.
+            subject.allows = None;
+        }
         step.events.push(Event::Request(Request {
             kind: match &kind {
                 RequestKind::Decision | RequestKind::Permissions => chat::RequestKind::Approval,
