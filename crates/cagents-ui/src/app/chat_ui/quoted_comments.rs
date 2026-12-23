@@ -393,13 +393,63 @@ mod tests {
         assert!(!handle.is_visible_for_test(), "nothing more is awaited");
     }
 
+    /// Messages held here go once the turn ends, from a hidden chat too,
+    /// which is read until the turn they start begins.
+    #[test]
+    fn a_hidden_chat_learns_that_its_held_messages_arrived() {
+        let project = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = super::super::tests::live_chat_in(
+            &mut app,
+            Provider::Claude,
+            project.path(),
+            Some("asked"),
+        );
+        publish(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+            snapshot.capabilities.queue = false;
+        });
+        let text = quoted::draft(&work());
+        let runtime = chat_runtime_mut(&mut app, card);
+        let target = runtime.target;
+        runtime.set_visible(true).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text(&text));
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Queue))));
+        let runtime = chat_runtime_mut(&mut app, card);
+        assert_eq!(runtime.followups.len(), 1);
+        runtime.set_visible(false).unwrap();
+        publish(&mut app, card, |snapshot| snapshot.busy = false);
+        drop(app.dispatch_queued(target));
+        answer(&mut app, card, Ok(()));
+        assert!(chat_runtime(&app, card).followups.is_empty());
+        assert!(delivered(&mut app).is_empty(), "its turn is to begin");
+        let reads = |app: &Cagents| {
+            let handle = chat_runtime(app, card).handle().unwrap();
+            handle.is_visible_for_test()
+        };
+        assert!(reads(&app));
+        publish(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+        });
+        assert_eq!(delivered(&mut app), [text.trim_end()]);
+        assert!(!reads(&app), "nothing more is awaited");
+    }
+
     /// What the queue lists of others says nothing of a message that isn't
-    /// in it.
+    /// in it, and one that is can name a skill as the provider spells it.
     #[test]
     fn a_message_steered_into_the_turn_is_told_from_one_queued_beside_it() {
         let project = tempfile::tempdir().unwrap();
-        let text = quoted::draft(&work());
-        for (queued, arrived) in [("Then the tests", true), (text.trim_end(), false)] {
+        let skill = chat::Skill {
+            name: "commits".into(),
+            description: String::new(),
+            invocation: "$commits".into(),
+        };
+        let text = format!("{}Fix these, then /commits", quoted::draft(&work()));
+        let sent = text.replace("/commits", "$commits");
+        for (queued, arrived) in [("Then the tests", true), (sent.as_str(), false)] {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let card = super::super::tests::live_chat_in(
                 &mut app,
@@ -412,6 +462,7 @@ mod tests {
                 snapshot.turn_generation += 1;
                 snapshot.capabilities.queue = true;
                 snapshot.capabilities.steer = true;
+                snapshot.skills = vec![skill.clone()];
             });
             chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text(&text));
             let target = chat_runtime(&app, card).target;

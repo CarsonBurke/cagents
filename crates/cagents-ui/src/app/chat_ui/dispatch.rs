@@ -2676,7 +2676,6 @@ impl Cagents {
                                 .followups
                                 .retain(|followup| !pending.followups.contains(&followup.id));
                             followups_sent = runtime.followups.len() != before;
-                            let _ = runtime.present();
                         }
                         if let Some(sent) = pending.sent.take()
                             && pending
@@ -2697,6 +2696,9 @@ impl Cagents {
                         runtime.commands.accept(&mut pending, &snapshot);
                         let items = runtime.presents();
                         runtime.settle_commands(&snapshot, items);
+                        // Hidden, it is read for what is still on its way,
+                        // which only now includes the message just taken.
+                        let _ = runtime.present();
                         runtime.prepare_local_prompt();
                         if runtime.commands.turn_coming(&snapshot) {
                             due = commands_due(target);
@@ -2991,6 +2993,7 @@ impl Cagents {
                 let snapshot = runtime.snapshot.clone();
                 let items = runtime.presents();
                 if runtime.settle_commands(&snapshot, items) {
+                    let _ = runtime.present();
                     runtime.prepare_local_prompt();
                 }
                 // A conversation still working reports again when it stops,

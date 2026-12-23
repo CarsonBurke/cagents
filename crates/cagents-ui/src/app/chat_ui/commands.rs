@@ -317,6 +317,9 @@ pub(super) struct Outgoing {
     arrived: bool,
     /// Whether it is noted among [`Commands::take_delivered`].
     noted: bool,
+    /// The text the provider was given, of a message quoting comments, where
+    /// it spells a command otherwise than the composer did.
+    respelled: Option<String>,
     /// Its place among what the reader wrote, which orders it with the held
     /// follow-ups when both come back to the composer.
     pub(super) written: u64,
@@ -359,6 +362,7 @@ impl Outgoing {
             busy_seen: false,
             arrived: false,
             noted: false,
+            respelled: None,
             written: 0,
             stopped: false,
             delivery: chat::DeliveryKey::new_v4(),
@@ -434,7 +438,21 @@ impl Outgoing {
         snapshot
             .queued_messages
             .iter()
-            .any(|message| holds(&message.text, self.prompt.text()))
+            .any(|message| holds(&message.text, self.sent_text()))
+    }
+
+    /// Notes `text` as what the provider is given of this message.
+    fn goes_as(&mut self, text: &str) {
+        self.respelled = (text.trim() != self.prompt.text().trim()
+            && quoted::quotes_comments(text))
+        .then(|| text.to_owned());
+    }
+
+    /// What the provider was given, as its queue lists it.
+    fn sent_text(&self) -> &str {
+        self.respelled
+            .as_deref()
+            .unwrap_or_else(|| self.prompt.text())
     }
 
     /// Whether `snapshot`, `waited` out [`TURN_PATIENCE`] since the provider
@@ -691,7 +709,7 @@ impl Commands {
             // from here.
             let text = self
                 .outgoing()
-                .map(|outgoing| outgoing.prompt.text())
+                .map(Outgoing::sent_text)
                 .find(|text| holds(&message.text, text))
                 .unwrap_or(&message.text)
                 .to_owned();
@@ -895,6 +913,12 @@ impl Commands {
             }
             if let Some(outgoing) = &mut pending.outgoing {
                 outgoing.leaves_after(snapshot);
+            }
+            if let Command::Prompt { text, .. } = &command {
+                let carried = [&mut pending.outgoing, &mut pending.carried];
+                for outgoing in carried.into_iter().flatten() {
+                    outgoing.goes_as(text);
+                }
             }
             let id = pending.id;
             let delivery = pending.delivery();
@@ -1411,7 +1435,6 @@ impl Runtime {
     /// sent apart, they would arrive out of order.
     pub(super) fn take_back_lined_up(&mut self, messages: Vec<Outgoing>) {
         let followups = std::mem::take(&mut self.followups);
-        let returned = !followups.is_empty();
         let mut parts: Vec<_> = followups
             .into_iter()
             .map(|followup| (followup.id, followup.text, followup.attachments))
@@ -1426,9 +1449,8 @@ impl Runtime {
                 .into_iter()
                 .map(|(_, text, attachments)| (text, attachments)),
         );
-        if returned {
-            let _ = self.present();
-        }
+        // Hidden, it may have nothing left to be read for.
+        let _ = self.present();
     }
 
     /// Returns messages the provider did not take to the composer, in the
