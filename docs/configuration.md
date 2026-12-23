@@ -552,7 +552,8 @@ is reported. A regular file with a listed name is reported too, and so is other
 ignored content, such as `.env`. The notice leaves out `.pyc` files in
 `__pycache__`. `cagents work rm --landed` also reads this list: it leaves a
 worktree that holds any other ignored content, and one with an ignored file in
-a listed directory that Git doesn't ignore as a whole. The list never deletes
+a listed directory that Git doesn't ignore as a whole. This repository's
+`mise run prune:worktrees` reads it too. The list never deletes
 anything by itself.
 
 There is no settings control for this list. To change it for one clone, set its
