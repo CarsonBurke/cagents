@@ -428,7 +428,9 @@ impl RepositoryRuntime {
                             document.device_revision = device_revision;
                             return self.reload_in_place(identity.card, text, content_hash);
                         }
-                        if unavailable || held {
+                        // Text whose file went away or stopped being text is
+                        // nowhere else, so nothing but text replaces it.
+                        if unavailable || held || document.disk_problem.is_some() {
                             if let Ok(LoadedFile {
                                 content: FileContent::Editable { content_hash, .. },
                                 ..
@@ -450,11 +452,19 @@ impl RepositoryRuntime {
                                             text, content_hash, ..
                                         },
                                     ..
-                                }) if in_place => document.observe_disk(text, content_hash, device_revision),
-                                Err(error) => document.note_document_watch_error(format!("File unavailable on disk: {error}. Your text is preserved. Reload to retry.")),
-                                Ok(LoadedFile { source, content: FileContent::ReadOnly(reason @ ReadOnlyReason::Symlink { .. }) }) => document.note_document_watch_error(format!("File unavailable on disk: {} Your text is preserved. Reload to retry.", read_only_detail(&source, &reason))),
-                                Ok(LoadedFile { content: FileContent::Editable { .. }, .. }) => document.note_document_watch_error("The link now points to a different file. Your edits are kept. Reload to open the file it points to now.".into()),
-                                Ok(_) => document.note_document_watch_error("The file changed on disk and no longer opens as editable text. Your edits are kept. Reload to open it as it is now.".into()),
+                                }) if in_place => {
+                                    document.observe_disk(text, content_hash, device_revision)
+                                }
+                                result => {
+                                    let problem = DiskProblem::of(document, result);
+                                    document.note_disk_problem(problem);
+                                }
+                            }
+                            // A read of the buffer's own file through the
+                            // original root attests it again after a Reload
+                            // that couldn't.
+                            if in_place {
+                                self.original_read_attested = attested;
                             }
                             // An open comparison follows the file it compares
                             // against, or closes once there is none.
@@ -524,26 +534,18 @@ impl RepositoryRuntime {
                 }
                 self.original_read_attested = false;
                 if self.rejects_reload_replacement(&result) {
-                    let detail = match &result {
-                        Err(error) => {
-                            local_file_error_detail(&identity.worktree.join(&identity.path), error)
-                        }
-                        Ok(LoadedFile {
-                            source,
-                            content: FileContent::ReadOnly(reason),
-                        }) => read_only_detail(source, reason),
-                        Ok(_) => "The file no longer opens as editable text.".into(),
-                    };
                     let DocumentState::Loading { predecessor } = &mut self.document else {
                         unreachable!("only a retained reload rejects its replacement");
                     };
                     let mut document = predecessor
                         .take()
                         .expect("the rejected reload retains its buffer");
-                    document.error = Some(format!(
-                        "Reload did not replace the editor buffer; your edits were kept. {detail}"
-                    ));
-                    document.error_from_document_watch = false;
+                    // The read the reader asked for is newer than any earlier
+                    // failure, and says the same as the watch would, which
+                    // clears it once the file is back.
+                    document.error = None;
+                    let problem = DiskProblem::of(&document, result);
+                    document.note_disk_problem(problem);
                     self.document = DocumentState::Editable(document);
                     // A location requested for the rejected disk read must not
                     // move the retained buffer's original caret or selection.
@@ -1234,7 +1236,12 @@ impl RepositoryRuntime {
                 }
                 let result = result
                     .map(|outcome| outcome.into_parts().0)
-                    .map_err(|error| FileIoError::Io(error.to_string()));
+                    .map_err(|error| match error {
+                        crate::editor::retained_save::RetainedSaveError::Missing(message) => {
+                            FileIoError::Missing(message)
+                        }
+                        error => FileIoError::Io(error.to_string()),
+                    });
                 let task = self.update_inner(RepositoryAction::SaveFinished {
                     identity,
                     ticket,
@@ -1330,6 +1337,10 @@ impl RepositoryRuntime {
                             content_hash,
                             durability,
                         }) => {
+                            // These bytes were just written beneath the
+                            // original root, which attests them as a read
+                            // would.
+                            self.original_read_attested = true;
                             document.saved_text = saved_text;
                             document.disk_hash = content_hash;
                             document.saved_history_revision = ticket.history_revision;
@@ -1339,6 +1350,12 @@ impl RepositoryRuntime {
                                 .disk_version
                                 .as_ref()
                                 .is_some_and(|version| version.undone);
+                            // With the text safe where it came from, the
+                            // reader's link is followed to where it leads.
+                            if matches!(document.disk_problem, Some(DiskProblem::Relinked { .. })) {
+                                self.document_reload_pending =
+                                    self.document_watch.is_some() || !self.host.is_local();
+                            }
                             // The buffer now is the file, whichever version
                             // was waiting to be chosen.
                             document.resolve_disk_state();
@@ -1376,6 +1393,19 @@ impl RepositoryRuntime {
                             // it or keep their edits over it.
                             self.document_reload_pending =
                                 self.document_watch.is_some() || !self.host.is_local();
+                        }
+                        // Gone since it was last read: ask before creating
+                        // it again, as when the watch sees it first.
+                        Err(FileIoError::Missing(_))
+                            if !document.deleted_on_disk()
+                                && document.durability_warning.is_none() =>
+                        {
+                            let problem = if document.source == document.path {
+                                DiskProblem::Deleted
+                            } else {
+                                DiskProblem::Relinked { opens: false }
+                            };
+                            document.note_disk_problem(problem);
                         }
                         Err(error) => {
                             let error = error.to_string();
@@ -1574,6 +1604,33 @@ impl RepositoryRuntime {
                 // The toolbar button took the keyboard; give it back so the
                 // Ctrl+Z its tooltip promises reaches the buffer.
                 Task::batch([self.markdown_task(card), self.focus_editor(card)])
+            }
+            RepositoryAction::ReadAgain { card } => {
+                if self.document_watch.is_none() && self.host.is_local() {
+                    return self.update_inner(RepositoryAction::Reload { card });
+                }
+                // In the background, so that failing again takes nothing
+                // from the buffer: not its keyboard, nor its right to save.
+                self.document_reload_pending = true;
+                Task::none()
+            }
+            RepositoryAction::OpenInstead { card } => {
+                if self.is_saving() || self.has_editor_recovery() {
+                    return Task::none();
+                }
+                let DocumentState::Editable(document) = &mut self.document else {
+                    return Task::none();
+                };
+                if !matches!(
+                    document.disk_problem,
+                    Some(DiskProblem::Relinked { opens: true } | DiskProblem::NotText { .. })
+                ) {
+                    return Task::none();
+                }
+                document.discard_edits();
+                document.durability_warning = None;
+                document.resolve_disk_state();
+                self.update_inner(RepositoryAction::Reload { card })
             }
             RepositoryAction::Undo { card } => self.step_history(card, false),
             RepositoryAction::Redo { card } => self.step_history(card, true),

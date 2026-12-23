@@ -1447,7 +1447,7 @@ fn unsaved_or_saving_editors_block_silent_channel_deletion() {
         assert_eq!(dialog.consent.conversations, 0);
         assert_eq!(dialog.consent.unsaved, vec![(editor, "notes.txt".into())]);
         assert_eq!(
-            unsaved_editors_notice(&dialog.consent.unsaved).as_deref(),
+            unsaved_editors_notice(&dialog.consent.unsaved, 1).as_deref(),
             Some(
                 "\"notes.txt\" has unsaved changes. You can save or discard them before the channel is deleted."
             )
