@@ -2532,8 +2532,7 @@ fn a_device_windows_pull_request_pane_keeps_current() {
 
 /// A device window's pull request pane, opened or restored, reviews in
 /// place with the device's gh and Git: its file reads reach it, and
-/// Check out says how to check the pull request out on the device
-/// rather than preparing one on this computer.
+/// Check out prepares and opens the worktree on the device.
 #[test]
 fn a_device_window_reviews_pull_requests_in_its_pane() {
     const CHILD: &str = "CAGENTS_TEST_DEVICE_REVIEW";
@@ -2593,26 +2592,65 @@ fn a_device_window_reviews_pull_requests_in_its_pane() {
     let read = Message::Repository(RepositoryAction::BackToFiles { card });
     assert!(matches!(app.hold(read), ControlFlow::Continue(_)));
 
-    app.status = None;
-    let target = pull_request_review::CheckoutTarget::read_only(
-        repository,
-        41,
-        crate::repository::Oid::parse("a".repeat(40)).unwrap(),
-    );
-    drop(app.prepare_pr_checkout(card, project_id, target));
-    assert!(app.status.is_none(), "nothing prepared here");
-    assert!(!app.notices.has(super::super::NoticeKey::PrCheckout(card)));
-    assert!(app.worktree_operations.is_empty());
-    // The pane says how to check it out on the device, as information.
-    let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+    // Checking out asks the device, and says why it can't when it is too old.
+    let mut loaded = pull_request_review::test_support::loaded(Vec::new(), Vec::new());
+    loaded.pull_request = pull_request_review::test_support::pull_request(41);
+    loaded.pull_request.head_repository =
+        Some(crate::github::GitHubHeadRepository { name: "r".into() });
+    loaded.pull_request.head_repository_owner = Some(crate::github::GitHubActor {
+        login: "o".into(),
+        name: None,
+        is_bot: false,
+    });
+    loaded.range.number = 41;
+    let target = pull_request_review::ReviewTarget {
+        pull_request: Arc::new(loaded.pull_request.clone()),
+        ..pull_request_review::test_support::target(41)
+    };
+    let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
         panic!("the review stays open");
     };
-    let notice = pane.review.notice_text().unwrap_or_default();
+    drop(
+        pane.review
+            .update(pull_request_review::Action::Open(target)),
+    );
+    let generation = pane.review.selection_generation();
+    drop(pane.review.update(pull_request_review::Action::Loaded {
+        generation,
+        load: 1,
+        result: Ok(Arc::new(loaded)),
+    }));
+    drop(pane.review.take_effects());
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: pull_request_review::Action::Checkout,
+    }));
+    let preparation = app.preparing_pr_checkouts[&card];
+    assert!(app.notices.has(super::super::NoticeKey::PrCheckout(card)));
+    drop(app.update(Message::PullRequestCheckoutReady {
+        card,
+        preparation,
+        project: project_id,
+        generation,
+        target: Box::new(pull_request_review::CheckoutTarget::read_only(
+            repository.clone(),
+            41,
+            crate::repository::Oid::parse("a".repeat(40)).unwrap(),
+        )),
+        result: Err("review-test runs an older cagents.".into()),
+    }));
+    assert!(!app.notices.has(super::super::NoticeKey::PrCheckout(card)));
+    assert!(app.worktree_operations.is_empty());
+
+    // A checkout the device made since the project was listed opens once a
+    // fresh listing has it.
+    let checkout = repository.join(".worktrees/pr-41");
+    drop(app.open_device_pull_request_checkout(project_id, checkout.clone()));
     assert!(
-        notice.contains("\"gh pr checkout 41\"")
-            && notice.contains("on review-test")
-            && !notice.contains("Could not"),
-        "{notice}"
+        app.device_ui
+            .entering
+            .as_ref()
+            .is_some_and(|entry| entry.path == checkout)
     );
 }
 
