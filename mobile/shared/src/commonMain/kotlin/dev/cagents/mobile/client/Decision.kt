@@ -409,7 +409,9 @@ fun type(answers: Answers, field: RequestField, text: String): Answers {
 internal data class DescriptionParts(val prose: String, val material: Material?, val directory: String?) {
     companion object {
         private const val FENCE = "```"
-        private val LANGUAGE = Regex("[a-z][a-z0-9+#.-]*")
+
+        /** What the computer writes after a fence: any other word is part of what is asked, such as ```` ```rm ````. */
+        private val LANGUAGES = setOf("sh", "text", "diff")
         private const val WORKING_DIRECTORY = "Working directory: "
 
         fun of(description: String, codexCommand: Boolean): DescriptionParts {
@@ -428,7 +430,7 @@ internal data class DescriptionParts(val prose: String, val material: Material?,
             if (opening < 0) return null
             val language = text.substring(start + FENCE.length, opening).trim().lowercase()
             // More than a language is something said, which the material alone wouldn't show.
-            if (language.isNotEmpty() && !LANGUAGE.matches(language)) return null
+            if (language.isNotEmpty() && language !in LANGUAGES) return null
             val body = text.substring(opening + 1).trimEnd().removeSuffix(FENCE).trim('\n').trimEnd()
             if (body.isBlank()) return null
             return DescriptionParts(text.substring(0, start).trim(), Material(body, language.ifEmpty { "text" }), null)
