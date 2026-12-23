@@ -297,6 +297,11 @@ fn names_scope(name: &str, scope: &ResetScope) -> bool {
 }
 
 fn scope_match(scope: &str, reset: &UsageReset) -> Option<ScopeMatch> {
+    // The name inventory prints, which counts the limits it leaves out, such
+    // as `Weekly + Fable + 2 more`. Two resets sharing it stay ambiguous.
+    if !reset.scopes.is_empty() && scope.trim().eq_ignore_ascii_case(&reset.short_label()) {
+        return Some(ScopeMatch::Exact);
+    }
     let names = scope
         .split('+')
         .map(str::trim)
@@ -1115,6 +1120,32 @@ mod tests {
             ),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn the_short_name_inventory_prints_selects_that_reset() {
+        let model = |name: &str| ResetScope::Model(name.into());
+        let narrow = grant("narrow", vec![ResetScope::AccountWeekly, model("Fable")], 1);
+        let mut scopes = narrow.scopes.clone();
+        scopes.extend([model("Cowork"), model("OAuth apps")]);
+        let wide = grant("wide", scopes.clone(), 1);
+        let select = |resets: &[UsageReset], scope: &str| {
+            prepare_selection(resets, Some(scope), None, false, 100)
+                .map(|selection| (selection.id, selection.scope))
+        };
+        let held = [narrow, wide];
+        assert_eq!(
+            select(&held, "weekly + fable + 2 more").unwrap(),
+            ("wide".into(), "Weekly + Cowork + Fable + OAuth apps".into()),
+            "the confirmation still names every limit"
+        );
+        assert_eq!(select(&held, "Weekly + Fable").unwrap().0, "narrow");
+        // Another reset of the same short name needs its full one.
+        scopes[2] = model("Design");
+        let [narrow, wide] = held;
+        let held = [narrow, wide, grant("other", scopes, 1)];
+        assert!(select(&held, "Weekly + Fable + 2 more").is_err());
+        assert!(select(&held, "Weekly + Fable + 3 more").is_err());
     }
 
     #[test]
