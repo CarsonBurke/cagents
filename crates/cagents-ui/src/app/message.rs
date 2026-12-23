@@ -299,8 +299,6 @@ pub enum Message {
     DiscardAutomationAndClose(u64),
     ReturnToCommandBeforeClose,
     DiscardCommandAndClose(u64),
-    ReturnToFeedbackBeforeClose,
-    DiscardFeedbackAndClose(u64),
     /// iced has removed a window, and winit has queued its destruction.
     WindowClosed(window::Id),
     NewWindow,

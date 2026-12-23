@@ -1140,13 +1140,14 @@ impl Cagents {
         }
     }
 
-    /// What the person wrote that only this window has, which would go with
-    /// it however it goes: closed, or restarted by an update.
+    /// What the person wrote that only this window's memory has, which would
+    /// go with it however it goes: closed, or restarted by an update. What it
+    /// saves ([`Self::unsent_text`]) holds nothing up.
     pub(super) fn draft_blocker(&self) -> Option<&'static str> {
         self.automation_ui
             .draft_close_blocker()
             .or_else(|| self.commands.pane.draft_close_blocker())
-            .or_else(|| self.feedback_close_blocker())
+            .or_else(|| self.candidates_ui.close_blocker())
     }
 
     pub(super) fn window_close_transient_blocker(&self) -> Option<&'static str> {

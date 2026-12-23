@@ -9,7 +9,7 @@ use crate::{
     command_ui::{account_label, routing_line},
     commands::{
         Accepts, Command, MAX_INPUT_BYTES, Request, Response, RunError, RunOutcome, RunRequest,
-        Session, Subject, SubjectKind, Summary,
+        Session, Subject, SubjectKind, Summary, UnsentRun,
     },
     model::AgentId,
 };
@@ -157,6 +157,43 @@ impl Flow {
         !matches!(self.stage, Stage::Done(..))
             && (!self.input.is_empty()
                 || self.subject != Self::first_subject(&self.command, &self.context))
+    }
+
+    /// What was typed for it, for the window to save and for a later run of
+    /// its command to start from.
+    fn unsent(&self) -> UnsentRun {
+        let subject = (self.subject != Self::first_subject(&self.command, &self.context))
+            .then(|| Some((self.subject_kind()?, self.subject.clone())))
+            .flatten();
+        UnsentRun {
+            subject,
+            input: self.input.clone(),
+            project: self.context.project.clone(),
+            unconfirmed: match &self.stage {
+                // Its answer may never come to a window that closes.
+                Stage::Running | Stage::Failed(_) | Stage::Refused(RunError::Unavailable(_)) => {
+                    self.last.clone()
+                }
+                _ => self.unconfirmed.clone(),
+            },
+        }
+    }
+
+    /// Fills in what was typed for an earlier run of the command that never
+    /// started, as far as the command, as it now is, still takes it. A bare
+    /// number names something else in another project.
+    fn take_up(&mut self, unsent: UnsentRun) {
+        if self.command.input_label.is_some() {
+            self.input = unsent.input;
+        }
+        if let Some((kind, subject)) = unsent.subject
+            && self.subject_kind() == Some(kind)
+            && (unsent.project == self.context.project
+                || !subject.trim().bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            self.subject = subject;
+        }
+        self.unconfirmed = unsent.unconfirmed;
     }
 
     /// Whether it waits for the answer to the request `key` names.
@@ -476,6 +513,35 @@ fn refusal(
     }
 }
 
+impl State {
+    /// What was typed for saved commands' runs that have not started, for the
+    /// window to save.
+    pub(in crate::app) fn unsent_runs(&self) -> BTreeMap<Uuid, UnsentRun> {
+        let mut unsent = self.unsent_runs.clone();
+        unsent.extend(
+            self.runs_aside
+                .iter()
+                .chain(self.command_run.as_ref().filter(|flow| flow.typed()))
+                .map(|flow| (flow.command.id, flow.unsent())),
+        );
+        unsent
+    }
+
+    pub(in crate::app) fn restore_unsent_runs(&mut self, unsent: BTreeMap<Uuid, UnsentRun>) {
+        self.unsent_runs = unsent;
+    }
+
+    /// Takes what was typed for a run of `command` that has not started.
+    fn take_unsent_run(&mut self, command: Uuid) -> Option<UnsentRun> {
+        let saved = self.unsent_runs.remove(&command);
+        self.runs_aside
+            .iter()
+            .position(|flow| flow.command.id == command)
+            .map(|index| self.runs_aside.remove(index).unsent())
+            .or(saved)
+    }
+}
+
 impl Cagents {
     /// Where a command run from here runs.
     pub(in crate::app) fn command_context(&self) -> Context {
@@ -529,9 +595,14 @@ impl Cagents {
         } else {
             Task::none()
         };
-        self.palette.run_aside = None;
-        let flow = Flow::new(command, self.command_context());
-        let asking = flow.asks();
+        self.set_command_run_aside();
+        let unsent = self.palette.take_unsent_run(command.id);
+        let mut flow = Flow::new(command, self.command_context());
+        if let Some(unsent) = unsent {
+            flow.take_up(unsent);
+        }
+        // What was typed for it earlier is looked over before it is sent.
+        let asking = flow.asks() || flow.typed();
         let focus = flow.field();
         self.palette.command_run = Some(flow);
         let next = if asking {
@@ -555,23 +626,27 @@ impl Cagents {
             if matches!(flow.stage, Stage::Refused(_)) {
                 flow.ask_again();
             }
-            self.palette.run_aside = Some(flow);
+            let runs = &mut self.palette.runs_aside;
+            runs.retain(|run| run.command.id != flow.command.id);
+            runs.push(flow);
         }
     }
 
-    /// Opens the palette on the run set aside, as it was left, while it
-    /// still runs what it did: the same revision of the command, from the
-    /// same project, and on the same pull request for one that takes it.
-    pub(super) fn resume_command_run(&mut self) -> Option<Task<Message>> {
-        let mut flow = self.palette.run_aside.take()?;
-        let current = self
-            .commands
-            .find(flow.command.id)
-            .is_some_and(|command| command.revision == flow.command.revision);
+    /// Opens the palette on the run last set aside, of `command` when given,
+    /// as it was left, while it still runs what it did: the same revision of
+    /// the command, from the same project, and on the same pull request for
+    /// one that takes it. One that doesn't stays aside, for what was typed.
+    pub(super) fn resume_command_run(&mut self, command: Option<Uuid>) -> Option<Task<Message>> {
         let context = self.command_context();
-        if !current || !flow.still_applies(&context) {
-            return None;
-        }
+        let index = self.palette.runs_aside.iter().rposition(|flow| {
+            command.is_none_or(|command| flow.command.id == command)
+                && self
+                    .commands
+                    .find(flow.command.id)
+                    .is_some_and(|current| current.revision == flow.command.revision)
+                && flow.still_applies(&context)
+        })?;
+        let mut flow = self.palette.runs_aside.remove(index);
         // A pull request filled in for it was the old worktree's.
         if flow.subject == Flow::first_subject(&flow.command, &flow.context) {
             flow.subject = Flow::first_subject(&flow.command, &context);
@@ -672,16 +747,15 @@ impl Cagents {
     }
 
     pub(super) fn update_command_run(&mut self, action: Action) -> Task<Message> {
+        let task = self.apply_command_run(action);
+        Task::batch([task, self.save_unsent_text_soon()])
+    }
+
+    fn apply_command_run(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Choose(id) => {
                 // Chosen again, a run set aside comes back as it was left.
-                if self
-                    .palette
-                    .run_aside
-                    .as_ref()
-                    .is_some_and(|flow| flow.command.id == id)
-                    && let Some(resumed) = self.resume_command_run()
-                {
+                if let Some(resumed) = self.resume_command_run(Some(id)) {
                     return resumed;
                 }
                 match self.commands.find(id).cloned() {
@@ -767,8 +841,11 @@ impl Cagents {
             }
             Action::Reread { key, result } => {
                 // Closed meanwhile: what was typed waits to be run again.
-                if let Some(flow) = &mut self.palette.run_aside
-                    && flow.awaits(key)
+                if let Some(flow) = self
+                    .palette
+                    .runs_aside
+                    .iter_mut()
+                    .find(|flow| flow.awaits(key))
                 {
                     flow.ask_again();
                     return Task::none();
@@ -920,23 +997,22 @@ impl Cagents {
         let Some(flow) = current else {
             // The palette closed while it started: say how it went instead,
             // and keep what was typed for one that didn't.
-            if let Some(mut flow) = self.palette.run_aside.take_if(|flow| flow.awaits(key)) {
+            let runs = &mut self.palette.runs_aside;
+            if let Some(index) = runs.iter().position(|flow| flow.awaits(key)) {
+                let flow = &mut runs[index];
                 match result {
-                    Ok(Response::Run(_)) => {}
+                    Ok(Response::Run(_)) => {
+                        runs.remove(index);
+                    }
                     Ok(Response::Refused(error)) => {
                         flow.stage = Stage::Refused(error.clone());
                         flow.ask_again();
-                        self.palette.run_aside = Some(flow);
                     }
                     Ok(_) => {
                         flow.stage =
                             Stage::Failed("The daemon answered with something unexpected.".into());
-                        self.palette.run_aside = Some(flow);
                     }
-                    Err(error) => {
-                        flow.stage = Stage::Failed(error.clone());
-                        self.palette.run_aside = Some(flow);
-                    }
+                    Err(error) => flow.stage = Stage::Failed(error.clone()),
                 }
             }
             self.status = Some(match result {

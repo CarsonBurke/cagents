@@ -37,10 +37,14 @@ pub(super) struct State {
     /// A saved command being run, which the palette shows instead of its
     /// results.
     command_run: Option<command_run::Flow>,
-    /// A saved command's run whose argument was being typed as the palette
-    /// closed or went to another page, as its shortcut sends it: the
-    /// commands' page opens on it again, as it was left.
-    run_aside: Option<command_run::Flow>,
+    /// Saved commands' runs whose arguments were being typed as the palette
+    /// closed or went to another page, as its shortcut sends it, one for each
+    /// command, the last left last. The commands' page opens on one again, as
+    /// it was left, and choosing its command finds what was typed for it.
+    runs_aside: Vec<command_run::Flow>,
+    /// What was typed for saved commands before this window last closed,
+    /// until each is chosen again.
+    unsent_runs: BTreeMap<uuid::Uuid, crate::commands::UnsentRun>,
     /// Counts the pages the palette has opened on, for [`Page`].
     pages: u64,
     /// Where the results are scrolled, and how tall their view is.
@@ -930,7 +934,7 @@ impl Cagents {
                     return Task::none();
                 }
                 // A run whose argument was being typed comes back as it was.
-                if let Some(resumed) = self.resume_command_run() {
+                if let Some(resumed) = self.resume_command_run(None) {
                     return resumed;
                 }
                 let focus = self.show_palette_page("/".into());

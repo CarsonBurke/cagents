@@ -21,7 +21,7 @@ mod tests;
 
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -38,7 +38,7 @@ use crate::{
     agent::{ActivityState, Provider},
     candidates::{
         Candidate, CandidateId, FeedbackDelivery, FeedbackReceipt, Revision,
-        State as CandidateState,
+        State as CandidateState, UnsentFeedback,
     },
     design,
     live_read::{LiveRead, Ticket},
@@ -1096,54 +1096,37 @@ impl State {
         Some(page)
     }
 
-    /// Why the window can't go yet without losing what the person wrote on a
-    /// candidate: only this window has it.
-    pub fn draft_close_blocker(&self) -> Option<&'static str> {
-        if self.sending() {
-            Some("Wait for your feedback on a candidate to be sent.")
-        } else {
-            match self.unsent_candidates().count() {
-                0 => None,
-                1 => Some("Your feedback on a candidate isn’t sent. Send it or discard it."),
-                _ => Some(
-                    "Your feedback on several candidates isn’t sent. Send it or discard it all.",
-                ),
-            }
-        }
+    /// Why the window can't go yet: feedback is on its way. What isn't sent
+    /// is saved with the window ([`Self::unsent_feedback`]).
+    pub fn close_blocker(&self) -> Option<&'static str> {
+        let sending = self.page.as_ref().is_some_and(Page::is_sending)
+            || self.unsent.values().any(page::Unsent::is_sending);
+        sending.then_some("Wait for your feedback on a candidate to be sent.")
     }
 
-    fn sending(&self) -> bool {
-        self.page.as_ref().is_some_and(Page::is_sending)
-            || self.unsent.values().any(page::Unsent::is_sending)
-    }
-
-    /// The candidates with feedback the person wrote and has not sent, the
-    /// one shown first.
-    pub fn unsent_candidates(&self) -> impl Iterator<Item = CandidateId> + '_ {
-        self.page
+    /// What the person wrote on each candidate and has not sent, for the
+    /// window to save.
+    pub fn unsent_feedback(&self) -> BTreeMap<CandidateId, UnsentFeedback> {
+        let left = self
+            .unsent
+            .iter()
+            .map(|(candidate, unsent)| (*candidate, unsent.saved()));
+        let shown = self
+            .page
             .as_ref()
-            .filter(|page| page.has_unsent())
-            .map(Page::id)
-            .into_iter()
-            .chain(self.unsent.keys().copied())
+            .and_then(|page| Some((page.id(), page.unsent()?.saved())));
+        left.chain(shown).collect()
     }
 
-    /// Whether unsent feedback can be dropped now: none is on its way.
-    pub fn can_discard_draft(&self) -> bool {
-        !self.sending() && self.unsent_candidates().next().is_some()
-    }
-
-    /// Drops the feedback written on every candidate and not sent, so the
-    /// window can close.
-    pub fn discard_draft_before_close(&mut self) -> bool {
-        if !self.can_discard_draft() {
-            return false;
+    /// The view of a window that comes back with this feedback not sent.
+    pub fn with_unsent_feedback(feedback: BTreeMap<CandidateId, UnsentFeedback>) -> Self {
+        Self {
+            unsent: feedback
+                .into_iter()
+                .map(|(candidate, unsent)| (candidate, unsent.into()))
+                .collect(),
+            ..Self::default()
         }
-        self.unsent.clear();
-        if let Some(page) = &mut self.page {
-            page.discard_unsent();
-        }
-        true
     }
 
     /// Takes the answer to feedback whose page was left. What was sent is no
