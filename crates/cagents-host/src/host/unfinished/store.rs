@@ -133,10 +133,16 @@ impl Store {
         let mut entries = BTreeMap::new();
         for row in rows {
             let (session, provider, conversation, state, commands, at) = row.map_err(failed)?;
+            let failed = state == crate::chat::unfinished::FAILED;
             let state = match state.as_str() {
                 // Whichever it was doing, it was not finished.
                 UNDERWAY => State::Underway {
                     working: true,
+                    stopping: false,
+                },
+                // Its turn was over. Commands it left running are listed.
+                crate::chat::unfinished::FAILED => State::Underway {
+                    working: false,
                     stopping: false,
                 },
                 crate::chat::unfinished::CUT_OFF => State::Left(Left::CutOff),
@@ -156,6 +162,7 @@ impl Store {
                     provider,
                     conversation,
                     state,
+                    failed,
                     commands,
                     changed_at: u64::try_from(at).unwrap_or_default(),
                 },
@@ -238,6 +245,7 @@ impl Store {
                 continue;
             };
             let state = match entry.state {
+                State::Underway { .. } if entry.failed => crate::chat::unfinished::FAILED,
                 State::Underway { .. } => UNDERWAY,
                 State::Left(left) => left.name(),
             };

@@ -159,7 +159,7 @@ fi
 submodules=$(git -C "$ROOT_DIR" ls-tree -r "$SOURCE_COMMIT" | sed -n '/^160000 /p')
 [[ -z $submodules ]] || fail 'source ref contains submodules; source-only export is unsupported'
 
-open_release_cache
+open_release_cache --renew
 [[ ! -L $OUTPUT ]] || fail 'output directory must not be a symlink'
 mkdir -p -- "$OUTPUT"
 OUTPUT=$(realpath -- "$OUTPUT")

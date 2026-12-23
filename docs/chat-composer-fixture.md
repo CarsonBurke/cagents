@@ -167,6 +167,17 @@ authenticate: OAuth session expired and could not be refreshed` to
 that error before any reply. One Send of text plus images must show one failure
 notice.
 
+To check a refused sign-in, write Claude Code's words for one, such as `Failed
+to authenticate: this login reached its time limit and cannot be renewed. Run
+`claude auth login` to sign in again`, to `fixture-login-refused` in the
+account's home. Every prompt then fails with them, marked with the
+`authentication_failed` code and kept in the transcript, and usage requests
+and account checks are refused the same way. `claude auth login`, which
+**Sign in again** runs, takes two seconds, or as many as
+`fixture-login-seconds` says, and removes the file. Give the account a
+`fixture-usage.json` too, so that the check after signing in has an answer to
+go by.
+
 To check how a conversation reads after cagents declines one send, write the
 name of a [delivery outcome](../src/chat/failure.rs), such as `CROWDED_INPUT`
 or `UNAVAILABLE_INPUT`, to `.cagents-fixture-refuse-input` in the fixture
@@ -426,7 +437,9 @@ for an agent that already sent its notice and is waiting on its own
 background work: a `task_updated` frame patching the task `killed`, with no
 further notice. `tests/fixtures/waiting-agent-scene.sh` builds a scene on
 this: an agent that reports it is waiting, then is resumed, finishes, fails,
-is resumed elsewhere, or is stopped from its row in the inspector.
+is resumed elsewhere, or is stopped from its row in the inspector. Its
+`command` scene has the lead leave a build running in the background instead,
+and shoots the conversation and the Work board while it runs and once it ended.
 `tests/fixtures/message-card-scene.sh` builds another: an agent started in
 the background, then messages to it with Claude Code's `SendMessage`, one
 short, one long enough to fold, one Claude refuses and one to an agent the

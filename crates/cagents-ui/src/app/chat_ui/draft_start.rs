@@ -118,8 +118,9 @@ impl Cagents {
         let Some(handle) = runtime.handle() else {
             return;
         };
-        let activity = Activity::new(runtime.session.launch.provider, handle.take_activity());
-        self.observe_agent_activity_for_card(target.card, Some(activity));
+        let (state, background) = handle.take_activity();
+        let activity = Activity::new(runtime.session.launch.provider, state);
+        self.observe_agent_status_for_card(target.card, Some(activity), background);
     }
     /// The chat runtime the card `target` names shows, never one parked
     /// behind the terminal it went back to, whose card is that terminal now.
@@ -3146,13 +3147,27 @@ impl Cagents {
                 forget_evicted_position,
             );
         }
-        let Some(dispatch) = runtime.commands.next(&snapshot) else {
+        let items = !runtime.presentation_evicted;
+        let Some(mut dispatch) = runtime.commands.next(&snapshot, items) else {
             return Task::none();
         };
+        let withdrawn = std::mem::take(&mut dispatch.withdrawn);
+        if !withdrawn.outgoing.is_empty() || withdrawn.followups {
+            runtime.take_back_lined_up(withdrawn.outgoing);
+            runtime.prepare_local_prompt();
+        } else if withdrawn.unconfirmed {
+            runtime.prepare_local_prompt();
+        }
+        if withdrawn.schedule_stop {
+            runtime.schedule_stops.clear();
+            runtime.note_attempt(
+                "The agent was stopped before it could cancel what's scheduled. It's still scheduled.",
+            );
+        }
         let handle =
             provided_handle.or_else(|| runtime.handle().cloned().filter(|_| !runtime.disconnected));
         if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
-            runtime.commands.forget_draft_position();
+            runtime.commands.forget_draft_position(dispatch.id);
         }
         run_chat_command(target, dispatch, handle)
     }

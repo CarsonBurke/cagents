@@ -115,6 +115,10 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
         app.settings_persistence.window_view_save_pending = false;
     }
     drop(app.update(Message::Sidebar(SidebarAction::ToggleInProgress)));
+    assert!(!app.sidebar_state.in_progress_collapsed());
+    assert!(app.settings_persistence.window_view_save_pending);
+    app.settings_persistence.window_view_save_pending = false;
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleInProgress)));
     drop(app.update(Message::FoldInProgress { refocus: false }));
     assert!(app.sidebar_state.in_progress_collapsed());
     assert!(app.settings_persistence.window_view_save_pending);

@@ -148,6 +148,7 @@ review_next_unviewed = ["Alt+Shift+Down"]
 review_next_change = ["Alt+J"]
 review_previous_change = ["Alt+K"]
 toggle_tab_focus = ["Ctrl+Shift+M"]
+next_decision = ["Alt+Shift+A"]
 
 [notifications]
 enabled = true
@@ -200,6 +201,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `editor_auto_save` | boolean | `true` | Saves edited files after a pause. Auto-save stops when there is a conflict or a save error |
 | `editor_wrap_lines` | boolean | `false` | Wraps long lines in the native editor. When it is off, you scroll sideways |
 | `editor_wrap_prose` | boolean | `true` | Wraps Markdown and plain-text (`.txt`, `.text`) files even when `editor_wrap_lines` is off. Code files follow `editor_wrap_lines` only |
+| `expand_description_sections` | boolean | `false` | Whether the sections of a pull request's description start open instead of folded to a line each. The description's **Expand all sections** and **Collapse all sections** button sets it |
 | `editor_find_options` | table | all options `false` | Persisted Find matching options; see the three fields below |
 | `editor_find_options.case_sensitive` | boolean | `false` | Match case in the native editor Find strip |
 | `editor_find_options.regex` | boolean | `false` | Interpret Find queries as bounded regular expressions |
@@ -255,7 +257,8 @@ modifiers, joined by `+`. Names are case-insensitive.
   **Alt+R** to move to the previous and next pane, **Alt+W** to cycle pane
   width, **Alt+I** to toggle the inspector, **Alt+Shift+I** to show or hide every
   pane's inspector at once, **Alt+A** to show only projects
-  needing attention, and **Ctrl+T** to create a native thread tab.
+  needing attention, **Alt+Shift+A** to open the next chat or terminal waiting
+  for you, and **Ctrl+T** to create a native thread tab.
 - `find_in_pane` (**Ctrl+F**) finds in the focused editor, chat transcript or
   terminal scrollback. `search_projects` (**Ctrl+Shift+F**) searches projects.
   File and hunk navigation also works in local diff panes. Viewed-file commands
@@ -450,7 +453,8 @@ them back as version 3 the next time it saves.
   `review_toggle_viewed` (Alt+V), `review_next_file` (Alt+Down),
   `review_previous_file` (Alt+Up), `review_next_unviewed` (Alt+Shift+Down),
   `review_next_change` (Alt+J), `review_previous_change` (Alt+K),
-  `fit_panes` (Alt+Shift+W), and `toggle_tab_focus` (Ctrl+Shift+M). If
+  `fit_panes` (Alt+Shift+W), `toggle_tab_focus` (Ctrl+Shift+M), and
+  `next_decision` (Alt+Shift+A). If
   another action already uses that chord, the existing binding is kept and the
   new action stays unbound (`[]`) until you give it a free chord.
 - **Your bindings:** any binding you set yourself is kept, including an empty

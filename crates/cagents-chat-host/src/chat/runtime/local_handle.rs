@@ -449,7 +449,7 @@ impl LocalHandle {
                     scanned: 0,
                     pending: VecDeque::new(),
                     first_model_reply: None,
-                    prompt_reply: None,
+                    prompt_replies: VecDeque::new(),
                     courier_reply: None,
                     output_read: false,
                     stdout_reserve: None,
@@ -464,6 +464,7 @@ impl LocalHandle {
                     login_probe,
                     dirty: false,
                     activity: ActivityState::Idle,
+                    background: None,
                     ready: false,
                     prompt_available: false,
                     courier_available: false,
@@ -564,7 +565,7 @@ impl LocalHandle {
                 let cancelled = actor.stop.load(Ordering::Acquire);
                 {
                     let mut state = actor.state.lock().unwrap_or_else(|p| p.into_inner());
-                    let worked = state.activity() != crate::agent::ActivityState::Idle;
+                    let worked = !state.has_finished();
                     state.worked_at_exit = Some(worked);
                 }
                 draining.store(true, Ordering::Release);
@@ -1091,19 +1092,21 @@ impl LocalHandle {
         })
     }
 
-    pub(super) fn deliver<F: FnOnce(bool)>(
+    pub(super) fn deliver<F: FnOnce(bool) + Send + 'static>(
         &self,
-        deliveries: &Deliveries,
+        deliveries: &Arc<Deliveries>,
         chat: crate::model::TerminalId,
         command: Command,
         key: DeliveryKey,
+        aside: bool,
         begin_work: impl FnOnce() -> Result<F, Rejection>,
-    ) -> Result<(), Rejection> {
-        deliveries.deliver_observed(
+    ) -> Delivery {
+        deliveries.begin(
             chat,
             key,
             COMMAND_ACKNOWLEDGEMENT,
             unacknowledged_command,
+            aside,
             || {
                 let (reply, settled) = match begin_work() {
                     Ok(settled) => (
@@ -1939,6 +1942,18 @@ impl LocalHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .activity()
+    }
+
+    /// [`Self::activity`], with what goes on for an agent that does nothing
+    /// itself, sampled together.
+    pub(crate) fn status(
+        &self,
+    ) -> (
+        crate::agent::ActivityState,
+        Option<crate::agent::background::Background>,
+    ) {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        (state.activity(), state.background())
     }
 
     /// Whether the conversation's own turn is under way or awaiting the user,

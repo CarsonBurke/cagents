@@ -17,7 +17,6 @@ mod browser_cdp;
 mod candidates;
 mod chat;
 mod chat_activity;
-mod claude_trust;
 mod client;
 mod commands;
 mod control_gate;
@@ -1850,9 +1849,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let tally_host = Arc::downgrade(&host);
     let tally_updates = Arc::clone(host.tally_updates());
     let _tray = crate::tray::start(tally_updates, move || {
-        let host = tally_host.upgrade()?;
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        Some(state.agent_tally())
+        Some(agent_execution::tally(&tally_host.upgrade()?))
     });
 
     let recovery_only = recovered_prepared

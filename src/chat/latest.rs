@@ -84,15 +84,18 @@ impl super::Snapshot {
     pub fn observe_latest(&mut self, now: Option<u64>) -> bool {
         use crate::agent::ActivityState;
         let latest = &self.latest;
-        let next = match self.activity() {
+        let activity = self.activity();
+        // Done with what it was asked, whatever it left running or scheduled.
+        let finished = self.has_finished();
+        let next = match activity {
             ActivityState::Unknown => return false,
             // A chat this process has seen no exchange of says the last one in
             // the history it read back.
-            ActivityState::Idle if latest.is_empty() => match self.read_back() {
+            _ if finished && latest.is_empty() => match self.read_back() {
                 Some(latest) => latest,
                 None => return false,
             },
-            ActivityState::Idle => {
+            _ if finished => {
                 if latest.started_at.is_none()
                     || latest.finished_at.is_some()
                     || self.finished_at.is_none()
@@ -108,7 +111,8 @@ impl super::Snapshot {
                     finished_at: self.finished_at,
                 }
             }
-            // Working, or waiting for the person in the middle of it.
+            // Working, or waiting in the middle of it, for the person or for
+            // what it left running.
             _ => {
                 let asked = self.notification_preview.asked();
                 let said = self.notification_preview.said();
@@ -205,7 +209,8 @@ mod tests {
         assert_eq!(state.latest.finished_at, Some(40));
         assert!(!state.observe_latest(Some(60)));
 
-        // A later turn starts over.
+        // A later turn starts over, and is over once it has answered, though a
+        // server it started runs on.
         say(&mut state, Role::User, "Now cap it at a week");
         state.busy = true;
         state.finished_at = None;
@@ -213,6 +218,18 @@ mod tests {
         assert_eq!(state.latest.asked, "Now cap it at a week");
         assert_eq!(state.latest.said, "");
         assert_eq!(state.latest.started_at, Some(70));
+        say(&mut state, Role::Assistant, "Capped at a week.");
+        state.left_running =
+            crate::agent::background::Tasks::new([crate::agent::background::Task::new(
+                None,
+                "npm run dev",
+                true,
+            )]);
+        state.busy = false;
+        state.finished_at = Some(80);
+        assert!(state.observe_latest(Some(90)));
+        assert_eq!(state.latest.said, "Capped at a week.");
+        assert_eq!(state.latest.finished_at, Some(80));
     }
 
     #[test]

@@ -111,6 +111,7 @@ pub fn parse_rate_limits(result: &Value, observed_at: u64) -> UsageSnapshot {
         plan_display_name: None,
         rate_limit_tier: None,
         detail,
+        resets_unread: None,
     }
 }
 

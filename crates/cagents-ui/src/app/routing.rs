@@ -149,7 +149,7 @@ pub(super) use sidebar::{
 pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
     match message {
         #[cfg(target_os = "linux")]
-        Message::BrowserDialog(..) => true,
+        Message::BrowserDialog(_, action) => action.is_user_action(),
         Message::TerminalFailure(action) => action.is_user_action(),
         Message::SavedTerminal(action) => action.is_user_action(),
         Message::TerminalTransfer(action) => action.is_user_action(),
@@ -247,7 +247,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
         Message::PullRequestReview { action, .. } => !action.allowed_while_modal(),
         Message::Sidebar(action) | Message::InspectorSidebar(_, action) => {
-            !action.answers_confirmation() && !matches!(action, SidebarAction::ListHover(_))
+            !action.answers_confirmation() && !action.is_report()
         }
         #[cfg(target_os = "linux")]
         Message::BrowserBack(_)
@@ -475,6 +475,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::OpenAutomations
                     | SidebarAction::OpenWork
                     | SidebarAction::NextDecision
+                    | SidebarAction::NextFailed
             )
             | Message::AgentsUi(crate::agents_ui::Action::Open)
             | Message::DecisionInbox(decision_inbox::Action::Next | decision_inbox::Action::Return)

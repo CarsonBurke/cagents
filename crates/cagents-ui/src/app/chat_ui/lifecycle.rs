@@ -2987,15 +2987,15 @@ impl Cagents {
                     | crate::agent::ActivityState::Question
                     | crate::agent::ActivityState::Plan => true,
                     crate::agent::ActivityState::Unknown => return None,
+                    // What it was asked still goes on in the background.
+                    crate::agent::ActivityState::Background => true,
                     // The provider says nothing of what it has not been handed.
-                    crate::agent::ActivityState::Idle if runtime.message_on_its_way() => true,
+                    _ if runtime.message_on_its_way() => true,
                     // Nor can one that has not come up yet say it is idle.
+                    _ if !snapshot.ready && snapshot.error.is_none() => false,
                     crate::agent::ActivityState::Idle
-                        if !snapshot.ready && snapshot.error.is_none() =>
-                    {
-                        false
-                    }
-                    crate::agent::ActivityState::Idle => return None,
+                    | crate::agent::ActivityState::LeftRunning
+                    | crate::agent::ActivityState::Scheduled => return None,
                 }
             }
             // A pane that lost its connection or provider says so already, and

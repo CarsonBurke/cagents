@@ -255,6 +255,30 @@ impl<'de> Deserialize<'de> for OpenedPane {
     }
 }
 
+/// A payload in the shape `PROTOCOL` encodes it in. A named capability's
+/// payload never changes shape, and either side may be the older one, so an
+/// operation answers with a baseline type a later protocol extended through
+/// this, and a revision that carries the additions names the protocol that
+/// made them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded<T, const PROTOCOL: u16>(pub T);
+
+impl<T: Serialize, const PROTOCOL: u16> Serialize for Recorded<T, PROTOCOL> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        super::encoding_for(PROTOCOL, || self.0.serialize(serializer))
+    }
+}
+
+impl<'de, T: Deserialize<'de>, const PROTOCOL: u16> Deserialize<'de> for Recorded<T, PROTOCOL> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        super::decoding_from(PROTOCOL, || T::deserialize(deserializer)).map(Self)
+    }
+}
+
+/// The protocol before sessions carried their work in the background, whose
+/// sessions the first revision of each listing sends.
+const BEFORE_BACKGROUND_WORK: u16 = super::BACKGROUND_WORK - 1;
+
 /// A value holding a pane, in the shape a capability recorded before
 /// [`AGENT_NAMES`](crate::terminal_ipc::AGENT_NAMES) added fields to a pane.
 /// A named capability's payload never changes shape, and either side may be
@@ -412,7 +436,20 @@ pub struct SessionListing {
 
 impl Operation for SessionListing {
     const CAPABILITY: Capability = Capability::SessionListing;
-    type Reply = crate::agent_execution::directory::ListingWithAnswerers;
+    type Reply =
+        Recorded<crate::agent_execution::directory::ListingWithAnswerers, BEFORE_BACKGROUND_WORK>;
+}
+
+/// [`SessionListing`] with what each session left running or has scheduled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListingV2(pub SessionListing);
+
+impl Operation for SessionListingV2 {
+    const CAPABILITY: Capability = Capability::SessionListingV2;
+    type Reply = Recorded<
+        crate::agent_execution::directory::ListingWithAnswerers,
+        { super::BACKGROUND_WORK },
+    >;
 }
 
 /// Carries a linked computer's sessions' mail: see
@@ -770,13 +807,22 @@ impl Operation for MobileSessions {
     const CAPABILITY: Capability = Capability::MobileSessions;
     // When the combined listing exceeds the frame limit, use the separate
     // baseline listing and ChatPendingRequests reads.
-    type Reply = Option<Vec<MobileSession>>;
+    type Reply = Recorded<Option<Vec<MobileSession>>, BEFORE_BACKGROUND_WORK>;
+}
+
+/// [`MobileSessions`] with what each session left running or has scheduled.
+#[derive(Serialize, Deserialize)]
+pub struct MobileSessionsV2;
+
+impl Operation for MobileSessionsV2 {
+    const CAPABILITY: Capability = Capability::MobileSessionsV2;
+    type Reply = Recorded<Option<Vec<MobileSession>>, { super::BACKGROUND_WORK }>;
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct MobileSession {
-    // Member's wire layout is part of the recorded mobile.sessions.v1
-    // contract. A layout change must preserve this revision's decoding.
+    // Member's wire layout is part of each recorded mobile.sessions
+    // contract; Recorded keeps a revision to the protocol it was made at.
     member: crate::agent_execution::directory::Member,
     request: Option<PendingRequestLine>,
 }
@@ -2284,52 +2330,73 @@ mod tests {
         );
     }
 
-    #[test]
-    fn session_listing_frames_match_the_recording() {
-        use crate::agent_execution::{
-            Authority,
-            directory::{Listed, Listing, ListingWithAnswerers, Members},
-        };
-        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
-        // changes shape afterwards. A capability fixture holds one request and
-        // one response, so this records the channel form; the scope form's
-        // `Listed::Scope` and `Listing::Sessions` are the baseline reads' own
-        // types. `answerers_left_out` is sent whatever `answerers` asked; it
-        // counts only what a read without them left out.
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/wire-formats/capabilities/agent.session_listing.v1.json");
-        let proof = HostSessionProof {
-            host_session_id: "session".into(),
-            boot_id: "boot".into(),
-            host_incarnation: "incarnation".into(),
-        };
-        let feature = SessionListing::CAPABILITY;
-        let channel = crate::model::ChannelId::from_uuid(uuid::Uuid::from_u128(1));
-        let request = NamedEnvelope::new(
-            305,
-            41,
-            proof.clone(),
-            feature,
-            SessionListing {
-                authority: Authority::default(),
-                listed: Listed::Channel(Some(channel)),
-                answerers: true,
+    /// A member that left a command running, which only the second revision
+    /// of a listing says; the first says it is idle, as it was before.
+    fn member_with_background(
+        request: Option<crate::chat::RequestSummary>,
+    ) -> crate::agent_execution::directory::Member {
+        use crate::{
+            agent::{
+                ActivityState, Provider,
+                background::{Background, Task, Tasks},
             },
-        )
-        .unwrap();
-        let listing = ListingWithAnswerers {
-            listing: Listing::Members(Members {
-                channel,
-                caller: None,
-                sessions: Vec::new(),
-            }),
-            answerers_left_out: 2,
+            agent_execution::{Lineage, directory},
         };
-        let response = NamedEnvelope::new(305, 41, proof, feature, listing.clone()).unwrap();
-        assert_eq!(
-            response.decode_payload::<ListingWithAnswerers>().unwrap(),
-            listing
-        );
+        let id = TerminalId::from_uuid(uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e0f));
+        directory::Member {
+            session: directory::Entry {
+                id,
+                surface: directory::Surface::Chat,
+                provider: Some(Provider::Claude),
+                title: None,
+                channel: None,
+                view_scope: None,
+                channel_repository: None,
+                lineage_channel: None,
+                state: ActivityState::LeftRunning,
+                directory: None,
+                worktree: None,
+                project: None,
+                project_name: None,
+                delegation: None,
+                relation: directory::Relation::Peer,
+                lineage: Lineage(id),
+            },
+            exited: false,
+            failure: None,
+            active_at: None,
+            limit: None,
+            account: None,
+            cache: None,
+            context: None,
+            request,
+            background: Some(Background {
+                tasks: Tasks::new([Task::new(None, "Build", true)]),
+                ..Background::default()
+            }),
+        }
+    }
+
+    /// `member` as a listing from before background work says it.
+    fn without_background(
+        mut member: crate::agent_execution::directory::Member,
+    ) -> crate::agent_execution::directory::Member {
+        member.session.state = crate::agent::ActivityState::Idle;
+        member.background = None;
+        member
+    }
+
+    /// Checks one capability's request and response frames against its
+    /// recording, or records them with CAGENTS_RECORD_WIRE_FORMAT=1. The
+    /// payload never changes shape afterwards.
+    fn check_recorded_frames(
+        feature: Capability,
+        request: &NamedEnvelope,
+        response: &NamedEnvelope,
+    ) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities")
+            .join(format!("{}.json", feature.name()));
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), feature.name().into());
         for (name, envelope) in [("request", request), ("response", response)] {
@@ -2346,6 +2413,65 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn session_listing_frames_match_the_recording() {
+        use crate::agent_execution::{
+            Authority,
+            directory::{Listed, Listing, ListingWithAnswerers, Members},
+        };
+        // A capability fixture holds one request and one response, so this
+        // records the channel form; the scope form's `Listed::Scope` and
+        // `Listing::Sessions` are the baseline reads' own types.
+        // `answerers_left_out` is sent whatever `answerers` asked; it counts
+        // only what a read without them left out.
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let channel = crate::model::ChannelId::from_uuid(uuid::Uuid::from_u128(1));
+        let request = SessionListing {
+            authority: Authority::default(),
+            listed: Listed::Channel(Some(channel)),
+            answerers: true,
+        };
+        let listing = |sessions| ListingWithAnswerers {
+            listing: Listing::Members(Members {
+                channel,
+                caller: None,
+                sessions,
+            }),
+            answerers_left_out: 2,
+        };
+
+        let feature = SessionListing::CAPABILITY;
+        let sent = NamedEnvelope::new(305, 41, proof.clone(), feature, request.clone()).unwrap();
+        let answer = |sessions| {
+            let reply: <SessionListing as Operation>::Reply = Recorded(listing(sessions));
+            NamedEnvelope::new(305, 41, proof.clone(), feature, reply).unwrap()
+        };
+        check_recorded_frames(feature, &sent, &answer(Vec::new()));
+        // Its members keep the shape they had when it was recorded.
+        let member = member_with_background(None);
+        let Recorded(read) = answer(vec![member.clone()])
+            .decode_payload::<<SessionListing as Operation>::Reply>()
+            .unwrap();
+        assert_eq!(read, listing(vec![without_background(member.clone())]));
+
+        let feature = SessionListingV2::CAPABILITY;
+        let sent =
+            NamedEnvelope::new(324, 41, proof.clone(), feature, SessionListingV2(request)).unwrap();
+        let reply: <SessionListingV2 as Operation>::Reply = Recorded(listing(vec![member]));
+        let answered = NamedEnvelope::new(324, 41, proof.clone(), feature, reply.clone()).unwrap();
+        check_recorded_frames(feature, &sent, &answered);
+        assert_eq!(
+            answered
+                .decode_payload::<<SessionListingV2 as Operation>::Reply>()
+                .unwrap(),
+            reply
+        );
     }
 
     #[test]
@@ -3287,12 +3413,14 @@ mod tests {
                     declines: false,
                 }],
             }),
+            background: None,
         };
         let feature = MobileSessions::CAPABILITY;
         assert_eq!(fixture["feature"], feature.name());
         let sent = NamedEnvelope::new(298, 42, proof.clone(), feature, MobileSessions).unwrap();
-        let reply = Some(vec![MobileSession::from(member.clone())]);
-        let answered = NamedEnvelope::new(298, 42, proof, feature, reply).unwrap();
+        let reply: <MobileSessions as Operation>::Reply =
+            Recorded(Some(vec![MobileSession::from(member.clone())]));
+        let answered = NamedEnvelope::new(298, 42, proof.clone(), feature, reply).unwrap();
         for (name, envelope) in [("request", &sent), ("response", &answered)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
@@ -3301,13 +3429,51 @@ mod tests {
         let sessions = answered
             .decode_payload::<<MobileSessions as Operation>::Reply>()
             .unwrap()
+            .0
             .unwrap();
         assert_eq!(
             sessions
                 .into_iter()
                 .map(directory::Member::from)
                 .collect::<Vec<_>>(),
-            [member]
+            [member.clone()]
+        );
+
+        // The first revision keeps the shape it was recorded in, whatever a
+        // member has come to carry; the second says what goes on for it.
+        let background = member_with_background(member.request);
+        let first: <MobileSessions as Operation>::Reply =
+            Recorded(Some(vec![background.clone().into()]));
+        let first = NamedEnvelope::new(298, 42, proof.clone(), feature, first).unwrap();
+        let sessions = first
+            .decode_payload::<<MobileSessions as Operation>::Reply>()
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(
+            sessions
+                .into_iter()
+                .map(directory::Member::from)
+                .collect::<Vec<_>>(),
+            [without_background(background.clone())]
+        );
+        let feature = MobileSessionsV2::CAPABILITY;
+        let sent = NamedEnvelope::new(324, 42, proof.clone(), feature, MobileSessionsV2).unwrap();
+        let second: <MobileSessionsV2 as Operation>::Reply =
+            Recorded(Some(vec![background.clone().into()]));
+        let second = NamedEnvelope::new(324, 42, proof, feature, second).unwrap();
+        check_recorded_frames(feature, &sent, &second);
+        let sessions = second
+            .decode_payload::<<MobileSessionsV2 as Operation>::Reply>()
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(
+            sessions
+                .into_iter()
+                .map(directory::Member::from)
+                .collect::<Vec<_>>(),
+            [background]
         );
     }
 

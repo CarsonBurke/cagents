@@ -77,12 +77,14 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::ConfirmAbortOperation { key, .. }
         | A::ContinueOperation { key, .. }
         | A::SkipOperation { key, .. }
+        | A::UndoDiscard { key }
         | A::CommitMessageChanged { key, .. }
         | A::CommitSubjectEditorCursor { key, .. }
         | A::CommitEditorCursor { key, .. }
         | A::CommitSubjectEditorAction { key, .. }
         | A::CommitEditorAction { key, .. }
         | A::AmendChanged { key, .. }
+        | A::AmendedMessageRead { key, .. }
         | A::Commit { key, .. }
         | A::Push { key, .. }
         | A::CancelMutation { key }
@@ -198,8 +200,10 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::OpenAutomations
         | A::OpenWork
         | A::NextDecision
+        | A::NextFailed
         | A::SetWorktreePanel { .. }
         | A::CancelDiscard
+        | A::DismissDiscardUndo { .. }
         | A::CancelGitConfirmation
         | A::CancelPublish
         | A::Resize { .. }

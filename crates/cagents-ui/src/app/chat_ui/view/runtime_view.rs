@@ -514,13 +514,19 @@ impl Runtime {
             {
                 Some((glyph, label))
             }
-            // The turn stays open on its background commands alone.
-            Some(Icon::AgentBackground) if snapshot.busy => Some((Icon::AgentBackground, label)),
+            // Commands go on in the background, with the turn open for them
+            // or beside the finished stamp, which alone would read as all
+            // being done.
+            Some(Icon::AgentBackground) => Some((Icon::AgentBackground, label)),
             // A recent failed task stays actionable even after the lead finishes.
             Some(Icon::Error) if children.failed > 0 => Some((Icon::Error, label)),
             // Nothing is asked of the reader, but the finished stamp alone
             // would read as everything being done.
             _ if children.on_background_work > 0 => Some((Icon::AgentBackground, label)),
+            // The turn's own failure is told by its notice.
+            Some(Icon::Error | Icon::UsageLimit) => self
+                .status_background()
+                .map(|background| (Icon::AgentBackground, background)),
             _ => None,
         }
     }
@@ -730,7 +736,7 @@ impl Runtime {
             None if plain == "Working"
                 && !self.snapshot.compacting
                 && !self.snapshot.stopping()
-                && self.snapshot.detail != chat::WAITING_ON_BACKGROUND_WORK
+                && !self.snapshot.waits_on_background_work()
                 && !self.snapshot.detail.is_empty() =>
             {
                 Some(self.snapshot.detail.as_str())
@@ -1152,27 +1158,33 @@ impl Runtime {
     /// The closing caption, its full time, and any `"runs again …"` clause
     /// for the inline Scheduled link, from one reading of the clock.
     pub(in crate::app::chat_ui) fn closing(&self) -> Option<(String, String, Option<String>)> {
-        let snapshot = &self.snapshot;
-        let idle = snapshot.activity() == crate::agent::ActivityState::Idle
-            || (self.silently_parked()
-                && !snapshot.busy
-                && !snapshot.waiting
-                && snapshot.requests.is_empty()
-                && !snapshot.is_working());
-        if snapshot.has_later
-            || !idle
-            || !snapshot.queued_messages.is_empty()
-            || self.queued.is_some()
-            || !self.followups.is_empty()
-            || self.sending()
-        {
+        // The sign-in it needs, or needed, already says how the turn ended.
+        if !self.settled() || self.auth_error().is_some() || self.unanswered().is_some() {
             return None;
         }
         let stamp = self.finished_stamp.as_ref()?;
         let caption = self.finished_outcome().caption(&stamp.when);
         // A chat the provider will run again by itself is not done.
-        let again = schedule::again(&snapshot.schedule, chat::now_ms().unwrap_or_default());
+        let again = schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default());
         Some((caption, stamp.full.clone(), again))
+    }
+
+    /// Whether the newest turn has ended with nothing sent since.
+    pub(in crate::app::chat_ui) fn settled(&self) -> bool {
+        let snapshot = &self.snapshot;
+        // What a finished agent left running is said beside this.
+        let idle = snapshot.has_finished()
+            || (self.silently_parked()
+                && !snapshot.busy
+                && !snapshot.waiting
+                && snapshot.requests.is_empty()
+                && !snapshot.is_working());
+        !snapshot.has_later
+            && idle
+            && snapshot.queued_messages.is_empty()
+            && self.queued.is_none()
+            && self.followups.is_empty()
+            && !self.sending()
     }
 
     /// The answer the transcript ends on, when it is the agent's own text

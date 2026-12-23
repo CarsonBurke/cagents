@@ -361,6 +361,28 @@ pub fn prompt_summary(prompt: &str) -> &str {
 /// little after its time, and a clock shows only minutes.
 pub const ON_TIME_MS: u64 = 60_000;
 
+/// Whether something set for `at` should have run by `now`.
+pub fn overdue(at: u64, now: u64) -> bool {
+    at.saturating_add(ON_TIME_MS) < now
+}
+
+/// A time on the reader's clock, with its day when it is not today's.
+pub fn when(at: u64, now: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let local = |ms: u64| super::local_time(i64::try_from(ms / 1000).unwrap_or(i64::MAX));
+    match (local(at), local(now)) {
+        (Some(time), Some(today))
+            if (time.year, time.day_of_year) != (today.year, today.day_of_year) =>
+        {
+            format!("{} {} {}", MONTHS[time.month], time.day, time.clock())
+        }
+        (Some(time), _) => time.clock(),
+        (None, _) => String::new(),
+    }
+}
+
 /// What cagents writes after a prompt it runs late, around when it was due.
 const LATE_NOTE: [&str; 2] = ["(This scheduled run was due ", " ago.)"];
 

@@ -252,7 +252,7 @@ enum EntryIdentity {
     Workspace(Activation),
     ResumeConversation,
     Workboard,
-    NextDecision,
+    NextFailed,
     Agents,
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
@@ -278,7 +278,7 @@ impl EntryIdentity {
             }
             Message::ResumeConversation(resume_ui::Action::Open) => Self::ResumeConversation,
             Message::Sidebar(SidebarAction::OpenWork) => Self::Workboard,
-            Message::Sidebar(SidebarAction::NextDecision) => Self::NextDecision,
+            Message::Sidebar(SidebarAction::NextFailed) => Self::NextFailed,
             Message::AgentsUi(crate::agents_ui::Action::Open) => Self::Agents,
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
             Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
@@ -307,7 +307,7 @@ impl EntryIdentity {
                 expected == actual
             }
             (Self::Workboard, Message::Sidebar(SidebarAction::OpenWork)) => true,
-            (Self::NextDecision, Message::Sidebar(SidebarAction::NextDecision)) => true,
+            (Self::NextFailed, Message::Sidebar(SidebarAction::NextFailed)) => true,
             (Self::Agents, Message::AgentsUi(crate::agents_ui::Action::Open)) => true,
             (Self::ResumeConversation, Message::ResumeConversation(resume_ui::Action::Open)) => {
                 true
@@ -443,7 +443,7 @@ enum RecentKey {
     Folder(ProjectId),
     ResumeConversation,
     OpenWork,
-    NextDecision,
+    NextFailed,
     OpenAgents,
     SavedCommand(uuid::Uuid),
     NewSavedCommand,
@@ -467,7 +467,7 @@ impl RecentKey {
             Self::Folder(id) => format!("folder:{id}"),
             Self::ResumeConversation => "command:resume_conversation".into(),
             Self::OpenWork => "command:open_work".into(),
-            Self::NextDecision => "command:next_decision".into(),
+            Self::NextFailed => "command:next_failed".into(),
             Self::OpenAgents => "command:open_agents".into(),
             Self::SavedCommand(id) => format!("saved-command:{id}"),
             Self::NewSavedCommand => "command:new_saved_command".into(),
@@ -491,7 +491,7 @@ impl RecentKey {
             },
             Message::ResumeConversation(resume_ui::Action::Open) => Some(Self::ResumeConversation),
             Message::Sidebar(SidebarAction::OpenWork) => Some(Self::OpenWork),
-            Message::Sidebar(SidebarAction::NextDecision) => Some(Self::NextDecision),
+            Message::Sidebar(SidebarAction::NextFailed) => Some(Self::NextFailed),
             Message::AgentsUi(crate::agents_ui::Action::Open) => Some(Self::OpenAgents),
             Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
                 Some(Self::SavedCommand(*id))
@@ -515,7 +515,7 @@ impl RecentKey {
             return match name {
                 "resume_conversation" => Some(Self::ResumeConversation),
                 "open_work" => Some(Self::OpenWork),
-                "next_decision" => Some(Self::NextDecision),
+                "next_failed" => Some(Self::NextFailed),
                 "open_agents" => Some(Self::OpenAgents),
                 "new_saved_command" => Some(Self::NewSavedCommand),
                 "manage_saved_commands" => Some(Self::ManageSavedCommands),
@@ -678,6 +678,7 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
     match command {
         Command::ToggleProjects => Icon::Sidebar,
         Command::FilterAttention => Icon::Filter,
+        Command::NextDecision => Icon::Attention,
         Command::ToggleCheckouts | Command::OpenWorktrees => Icon::Worktree,
         Command::OpenProject => Icon::OpenFolder,
         Command::RenamePane => Icon::Rename,
@@ -1151,14 +1152,20 @@ impl Cagents {
             };
             return self.open_palette_pane_in_slot(card, placement);
         }
-        if matches!(message, Message::Sidebar(SidebarAction::NextDecision)) {
+        if matches!(message, Message::RunCommand(Command::NextDecision)) {
             let summary = self.sidebar_state.decisions();
             if summary.pending == 0 && summary.needs_refresh == 0 {
-                self.status =
-                    Some(TransientNotice::warning("No pending decisions").answering_gesture());
+                self.status = Some(super::decision_inbox::none_waiting_notice());
                 self.refuse_in_palette();
                 return Task::none();
             }
+        }
+        if matches!(message, Message::Sidebar(SidebarAction::NextFailed))
+            && self.sidebar_state.decisions().failed == 0
+        {
+            self.status = Some(TransientNotice::warning("No failed chats").answering_gesture());
+            self.refuse_in_palette();
+            return Task::none();
         }
         self.close_palette_after_command(entry_key(&message));
         let command = self.dispatch(message);
@@ -1901,10 +1908,10 @@ impl Cagents {
         scored.into_iter().map(|(_, index)| index).collect()
     }
 
-    fn palette_detail<'a>(&self, detail: &'a Detail) -> &'a str {
+    fn palette_detail<'a>(&self, detail: &'a Detail) -> Cow<'a, str> {
         match detail {
-            Detail::Text(text) | Detail::Shortcut { text, .. } => text,
-            Detail::PaneStatus(card) => self.palette_pane_status(*card),
+            Detail::Text(text) | Detail::Shortcut { text, .. } => text.into(),
+            Detail::PaneStatus(card) => self.palette_pane_status(*card).into(),
         }
     }
 
@@ -2119,33 +2126,30 @@ impl Cagents {
             .collect()
     }
 
-    fn palette_pane_status(&self, card: CardId) -> &'static str {
+    /// What `card`'s agent does, in the words every other view says it, and
+    /// whether it has news. An idle pane says nothing, so the panes doing
+    /// something, or waiting on the reader, stand out among the rest.
+    fn palette_pane_status(&self, card: CardId) -> String {
+        use crate::agent::ActivityState;
         let unread = self.sidebar_state.has_card_update(card);
-        match self
+        let state = self
             .sidebar_state
             .card_activity(card)
             .map(|activity| activity.state)
-        {
-            Some(crate::agent::ActivityState::Working) if unread => "● Working · Unread",
-            Some(crate::agent::ActivityState::Working) => "● Working",
-            Some(crate::agent::ActivityState::Approval) if unread => {
-                "◌ Waiting for permission · Unread"
+            // One that only runs again later is idle until then.
+            .filter(|state| *state != ActivityState::Scheduled);
+        match state.and_then(|state| Some((state, state.words()?))) {
+            Some((state, words)) => {
+                let mark = if state == ActivityState::Working {
+                    '●'
+                } else {
+                    '◌'
+                };
+                let news = if unread { " · Unread" } else { "" };
+                format!("{mark} {words}{news}")
             }
-            Some(crate::agent::ActivityState::Approval) => "◌ Waiting for permission",
-            Some(crate::agent::ActivityState::Plan) if unread => {
-                "◌ Waiting for you to review a plan · Unread"
-            }
-            Some(crate::agent::ActivityState::Plan) => "◌ Waiting for you to review a plan",
-            Some(crate::agent::ActivityState::Question) if unread => {
-                "◌ Waiting for an answer · Unread"
-            }
-            Some(crate::agent::ActivityState::Question) => "◌ Waiting for an answer",
-            Some(crate::agent::ActivityState::Waiting) if unread => "◌ Waiting · Unread",
-            Some(crate::agent::ActivityState::Waiting) => "◌ Waiting",
-            _ if unread => "• Unread",
-            // An idle pane says nothing, so the panes doing something, or
-            // waiting on the reader, stand out among the rest.
-            _ => "",
+            None if unread => "• Unread".into(),
+            None => String::new(),
         }
     }
 
@@ -2203,11 +2207,17 @@ impl Cagents {
                     }
                     _ => descriptor.label,
                 };
+                let label = match descriptor.action {
+                    Command::NextDecision => {
+                        super::decision_inbox::palette_label(self.sidebar_state.decisions())
+                    }
+                    _ => label.to_owned(),
+                };
                 Some((descriptor, label))
             })
             .map(|(descriptor, label)| {
                 (
-                    label.to_owned(),
+                    label,
                     Detail::shortcut(workspace_widget::shortcut_keys(
                         descriptor.action,
                         &self.settings.keyboard_shortcuts,
@@ -2234,9 +2244,9 @@ impl Cagents {
             }
         }
         entries.push((
-            "Next decision".into(),
-            super::decision_inbox::palette_detail(self.sidebar_state.decisions()).into(),
-            Message::Sidebar(SidebarAction::NextDecision),
+            "Next failed chat".into(),
+            super::decision_inbox::failed_detail(self.sidebar_state.decisions()).into(),
+            Message::Sidebar(SidebarAction::NextFailed),
         ));
         entries.push((
             "Resume conversation".into(),
@@ -2432,7 +2442,7 @@ impl Cagents {
             .into_iter()
             .filter_map(|index| entries[index].take())
             .map(|entry| {
-                let detail = self.palette_detail(&entry.detail).to_owned();
+                let detail = self.palette_detail(&entry.detail).into_owned();
                 (entry.label, detail, entry.message)
             })
             .collect()
@@ -2738,7 +2748,7 @@ impl Cagents {
             Message::Palette(Action::SavedCommand(_)) => Icon::Command,
             Message::ResumeConversation(_) => Icon::History,
             Message::Sidebar(SidebarAction::OpenWork) => Icon::Board,
-            Message::Sidebar(SidebarAction::NextDecision) => Icon::Attention,
+            Message::Sidebar(SidebarAction::NextFailed) => Icon::Warning,
             Message::AgentsUi(crate::agents_ui::Action::Open) => Icon::Agent,
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),
@@ -3032,6 +3042,7 @@ impl Cagents {
             Command::OpenSettings => self.dispatch(Message::Sidebar(SidebarAction::OpenSettings)),
             Command::OpenWorktrees => self.open_worktrees(),
             Command::OpenCandidates => self.open_candidates(None),
+            Command::NextDecision => self.dispatch(Message::Sidebar(SidebarAction::NextDecision)),
             Command::RunSavedCommand => self.update_palette(Action::OpenCommands),
             Command::NewTerminal => self.dispatch(Message::NewTerminal),
             Command::NewEditor => self.dispatch(Message::NewEditor),

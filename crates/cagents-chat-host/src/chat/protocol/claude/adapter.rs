@@ -299,6 +299,7 @@ impl Adapter for Claude {
             turn.iter()
                 .filter_map(published)
                 .for_each(|steps| plan.publish(steps));
+            self.login.resumed();
             let plan = plan.pinned();
             let mut calls = history.agent_addresses.iter().collect::<Vec<_>>();
             calls.sort_by_key(|(tool, _)| history.agent_tools.get(*tool));
@@ -698,9 +699,7 @@ impl Adapter for Claude {
             Command::Seek { .. } => {
                 Err("History positions are served by the transcript cache".into())
             }
-            Command::ResumeAfterLogin { .. } => {
-                Err("Live login verification is available for Codex chats".into())
-            }
+            Command::ResumeAfterLogin { failure, .. } => self.verify_login(failure),
             Command::Refresh => self.control(json!({"subtype":"get_context_usage"})),
             Command::LoadEarlier => {
                 let Some(mut history) = self.history.take() else {
@@ -882,12 +881,7 @@ impl Adapter for Claude {
             self.published_background_tasks = live;
             step.events.push(Event::BackgroundTasks(live));
         }
-        if self.background_commands != self.published_background_commands {
-            self.published_background_commands
-                .clone_from(&self.background_commands);
-            step.events
-                .push(Event::BackgroundCommands(self.background_commands.clone()));
-        }
+        self.publish_level_tasks(&mut step);
         // A conversation whose schedule cagents keeps shows that one.
         if let Some(schedule) = self.schedule.take_change()
             && !self.owned_schedule

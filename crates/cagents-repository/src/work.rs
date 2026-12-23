@@ -443,7 +443,8 @@ pub enum Forge {
 
 /// The activity a board needs from its application's session representation.
 pub trait WorkSession {
-    /// Working, or waiting for its user.
+    /// Working, waiting for its user, or due to go on by itself once
+    /// something it started ends or a turn it scheduled comes due.
     fn is_live(&self) -> bool;
 
     /// An agent's session, whatever it is doing, rather than a shell.

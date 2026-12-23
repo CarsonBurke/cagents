@@ -155,6 +155,10 @@ pub(super) struct SidebarProjectsProps {
     unavailable_projects: FastEq<Vec<UnavailableProject>>,
     project_ranks: FastEq<HashMap<PathBuf, usize>>,
     external_editors: FastEq<Vec<SidebarEditor>>,
+    /// See [`names_alike_at_the_start`]. Kept rather than the pane's width,
+    /// so dragging the pane's edge rebuilds the list only as a name changes
+    /// how it is shortened.
+    names_alike: BTreeSet<ProjectId>,
     projects: ProjectsProp,
 }
 
@@ -174,8 +178,18 @@ impl SidebarProjectsProps {
             unavailable_projects: FastEq(model.unavailable_projects.clone()),
             project_ranks: FastEq(model.project_ranks.clone()),
             external_editors: FastEq(model.external_editors.clone()),
+            names_alike: BTreeSet::new(),
             projects: ProjectsProp(model.projects.clone()),
         }
+    }
+
+    /// Shortens the names of the projects in a list `width` wide so they
+    /// read apart. The rail draws no names.
+    fn with_width(mut self, width: f32) -> Self {
+        if !self.compact {
+            self.names_alike = names_alike_at_the_start(&self.projects.0, width);
+        }
+        self
     }
 
     fn project_menus(&self) -> ProjectMenus<'_> {
@@ -306,7 +320,7 @@ pub(super) fn view_inner<'a>(
     let project_area: Element<'a, SidebarAction> = widget::container(
         if model.has_project_rows() && !matches!(model.data_state, SidebarDataState::Error(_)) {
             crate::retained_subtree::view_pure(
-                SidebarProjectsProps::capture(model, state, compact, modal_open),
+                SidebarProjectsProps::capture(model, state, compact, modal_open).with_width(width),
                 build_project_list,
             )
         } else {
@@ -316,14 +330,10 @@ pub(super) fn view_inner<'a>(
     .width(Length::Fill)
     .height(Length::Fill)
     .into();
-    let list_region: Element<'a, SidebarAction> = if state.shows_decision_bar() {
+    let bar = state.decision_bar();
+    let list_region: Element<'a, SidebarAction> = if bar.shown() {
         widget::column::with_children(vec![
-            attention_decisions_bar(
-                state.decisions,
-                state.held_decision_bar(),
-                compact,
-                modal_open,
-            ),
+            decision_strip(state.decisions, bar, compact, modal_open),
             project_area,
         ])
         .width(Length::Fill)
@@ -366,129 +376,224 @@ pub(super) fn view_inner<'a>(
     .into()
 }
 
-fn attention_decisions_bar<'a>(
-    decisions: DecisionSummary,
-    held: Option<HeldDecisionBar>,
-    compact: bool,
-    modal_open: bool,
-) -> Element<'a, SidebarAction> {
-    let show_caption = match held {
-        Some(held) => held.has_caption,
-        None => decisions.needs_refresh > 0,
-    };
-    if compact {
-        let (icon, count, label) = if decisions.pending > 0 {
-            (
-                Icon::Jump,
+/// One of the strip's two ways on: what it leads to, how many there are, and
+/// what it says while there is nothing left to go to.
+struct StripStep {
+    glyph: StripGlyph,
+    label: &'static str,
+    count: usize,
+    /// Names the control for assistive technology.
+    name: String,
+    tip: &'static str,
+    action: SidebarAction,
+    id: Id,
+}
+
+#[derive(Clone, Copy)]
+enum StripGlyph {
+    /// The mark the rows it leads to show.
+    Mark(AttentionState),
+    Icon(Icon),
+}
+
+impl StripStep {
+    fn decision(decisions: DecisionSummary) -> Self {
+        let step = |glyph, label, count, name, tip| Self {
+            glyph,
+            label,
+            count,
+            name,
+            tip,
+            action: SidebarAction::NextDecision,
+            id: stable_id("next-decision"),
+        };
+        if decisions.pending > 0 {
+            step(
+                StripGlyph::Mark(AttentionState::Waiting),
+                "Next decision",
                 decisions.pending,
-                format!(
-                    "Next decision ({} {} awaiting a decision)",
-                    decisions.pending,
-                    if decisions.pending == 1 {
-                        "conversation"
-                    } else {
-                        "conversations"
-                    }
-                ),
+                format!("Next decision, {} waiting for you", decisions.pending),
+                "Open the next agent waiting for you",
             )
         } else if decisions.needs_refresh > 0 {
-            (
-                Icon::Refresh,
+            step(
+                StripGlyph::Icon(Icon::Refresh),
+                "Refresh decisions",
                 decisions.needs_refresh,
                 format!(
-                    "Refresh decisions ({} disconnected)",
+                    "Refresh decisions, {} disconnected",
                     decisions.needs_refresh
                 ),
+                "Reconnect the next chat that was waiting for you",
             )
         } else {
-            (Icon::Jump, 0, "No pending decisions".to_owned())
-        };
-        let active = decisions.pending > 0 || decisions.needs_refresh > 0;
-        let button = crate::ui_controls::counted(
-            crate::ui_controls::icon_button(icon, label)
-                .on_press_maybe(
-                    active
-                        .then(|| gated(SidebarAction::NextDecision, modal_open))
-                        .flatten(),
-                )
-                .id(stable_id("next-decision")),
-            count,
-        );
-        return widget::container(button)
-            .center_x(Length::Fill)
-            .padding([space::XS, space::XS])
-            .width(Length::Fill)
-            .into();
+            step(
+                StripGlyph::Icon(Icon::Check),
+                "No pending decisions",
+                0,
+                "No pending decisions".to_owned(),
+                "Nothing is waiting for you",
+            )
+        }
     }
 
-    let mut rows: Vec<Element<'a, SidebarAction>> = Vec::with_capacity(2);
-    if decisions.pending > 0 {
-        let label = format!("Next decision ({})", decisions.pending);
-        rows.push(
-            crate::ui_controls::button::primary(label)
-                .width(Length::Fill)
-                .id(stable_id("next-decision"))
-                .on_press_maybe(gated(SidebarAction::NextDecision, modal_open))
-                .into(),
-        );
-        if show_caption {
-            let caption = if decisions.needs_refresh > 0 {
-                format!("{} disconnected — refresh needed", decisions.needs_refresh)
+    fn failed(count: usize) -> Self {
+        Self {
+            glyph: if count > 0 {
+                StripGlyph::Mark(AttentionState::Failed)
             } else {
-                "All decisions current".to_owned()
-            };
-            rows.push(
-                design::caption(caption)
-                    .class(theme::Text::Custom(design::muted_text))
-                    .into(),
-            );
-        }
-    } else if decisions.needs_refresh > 0 {
-        rows.push(
-            crate::ui_controls::button::secondary(format!(
-                "Refresh decisions ({})",
-                decisions.needs_refresh
-            ))
-            .width(Length::Fill)
-            .id(stable_id("next-decision"))
-            .on_press_maybe(gated(SidebarAction::NextDecision, modal_open))
-            .into(),
-        );
-        if show_caption {
-            rows.push(
-                design::caption("Connection lost — state needs refreshing")
-                    .class(theme::Text::Custom(design::muted_text))
-                    .into(),
-            );
-        }
-    } else {
-        rows.push(
-            crate::ui_controls::button::secondary("No pending decisions")
-                .width(Length::Fill)
-                .id(stable_id("next-decision"))
-                .into(),
-        );
-        if show_caption {
-            rows.push(
-                design::caption("All decisions current")
-                    .class(theme::Text::Custom(design::muted_text))
-                    .into(),
-            );
+                StripGlyph::Icon(Icon::Check)
+            },
+            label: if count > 0 {
+                "Next failed"
+            } else {
+                "No failed chats"
+            },
+            count,
+            name: if count > 0 {
+                format!("Next failed chat, {count} failed")
+            } else {
+                "No failed chats".to_owned()
+            },
+            tip: if count > 0 {
+                "Open the next chat that failed"
+            } else {
+                "No chat has failed"
+            },
+            action: SidebarAction::NextFailed,
+            id: stable_id("next-failed"),
         }
     }
 
-    widget::container(
-        widget::column::with_children(rows)
-            .spacing(space::XXS)
-            .width(Length::Fill),
+    fn glyph(&self, size: u16) -> Element<'static, SidebarAction> {
+        match self.glyph {
+            StripGlyph::Mark(state) => attention_mark(state, size),
+            StripGlyph::Icon(icon) => widget::icon(icon.handle()).size(size).into(),
+        }
+    }
+
+    /// The step as a button filling `width`, or as its glyph and count alone
+    /// where it stands beside a more pressing one.
+    fn button(self, width: Length, modal_open: bool) -> Element<'static, SidebarAction> {
+        let mut content = widget::row::with_capacity(3)
+            .spacing(space::XS)
+            .align_y(Alignment::Center)
+            .push(self.glyph(ROW_ICON_SIZE));
+        if width == Length::Fill {
+            content =
+                content.push(crate::ui_controls::FadeText::heading(self.label).width(Length::Fill));
+        }
+        if self.count > 0 || width != Length::Fill {
+            content = content.push(design::heading(rail::count_label(self.count)));
+        }
+        crate::interaction::tooltip(
+            widget::button::custom(
+                widget::container(content)
+                    .class(design::transparent())
+                    .width(width)
+                    .center_y(Length::Fill),
+            )
+            .class(crate::ui_controls::button::secondary_class())
+            .padding([0.0, space::S])
+            .width(width)
+            .height(design::DENSE_ROW_HEIGHT)
+            .id(self.id)
+            .name(self.name)
+            .on_press_maybe(
+                (self.count > 0)
+                    .then_some(self.action)
+                    .and_then(|action| gated(action, modal_open)),
+            ),
+            self.tip,
+        )
+    }
+
+    /// The step in the rail, which has room for its glyph and count.
+    fn tile(self, modal_open: bool) -> Element<'static, SidebarAction> {
+        let badges = if self.count > 0 {
+            rail::Badges::count(self.count)
+        } else {
+            rail::Badges::default()
+        };
+        crate::interaction::tooltip(
+            rail::control(rail::cell(self.glyph(ROW_ICON_SIZE), badges), false)
+                .id(self.id)
+                .name(self.name)
+                .on_press_maybe(
+                    (self.count > 0)
+                        .then_some(self.action)
+                        .and_then(|action| gated(action, modal_open)),
+                ),
+            self.tip,
+        )
+    }
+}
+
+/// The strip above the list, in every filter: the way to the next agent
+/// waiting for the user, and to the next chat that failed. `bar` says which
+/// it lays out. A part the pointer keeps in place after its last one went
+/// says so and takes no press.
+fn decision_strip(
+    decisions: DecisionSummary,
+    bar: HeldDecisionBar,
+    compact: bool,
+    modal_open: bool,
+) -> Element<'static, SidebarAction> {
+    let decision = bar.decisions.then(|| StripStep::decision(decisions));
+    let failed = bar.failed.then(|| StripStep::failed(decisions.failed));
+    if compact {
+        return widget::container(
+            widget::column::with_children(
+                decision
+                    .into_iter()
+                    .chain(failed)
+                    .map(|step| step.tile(modal_open))
+                    .collect::<Vec<_>>(),
+            )
+            .align_x(Alignment::Center),
+        )
+        .center_x(Length::Fill)
+        .padding([space::XS, 0.0])
+        .into();
+    }
+    // Something waiting comes first; what failed is beside it as its mark
+    // and a count, and has the strip to itself once nothing waits.
+    let beside = decision.is_some();
+    let steps = widget::row::with_children(
+        decision
+            .map(|step| step.button(Length::Fill, modal_open))
+            .into_iter()
+            .chain(failed.map(|step| {
+                step.button(
+                    if beside { Length::Shrink } else { Length::Fill },
+                    modal_open,
+                )
+            }))
+            .collect::<Vec<_>>(),
     )
-    .class(theme::Container::Primary)
-    .padding(design::with_vertical_rail(Padding::from([
-        space::XS,
-        ROW_GUTTER,
-    ])))
-    .width(Length::Fill)
-    .into()
+    .spacing(space::XS)
+    .width(Length::Fill);
+    let mut rows = widget::column::with_capacity(2)
+        .spacing(space::XXS)
+        .width(Length::Fill)
+        .push(steps);
+    if bar.has_caption {
+        rows = rows.push(design::caption(if decisions.needs_refresh == 0 {
+            "All decisions current".to_owned()
+        } else if decisions.pending > 0 {
+            format!("{} disconnected, refresh needed", decisions.needs_refresh)
+        } else {
+            "Connection lost, so these may have changed".to_owned()
+        }));
+    }
+    widget::container(rows)
+        .class(theme::Container::Primary)
+        .padding(design::with_vertical_rail(Padding::from([
+            space::XS,
+            ROW_GUTTER,
+        ])))
+        .width(Length::Fill)
+        .into()
 }
 
 pub(super) fn header<'a>(
@@ -502,7 +607,10 @@ pub(super) fn header<'a>(
     let mut actions: Vec<Element<'a, SidebarAction>> = Vec::with_capacity(5);
     if !model.projects.is_empty() {
         let attention = state.nav.filter == SidebarFilter::Attention;
-        actions.push(
+        // What the strip would show, had the pointer over the list not kept
+        // it from moving the rows.
+        let held_back = state.decisions_held_back();
+        actions.push(crate::ui_controls::counted(
             crate::ui_controls::icon_button(
                 Icon::Attention,
                 // One chord turns the filter on and off, so it shows with
@@ -517,7 +625,11 @@ pub(super) fn header<'a>(
                     },
                 ),
             )
-            .name("Show projects needing attention")
+            .name(if held_back == 0 {
+                "Show projects needing attention".to_owned()
+            } else {
+                format!("Show projects needing attention, {held_back} new")
+            })
             .pressed(attention)
             .id(attention_filter_focus_id())
             .on_press_maybe(gated(
@@ -527,9 +639,9 @@ pub(super) fn header<'a>(
                     SidebarFilter::Attention
                 }),
                 modal_open,
-            ))
-            .into(),
-        );
+            )),
+            held_back,
+        ));
         if !state.nav.checkouts_withheld {
             actions.push(checkouts_toggle(state, modal_open, shortcuts));
         }
@@ -964,13 +1076,18 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     let nav = &props.nav;
     let compact = props.compact;
     let modal_open = props.modal_open;
-    let projects = filtered_projects(
+    let mut projects = filtered_projects(
         &props.projects.0,
         props.project_menus(),
         nav,
         props.drawn_followed_card,
         compact,
     );
+    for project in &mut projects {
+        if props.names_alike.contains(&project.project.id) {
+            project.name_edge = crate::ui_controls::FadeEdge::Middle;
+        }
+    }
     let query = project_filter_query(nav, compact);
     let unavailable = props
         .unavailable_projects
@@ -1079,7 +1196,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         sticky_viewport.clone(),
     );
     // Under the pointer, the control neither comes nor goes: it would move
-    // the In progress rows below it.
+    // the Working rows below it.
     if nav
         .list_hold
         .get()
@@ -1125,17 +1242,15 @@ pub(super) fn lists_kept_attention_rows(projects: &[FilteredProject<'_>]) -> boo
 /// without them. It closes the list rather than heading it: appearing above
 /// the rows on the first read would push every row down, the very move the
 /// kept rows avoid. It names no count: a search or a collapsed project can
-/// hide kept rows that hiding still drops. Its name extends the visible
-/// "Hide read" to say it drops handled rows too, keeping the label within it.
+/// hide kept rows that hiding still drops.
 fn hide_read_attention(compact: bool, modal_open: bool) -> Element<'static, SidebarAction> {
     let action = gated(SidebarAction::HideReadAttention, modal_open);
     let id = stable_id("attention.hide_read");
     if compact {
-        return icon_action(Icon::Hide, "Hide read and handled rows", action, id);
+        return icon_action(Icon::Hide, "Hide handled", action, id);
     }
     widget::container(
-        crate::ui_controls::button::quiet("Hide read")
-            .name("Hide read and handled rows")
+        crate::ui_controls::button::quiet("Hide handled")
             .on_press_maybe(action)
             .id(id),
     )
@@ -1497,46 +1612,23 @@ pub(super) fn project_header_row<'a>(
         .into()
 }
 
-/// What a folded project holds: the badge's short form, and the full
-/// description its accessible name reads.
-pub(super) struct FoldedContents {
-    pub(super) badge: String,
-    pub(super) described: String,
-}
-
-impl FoldedContents {
-    /// `channels` channels and `others` of `noun` (worktrees or panes). One
-    /// kind is named; a mix is counted as items in the badge, and broken
-    /// down in the description.
-    pub(super) fn of(channels: usize, others: usize, noun: &str) -> Self {
-        let counted = |count: usize, noun: &str| match count {
-            1 => format!("1 {noun}"),
-            count => format!("{count} {noun}s"),
-        };
-        match (channels, others) {
-            (channels, 0) => {
-                let text = counted(channels, "channel");
-                Self {
-                    badge: text.clone(),
-                    described: text,
-                }
-            }
-            (0, others) => {
-                let text = counted(others, noun);
-                Self {
-                    badge: text.clone(),
-                    described: text,
-                }
-            }
-            (channels, others) => Self {
-                badge: counted(channels + others, "item"),
-                described: format!(
-                    "{}, {}",
-                    counted(channels, "channel"),
-                    counted(others, noun)
-                ),
-            },
-        }
+/// What a folded project holds, as its tooltip and accessible name say it:
+/// `channels` channels and `others` of `noun` (worktrees or panes). The row
+/// itself draws no count: beside marks that say something needs the user, a
+/// number that never does is only in the way.
+pub(super) fn folded_contents(channels: usize, others: usize, noun: &str) -> String {
+    let counted = |count: usize, noun: &str| match count {
+        1 => format!("1 {noun}"),
+        count => format!("{count} {noun}s"),
+    };
+    match (channels, others) {
+        (channels, 0) => counted(channels, "channel"),
+        (0, others) => counted(others, noun),
+        (channels, others) => format!(
+            "{}, {}",
+            counted(channels, "channel"),
+            counted(others, noun)
+        ),
     }
 }
 
@@ -1549,6 +1641,10 @@ pub(super) struct ProjectIdentityDetails<'a> {
     /// name says its own.
     attention: AttentionSummary,
     unfinished: Option<&'a Unfinished>,
+    /// What the chats it speaks for left running.
+    background: Option<&'a str>,
+    /// Where its name gives way when it does not fit.
+    name_edge: crate::ui_controls::FadeEdge,
 }
 
 /// A project header's identity row: its icon and its name, across the whole
@@ -1570,7 +1666,7 @@ pub(super) fn project_identity_row(
     let grid = RowGrid::project(compact);
     let label = (!compact).then(|| {
         with_unfinished(
-            project_name_label(project, query),
+            project_name_label(project, query, details.name_edge),
             Unfinished::shown(details.unfinished, details.attention),
         )
     });
@@ -1583,7 +1679,7 @@ pub(super) fn project_identity_row(
         name.push_str(", ");
         name.push_str(contents);
     }
-    let attention = details.attention.description();
+    let attention = Unfinished::news(details.unfinished, details.attention);
     if !attention.is_empty() {
         name.push_str(", ");
         name.push_str(&attention);
@@ -1591,6 +1687,10 @@ pub(super) fn project_identity_row(
     if let Some(left) = details.unfinished {
         name.push_str(", ");
         name.push_str(&left.described);
+    }
+    if let Some(background) = details.background {
+        name.push_str(", ");
+        name.push_str(background);
     }
     if let Some(scheduled) = details.scheduled {
         name.push_str(", ");
@@ -1611,9 +1711,14 @@ pub(super) fn project_identity_row(
     } else {
         project.folder().display().to_string()
     };
-    if let Some(left) = details.unfinished {
+    for line in details
+        .contents
+        .into_iter()
+        .chain(details.unfinished.map(|left| &*left.described))
+        .chain(details.background)
+    {
         tip.push('\n');
-        tip.push_str(&left.described);
+        tip.push_str(line);
     }
     grid.mount(crate::interaction::tooltip(control, tip))
 }
@@ -1628,18 +1733,73 @@ pub(super) fn project_heading_action(project: &SidebarProject) -> Option<Sidebar
 
 /// The project's name, on one line, fading rather than wrapping so a long
 /// name cannot change a header's height.
-fn project_name_label(project: &SidebarProject, query: &str) -> Element<'static, SidebarAction> {
-    name_label(&project.name, query)
+///
+/// Where that would leave two projects reading the same, `edge` keeps both
+/// ends of the name instead; see [`names_alike_at_the_start`].
+fn project_name_label(
+    project: &SidebarProject,
+    query: &str,
+    edge: crate::ui_controls::FadeEdge,
+) -> Element<'static, SidebarAction> {
+    name_label(&project.name, query, edge)
 }
 
-fn name_label(name: &str, query: &str) -> Element<'static, SidebarAction> {
-    search_label(
+fn name_label(
+    name: &str,
+    query: &str,
+    edge: crate::ui_controls::FadeEdge,
+) -> Element<'static, SidebarAction> {
+    search_text(
         name,
         query,
         design::TEXT_HEADING,
         theme::Text::default(),
-        true,
+        TitleWeight::Heading,
     )
+    .edge(edge)
+    .width(Length::Fill)
+    .into()
+}
+
+/// The projects whose names start the same for as far as a list `width` wide
+/// can show them, such as `acme-platform-api` and `acme-platform-web` in a
+/// narrow one: fading the end off either would leave them reading alike.
+///
+/// An estimate, since the names are not laid out yet. It errs towards
+/// keeping both ends, which costs a name that would have read apart little,
+/// and a name that fits is drawn whole either way.
+pub(super) fn names_alike_at_the_start(
+    projects: &[SidebarProject],
+    width: f32,
+) -> BTreeSet<ProjectId> {
+    /// What a header draws beside its name, with the stretch that fades.
+    const BESIDE: f32 = 104.0;
+    /// A character of a name, on average, in the usual interface fonts.
+    const CHARACTER: f32 = 7.2;
+    let shown = ((width - BESIDE) / CHARACTER).max(1.0) as usize;
+    let mut names: Vec<_> = projects
+        .iter()
+        .filter(|project| project.name.chars().nth(shown).is_some())
+        .map(|project| (project.name.as_str(), project.id))
+        .collect();
+    // In order, a name is most alike to one beside it.
+    names.sort_unstable();
+    let mut alike = BTreeSet::new();
+    for pair in names.windows(2) {
+        let [(one, one_id), (other, other_id)] = pair else {
+            continue;
+        };
+        if one != other
+            && one
+                .chars()
+                .zip(other.chars())
+                .take(shown)
+                .all(|(a, b)| a == b)
+        {
+            alike.extend([*one_id, *other_id]);
+        }
+    }
+    alike
 }
 
 /// The rows for a project's worktree creations that have no worktree row yet.
@@ -1975,7 +2135,11 @@ fn stand_in_row(
             },
         )
     } else {
-        grid.content(row.icon, Some(name_label(row.name, &nav.query)), None)
+        grid.content(
+            row.icon,
+            Some(name_label(row.name, &nav.query, Default::default())),
+            None,
+        )
     };
     let mut control = grid
         .control(content, false)
@@ -2126,19 +2290,23 @@ pub(super) fn worktree_group_row(
     // Folded, the row speaks for the linked worktrees' rows, loop marks too.
     let folded = (!expanded).then_some(ChatRow::Worktrees(project.id));
     let unfinished = folded.and_then(|row| nav.row_unfinished(row));
+    let background = folded.and_then(|row| nav.row_background(row));
     let scheduled = folded.and_then(|row| nav.row_schedule(row));
     let mut name = format!(
         "{} Worktrees ({count}){}",
         if expanded { "Collapse" } else { "Expand" },
-        if attention.state().is_some() {
-            format!(", {}", attention.description())
-        } else {
-            String::new()
+        match Unfinished::news(unfinished, attention) {
+            news if news.is_empty() => news,
+            news => format!(", {news}"),
         }
     );
     if let Some(left) = unfinished {
         name.push_str(", ");
         name.push_str(&left.described);
+    }
+    if let Some(background) = background {
+        name.push_str(", ");
+        name.push_str(background);
     }
     if let Some(scheduled) = scheduled {
         name.push_str(", ");
@@ -2172,9 +2340,8 @@ pub(super) fn worktree_group_row(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-        let words = Unfinished::shown(unfinished, attention);
-        let label = with_unfinished(label.into(), words);
-        let status = attention_status(beside_unfinished(attention, words), StatusTooltip::Row)
+        let label = with_unfinished(label.into(), Unfinished::shown(unfinished, attention));
+        let status = attention_status(attention, StatusTooltip::Row, FailureWord::Hidden)
             .or_else(|| scheduled.map(|_| scheduled_status()))
             .map(|status| {
                 widget::container(status.element)
@@ -2388,18 +2555,17 @@ pub(super) fn project_view<'a>(
         None
     };
     let unfinished = speaks_for.and_then(|row| nav.row_unfinished(row));
+    let background = speaks_for.and_then(|row| nav.row_background(row));
     let scheduled = speaks_for
         .and_then(|row| nav.row_schedule(row))
         .filter(|_| header_attention.state().is_none());
-    // A folded project says what it holds in words, so the count can't be
-    // read as a count of the status mark beside it.
     let contents = (!expanded).then(|| {
         let (others, noun) = if nav.lists_panes(entity) {
             (entity.panes.len(), "pane")
         } else {
             (entity.worktrees.len(), "worktree")
         };
-        FoldedContents::of(entity.channels.len(), others, noun)
+        folded_contents(entity.channels.len(), others, noun)
     });
     let project_identity = project_identity_row(
         entity,
@@ -2408,12 +2574,12 @@ pub(super) fn project_view<'a>(
         false,
         &nav.query,
         ProjectIdentityDetails {
-            contents: contents
-                .as_ref()
-                .map(|contents| contents.described.as_str()),
+            contents: contents.as_deref(),
             scheduled,
             attention: header_attention,
             unfinished,
+            background,
+            name_edge: project.name_edge,
         },
     );
 
@@ -2460,25 +2626,16 @@ pub(super) fn project_view<'a>(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-    // The badge and the indicator sit beside the header's control rather
-    // than in it, and its name already says both, so assistive technology
-    // hears them once, as part of the control they describe.
-    if let Some(contents) = contents {
-        identity = identity.push(crate::ui_controls::decorative(
-            crate::ui_controls::count_badge(contents.badge, Default::default()),
-        ));
-    }
-    // The adjacent identity's tooltip shows the project path.
-    // Folded, the header speaks for every row under it, so its unread count
+    // The indicator sits beside the header's control rather than in it, and
+    // its name already says it, so assistive technology hears it once, as
+    // part of the control it describes. The adjacent identity's tooltip shows
+    // the project path.
+    // Folded, the header speaks for every row under it, so its unread mark
     // stands for their work; open, the rows show their own.
-    let news = beside_unfinished(
-        header_attention,
-        Unfinished::shown(unfinished, header_attention),
-    );
     let indicator = if expanded {
-        attention_indicator(news)
+        attention_indicator(header_attention)
     } else {
-        folded_project_indicator(news)
+        folded_project_indicator(header_attention)
     };
     if let Some(indicator) = indicator.or_else(|| {
         scheduled.map(|scheduled| {
@@ -2655,12 +2812,14 @@ pub(super) fn compact_project_identity(
     modal_open: bool,
     nav: &NavigationListState,
     badge: Option<AttentionSummary>,
-    unfinished: Option<&Unfinished>,
-    scheduled: Option<&str>,
+    speaks_for: Option<ChatRow>,
 ) -> Element<'static, SidebarAction> {
+    let unfinished = speaks_for.and_then(|row| nav.row_unfinished(row));
+    let background = speaks_for.and_then(|row| nav.row_background(row));
+    let scheduled = speaks_for.and_then(|row| nav.row_schedule(row));
     let (initials, color) = project_identity(&project.name);
     let chip = rail::project_chip(project.avatar.as_ref(), initials, color, false);
-    let news = nav.project_attention(project.id).description();
+    let news = Unfinished::news(unfinished, nav.project_attention(project.id));
     let mut description = project.name.clone();
     for worktree in &project.worktrees {
         use std::fmt::Write as _;
@@ -2706,6 +2865,7 @@ pub(super) fn compact_project_identity(
     for line in unfinished
         .map(|left| left.described.to_string())
         .into_iter()
+        .chain(background.map(str::to_owned))
         .chain(scheduled.map(scheduled_line))
     {
         description.push('\n');
@@ -2838,7 +2998,7 @@ fn compact_project<'a>(
     // the full project aggregate. In All, a Folder root has no row of its
     // own and hidden checkouts leave their panes' rows, so the chip keeps
     // what no drawn channel or pane carries. The Attention list draws every
-    // row it counts, in its main section or In progress, so its chip
+    // row it counts, in its main section or Working, so its chip
     // repeats none of them, as the expanded header does not.
     let badge = if members.is_empty() {
         Some(nav.project_attention(entity.id))
@@ -2864,15 +3024,7 @@ fn compact_project<'a>(
         None
     };
     let header = context_controls_with_display(
-        compact_project_identity(
-            entity,
-            selected,
-            modal_open,
-            nav,
-            badge,
-            speaks_for.and_then(|row| nav.row_unfinished(row)),
-            speaks_for.and_then(|row| nav.row_schedule(row)),
-        ),
+        compact_project_identity(entity, selected, modal_open, nav, badge, speaks_for),
         entity.id,
         None,
         modal_open,
@@ -2993,7 +3145,8 @@ impl Listing {
 }
 
 /// A row outside the channels that speaks for chats: that its idle ones will
-/// run again by themselves, and what its stopped ones left unfinished. See
+/// run again by themselves, what its resting ones left running, and what its
+/// stopped ones left unfinished. See
 /// [`SidebarState::chat_rows`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ChatRow {
@@ -3018,6 +3171,8 @@ pub(super) struct WorktreeRowState {
     pub(super) scheduled: Option<Arc<str>>,
     /// What its stopped chats left unfinished.
     pub(super) unfinished: Option<Unfinished>,
+    /// What its chats left running while they do nothing themselves.
+    pub(super) background: Option<Arc<str>>,
 }
 
 impl WorktreeRowState {
@@ -3186,7 +3341,7 @@ pub(super) fn channel_status(
     chats: usize,
     scheduled: Option<&str>,
 ) -> Option<RowStatus<SidebarAction>> {
-    attention_status(attention, StatusTooltip::Row)
+    attention_status(attention, StatusTooltip::Row, FailureWord::Shown)
         .or_else(|| scheduled.map(|_| scheduled_status()))
         .or_else(|| {
             (chats > 1).then(|| {
@@ -3212,11 +3367,14 @@ pub(super) fn worktree_status(row_state: &WorktreeRowState) -> Option<RowStatus<
         // attention still needs the mark's own tooltip.
         // The row's name says the same news and its agent's state, so the
         // mark is not read again after it.
-        WorktreeIndicator::Attention(summary) => attention_status(summary, StatusTooltip::Mark)
-            .map(|status| RowStatus {
-                element: crate::ui_controls::decorative(status.element),
-                width_bound: status.width_bound,
-            }),
+        WorktreeIndicator::Attention(summary) => {
+            attention_status(summary, StatusTooltip::Mark, FailureWord::Shown).map(|status| {
+                RowStatus {
+                    element: crate::ui_controls::decorative(status.element),
+                    width_bound: status.width_bound,
+                }
+            })
+        }
         WorktreeIndicator::Scheduled => Some(scheduled_status()),
     }
 }
@@ -3290,6 +3448,27 @@ pub fn attention_mark<'a, Message: Clone + 'a>(
             .center(Length::Fixed(f32::from(size)))
             .into()
         }
+        // What asks the person for something is a filled box among glyphs
+        // drawn in line, so it is found by its shape before its colour.
+        attention::Mark::Glyph(icon) if state.waits_on_user() => widget::container(
+            widget::icon(icon.handle()).size((f32::from(size) * 0.7).round() as u16),
+        )
+        .center(Length::Fixed(f32::from(size)))
+        .class(theme::Container::custom(|theme| {
+            cosmic::iced::widget::container::Style {
+                icon_color: Some(design::on_attention_fill(theme)),
+                background: Some(cosmic::iced::Background::Color(design::attention_fill(
+                    theme,
+                ))),
+                border: cosmic::iced::Border {
+                    color: design::attention_edge(theme),
+                    width: design::BORDER_WIDTH,
+                    radius: 4.0.into(),
+                },
+                ..Default::default()
+            }
+        }))
+        .into(),
         attention::Mark::Glyph(icon) => widget::container(widget::icon(icon.handle()).size(size))
             .class(theme::Container::custom(move |theme| {
                 cosmic::iced::widget::container::Style {
@@ -3312,30 +3491,38 @@ pub fn status_glyph<'a, Message: Clone + 'a>(glyph: Icon, size: u16) -> Element<
 
 /// A row's live state at its trailing end, or nothing when there is none.
 ///
-/// Unread news on its own is an accent count badge, the same pill the
-/// projects rail pins to a glyph. A more urgent state keeps its own mark at
-/// the end, where every row's state sits, with the unread count badged beside
-/// it: the count stays the accent's, so a red or yellow mark never reads as
-/// a count of failures or waits. The tooltip says the whole summary.
+/// What asks the user for something sits at the very end, where every row's
+/// state does, with a failure's mark before it when there is both: neither
+/// hides the other. Unread news is a dot, and only where nothing more
+/// pressing takes its place. The tooltip says the whole summary, counts too.
 pub fn attention_indicator<Message: Clone + 'static>(
     summary: AttentionSummary,
 ) -> Option<Element<'static, Message>> {
-    attention_status(summary, StatusTooltip::Mark).map(|status| status.element)
+    attention_status(summary, StatusTooltip::Mark, FailureWord::Hidden).map(|status| status.element)
 }
 
 /// A folded project header's state at its end: as [`attention_indicator`],
-/// but with the unread count standing for work in progress beside it; see
+/// but with unread news standing for work in progress beside it; see
 /// [`AttentionSummary::folded_header_state`].
 fn folded_project_indicator(summary: AttentionSummary) -> Option<Element<'static, SidebarAction>> {
     summary
         .folded_header_state()
-        .map(|state| status_of(summary, state, StatusTooltip::Mark).element)
+        .map(|state| status_of(summary, state, StatusTooltip::Mark, FailureWord::Hidden).element)
 }
 
 /// Which tooltip describes the status when the pointer rests on its mark.
 pub(super) enum StatusTooltip {
     Row,
     Mark,
+}
+
+/// Whether a failure's mark has its word, such as "crashed", before it. A
+/// chat's own row has; a header that speaks for many rows, and a tab, whose
+/// title needs the room, have the mark alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FailureWord {
+    Shown,
+    Hidden,
 }
 
 /// What a row draws at its end, with the most room it can take there, for a
@@ -3357,10 +3544,11 @@ impl<Message> RowStatus<Message> {
 pub(super) fn attention_status<Message: Clone + 'static>(
     summary: AttentionSummary,
     tooltip: StatusTooltip,
+    word: FailureWord,
 ) -> Option<RowStatus<Message>> {
     summary
         .state()
-        .map(|state| status_of(summary, state, tooltip))
+        .map(|state| status_of(summary, state, tooltip, word))
 }
 
 /// What a row with `summary` draws at its end for `state`, the state it
@@ -3369,48 +3557,73 @@ fn status_of<Message: Clone + 'static>(
     summary: AttentionSummary,
     state: AttentionState,
     tooltip: StatusTooltip,
+    word: FailureWord,
 ) -> RowStatus<Message> {
-    if summary.unread == 0 {
-        let mark = attention_mark(state, ROW_ICON_SIZE);
-        return RowStatus {
-            element: match tooltip {
-                StatusTooltip::Row => crate::ui_controls::decorative(mark),
-                StatusTooltip::Mark => crate::interaction::tooltip(mark, state.look().label),
-            },
-            width_bound: ROW_STATUS_WIDTH,
+    // Each mark keeps the slot's own width, so it lines up with the mark on
+    // the next row, and a filled one takes all of it.
+    let slot = |state: AttentionState| {
+        let size = if state.waits_on_user() {
+            ROW_STATUS_WIDTH as u16
+        } else {
+            ROW_ICON_SIZE
         };
+        widget::container(attention_mark(state, size))
+            .center_x(Length::Fixed(ROW_STATUS_WIDTH))
+            .into()
+    };
+    let failure = summary
+        .failure()
+        .filter(|_| state == AttentionState::Failed || state.waits_on_user());
+    let mut marks: Vec<Element<'static, Message>> = Vec::with_capacity(3);
+    let mut width_bound = ROW_STATUS_WIDTH;
+    if let Some(failure) = failure {
+        if word == FailureWord::Shown {
+            width_bound += design::caption_width_bound(failure.word()) + STATUS_GAP;
+            marks.push(
+                design::caption(failure.word())
+                    .class(theme::Text::Custom(design::destructive_text))
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+        if state != AttentionState::Failed {
+            width_bound += ROW_STATUS_WIDTH + STATUS_GAP;
+            marks.push(slot(AttentionState::Failed));
+        }
     }
-    let label = rail::count_label(summary.unread);
-    let count_width = crate::ui_controls::count_badge_width_bound(&label);
-    let count = crate::ui_controls::count_badge(label, crate::ui_controls::CountTone::Accent);
-    let (indicator, width_bound) = if state == AttentionState::Unread {
-        (count, count_width)
+    marks.push(slot(state));
+    let indicator: Element<'static, Message> = if marks.len() == 1 {
+        marks.remove(0)
     } else {
-        // The mark keeps the slot's own width, so it lines up with the bare
-        // mark on the next row.
-        let mark = widget::container(attention_mark(state, ROW_ICON_SIZE))
-            .center_x(Length::Fixed(ROW_STATUS_WIDTH));
-        (
-            widget::row::with_children(vec![count, mark.into()])
-                .spacing(ATTENTION_COUNT_GAP)
-                .align_y(Alignment::Center)
-                .into(),
-            count_width + ATTENTION_COUNT_GAP + ROW_STATUS_WIDTH,
-        )
+        widget::row::with_children(marks)
+            .spacing(STATUS_GAP)
+            .align_y(Alignment::Center)
+            .into()
     };
     RowStatus {
         element: match tooltip {
-            // The row's own name says the count, in the summary's words, so
-            // its digits are not read again after it.
+            // The row's own name says it, in the summary's words, so it is
+            // not read again after it.
             StatusTooltip::Row => crate::ui_controls::decorative(indicator),
-            StatusTooltip::Mark => crate::interaction::tooltip(indicator, summary.description()),
+            StatusTooltip::Mark => {
+                // One state has its own words; with news or a second state
+                // beside it, each is counted.
+                let alone =
+                    summary.unread == 0 && (failure.is_none() || state == AttentionState::Failed);
+                let tip = match failure {
+                    _ if !alone => Cow::Owned(summary.description()),
+                    Some(failure) => Cow::Borrowed(failure.label()),
+                    None => Cow::Borrowed(state.look().label),
+                };
+                crate::interaction::tooltip(indicator, tip)
+            }
         },
         width_bound,
     }
 }
 
-/// Between an unread count and the more urgent mark it sits beside.
-pub(super) const ATTENTION_COUNT_GAP: f32 = space::XS;
+/// Between a failure's word, its mark and the more urgent mark beside it.
+pub(super) const STATUS_GAP: f32 = space::XS;
 
 /// A deletion under way takes the reserved slot: it is the one live thing
 /// about the row, and outranks whatever the row was doing before.
@@ -3581,18 +3794,17 @@ pub(super) fn channel_view(
             query,
             CHILD_ROW_TEXT_SIZE,
             ink.text_class(),
-            false,
+            TitleWeight::news(channel.unread),
         );
         let words =
             Unfinished::shown(channel.unfinished.as_ref(), channel.attention).filter(|_| !deleting);
         let label = with_unfinished(label, words);
-        let attention = beside_unfinished(attention, words);
         let (indicator, width) = match deletion {
             Some(RowDeletion::Deleting) => (Some(deleting_indicator()), ROW_STATUS_WIDTH),
             // The mark and its badge show who is there, and the tooltip
             // lists them, so the row's end keeps to news.
             _ if has_members => RowStatus::split(
-                attention_status(attention, StatusTooltip::Row)
+                attention_status(attention, StatusTooltip::Row, FailureWord::Shown)
                     .or_else(|| channel.scheduled.as_ref().map(|_| scheduled_status())),
             ),
             _ => RowStatus::split(channel_status(
@@ -3714,14 +3926,15 @@ pub(super) fn titled_label(
     place: Option<&str>,
     query: &str,
     ink: RowInk,
+    weight: TitleWeight,
 ) -> Element<'static, SidebarAction> {
     let Some(place) = place else {
-        return search_label(title, query, CHILD_ROW_TEXT_SIZE, ink.text_class(), false);
+        return search_label(title, query, CHILD_ROW_TEXT_SIZE, ink.text_class(), weight);
     };
     // The title shrinks to its text and is laid out before the filling
     // place, so it fades only if the row cannot hold even that.
     widget::row::with_children(vec![
-        search_text(title, query, CHILD_ROW_TEXT_SIZE, ink.text_class(), false).into(),
+        search_text(title, query, CHILD_ROW_TEXT_SIZE, ink.text_class(), weight).into(),
         crate::ui_controls::fade_text(format!(" · {place}"))
             .size(CHILD_ROW_TEXT_SIZE)
             .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
@@ -3758,18 +3971,6 @@ fn with_unfinished(
     .into()
 }
 
-/// The news a row draws beside `words`, which say how the run ended where
-/// its news only says that is unknown.
-fn beside_unfinished(attention: AttentionSummary, words: Option<&str>) -> AttentionSummary {
-    match words {
-        Some(_) => AttentionSummary {
-            unconfirmed: 0,
-            ..attention
-        },
-        None => attention,
-    }
-}
-
 /// One pane the Attention list names on its own row: its kind, its title and
 /// the checkout it runs in, and its news in the indicator slot. Opening it
 /// goes to that checkout, focuses the pane and reads it.
@@ -3789,37 +3990,44 @@ pub(super) fn card_view(
     let shown = nav.shown_attention(card.attention);
     let scheduled = nav.row_schedule(ChatRow::Card(card.id));
     let unfinished = nav.row_unfinished(ChatRow::Card(card.id));
+    let background = nav.row_background(ChatRow::Card(card.id));
     let content = if compact {
         grid.rail(
             glyph,
             rail::Badges::attention(shown).scheduled(scheduled.is_some()),
         )
     } else {
-        let words = Unfinished::shown(unfinished, card.attention);
         grid.content(
             glyph,
             Some(with_unfinished(
-                titled_label(&card.title, checkout, &nav.query, ink),
-                words,
+                titled_label(
+                    &card.title,
+                    checkout,
+                    &nav.query,
+                    ink,
+                    TitleWeight::news(card.attention.unread != 0),
+                ),
+                Unfinished::shown(unfinished, card.attention),
             )),
-            attention_status(beside_unfinished(shown, words), StatusTooltip::Row)
+            attention_status(shown, StatusTooltip::Row, FailureWord::Shown)
                 .or_else(|| scheduled.map(|_| scheduled_status()))
                 .map(|status| status.element),
         )
     };
     let place = checkout.map_or_else(String::new, |checkout| format!(" in {checkout}"));
-    let news = card.attention.description();
-    let news = if news.is_empty() {
-        news
+    let told = Unfinished::news(unfinished, card.attention);
+    let news = if told.is_empty() {
+        String::new()
     } else {
-        format!(", {news}")
+        format!(", {told}")
     };
     let schedule = scheduled.map_or_else(String::new, |scheduled| {
         format!(", {}", scheduled_line(scheduled))
     });
     let left = unfinished.map_or_else(String::new, |left| format!(", {}", left.described));
+    let running = background.map_or_else(String::new, |background| format!(", {background}"));
     let name = format!(
-        "Open pane {}{place}{news}{left}{schedule}{}",
+        "Open pane {}{place}{news}{left}{running}{schedule}{}",
         card.title,
         listing.accessible_suffix()
     );
@@ -3827,14 +4035,17 @@ pub(super) fn card_view(
         || card.title.clone(),
         |checkout| format!("{} · {checkout}", card.title),
     );
-    let news = card.attention.description();
-    if !news.is_empty() {
+    if !told.is_empty() {
         tip.push('\n');
-        tip.push_str(&news);
+        tip.push_str(&told);
     }
     if let Some(left) = unfinished {
         tip.push('\n');
         tip.push_str(&left.described);
+    }
+    if let Some(background) = background {
+        tip.push('\n');
+        tip.push_str(background);
     }
     if let Some(scheduled) = scheduled {
         tip.push('\n');
@@ -3868,7 +4079,7 @@ pub fn in_progress_focus_id() -> Id {
     stable_id("attention.in_progress")
 }
 
-/// Whether keyboard focus is on one of the In progress rows drawn now.
+/// Whether keyboard focus is on one of the Working rows drawn now.
 ///
 /// Folding the section takes those rows out of the widget tree and their
 /// focus with them, which would leave the next Tab to start over from the
@@ -3957,10 +4168,10 @@ pub(super) fn focused_row_probe(
     }
 }
 
-/// The Attention list's last section: channels and panes whose agents are
+/// The Attention list's last section, Working: channels and panes whose agents are
 /// working and need nothing from the user yet. They are worth knowing about
-/// but not acting on, so they sit below everything that is, under one header
-/// the user can fold; folded, the header's spinner still says work goes on.
+/// but not acting on, so they sit below everything that is, folded under one
+/// header until the user opens it, whose spinner says work goes on.
 pub(super) fn in_progress_section(
     rows: &[InProgressRow<'_>],
     nav: &NavigationListState,
@@ -3968,13 +4179,13 @@ pub(super) fn in_progress_section(
     compact: bool,
     modal_open: bool,
 ) -> Element<'static, SidebarAction> {
-    let collapsed = nav.in_progress_collapsed;
+    let collapsed = !nav.in_progress_open;
     let count = rows.len();
     // A channel can have more than one agent at work, so the header counts
     // agents, as its accessible name does, rather than the rows below it.
     let agents: usize = rows.iter().map(|row| row.attention().working).sum();
     let name = format!(
-        "{} In progress, {agents} agent{} working",
+        "{} Working, {agents} agent{} working",
         if collapsed { "Expand" } else { "Collapse" },
         if agents == 1 { "" } else { "s" }
     );
@@ -3995,7 +4206,7 @@ pub(super) fn in_progress_section(
         // a spinner in the indicator slot says the hidden rows are still at
         // work.
         let label = widget::row::with_children(vec![
-            design::body("In progress").into(),
+            design::body("Working").into(),
             crate::ui_controls::count_badge(agents.to_string(), Default::default()),
             widget::Space::new().width(Length::Fill).into(),
         ])
@@ -4042,7 +4253,7 @@ pub(super) fn in_progress_section(
     }
 }
 
-/// An "In progress" row, drawn like the row it stands for: its kind, its
+/// A "Working" row, drawn like the row it stands for: its kind, its
 /// title and where it is, and its work in the indicator slot. The section
 /// gathers rows from every project, so the place names the project, and for
 /// a pane also its checkout: "Claude Code · cagents › fix-sidebar".
@@ -4081,8 +4292,15 @@ fn in_progress_row(
     } else {
         grid.content(
             glyph,
-            Some(titled_label(title, Some(&place), &nav.query, RowInk::Full)),
-            attention_status(attention, StatusTooltip::Row).map(|status| status.element),
+            Some(titled_label(
+                title,
+                Some(&place),
+                &nav.query,
+                RowInk::Full,
+                TitleWeight::news(attention.unread != 0),
+            )),
+            attention_status(attention, StatusTooltip::Row, FailureWord::Shown)
+                .map(|status| status.element),
         )
     };
     let news = attention.description();
@@ -4407,6 +4625,7 @@ pub(super) fn worktree_accessible_name(
         has_panes,
         scheduled,
         unfinished,
+        background,
         ..
     }: &WorktreeRowState,
 ) -> Cow<'static, str> {
@@ -4418,7 +4637,7 @@ pub(super) fn worktree_accessible_name(
     // Every agent in it, counted by what it is doing, as channel and pane
     // rows count theirs: three working are not one, and one waiting doesn't
     // hide the rest at work.
-    let news = attention.description();
+    let news = Unfinished::news(unfinished.as_ref(), *attention);
     if !news.is_empty() {
         name.push_str(", ");
         name.push_str(&news);
@@ -4426,6 +4645,10 @@ pub(super) fn worktree_accessible_name(
     if let Some(left) = unfinished {
         name.push_str(", ");
         name.push_str(&left.described);
+    }
+    if let Some(background) = background {
+        name.push_str(", ");
+        name.push_str(background);
     }
     if let Some(scheduled) = scheduled {
         name.push_str(", ");
@@ -4499,8 +4722,8 @@ pub(super) fn worktree_view(
     let deletion = worktree.deletion.as_ref();
     let deleting = deletion == Some(&RowDeletion::Deleting);
     let ink = row_state.ink();
-    // How much of the row's end its status takes, while nothing follows it.
-    let mut status_width = 0.0;
+    // How much of the row's end its status takes, with what follows it.
+    let mut status_width = 0.0_f32;
     let mut content = if compact {
         // The rail is for live news only. Dirty changes and pending checks are
         // durable facts about the worktree, kept in its tooltip and accessible
@@ -4523,17 +4746,14 @@ pub(super) fn worktree_view(
             query,
             CHILD_ROW_TEXT_SIZE,
             deletion_ink(ink, deletion).text_class(),
-            false,
+            TitleWeight::news(agent_update && !deleting),
         );
         let words =
             Unfinished::shown(row_state.unfinished.as_ref(), attention).filter(|_| !deleting);
         let label = with_unfinished(label, words);
         let (indicator, width) = match deletion {
             Some(RowDeletion::Deleting) => (Some(deleting_indicator()), ROW_STATUS_WIDTH),
-            _ => RowStatus::split(worktree_status(&WorktreeRowState {
-                attention: beside_unfinished(attention, words),
-                ..row_state.clone()
-            })),
+            _ => RowStatus::split(worktree_status(&row_state)),
         };
         status_width = width;
         let glyph = if deleting {
@@ -4556,8 +4776,15 @@ pub(super) fn worktree_view(
     // worktree rather than live activity, so none of them moves while an agent
     // starts or stops working. The rail has no room for any of them, and a
     // worktree on its way out has no use for them.
-    // A badge after the status ends the row instead, and the delete covers
-    // it as it always has.
+    // Without a status the delete covers the last badge, as it always has;
+    // with one it reaches in over them all, since a status half covered, such
+    // as a failure's word, says something else.
+    let mut followed_by = |badge: f32| {
+        if status_width > 0.0 {
+            status_width += grid.gutter() + badge;
+        }
+    };
+    let icon = f32::from(ROW_ICON_SIZE);
     if !compact && !deleting {
         let indicators = worktree_indicators(worktree);
         if show_changes_icons && let Some(label) = indicators.dirty {
@@ -4566,7 +4793,7 @@ pub(super) fn worktree_view(
                 label.to_owned(),
                 BadgeTone::Neutral,
             ));
-            status_width = 0.0;
+            followed_by(icon);
         }
         if let Some(pr) = indicators.pull_request.filter(|pr| pr.review_requested()) {
             content = content.push(crate::interaction::tooltip(
@@ -4581,7 +4808,7 @@ pub(super) fn worktree_view(
                     "Your review is requested"
                 },
             ));
-            status_width = 0.0;
+            followed_by(design::caption_width_bound("Review again"));
         }
         if let Some(checks) = indicators
             .pull_request
@@ -4592,7 +4819,7 @@ pub(super) fn worktree_view(
             )
         {
             content = content.push(check_indicator(checks));
-            status_width = 0.0;
+            followed_by(icon);
         }
         if primary {
             content = content.push(status_icon(
@@ -4600,11 +4827,11 @@ pub(super) fn worktree_view(
                 "Primary worktree",
                 BadgeTone::Neutral,
             ));
-            status_width = 0.0;
+            followed_by(icon);
         }
         if worktree.detached {
             content = content.push(status_icon(Icon::Info, "Detached HEAD", BadgeTone::Neutral));
-            status_width = 0.0;
+            followed_by(icon);
         }
         if worktree.locked {
             content = content.push(status_icon(
@@ -4612,7 +4839,7 @@ pub(super) fn worktree_view(
                 "Locked worktree",
                 BadgeTone::Neutral,
             ));
-            status_width = 0.0;
+            followed_by(icon);
         }
     }
 
@@ -4645,6 +4872,7 @@ pub(super) fn worktree_view(
             .as_ref()
             .map(|left| left.described.to_string())
             .into_iter()
+            .chain(row_state.background.as_deref().map(str::to_owned))
             .chain(scheduled.map(scheduled_line))
         {
             let tooltip = tooltip.to_mut();

@@ -14,6 +14,11 @@
 //! ([`Snapshot::worked_at_exit`](crate::chat::Snapshot::worked_at_exit)), and
 //! what the chat reports from there on changes nothing here.
 //!
+//! A turn that failed usually leaves its provider running, so that is noted
+//! beside what the chat does rather than in place of it, until its next turn
+//! starts, the person settles it, or the provider's end leaves something
+//! worse to say.
+//!
 //! # Lock order
 //!
 //! The record's mutex is a leaf: it is taken under `HostMutex<HostState>` or
@@ -36,7 +41,7 @@ use crate::{
     chat::{
         Session,
         runtime::Rejection,
-        unfinished::{CRASHED, CUT_OFF, Chat, Fact, Reply, Request, still_running},
+        unfinished::{CRASHED, CUT_OFF, Chat, FAILED, Fact, Reply, Request, still_running},
     },
     model::TerminalId,
 };
@@ -84,8 +89,12 @@ struct Entry {
     provider: Provider,
     conversation: Option<String>,
     state: State,
+    /// The last turn failed and no other has started, in a chat that is
+    /// [`State::Underway`].
+    failed: bool,
     /// Those running, or that were when the chat stopped.
     commands: Vec<String>,
+    /// When the turn failed, for one that did.
     changed_at: u64,
 }
 
@@ -101,23 +110,28 @@ impl Entry {
     }
 
     fn remembered(&self) -> bool {
-        self.has_work() || matches!(self.state, State::Left(_))
+        self.has_work() || self.left_something()
+    }
+
+    /// Whether there is a [`Self::fact`] to show.
+    fn left_something(&self) -> bool {
+        self.failed || matches!(self.state, State::Left(_))
     }
 
     fn fact(&self) -> Option<Fact> {
-        let State::Left(left) = self.state else {
-            return None;
-        };
-        let (kind, words) = match left {
-            Left::CutOff => (CUT_OFF, "cut off"),
-            Left::Crashed => (CRASHED, "crashed"),
+        let (kind, words, detail) = match self.state {
+            State::Left(Left::CutOff) => (CUT_OFF, "cut off", still_running(&self.commands)),
+            State::Left(Left::Crashed) => (CRASHED, "crashed", still_running(&self.commands)),
+            // Its commands are running, not lost.
+            State::Underway { .. } if self.failed => (FAILED, "failed", None),
+            State::Underway { .. } => return None,
         };
         Some(Fact {
             kind: kind.into(),
             words: words.into(),
             unfinished: true,
             at_ms: Some(self.changed_at),
-            detail: still_running(&self.commands),
+            detail,
             pull_request: None,
         })
     }
@@ -130,6 +144,9 @@ struct Record {
     entries: BTreeMap<TerminalId, Entry>,
     /// Entries to write.
     unwritten: BTreeSet<TerminalId>,
+    /// The turn each chat was in when last asked to stop. How it ended can
+    /// be told after the chat came to rest, and then it was no failure.
+    stopped: BTreeMap<TerminalId, u64>,
     /// The daemon is on its way out: what happens to a chat from here on is
     /// its doing, and what was at work stays remembered.
     exiting: bool,
@@ -157,13 +174,21 @@ impl Record {
         }
     }
 
-    fn forget_underway(&mut self, id: TerminalId) {
-        if self
-            .entries
-            .get(&id)
-            .is_some_and(|entry| matches!(entry.state, State::Underway { .. }))
-        {
+    /// The chat does nothing any more, and lost nothing by it. That its last
+    /// turn failed stands.
+    fn rest(&mut self, id: TerminalId) {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return;
+        };
+        let State::Underway { working, stopping } = &mut entry.state else {
+            return;
+        };
+        if !entry.failed {
             self.forget(id);
+        } else if *working || !entry.commands.is_empty() {
+            (*working, *stopping) = (false, false);
+            entry.commands.clear();
+            self.unwritten.insert(id);
         }
     }
 
@@ -185,7 +210,7 @@ impl Record {
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
-        let left = matches!(entry.state, State::Left(_));
+        let left = entry.left_something();
         if conversation.is_none()
             || entry.conversation == conversation
             || left && entry.conversation.is_some()
@@ -198,7 +223,9 @@ impl Record {
     }
 
     /// Records whether `session` works and what it runs, where either is
-    /// given. New work takes up whatever the conversation had left.
+    /// given. New work takes up whatever the conversation had left, except that
+    /// a turn that failed in this chat is for [`Self::turn_started`]: what the
+    /// turn had started, such as a subagent, can go on working after it.
     fn observe(
         &mut self,
         session: &Session,
@@ -211,15 +238,24 @@ impl Record {
         }
         let id = session.id;
         let starts = working == Some(true);
-        let (was_working, was_stopping, had_commands, was_named) = match self.entries.get(&id) {
-            Some(Entry {
-                state: State::Underway { working, stopping },
-                commands,
-                conversation,
-                ..
-            }) => (*working, *stopping, commands.clone(), conversation.clone()),
-            _ => Default::default(),
-        };
+        let (was_working, was_stopping, had_commands, was_named, failed_at) =
+            match self.entries.get(&id) {
+                Some(Entry {
+                    state: State::Underway { working, stopping },
+                    failed,
+                    commands,
+                    conversation,
+                    changed_at,
+                    ..
+                }) => (
+                    *working,
+                    *stopping,
+                    commands.clone(),
+                    conversation.clone(),
+                    failed.then_some(*changed_at),
+                ),
+                _ => Default::default(),
+            };
         let working = working.unwrap_or(was_working);
         let entry = Entry {
             provider: session.launch.provider,
@@ -228,24 +264,27 @@ impl Record {
                 working,
                 stopping: working && was_stopping,
             },
+            failed: failed_at.is_some(),
             commands: commands.unwrap_or(had_commands),
-            changed_at: now,
+            changed_at: failed_at.unwrap_or(now),
         };
         if !working && entry.commands.is_empty() {
             // At rest, which settles nothing it had left.
-            self.forget_underway(id);
+            self.rest(id);
             return false;
         }
         let taken_up: Vec<_> = self
             .entries
             .iter()
             .filter(|(other, left)| {
-                matches!(left.state, State::Left(_))
-                    && (**other == id
-                        || starts
-                            && entry.conversation.is_some()
-                            && left.provider == entry.provider
-                            && left.conversation == entry.conversation)
+                if **other == id {
+                    return matches!(left.state, State::Left(_));
+                }
+                starts
+                    && left.left_something()
+                    && entry.conversation.is_some()
+                    && left.provider == entry.provider
+                    && left.conversation == entry.conversation
             })
             .map(|(other, _)| *other)
             .collect();
@@ -256,14 +295,69 @@ impl Record {
         !taken_up.is_empty()
     }
 
-    /// Someone asked the chat to stop what it is doing. Says whether that is
-    /// news.
-    fn stop(&mut self, id: TerminalId) -> bool {
-        self.set_stopping(id, true)
+    /// The chat's last turn failed, by its provider's account.
+    fn failed(&mut self, session: &Session, now: u64) -> bool {
+        let id = session.id;
+        if self.exiting || self.stopped.contains_key(&id) {
+            return false;
+        }
+        let entry = self.entries.entry(id).or_insert_with(|| Entry {
+            provider: session.launch.provider,
+            conversation: session.launch.session_id.clone(),
+            state: State::Underway {
+                working: false,
+                stopping: false,
+            },
+            failed: false,
+            commands: Vec::new(),
+            changed_at: now,
+        });
+        // One that crashed or was cut off says so already.
+        if entry.left_something() {
+            return false;
+        }
+        entry.failed = true;
+        entry.changed_at = now;
+        self.unwritten.insert(id);
+        true
+    }
+
+    /// The chat started `turn`, which takes up one that failed. A daemon on
+    /// its way out hears of it too, or the next would show the failure.
+    fn turn_started(&mut self, id: TerminalId, turn: u64) -> bool {
+        // It can be told after the person has stopped that same turn.
+        if self.stopped.get(&id).is_none_or(|stopped| *stopped < turn) {
+            self.not_stopping(id);
+        }
+        self.take_up_failure(id)
+    }
+
+    fn take_up_failure(&mut self, id: TerminalId) -> bool {
+        let Some(entry) = self.entries.get_mut(&id).filter(|entry| entry.failed) else {
+            return false;
+        };
+        entry.failed = false;
+        let at_rest = !entry.has_work();
+        self.unwritten.insert(id);
+        if at_rest {
+            self.forget(id);
+        }
+        true
+    }
+
+    /// Someone asked the chat to stop what it is doing, in `turn`. Says
+    /// whether that is news.
+    fn stop(&mut self, id: TerminalId, turn: u64) -> bool {
+        let news = self.set_stopping(id, true);
+        if news {
+            self.stopped.insert(id, turn);
+        }
+        news
     }
 
     /// What the chat does now is no part of what was asked to stop.
     fn not_stopping(&mut self, id: TerminalId) {
+        self.stopped.remove(&id);
         self.set_stopping(id, false);
     }
 
@@ -298,9 +392,10 @@ impl Record {
         }
         let crashed = *working && !*stopping;
         if asked || !entry.has_work() {
-            self.forget(id);
+            self.rest(id);
             return false;
         }
+        entry.failed = false;
         entry.state = State::Left(if crashed { Left::Crashed } else { Left::CutOff });
         entry.changed_at = now;
         self.unwritten.insert(id);
@@ -309,8 +404,9 @@ impl Record {
 
     /// The chat left the daemon's list. What it had left stays.
     fn removed(&mut self, id: TerminalId) {
+        self.stopped.remove(&id);
         if !self.exiting {
-            self.forget_underway(id);
+            self.rest(id);
         }
     }
 
@@ -319,7 +415,7 @@ impl Record {
         if !std::mem::replace(&mut self.exiting, true) {
             let ids: Vec<_> = self.entries.keys().copied().collect();
             for id in ids {
-                self.forget_underway(id);
+                self.rest(id);
             }
         }
     }
@@ -327,7 +423,12 @@ impl Record {
     /// Settles what an earlier daemon left at work: `hosted` survived it.
     fn restored(&mut self, hosted: impl Fn(TerminalId) -> bool) {
         for (id, entry) in &mut self.entries {
-            if matches!(entry.state, State::Underway { .. }) && !hosted(*id) {
+            // One whose turn had failed lost only what it left running.
+            if matches!(entry.state, State::Underway { .. })
+                && (!entry.failed || entry.has_work())
+                && !hosted(*id)
+            {
+                entry.failed = false;
                 // Its time stays that of the last change before the end.
                 entry.state = State::Left(Left::CutOff);
                 self.unwritten.insert(*id);
@@ -338,13 +439,17 @@ impl Record {
     fn settle(&mut self, ids: &[TerminalId]) -> bool {
         let mut shown = false;
         for id in ids {
-            if self
-                .entries
-                .get(id)
-                .is_some_and(|entry| matches!(entry.state, State::Left(_)))
-            {
+            let Some(entry) = self.entries.get_mut(id) else {
+                continue;
+            };
+            if !entry.left_something() {
+                continue;
+            }
+            shown = true;
+            entry.failed = false;
+            self.unwritten.insert(*id);
+            if !entry.has_work() {
                 self.forget(*id);
-                shown = true;
             }
         }
         shown
@@ -511,11 +616,24 @@ impl Handle {
 
     /// Someone asked the chat to stop what it is doing. Says whether that is
     /// news, which [`Self::not_stopping`] takes back if the stop fails.
-    pub(super) fn stop(&self, id: TerminalId) -> bool {
-        self.change(|record| record.stop(id))
+    pub(super) fn stop(&self, id: TerminalId, turn: u64) -> bool {
+        self.change(|record| record.stop(id, turn))
     }
 
-    /// The chat started a new turn, or the stop asked of it failed.
+    /// The chat's last turn failed.
+    #[must_use = "a change is announced to the windows"]
+    fn failed(&self, session: &Session) -> bool {
+        !crate::daemon::termination_requested()
+            && self.change_chat(session.id, |record| record.failed(session, now()))
+    }
+
+    /// The chat started a new turn.
+    #[must_use = "a change is announced to the windows"]
+    fn turn_started(&self, id: TerminalId, turn: u64) -> bool {
+        self.change_chat(id, |record| record.turn_started(id, turn))
+    }
+
+    /// The stop asked of the chat failed.
     pub(super) fn not_stopping(&self, id: TerminalId) {
         self.change(|record| record.not_stopping(id));
     }
@@ -651,7 +769,26 @@ fn coordinators(
 pub(super) fn activity(host: &HostLock, session: &Session, state: ActivityState) {
     if state != ActivityState::Unknown
         && let Some(unfinished) = host.services().unfinished()
-        && unfinished.observe(session, Some(state != ActivityState::Idle), None)
+        && unfinished.observe(session, Some(state.is_unfinished()), None)
+    {
+        host.watchers().notifications_changed();
+    }
+}
+
+/// A chat's provider said its turn failed.
+pub(super) fn failed(host: &HostLock, session: &Session) {
+    if let Some(unfinished) = host.services().unfinished()
+        && unfinished.failed(session)
+    {
+        host.watchers().notifications_changed();
+    }
+}
+
+/// A chat started `turn`, by its provider's
+/// [count](crate::chat::runtime::Handle::turn_generation).
+pub(super) fn turn_started(host: &HostLock, id: TerminalId, turn: u64) {
+    if let Some(unfinished) = host.services().unfinished()
+        && unfinished.turn_started(id, turn)
     {
         host.watchers().notifications_changed();
     }
@@ -675,18 +812,20 @@ pub(super) fn named(host: &HostLock, id: TerminalId, conversation: Option<String
     }
 }
 
-/// Someone asks `chat` to stop what it is doing, by `interrupt`. The chat is
+/// Someone asks `chat`, which `handle` drives, to stop what it is doing, by
+/// `interrupt`. The chat is
 /// told of it first, since its provider may end with its turn. A stop that was
 /// refused was none; one that went unanswered may still end the provider.
 pub(super) fn stopping(
     host: &HostLock,
     chat: Option<TerminalId>,
+    handle: &crate::chat::runtime::Handle,
     interrupt: impl FnOnce() -> Result<(), Rejection>,
 ) -> Result<(), Rejection> {
     let unfinished = host.services().unfinished();
     let stopping = chat
         .zip(unfinished.as_ref())
-        .filter(|(chat, unfinished)| unfinished.stop(*chat));
+        .filter(|(chat, unfinished)| unfinished.stop(*chat, handle.turn_generation()));
     let interrupted = interrupt();
     if let Some((chat, unfinished)) = stopping
         && matches!(interrupted, Err(Rejection::Refused(_)))
@@ -703,6 +842,8 @@ pub(super) fn hosted(state: &HostState, id: TerminalId) {
     else {
         return;
     };
+    // Turns are counted anew by whatever drives the chat from here.
+    unfinished.change(|record| record.stopped.remove(&id));
     let handle = record.handle();
     unfinished.latest(id, &handle.latest());
     if handle.is_ending() || handle.is_read_only_history() {
@@ -711,7 +852,7 @@ pub(super) fn hosted(state: &HostState, id: TerminalId) {
     // A provider that is still being reached has reported what it runs.
     let working = match handle.activity() {
         ActivityState::Unknown => None,
-        activity => Some(activity != ActivityState::Idle),
+        activity => Some(activity.is_unfinished()),
     };
     let commands = handle.background_commands();
     if working.is_none() && commands.is_empty() {

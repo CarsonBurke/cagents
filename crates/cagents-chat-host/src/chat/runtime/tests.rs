@@ -2840,7 +2840,7 @@ fn the_provider_exiting_closes_an_agent_waiting_on_its_background_work() {
 }
 
 #[test]
-fn a_waiting_agent_keeps_its_conversation_at_work_and_is_counted_as_background_work() {
+fn a_waiting_agent_keeps_its_conversation_open_and_is_counted_as_background_work() {
     let mut state = Snapshot::default();
     let mut indices = Default::default();
     apply_event(
@@ -2857,8 +2857,48 @@ fn a_waiting_agent_keeps_its_conversation_at_work_and_is_counted_as_background_w
             detail: None,
         },
     );
-    assert_eq!(state.activity(), ActivityState::Working);
+    assert_eq!(state.activity(), ActivityState::Background);
+    assert!(state.is_working() && !state.has_finished());
+    assert_eq!(state.background().unwrap().subagents, 1);
     assert!(state.subagents[0].status.is_live());
+}
+
+/// What an agent left running belongs to its provider: once that exits,
+/// nothing is said to run, whatever was last reported.
+#[test]
+fn the_provider_exiting_ends_what_it_left_running() {
+    use crate::agent::background::{Task, Tasks};
+    let mut state = Snapshot::default();
+    let mut indices = Default::default();
+    let running = Tasks::new([Task::new(None, "cargo build", true)]);
+    apply_event(&mut state, &mut indices, Event::LeftRunning(running));
+    assert_eq!(state.activity(), ActivityState::LeftRunning);
+    apply_event(&mut state, &mut indices, Event::Exited { code: None });
+    assert!(state.left_running.is_empty());
+    assert_eq!(state.background(), None);
+}
+
+/// Only an agent at work or asking for something is anything else.
+#[test]
+fn a_running_command_never_hides_work_or_a_request() {
+    use crate::agent::background::{Task, Tasks};
+    let mut state = Snapshot::default();
+    let mut indices = Default::default();
+    let running = Tasks::new([Task::new(None, "cargo build", true)]);
+    apply_event(&mut state, &mut indices, Event::LeftRunning(running));
+    apply_event(&mut state, &mut indices, Event::TurnStarted);
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::Status {
+            busy: true,
+            detail: "Working".into(),
+        },
+    );
+    assert_eq!(state.activity(), ActivityState::Working);
+    assert_eq!(state.background(), None);
+    apply_event(&mut state, &mut indices, Event::Waiting(true));
+    assert!(state.activity().waits_on_user());
 }
 
 /// A conversation at rest says how its last turn ended in the words every
@@ -11048,6 +11088,126 @@ fn repeated_failed_verifications_keep_only_bounded_latest_detail_and_history() {
     );
     assert_eq!(state.error, None);
     assert_eq!(state.items, retained);
+}
+
+/// A provider can take a message off cagents' hands and refuse it afterwards,
+/// as Codex can a steer. Each sender waits for the answer to its own message,
+/// also behind another, while the conversation goes on taking commands.
+#[test]
+fn each_message_the_provider_answers_later_is_answered_by_itself() {
+    struct Answers(crossbeam_channel::Sender<()>);
+    impl Adapter for Answers {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            Ok(match command {
+                Command::Compact => Step {
+                    events: vec![
+                        Event::Ready(true),
+                        Event::Status {
+                            busy: true,
+                            detail: String::new(),
+                        },
+                    ],
+                    ..Step::default()
+                },
+                Command::Prompt { text, .. } => {
+                    self.0.send(()).unwrap();
+                    Step {
+                        prompt_acknowledgement: Some(PromptAcknowledgement::Pending(text)),
+                        ..Step::default()
+                    }
+                }
+                // The provider's answer to the message `model` names.
+                Command::SetModel { model, .. } => Step {
+                    prompt_acknowledgement: Some(PromptAcknowledgement::Settled {
+                        result: if model.starts_with("refused") {
+                            Err(format!("fixture refuses {model}"))
+                        } else {
+                            Ok(())
+                        },
+                        request: model,
+                    }),
+                    ..Step::default()
+                },
+                _ => return Err("unsupported fixture command".into()),
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (taken, submitted) = crossbeam_channel::unbounded();
+    let handle =
+        LocalHandle::start(spec, Box::new(Answers(taken)), initial, store, None, |_| {}).unwrap();
+    handle.command(Command::Compact).unwrap();
+    for mode in [
+        super::super::PromptMode::Steer,
+        super::super::PromptMode::Queue,
+    ] {
+        let send = |text: &str| {
+            let (handle, text) = (handle.clone(), text.to_owned());
+            let sender = thread::spawn(move || {
+                handle.try_command(Command::Prompt {
+                    text,
+                    attachments: Vec::new(),
+                    mode,
+                })
+            });
+            submitted.recv_timeout(Duration::from_secs(5)).unwrap();
+            sender
+        };
+        let answer = |message: &str| {
+            handle
+                .command(Command::SetModel {
+                    model: message.into(),
+                    reasoning: None,
+                })
+                .unwrap();
+        };
+        let refused = send("refused");
+        let kept = send("kept");
+        answer("kept");
+        assert_eq!(kept.join().unwrap(), Ok(()));
+        assert!(!refused.is_finished(), "its own answer is still to come");
+        answer("refused");
+        assert_eq!(
+            refused.join().unwrap(),
+            Err(Rejection::Refused("fixture refuses refused".into()))
+        );
+    }
+    // One the provider never answers may have been taken.
+    let unanswered = thread::spawn({
+        let handle = handle.clone();
+        move || {
+            handle.try_command(Command::Prompt {
+                text: "unanswered".into(),
+                attachments: Vec::new(),
+                mode: super::super::PromptMode::Steer,
+            })
+        }
+    });
+    submitted.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.close().unwrap();
+    assert!(matches!(
+        unanswered.join().unwrap(),
+        Err(Rejection::Unacknowledged(_))
+    ));
 }
 
 #[test]

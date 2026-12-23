@@ -61,6 +61,7 @@ fn chat(id: u128, title: &str, state: ActivityState, minutes: u64) -> Member {
             budget: None,
         }),
         request: None,
+        background: None,
     }
 }
 
@@ -997,6 +998,57 @@ fn a_chat_that_was_cut_off_is_not_finished_even_when_it_is_no_longer_listed() {
         NOW,
     ));
     assert_eq!(row(&state, "Prorate").group, list::Group::Working);
+}
+
+/// The states the sidebar and the daemon tell apart, each with the sidebar's
+/// mark and the words every view uses.
+#[test]
+fn an_agent_with_something_in_the_background_says_what_and_whether_it_waits_for_it() {
+    use crate::{
+        agent::background::{Background, Task, Tasks},
+        sidebar::AttentionState,
+    };
+    let running = |id, title: &str, state| {
+        let mut member = chat(id, title, state, 1);
+        member.background = Some(Background {
+            tasks: Tasks::new([Task::new(None, "cargo build", true)]),
+            ..Background::default()
+        });
+        member
+    };
+    let mut loops = chat(3, "Loops", ActivityState::Scheduled, 1);
+    loops.background = Some(Background::default());
+    let state = listing(vec![
+        running(1, "Waits", ActivityState::Background),
+        running(2, "Left it on", ActivityState::LeftRunning),
+        loops,
+        chat(4, "Asked for it", ActivityState::Idle, 2),
+        helper_of(4, running(5, "Helps", ActivityState::Background)),
+    ]);
+    let waits = row(&state, "Waits");
+    assert_eq!(waits.group, Group::Working);
+    assert_eq!(waits.mark, Some(AttentionState::Background));
+    assert_eq!(
+        waits.text.as_deref(),
+        Some("Waiting for a background command: cargo build")
+    );
+    // One that finished is done, whatever it left on; its line is kept for
+    // its answer.
+    let left = row(&state, "Left it on");
+    assert_eq!(left.group, Group::Done);
+    assert_eq!(left.mark, Some(AttentionState::Background));
+    assert_eq!(left.text, None);
+    assert_eq!(
+        left.goes_on.as_deref(),
+        Some("A background command is still running: cargo build")
+    );
+    let loops = row(&state, "Loops");
+    assert_eq!((loops.group, loops.mark), (Group::Done, None));
+    assert_eq!(loops.goes_on.as_deref(), Some("Runs again by itself"));
+    // What its helper waits for comes back to it.
+    let asked = row(&state, "Asked for it");
+    assert_eq!(asked.group, Group::Working);
+    assert_eq!(asked.mark, Some(AttentionState::Working));
 }
 
 #[test]

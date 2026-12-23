@@ -54,6 +54,7 @@ pub(super) struct Room {
 /// What a row knows and has no room to show.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Hidden<'a> {
+    goes_on: Option<&'a str>,
     parent: Option<&'a str>,
     project: Option<&'a str>,
 }
@@ -67,7 +68,8 @@ impl Hidden<'_> {
     /// its own while its row does.
     pub(super) fn describe(&self, time: Option<String>) -> String {
         let parent = self.parent.map(|parent| format!("Helper of {parent}"));
-        [parent, self.project.map(str::to_owned), time]
+        let goes_on = self.goes_on.map(str::to_owned);
+        [goes_on, parent, self.project.map(str::to_owned), time]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
@@ -96,6 +98,7 @@ impl Room {
 
     pub(super) fn hidden<'a>(&self, row: &'a Row) -> Hidden<'a> {
         Hidden {
+            goes_on: row.goes_on.as_deref(),
             parent: row.helps.as_deref().filter(|parent| {
                 self.parent
                     .is_none_or(|chars| parent.chars().count() > chars)
@@ -402,6 +405,9 @@ fn row_name(row: &Row, beneath: bool, time: Option<String>) -> String {
     }
     if let Some(text) = &row.text {
         say(text);
+    }
+    if let Some(goes_on) = &row.goes_on {
+        say(goes_on);
     }
     if let Some(parent) = &row.helps {
         say(&format!("helper of {parent}"));

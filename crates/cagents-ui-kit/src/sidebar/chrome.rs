@@ -447,6 +447,8 @@ pub(super) struct FilteredProject<'a> {
     pub(super) menus: ProjectMenus<'a>,
     pub(super) nav: &'a NavigationListState,
     pub(super) drawn_followed_card: Option<CardId>,
+    /// Where the project's name gives way when it does not fit.
+    pub(super) name_edge: crate::ui_controls::FadeEdge,
 }
 
 /// Cache each visible row's rank once. Newly created channels precede the
@@ -544,9 +546,8 @@ pub(super) fn navigation_search_ranks(
 }
 
 /// The rail has room only for rows worth a glance: a search's matches, where
-/// the user is, what the Attention list holds (news, and an agent a usage
-/// limit still stops after its news is read), live agents, deletions, and
-/// rows the Attention list keeps in place. Drawing and keyboard order both
+/// the user is, news, what the Attention list holds, live agents, deletions,
+/// and rows the Attention list keeps in place. Drawing and keyboard order both
 /// ask this, so the two cannot disagree about which rows exist.
 pub(super) fn compact_rail_shows_channel(
     nav: &NavigationListState,
@@ -562,6 +563,7 @@ pub(super) fn compact_rail_shows_channel(
             nav,
             row,
             channel.needs_attention()
+                || channel.unread
                 || channel.activity.is_some()
                 || nav.retained_in_attention(row),
             channel.attention.waits_on_user()
@@ -608,7 +610,9 @@ pub(super) fn compact_rail_shows_worktree(
         || rail_holds(
             nav,
             SelectionRow::Worktree(project, worktree.id),
-            nav.has_agent_update(project, worktree.id) || activity.is_some(),
+            nav.worktree_attention(project, worktree.id)
+                .state()
+                .is_some(),
             activity.is_some_and(crate::agent::ActivityState::waits_on_user),
         )
 }
@@ -674,7 +678,7 @@ pub fn visible_selection_rows(
             }
         }
     }
-    if !nav.in_progress_collapsed {
+    if nav.in_progress_open {
         rows.extend(
             in_progress_rows(&model.projects, nav, compact)
                 .into_iter()
@@ -725,6 +729,7 @@ pub(super) fn filtered_projects<'a>(
                         menus,
                         nav,
                         drawn_followed_card,
+                        name_edge: Default::default(),
                     },
                 );
             }
@@ -792,6 +797,7 @@ pub(super) fn filtered_projects<'a>(
                 menus,
                 nav,
                 drawn_followed_card,
+                name_edge: Default::default(),
             })
         })
         .collect();
@@ -934,15 +940,48 @@ pub(super) fn cards_in_display_order<'a>(
     cards
 }
 
+/// The channels of `project` and its open panes outside every channel, in the
+/// order the list would show them with nothing folded, filtered or searched.
+/// A pane without a row of its own stands where its checkout's row does.
+pub fn rows_in_sidebar_order(project: &SidebarProject, state: &SidebarState) -> Vec<SelectionRow> {
+    let nav = &state.nav;
+    let mut rows: Vec<_> = channels_in_display_order(&project.channels)
+        .into_iter()
+        .map(|channel| SelectionRow::Channel(channel.id))
+        .chain(
+            cards_in_display_order(project, nav.worktree_sort, &project.panes)
+                .into_iter()
+                .map(|card| SelectionRow::Card(card.id)),
+        )
+        .collect();
+    apply_partial_navigation_order(&mut rows, &project.navigation_order, |row| {
+        navigation_item(project, *row)
+    });
+    if nav.filter == SidebarFilter::All
+        && nav.worktree_display(project.id) == crate::settings::SidebarWorktrees::Grouped
+    {
+        // The other checkouts are together at the end.
+        let primary = primary_worktree_id(project);
+        let grouped: std::collections::HashSet<_> = project
+            .panes
+            .iter()
+            .filter(|card| card.worktree.is_some() && card.worktree != primary)
+            .map(|card| SelectionRow::Card(card.id))
+            .collect();
+        rows.sort_by_key(|row| grouped.contains(row));
+    }
+    rows
+}
+
 /// Which rows the list showed, and where, when the pointer came over it.
 ///
 /// Agents start, finish and come to need the user all the time, and each
 /// change moved rows between the Attention list's sections, or in and out of
 /// the compact rail, under a resting pointer. While the pointer stays, each
 /// row stays where it was and shows its new state: a row kept in the main
-/// list stays there, an In progress row keeps its slot even once its agent
+/// list stays there, a Working row keeps its slot even once its agent
 /// finishes or asks something, and a rail row stays drawn. Work that starts
-/// meanwhile joins In progress after the held rows. Anything else waits for
+/// meanwhile joins Working after the held rows. Anything else waits for
 /// the pointer to leave; the header's attention control still counts it.
 /// The one exception is a row whose agent asks the user for something, an
 /// approval, plan, question or wait: it joins at once, even above a held
@@ -951,11 +990,11 @@ pub(super) fn cards_in_display_order<'a>(
 pub(super) struct ListHold {
     /// The rows the Attention list's main section listed.
     pub(super) listed: BTreeSet<SelectionRow>,
-    /// The In progress section's rows, in order.
+    /// The Working section's rows, in order.
     pub(super) in_progress: crate::interaction::hover_hold::Held<SelectionRow>,
     /// The channel and worktree rows the compact rail drew.
     pub(super) rail: BTreeSet<SelectionRow>,
-    /// Whether the list closed with its "Hide read" control.
+    /// Whether the list closed with its "Hide handled" control.
     pub(super) hide_read: bool,
 }
 
@@ -1025,7 +1064,7 @@ impl ListHold {
     }
 }
 
-/// One row of the Attention list's "In progress" section: a channel or a
+/// One row of the Attention list's "Working" section: a channel or a
 /// pane whose agents are working and that needs nothing from the user.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct InProgressRow<'a> {
@@ -1074,7 +1113,7 @@ pub enum PaneRowPlace {
     /// Under its project: in the Attention list's main section, or in a
     /// project whose checkouts are hidden.
     Project(ProjectId),
-    /// In the Attention list's In progress section.
+    /// In the Attention list's Working section.
     InProgress,
 }
 
@@ -1109,7 +1148,7 @@ pub fn pane_row_place(
     })
 }
 
-/// The Attention list's "In progress" rows, in project order and then each
+/// The Attention list's "Working" rows, in project order and then each
 /// project's own row order. A row here is never also in the main list: that
 /// one holds whatever needs the user or was dealt with there.
 pub(super) fn in_progress_rows<'a>(
@@ -1136,7 +1175,7 @@ pub(super) fn in_progress_rows<'a>(
         rows.extend(
             channels_in_display_order(project.channels.iter().filter(|channel| {
                 channel.deletion != Some(RowDeletion::Deleting)
-                    && channel.attention.only_working()
+                    && channel.attention.only_in_progress()
                     && !nav.lists_channel(channel)
                     && matches(&channel.folded_title)
             }))
@@ -1151,7 +1190,7 @@ pub(super) fn in_progress_rows<'a>(
                 project,
                 nav.worktree_sort,
                 project.panes.iter().filter(|card| {
-                    card.attention.only_working()
+                    card.attention.only_in_progress()
                         && !nav.lists_card(card)
                         && (project_matches || card.search_rank(project, query.as_ref()).is_some())
                 }),
@@ -1163,7 +1202,7 @@ pub(super) fn in_progress_rows<'a>(
             }),
         );
     }
-    let Some(hold) = nav.list_hold.get().filter(|_| !nav.in_progress_collapsed) else {
+    let Some(hold) = nav.list_hold.get().filter(|_| nav.in_progress_open) else {
         return rows;
     };
     // Held rows keep their slots whatever their agents have done since;
@@ -1321,14 +1360,14 @@ pub(super) fn search_text(
     query: &str,
     size: f32,
     class: theme::Text,
-    heading: bool,
+    weight: TitleWeight,
 ) -> crate::ui_controls::FadeText<'static> {
     crate::ui_controls::fade_text(label.to_owned())
         .size(size)
         .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
             ROW_TEXT_LINE.into(),
         ))
-        .font(search_label_font(heading))
+        .font(search_label_font(weight))
         .class(class)
         .highlight(
             &search_highlight_ranges(label, query),
@@ -1342,20 +1381,49 @@ pub(super) fn search_label(
     query: &str,
     size: f32,
     class: theme::Text,
-    heading: bool,
+    weight: TitleWeight,
 ) -> Element<'static, SidebarAction> {
-    search_text(label, query, size, class, heading)
+    search_text(label, query, size, class, weight)
         .width(Length::Fill)
         .into()
 }
 
+/// How strong a row's title is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TitleWeight {
+    Row,
+    /// A row with something in it nobody read yet: told by its title, so it
+    /// shows whatever mark the row's end has.
+    Unread,
+    /// A project's name.
+    Heading,
+}
+
+impl TitleWeight {
+    pub(super) fn news(unread: bool) -> Self {
+        if unread { Self::Unread } else { Self::Row }
+    }
+}
+
+/// A pane's title in a tab, told apart as a row's is while it has news
+/// nobody read.
+pub fn news_title(title: &str, unread: bool) -> crate::ui_controls::FadeText<'_> {
+    let title = crate::ui_controls::fade_text(title);
+    if unread {
+        title.font(search_label_font(TitleWeight::Unread))
+    } else {
+        title
+    }
+}
+
 /// A search label's font; its matches are set in its bold.
-pub(super) fn search_label_font(heading: bool) -> cosmic::iced::Font {
+pub(super) fn search_label_font(weight: TitleWeight) -> cosmic::iced::Font {
+    use cosmic::iced::font::Weight;
     cosmic::font::Font {
-        weight: if heading {
-            cosmic::iced::font::Weight::Medium
-        } else {
-            cosmic::iced::font::Weight::Normal
+        weight: match weight {
+            TitleWeight::Row => Weight::Normal,
+            TitleWeight::Unread => Weight::Bold,
+            TitleWeight::Heading => Weight::Medium,
         },
         ..cosmic::font::default()
     }

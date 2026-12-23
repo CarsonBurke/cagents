@@ -289,6 +289,10 @@ impl Claude {
                 // frames, notices, and late launch receipts still name these.
                 background_level,
                 level_activity,
+                level_tasks,
+                level_tasks_due,
+                published_tasks,
+                published_commands,
                 task_parents,
                 stranded_agents,
                 started_tasks,
@@ -296,8 +300,6 @@ impl Claude {
                 command_tasks,
                 subagent_tasks,
                 published_background_tasks,
-                background_commands,
-                published_background_commands,
                 background_agents,
                 waiting_agents,
                 agent_calls,
@@ -410,6 +412,7 @@ impl Claude {
                 compaction_failed,
                 turn_unsupported_content,
                 turn_visible_content,
+                login,
             ],
         );
 
@@ -705,6 +708,10 @@ impl Claude {
                     .send_now_request
                     .as_ref()
                     .is_some_and(|request| request.id == id);
+                if request.get(login::CHECKS).is_some() {
+                    self.login_checked(&request, response, &mut step);
+                    return Ok(step);
+                }
                 if string(response, "subtype") == "error" {
                     if restoring_settings {
                         let control = string(&request, "subtype");
@@ -1266,6 +1273,7 @@ impl Claude {
                             format!("Claude result: {}", string(&frame, "subtype"))
                         }
                     });
+                result_error = self.login.closing(result_error);
                 if self.tracked_compaction.as_ref().is_some_and(|compaction| {
                     frame["command_uuid"]
                         .as_str()

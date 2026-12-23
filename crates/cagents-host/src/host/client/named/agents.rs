@@ -1,0 +1,264 @@
+//! Agents' sessions, names, schedules and settings.
+
+use super::*;
+
+pub(super) fn remove_name(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let target = payload::<RemoveAgentName>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as the person's own rename of the same pane or channel.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Rename {
+            target: match target {
+                RemoveAgentName::Pane(id) => crate::workspace_model::RenameTarget::Pane(Some(id)),
+                RemoveAgentName::Channel(id) => {
+                    crate::workspace_model::RenameTarget::Channel(Some(id))
+                }
+            },
+            name: String::new(),
+        },
+    )?;
+    let removed = crate::host::workspace::remove_agent_name(host, client_id, target)?;
+    crate::daemon::wake();
+    reply::<RemoveAgentName>(frame, proof, removed, Vec::new())
+}
+
+pub(super) fn chat_children(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let request = payload::<ChatChildren>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as the baseline listing of the caller's own agents is.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: request.authority.clone(),
+            operation: crate::agent_execution::Operation::List,
+        },
+    )?;
+    let children = crate::host::chat_activity::children(
+        host,
+        &request.authority,
+        request.chat,
+        request.limit,
+    )?;
+    reply::<ChatChildren>(frame, proof, children, Vec::new())
+}
+
+pub(super) fn schedule(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let AgentSchedule { authority, request } = payload::<AgentSchedule>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as the baseline listing of the caller's own agents is;
+    // the service then requires the caller's own live native chat.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: crate::agent_execution::Operation::List,
+        },
+    )?;
+    let outcome = crate::host::schedules::request(host, &authority, request)
+        .map_err(|message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false))?;
+    reply::<AgentSchedule>(frame, proof, outcome, Vec::new())
+}
+
+pub(super) fn settings(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let AgentSettings {
+        authority,
+        agent,
+        settings,
+    } = payload::<AgentSettings>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as the baseline control of an owned agent is: like an
+    // interrupt it reaches the agent's conversation, which may be a
+    // retained one.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: crate::agent_execution::Operation::Control {
+                agent,
+                command: crate::agent_execution::Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        },
+    )?;
+    let applied =
+        crate::host::agent_execution::settings::change(host, &authority, agent, settings)?;
+    reply::<AgentSettings>(frame, proof, applied, Vec::new())
+}
+
+pub(super) fn list_sessions(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let listing = session_listing(host, client_id, payload::<SessionListing>(frame)?)?;
+    reply::<SessionListing>(frame, proof, Recorded(listing), Vec::new())
+}
+
+pub(super) fn list_sessions_v2(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let SessionListingV2(request) = payload(frame)?;
+    let listing = session_listing(host, client_id, request)?;
+    reply::<SessionListingV2>(frame, proof, Recorded(listing), Vec::new())
+}
+
+fn session_listing(
+    host: &SharedHost,
+    client_id: ClientId,
+    SessionListing {
+        authority,
+        listed,
+        answerers,
+    }: SessionListing,
+) -> Result<crate::agent_execution::directory::ListingWithAnswerers, ProtocolError> {
+    use crate::agent_execution::{Operation, directory::Listed};
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as the baseline read of the same sessions is.
+    let operation = match &listed {
+        Listed::Scope(scope) => Operation::SessionsWithPlacement(scope.clone()),
+        Listed::Channel(channel) => Operation::Members(*channel),
+    };
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation,
+        },
+    )?;
+    crate::host::agent_execution::session_listing(host, &authority, listed, answerers)
+        // Refused as the baseline read's sentence is.
+        .map_err(|error| super::super::agent_acceptance_refusal(error.into()))
+}
+
+pub(super) fn hook_activity(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::agent_execution::{Operation, mailbox::Hook};
+    let request = payload::<TerminalHookActivity>(frame)?;
+    let hook = Hook {
+        provider: crate::agent::Provider::Antigravity,
+        take_until_ms: request.take.then_some(request.deadline_ms),
+    };
+    let baseline = ClientRequest::Agent {
+        authority: request.authority.clone(),
+        operation: Operation::Hook(hook.clone()),
+    };
+    let gate = control_gate(host);
+    let _shared = gate.try_shared().ok_or_else(control_gate::busy)?;
+    ensure_request_open(host, &baseline)?;
+    ensure_startup_recovery_request(host, &baseline)?;
+    crate::host::agent_execution::terminals::admit(host, client_id, &baseline)?;
+    crate::host::account_lifecycle::admit(host, &baseline)?;
+    crate::host::worktree_removal::admit(host, &baseline)?;
+    let peer = host.client_standing().peer_pid(client_id);
+    let text = crate::host::agent_execution::mailbox::take_for_hook(
+        host,
+        &request.authority,
+        hook,
+        peer,
+        Some((request.deadline_ms, request.working)),
+    )
+    .map_err(|error| {
+        ProtocolError::new(ProtocolErrorCode::NotAdmitted, error.to_string(), false)
+    })?;
+    reply::<TerminalHookActivity>(frame, proof, text, Vec::new())
+}
+
+pub(super) fn mobile_sessions(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    payload::<MobileSessions>(frame)?;
+    let members = mobile_members(host, client_id, stream, Default::default())?;
+    listed_in_one_frame::<MobileSessions, _>(frame, proof, members)
+}
+
+pub(super) fn mobile_sessions_v2(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    payload::<MobileSessionsV2>(frame)?;
+    let members = mobile_members(host, client_id, stream, Default::default())?;
+    listed_in_one_frame::<MobileSessionsV2, _>(frame, proof, members)
+}
+
+/// Lists `members` in one frame, or `None` when they don't fit in one.
+fn listed_in_one_frame<R, const PROTOCOL: u16>(
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+    members: Vec<crate::agent_execution::directory::Member>,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError>
+where
+    R: Operation<Reply = Recorded<Option<Vec<MobileSession>>, PROTOCOL>>,
+{
+    let sessions: R::Reply = Recorded(Some(members.into_iter().map(Into::into).collect()));
+    // Check the body before the named envelope allocates its encoded
+    // payload. Check the full frame again to include its headers.
+    if !postcard::experimental::serialized_size(&sessions).is_ok_and(|size| size <= MAX_FRAME_BYTES)
+    {
+        return reply::<R>(frame, proof, Recorded(None), Vec::new());
+    }
+    let combined = reply::<R>(frame, proof, sessions, Vec::new())?;
+    if postcard::experimental::serialized_size(&combined.0.wire())
+        .is_ok_and(|size| size <= MAX_FRAME_BYTES)
+    {
+        Ok(combined)
+    } else {
+        reply::<R>(frame, proof, Recorded(None), Vec::new())
+    }
+}
+
+pub(super) fn show_artifact_page(
+    host: &SharedHost,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let request = payload::<ArtifactShow>(frame)?;
+    let shown = show_artifact(host, request)?;
+    reply::<ArtifactShow>(frame, proof, shown, Vec::new())
+}

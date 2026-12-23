@@ -10,7 +10,7 @@ use super::{
     },
 };
 use crate::account::LiveReport;
-use crate::agent::ActivityState;
+use crate::agent::{ActivityState, background::Background};
 use crate::agent_execution::mailbox::{ReceiptLookup, Recognizer as MailboxRecognizer};
 use crate::daemon::owned_children::DetachedWork;
 #[cfg(all(test, target_os = "linux"))]
@@ -37,7 +37,7 @@ pub mod courier_tests;
 mod delivery;
 mod login_probe;
 use crate::chat::DeliveryKey;
-pub use delivery::Deliveries;
+pub use delivery::{Deliveries, Delivery, Unanswered};
 mod actor;
 mod execution;
 mod handle;
@@ -131,6 +131,8 @@ fn session_id_if_available<T>(
     };
     Some(session_id(&state).clone())
 }
+/// How many prompts may await the provider's own answer at once.
+const MAX_PROMPT_REPLIES: usize = 64;
 /// How long a caller waits for the actor to acknowledge a command before its
 /// outcome is unknown.
 const COMMAND_ACKNOWLEDGEMENT: Duration = Duration::from_secs(10);
@@ -516,6 +518,11 @@ pub enum Update {
     Activity {
         state: ActivityState,
         generation: u64,
+        /// What goes on for an agent that does nothing itself; see
+        /// [`super::Snapshot::background`]. A retained helper's is read from
+        /// its resident metadata, so this never crosses its wire.
+        #[serde(skip)]
+        background: Option<Background>,
     },
     /// The provider began taking prompts, which leaves activity unchanged.
     Ready,
@@ -1090,8 +1097,9 @@ struct Actor {
     pending: VecDeque<QueuedWrite>,
     /// The provider's first model and effort replies may arrive separately.
     first_model_reply: Option<CommandReply>,
-    /// The interactive caller waiting for the provider's exact prompt reply.
-    prompt_reply: Option<(String, CommandReply)>,
+    /// The interactive callers waiting for the provider's exact reply to
+    /// their prompt, by its request, oldest first.
+    prompt_replies: VecDeque<(String, CommandReply)>,
     /// The courier waiting to hear whether the provider took its steer.
     courier_reply: Option<CommandReply>,
     /// The provider's output ended and every frame of it was read, so it
@@ -1113,6 +1121,8 @@ struct Actor {
     login_probe: Option<login_probe::Probe>,
     dirty: bool,
     activity: ActivityState,
+    /// What was last published beside `activity`.
+    background: Option<Background>,
     /// Whether the provider was taking prompts when activity was last published.
     ready: bool,
     prompt_available: bool,
@@ -1368,18 +1378,13 @@ impl TurnAttention {
     }
 
     fn finish(&self, state: &mut Snapshot, at: Option<u64>) -> bool {
-        let activity = state.activity();
-        if activity == ActivityState::Working || activity.waits_on_user() {
+        if !state.exited && !state.has_finished() {
             // Providers can announce a background task in a later frame than
             // the parent's settlement. Its eventual finish must replace the
             // earlier idle time, rather than merely reveal it again.
             return state.finished_at.take().is_some();
         }
-        if self.started
-            && self.settled
-            && state.activity() == ActivityState::Idle
-            && state.finished_at.is_none()
-        {
+        if self.started && self.settled && state.has_finished() && state.finished_at.is_none() {
             state.finished_at = at;
             return at.is_some();
         }

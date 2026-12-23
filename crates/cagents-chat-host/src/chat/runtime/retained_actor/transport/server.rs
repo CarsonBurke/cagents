@@ -395,7 +395,14 @@ impl Server {
         let request_readings = state.request_readings.clone();
         let active_model = state.active_model.clone();
         let active_model_revision = state.active_model_revision;
-        let sampled_activity = state.activity();
+        let background = state.background();
+        let scheduled = state.activity() == ActivityState::Scheduled;
+        // As a daemon from before background work reads them.
+        let sampled_activity = match state.activity() {
+            ActivityState::Background => ActivityState::Working,
+            ActivityState::LeftRunning | ActivityState::Scheduled => ActivityState::Idle,
+            activity => activity,
+        };
         let work_hold = state.work_hold();
         let background_tasks = state.background_tasks;
         let background_commands = state.background_commands.clone();
@@ -425,7 +432,7 @@ impl Server {
             owns_work: self.actor.owns_work(),
         };
         let activity = close.activity;
-        let working = activity == crate::agent::ActivityState::Working;
+        let working = activity == ActivityState::Working;
         let ready = ready && close.ready;
         let idle = prompt_eligible && !completed && !close.closing;
         let steers_courier = steers_courier && !completed && !close.closing;
@@ -465,6 +472,8 @@ impl Server {
             waiting,
             working,
             activity,
+            background,
+            scheduled,
             usage,
             requests,
             request_readings,

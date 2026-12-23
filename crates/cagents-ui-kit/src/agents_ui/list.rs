@@ -19,7 +19,7 @@ use crate::{
     },
     chat::{latest::Latest, unfinished::Fact},
     model::{ChannelId, TerminalId},
-    sidebar::{AttentionState, fold_query},
+    sidebar::{AttentionState, Failure, fold_query},
     ui_controls::WorktreePullRequestState,
 };
 
@@ -126,6 +126,9 @@ pub(super) struct Row {
     /// How it stands, where that asks something of the person or moves; a
     /// finished agent shows its provider's icon instead.
     pub mark: Option<AttentionState>,
+    /// What goes on for an agent that finished: a command it left running,
+    /// or when it runs again. Its row's line says what it answered.
+    pub goes_on: Option<String>,
     pub unread: bool,
     /// The agent that started it, on a helper listed by itself.
     pub helps: Option<String>,
@@ -241,9 +244,8 @@ impl Agents {
             // not done: what they find comes back to it. One that only may be
             // at work doesn't hold it up.
             let owner = head(parent, &rows, &parents);
-            if rows[index]
-                .mark
-                .is_some_and(|mark| mark == AttentionState::Working || mark.waits_on_user())
+            if matches!(rows[index].group, Group::NeedsYou | Group::Working)
+                && rows[index].mark.is_some()
                 && owner != index
                 && rows[owner].group == Group::Done
             {
@@ -254,6 +256,7 @@ impl Agents {
                 row.at = latest.and_then(|latest| latest.started_at);
                 row.text = latest.and_then(doing);
                 row.pull_request = None;
+                row.goes_on = None;
                 row.search = search(&[
                     Some(&row.title),
                     row.text.as_deref(),
@@ -443,6 +446,9 @@ fn row(member: &Member, provider: Provider, known: &Known) -> Row {
     let pane = known.window.panes.get(&session.id);
     let stopped = pane.and_then(|pane| pane.stopped.as_ref());
     let (group, mark, text) = standing(member, provider, stopped, known.now_ms);
+    let goes_on = (group == Group::Done)
+        .then(|| going_on(member, known.now_ms))
+        .flatten();
     let text = text.or_else(|| match group {
         Group::Working => latest.and_then(doing),
         Group::Done => latest.and_then(said),
@@ -484,6 +490,7 @@ fn row(member: &Member, provider: Provider, known: &Known) -> Row {
         project,
         pull_request,
         mark,
+        goes_on,
         unread: pane.is_some_and(|pane| pane.unread),
         helps: None,
         at,
@@ -518,7 +525,8 @@ fn unlisted(id: TerminalId, pane: &Pane, chat: &Chat, known: &Known) -> Row {
         text,
         project: chat.project.clone(),
         pull_request,
-        mark: cut_off.map(|_| AttentionState::Unconfirmed),
+        mark: cut_off.map(left_mark),
+        goes_on: None,
         unread: pane.unread,
         helps: None,
         at: latest
@@ -555,6 +563,27 @@ fn left(fact: &Fact) -> String {
         .unwrap_or_default()
 }
 
+/// The mark of what a stopped chat left unfinished, as the sidebar draws it.
+fn left_mark(fact: &Fact) -> AttentionState {
+    match Failure::of(fact) {
+        Some(_) => AttentionState::Failed,
+        None => AttentionState::Unconfirmed,
+    }
+}
+
+/// What goes on for an agent that does nothing itself, in the words every
+/// view says it in.
+fn going_on(member: &Member, now_ms: u64) -> Option<String> {
+    let state = member.session.state;
+    let left = state.runs_in_background() || state == ActivityState::Scheduled;
+    let said = member
+        .background
+        .as_ref()
+        .map(|background| background.sentence(state, now_ms));
+    said.or_else(|| state.words().map(str::to_owned))
+        .filter(|_| left && !member.exited)
+}
+
 /// The group an agent belongs to, its mark, and what its row says of that.
 fn standing(
     member: &Member,
@@ -567,7 +596,12 @@ fn standing(
         ActivityState::Question => Some(AttentionState::Question),
         ActivityState::Plan => Some(AttentionState::Plan),
         ActivityState::Waiting => Some(AttentionState::Waiting),
-        ActivityState::Working | ActivityState::Idle | ActivityState::Unknown => None,
+        ActivityState::Working
+        | ActivityState::Background
+        | ActivityState::LeftRunning
+        | ActivityState::Scheduled
+        | ActivityState::Idle
+        | ActivityState::Unknown => None,
     };
     if let Some(waits) = waits.filter(|_| !member.exited) {
         let asks = member
@@ -581,15 +615,19 @@ fn standing(
     if member.session.state == ActivityState::Working && !member.exited {
         return (Group::Working, Some(AttentionState::Working), None);
     }
+    // It answers once what it waits for ends, so it isn't done.
+    if member.session.state == ActivityState::Background && !member.exited {
+        return (
+            Group::Working,
+            Some(AttentionState::Background),
+            going_on(member, now_ms),
+        );
+    }
     if let Some((mark, why)) = stopped(member, provider, now_ms) {
         return (Group::NotFinished, Some(mark), Some(why));
     }
     if let Some(fact) = left_off.filter(|fact| fact.unfinished) {
-        return (
-            Group::NotFinished,
-            Some(AttentionState::Unconfirmed),
-            Some(left(fact)),
-        );
+        return (Group::NotFinished, Some(left_mark(fact)), Some(left(fact)));
     }
     // An agent in a terminal that hasn't said what it is doing is running, so
     // it isn't done; nor is it known to be at work, which its mark would say.
@@ -597,7 +635,8 @@ fn standing(
         && member.session.state == ActivityState::Unknown
         && !member.exited;
     let group = if running { Group::Working } else { Group::Done };
-    (group, None, None)
+    let mark = AttentionState::of_activity(member.session.state).filter(|_| !member.exited);
+    (group, mark, None)
 }
 
 /// Why an agent stopped before finishing, in words that stay true while the

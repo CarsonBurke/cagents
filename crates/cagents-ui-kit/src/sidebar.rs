@@ -31,11 +31,11 @@ use crate::{
     model::{CardId, ChannelId, ProjectId, ProjectKind, ProjectState, WorktreeId},
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
-        ConflictKind, DiffBasis, DirtyState, DiscardRequest, HISTORY_PAGE_SIZE, HeadState,
-        InProgressOperation, Oid, OperationKind, PathSelection, PushTarget, RemoteRecord, RepoPath,
-        RepositoryId, RepositoryInfo, RepositorySnapshot, SnapshotDigest, StatusSnapshot,
-        TrackingState, ValidatedBranchName, ValidatedRefName, WorktreeRecord, build_file_tree,
-        build_file_tree_with_directories,
+        ConflictKind, DiffBasis, DirtyState, DiscardRequest, Discarded, HISTORY_PAGE_SIZE,
+        HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PushTarget,
+        RemoteRecord, RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SavedDiscard,
+        SnapshotDigest, StatusSnapshot, TrackingState, ValidatedBranchName, ValidatedRefName,
+        WorktreeRecord, build_file_tree, build_file_tree_with_directories,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -45,7 +45,7 @@ use row_interaction::RowInteraction;
 mod attention;
 mod digest;
 pub use attention::{
-    Concern as UpdateConcern, State as AttentionState, Summary as AttentionSummary,
+    Concern as UpdateConcern, Failure, State as AttentionState, Summary as AttentionSummary,
 };
 pub use digest::{
     ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_digest_for,
@@ -67,7 +67,7 @@ mod project_list;
 mod rail;
 mod source_control;
 pub use source_control::{
-    MutationOperation, MutationReport, MutationReportOutcome, commit_report,
+    IndexClicks, MutationOperation, MutationReport, MutationReportOutcome, commit_report,
     join_mutation_failures, mutation_report, push_report,
 };
 mod state;
@@ -76,13 +76,13 @@ mod worktree_panel;
 use context_menus::{file_row_key, new_entry_commands};
 #[cfg(test)]
 use project_list::{
-    ATTENTION_COUNT_GAP, CardContextCommand, ChannelContextCommand, ChannelMenuCommand,
-    ContextCommand, FoldedContents, GlyphTone, NEW_SLOT_HINT, PROJECT_COMPARISONS,
-    ProjectIdentityDetails, QUICK_DELETE_LEAD, RowGrid, RowStatus, SidebarProjectsProps,
-    StatusTooltip, WorkspaceGlyph, WorktreeIndicator, attention_status, body, build_project_list,
-    card_view, channel_ink, channel_status, channel_view, checkouts_toggle_tooltip,
-    compact_project_identity, context_controls, empty, error, file_commands, focused_row_probe,
-    header, header_selection, in_progress_section, project_channel_command_label,
+    CardContextCommand, ChannelContextCommand, ChannelMenuCommand, ContextCommand, FailureWord,
+    GlyphTone, NEW_SLOT_HINT, PROJECT_COMPARISONS, ProjectIdentityDetails, QUICK_DELETE_LEAD,
+    RowGrid, RowStatus, STATUS_GAP, SidebarProjectsProps, StatusTooltip, WorkspaceGlyph,
+    WorktreeIndicator, attention_status, body, build_project_list, card_view, channel_ink,
+    channel_status, channel_view, checkouts_toggle_tooltip, compact_project_identity,
+    context_controls, empty, error, file_commands, focused_row_probe, folded_contents, header,
+    header_selection, in_progress_section, names_alike_at_the_start, project_channel_command_label,
     project_header_row, project_heading_action, project_identity, project_identity_row,
     project_menu_commands, project_scroll, project_view, quick_delete_width, rail_deletion_badges,
     row_open, search, search_toggle_lit, titled_label, undrawn_attention, utilities, view_inner,
@@ -174,9 +174,9 @@ const ROW_TEXT_LINE: f32 = 21.0;
 const ROW_GUTTER: f32 = space::XS;
 const _: () = assert!(ROW_ICON_WIDTH + ROW_GUTTER == design::list::TEXT_INDENT);
 /// The column a live indicator takes at a row's end while it has one. A
-/// spinner, a state's mark, and a one-figure unread or chat count all fit
-/// in it, so indicators line up down the list; a count of ten or more, or
-/// an unread count beside a more urgent mark, widens it towards the title.
+/// spinner, a state's mark, and a one-figure chat count all fit in it, so
+/// indicators line up down the list; a count of ten or more, or a failure's
+/// word and mark, widens it towards the title.
 /// A row with no indicator keeps no room for one: its title runs to the
 /// row's end, and an indicator that arrives ends the title's visible text
 /// earlier without moving anything else in the row.
@@ -848,25 +848,37 @@ pub enum StandIn<'a> {
 /// What the stopped chats a row speaks for left unfinished.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unfinished {
-    /// What the row says beside its title, such as "cut off".
-    pub words: Arc<str>,
+    /// What the row says beside its title of what is no failure. A failure
+    /// has a mark and a word of its own, from the row's
+    /// [`AttentionSummary`].
+    pub words: Option<Arc<str>>,
     /// What its tooltip and accessible name say.
     pub described: Arc<str>,
+    /// The failures `described` tells of, which a count beside it need not.
+    failures: AttentionSummary,
 }
 
 impl Unfinished {
-    /// `facts` as one row says them, the first of them in its few words.
-    /// `None` when there are none.
+    /// `facts` as one row says them, failures before the rest and the worst
+    /// first. `None` when there are none.
     pub fn of<'a>(
         facts: impl IntoIterator<Item = &'a crate::chat::unfinished::Fact>,
     ) -> Option<Self> {
         /// Chats described before the rest are only counted.
         const DESCRIBED: usize = 3;
-        let mut facts = facts.into_iter();
-        let first = facts.next()?;
+        let mut facts: Vec<_> = facts
+            .into_iter()
+            .map(|fact| (Failure::of(fact), fact))
+            .collect();
+        if facts.is_empty() {
+            return None;
+        }
+        facts.sort_by_key(|(failure, _)| std::cmp::Reverse(*failure));
+        let mut failures = AttentionSummary::default();
         let mut described = String::new();
         let mut more = 0_usize;
-        for (index, fact) in std::iter::once(first).chain(facts).enumerate() {
+        for (index, (failure, fact)) in facts.iter().enumerate() {
+            failures.add(AttentionSummary::default().failing(*failure));
             if index >= DESCRIBED {
                 more += 1;
                 continue;
@@ -886,17 +898,61 @@ impl Unfinished {
             described.push_str(&format!("; and {more} more"));
         }
         Some(Self {
-            words: first.words.as_str().into(),
+            words: facts
+                .iter()
+                .find(|(failure, _)| failure.is_none())
+                .map(|(_, fact)| fact.words.as_str().into()),
             described: described.into(),
+            failures,
         })
     }
 
-    /// The words a row with `attention` shows. An agent at work there, or
-    /// waiting on the user or a usage limit, is what the row shows instead.
+    /// The words a row with `attention` shows. Whatever asks for the user or
+    /// is going on there is what the row shows instead.
     fn shown(this: Option<&Self>, attention: AttentionSummary) -> Option<&str> {
-        this.filter(|_| attention.working == 0 && attention.waiting == 0 && attention.limited == 0)
-            .map(|left| &*left.words)
+        this.filter(|_| {
+            matches!(
+                attention.state(),
+                None | Some(AttentionState::Unread | AttentionState::Background)
+            )
+        })
+        .and_then(|left| left.words.as_deref())
     }
+
+    /// `attention` in words, without the failures [`Self::described`] says
+    /// more of beside it.
+    fn news(this: Option<&Self>, attention: AttentionSummary) -> String {
+        this.map_or(attention, |left| attention.without(left.failures))
+            .description()
+    }
+}
+
+/// What the resting agents a row speaks for left running, as its tooltip and
+/// accessible name say it: "Waiting for a background command: cargo build".
+/// `None` when there are none.
+pub fn background_line<'a>(
+    agents: impl IntoIterator<
+        Item = (
+            crate::agent::ActivityState,
+            &'a crate::agent::background::Background,
+        ),
+    >,
+    now: u64,
+) -> Option<String> {
+    /// Agents described before the rest are only counted.
+    const DESCRIBED: usize = 3;
+    let mut agents = agents.into_iter();
+    let mut line = agents
+        .by_ref()
+        .take(DESCRIBED)
+        .map(|(state, background)| background.sentence(state, now))
+        .collect::<Vec<_>>();
+    match agents.count() {
+        0 => {}
+        1 => line.push("and 1 more agent".into()),
+        more => line.push(format!("and {more} more agents")),
+    }
+    (!line.is_empty()).then(|| line.join("; "))
 }
 
 /// One project-level channel row.
@@ -923,6 +979,9 @@ pub struct SidebarChannel {
     pub scheduled: Option<String>,
     /// What the channel's stopped chats left unfinished.
     pub unfinished: Option<Unfinished>,
+    /// What the channel's resting agents left running; see
+    /// [`background_line`].
+    pub background: Option<String>,
     /// The Git branch of this channel's checkout, shown in the row's tooltip
     /// and accessible name when the channel's title does not already name it.
     pub branch: Option<String>,
@@ -993,6 +1052,14 @@ impl SidebarChannel {
         self
     }
 
+    /// What the channel's resting agents left running; see
+    /// [`background_line`].
+    pub fn with_background(mut self, background: Option<String>) -> Self {
+        self.background = background;
+        self.describe();
+        self
+    }
+
     /// The Git branch of this channel's checkout; see [`Self::branch`].
     pub fn with_branch(mut self, branch: Option<String>) -> Self {
         self.branch = branch;
@@ -1059,9 +1126,11 @@ impl SidebarChannel {
             plan: self.members.agents_in(ChannelMemberState::Plan),
             question: self.members.agents_in(ChannelMemberState::Question),
             limited: self.members.agents_in(ChannelMemberState::Limited),
+            background: self.members.agents_in(ChannelMemberState::Background),
             ..AttentionSummary::default()
         };
-        let attention = self.attention.without(described).description();
+        let attention =
+            Unfinished::news(self.unfinished.as_ref(), self.attention.without(described));
         let scheduled = self.scheduled.as_deref().map(scheduled_line);
         let branch = self
             .branch
@@ -1075,6 +1144,7 @@ impl SidebarChannel {
             branch.as_deref(),
             Some(attention.as_str()),
             self.unfinished.as_ref().map(|left| &*left.described),
+            self.background.as_deref(),
         ]
         .into_iter()
         .chain([scheduled.as_deref(), self.notification_preview.as_deref()])
@@ -1090,10 +1160,10 @@ impl SidebarChannel {
         self.accessible_name = name.into_boxed_str();
     }
 
-    /// What the Attention filter lists a channel for: an unread update, an
-    /// agent waiting for input, a failure or a usage limit.
+    /// What the Attention filter lists a channel for: an agent waiting for
+    /// input, a failure or a usage limit.
     fn needs_attention(&self) -> bool {
-        self.unread || self.attention.needs_attention()
+        self.attention.needs_attention()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1116,6 +1186,7 @@ impl SidebarChannel {
             notification_preview: None,
             scheduled: None,
             unfinished: None,
+            background: None,
             branch: None,
             members: ChannelMembers::default(),
             chats,
@@ -2742,6 +2813,8 @@ pub enum MutationKind {
     Stage,
     Unstage,
     Discard,
+    /// Undoing a discard.
+    RestoreDiscarded,
     Commit,
     Push,
     /// Abandoning a merge, rebase, cherry-pick or revert.
@@ -2758,6 +2831,7 @@ impl MutationKind {
             Self::Stage => "Staging…",
             Self::Unstage => "Unstaging…",
             Self::Discard => "Discarding…",
+            Self::RestoreDiscarded => "Restoring…",
             Self::Commit => "Committing…",
             Self::Push => "Pushing…",
             Self::Abort => "Aborting…",
@@ -2768,6 +2842,18 @@ impl MutationKind {
 }
 
 impl MutationKind {
+    /// Whether stage and unstage clicks can wait behind it: it leaves the
+    /// rows they were made on as they are.
+    pub fn queues_index_changes(self) -> bool {
+        matches!(self, Self::Stage | Self::Unstage | Self::Push)
+    }
+
+    /// Whether it replaces files in the worktree, which must not be edited
+    /// meanwhile and are read again afterwards.
+    pub fn rewrites_files(self) -> bool {
+        matches!(self, Self::Discard | Self::RestoreDiscarded)
+    }
+
     /// Whether it runs the repository's hooks or waits on a remote, so that
     /// it has no time limit and can be cancelled instead.
     pub fn runs_long(self) -> bool {
@@ -2974,8 +3060,11 @@ pub struct SidebarView {
     expanded_directories: BTreeSet<RepoPath>,
     #[serde(default)]
     collapsed_change_directories: Vec<(ChangeTreeScope, Vec<RepoPath>)>,
+    /// Whether the user opened the Attention list's Working section. Views
+    /// saved while it started open hold `in_progress_collapsed`, which says
+    /// `false` whether or not anyone chose it, so it is not read.
     #[serde(default)]
-    in_progress_collapsed: bool,
+    in_progress_open: bool,
     #[serde(default, deserialize_with = "known_or_default")]
     filter: SidebarFilter,
     #[serde(default, deserialize_with = "known_or_default")]
@@ -3067,6 +3156,21 @@ struct CommitDraft {
     /// draft adopted it, with the revision it was adopted at. A draft still
     /// at that revision is Git's text rather than the user's.
     adopted: Option<(String, u64)>,
+    /// What this draft amends, while Amend is ticked.
+    amended: Option<AmendedCommit>,
+}
+
+/// The commit an amending draft replaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AmendedCommit {
+    /// The last commit when the draft was begun for it. A message written for
+    /// this one must not end up on another.
+    head: String,
+    /// The revision the draft took this commit's own message at: a draft
+    /// still there holds Git's text rather than the user's.
+    revision: Option<u64>,
+    /// Its message couldn't be read, and is worth asking for again.
+    unread: bool,
 }
 
 /// The exact ordered roots the projection owns, borrowed on a cache hit.
@@ -3198,9 +3302,9 @@ struct NavigationListState {
     /// settings hold, and nothing offers to show checkouts.
     checkouts_withheld: bool,
     expanded_worktree_groups: BTreeSet<ProjectId>,
-    /// Whether the Attention list's "In progress" section is folded. It
-    /// starts open.
-    in_progress_collapsed: bool,
+    /// Whether the Attention list's Working section is unfolded. It starts
+    /// folded.
+    in_progress_open: bool,
     /// Whether the window shows its workspace of slots, so a row can be
     /// opened in a new one.
     workspace_slots: bool,
@@ -3233,6 +3337,9 @@ struct NavigationListState {
     /// What each row outside the channels says its stopped chats left
     /// unfinished. A row reads it with one lookup.
     row_unfinished: BTreeMap<ChatRow, Unfinished>,
+    /// What each row outside the channels says its resting chats left
+    /// running; see [`background_line`].
+    row_backgrounds: BTreeMap<ChatRow, Arc<str>>,
     /// Worktrees holding at least one open pane. Derived by the application
     /// after its updates, never while drawing, so each row's read is one
     /// lookup however many cards are open.
@@ -3283,12 +3390,12 @@ impl NavigationListState {
 
     /// Whether the list draws a row for `card`, a pane of `project`: every
     /// pane while the project's checkouts are hidden, and in the Attention
-    /// list one needing the user, kept there, or working under In progress.
+    /// list one needing the user, kept there, or at work under Working.
     fn draws_pane(&self, project: &SidebarProject, card: &SidebarCard) -> bool {
         self.lists_panes(project)
             || (self.filter == SidebarFilter::Attention
                 && (self.lists_card(card)
-                    || card.attention.only_working()
+                    || card.attention.only_in_progress()
                     || self.held_in_progress(SelectionRow::Card(card.id))))
     }
 
@@ -3392,7 +3499,7 @@ impl NavigationListState {
         self.list_hold.is_held()
     }
 
-    /// Whether the held list kept `row` in its In progress section.
+    /// Whether the held list kept `row` in its Working section.
     fn held_in_progress(&self, row: SelectionRow) -> bool {
         self.list_hold
             .get()
@@ -3427,6 +3534,10 @@ impl NavigationListState {
                 .row_unfinished
                 .get(&ChatRow::Worktree(project, worktree))
                 .cloned(),
+            background: self
+                .row_backgrounds
+                .get(&ChatRow::Worktree(project, worktree))
+                .cloned(),
         }
     }
 
@@ -3459,7 +3570,7 @@ impl NavigationListState {
     /// for what needs the user, and its indicator says which; the work
     /// spinner there would claim the row is listed for its work, which In
     /// progress is for. A row kept there after the user dealt with it has no
-    /// news to show, so its work still shows: it never moves to In progress.
+    /// news to show, so its work still shows: it never moves to Working.
     /// Rows elsewhere draw everything.
     fn shown_attention(&self, attention: AttentionSummary) -> AttentionSummary {
         if self.filter == SidebarFilter::Attention && attention.needs_attention() {
@@ -3492,7 +3603,7 @@ impl NavigationListState {
 
     /// Whether the Attention list's main section lists `row`, which `live`
     /// says it would now. While the pointer holds the list, a row it listed
-    /// stays, and one held in In progress keeps its slot there, whatever its
+    /// stays, and one held in Working keeps its slot there, whatever its
     /// agent has done since. A row whose agent `asks` the user for something
     /// joins at once: a new approval or question must not wait for the
     /// pointer. Other news, such as an unread reply, waits for the pointer to
@@ -3501,12 +3612,12 @@ impl NavigationListState {
     /// (#4770); the header's attention control counts it meanwhile.
     fn held_in_list(&self, row: SelectionRow, live: bool, asks: bool) -> bool {
         match self.list_hold.get() {
-            // A folded In progress section shows no slot to keep.
+            // A folded Working section shows no slot to keep.
             Some(hold) => {
                 hold.listed.contains(&row)
                     || (live
                         && asks
-                        && (self.in_progress_collapsed || !hold.in_progress.contains(&row)))
+                        && (!self.in_progress_open || !hold.in_progress.contains(&row)))
             }
             None => live,
         }
@@ -3535,6 +3646,11 @@ impl NavigationListState {
     /// What `row`'s stopped chats left unfinished, if anything.
     fn row_unfinished(&self, row: ChatRow) -> Option<&Unfinished> {
         self.row_unfinished.get(&row)
+    }
+
+    /// What `row`'s resting chats left running, if anything.
+    fn row_background(&self, row: ChatRow) -> Option<&str> {
+        self.row_backgrounds.get(&row).map(AsRef::as_ref)
     }
 
     /// Whether `row` can be opened in a new slot now: a channel or pane,
@@ -3650,18 +3766,39 @@ impl NavigationListState {
     }
 }
 
-/// Count of distinct current-host native chat conversations awaiting a
-/// decision, plus any whose connection dropped and need refreshing.
+/// What the strip above the list counts, each conversation once: those that
+/// ask the person something, those that did when their connection dropped and
+/// need refreshing, and those that failed and were not dealt with since.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DecisionSummary {
     pub pending: usize,
     pub needs_refresh: usize,
+    pub failed: usize,
 }
 
+impl DecisionSummary {
+    fn bar(self) -> HeldDecisionBar {
+        HeldDecisionBar {
+            decisions: self.pending > 0 || self.needs_refresh > 0,
+            failed: self.failed > 0,
+            has_caption: self.needs_refresh > 0,
+        }
+    }
+}
+
+/// What the strip above the list lays out; see
+/// [`SidebarState::decision_bar`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct HeldDecisionBar {
-    pub(super) shown: bool,
+    pub(super) decisions: bool,
+    pub(super) failed: bool,
     pub(super) has_caption: bool,
+}
+
+impl HeldDecisionBar {
+    pub(super) fn shown(self) -> bool {
+        self.decisions || self.failed
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -3675,20 +3812,23 @@ pub struct SidebarState {
     /// What each card's unread updates say about how its runs ended, where
     /// they say more than that there is news.
     update_concerns: BTreeMap<CardId, UpdateConcern>,
+    /// Chats whose last run went wrong, until they are tried again, carry
+    /// on or are marked as done. The background service keeps them, so they
+    /// outlast reading, this window and a restart.
+    failures: BTreeMap<CardId, Failure>,
     /// Cards whose agent asked for scheduled work the user has not decided.
     approval_requests: BTreeSet<CardId>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
-    /// Distinct current-host native chat conversations awaiting a decision.
     decisions: DecisionSummary,
-    /// Keeps the Attention decision bar's visibility and height frozen while
-    /// the pointer rests on the list so rows below never shift.
+    /// Keeps the strip's parts and height frozen while the pointer rests on
+    /// the list so rows below never shift.
     held_decision_bar: Option<HeldDecisionBar>,
     /// How many automations the system paused until the user acts on them,
     /// such as when their project closed or a precheck stopped them.
     /// Automations counts them, since no channel row can, and its list says
     /// which: each reads Paused.
     automation_attention: usize,
-    /// A press asked to fold In progress, and the fold waits on a probe of
+    /// A press asked to fold Working, and the fold waits on a probe of
     /// where keyboard focus is; see [`Self::toggle_in_progress`].
     in_progress_fold_pending: bool,
     /// The pane workspace focus names, as the application last reported it.
@@ -3730,9 +3870,13 @@ pub struct SidebarState {
     /// What each pane's provider will run by itself, as its outline; see
     /// [`Self::set_card_schedule`]. Never holds an empty schedule.
     card_schedules: BTreeMap<CardId, crate::chat::Schedule>,
-    /// Counts changes to [`Self::card_schedules`], so a caller can tell
-    /// whether any changed without comparing them.
-    schedules_revision: u64,
+    /// What each pane's agent left going when it last reported that it does
+    /// nothing itself; see [`Self::card_background`].
+    card_backgrounds: BTreeMap<CardId, crate::agent::background::Background>,
+    /// Counts changes to [`Self::card_schedules`] and
+    /// [`Self::card_backgrounds`], so a caller can tell whether any changed
+    /// without comparing them.
+    resting_revision: u64,
     /// The checkout row the workspace files each open pane outside every
     /// channel under: its recorded scope, or else the checkout holding its
     /// launch directory. Derived by the application after its updates, it
@@ -3757,6 +3901,9 @@ pub struct SidebarState {
     files_page: usize,
     publish: Option<PublishDraft>,
     discard: Option<DiscardConfirmation>,
+    /// Each worktree's discards that can be undone, latest last. Kept for the
+    /// window's life, so moving between worktrees does not lose the offer.
+    discard_undos: HashMap<ActiveWorktreeKey, Vec<SavedDiscard>>,
     git_confirmation: Option<GitConfirmation>,
     panel_selection: Option<PanelSelection>,
 }
@@ -3874,10 +4021,12 @@ pub enum SidebarAction {
     HideReadAttention,
     /// Jumps to the next distinct current-host conversation awaiting a decision.
     NextDecision,
+    /// Opens the next chat whose last run went wrong and was not dealt with.
+    NextFailed,
     /// The pointer came over the project list, or left it. See
     /// [`SidebarState::hover_list`].
     ListHover(bool),
-    /// Folds or unfolds the Attention list's "In progress" section.
+    /// Folds or unfolds the Attention list's "Working" section.
     ToggleInProgress,
     /// Shows or hides the search controls. Hiding them returns the keyboard
     /// to the search toggle.
@@ -4087,6 +4236,14 @@ pub enum SidebarAction {
         request: DiscardRequest,
     },
     CancelDiscard,
+    /// Puts back what the latest discard in this worktree took away.
+    UndoDiscard {
+        key: ActiveWorktreeKey,
+    },
+    /// Stops offering to undo the latest discard in this worktree.
+    DismissDiscardUndo {
+        key: ActiveWorktreeKey,
+    },
     /// Raises the confirmation for staging conflicted paths whose files still
     /// hold conflict markers. The application raises it when Git's stage was
     /// refused for exactly that reason.
@@ -4142,6 +4299,14 @@ pub enum SidebarAction {
     CommitEditorAction {
         key: ActiveWorktreeKey,
         action: cosmic::iced::widget::text_editor::Action,
+    },
+    /// The message of `head`, the last commit, read for a draft that amends
+    /// it.
+    AmendedMessageRead {
+        key: ActiveWorktreeKey,
+        head: String,
+        /// `None` when it couldn't be read.
+        message: Option<String>,
     },
     AmendChanged {
         key: ActiveWorktreeKey,
@@ -4203,6 +4368,13 @@ pub enum SidebarAction {
 }
 
 impl SidebarAction {
+    /// Whether this reports something rather than asks for it, so that it is
+    /// taken whatever dialog or menu is open: the pointer's coming and going,
+    /// which must not leave a hold behind, and a message read for a draft.
+    pub fn is_report(&self) -> bool {
+        matches!(self, Self::ListHover(_) | Self::AmendedMessageRead { .. })
+    }
+
     /// Whether this action answers one of the sidebar's own confirmation
     /// dialogs (discard or destructive Git confirmation).
     ///

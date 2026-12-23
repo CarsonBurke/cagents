@@ -87,7 +87,7 @@ impl Exchanges {
                 started_at: Some(now),
                 ..Latest::default()
             },
-            ActivityState::Idle if under_way => Latest {
+            state if under_way && state.at_rest() && !state.is_unfinished() => Latest {
                 started_at: before.and_then(|latest| latest.started_at),
                 finished_at: Some(now),
                 ..Latest::default()
@@ -266,5 +266,10 @@ mod tests {
         assert_eq!(times(&exchanges), Some((Some(10), Some(40))));
         exchanges.terminal(id(1), ActivityState::Working, 60);
         assert_eq!(times(&exchanges), Some((Some(60), None)));
+        // It waits for a command it started, then finishes and leaves one on.
+        exchanges.terminal(id(1), ActivityState::Background, 70);
+        assert_eq!(times(&exchanges), Some((Some(60), None)));
+        exchanges.terminal(id(1), ActivityState::LeftRunning, 80);
+        assert_eq!(times(&exchanges), Some((Some(60), Some(80))));
     }
 }

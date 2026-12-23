@@ -1079,6 +1079,11 @@ pub struct AppSettings {
     pub editor_wrap_prose: bool,
     #[serde(default = "default_diff_hide_unchanged")]
     pub diff_hide_unchanged: bool,
+    /// Whether the sections of a pull request's description start open. Off,
+    /// so a long description is read by its headings; the page's own control
+    /// opens or folds them all and leaves that choice here.
+    #[serde(default)]
+    pub expand_description_sections: bool,
     #[serde(default)]
     pub editor_syntax_theme: EditorSyntaxTheme,
     #[serde(default = "default_confirm_terminal_close")]
@@ -1402,6 +1407,7 @@ impl Default for AppSettings {
             editor_wrap_lines: false,
             editor_wrap_prose: default_editor_wrap_prose(),
             diff_hide_unchanged: default_diff_hide_unchanged(),
+            expand_description_sections: false,
             editor_syntax_theme: EditorSyntaxTheme::default(),
             confirm_terminal_close: default_confirm_terminal_close(),
             chat_enter_sends: default_chat_enter_sends(),
@@ -2023,7 +2029,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 54] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 55] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -2078,6 +2084,7 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 54] = [
     "open_candidates",
     "new_editor",
     "toggle_tab_focus",
+    "next_decision",
 ];
 
 /// Introduced actions that every build writing a table at the paired

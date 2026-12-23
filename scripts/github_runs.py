@@ -1,0 +1,280 @@
+"""What GitHub's own workflow runs on main last said, for scripts/main-build-sentinel.
+
+GitHub tests main after changes land, and tells nobody when that fails. `read`
+asks for the newest finished runs, at most once an INTERVAL, and keeps in
+`github-runs.json` below the sentinel's state what each of WORKFLOWS last said:
+
+  number, attempt  the newest run that passed or failed
+  passed           the newest commit it is known to have passed at
+  opening, detail  what to say of the last failed run; `detail` is null once it passed
+  recovery         what to say of the run that passed
+
+A cancelled run, or one GitHub replaced with a newer one, says nothing. Every
+push to main runs each workflow whole, so one pass clears all that failed.
+
+One request lists every workflow's runs, conditionally, so that an unchanged
+answer costs no quota. Only a failed run is asked for its jobs and their logs.
+"""
+import json
+import re
+import subprocess
+import sys
+import time
+
+WORKFLOWS = {
+    ".github/workflows/rust.yml": "Rust",
+    ".github/workflows/script-contracts.yml": "Script contracts",
+    ".github/workflows/script-contracts-more.yml": "Script contracts, more",
+    ".github/workflows/mobile.yml": "Mobile app",
+}
+TITLES = {path: f"Main GitHub sentinel: {name} failed" for path, name in WORKFLOWS.items()}
+FAILED = ("failure", "timed_out", "startup_failure")
+# The least time between two readings, also after one that failed.
+INTERVAL = 5 * 60
+# How long to wait where GitHub limits requests without saying until when.
+LIMITED = 10 * 60
+# The longest wait a saved time is believed for, as a clock can be set back.
+LONGEST_WAIT = 2 * 60 * 60
+TIMEOUT = 60
+COMMITS_SHOWN = 30
+JOBS_SHOWN = 6
+LINES_SHOWN = 25
+LINE_CHARACTERS = 240
+
+
+class Refused(Exception):
+    """GitHub did not answer; ask again no sooner than `retry_at`."""
+
+    def __init__(self, message, retry_at=0):
+        super().__init__(message)
+        self.retry_at = retry_at
+
+
+def ask(path, *options):
+    """GitHub's answer to a read of PATH: its status, headers and body."""
+    try:
+        # A log has terminal escape sequences, which gh otherwise refuses.
+        result = subprocess.run(["gh", "api", "--include", "--allow-escape-sequences", *options, path],
+                                capture_output=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired as error:
+        raise Refused(f"{path} was not answered in {TIMEOUT} seconds") from error
+    head, _, body = result.stdout.decode(errors="replace").replace("\r\n", "\n").partition("\n\n")
+    first, *lines = head.split("\n")
+    headers = {name.lower(): value.strip() for name, _, value in (line.partition(":") for line in lines)}
+    status = re.match(r"HTTP/\S+ (\d+)", first)
+    if not status:
+        raise Refused(result.stderr.decode(errors="replace").strip() or f"gh api exited {result.returncode}")
+    status = int(status[1])
+    if status in (403, 429):
+        raise Refused(f"{path}: HTTP {status}", limited_until(headers, body))
+    return status, headers, body
+
+
+def limited_until(headers, body):
+    """When a refused request may be repeated, as GitHub's answer says."""
+    now = time.time()
+    if (after := headers.get("retry-after", "")).isdecimal():
+        return now + int(after)
+    if headers.get("x-ratelimit-remaining") == "0" and headers.get("x-ratelimit-reset", "").isdecimal():
+        return int(headers["x-ratelimit-reset"])
+    return now + LIMITED if "rate limit" in body.lower() else 0
+
+
+def fetch(path):
+    status, _, body = ask(path)
+    if status != 200:
+        raise Refused(f"{path}: HTTP {status}")
+    return json.loads(body)
+
+
+def said(line):
+    """A log's LINE without the time GitHub puts before it, or its colours."""
+    line = re.sub(r"^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ?", "", line)
+    return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line)
+
+
+def verdict_lines(lines):
+    """What failed by the verdict scripts/rust-ci prints, or None without one."""
+    for line in reversed(lines):
+        if not line.startswith('{"sha": '):
+            continue
+        try:
+            verdict = json.loads(line)
+            if verdict["result"] == "none":
+                return [f"not judged: it stopped in {verdict['step']}, for a reason outside the code"]
+            found = [f"{entry['path']}:{entry['line']}: {entry['level']}: {entry['message']}"
+                     for entry in verdict["diagnostics"] if entry["level"] == "error" or verdict["step"] == "lint"]
+            found += [f"test {entry['test']}" + (f" in {entry['target']}" if entry["target"] else "")
+                      for entry in verdict["failed_tests"]]
+            named = {entry["target"] for entry in verdict["failed_tests"]}
+            found += [f"harness {target}" for target in verdict["failed_targets"] if target not in named]
+            return found or [f"failed in {verdict['step']}"]
+        except (ValueError, KeyError, TypeError):
+            return None
+    return None
+
+
+FAILED_SUITE = re.compile(r"(.+): FAIL \(exit \d+\)$")
+FAILED_TEST = re.compile(r"(FAIL|ERROR): \S")
+# As the compilers, Gradle and the source checks say it.
+ERROR = re.compile(r"(e: |error(\[\w+\])?: |> Task .* FAILED$|.* > .* FAILED$|Execution failed for )")
+STEP, STEP_FAILED = "##[group]Run ", "##[error]"
+
+
+def step_lines(lines):
+    """What failed in a step that printed LINES."""
+    found, tests = [], []
+    for index, line in enumerate(lines):
+        if line.startswith("##[group]"):
+            tests = []
+        elif FAILED_TEST.match(line):
+            tests.append(line)
+        elif suite := FAILED_SUITE.match(line):
+            found += [line, *(f"  {test}" for test in tests)]
+            tests = []
+            # A suite whose tests passed says on the next line why it failed.
+            if index + 1 < len(lines) and lines[index + 1].startswith(f"{suite[1]} reads "):
+                found.append(f"  {lines[index + 1]}")
+    return (found or tests or [line for line in lines if ERROR.match(line)]
+            or [line for line in lines if line.strip()][-LINES_SHOWN:])
+
+
+def failure_lines(log):
+    """The failed tests or errors in a job's LOG."""
+    lines = [said(line) for line in log.splitlines()]
+    found = verdict_lines(lines)
+    if found is None:
+        found, start = [], 0
+        for index, line in enumerate(lines):
+            if line.startswith(STEP):
+                start = index + 1
+            elif line.startswith(STEP_FAILED):
+                message = line.removeprefix(STEP_FAILED)
+                found += [*step_lines(lines[start:index]),
+                          *([] if message.startswith("Process completed with exit code") else [message])]
+                start = index + 1
+    if len(found) > LINES_SHOWN:
+        found = [*found[:LINES_SHOWN], f"and {len(found) - LINES_SHOWN} more lines"]
+    return [line[:LINE_CHARACTERS] for line in found]
+
+
+def failed_jobs(repository, run):
+    """What failed in RUN: each job, the step it failed in, and what that said."""
+    jobs = [job for job in fetch(f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
+            if job["conclusion"] in FAILED]
+    if not jobs:
+        return ["No job failed: GitHub could not start the run."]
+    said_of = []
+    for job in jobs[:JOBS_SHOWN]:
+        steps = [step["name"] for step in job.get("steps") or [] if step["conclusion"] in FAILED]
+        said_of.append(f"{job['name']}: {'timed out' if job['conclusion'] == 'timed_out' else 'failed'}"
+                       + (f" in {', '.join(steps)}" if steps else ""))
+        try:
+            status, _, log = ask(f"repos/{repository}/actions/jobs/{job['id']}/logs")
+            lines = failure_lines(log) if status == 200 else [f"its log could not be read: HTTP {status}"]
+        except Refused as error:
+            if error.retry_at:
+                raise
+            lines = [f"its log could not be read: {error}"]
+        said_of += [f"  {line}" for line in lines]
+    if len(jobs) > JOBS_SHOWN:
+        said_of.append("Also failed: " + ", ".join(job["name"] for job in jobs[JOBS_SHOWN:]))
+    return said_of
+
+
+def commits_since(checkout, passed, failed):
+    """The commits of main after PASSED up to FAILED, newest first."""
+    if not passed:
+        return ["No earlier run is known to have passed."]
+    listed = subprocess.run(["git", "-C", str(checkout), "log", "--first-parent", "--format=%h %s",
+                             f"{passed}..{failed}", "--"], capture_output=True, text=True, errors="replace")
+    if listed.returncode:
+        return [f"The commits since {passed[:12]}, which passed, could not be listed."]
+    commits = listed.stdout.splitlines()
+    more = [f"and {len(commits) - COMMITS_SHOWN} more"] if len(commits) > COMMITS_SHOWN else []
+    return [f"Commits since {passed[:12]}, which passed:",
+            *(f"  {commit[:LINE_CHARACTERS]}" for commit in commits[:COMMITS_SHOWN]), *more]
+
+
+def judge(checkout, repository, name, run, passed):
+    """What to keep of RUN, the newest that passed or failed, where PASSED is
+    the last commit known to have passed."""
+    sha, url = run["head_sha"], run["html_url"]
+    entry = {"number": run["run_number"], "attempt": run["run_attempt"], "passed": passed}
+    link = f"[{name} run {run['run_number']}]({url})"
+    if run["conclusion"] == "success":
+        return entry | {"passed": sha, "detail": None,
+                        "recovery": f"GitHub's {link} passed at `{sha}`."}
+    compare = f" [Changes since it last passed](https://github.com/{repository}/compare/{passed}...{sha})." if passed else ""
+    detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}", "", *failed_jobs(repository, run), "",
+              *commits_since(checkout, passed, sha)]
+    return entry | {"opening": f"GitHub's {link} of main failed at `{sha}`.{compare} This closes once a later run passes.",
+                    "detail": "\n".join(detail)}
+
+
+def update(checkout, repository, runs, known, keep):
+    """Brings KNOWN up to date with RUNS, calling KEEP after each change."""
+    for path, name in WORKFLOWS.items():
+        # A branch can hold any version of a workflow; only main's own counts.
+        judged = [run for run in runs if run["path"] == path and run["event"] == "push" and run["head_branch"] == "main"
+                  and (run.get("head_repository") or {}).get("full_name") == repository
+                  and run["status"] == "completed" and run["conclusion"] in ("success", *FAILED)]
+        if not judged:
+            continue
+        newest = max(judged, key=lambda run: run["run_number"])
+        before = known.get(path) or {}
+        # A run that goes again leaves the list until it ends, which makes an
+        # older one its newest.
+        if (newest["run_number"], newest["run_attempt"]) <= (before.get("number", 0), before.get("attempt", 0)):
+            continue
+        passes = [run for run in judged if run["conclusion"] == "success"
+                  and before.get("number", 0) < run["run_number"] < newest["run_number"]]
+        passed = max(passes, key=lambda run: run["run_number"])["head_sha"] if passes else before.get("passed")
+        # A pass keeps the failure's opening, for a report that has yet to be made.
+        known[path] = {"opening": before.get("opening", "")} | judge(checkout, repository, name, newest, passed)
+        keep()
+
+
+def load(path):
+    try:
+        state = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def read(checkout, directory, repository, not_before=0):
+    """What each of REPOSITORY's WORKFLOWS last said, by its path, asking GitHub
+    again when that is due and NOT_BEFORE has passed. CHECKOUT has main's commits."""
+    path = directory / "github-runs.json"
+    state = load(path)
+    if state.get("repository") != repository:
+        state = {"repository": repository}
+    known, now = state.setdefault("workflows", {}), time.time()
+
+    def keep():
+        temporary = path.with_suffix(".new")
+        temporary.write_text(json.dumps(state, indent=2) + "\n")
+        temporary.replace(path)
+
+    if now < not_before or now < state.get("again", 0) <= now + LONGEST_WAIT:
+        return known
+    # Saved first, so that it also bounds restarts.
+    state["again"] = now + INTERVAL
+    keep()
+    try:
+        etag = state.get("etag")
+        status, headers, body = ask(f"repos/{repository}/actions/runs?branch=main&event=push&status=completed&per_page=100",
+                                    *(["-H", f"If-None-Match: {etag}"] if etag else []))
+        if status == 200:
+            update(checkout, repository, json.loads(body)["workflow_runs"], known, keep)
+            # Only now, so that what a failure here left unread is listed again.
+            state["etag"] = headers.get("etag")
+            keep()
+        elif status != 304:
+            raise Refused(f"the list of runs: HTTP {status}")
+    except Refused as error:
+        state["again"] = max(state["again"], error.retry_at)
+        keep()
+        print(f"main-build-sentinel: GitHub's runs on main could not be read: {error}", file=sys.stderr, flush=True)
+    return known

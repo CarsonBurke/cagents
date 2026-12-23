@@ -1208,7 +1208,7 @@ fn palette_filter_order_is_unchanged() {
                     expected
                         .into_iter()
                         .map(|(label, hint, message)| {
-                            (label, app.palette_detail(&hint).to_owned(), message)
+                            (label, app.palette_detail(&hint).into_owned(), message)
                         })
                         .collect()
                 ),
@@ -1899,7 +1899,7 @@ fn native_palette_press_survives_status_refresh_of_the_same_target() {
         .results()
         .find(|entry| entry.identity == Some(EntryIdentity::Pane(target)))
         .map(|entry| app.palette_detail(&entry.detail));
-    assert_eq!(shown, Some("• Unread"));
+    assert_eq!(shown.as_deref(), Some("• Unread"));
     let (_, messages) = palette_pointer_step(
         &app,
         &mut tree,
