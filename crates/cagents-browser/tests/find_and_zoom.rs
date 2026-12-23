@@ -2,44 +2,18 @@
 //!
 //! It needs the CEF runtime the build linked, and no display.
 
+#[allow(dead_code, reason = "each test uses part of the shared support")]
 mod support;
 
-use std::{
-    io::{BufRead, BufReader, Write},
-    net::TcpListener,
-    time::Duration,
-};
+use std::time::Duration;
 
 use cagents_browser::protocol::{Event, PaneId, Request};
 use support::{Host, PANE};
 
 const PAGE: &str = "<title>page</title><p>Owl one<p>owl two<p>owl three";
 
-/// Every address answers with [`PAGE`].
-fn serve() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}/", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                while reader.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
-                    line.clear();
-                }
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
-                    PAGE.len()
-                );
-            });
-        }
-    });
-    base
-}
-
 fn open(name: &str) -> (Host, String) {
-    let base = serve();
+    let base = support::serve(|_| PAGE.into());
     let host = Host::start(name);
     host.open(base.clone(), None);
     host.until(|event| matches!(event, Event::Loading { loading: false, .. }).then_some(()));

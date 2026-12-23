@@ -269,6 +269,17 @@ Chromium's subprocesses.
   no button press began.
 - Chromium opens a page's file dialog itself, through the desktop's file
   chooser portal.
+- A page's `alert`, `confirm`, `prompt` and `beforeunload` dialogs wait for
+  the person under the pane's toolbar, named by the origin that asks and, for
+  an embedded page, the one around it. Only then does the page go on, and it
+  takes no presses or typing meanwhile. The page chooses when a dialog
+  appears, so accepting takes no press or key for the first half second, nor
+  for half a second after the person last typed what they were typing then.
+  One dialog shows at a time, and another frame's waits for it, except that
+  the question before leaving goes first. A dialog goes when its page does,
+  when the pane is told to go elsewhere, after which the page asks nothing
+  more, and with a pane that hibernates. An agent answers the dialogs of a
+  pane it drives over DevTools; while it isn't connected they are dismissed.
 - Chromium downloads a file in the person's pane itself, so the page's
   cookies, redirects and form posts apply. The host tells the UI the file's
   suggested name and size, then waits. The UI makes a private directory in
