@@ -799,7 +799,7 @@ impl Item {
         matches!(self, Self::Image { .. })
     }
 
-    /// The text drawn beneath an image, which a reader can select and find:
+    /// The text drawn above an image, which a reader can select and find:
     /// its title, the link it stands for, or, `together` with other images,
     /// its alternative text. Text above one that is [`Place::Beneath`] it
     /// already says what it is.
