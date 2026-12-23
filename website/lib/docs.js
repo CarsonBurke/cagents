@@ -613,7 +613,7 @@ const partText = (tokens) => tokens.flatMap((token) => {
 
 // Finds where a guide says what's under the heading `id`: that heading, or when
 // it has no text of its own, the next one with the same words that does.
-// Undefined when the guide doesn't have the heading.
+// Undefined when there is none.
 function headingFinder({ title, intro, sections }) {
   const tokens = [...intro, ...sections.flatMap((section) => section.tokens)];
   const starts = tokens.flatMap((token, index) => (token.type === "heading_open" ? [index] : []));
@@ -624,7 +624,7 @@ function headingFinder({ title, intro, sections }) {
   ];
   return (id) => {
     const from = headings.findIndex((heading) => heading.id === id);
-    return from < 0 ? undefined : headings.slice(from).find(({ text, says: said }) => said && text === headings[from].text)?.id ?? id;
+    return from < 0 ? undefined : headings.slice(from).find(({ text, says: said }) => said && text === headings[from].text)?.id;
   };
 }
 
@@ -649,12 +649,16 @@ function markNewer(page, tokens, opening, released) {
   const guide = released.guides[page.file];
   if (!guide) return "page";
   const headingThen = headingFinder(guide);
+  const releasedIds = guideIds(guide);
   const newer = pageParts(tokens).filter((part) => partBlocks(part.tokens).some((text) => !known.has(text)));
   for (const { at, id, tokens: part } of newer.reverse()) {
     // The same heading (for the page's opening, the one it's under in the
-    // guide), or the one that had some of this text then.
-    const same = headingThen(id || opening);
-    const then = same ? { file: page.file, id: same } : known.get(partBlocks(part).find((text) => known.has(text)));
+    // guide), or the one that had some of this text then, or the same heading
+    // with nothing under it.
+    const heading = id || opening;
+    const same = headingThen(heading);
+    const then = same ? { file: page.file, id: same }
+      : known.get(partBlocks(part).find((text) => known.has(text))) ?? (releasedIds.has(heading) ? { file: page.file, id: heading } : null);
     tokens.splice(at, 0, note(then
       ? `Updated since ${version}. If your copy looks different, <a href="${escapeHtml(`${REPOSITORY}/blob/${released.tag}/docs/${then.file}${then.id ? `#${then.id}` : ""}`)}">read this part as of ${version}</a>.`
       : `Written since ${version}. If your copy doesn't have this, it comes with the next release.`));
