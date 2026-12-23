@@ -1857,6 +1857,7 @@ fn assert_matching_fences(actual: &CachedItem, expected: &CachedItem) {
     });
 }
 use super::*;
+use crate::update::held_prompt_history::Delivery;
 
 #[test]
 fn new_chat_pins_selected_home_credential_policy_and_system_resolves_the_default() {
@@ -38451,7 +38452,7 @@ fn prompts_saved_by_an_update_go_once_their_conversation_reopens() {
             ..Default::default()
         }],
     );
-    drop(app.dispatch_queued(target));
+    look_for_held(&mut app, target);
     assert!(!app.chat_ui.held_for_update.contains_key(&card));
     let pending = chat_runtime(&app, card)
         .commands
@@ -38614,7 +38615,7 @@ fn held_prompts_use_saved_history_while_reading_an_earlier_page() {
     app.chat_ui.held_for_update.insert(card, held);
     let dispatch = app.dispatch_queued(target);
     assert!(chat_runtime(&app, card).commands.in_flight().is_none());
-    drop(app.update(held_history_answer(dispatch, true)));
+    drop(app.update(held_history_answer(dispatch, Delivery::Sent)));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.followups.is_empty());
     assert!(runtime.commands.in_flight().is_none());
@@ -38625,7 +38626,29 @@ fn held_prompts_use_saved_history_while_reading_an_earlier_page() {
     );
 }
 
-fn held_history_answer(dispatch: Task<Message>, expected: bool) -> Message {
+fn held_history_answer(dispatch: Task<Message>, expected: Delivery) -> Message {
+    match held_history_check(dispatch) {
+        Some(message @ Message::ChatUi(Action::RestoredPromptHistory(_, _, delivery)))
+            if delivery == expected =>
+        {
+            message
+        }
+        _ => panic!("expected saved history answer {expected:?}"),
+    }
+}
+
+/// Dispatches what `target` holds, with the answer of its saved history
+/// where that is asked.
+fn look_for_held(app: &mut Cagents, target: Target) {
+    let dispatch = app.dispatch_queued(target);
+    if chat_runtime(app, target.card).restored_wait.is_some()
+        && let Some(answer) = held_history_check(dispatch)
+    {
+        drop(app.update(answer));
+    }
+}
+
+fn held_history_check(dispatch: Task<Message>) -> Option<Message> {
     use iced::futures::StreamExt;
 
     tokio::runtime::Builder::new_current_thread()
@@ -38633,12 +38656,12 @@ fn held_history_answer(dispatch: Task<Message>, expected: bool) -> Message {
         .build()
         .unwrap()
         .block_on(async {
-            let mut stream = iced::runtime::task::into_stream(dispatch).expect("history check");
+            let mut stream = iced::runtime::task::into_stream(dispatch)?;
             match tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
-                Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::ChatUi(Action::RestoredPromptHistory(_, _, delivered)),
-                )))) if delivered == expected => message,
-                _ => panic!("expected saved history answer {expected}"),
+                Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(message)))) => {
+                    Some(message)
+                }
+                _ => None,
             }
         })
 }
@@ -38670,7 +38693,7 @@ fn held_prompts_with_inconclusive_saved_history_wait_for_provider_publication() 
         });
         app.chat_ui.held_for_update.insert(card, held.clone());
         let dispatch = app.dispatch_queued(target);
-        drop(app.update(held_history_answer(dispatch, false)));
+        drop(app.update(held_history_answer(dispatch, Delivery::Unknown)));
 
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.in_flight().is_none());
@@ -38700,8 +38723,13 @@ fn held_prompts_with_inconclusive_saved_history_wait_for_provider_publication() 
         } else {
             *since -= update_held::RESTORED_PATIENCE;
             drop(app.handle_chat_ui(Action::DispatchQueued(target)));
-            let pending = chat_runtime(&app, card).commands.in_flight().unwrap();
-            assert_eq!(pending.sent.as_deref(), Some(FOLLOWUP));
+            let runtime = chat_runtime(&app, card);
+            assert!(
+                runtime.commands.in_flight().is_none(),
+                "it may have been sent, so it isn't sent again"
+            );
+            assert!(runtime.followups.is_empty());
+            assert_eq!(runtime.composer.text().trim_end(), FOLLOWUP);
         }
     }
 }
@@ -38769,8 +38797,9 @@ fn held_prompts_the_provider_queued_are_not_sent_again() {
     assert!(runtime.followups.is_empty());
 }
 
-/// Held prompts wait for the conversation's latest messages to tell
-/// whether they were sent, though not past their patience.
+/// Held prompts wait for the conversation's latest messages to tell whether
+/// they were sent. Past their patience they go back to the composer, ahead of
+/// what is written there: nothing shows they weren't sent.
 #[test]
 fn held_prompts_wait_for_the_conversation_to_show_whether_it_has_them() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -38806,13 +38835,16 @@ fn held_prompts_wait_for_the_conversation_to_show_whether_it_has_them() {
     assert!(runtime.followups.is_empty(), "sent before, so let go");
     assert!(runtime.restored_wait.is_none());
 
-    // One whose history never loads goes once its patience runs out.
+    // One whose history never loads is given back once patience runs out.
     show_said(&mut app, card, &[("u-1", "Start")], |snapshot| {
         snapshot.history_loading = true;
     });
+    write(&mut app, card, "written since");
     app.chat_ui.held_for_update.insert(card, held);
     drop(app.dispatch_queued(target));
     assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+    let held_id = chat_runtime(&app, card).followups[0].id;
+    assert!(chat_runtime(&app, card).checking_restored(held_id));
     let Some(update_held::RestoredWait::Publication { since, .. }) =
         app.chat_runtime_mut(target).unwrap().restored_wait.as_mut()
     else {
@@ -38820,11 +38852,116 @@ fn held_prompts_wait_for_the_conversation_to_show_whether_it_has_them() {
     };
     *since -= update_held::RESTORED_PATIENCE;
     drop(app.handle_chat_ui(Action::DispatchQueued(target)));
-    let pending = chat_runtime(&app, card)
-        .commands
-        .in_flight()
-        .expect("sent as before once it cannot tell");
-    assert_eq!(pending.sent.as_deref(), Some("first"));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.in_flight().is_none());
+    assert!(runtime.followups.is_empty());
+    assert_eq!(runtime.composer.text().trim_end(), "first\nwritten since");
+    assert_eq!(
+        runtime.restored_waiting,
+        Some(RestoredWaiting {
+            count: 1,
+            whole: true,
+            delivery: RecoveredDelivery::HeldForUpdate,
+        })
+    );
+    let saved = app.persistent_workspace();
+    assert!(!saved.chat_update_held.contains_key(&card));
+    assert_eq!(
+        saved.chat_drafts.get(&card).map(|draft| draft.trim_end()),
+        Some("first\nwritten since"),
+        "kept as a draft, which never sends itself"
+    );
+}
+
+/// Held prompts whose place in the conversation is out of view, went with
+/// files the conversation can't name, or were partly sent are the reader's to
+/// send again. One held in a conversation that has moved on without it goes.
+#[test]
+fn held_prompts_go_only_where_the_conversation_shows_they_were_not_sent() {
+    type Said = &'static [(&'static str, &'static str)];
+    let cases: [(&str, &[&str], bool, Said, bool, bool); 6] = [
+        (
+            "moved on without it",
+            &["first"],
+            false,
+            &[("u-1", "Start"), ("u-2", "Unrelated")],
+            false,
+            true,
+        ),
+        (
+            "its place is out of view",
+            &["first"],
+            false,
+            &[("u-9", "Later")],
+            true,
+            false,
+        ),
+        (
+            "part of it was sent",
+            &["first", "second"],
+            false,
+            &[("u-1", "Start"), ("u-2", "first")],
+            false,
+            false,
+        ),
+        (
+            "a message since may carry its files",
+            &["first"],
+            true,
+            &[("u-1", "Start"), ("u-2", "Unrelated")],
+            false,
+            false,
+        ),
+        (
+            "nothing was sent since, files or not",
+            &["first"],
+            true,
+            &[("u-1", "Start")],
+            false,
+            true,
+        ),
+        (
+            "a command may be recorded in other words",
+            &["/review the branch"],
+            false,
+            &[("u-1", "Start"), ("u-2", "Reviewing the branch")],
+            false,
+            false,
+        ),
+    ];
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("figures.csv");
+    std::fs::write(&file, b"quarter,revenue\n").unwrap();
+    for (case, texts, files, said, has_earlier, goes) in cases {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("reopened"));
+        let target = chat_runtime(&app, card).target;
+        let mut held = held_after(&app, card, "u-1", texts);
+        if files {
+            held[0].attachments = vec![Attachment::file(&file)];
+        }
+        show_said(&mut app, card, said, |snapshot| {
+            snapshot.has_earlier = has_earlier;
+        });
+        app.chat_ui.held_for_update.insert(card, held);
+        look_for_held(&mut app, target);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.commands.in_flight().is_some(), goes, "{case}");
+        assert_eq!(
+            runtime.composer.text().trim_end(),
+            if goes {
+                String::new()
+            } else {
+                texts.join("\n")
+            },
+            "{case}"
+        );
+        assert_eq!(
+            runtime.attachments.len(),
+            usize::from(files && !goes),
+            "{case}"
+        );
+    }
 }
 
 /// Prompts written in a window before it restores those an update held
@@ -38875,7 +39012,7 @@ fn held_prompts_go_ahead_of_those_written_before_they_were_restored() {
     );
 
     show_said(&mut app, card, &[("u-1", "Start")], |_| {});
-    drop(app.dispatch_queued(target));
+    look_for_held(&mut app, target);
     let pending = chat_runtime(&app, card)
         .commands
         .in_flight()
@@ -38969,9 +39106,9 @@ fn an_updates_resume_message_goes_ahead_of_prompts_held_after_it() {
     }
 }
 
-/// A prompt this window has yet to look for keeps where it was held; one
-/// that is this window's to send is saved with where the conversation
-/// stands now, past a message reading the same that came since.
+/// A prompt this window has yet to look for keeps where it was held, known
+/// or not. One it finds unsent is saved with where the conversation stands
+/// now, past any message that came since.
 #[test]
 fn held_prompts_are_saved_with_the_latest_place_only_this_window_can_vouch_for() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -38986,23 +39123,34 @@ fn held_prompts_are_saved_with_the_latest_place_only_this_window_can_vouch_for()
     show_said(
         &mut app,
         card,
-        &[("u-1", "Start"), ("u-2", "saved before anchors")],
+        &[("u-1", "Start"), ("u-2", "Unrelated")],
         |snapshot| snapshot.busy = true,
     );
     app.chat_ui.held_for_update.insert(card, held);
     drop(app.dispatch_queued(target));
-    let saved = app.persistent_workspace().chat_update_held[&card].clone();
-    let last = |index: usize| {
-        saved[index]
-            .anchor
-            .as_ref()
-            .and_then(|anchor| anchor.last_user.as_deref())
+    let places = |app: &Cagents| {
+        app.persistent_workspace().chat_update_held[&card]
+            .iter()
+            .map(|held| held.anchor.as_ref()?.last_user.clone())
+            .collect::<Vec<_>>()
     };
-    assert_eq!(last(0), Some("u-1"), "an earlier window may have sent it");
     assert_eq!(
-        last(1),
-        Some("u-2"),
-        "not sent from here, so not before now"
+        places(&app),
+        [Some("u-1".to_owned()), None],
+        "an earlier window may have sent them"
+    );
+    show_said(
+        &mut app,
+        card,
+        &[("u-1", "Start"), ("u-2", "Unrelated")],
+        |_| {},
+    );
+    look_for_held(&mut app, target);
+    assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+    assert_eq!(
+        places(&app),
+        [Some("u-2".to_owned()), Some("u-2".to_owned())],
+        "not sent before now"
     );
 }
 

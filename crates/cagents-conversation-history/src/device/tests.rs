@@ -1,6 +1,7 @@
 use super::*;
 use crate::agent::Provider;
 use crate::model::TerminalId;
+use crate::update::held_prompt_history::Delivery;
 use serde_json::json;
 use std::path::Path;
 
@@ -395,16 +396,31 @@ fn a_device_reads_a_conversations_opening_and_checks_from_its_own_history() {
     };
     let anchors =
         vec![crate::model::HeldPromptAnchor::new(&session, Some(format!("{first}:0"))).unwrap()];
-    let delivered = |prompt: &str| match ask(&Request::Delivered {
-        session: Box::new(session.clone()),
-        anchors: anchors.clone(),
-        prompt: prompt.into(),
-    }) {
-        Ok(Reply::Delivered(delivered)) => delivered,
+    let held = |prompt: &str, attachments: Option<bool>| {
+        ask(&Request::Delivered {
+            session: Box::new(session.clone()),
+            anchors: anchors.clone(),
+            prompt: prompt.into(),
+            attachments,
+        })
+        .unwrap()
+    };
+    let delivery = |prompt: &str, attachments: bool| match held(prompt, Some(attachments)) {
+        Reply::HeldDelivery(delivery) => delivery,
         reply => panic!("unexpected reply {reply:?}"),
     };
-    assert!(delivered("Use the corrected figures"));
-    assert!(!delivered("Something never sent"));
+    assert_eq!(delivery("Use the corrected figures", false), Delivery::Sent);
+    assert_eq!(delivery("Something never sent", false), Delivery::NotSent);
+    assert_eq!(delivery("Something never sent", true), Delivery::Unknown);
+    // A window from before the answer could be uncertain.
+    assert!(matches!(
+        held("Use the corrected figures", None),
+        Reply::Delivered(true)
+    ));
+    assert!(matches!(
+        held("Something never sent", None),
+        Reply::Delivered(false)
+    ));
 
     // Whether each conversation moved on past its interrupted turn, in the
     // order asked.

@@ -1471,6 +1471,9 @@ enum QueueTiming {
     AfterUpdate,
     /// Held by a stop or a refusal until the reader sends it.
     Held,
+    /// Held over an update by a window that may have sent it, which the
+    /// conversation is being read for.
+    Checking,
     /// On its way to the agent.
     Leaving,
     /// On its way back to the composer.
@@ -1532,6 +1535,10 @@ impl QueueTiming {
                 Some(Icon::AgentWaiting),
                 "Waiting for you: send a message, or Send now",
             ),
+            Self::Checking => (
+                None,
+                "Checking whether this was already sent, so it isn't sent twice",
+            ),
             Self::Leaving => (None, "On its way to the agent"),
             Self::Returning => (None, "On its way back to the composer"),
             Self::Unconfirmed(retry) => (Some(Icon::Warning), unconfirmed_detail(retry)),
@@ -1547,6 +1554,7 @@ impl QueueTiming {
             Self::NextTurn => "Next turn",
             Self::AfterUpdate => "After the update",
             Self::Held => "Waiting for you",
+            Self::Checking => "Checking if sent…",
             Self::Leaving => "Sending…",
             Self::Returning => "Taking back…",
             Self::Unconfirmed(_) => UNCONFIRMED_LABEL,
@@ -1565,7 +1573,11 @@ impl QueueTiming {
         match self {
             Self::NextStep | Self::AfterCompaction => Some(0),
             Self::NextTurn | Self::AfterUpdate | Self::Held => Some(1),
-            Self::WithAgent | Self::Leaving | Self::Returning | Self::Unconfirmed(_) => None,
+            Self::WithAgent
+            | Self::Checking
+            | Self::Leaving
+            | Self::Returning
+            | Self::Unconfirmed(_) => None,
         }
     }
 }

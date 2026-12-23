@@ -4,20 +4,23 @@
 //! The window that sends them may close before its next save says so, and
 //! the one after would then send them again. So each prompt is saved with
 //! where the conversation stood when it was held: the reader's last message
-//! in it then. A reopened window looks after that message, and in the
-//! provider's own queue, for the prompts as they are sent, together and in
-//! order; finding them there, it lets them go. Where it cannot tell, it
-//! sends them, as a window did before anything was recorded.
+//! in it then. A reopened window looks after that message, in the provider's
+//! saved history, its own queue and what the conversation shows, for the
+//! prompts as they are sent, together and in order. Finding them there, it
+//! lets them go; finding the conversation without them, it sends them. Where
+//! it cannot tell, sending them could deliver them twice and letting them go
+//! could lose them, so they go back to the composer for the reader to decide.
 //!
 //! They were written before anything written in the reopened window, so
 //! they are queued ahead of it, unless some of that is already on its way.
 use super::*;
 use crate::model::{HeldPromptAnchor, UpdateHeldPrompt};
-use crate::update::held_prompt_history::{self, holds_lines};
+use crate::update::held_prompt_history::{self, Delivery, Evidence};
 
 /// How long restored prompts wait for the conversation's latest messages to
-/// show before they go regardless: a conversation whose history never loads,
-/// or one the reader keeps reading further back in, holds nothing forever.
+/// show before they go back to the composer: a conversation whose history
+/// never loads, or one the reader keeps reading further back in, holds
+/// nothing forever.
 pub(super) const RESTORED_PATIENCE: Duration = Duration::from_secs(15);
 
 /// Where a prompt an earlier window saved for an update stands.
@@ -26,8 +29,7 @@ pub(super) enum Restored {
     /// An earlier window may have sent it before it closed, and this one
     /// has yet to look.
     Unchecked,
-    /// This window's to send: the conversation does not show it, or cannot
-    /// show whether it has it.
+    /// This window's to send: the conversation does not have it.
     Checked,
 }
 
@@ -48,6 +50,17 @@ struct HistoryBatch {
     ids: Vec<u64>,
     anchors: Vec<HeldPromptAnchor>,
     text: String,
+    attachments: bool,
+}
+
+/// What the conversation in view says of the restored prompts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InView {
+    Shows(Delivery),
+    /// Its latest messages have yet to load, or the reader is further back.
+    NotYet,
+    /// Where the prompts were held is further back than what is loaded.
+    Before,
 }
 
 /// What looking for restored prompts in the conversation came to.
@@ -57,8 +70,9 @@ pub(super) enum Settled {
     Unchanged,
     /// A history read or the next provider publication settles the batch.
     Waiting(Task<Message>),
-    /// The conversation already has them, so they were let go.
-    Dropped,
+    /// None of them waits here any longer: the conversation already has
+    /// them, or, where that can't be told, they are back in the composer.
+    Gone,
 }
 
 impl Runtime {
@@ -141,11 +155,7 @@ impl Runtime {
             .into_iter()
             .map(|prompt| {
                 let mut followup = Followup::new(0, prompt.text, prompt.attachments, prompt.anchor);
-                followup.restored = Some(if followup.anchor.is_some() {
-                    Restored::Unchecked
-                } else {
-                    Restored::Checked
-                });
+                followup.restored = Some(Restored::Unchecked);
                 followup
             })
             .collect();
@@ -213,9 +223,9 @@ impl Runtime {
         first
     }
 
-    /// Lets go of the restored prompts `snapshot` shows already sent, or
-    /// makes them this window's to send once it can show they are not, or
-    /// never will. Called as they are about to go.
+    /// Lets go of the restored prompts already sent, makes those that were
+    /// not this window's to send, and returns those it can't tell of to the
+    /// composer. Called as they are about to go.
     pub(super) fn settle_restored_prompts(
         &mut self,
         target: Target,
@@ -229,9 +239,9 @@ impl Runtime {
             self.restored_wait = None;
             return Settled::Unchanged;
         }
-        let arrived = self.restored_arrived(snapshot);
-        if arrived == Some(true) {
-            return self.finish_restored_prompts(true);
+        let in_view = self.restored_in_view(snapshot);
+        if in_view == InView::Shows(Delivery::Sent) {
+            return self.finish_restored_prompts(Delivery::Sent);
         }
         // A device window asks the device, whose history it is; one that
         // couldn't say waits for the conversation to show them instead.
@@ -252,31 +262,33 @@ impl Runtime {
             }));
             let session = self.session.clone();
             return Settled::Waiting(cosmic::task::future(async move {
-                let delivered = tokio::task::spawn_blocking(move || {
+                let delivery = tokio::task::spawn_blocking(move || {
                     if remote {
-                        cagents_conversation_history::remote::delivered(
+                        cagents_conversation_history::remote::held_prompt_delivery(
                             session,
                             batch.anchors.clone(),
                             batch.text.clone(),
+                            batch.attachments,
                         )
                         .inspect_err(|error| {
                             tracing::warn!(%error, "the device couldn't say whether held messages were sent");
                         })
-                        .unwrap_or(false)
+                        .unwrap_or(Delivery::Unknown)
                     } else {
-                        held_prompt_history::delivered(
+                        held_prompt_history::delivery(
                             &session,
                             &batch.anchors,
                             &batch.text,
+                            batch.attachments,
                         )
                     }
                 })
                 .await
-                .unwrap_or(false);
-                Message::ChatUi(Action::RestoredPromptHistory(target, id, delivered))
+                .unwrap_or(Delivery::Unknown);
+                Message::ChatUi(Action::RestoredPromptHistory(target, id, delivery))
             }));
         }
-        if arrived.is_none() {
+        if in_view == InView::NotYet {
             if !matches!(self.restored_wait, Some(RestoredWait::Publication { .. })) {
                 self.restored_wait = Some(RestoredWait::Publication {
                     since: Instant::now(),
@@ -295,42 +307,46 @@ impl Runtime {
                 }));
             }
         }
-        self.finish_restored_prompts(false)
+        self.finish_restored_prompts(match in_view {
+            InView::Shows(delivery) => delivery,
+            InView::NotYet | InView::Before => Delivery::Unknown,
+        })
     }
 
-    fn restored_history_batch(&self) -> Option<HistoryBatch> {
+    /// The restored prompts as the one prompt they go as, and where they
+    /// were held. Held and sent together, one held where the conversation's
+    /// place could not be recorded was held no earlier than the rest.
+    fn restored_batch(&self) -> HistoryBatch {
         let restored = self
             .followups
             .iter()
             .filter(|followup| followup.restored == Some(Restored::Unchecked));
-        let anchors = restored
-            .clone()
-            .map(|followup| followup.anchor.clone())
-            .collect::<Option<Vec<_>>>()?;
-        if anchors.is_empty()
-            || !held_prompt_history::supports(self.session.launch.provider, &anchors)
-        {
-            return None;
-        }
         let (text, attachments) = combine_followups(restored.clone());
-        let text = text.trim_matches('\n').to_owned();
-        if text.is_empty() || !attachments.is_empty() {
-            return None;
+        HistoryBatch {
+            ids: restored.clone().map(|followup| followup.id).collect(),
+            anchors: restored
+                .filter_map(|followup| followup.anchor.clone())
+                .collect(),
+            text: text.trim_matches('\n').to_owned(),
+            attachments: !attachments.is_empty(),
         }
-        Some(HistoryBatch {
-            ids: restored.map(|followup| followup.id).collect(),
-            anchors,
-            text,
-        })
     }
 
-    /// Saved history can prove delivery. An inconclusive read leaves the
-    /// prompts held until the latest provider messages can settle them.
-    /// Returns whether the prompts were let go.
+    /// What to ask the provider's saved history, where it keeps one.
+    fn restored_history_batch(&self) -> Option<HistoryBatch> {
+        let batch = self.restored_batch();
+        (self.session.launch.session_id.is_some()
+            && held_prompt_history::supports(self.session.launch.provider, &batch.anchors))
+        .then_some(batch)
+    }
+
+    /// Saved history settles the restored prompts, except where it can't say
+    /// and the conversation's latest messages still may. Returns whether the
+    /// prompts left the queue, for one that was waiting on the answer `id`.
     pub(super) fn accept_restored_history(
         &mut self,
         id: uuid::Uuid,
-        delivered: bool,
+        saved: Delivery,
     ) -> Option<bool> {
         let Some(RestoredWait::History(wait)) = self.restored_wait.as_ref() else {
             return None;
@@ -351,105 +367,152 @@ impl Runtime {
         if !matches {
             return Some(false);
         }
-        let arrived = if delivered {
-            Some(true)
-        } else {
-            self.restored_arrived(&latest)
-        };
-        match arrived {
-            Some(true) => {
-                self.finish_restored_prompts(true);
-                Some(true)
-            }
-            Some(false) => {
-                self.finish_restored_prompts(false);
-                Some(false)
-            }
-            None => {
+        let in_view = self.restored_in_view(&latest);
+        let delivery = match (saved, in_view) {
+            (Delivery::Sent, _) | (_, InView::Shows(Delivery::Sent)) => Delivery::Sent,
+            // The conversation may show what its saved history has yet to.
+            (_, InView::Shows(Delivery::Unknown)) => Delivery::Unknown,
+            (Delivery::NotSent, _) | (_, InView::Shows(Delivery::NotSent)) => Delivery::NotSent,
+            (Delivery::Unknown, InView::Before) => Delivery::Unknown,
+            (Delivery::Unknown, InView::NotYet) => {
                 self.restored_wait = Some(RestoredWait::Publication {
                     since: Instant::now(),
                     rechecking: false,
                 });
-                Some(false)
+                return Some(false);
             }
+        };
+        let settled = self.finish_restored_prompts(delivery);
+        if delivery == Delivery::Sent && in_view != InView::Shows(Delivery::Sent) {
+            // Nothing in view says where they went.
+            self.note_attempt(
+                "What was held for the update had already been sent, so it wasn't sent again.",
+            );
         }
+        Some(matches!(settled, Settled::Gone))
     }
 
-    fn finish_restored_prompts(&mut self, arrived: bool) -> Settled {
+    fn finish_restored_prompts(&mut self, delivery: Delivery) -> Settled {
         self.restored_wait = None;
-        if arrived {
-            self.followups
-                .retain(|followup| followup.restored != Some(Restored::Unchecked));
-            let _ = self.present();
-            return Settled::Dropped;
-        }
-        for followup in &mut self.followups {
-            if followup.restored == Some(Restored::Unchecked) {
-                followup.restored = Some(Restored::Checked);
+        match delivery {
+            Delivery::Sent => {
+                self.followups
+                    .retain(|followup| followup.restored != Some(Restored::Unchecked));
             }
+            Delivery::NotSent => {
+                // Not sent before now, wherever the conversation stands.
+                let now = self.held_prompt_anchor();
+                for followup in &mut self.followups {
+                    if followup.restored == Some(Restored::Unchecked) {
+                        followup.restored = Some(Restored::Checked);
+                        if now.is_some() {
+                            followup.anchor.clone_from(&now);
+                        }
+                    }
+                }
+                return Settled::Unchanged;
+            }
+            Delivery::Unknown => self.return_restored_prompts(),
         }
-        Settled::Unchanged
+        let _ = self.present();
+        Settled::Gone
     }
 
-    /// Whether `snapshot` shows the unchecked restored prompts already sent,
-    /// as the one prompt they go as, after where each was held: none until
-    /// it shows the conversation's latest messages.
-    fn restored_arrived(&self, snapshot: &Snapshot) -> Option<bool> {
-        let restored: Vec<&Followup> = self
+    /// Returns the restored prompts to the composer, with everything written
+    /// after them, which can't go ahead of them.
+    fn return_restored_prompts(&mut self) {
+        let Some(first) = self
             .followups
             .iter()
-            .filter(|followup| followup.restored == Some(Restored::Unchecked))
-            .collect();
-        let mut anchors = Vec::with_capacity(restored.len());
-        for followup in &restored {
-            match &followup.anchor {
-                Some(anchor) if anchor.matches_session(&self.session) => anchors.push(anchor),
-                // Held in another conversation: nothing here can show it.
-                _ => return Some(false),
-            }
-        }
-        let (text, attachments) = combine_followups(restored.into_iter());
-        let text = text.trim_matches('\n');
-        if text.is_empty() || !attachments.is_empty() {
-            return Some(false);
-        }
-        if snapshot
-            .queued_messages
+            .position(|followup| followup.restored == Some(Restored::Unchecked))
+        else {
+            return;
+        };
+        let returned = self.followups.split_off(first);
+        let restored = returned
             .iter()
-            .any(|queued| holds_lines(&queued.text, text, queued.editable))
+            .filter(|followup| followup.restored == Some(Restored::Unchecked))
+            .count();
+        let (text, attachments) = combine_followups(returned.iter());
+        self.insert_recovered_queue(&text, attachments);
+        self.restored_waiting = Some(
+            RestoredWaiting {
+                count: restored,
+                whole: true,
+                delivery: RecoveredDelivery::HeldForUpdate,
+            }
+            .including(self.restored_waiting),
+        );
+    }
+
+    /// Whether an earlier window may have sent this held message, which this
+    /// one is looking into.
+    pub(super) fn checking_restored(&self, id: u64) -> bool {
+        self.restored_wait.is_some()
+            && self
+                .followups
+                .iter()
+                .any(|followup| followup.id == id && followup.restored == Some(Restored::Unchecked))
+    }
+
+    /// What `snapshot` says of the unchecked restored prompts, as the one
+    /// prompt they go as, after where each was held.
+    fn restored_in_view(&self, snapshot: &Snapshot) -> InView {
+        let batch = self.restored_batch();
+        if !batch
+            .anchors
+            .iter()
+            .all(|anchor| anchor.matches_session(&self.session))
         {
-            return Some(true);
+            // Held in another conversation: nothing here can show it.
+            return InView::Shows(Delivery::Unknown);
+        }
+        let anchored = !batch.anchors.is_empty();
+        let mut evidence = Evidence::new(&batch.text, batch.attachments);
+        for queued in &snapshot.queued_messages {
+            evidence.input(&queued.text, queued.editable);
+        }
+        if evidence.delivery(anchored) == Delivery::Sent {
+            return InView::Shows(Delivery::Sent);
         }
         if snapshot.history_loading || snapshot.has_later {
-            return None;
+            return InView::NotYet;
         }
         let items = &snapshot.items;
         let mut after = 0;
-        for anchor in anchors {
-            let Some(last) = &anchor.last_user else {
-                continue;
+        for last in batch.anchors.iter().map(|anchor| &anchor.last_user) {
+            let found = match last {
+                Some(last) => items.iter().rposition(|item| {
+                    user_message(item).is_some_and(|(id, _)| id == last.as_str())
+                }),
+                // Held where the conversation began.
+                None if snapshot.has_earlier => None,
+                None => continue,
             };
-            let Some(index) = items
-                .iter()
-                .rposition(|item| user_message(item).is_some_and(|(id, _)| id == last.as_str()))
-            else {
-                // Out of view, or not recognizable: nothing in view can be
-                // told apart as sent after it.
-                return Some(false);
+            let Some(index) = found else {
+                return InView::Before;
             };
             after = after.max(index + 1);
         }
-        Some((after..items.len()).any(|index| {
-            user_message(&items[index]).is_some_and(|(_, message)| {
-                holds_lines(message, text, complete_user_block(snapshot, index, message))
-            })
-        }))
+        if !anchored && snapshot.has_earlier {
+            return InView::Before;
+        }
+        for (index, item) in items.iter().enumerate().skip(after) {
+            match user_message(item) {
+                Some((_, message)) => {
+                    evidence.input(message, complete_user_block(snapshot, index, message));
+                }
+                None if item.role == chat::Role::User => evidence.input("", true),
+                None => {}
+            }
+        }
+        InView::Shows(evidence.delivery(anchored))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::holds_lines;
+    use crate::update::held_prompt_history::holds_lines;
 
     #[test]
     fn prompts_sent_together_are_whole_lines_of_the_message() {

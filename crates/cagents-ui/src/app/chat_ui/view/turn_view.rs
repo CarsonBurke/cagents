@@ -1731,6 +1731,8 @@ impl Runtime {
                 key: queue_row_key("followup", &followup.id.to_le_bytes()),
                 timing: if sending {
                     QueueTiming::Leaving
+                } else if self.checking_restored(followup.id) {
+                    QueueTiming::Checking
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
                 } else {
@@ -1788,9 +1790,11 @@ impl Runtime {
                     .retain(|control| !matches!(control.action, Action::Command(..)));
             }
             let status = match (row.timing, status) {
-                (QueueTiming::Returning | QueueTiming::Unconfirmed(_), _) | (_, None) => {
-                    row.timing.words().into()
-                }
+                (
+                    QueueTiming::Returning | QueueTiming::Checking | QueueTiming::Unconfirmed(_),
+                    _,
+                )
+                | (_, None) => row.timing.words().into(),
                 (_, Some(status)) => queue_sentence(&status).into(),
             };
             let ends = QueueRowEnds {
@@ -1913,7 +1917,7 @@ impl Runtime {
                 let waits = row.timing.waits();
                 place += usize::from(waits);
                 let says = match row.timing {
-                    QueueTiming::Unconfirmed(_) => true,
+                    QueueTiming::Unconfirmed(_) | QueueTiming::Checking => true,
                     // Beside others that still wait, it says it does not.
                     QueueTiming::WithAgent => first.is_some(),
                     _ => waits && (mixed || (place == 1 && !heading_says)),

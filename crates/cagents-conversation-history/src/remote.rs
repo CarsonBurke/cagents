@@ -5,6 +5,7 @@ use crate::account::{
     probe::conversations::{Listed, Unlisted},
 };
 use crate::device_service::{Operation, ReadConnection, ReadFailure, Reply as DeviceReply};
+use crate::update::held_prompt_history::Delivery;
 use crate::wire::{Reply, Request};
 use std::{
     path::PathBuf,
@@ -206,19 +207,30 @@ pub fn opening_name(launch: crate::chat::Launch) -> Result<Option<String>, ReadF
 
 /// Whether the device's saved history of `session` shows `prompt` already
 /// sent after each of `anchors`, as
-/// [`crate::update::held_prompt_history::delivered`] reads it here.
-pub fn delivered(
+/// [`crate::update::held_prompt_history::delivery`] reads it here.
+pub fn held_prompt_delivery(
     session: crate::chat::Session,
     anchors: Vec<crate::model::HeldPromptAnchor>,
     prompt: String,
-) -> Result<bool, String> {
+    attachments: bool,
+) -> Result<Delivery, String> {
+    let anchored = !anchors.is_empty();
     let request = Request::Delivered {
         session: Box::new(session),
         anchors,
         prompt,
+        attachments: Some(attachments),
     };
-    match ask(&mut connect_for_history_check()?, &request)? {
-        Reply::Delivered(delivered) => Ok(delivered),
+    held_delivery(ask(&mut connect_for_history_check()?, &request)?, anchored)
+}
+
+fn held_delivery(reply: Reply, anchored: bool) -> Result<Delivery, String> {
+    match reply {
+        Reply::HeldDelivery(delivery) => Ok(delivery),
+        // An older daemon says only that it found the prompt. Without where
+        // the prompt was held, that may be an earlier one reading the same.
+        Reply::Delivered(true) if anchored => Ok(Delivery::Sent),
+        Reply::Delivered(_) => Ok(Delivery::Unknown),
         _ => Err(unexpected()),
     }
 }
@@ -382,6 +394,22 @@ mod tests {
             checked_draft_permission(Reply::DraftPermissionResolved(verified.clone())),
             Ok(verified)
         );
+    }
+
+    #[test]
+    fn an_older_daemon_that_did_not_find_a_held_prompt_settles_nothing() {
+        for (reply, anchored, delivery) in [
+            (Reply::Delivered(true), true, Delivery::Sent),
+            (Reply::Delivered(true), false, Delivery::Unknown),
+            (Reply::Delivered(false), true, Delivery::Unknown),
+            (
+                Reply::HeldDelivery(Delivery::NotSent),
+                true,
+                Delivery::NotSent,
+            ),
+        ] {
+            assert_eq!(held_delivery(reply, anchored), Ok(delivery));
+        }
     }
 
     #[test]

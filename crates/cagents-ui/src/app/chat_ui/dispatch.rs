@@ -809,14 +809,14 @@ impl Cagents {
                 }
                 return self.dispatch_queued(target);
             }
-            Action::RestoredPromptHistory(target, id, delivered) => {
-                let Some(dropped) = self
+            Action::RestoredPromptHistory(target, id, delivery) => {
+                let Some(gone) = self
                     .chat_card_runtime_mut(target)
-                    .and_then(|runtime| runtime.accept_restored_history(id, delivered))
+                    .and_then(|runtime| runtime.accept_restored_history(id, delivery))
                 else {
                     return Task::none();
                 };
-                if dropped {
+                if gone {
                     self.persist();
                 }
                 return self.dispatch_queued(target);

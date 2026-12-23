@@ -3798,6 +3798,8 @@ enum QueueDraftPosition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecoveredDelivery {
     Uncertain,
+    /// Held for an update by a window that may have sent it before closing.
+    HeldForUpdate,
     Undelivered,
 }
 
@@ -3864,12 +3866,11 @@ impl RestoredWaiting {
         Self {
             count: self.count + previous.map_or(0, |notice| notice.count),
             whole: self.whole && previous.is_none_or(|notice| notice.whole),
-            delivery: if previous
-                .is_some_and(|notice| notice.delivery == RecoveredDelivery::Uncertain)
-            {
-                RecoveredDelivery::Uncertain
-            } else {
-                self.delivery
+            delivery: match (self.delivery, previous.map(|notice| notice.delivery)) {
+                (delivery, None) => delivery,
+                (delivery, Some(previous)) if delivery == previous => delivery,
+                // Whatever may have been delivered must not read as unsent.
+                _ => RecoveredDelivery::Uncertain,
             },
         }
     }
@@ -3880,6 +3881,10 @@ impl RestoredWaiting {
                 "The agent didn’t receive a queued message. It’s back in your draft.".to_owned(),
             (RecoveredDelivery::Undelivered, count) =>
                 format!("The agent didn’t receive {count} queued messages. They’re back in your draft."),
+            (RecoveredDelivery::HeldForUpdate, 1) =>
+                "Back in your draft: a message held for the update. cagents couldn’t tell whether it was already sent, so check the conversation before you send it.".to_owned(),
+            (RecoveredDelivery::HeldForUpdate, count) =>
+                format!("Back in your draft: {count} messages held for the update. cagents couldn’t tell whether they were already sent, so check the conversation before you send them."),
             (RecoveredDelivery::Uncertain, 1) =>
                 "Back in your draft: a message that was still queued when this conversation stopped. It has not been resent; the agent may already have received it.".to_owned(),
             (RecoveredDelivery::Uncertain, count) =>

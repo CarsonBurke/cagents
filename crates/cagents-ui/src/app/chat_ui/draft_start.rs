@@ -1881,7 +1881,7 @@ impl Cagents {
             match runtime.settle_restored_prompts(target, &latest) {
                 update_held::Settled::Unchanged => {}
                 update_held::Settled::Waiting(task) => return task,
-                update_held::Settled::Dropped => {
+                update_held::Settled::Gone => {
                     self.persist();
                     return self.dispatch_queued(target);
                 }

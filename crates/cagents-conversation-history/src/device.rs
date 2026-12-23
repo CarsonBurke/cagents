@@ -102,9 +102,15 @@ pub fn execute<Admitted>(
             session,
             anchors,
             prompt,
-        } => Reply::Delivered(crate::update::held_prompt_history::delivered(
-            &session, &anchors, &prompt,
-        )),
+            attachments,
+        } => {
+            use crate::update::held_prompt_history::{Delivery, delivery};
+            let delivery = delivery(&session, &anchors, &prompt, attachments.unwrap_or(false));
+            match attachments {
+                Some(_) => Reply::HeldDelivery(delivery),
+                None => Reply::Delivered(delivery == Delivery::Sent),
+            }
+        }
         Request::Advanced { mut checks } => {
             checks.truncate(wire::MAX_CHECKS);
             Reply::Advanced(

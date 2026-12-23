@@ -53,11 +53,16 @@ pub enum Request {
     OpeningName { launch: chat::Launch },
     /// Whether `session`'s saved history shows `prompt` already sent after
     /// each of `anchors`, the messages it was held behind
-    /// ([`crate::update::held_prompt_history::delivered`]).
+    /// ([`crate::update::held_prompt_history::delivery`]).
     Delivered {
         session: Box<chat::Session>,
         anchors: Vec<crate::model::HeldPromptAnchor>,
         prompt: String,
+        /// Whether files went with it. Set by a window that takes
+        /// [`Reply::HeldDelivery`]; an older daemon ignores it and answers
+        /// [`Reply::Delivered`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachments: Option<bool>,
     },
     /// For each conversation and the turn an update interrupted, whether its
     /// saved history has moved on past that turn
@@ -107,7 +112,10 @@ pub enum Reply {
         missing: Vec<PathBuf>,
     },
     OpeningName(Option<String>),
+    /// Whether the history shows the prompt sent. `false` is also what a
+    /// history that can't say comes to.
     Delivered(bool),
+    HeldDelivery(crate::update::held_prompt_history::Delivery),
     /// One answer per check, in request order.
     Advanced(Vec<bool>),
     DraftPermission(Option<String>),

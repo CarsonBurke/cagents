@@ -1,10 +1,12 @@
-//! Positive delivery evidence in a provider's own saved conversation.
+//! Whether prompts held for a conversation were already sent to it, read from
+//! the provider's own saved history.
 use super::resume_point::open_native_history;
 use crate::{
     agent::Provider,
     chat::{Session, TranscriptPart},
     model::HeldPromptAnchor,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -15,6 +17,100 @@ const HISTORY_LIMIT: u64 = 256 * 1024 * 1024;
 const RECORD_LIMIT: u64 = 8 * 1024 * 1024;
 const CLAUDE_INDEX_LIMIT: usize = 200_000;
 
+/// What a conversation says of prompts held for it. Only the first two are
+/// an answer: a prompt whose delivery is unknown is the reader's to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    /// The conversation has them, after where they were held.
+    Sent,
+    /// The conversation has moved past where they were held, or not moved,
+    /// without them.
+    NotSent,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a conversation shows after where a prompt was held, gathered from its
+/// messages in order.
+pub struct Evidence<'a> {
+    prompt: &'a str,
+    /// Whether the prompt went with files, which a message may show without
+    /// naming them.
+    attachments: bool,
+    whole: bool,
+    unclear: bool,
+    inputs: bool,
+}
+
+impl<'a> Evidence<'a> {
+    pub fn new(prompt: &'a str, attachments: bool) -> Self {
+        Self {
+            prompt,
+            attachments,
+            whole: false,
+            unclear: false,
+            inputs: false,
+        }
+    }
+
+    /// Reads one of the reader's messages, whose `text` may be only its
+    /// beginning where it is not `complete`.
+    pub fn input(&mut self, text: &str, complete: bool) {
+        self.inputs = true;
+        if self.holds(text, complete) {
+            self.whole = true;
+        } else {
+            self.unclear |= !complete || self.shares_line(text);
+        }
+    }
+
+    /// Reads text that is not known to be a message of the reader's in this
+    /// conversation, so that it can cast doubt and never settle anything.
+    pub fn mention(&mut self, text: &str) {
+        self.unclear |= self.holds(text, true) || self.shares_line(text);
+    }
+
+    /// Forgets what came before this point, which the prompt was held after.
+    pub fn restart(&mut self) {
+        *self = Self::new(self.prompt, self.attachments);
+    }
+
+    /// What this comes to. A prompt `anchored` to where it was held was sent
+    /// if it shows up after that; without knowing where, a message reading
+    /// the same may be an earlier one.
+    pub fn delivery(&self, anchored: bool) -> Delivery {
+        if self.whole && anchored {
+            return Delivery::Sent;
+        }
+        // A provider may record a command, or a message of files alone, in
+        // words of its own.
+        let recorded_otherwise = self.attachments
+            || self.prompt.is_empty()
+            || self.prompt.trim_start().starts_with(['/', '!', '$', '@']);
+        if self.whole || self.unclear || self.inputs && recorded_otherwise {
+            Delivery::Unknown
+        } else {
+            Delivery::NotSent
+        }
+    }
+
+    fn holds(&self, text: &str, complete: bool) -> bool {
+        !self.prompt.is_empty() && holds_lines(text, self.prompt, complete)
+    }
+
+    /// Whether any line of the prompt that says something is a line of
+    /// `text`: part of what was held may have been sent on its own.
+    fn shares_line(&self, text: &str) -> bool {
+        let lines: HashSet<&str> = text.lines().map(str::trim).collect();
+        self.prompt
+            .lines()
+            .map(str::trim)
+            .any(|line| line.contains(char::is_alphanumeric) && lines.contains(line))
+    }
+}
+
+/// Whether `provider` keeps a history here that can be read after `anchors`.
 pub fn supports(provider: Provider, anchors: &[HeldPromptAnchor]) -> bool {
     matches!(provider, Provider::Claude | Provider::Codex)
         && anchors.iter().all(|anchor| {
@@ -25,23 +121,31 @@ pub fn supports(provider: Provider, anchors: &[HeldPromptAnchor]) -> bool {
         })
 }
 
-/// Use only the exact launch's history. An unreadable or unrecognized record
-/// cannot be used as evidence to discard saved input.
-pub fn delivered(session: &Session, anchors: &[HeldPromptAnchor], prompt: &str) -> bool {
-    if prompt.is_empty()
-        || !supports(session.launch.provider, anchors)
+/// Whether `prompt`, with files where `attachments` says so, was sent in
+/// `session` after each of `anchors`. Without any, it is looked for in the
+/// whole conversation, which can only show that it was never sent.
+///
+/// Reads only the exact launch's history. One that is missing, unreadable or
+/// has a record this can't follow says nothing either way.
+pub fn delivery(
+    session: &Session,
+    anchors: &[HeldPromptAnchor],
+    prompt: &str,
+    attachments: bool,
+) -> Delivery {
+    if !supports(session.launch.provider, anchors)
         || !anchors.iter().all(|anchor| anchor.matches_session(session))
     {
-        return false;
+        return Delivery::Unknown;
     }
     let Some(id) = session.launch.session_id.as_deref() else {
-        return false;
+        return Delivery::Unknown;
     };
     let Some((file, len)) = open_native_history(&session.launch) else {
-        return false;
+        return Delivery::Unknown;
     };
     if len > HISTORY_LIMIT {
-        return false;
+        return Delivery::Unknown;
     }
     let provider = session.launch.provider;
     let required = anchors
@@ -49,10 +153,12 @@ pub fn delivered(session: &Session, anchors: &[HeldPromptAnchor], prompt: &str) 
         .filter_map(|anchor| input_id(provider, anchor.last_user.as_deref()?))
         .collect();
     let history = BufReader::new(file.take(len));
+    let evidence = Evidence::new(prompt, attachments);
+    let anchored = !anchors.is_empty();
     match provider {
-        Provider::Claude => claude(history, id, required, prompt),
-        Provider::Codex => codex(history, id, required, prompt),
-        _ => false,
+        Provider::Claude => claude(history, id, required, evidence, anchored),
+        Provider::Codex => codex(history, id, required, evidence, anchored),
+        _ => Delivery::Unknown,
     }
 }
 
@@ -100,41 +206,65 @@ fn records(mut history: impl BufRead, mut record: impl FnMut(Value)) -> bool {
     }
 }
 
-fn codex(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: &str) -> bool {
+fn codex(
+    history: impl BufRead,
+    id: &str,
+    mut required: HashSet<&str>,
+    mut evidence: Evidence<'_>,
+    anchored: bool,
+) -> Delivery {
     let mut headers = 0;
     let mut exact = false;
-    let mut delivered = false;
     let mut seen = HashSet::new();
-    records(history, |row| {
+    let read = records(history, |row| {
         let payload = &row["payload"];
         if row["type"] == "session_meta" {
             headers += 1;
             exact = headers == 1 && payload["id"].as_str() == Some(id);
             return;
         }
-        if !exact
-            || row["type"] != "event_msg"
-            || payload["type"] != "item_completed"
-            || payload["thread_id"].as_str() != Some(id)
-            || payload["item"]["type"] != "UserMessage"
-        {
+        // The same message is also kept as it went to the model, and older
+        // releases kept no item for it.
+        if row["type"] == "response_item" && payload["role"] == "user" {
+            texts(&payload["content"]).for_each(|text| evidence.mention(text));
             return;
         }
-        let (Some(turn), Some(item)) =
-            (payload["turn_id"].as_str(), payload["item"]["id"].as_str())
-        else {
+        if row["type"] != "event_msg" {
+            return;
+        }
+        if payload["type"] == "user_message" {
+            texts(&payload["message"]).for_each(|text| evidence.mention(text));
+            evidence.inputs = true;
+            return;
+        }
+        if payload["type"] != "item_completed" || payload["item"]["type"] != "UserMessage" {
+            return;
+        }
+        let content = &payload["item"]["content"];
+        let (Some(turn), Some(item), true) = (
+            payload["turn_id"].as_str(),
+            payload["item"]["id"].as_str(),
+            payload["thread_id"].as_str() == Some(id),
+        ) else {
+            texts(content).for_each(|text| evidence.mention(text));
             return;
         };
         let key = format!("{turn}/{item}");
         if !seen.insert(key.clone()) {
             return;
         }
-        if required.is_empty() && text_matches(&payload["item"]["content"], prompt) {
-            delivered = true;
+        if required.remove(key.as_str()) {
+            evidence.restart();
+        } else {
+            evidence.inputs = true;
+            texts(content).for_each(|text| evidence.input(text, true));
         }
-        required.remove(key.as_str());
-    }) && exact
-        && delivered
+    });
+    if read && exact && required.is_empty() {
+        evidence.delivery(anchored)
+    } else {
+        Delivery::Unknown
+    }
 }
 
 struct ClaudeRecord {
@@ -145,7 +275,17 @@ struct ClaudeRecord {
     visible: bool,
 }
 
-fn claude(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: &str) -> bool {
+/// Whether the selected branch shows the prompt after its anchors proves it
+/// was sent. Anywhere else after them in the file, such as a branch gone back
+/// on, it only casts doubt.
+fn claude(
+    history: impl BufRead,
+    id: &str,
+    mut required: HashSet<&str>,
+    mut evidence: Evidence<'_>,
+    anchored: bool,
+) -> Delivery {
+    let mut unread = required.clone();
     let mut chain = HashMap::new();
     let mut inputs = HashSet::new();
     let mut retracted = HashSet::new();
@@ -167,6 +307,28 @@ fn claude(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: 
                 retracted.extend(ids.iter().filter_map(Value::as_str).map(str::to_owned));
             }
         }
+        let input = claude_input(&row, id);
+        match input {
+            Some((input, _)) if unread.remove(input) => evidence.restart(),
+            Some((_, content)) => {
+                evidence.inputs = true;
+                texts(content).for_each(|text| evidence.input(text, true));
+            }
+            None => [
+                &row["message"]["content"],
+                &row["attachment"]["prompt"],
+                &row["content"],
+            ]
+            .into_iter()
+            .filter(|_| {
+                matches!(
+                    row["type"].as_str(),
+                    Some("user" | "attachment" | "queue-operation")
+                )
+            })
+            .flat_map(texts)
+            .for_each(|text| evidence.mention(text)),
+        }
         let Some(carrier) = row["uuid"].as_str() else {
             return;
         };
@@ -187,12 +349,9 @@ fn claude(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: 
             ),
             None => None,
         };
-        let message = &row["message"];
-        let input = (row["type"] == "user"
-            && row["sessionId"].as_str() == Some(id)
-            && crate::agent::claude::root_input(&row))
-        .then(|| message["id"].as_str().unwrap_or(carrier).to_owned());
-        let matches = input.is_some() && text_matches(&message["content"], prompt);
+        let matches =
+            input.is_some_and(|(_, content)| texts(content).any(|text| evidence.holds(text, true)));
+        let input = input.map(|(id, _)| id.to_owned());
         let visible = conversation
             && main
             && (row["isMeta"] != true || row["origin"]["kind"] == "peer")
@@ -224,8 +383,14 @@ fn claude(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: 
             head = Some(carrier.to_owned());
         }
     }) || ambiguous
+        || !unread.is_empty()
     {
-        return false;
+        return Delivery::Unknown;
+    }
+    // Whatever the branch below doesn't prove, the file can still doubt.
+    let otherwise = evidence.delivery(false);
+    if !anchored {
+        return otherwise;
     }
     // A hidden or retracted tip can make the transcript renderer select a
     // different leaf. Leave the saved input available when the branch is unclear.
@@ -234,7 +399,7 @@ fn claude(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: 
             && chain.get(head).is_some_and(|record| record.visible)
             && !has_later_claude_message(&chain, head)
     }) {
-        return false;
+        return otherwise;
     }
     // Read only the selected branch. An earlier sibling can carry identical
     // words without having delivered the saved prompt in this conversation.
@@ -255,11 +420,32 @@ fn claude(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: 
             }
         }
         if required.is_empty() && (found || !after_anchors) {
-            return found;
+            return if found { Delivery::Sent } else { otherwise };
         }
         head = record.parent;
     }
-    false
+    otherwise
+}
+
+/// The message of the reader's that `row` records in the conversation `id`,
+/// by the name it goes by there, with its content.
+fn claude_input<'a>(row: &'a Value, id: &str) -> Option<(&'a str, &'a Value)> {
+    let carrier = row["uuid"].as_str()?;
+    if row["sessionId"].as_str() != Some(id) {
+        return None;
+    }
+    // One taken into a running turn is kept only as the queue's attachment.
+    if let Some(prompt) = crate::agent::claude::queued_prompt(row) {
+        let source = row["attachment"]["source_uuid"].as_str();
+        return Some((source.unwrap_or(carrier), prompt));
+    }
+    let message = &row["message"];
+    (row["type"] == "user" && crate::agent::claude::root_input(row)).then(|| {
+        (
+            message["id"].as_str().unwrap_or(carrier),
+            &message["content"],
+        )
+    })
 }
 
 fn has_later_claude_message(records: &HashMap<String, ClaudeRecord>, tip: &str) -> bool {
@@ -285,18 +471,17 @@ fn has_later_claude_message(records: &HashMap<String, ClaudeRecord>, tip: &str) 
         })
 }
 
-fn text_matches(content: &Value, prompt: &str) -> bool {
-    if let Some(text) = content.as_str() {
-        return holds_lines(text, prompt, true);
-    }
-    content.as_array().is_some_and(|blocks| {
-        blocks.iter().any(|block| {
-            matches!(block["type"].as_str(), Some("text" | "Text"))
-                && block["text"]
-                    .as_str()
-                    .is_some_and(|text| holds_lines(text, prompt, true))
-        })
-    })
+/// Each text a message's `content` holds.
+fn texts(content: &Value) -> impl Iterator<Item = &str> {
+    let blocks = content.as_array().map(Vec::as_slice).unwrap_or_default();
+    content
+        .as_str()
+        .into_iter()
+        .chain(blocks.iter().filter_map(|block| {
+            matches!(block["type"].as_str(), Some("text" | "Text" | "input_text"))
+                .then(|| block["text"].as_str())
+                .flatten()
+        }))
 }
 
 /// A restored batch can have been sent together with other complete lines.
@@ -327,80 +512,187 @@ mod tests {
         history
     }
 
+    fn codex_after(rows: impl IntoIterator<Item = Value>, prompt: &str) -> Delivery {
+        let anchor = format!("{TURN}/anchor");
+        let history = lines(
+            [
+                json!({"type":"session_meta","payload":{"id":THREAD}}),
+                item(THREAD, "earlier", "held"),
+                item(THREAD, "anchor", "held"),
+            ]
+            .into_iter()
+            .chain(rows),
+        );
+        codex(
+            history.as_slice(),
+            THREAD,
+            [anchor.as_str()].into(),
+            Evidence::new(prompt, false),
+            true,
+        )
+    }
+
+    fn item(thread: &str, id: &str, text: &str) -> Value {
+        json!({
+            "type":"event_msg",
+            "payload":{
+                "type":"item_completed","thread_id":thread,"turn_id":TURN,
+                "item":{"id":id,"type":"UserMessage","content":[{"type":"text","text":text}]},
+            },
+        })
+    }
+
+    fn claude_after(history: &[u8], prompt: &str) -> Delivery {
+        claude(
+            history,
+            THREAD,
+            HashSet::from(["anchor"]),
+            Evidence::new(prompt, false),
+            true,
+        )
+    }
+
+    fn input(id: &str, parent: Option<&str>, text: &str) -> Value {
+        json!({
+            "type":"user","sessionId":THREAD,"uuid":id,"parentUuid":parent,
+            "message":{"role":"user","content":text},
+        })
+    }
+
     #[test]
-    fn codex_matches_only_a_later_user_item_of_the_exact_thread() {
+    fn codex_tells_a_later_message_of_the_exact_thread_from_none() {
+        assert_eq!(codex_after([], "held"), Delivery::NotSent);
+        assert_eq!(
+            codex_after([item(THREAD, "later", "held\nmore")], "held"),
+            Delivery::Sent
+        );
+        assert_eq!(
+            codex_after([item(THREAD, "later", "something else")], "held"),
+            Delivery::NotSent,
+            "the conversation moved on without it"
+        );
+        assert_eq!(
+            codex_after([item("other", "later", "held")], "held"),
+            Delivery::Unknown,
+            "another thread's copy settles nothing"
+        );
+        assert_eq!(
+            codex_after([item(THREAD, "later", "first")], "first\nsecond"),
+            Delivery::Unknown,
+            "part of it was sent"
+        );
+        assert_eq!(
+            codex_after([item(THREAD, "later", "reworded")], "/review the branch"),
+            Delivery::Unknown,
+            "a command may be kept in other words"
+        );
+        let model = json!({"type":"response_item","payload":{
+            "type":"message","role":"user","content":[{"type":"input_text","text":"held"}],
+        }});
+        assert_eq!(
+            codex_after([model], "held"),
+            Delivery::Unknown,
+            "it reached the model without its own item"
+        );
+    }
+
+    #[test]
+    fn a_history_that_cannot_be_followed_settles_nothing() {
+        let anchor = format!("{TURN}/anchor");
+        let read = |history: &[u8]| {
+            codex(
+                history,
+                THREAD,
+                [anchor.as_str()].into(),
+                Evidence::new("held", false),
+                true,
+            )
+        };
         let header = json!({"type":"session_meta","payload":{"id":THREAD}});
-        let item = |thread: &str, id: &str, text: &str| {
+        assert_eq!(read(b""), Delivery::Unknown);
+        assert_eq!(
+            read(&lines([header.clone()])),
+            Delivery::Unknown,
+            "the message it was held after is missing"
+        );
+        let mut torn = lines([header, item(THREAD, "anchor", "start")]);
+        assert_eq!(read(&torn), Delivery::NotSent);
+        torn.extend(b"{\"type\":\"event_msg\"");
+        assert_eq!(read(&torn), Delivery::Unknown);
+    }
+
+    #[test]
+    fn a_prompt_without_its_place_can_only_be_shown_unsent() {
+        let history = lines([
+            json!({"type":"session_meta","payload":{"id":THREAD}}),
+            item(THREAD, "first", "held"),
+        ]);
+        let read = |prompt: &str, attachments: bool| {
+            codex(
+                history.as_slice(),
+                THREAD,
+                HashSet::new(),
+                Evidence::new(prompt, attachments),
+                false,
+            )
+        };
+        assert_eq!(read("held", false), Delivery::Unknown);
+        assert_eq!(read("never sent", false), Delivery::NotSent);
+        assert_eq!(read("never sent", true), Delivery::Unknown);
+        assert_eq!(read("", true), Delivery::Unknown);
+    }
+
+    #[test]
+    fn claude_keeps_a_message_taken_into_a_running_turn_as_the_readers() {
+        let taken = |prompt: &str, kind: &str| {
             json!({
-                "type":"event_msg",
-                "payload":{
-                    "type":"item_completed","thread_id":thread,"turn_id":TURN,
-                    "item":{"id":id,"type":"UserMessage","content":[{"type":"text","text":text}]},
+                "type":"attachment","sessionId":THREAD,"uuid":"taken","parentUuid":"anchor",
+                "attachment":{
+                    "type":"queued_command","commandMode":"prompt","source_uuid":"sent",
+                    "origin":{"kind":kind},"prompt":prompt,
                 },
             })
         };
-        let start = [
-            header,
-            item(THREAD, "earlier", "held"),
-            item(THREAD, "anchor", "held"),
-        ];
-        let key = format!("{TURN}/anchor");
-        let earlier = lines(
-            start
-                .clone()
-                .into_iter()
-                .chain([item("other", "later", "held")]),
+        let reply = json!({
+            "type":"assistant","sessionId":THREAD,"uuid":"reply","parentUuid":"taken",
+            "message":{"role":"assistant","content":"Done."},
+        });
+        let after = |row: Value| {
+            claude_after(
+                &lines([input("anchor", None, "start"), row, reply.clone()]),
+                "held",
+            )
+        };
+        assert_eq!(after(taken("held", "human")), Delivery::Sent);
+        assert_eq!(after(taken("held", "peer")), Delivery::Unknown);
+        let waiting = json!({
+            "type":"queue-operation","operation":"enqueue","sessionId":THREAD,"content":"held",
+        });
+        assert_eq!(
+            claude_after(&lines([input("anchor", None, "start"), waiting]), "held"),
+            Delivery::Unknown,
+            "it was queued, and the history doesn't say it was read"
         );
-        assert!(!codex(
-            earlier.as_slice(),
-            THREAD,
-            [key.as_str()].into(),
-            "held"
-        ));
-        let later = lines(
-            start
-                .into_iter()
-                .chain([item(THREAD, "later", "held\nmore")]),
+        assert_eq!(
+            claude_after(&lines([input("anchor", None, "held")]), "held"),
+            Delivery::NotSent
         );
-        assert!(codex(
-            later.as_slice(),
-            THREAD,
-            [key.as_str()].into(),
-            "held"
-        ));
     }
 
     #[test]
     fn claude_skips_a_sibling_replay_and_can_find_a_prompt_far_behind_the_tip() {
-        let input = |id: &str, parent: Option<&str>, text: &str| {
-            json!({
-                "type":"user","sessionId":THREAD,"uuid":id,"parentUuid":parent,
-                "message":{"role":"user","content":text},
-            })
-        };
         let start = [
             input("first", None, "held"),
             input("anchor", Some("first"), "held"),
             input("sibling", Some("anchor"), "held"),
             input("branch", Some("anchor"), "another prompt"),
         ];
-        let required = HashSet::from(["anchor"]);
         let sibling = lines(start.clone());
-        assert!(!claude(
-            sibling.as_slice(),
-            THREAD,
-            required.clone(),
-            "held"
-        ));
+        assert_eq!(claude_after(&sibling, "held"), Delivery::Unknown);
         let mut meta = input("meta", Some("sibling"), "injected");
         meta["isMeta"] = json!(true);
         let hidden_tip = lines(start.clone().into_iter().chain([meta]));
-        assert!(!claude(
-            hidden_tip.as_slice(),
-            THREAD,
-            required.clone(),
-            "held"
-        ));
+        assert_eq!(claude_after(&hidden_tip, "held"), Delivery::Unknown);
         let mut child = input("child", Some("sent"), "side conversation");
         child["isSidechain"] = json!(true);
         let hidden_child = lines(
@@ -409,23 +701,13 @@ mod tests {
                 .into_iter()
                 .chain([input("sent", Some("anchor"), "held"), child]),
         );
-        assert!(!claude(
-            hidden_child.as_slice(),
-            THREAD,
-            required.clone(),
-            "held"
-        ));
+        assert_eq!(claude_after(&hidden_child, "held"), Delivery::Unknown);
         let rewritten = lines(start.clone().into_iter().chain([
             input("sent", Some("branch"), "held"),
             input("confirmed", Some("sent"), "unrelated"),
             input("sent", Some("branch"), "revised"),
         ]));
-        assert!(!claude(
-            rewritten.as_slice(),
-            THREAD,
-            required.clone(),
-            "held"
-        ));
+        assert_eq!(claude_after(&rewritten, "held"), Delivery::Unknown);
         let mut history = lines(
             start
                 .into_iter()
@@ -440,6 +722,6 @@ mod tests {
             })]));
             parent = id;
         }
-        assert!(claude(history.as_slice(), THREAD, required, "held"));
+        assert_eq!(claude_after(&history, "held"), Delivery::Sent);
     }
 }
