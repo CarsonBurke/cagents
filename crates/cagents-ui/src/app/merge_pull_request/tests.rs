@@ -38,6 +38,7 @@ fn question(against: Vec<Against>, held: Option<Held>) -> Question {
             methods: vec![MergeMethod::Squash],
             against,
             held,
+            without_checks: false,
         },
         message: Some(MergeMessage {
             title: "Keep the cache warm (#1)".into(),
@@ -164,6 +165,28 @@ fn enter_merges_nothing_while_something_stands_against_it() {
         "merging despite it is no answer to open on"
     );
     assert!(confirms(&typed(&app, confirm_focus_id(), enter(false))));
+}
+
+/// A push so recent that its checks may not have started is no ready one,
+/// while a repository without checks says so and is.
+#[test]
+fn checks_that_may_still_start_need_a_choice_and_no_checks_are_said() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(
+        &mut app,
+        question(vec![Against::ChecksMayStart], None),
+    ));
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    assert!(!confirms(&typed(&app, confirm_focus_id(), enter(false))));
+    assert_eq!(dialog(&mut app).checks_note(), None);
+
+    let mut unchecked = question(Vec::new(), None);
+    unchecked.standing.without_checks = true;
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(&mut app, unchecked));
+    assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
+    assert_eq!(dialog(&mut app).checks_note(), Some("No checks"));
 }
 
 /// Commits that came since the page was read stand against it, as does any

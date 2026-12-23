@@ -55,8 +55,17 @@ fn repository(status: &str, verdict: Option<&str>, checks: &[Value]) -> Value {
     })
 }
 
+/// A day after `repository`'s pull request last changed.
+const NOW: u64 = CHANGED + 24 * 60 * 60 * 1000;
+/// 2026-11-01T00:00:00Z.
+const CHANGED: u64 = 1_793_491_200_000;
+
 fn standing(repository: &Value) -> Standing {
-    Standing::read(repository, &key().repository, Some(&[])).unwrap()
+    standing_at(repository, NOW)
+}
+
+fn standing_at(repository: &Value, now_unix_ms: u64) -> Standing {
+    Standing::read(repository, &key().repository, Some(&[]), now_unix_ms).unwrap()
 }
 
 fn objection(review: &str) -> Objection {
@@ -121,9 +130,9 @@ fn what_github_will_not_merge_is_held_and_says_why() {
 fn reviews_that_were_not_all_read_hold_it_and_ones_that_object_stand_against_it() {
     let repository = repository("CLEAN", None, &[]);
     let key = key().repository;
-    let unread = Standing::read(&repository, &key, None).unwrap();
+    let unread = Standing::read(&repository, &key, None, NOW).unwrap();
     assert_eq!(unread.held, Some(Held::ReviewsUnread));
-    let read = Standing::read(&repository, &key, Some(&[objection("R1")])).unwrap();
+    let read = Standing::read(&repository, &key, Some(&[objection("R1")]), NOW).unwrap();
     assert_eq!(read.held, None);
     assert_eq!(
         said(&read.against),
@@ -163,6 +172,35 @@ fn checks_stand_against_it_by_their_last_run() {
         let read = standing(&repository(status, verdict, &[]));
         assert_eq!(read.against, [Against::Checks], "{status}");
     }
+}
+
+/// Right after a push GitHub lists no checks for a repository that has some,
+/// and the question says so for as long as the list of work does.
+#[test]
+fn checks_that_may_still_start_stand_against_it_and_none_at_all_do_not() {
+    let minute = 60 * 1000;
+    let unchecked = repository("CLEAN", None, &[]);
+    let pushed = standing_at(&unchecked, CHANGED + minute);
+    assert_eq!(pushed.against, [Against::ChecksMayStart]);
+    assert_eq!(pushed.held, None, "it can be merged anyway");
+    assert!(!pushed.without_checks);
+    assert_eq!(
+        said(&pushed.against),
+        ["It changed a few minutes ago, so checks may still start"]
+    );
+    let later = standing_at(&unchecked, CHANGED + 11 * minute);
+    assert!(later.against.is_empty());
+    assert!(later.without_checks);
+
+    // Ones that ran speak for themselves, however lately it changed.
+    let passed = [run("test", "COMPLETED", Some("SUCCESS"), 1)];
+    let checked = repository("CLEAN", Some("SUCCESS"), &passed);
+    let checked = standing_at(&checked, CHANGED + minute);
+    assert!(checked.against.is_empty() && !checked.without_checks);
+    // One that changed nobody knows when may get some.
+    let mut undated = unchecked;
+    undated["pullRequest"]["updatedAt"] = json!(null);
+    assert_eq!(standing(&undated).against, [Against::ChecksMayStart]);
 }
 
 /// Checks GitHub's answer leaves out aren't taken for having none.
@@ -467,6 +505,23 @@ mod acting {
         plain.despite.clear();
         let reason = failure(forge.merge(plain));
         assert!(reason.contains("1 check didn't pass: test"), "{reason}");
+        assert_eq!(forge.merges(), 0);
+        assert!(matches!(
+            forge.merge(confirmed(&question)),
+            Reply::Merged { .. }
+        ));
+    }
+
+    #[test]
+    fn right_after_a_push_it_is_merged_only_when_the_person_said_so() {
+        let forge = Forge::new(squash_only("CLEAN", None, &[]));
+        forge.change(|it| it["updatedAt"] = jiff::Timestamp::now().to_string().into());
+        let question = forge.question();
+        assert_eq!(question.standing.against, [Against::ChecksMayStart]);
+        let mut plain = confirmed(&question);
+        plain.despite.clear();
+        let reason = failure(forge.merge(plain));
+        assert!(reason.contains("checks may still start"), "{reason}");
         assert_eq!(forge.merges(), 0);
         assert!(matches!(
             forge.merge(confirmed(&question)),

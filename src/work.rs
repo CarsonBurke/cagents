@@ -12,7 +12,7 @@ use crate::{
 };
 
 pub use cagents_repository::work::{
-    ACTIVE_WINDOW_MS, Activity, ActivitySource, CHECKS_START_WITHIN, Check, CheckOutcome,
+    ACTIVE_WINDOW_MS, Activity, ActivitySource, Check, CheckOutcome,
     CheckState, Checks, ClearingPlan, Column, Comparison, ConversationIssue,
     ConversationPullRequest, ConversationPullRequests, ConversationWorktree, DAY_MS,
     DEFAULT_STALE_AFTER_DAYS, DiffStat, Dirty, Forge, Head, HeadComparison, IssueState, ItemKey,

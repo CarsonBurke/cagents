@@ -724,7 +724,21 @@ pub struct PullRequest {
 }
 
 /// How long after a push a pull request with no checks may still get some.
-pub const CHECKS_START_WITHIN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const CHECKS_START_WITHIN_MS: u64 = 10 * 60 * 1000;
+
+/// Whether a pull request without checks, which GitHub last saw change at
+/// `updated_at_unix_ms`, may still get some. Right after a push, GitHub lists
+/// none for a repository that has some. One that changed nobody knows when may.
+pub fn checks_may_start(updated_at_unix_ms: Option<u64>, now_unix_ms: u64) -> bool {
+    updated_at_unix_ms
+        .is_none_or(|updated| now_unix_ms.saturating_sub(updated) <= CHECKS_START_WITHIN_MS)
+}
+
+/// The moment GitHub writes as `time`.
+pub(crate) fn github_time_unix_ms(time: &str) -> Option<u64> {
+    let seconds = crate::timestamp::parse_rfc3339(time)?;
+    u64::try_from(seconds).ok()?.checked_mul(1000)
+}
 
 /// One read of GitHub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -779,8 +793,7 @@ impl PullRequest {
 
     /// When GitHub last saw it change: a push, a comment, a review or an edit.
     pub fn updated_at_unix_ms(&self) -> Option<u64> {
-        let seconds = crate::timestamp::parse_rfc3339(&self.updated_at)?;
-        u64::try_from(seconds).ok()?.checked_mul(1000)
+        github_time_unix_ms(&self.updated_at)
     }
 }
 

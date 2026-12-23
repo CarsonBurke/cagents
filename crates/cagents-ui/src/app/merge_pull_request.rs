@@ -166,6 +166,13 @@ impl Dialog {
         }
     }
 
+    /// That nothing checks it, which doesn't stand against it but is no pass
+    /// either.
+    fn checks_note(&self) -> Option<&'static str> {
+        let standing = &self.question.as_ref()?.standing;
+        (standing.held.is_none() && standing.without_checks).then_some("No checks")
+    }
+
     /// Whether merging it is all that is left to do about it, with nothing the
     /// person should look at first.
     fn ready(&self) -> bool {
@@ -755,6 +762,7 @@ impl Dialog {
                             "Its commits go in as they are and keep their messages.",
                         ));
                     }
+                    rows.extend(self.checks_note().map(notice_detail));
                     rows.extend(self.against(question));
                 }
             },
