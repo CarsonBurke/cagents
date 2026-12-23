@@ -1018,6 +1018,7 @@ dependencies = [
  "bitflags 2.13.1",
  "blake3",
  "cagents-ids",
+ "cagents-link",
  "cagents-mobile-api",
  "cagents-os",
  "cagents-repository",
@@ -1138,6 +1139,7 @@ version = "0.2.20"
 dependencies = [
  "base64 0.22.1",
  "cagents",
+ "cagents-link",
  "cagents-mobile-api",
  "cagents-terminal-client",
  "cagents-work-client",

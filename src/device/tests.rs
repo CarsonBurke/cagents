@@ -1500,6 +1500,118 @@ fn a_profile_for_another_carrier_is_kept_and_listed_but_never_dialled_over_ssh()
     );
 }
 
+/// A paired computer is saved by its ID, never by the alias that stands for
+/// it in `host`, and is connected to like any other device.
+#[test]
+fn a_paired_computer_is_saved_by_its_id_and_connected_over_ssh() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let id = link::PeerId::new([7; 32]);
+    let studio = Device::paired("studio".into(), id, "cagents".into());
+    save_to_path(&path, studio.clone()).unwrap();
+    let entry = serde_json::json!({
+        "name": "studio",
+        "executable": "cagents",
+        "carrier": {"kind": "ssh-over-iroh", "endpoint": id.to_string()},
+    });
+    let written =
+        || -> serde_json::Value { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
+    assert_eq!(written()["devices"][0], entry);
+    assert_eq!(
+        saved_from_path(&path, "studio").unwrap(),
+        Some(studio.clone())
+    );
+    assert_eq!(studio.peer(), Some(id));
+    assert_eq!(studio.ssh_host(), None);
+
+    // Saving it again, or another device, leaves its profile as it was.
+    save_to_path(&path, studio.clone()).unwrap();
+    save_to_path(&path, profile("zoo", "zoo-host", "cagents")).unwrap();
+    assert_eq!(written()["devices"][0], entry);
+
+    // Only that connection is forgotten, not another of its name.
+    assert!(!forget_in_path(&path, &profile("studio", "studio", "cagents")).unwrap());
+    assert!(forget_in_path(&path, &studio).unwrap());
+    assert!(!forget_in_path(&path, &studio).unwrap());
+    assert_eq!(saved_from_path(&path, "studio").unwrap(), None);
+    assert!(saved_from_path(&path, "zoo").unwrap().is_some());
+}
+
+/// Every SSH to a paired computer goes through its tunnel and trusts only
+/// what pairing saved; no other device's SSH changes.
+#[test]
+fn only_a_paired_computers_ssh_goes_through_the_tunnel() {
+    let arguments = |command: Command| -> Vec<String> {
+        command
+            .get_args()
+            .map(|argument| argument.to_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(
+        !arguments(plain_ssh("studio"))
+            .iter()
+            .any(|argument| argument.contains("Proxy") || argument == "-F")
+    );
+    let id = link::PeerId::new([7; 32]);
+    let host = Device::paired("studio".into(), id, "cagents".into()).host;
+    for command in [
+        plain_ssh(&host),
+        ssh(&host, Some("/run/control")),
+        session_ssh(&host, &shared_ssh::Route::Alone),
+    ] {
+        let arguments = arguments(command);
+        let option = |name: &str| {
+            arguments
+                .iter()
+                .find_map(|argument| argument.strip_prefix(&format!("{name}=")))
+                .unwrap_or_else(|| panic!("{name} in {arguments:?}"))
+                .to_owned()
+        };
+        assert!(arguments.windows(2).any(|pair| pair == ["-F", "none"]));
+        assert_eq!(option("StrictHostKeyChecking"), "yes");
+        assert_eq!(option("IdentitiesOnly"), "yes");
+        assert_eq!(option("IdentityAgent"), "none");
+        assert!(option("UserKnownHostsFile").contains(&id.to_string()));
+        assert!(option("IdentityFile").contains(&id.to_string()));
+        let proxy = option("ProxyCommand");
+        assert!(proxy.contains(" connect --link "), "{proxy}");
+        assert!(proxy.contains("cagents-link"), "{proxy}");
+    }
+}
+
+/// What the tunnel says stands alone: no SSH command to check, no alias.
+#[test]
+fn a_paired_computer_that_cannot_be_reached_says_why_in_whole_sentences() {
+    let device = Device::paired(
+        "studio".into(),
+        link::PeerId::new([7; 32]),
+        "cagents".into(),
+    );
+    let refused = cagents_link::failure::Failure::Refused.to_string();
+    let detail = ForwardingDiagnostics {
+        tail: format!(
+            "{}{refused}\nproxy dialer did not pass back a connection\n",
+            cagents_link::failure::MARK
+        ),
+        ..Default::default()
+    };
+    use std::os::unix::process::ExitStatusExt;
+    let (reason, _) = ssh_exit_diagnostics(
+        &device,
+        std::process::ExitStatus::from_raw(255 << 8),
+        &detail,
+        true,
+    );
+    let said = Unreachable {
+        device: device.name.clone(),
+        reason: reason.unwrap(),
+        recovery: CarrierDiagnostics::Ssh.recovery(&device),
+        connection: None,
+    }
+    .to_string();
+    assert_eq!(said, format!("studio could not be reached: {refused}"));
+}
+
 #[test]
 fn only_another_carrier_can_leave_out_the_host() {
     let directory = tempfile::tempdir().unwrap();
@@ -2471,7 +2583,7 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
     };
     let lead = Route::Lead(master.clone());
     assert_eq!(
-        session_ssh(&lead).get_program(),
+        session_ssh("studio", &lead).get_program(),
         if cfg!(target_os = "linux") {
             "systemd-run"
         } else {
@@ -2481,7 +2593,7 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
     if cfg!(target_os = "linux") {
         // The scope comes from the user's own manager, whatever runtime
         // directory this process has; SSH in it gets this process's back.
-        let scope = session_ssh(&lead);
+        let scope = session_ssh("studio", &lead);
         let environment = scope.get_envs().collect::<Vec<_>>();
         let manager = crate::user_runtime::user_manager_runtime();
         assert!(environment.contains(&(
@@ -2495,7 +2607,7 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
             assert!(scope.get_args().any(|argument| argument == setting));
         }
     }
-    let plain = arguments(plain_ssh());
+    let plain = arguments(plain_ssh("studio"));
     // What a session adds to those: compression, whatever its route, then
     // how it shares a master.
     let options = |command: Command| {
@@ -2504,7 +2616,7 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
         added[2..].to_vec()
     };
     assert_eq!(
-        options(session_ssh(&lead)),
+        options(session_ssh("studio", &lead)),
         [
             "-o",
             "ControlMaster=auto",
@@ -2520,7 +2632,7 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
     // A session that joins rides a master that listens, and never starts
     // one.
     assert_eq!(
-        options(session_ssh(&Route::Join(master.clone()))),
+        options(session_ssh("studio", &Route::Join(master.clone()))),
         [
             "-o",
             "ControlMaster=no",
@@ -2528,7 +2640,7 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
             "ControlPath=/run/user/1000/cagents/ssh/0123456789ab-2"
         ]
     );
-    assert!(options(session_ssh(&Route::Alone)).is_empty());
+    assert!(options(session_ssh("studio", &Route::Alone)).is_empty());
     assert!(!plain.iter().any(|argument| argument.contains("Control")));
 
     let persist = |command: Command| {
@@ -2545,11 +2657,11 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
     };
     let control = master.control.as_str();
     for command in [
-        session_ssh(&lead),
-        session_ssh(&Route::Join(master.clone())),
-        session_ssh(&Route::Alone),
-        ssh(Some(control)),
-        ssh(None),
+        session_ssh("studio", &lead),
+        session_ssh("studio", &Route::Join(master.clone())),
+        session_ssh("studio", &Route::Alone),
+        ssh("studio", Some(control)),
+        ssh("studio", None),
     ] {
         assert!(
             persist(command).is_none_or(|seconds| (1..=300).contains(&seconds)),

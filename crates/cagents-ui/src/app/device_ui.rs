@@ -549,10 +549,7 @@ impl Default for State {
             devices: std::iter::once("local".to_owned())
                 .chain(devices.iter().map(|device| device.name.clone()))
                 .collect(),
-            device_hosts: devices
-                .into_iter()
-                .map(|device| (device.name, device.host))
-                .collect(),
+            device_hosts: devices.into_iter().map(device_route).collect(),
             relay_statuses: BTreeMap::new(),
             relay_status_generation: 0,
             choosing: false,
@@ -565,6 +562,11 @@ impl Default for State {
             probe: LostProbe::default(),
         }
     }
+}
+/// A device's name, and how this computer reaches it in a few words.
+fn device_route(device: crate::device::Device) -> (String, String) {
+    let route = device.ssh_host().unwrap_or("Paired computer").to_owned();
+    (device.name, route)
 }
 /// A listed file's menu entry, which opens it in this computer's app.
 #[derive(Clone, Copy, PartialEq, Eq)]

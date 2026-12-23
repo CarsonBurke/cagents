@@ -91,6 +91,11 @@ pub async fn run(options: Options, stop: impl Future<Output = ()>) -> io::Result
         vec![SSH.to_vec()],
     )
     .await?;
+    // Nothing else has made the runtime directory yet when this starts as the
+    // computer does.
+    if let Some(directory) = options.socket.parent() {
+        cagents_os::secure_file::prepare_private_directory(directory)?;
+    }
     // The port is this process's now, so no other is serving at this socket.
     match std::fs::remove_file(&options.socket) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),

@@ -21,6 +21,7 @@ mod carrier;
 use carrier::{Carrier, Greeting, Link, LinkEnd, LinkLifecycle, StartFailure};
 mod identity;
 mod key;
+pub mod link;
 #[cfg(feature = "host")]
 #[doc(hidden)]
 pub use identity::load_or_create as load_or_create_id;
@@ -55,12 +56,38 @@ pub mod window_retirement;
 pub struct Device {
     pub name: String,
     /// An SSH config Host alias, optionally user@host. Options are forbidden.
+    /// A paired computer has none to show ([`Device::ssh_host`]), and an alias
+    /// of its own here ([`link`]).
     pub host: String,
     /// Absolute path, `~/` path in the device user's home, or shell command
     /// name of the remote CLI.
     #[serde(default = "default_executable")]
     pub executable: String,
 }
+
+impl Device {
+    /// A device for the computer paired with this one as `peer`.
+    pub fn paired(name: String, peer: link::PeerId, executable: String) -> Self {
+        Self {
+            name,
+            host: link::host(peer),
+            executable,
+        }
+    }
+
+    /// The computer this device reaches through a tunnel, if it is a paired
+    /// one.
+    pub fn peer(&self) -> Option<link::PeerId> {
+        link::peer(&self.host)
+    }
+
+    /// What someone would give `ssh` to reach it, unless it is a paired
+    /// computer, which SSH alone cannot reach.
+    pub fn ssh_host(&self) -> Option<&str> {
+        self.peer().is_none().then_some(self.host.as_str())
+    }
+}
+
 const DEFAULT_EXECUTABLE: &str = "cagents";
 
 fn default_executable() -> String {
@@ -79,21 +106,35 @@ struct Devices {
 struct SavedDevice {
     device: Device,
     /// How to reach the device, kept as written so that saving another
-    /// profile loses nothing a newer version added. SSH when absent.
+    /// profile loses nothing a newer version added. SSH when absent, unless
+    /// the device is a paired computer about to be saved.
     carrier: Option<Box<serde_json::value::RawValue>>,
     device_id: Option<DeviceId>,
     extra: BTreeMap<String, Box<serde_json::value::RawValue>>,
 }
 
+/// Where a profile says its device is. A paired computer is where its carrier
+/// says, whatever `host` the profile has beside that.
+fn saved_host(
+    host: Option<String>,
+    carrier: Option<&serde_json::value::RawValue>,
+) -> Option<String> {
+    carrier.and_then(link::carried).map(link::host).or(host)
+}
+
 impl SavedDevice {
-    /// What the profile says it connects over, unless that is SSH. Anything
-    /// that doesn't plainly say SSH counts as something else.
+    /// What the profile says it connects over, unless that is SSH, on its own
+    /// or through a paired computer's tunnel. Anything that doesn't plainly
+    /// say so counts as something else.
     fn other_carrier(&self) -> Option<String> {
         #[derive(Deserialize)]
         struct Carrier {
             kind: String,
         }
         let carrier = self.carrier.as_ref()?;
+        if link::carried(carrier).is_some() {
+            return None;
+        }
         match serde_json::from_str::<Carrier>(carrier.get()) {
             Ok(Carrier { kind }) if kind == "ssh" => None,
             Ok(Carrier { kind }) => Some(format!("{kind:?}")),
@@ -194,10 +235,15 @@ impl Serialize for SavedDevice {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         // Only a carrier other than SSH may leave its profile without a host.
-        let host = (!self.device.host.is_empty()).then_some(&self.device.host);
+        let host = self.device.ssh_host().filter(|host| !host.is_empty());
+        let paired = match (&self.carrier, self.device.peer()) {
+            (None, Some(peer)) => Some(link::carrier(peer).map_err(serde::ser::Error::custom)?),
+            _ => None,
+        };
+        let carrier = self.carrier.as_ref().or(paired.as_ref());
         let len = 2
             + usize::from(host.is_some())
-            + usize::from(self.carrier.is_some())
+            + usize::from(carrier.is_some())
             + usize::from(self.device_id.is_some())
             + self.extra.len();
         let mut map = serializer.serialize_map(Some(len))?;
@@ -206,7 +252,7 @@ impl Serialize for SavedDevice {
             map.serialize_entry("host", host)?;
         }
         map.serialize_entry("executable", &self.device.executable)?;
-        if let Some(carrier) = &self.carrier {
+        if let Some(carrier) = carrier {
             map.serialize_entry("carrier", carrier)?;
         }
         if let Some(device_id) = &self.device_id {
@@ -239,13 +285,15 @@ impl<'de> Deserialize<'de> for SavedDevice {
                 let name = seq
                     .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                let host = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                let host = Some(
+                    seq.next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?,
+                );
                 let executable = seq.next_element()?.unwrap_or_else(default_executable);
                 let carrier = seq
                     .next_element::<Option<Box<serde_json::value::RawValue>>>()?
                     .flatten();
+                let host = saved_host(host, carrier.as_deref()).unwrap_or_default();
                 let device_id = seq.next_element::<Option<DeviceId>>()?.flatten();
                 Ok(SavedDevice {
                     device: Device {
@@ -308,6 +356,8 @@ impl<'de> Deserialize<'de> for SavedDevice {
                 }
                 let name = name.ok_or_else(|| serde::de::Error::missing_field("name"))?;
                 let executable = executable.unwrap_or_else(default_executable);
+                let carrier: Option<Box<serde_json::value::RawValue>> = carrier.flatten();
+                let host = saved_host(host, carrier.as_deref());
                 let missing_host = host.is_none();
                 let saved = SavedDevice {
                     device: Device {
@@ -315,7 +365,7 @@ impl<'de> Deserialize<'de> for SavedDevice {
                         host: host.unwrap_or_default(),
                         executable,
                     },
-                    carrier: carrier.flatten(),
+                    carrier,
                     device_id: device_id.flatten(),
                     extra,
                 };
@@ -962,7 +1012,7 @@ pub enum CarrierDiagnostics {
 impl CarrierDiagnostics {
     fn peer_label(self, device: &Device) -> &str {
         match self {
-            Self::Ssh => &device.host,
+            Self::Ssh => device.ssh_host().unwrap_or(&device.name),
             Self::Peer(_) => &device.name,
         }
     }
@@ -976,6 +1026,7 @@ impl CarrierDiagnostics {
 
     fn recovery(self, device: &Device) -> Recovery {
         match self {
+            Self::Ssh if device.peer().is_some() => Recovery::Link,
             Self::Ssh => Recovery::ssh(device),
             Self::Peer(_) => Recovery::Retry,
         }
@@ -1721,8 +1772,8 @@ fn ssh_command_hint(host: &str, executable: &str, arguments: &str) -> String {
 /// processes, so closing the window or finishing a command leaves no usable
 /// transport behind. A multiplexed session's master is shared instead; see
 /// [`session_ssh`].
-fn ssh(control: Option<&str>) -> Command {
-    let mut command = plain_ssh();
+fn ssh(host: &str, control: Option<&str>) -> Command {
+    let mut command = plain_ssh(host);
     share_master(&mut command, control);
     command
 }
@@ -1746,13 +1797,13 @@ fn share_master(command: &mut Command, control: Option<&str>) {
 /// and is never told to exit by cagents. A session that joins only rides a
 /// master that listens. One on its own adds no control options, so the
 /// user's own multiplexing applies, as it did before masters were shared.
-fn session_ssh(route: &shared_ssh::Route) -> Command {
+fn session_ssh(host: &str, route: &shared_ssh::Route) -> Command {
     use shared_ssh::Route;
     let mut command = match route {
         Route::Lead(_) => shared_ssh::scope::ssh(),
         Route::Join(_) | Route::Alone => Command::new("ssh"),
     };
-    ssh_options(&mut command);
+    ssh_options(&mut command, host);
     compress_stream(&mut command);
     match route {
         Route::Lead(master) => command.args([
@@ -1776,12 +1827,13 @@ fn session_ssh(route: &shared_ssh::Route) -> Command {
     };
     command
 }
-fn plain_ssh() -> Command {
+fn plain_ssh(host: &str) -> Command {
     let mut command = Command::new("ssh");
-    ssh_options(&mut command);
+    ssh_options(&mut command, host);
     command
 }
-fn ssh_options(command: &mut Command) {
+/// What every SSH to `host` is given, whatever it is for.
+fn ssh_options(command: &mut Command, host: &str) {
     // A session's capability is this computer's alone; on the device it
     // proves itself through a link instead. A `SendEnv` must not carry it.
     command.env_remove(crate::agent_execution::AUTHORITY_ENV);
@@ -1793,6 +1845,9 @@ fn ssh_options(command: &mut Command) {
         "-o",
         "ServerAliveCountMax=3",
     ]);
+    if let Some(peer) = link::peer(host) {
+        link::ssh_options(command, peer);
+    }
 }
 /// Conversations and terminals are text, which shrinks several times over,
 /// and a chat opens only once its window has crossed. Only the connections
@@ -1801,7 +1856,7 @@ fn compress_stream(command: &mut Command) {
     command.args(["-o", "Compression=yes"]);
 }
 fn bridge_command(transport: &Transport, control: Option<&str>) -> Command {
-    let mut command = plain_ssh();
+    let mut command = plain_ssh(&transport.device.host);
     compress_stream(&mut command);
     share_master(&mut command, control);
     command.args(["--", &transport.device.host]);
@@ -2062,7 +2117,10 @@ fn spawn_stream(
                 .failure
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .diagnostic = Some(format!("Could not start SSH to {}: {error}", device.host));
+                .diagnostic = Some(format!(
+                "Could not start SSH to {}: {error}",
+                CarrierDiagnostics::Ssh.peer_label(device)
+            ));
             status
                 .awaiting
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -2280,7 +2338,7 @@ impl Forwarding {
                     .answered
                     .load(std::sync::atomic::Ordering::Acquire);
             let (unreachable, diagnostic) =
-                ssh_exit_diagnostics(&device.host, status, &detail, before_reach);
+                ssh_exit_diagnostics(device, status, &detail, before_reach);
             *self
                 .status
                 .failure
@@ -3233,6 +3291,32 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
     // Published: what this process names its devices by follows.
     remember_names(&config.document.devices);
     Ok(())
+}
+
+/// Forgets the saved `device`, if it is still saved with that connection.
+/// Says whether it was.
+pub fn forget(device: &Device) -> io::Result<bool> {
+    forget_in_path(&configuration_path()?, device)
+}
+
+fn forget_in_path(path: &Path, device: &Device) -> io::Result<bool> {
+    let target = configuration_target(path)?;
+    let path = target.as_path();
+    let _lock = lock_configuration(path)?;
+    let mut config = read_configuration(path)?;
+    let before = config.document.devices.len();
+    config
+        .document
+        .devices
+        .retain(|saved| !saved.connects_with(device));
+    if config.document.devices.len() == before {
+        return Ok(false);
+    }
+    let bytes = encode_devices_within_limit(&config.document)?
+        .ok_or_else(|| io::Error::other("devices.json exceeds 64 KiB"))?;
+    write_atomic(configuration_directory(path)?, path, ".devices", &bytes)?;
+    sync_bindings_file(path, &config)?;
+    Ok(true)
 }
 
 /// Publishes a complete profile update while the caller holds the configuration lock.

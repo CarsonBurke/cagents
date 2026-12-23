@@ -248,10 +248,7 @@ impl State {
         self.devices = std::iter::once("local".into())
             .chain(devices.iter().map(|device| device.name.clone()))
             .collect();
-        self.device_hosts = devices
-            .into_iter()
-            .map(|device| (device.name, device.host))
-            .collect();
+        self.device_hosts = devices.into_iter().map(device_route).collect();
     }
 
     /// Whether the open file is Markdown, which can be previewed.

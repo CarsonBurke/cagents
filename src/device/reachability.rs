@@ -138,7 +138,13 @@ impl std::error::Error for StartupFailure {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Recovery {
-    Ssh { host: String, executable: String },
+    Ssh {
+        host: String,
+        executable: String,
+    },
+    /// A paired computer. Why it could not be reached already says what to do,
+    /// and no command a person could run would say more.
+    Link,
     Retry,
 }
 
@@ -153,7 +159,7 @@ impl Recovery {
     pub fn ssh_host(&self) -> Option<&str> {
         match self {
             Self::Ssh { host, .. } => Some(host),
-            Self::Retry => None,
+            Self::Link | Self::Retry => None,
         }
     }
 
@@ -168,7 +174,7 @@ impl Recovery {
                 "could not connect to device {device} (SSH host {host}): {error}; verify `{}`",
                 ssh_command_hint(host, executable, "daemon start"),
             ),
-            Self::Retry => {
+            Self::Link | Self::Retry => {
                 let diagnostic = diagnostic.map_or(String::new(), |detail| format!(" ({detail})"));
                 return format!(
                     "could not connect to device {device}: {error}{diagnostic}. Check that its cagents daemon is running, then try again."
@@ -228,6 +234,13 @@ impl fmt::Display for Unreachable {
                 f,
                 "{device}{SSH_UNREACHABLE}{reason}. Check that `ssh {host}` connects without asking for a password, then try again."
             ),
+            Recovery::Link => {
+                write!(f, "{device}{UNREACHABLE}{reason}")?;
+                match reason {
+                    UnreachableReason::Reported(_) => Ok(()),
+                    _ => f.write_str(". Try again."),
+                }
+            }
             Recovery::Retry => {
                 write!(f, "{device}{UNREACHABLE}{reason}")?;
                 if let Some(connection) = connection {
@@ -277,7 +290,7 @@ impl fmt::Display for Unresponsive {
                     "{device}{SSH_UNRESPONSIVE}nothing came back from cagents there within {wait}. A slow login, such as a shell profile or home directory that hangs, or a stuck cagents daemon can cause this: check that `ssh {host} true` returns quickly and that `{status}` answers, then try again."
                 )
             }
-            (Recovery::Retry, reached) => {
+            (Recovery::Link | Recovery::Retry, reached) => {
                 let service = match reached {
                     Reached::PeerReached => "cagents there",
                     Reached::BridgeStarted => "its cagents daemon",

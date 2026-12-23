@@ -1,21 +1,27 @@
 //! Translate OpenSSH process output at the carrier boundary.
 use std::process::ExitStatus;
 
-use super::{ForwardingDiagnostics, UnreachableReason};
+use super::{CarrierDiagnostics, Device, ForwardingDiagnostics, UnreachableReason, link};
 
 /// SSH also exits 255 when a remote command is killed by a signal. Only
 /// interpret it as a dial failure if the bridge never showed it was reached.
 pub(super) fn ssh_exit_diagnostics(
-    host: &str,
+    device: &Device,
     exit: ExitStatus,
     detail: &ForwardingDiagnostics,
     before_reach: bool,
 ) -> (Option<UnreachableReason>, String) {
     let unreachable = if before_reach && exit.code() == Some(255) {
-        ssh_reason(&detail.tail).map(UnreachableReason::Reported)
+        if device.peer().is_some() {
+            Some(link::reason(&detail.tail))
+        } else {
+            ssh_reason(&detail.tail)
+        }
+        .map(UnreachableReason::Reported)
     } else {
         None
     };
+    let host = CarrierDiagnostics::Ssh.peer_label(device);
     let diagnostic = if detail.text.is_empty() {
         format!("SSH to {host} exited {exit}")
     } else {

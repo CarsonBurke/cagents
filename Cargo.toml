@@ -151,6 +151,8 @@ cagents-mobile-api = { path = "crates/mobile-api" }
 cagents-os = { path = "crates/cagents-os" }
 # Record and evidence identifiers, re-exported from `model`.
 cagents-ids = { path = "crates/cagents-ids" }
+# What links to paired computers save and say, without the tunnel itself.
+cagents-link = { path = "crates/cagents-link" }
 # GitHub and repository state, re-exported under their old module paths.
 cagents-repository = { path = "crates/cagents-repository" }
 yaml-rust = { workspace = true, optional = true }
