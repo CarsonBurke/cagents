@@ -409,7 +409,7 @@ pub(super) fn prepare(
             }
             let agent_id = crate::agent_execution::console_agent(&terminal.launch)
                 .ok_or("The retained view is not an agent console")?;
-            let (agent, ownership) = {
+            let (mut agent, ownership) = {
                 let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
                 (
                     registry.agent(agent_id)?,
@@ -424,7 +424,7 @@ pub(super) fn prepare(
                 || agent
                     .console
                     .as_ref()
-                    .is_none_or(|old| old.id != terminal.id || old.launch != terminal.launch)
+                    .is_some_and(|old| old.id != terminal.id || old.launch != terminal.launch)
                 || ownership.owner() != &identity.record
             {
                 return Err("The retained view does not own this agent's console".into());
@@ -442,6 +442,15 @@ pub(super) fn prepare(
             for registered in [owned, ownership.source().clone()] {
                 handle.recognize_retained_sources(&[source.clone(), registered.clone()])?;
                 sources.push(registered);
+            }
+            // Its daemon paired this console with the helper, and died before
+            // it could save that the agent has it.
+            if agent.console.is_none() {
+                let bound = agent.session.clone().expect("checked provider binding");
+                agent = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .bind_agent_console(agent_id, &bound, (**terminal).clone())?;
             }
             let (worker, options, aliases) = {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());

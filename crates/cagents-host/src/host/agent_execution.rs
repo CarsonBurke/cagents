@@ -2141,7 +2141,9 @@ fn dispatch(
             "The exact provider changed before prompt dispatch".into(),
         ));
     }
-    if accepted.agent.spec.surface == Surface::Terminal && accepted.agent.console.is_none() {
+    if accepted.agent.spec.surface == Surface::Terminal
+        && consoles::lacks(host, &registry, &accepted.agent, &session)
+    {
         let preserve_output =
             consoles::keeps_output(&registry, &accepted.agent, accepted.run.id).map_err(before)?;
         create_console(
@@ -4365,9 +4367,7 @@ fn create_console(
             .agent(agent)?
             .session
             .ok_or("Provider binding disappeared")?;
-        let in_pane = host.execution().pane_lacks_console(agent);
-        registry.bind_agent_console(agent, &expected, descriptor.session.clone(), in_pane)?;
-        host.execution().set_pane_lacks_console(agent, false);
+        registry.bind_agent_console(agent, &expected, descriptor.session.clone())?;
         Ok::<_, String>(())
     })();
     if let Err(error) = publish {

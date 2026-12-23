@@ -315,3 +315,140 @@ fn a_daemon_killed_before_it_saved_that_a_console_ended_leaves_an_agent_that_goe
     fixture.goes_on(&daemon, 1);
     fixture.close(daemon);
 }
+
+/// Its next prompt opens a console, which its pane shows again.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_daemon_killed_before_the_next_console_leaves_a_pane_that_shows_it_once_it_opens() {
+    let Some((mut fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    fixture.put_away(&daemon).unwrap();
+    assert_eq!(daemon.settled(fixture.agent), None);
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "two");
+    assert_eq!(daemon.settled(fixture.agent), None);
+    fixture.goes_on(&daemon, 1);
+    fixture.close(daemon);
+}
+
+/// The next console started, and neither the helper nor the agent has it.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_console_its_daemon_never_paired_gives_way_to_one_that_is() {
+    let Some((mut fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    let console = daemon.agent(fixture.agent).console.unwrap();
+    fixture.put_away(&daemon).unwrap();
+    crate::host::state::spawn_terminal_view_owned(
+        &daemon.host,
+        EXECUTION_CLIENT,
+        crate::terminal_ipc::TerminalDescriptor::relaunchable(console.id, console.launch, None)
+            .session,
+        Default::default(),
+        None,
+        true,
+    )
+    .unwrap();
+    wait(
+        || fixture.lines("new-views").len() == 2,
+        "the next console never started",
+    );
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "two");
+    assert_eq!(daemon.settled(fixture.agent), None);
+    fixture.goes_on(&daemon, 1);
+    fixture.close(daemon);
+}
+
+/// The helper has the next console, and the agent's record doesn't.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_console_its_daemon_never_recorded_is_the_agents_again() {
+    let Some((mut fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    let alone = fixture.put_away(&daemon).unwrap();
+    consoles::open(&daemon.host, alone.id, None);
+    let console = daemon.settled(fixture.agent).unwrap();
+    daemon
+        .registry
+        .lock()
+        .unwrap()
+        .unbind_agent_console(fixture.agent, &alone, &console)
+        .unwrap();
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "two");
+    assert!(daemon.settled(fixture.agent).is_some());
+    fixture.one_console_runs();
+    fixture.goes_on(&daemon, 1);
+    fixture.close(daemon);
+}
+
+/// The daemon goes on, and what it does next saves what it couldn't.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_console_whose_end_was_not_saved_is_dropped_by_the_next_step() {
+    let Some((mut fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    fail_after_for_test("end");
+    fixture.put_away(&daemon).unwrap_err();
+    fixture.goes_on(&daemon, 1);
+
+    fail_after_for_test("end");
+    fixture.put_away(&daemon).unwrap_err();
+    let alone = fixture.put_away(&daemon).unwrap();
+    assert_eq!(daemon.settled(fixture.agent), None);
+    consoles::open(&daemon.host, alone.id, None);
+    assert!(daemon.settled(fixture.agent).is_some());
+
+    fail_after_for_test("end");
+    fixture.put_away(&daemon).unwrap_err();
+    consoles::open(&daemon.host, alone.id, None);
+    assert!(daemon.settled(fixture.agent).is_some());
+    fixture.one_console_runs();
+    fixture.goes_on(&daemon, 1);
+    fixture.close(daemon);
+}
+
+/// Everything was killed while a daemon replaced the console. The process that
+/// goes on has its own, which a later daemon can replace in turn.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_replacement_that_was_cut_short_leaves_the_next_console_replaceable() {
+    let Some((mut fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    let holders = daemon.holders(fixture.agent);
+    daemon.kill();
+
+    fail_after_for_test("unpair");
+    let daemon = Daemon::start(&fixture.root, "two");
+    let relaunch = |daemon: &Daemon| {
+        let registry = daemon.registry.lock().unwrap();
+        registry.agent_console_relaunch(fixture.agent).unwrap()
+    };
+    assert!(relaunch(&daemon).is_some());
+    for holder in &holders {
+        for process in [&holder.holder, &holder.root] {
+            stop_fixture_process(process);
+            wait(|| process.exited(), "a killed process stayed alive");
+        }
+    }
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "three");
+    fixture.goes_on(&daemon, 2);
+    assert!(relaunch(&daemon).is_none());
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "four");
+    assert!(daemon.settled(fixture.agent).is_some());
+    fixture.goes_on(&daemon, 2);
+    fixture.close(daemon);
+}

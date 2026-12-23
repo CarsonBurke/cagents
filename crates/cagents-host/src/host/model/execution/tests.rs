@@ -1487,7 +1487,7 @@ fn only_the_helper_that_had_a_console_drops_it() {
     };
     let console = opened_by(None);
     registry
-        .bind_agent_console(id, &bound, console.clone(), false)
+        .bind_agent_console(id, &bound, console.clone())
         .unwrap();
     pane.kind = CardKind::Terminal(console.clone());
     registry
@@ -1572,7 +1572,7 @@ fn console_pane_fixture() -> (
         },
     };
     registry
-        .bind_agent_console(accepted.agent.id, &retained, console.clone(), false)
+        .bind_agent_console(accepted.agent.id, &retained, console.clone())
         .unwrap();
     pane.kind = crate::model::CardKind::Terminal(console);
     (registry, directory, accepted, pane)
