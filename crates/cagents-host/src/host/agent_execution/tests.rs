@@ -379,12 +379,47 @@ done
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// A candidate no session wrote, in a channel of `project`.
+fn candidate_in_a_channel(
+    host: &SharedHost,
+    project: &Path,
+) -> (crate::candidates::Candidate, crate::model::ChannelId) {
+    let channel = crate::model::ChannelId::new();
+    registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::CreateChannel {
+            id: channel,
+            repository: project.to_owned(),
+            title: "Candidate".into(),
+            title_source: Default::default(),
+            checkout: None,
+        })
+        .unwrap();
+    let candidate = crate::candidates::Candidate {
+        id: uuid::Uuid::new_v4(),
+        title: "Candidate".into(),
+        description: "Candidate description".into(),
+        project: project.to_owned(),
+        worktree: project.to_owned(),
+        branch: "topic".into(),
+        base_branch: "main".into(),
+        author: None,
+        created_ms: 1,
+        updated_ms: 1,
+        state: crate::candidates::State::Open,
+        channel: Some(channel),
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    (candidate, channel)
+}
+
 #[test]
 fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text() {
-    use crate::{
-        candidates::{Candidate, FeedbackDelivery, State as CandidateState},
-        model::ChannelId,
-    };
+    use crate::candidates::FeedbackDelivery;
 
     if isolated("candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text")
         .is_some()
@@ -395,36 +430,8 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
     let root = path.parent().unwrap();
     std::fs::write(root.join("capture-user-frames"), "").unwrap();
     let project = root.join("project");
-    let channel = ChannelId::new();
     let registry = registry(&host).unwrap();
-    registry
-        .lock()
-        .unwrap()
-        .apply(&ModelEdit::CreateChannel {
-            id: channel,
-            repository: project.clone(),
-            title: "Candidate".into(),
-            title_source: Default::default(),
-            checkout: None,
-        })
-        .unwrap();
-    let candidate = Candidate {
-        id: uuid::Uuid::new_v4(),
-        title: "Candidate".into(),
-        description: "Candidate description".into(),
-        project: project.clone(),
-        worktree: project.clone(),
-        branch: "topic".into(),
-        base_branch: "main".into(),
-        author: None,
-        created_ms: 1,
-        updated_ms: 1,
-        state: CandidateState::Open,
-        channel: Some(channel),
-        last_viewed_ms: None,
-        worktree_gone: false,
-        session_ended: false,
-    };
+    let (candidate, channel) = candidate_in_a_channel(&host, &project);
     let feedback_id = uuid::Uuid::new_v4();
     let text = format!(
         "Candidate {}\n\nsrc/lib.rs:4\nPlease simplify this.",

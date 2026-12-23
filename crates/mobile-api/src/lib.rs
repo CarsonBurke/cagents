@@ -998,7 +998,9 @@ pub struct StartOffer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode_replaced: Option<String>,
     /// The chosen mode isn't offered and neither is a stricter one, so the
-    /// computer refuses a start that names no `permission_mode`.
+    /// person has to choose before a start is sent. The computer refuses one
+    /// that names no `permission_mode` only where the chosen mode is a
+    /// default they set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub must_choose_permission_mode: bool,
     /// The models it can start on, as the provider last listed them. Empty

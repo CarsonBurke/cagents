@@ -430,6 +430,18 @@ impl Defaults {
         }
     }
 
+    /// Whether these are defaults the person set, in Settings or with "Make
+    /// default", rather than what they happened to use last.
+    ///
+    /// Only defaults they set reach a start that shows no choices before it
+    /// happens, as one from the command line, a comment, or a request that
+    /// names no permission mode. What was used last fills only a composer,
+    /// where the person sees it before sending: skipping approvals in one
+    /// chat must not come to mean skipping them where nobody looked.
+    pub fn are_set(&self) -> bool {
+        self.start_with == StartWith::Fixed
+    }
+
     /// The harness chosen, or last used, where this build knows it.
     pub fn chosen_harness(&self) -> Option<Provider> {
         let key = self.harness.as_deref()?;

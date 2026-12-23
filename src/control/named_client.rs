@@ -114,9 +114,9 @@ impl ControlClient {
         )
     }
 
-    /// Starts a new agent on what the person chose for new chats wherever
-    /// `request` leaves it out, and says what stood in for a choice that is
-    /// gone; see [`crate::terminal_ipc::named::StartAgent`]. A daemon that
+    /// Starts a new agent on the defaults the person set for new chats
+    /// wherever `request` leaves something out, and says what stood in for
+    /// one that is gone; see [`crate::terminal_ipc::named::StartAgent`]. A daemon that
     /// predates it starts one on the provider's own defaults, as it always
     /// has.
     pub fn start_agent(

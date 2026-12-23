@@ -18,11 +18,11 @@ mod console;
 /// The providers an agent can be spawned with: those with native chat.
 const CHOOSE_PROVIDER: &str = "Choose --provider claude, codex, agy, muse or omp";
 
-/// The harness the person chose for new chats, for an agent spawned from no
-/// agent's session, and what is said when it stands in for that choice.
-/// `snapshot` is the daemon's Accounts; one that doesn't say what new agents
-/// start with, as an older daemon's or one whose settings can't be read,
-/// leaves the provider to be named.
+/// The harness the person set for new chats, for an agent spawned from no
+/// agent's session, and what is said when another stands in for it. The
+/// provider has to be named where they set none, or `snapshot`, the daemon's
+/// Accounts, doesn't say, as an older daemon's or one whose settings can't be
+/// read.
 fn chosen_harness(
     snapshot: &serde_json::Value,
 ) -> Result<(cagents::agent::Provider, Option<String>), AppError> {
@@ -31,6 +31,7 @@ fn chosen_harness(
     let defaults: Defaults = snapshot
         .get("new_agents")
         .and_then(|defaults| serde::Deserialize::deserialize(defaults).ok())
+        .filter(Defaults::are_set)
         .ok_or_else(unnamed)?;
     let computer = Computer::read(snapshot);
     let harness = defaults.harness(None, |provider| computer.standing(provider));
@@ -1972,8 +1973,9 @@ fn submitted(
     acceptance(session, command, accepted, start, retried, key, wait, show)
 }
 
-/// Starts a new agent on what `request` names and, for the rest, what the
-/// person chose for new chats. Says what stood in for a choice that is gone.
+/// Starts a new agent on what `request` names and, for the rest, the
+/// defaults the person set for new chats. Says what stood in for one that is
+/// gone.
 fn spawned(
     session: &mut Session,
     request: Submit,

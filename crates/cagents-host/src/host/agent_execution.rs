@@ -512,9 +512,9 @@ impl From<Accepted> for Started {
 }
 
 /// Starts the agent `request` asks for. What a person's request leaves out
-/// is what they chose for new chats: always its permission mode, and its
-/// model and effort where `unnamed` says so. An agent's own request keeps to
-/// its caller's mode instead.
+/// is the default they set for new chats, if they set one: always its
+/// permission mode, and its model and effort where `unnamed` says so. An
+/// agent's own request keeps to its caller's mode instead.
 ///
 /// The supplied callback can release control admission for the provider read.
 /// It must return with admission held again before the request can commit.

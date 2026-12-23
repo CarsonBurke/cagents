@@ -4,7 +4,7 @@ use super::{SharedHost, caller, registry};
 use crate::host::chat::Availability;
 use crate::host::model::Registry;
 use crate::{
-    account::AccountId,
+    account::{AccountId, probe},
     agent::{ActivityState, Provider},
     agent_execution::{
         Accepted, Authority, Destination, Lineage, Origin, Placement, Spec, State, Submit, Surface,
@@ -502,15 +502,31 @@ fn choose_provider(
             })
     });
     let settings = super::starting::settings()?;
-    let computer = crate::device_service::computer(&settings);
-    // As a new chat beside the author's starts.
-    Defaults::of(&settings)
-        .harness(author_provider, |provider| computer.standing(provider))
-        .provider
-        .ok_or_else(|| {
-            "No enabled native provider is installed. Choose a provider for the feedback session."
-                .into()
+    let defaults = Defaults::of(&settings);
+    let provider = if defaults.are_set() {
+        let computer = crate::device_service::computer(&settings);
+        defaults
+            .harness(None, |provider| computer.standing(provider))
+            .provider
+    } else {
+        let installed = probe::provider_installations(probe::current_search_path().as_deref());
+        // Match the order in the automation provider picker when the author
+        // does not suggest an installed provider.
+        let providers = [
+            Provider::Claude,
+            Provider::Codex,
+            Provider::Antigravity,
+            Provider::Muse,
+            Provider::Omp,
+        ];
+        author_provider.into_iter().chain(providers).find(|provider| {
+            provider.has_native_chat() && settings.uses_provider(*provider) && installed[provider]
         })
+    };
+    provider.ok_or_else(|| {
+        "No enabled native provider is installed. Choose a provider for the feedback session."
+            .into()
+    })
 }
 
 #[cfg(test)]

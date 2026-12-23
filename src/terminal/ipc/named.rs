@@ -363,10 +363,11 @@ impl Operation for AgentSettings {
     type Reply = crate::agent_execution::AppliedSettings;
 }
 
-/// Starts a new agent as `Submit` does, on what the person chose for new
-/// chats ([`crate::new_agents`]) wherever `request` names no model, reasoning
-/// effort or permission mode, and says what stood in for a choice that is
-/// gone. To `Submit`, a missing model is the provider's own default, which a
+/// Starts a new agent as `Submit` does, on the defaults the person set for
+/// new chats ([`crate::new_agents::Defaults::are_set`]) wherever `request`
+/// names no model, reasoning effort or permission mode, and says what stood
+/// in for one that is gone. Where they set none, those are the provider's
+/// own. To `Submit`, a missing model is always the provider's own, which a
 /// phone offers as a choice. An agent's own request is served as `Submit` is.
 ///
 /// JSON both ways, so either side may be the older one.

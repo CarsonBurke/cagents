@@ -1,74 +1,165 @@
-//! What a new agent starts with where its request doesn't say: the person's
-//! choices for new chats, and never those of an agent that starts another.
+//! What a new agent starts with where its request doesn't say: the defaults
+//! the person set for new chats, never what they only used last, and never
+//! either for an agent that another agent starts.
 
 use super::*;
+use crate::settings::{AppSettings, StartWith};
 
-#[test]
-fn a_person_s_agent_starts_on_their_choices_and_an_agent_s_on_its_own_mode() {
-    if isolated("host::agent_execution::tests::new_chat_defaults::a_person_s_agent_starts_on_their_choices_and_an_agent_s_on_its_own_mode").is_some()
-    {
-        return;
+/// What an agent was started with: its model, effort and permission mode.
+type Named = (Option<String>, Option<String>, Option<String>);
+
+/// Starts that name nothing but a provider, on a computer where Claude was
+/// last used, or is set to start, on a model that skips approvals.
+struct Starts {
+    host: SharedHost,
+    request: Submit,
+    project: std::path::PathBuf,
+}
+
+impl Starts {
+    fn new(start_with: StartWith) -> Self {
+        let (host, request, executable) = fixture();
+        let path = crate::instance::settings_path().unwrap();
+        let mut settings = AppSettings::default();
+        settings.new_agents.start_with = start_with;
+        settings.set_new_agent_harness(Some(Provider::Claude));
+        settings.set_chat_model_preference(
+            Provider::Claude,
+            Some("opus".into()),
+            Some("high".into()),
+        );
+        settings.set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::settings::save(&path, &settings).unwrap();
+        Self {
+            host,
+            request,
+            project: executable.parent().unwrap().join("project"),
+        }
     }
-    let (host, request, _) = fixture();
-    let path = crate::instance::settings_path().unwrap();
-    let mut settings = crate::settings::AppSettings::default();
-    settings.set_chat_model_preference(Provider::Claude, Some("opus".into()), Some("high".into()));
-    settings.set_chat_permission_mode(Provider::Claude, "acceptEdits");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    crate::settings::save(&path, &settings).unwrap();
 
-    let start = |authority: &Authority, key: &str, unnamed| {
-        let mut request = request.clone();
+    fn start(
+        &self,
+        authority: &Authority,
+        key: &str,
+        unnamed: Unnamed,
+        mode: Option<&str>,
+    ) -> Agent {
+        let mut request = self.request.clone();
         let Destination::New(spec) = &mut request.destination else {
             unreachable!()
         };
         spec.provider = Provider::Claude;
         spec.model = None;
         spec.reasoning_effort = None;
-        spec.permission_mode = None;
+        spec.permission_mode = mode.map(str::to_owned);
         let spec = spec.clone();
         request.idempotency_key = key.into();
-        let started = start_new(&host, authority, &request, &spec, unnamed).unwrap();
-        assert_eq!(
-            settled(&host, started.accepted.run.id).state,
-            State::Succeeded
-        );
-        started.accepted.agent
-    };
-    let named = |agent: &Agent| {
-        (
-            agent.spec.model.clone(),
-            agent.spec.reasoning_effort.clone(),
-            agent.spec.permission_mode.clone(),
-        )
-    };
-    let person = Authority::default();
-    let parent = start(&person, "chosen", Unnamed::Chosen);
-    assert_eq!(
-        named(&parent),
-        (
-            Some("opus".into()),
-            Some("high".into()),
-            Some("acceptEdits".into())
-        )
-    );
-    // An older client's request keeps the provider's model, but no path
-    // starts with more freedom than the person chose.
-    let baseline = start(&person, "baseline", Unnamed::Provider);
-    assert_eq!(named(&baseline), (None, None, Some("acceptEdits".into())));
-    // A retry finds its agent, whatever the person has chosen since.
-    settings.set_chat_permission_mode(Provider::Claude, "bypassPermissions");
-    crate::settings::save(&path, &settings).unwrap();
-    let again = start(&person, "chosen", Unnamed::Chosen);
-    assert_eq!(again.id, parent.id);
+        let started = start_new(&self.host, authority, &request, &spec, unnamed).unwrap();
+        self.finished(started.accepted.agent.id)
+    }
 
-    // An agent's agent takes that agent's mode, not the person's choices.
-    let child = start(
-        &agent_authority(&host, parent.id),
-        "child",
-        Unnamed::Chosen,
+    /// As `cagents agent spawn` starts one in a shell of the person's own.
+    fn command_line(&self) -> Agent {
+        self.start(&Authority::default(), "command", Unnamed::Chosen, None)
+    }
+
+    /// As the phone, or an older command line, does.
+    fn phone(&self) -> Agent {
+        self.start(&Authority::default(), "phone", Unnamed::Provider, None)
+    }
+
+    /// As "New session" does with a comment.
+    fn comment(&self) -> Agent {
+        let (candidate, channel) = candidate_in_a_channel(&self.host, &self.project);
+        let crate::candidates::FeedbackDelivery::Started { agent, .. } = candidates::deliver_new(
+            &self.host,
+            &candidate,
+            channel,
+            uuid::Uuid::new_v4(),
+            "Please simplify this.".into(),
+            None,
+            None,
+        )
+        .unwrap() else {
+            panic!("the comment's agent didn't start");
+        };
+        self.finished(agent)
+    }
+
+    /// The agent an agent running in `acceptEdits` starts.
+    fn child(&self) -> Agent {
+        let person = Authority::default();
+        let parent = self.start(&person, "parent", Unnamed::Chosen, Some("acceptEdits"));
+        self.start(
+            &agent_authority(&self.host, parent.id),
+            "child",
+            Unnamed::Chosen,
+            None,
+        )
+    }
+
+    fn finished(&self, agent: AgentId) -> Agent {
+        let registry = registry(&self.host).unwrap();
+        let run = registry.lock().unwrap().latest_agent_run(agent).unwrap();
+        assert_eq!(settled(&self.host, run.id).state, State::Succeeded);
+        registry.lock().unwrap().agent(agent).unwrap()
+    }
+}
+
+fn named(agent: &Agent) -> Named {
+    let spec = &agent.spec;
+    (
+        spec.model.clone(),
+        spec.reasoning_effort.clone(),
+        spec.permission_mode.clone(),
+    )
+}
+
+#[test]
+fn what_was_used_last_reaches_no_start_that_leaves_its_mode_out() {
+    if isolated("host::agent_execution::tests::new_chat_defaults::what_was_used_last_reaches_no_start_that_leaves_its_mode_out").is_some() {
+        return;
+    }
+    let starts = Starts::new(StartWith::LastUsed);
+    // The provider's own configuration decides, as before defaults existed.
+    let providers = (None, None, None);
+    assert_eq!(named(&starts.command_line()), providers);
+    assert_eq!(named(&starts.phone()), providers);
+    assert_eq!(named(&starts.comment()), providers);
+    assert_eq!(
+        named(&starts.child()),
+        (None, None, Some("acceptEdits".into()))
     );
-    assert_eq!(named(&child), (None, None, Some("acceptEdits".into())));
+}
+
+#[test]
+fn a_default_the_person_set_reaches_every_start_of_theirs_and_no_agent_s() {
+    if isolated("host::agent_execution::tests::new_chat_defaults::a_default_the_person_set_reaches_every_start_of_theirs_and_no_agent_s").is_some() {
+        return;
+    }
+    let starts = Starts::new(StartWith::Fixed);
+    let mode = Some("bypassPermissions".to_owned());
+    let set = (Some("opus".to_owned()), Some("high".to_owned()), mode.clone());
+    let command = starts.command_line();
+    assert_eq!(named(&command), set);
+    // The phone names the model it shows, so one it leaves out is the
+    // provider's own.
+    assert_eq!(named(&starts.phone()), (None, None, mode));
+    assert_eq!(named(&starts.comment()), set);
+    // An agent's agent takes that agent's mode, however free the default.
+    assert_eq!(
+        named(&starts.child()),
+        (None, None, Some("acceptEdits".into()))
+    );
+
+    // A retry finds its agent, whatever the person has set since.
+    let path = crate::instance::settings_path().unwrap();
+    let mut settings = crate::settings::load(path.clone()).unwrap();
+    settings.set_chat_permission_mode(Provider::Claude, "manual");
+    crate::settings::save(&path, &settings).unwrap();
+    let again = starts.command_line();
+    assert_eq!((again.id, named(&again)), (command.id, set));
 }
 
 #[test]

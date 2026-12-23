@@ -1,6 +1,8 @@
 //! What a person's new agent starts with where the request leaves it out:
-//! what they chose for new chats ([`crate::new_agents`]), checked against the
-//! account it was given.
+//! the defaults they set for new chats ([`crate::new_agents`]), checked
+//! against the account it was given. While new chats start with what was
+//! used last, a request that leaves something out leaves it to the provider
+//! ([`Defaults::are_set`]).
 //!
 //! An agent's own requests never come here. A mode one omits is its own, or
 //! the nearest within it
@@ -20,11 +22,12 @@ use crate::{
 pub(in crate::host) enum Unnamed {
     /// The provider's own default, which the phone offers as a choice.
     Provider,
-    /// What the person chose for new chats.
+    /// The default the person set for new chats, if they did.
     Chosen,
 }
 
-/// The person's choices for the parts of one new agent its request omits.
+/// The defaults the person set for the parts of one new agent its request
+/// omits.
 pub(super) struct Starting {
     defaults: Defaults,
     model: bool,
@@ -48,15 +51,17 @@ pub(super) fn settings() -> Result<AppSettings, String> {
 }
 
 impl Starting {
-    /// The choices `spec` leaves open, or `None` where it names everything.
+    /// What `spec` leaves to the person's defaults, or `None` where it names
+    /// everything or they set none.
     pub(super) fn of(spec: &Spec, unnamed: Unnamed) -> Result<Option<Self>, String> {
         let model = unnamed == Unnamed::Chosen && spec.model.is_none();
         let mode = spec.permission_mode.is_none();
         if !model && !mode {
             return Ok(None);
         }
-        Ok(Some(Self {
-            defaults: Defaults::of(&settings()?),
+        let defaults = Defaults::of(&settings()?);
+        Ok(defaults.are_set().then_some(Self {
+            defaults,
             model,
             effort: model && spec.reasoning_effort.is_none(),
             mode,

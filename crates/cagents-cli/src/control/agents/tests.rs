@@ -2331,7 +2331,7 @@ fn a_new_agent_s_permission_mode_follows_the_receipt() {
 }
 
 #[test]
-fn a_shell_s_agent_starts_on_what_new_chats_start_on() {
+fn a_shell_s_agent_starts_on_the_default_set_for_new_chats() {
     use cagents::agent::Provider;
     let snapshot = |standing: serde_json::Value| {
         let mut snapshot = json!({
@@ -2356,7 +2356,14 @@ fn a_shell_s_agent_starts_on_what_new_chats_start_on() {
         said.as_deref(),
         Some("Claude Code is signed out, so this chat starts on Codex.")
     );
-    // An older daemon doesn't say, so the provider has to be named.
+    // What was used last is no default the person set for their commands, and
+    // an older daemon doesn't say, so the provider has to be named.
+    let mut last_used = snapshot(json!({}));
+    last_used["new_agents"]["start_with"] = json!("last_used");
+    assert_eq!(
+        chosen_harness(&last_used).unwrap_err().message,
+        CHOOSE_PROVIDER
+    );
     assert_eq!(
         chosen_harness(&json!({"installed": {}})).unwrap_err().message,
         CHOOSE_PROVIDER
