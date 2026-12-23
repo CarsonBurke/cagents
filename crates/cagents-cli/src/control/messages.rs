@@ -496,7 +496,7 @@ pub(super) fn message_lines(message: &Message) -> String {
 
 /// A line as a terminal may print it: control characters, which could
 /// retitle or reprogram the terminal, are shown escaped.
-fn printable(line: &str) -> String {
+pub(super) fn printable(line: &str) -> String {
     let mut printed = String::with_capacity(line.len());
     for c in line.chars() {
         if c.is_control() && c != '\t' {
