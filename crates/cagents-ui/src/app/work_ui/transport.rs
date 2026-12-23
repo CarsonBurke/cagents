@@ -419,7 +419,6 @@ mod tests {
                             subject: None,
                             summary: None,
                             size: None,
-                            record: Default::default(),
                         }))),
                     );
                 }

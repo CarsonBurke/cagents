@@ -898,6 +898,82 @@ fn files_without_a_line_are_links_where_they_read_as_files() {
     );
 }
 
+/// Names an answer gives files without saying where they are, and the words
+/// that only look like them.
+#[test]
+fn names_link_where_only_a_file_is_named_so() {
+    let named = |text: &str| -> Vec<String> {
+        links(&Content::parse(text))
+            .into_iter()
+            .map(|(shown, destination)| {
+                assert_eq!(shown, destination);
+                shown
+            })
+            .collect()
+    };
+    for file in [
+        "index.ts",
+        "app.js",
+        "server.js",
+        "vite.config.ts",
+        "next.config.js",
+        "vue.config.js",
+        "nuxt.config.ts",
+        "main.c",
+        "utils.h",
+        "config.json",
+        "output.log",
+        ".gitignore",
+        ".env.example",
+        "Makefile",
+        "Dockerfile",
+        "__init__.py",
+        "file:///tmp/out.pdf",
+    ] {
+        assert_eq!(named(&format!("Open `{file}` next.")), [file]);
+    }
+    for word in [
+        "template.HTML",
+        "g.Go",
+        "ruamel.yaml",
+        "django.utils.html",
+        "Next.js",
+        "node.js",
+        "three.js",
+        "@/components/Button.vue",
+        "$lib/foo.ts",
+        "/api/users.json",
+        "localhost/index.html",
+        ".env",
+        ".items",
+        "_.html",
+        "file:///",
+    ] {
+        assert_eq!(named(&format!("Use `{word}` there.")), [""; 0], "{word}");
+    }
+    assert_eq!(
+        named(
+            "Sources/App.swift, Models/User.cs and Docs/guide.md changed. Wrote report.html. \
+             See file:///tmp/out.pdf and README.md, or main.rs, app.js and Makefile."
+        ),
+        [
+            "Sources/App.swift",
+            "Models/User.cs",
+            "Docs/guide.md",
+            "report.html",
+            "file:///tmp/out.pdf",
+            "README.md",
+        ]
+    );
+    assert_eq!(
+        named(
+            "The /api/users.json endpoint, Java/ASP.NET, React/Next.js, Slack/Discord.py, \
+             me@site.md, lxml.html, @/components/Button.vue and $lib/foo.ts stay words."
+        ),
+        [""; 0]
+    );
+}
+
 /// An answer that arrives a few bytes at a time links what the whole
 /// answer links, including a position whose line arrives last.
 #[test]
@@ -925,6 +1001,33 @@ fn a_streamed_reference_is_linked_when_it_completes() {
         streamed.push_str(&ch.to_string());
     }
     assert_eq!(links(&streamed), links(&Content::parse(answer)));
+}
+
+/// A file named without a position links however the answer arrives: whole,
+/// in two pieces or a character at a time.
+#[test]
+fn a_streamed_file_name_is_linked_wherever_the_pieces_fall() {
+    for answer in [
+        "Wrote report.html.",
+        "Wrote report.html",
+        "Wrote report.html and moved on",
+        "See docs/report.html, e.g. and/or so",
+        "Changed Sources/App.swift today",
+    ] {
+        let whole = links(&Content::parse(answer));
+        assert_eq!(whole.len(), 1, "{answer}");
+        for cut in 1..answer.len() {
+            let mut streamed = Content::new();
+            streamed.push_str(&answer[..cut]);
+            streamed.push_str(&answer[cut..]);
+            assert_eq!(links(&streamed), whole, "{answer} cut at {cut}");
+        }
+        let mut streamed = Content::new();
+        for ch in answer.chars() {
+            streamed.push_str(&ch.to_string());
+        }
+        assert_eq!(links(&streamed), whole, "{answer}");
+    }
 }
 
 #[test]

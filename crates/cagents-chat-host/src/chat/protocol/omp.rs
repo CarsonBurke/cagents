@@ -1843,6 +1843,7 @@ impl Omp {
                                 description: reference
                                     .map(|reference| reference.label())
                                     .unwrap_or_default(),
+                                steered: false,
                             },
                         )
                     }

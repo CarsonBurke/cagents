@@ -2373,6 +2373,15 @@ fn opens_turn(frame: &Value) -> bool {
             || !delivery(frame).is_empty())
 }
 
+/// Whether a saved prompt opens as a message cagents delivers from another
+/// session. Its seal is checked once the conversation is read.
+fn delivered_by_cagents(content: &Value) -> bool {
+    content
+        .as_str()
+        .or_else(|| content.as_array()?.first()?["text"].as_str())
+        .is_some_and(crate::agent_execution::mailbox::opens_as_frame)
+}
+
 /// Name the opening from human text on the saved chain, using images
 /// from the same submission to recognize a short attachment question.
 fn opening_title(frame: &Value) -> Option<crate::chat::OpeningTitle> {
