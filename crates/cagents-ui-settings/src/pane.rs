@@ -90,7 +90,11 @@ pub struct UpdateSummary {
     pub detail: String,
 }
 
-const CONTENT_MAX_WIDTH: f32 = 560.0;
+const CONTENT_MAX_WIDTH: f32 = 640.0;
+/// The width of a field for a path, an address or another long value.
+const TEXT_INPUT_WIDTH: f32 = 240.0;
+/// The width of a field for a number.
+const AMOUNT_INPUT_WIDTH: f32 = 72.0;
 
 fn release_notes_button<'a>(url: &str) -> Element<'a, Action> {
     ui_controls::button::quiet("Release notes")
@@ -98,7 +102,15 @@ fn release_notes_button<'a>(url: &str) -> Element<'a, Action> {
         .into()
 }
 
-fn monospace_font_setting<'a>(family: &str, field: SettingsField) -> Setting<'a, Action> {
+/// A font chosen from the fixed-pitch families installed here. `unset` is
+/// what an empty value means. The chosen font stays in the list when it is
+/// not installed.
+fn monospace_font_setting<'a>(
+    family: &str,
+    unset: &'static str,
+    field: SettingsField,
+    invalid: &'a HashMap<SettingsField, String>,
+) -> Setting<'a, Action> {
     static FAMILIES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
         let fonts = cosmic::iced::advanced::graphics::text::font_system()
             .read()
@@ -106,8 +118,12 @@ fn monospace_font_setting<'a>(family: &str, field: SettingsField) -> Setting<'a,
         let mut names: Vec<_> = fonts
             .db()
             .faces()
-            .filter(|face| face.monospaced)
-            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .flat_map(|face| {
+                face.families
+                    .iter()
+                    .filter(|(name, _)| face.monospaced || named_monospace(name))
+                    .map(|(name, _)| name.clone())
+            })
             .collect();
         names.sort_unstable();
         names.dedup();
@@ -119,25 +135,31 @@ fn monospace_font_setting<'a>(family: &str, field: SettingsField) -> Setting<'a,
         values.push(family.to_owned());
     }
     let selected = values.iter().position(|value| value == family);
-    let labels: Vec<_> = values
+    let labels = values
         .iter()
         .map(|value| {
             if value.is_empty() {
-                "System monospace".to_owned()
+                unset.to_owned()
             } else {
                 value.clone()
             }
         })
         .collect();
-    setting_field(
-        "Installed monospace fonts",
-        "Choose a fixed-pitch font installed on this computer.",
-        ui_controls::field::select(labels, selected, move |index| Action::SettingsChanged {
+    settings_widgets::choice(field.label(), "", labels, selected, move |index| {
+        Action::SettingsChanged {
             field,
             value: values[index].clone(),
-        })
-        .into(),
-    )
+        }
+    })
+    .error(invalid.get(&field).map(String::as_str))
+    .keywords("font family monospace fixed-pitch installed monospace fonts nerd font")
+}
+
+/// Whether a family that does not declare itself fixed-pitch is named as one.
+/// Fonts patched with extra glyphs often lose the declaration.
+fn named_monospace(name: &str) -> bool {
+    name.split_whitespace()
+        .any(|word| ["Mono", "Monospace", "Nerd"].contains(&word))
 }
 
 fn setting_input<'a>(
@@ -148,44 +170,110 @@ fn setting_input<'a>(
 ) -> Setting<'a, Action> {
     let label = field.label();
     let error = invalid.get(&field).map(String::as_str);
-    let mut input = ui_controls::field::text(label, value)
-        .on_input(move |value| Action::SettingsDraftChanged { field, value })
-        .width(Length::Fill);
-    if let Some(error) = error {
-        input = input.error(error);
-    }
-    setting_field(label, detail, input.into()).error(error)
+    setting_field(
+        label,
+        detail,
+        text_input(value, field, error, TEXT_INPUT_WIDTH).into(),
+    )
+    .error(error)
 }
 
-fn setting_stepper<'a>(
-    label: &'static str,
+/// A number typed beside its unit.
+fn setting_amount<'a>(
     detail: impl Into<Cow<'a, str>> + 'a,
     value: &'a str,
+    unit: &'static str,
     field: SettingsField,
+    invalid: &'a HashMap<SettingsField, String>,
+) -> Setting<'a, Action> {
+    let error = invalid.get(&field).map(String::as_str);
+    setting_field(
+        field.label(),
+        detail,
+        widget::row::with_children([
+            text_input(value, field, error, AMOUNT_INPUT_WIDTH).into(),
+            design::body(unit).into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .into(),
+    )
+    .error(error)
+}
+
+fn text_input<'a>(
+    value: &'a str,
+    field: SettingsField,
+    error: Option<&'a str>,
+    width: f32,
+) -> ui_controls::field::TextInput<'a, Action> {
+    let input = ui_controls::field::text(field.label(), value)
+        .on_input(move |value| Action::SettingsDraftChanged { field, value })
+        .width(Length::Fixed(width));
+    match error {
+        Some(error) => input.error(error),
+        None => input,
+    }
+}
+
+/// The values a stepper moves through.
+struct Steps {
     min: f32,
     max: f32,
     step: f32,
     default: f32,
-    unit: &'static str,
+}
+
+/// `value` as the settings file spells it: at most three decimals, and a
+/// whole number without any.
+fn step_value(value: f32) -> String {
+    let value = format!("{value:.3}");
+    value.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// A number changed a step at a time, shown as `show` words it. A saved value
+/// outside the steps is shown as it is and kept until it is changed.
+fn setting_stepper<'a>(
+    detail: impl Into<Cow<'a, str>> + 'a,
+    value: &'a str,
+    field: SettingsField,
+    steps: Steps,
+    show: impl Fn(f32) -> String,
 ) -> Setting<'a, Action> {
-    let current = value.parse::<f32>().unwrap_or(default).clamp(min, max);
+    let label = field.label();
+    let Steps {
+        min,
+        max,
+        step,
+        default,
+    } = steps;
+    let current = value.parse::<f32>().unwrap_or(default);
     let change = |next: f32| Action::SettingsChanged {
         field,
-        value: format!("{:.3}", next.clamp(min, max)),
+        value: step_value(next.clamp(min, max)),
+    };
+    // Resetting shows only once there is something to reset, in room kept
+    // for it, so the other buttons never move.
+    let reset: Element<'a, Action> = if current == default {
+        iced::widget::Space::new()
+            .width(design::PRIMARY_CONTROL_SIZE)
+            .into()
+    } else {
+        ui_controls::icon_button(Icon::Undo, format!("Reset {label}"))
+            .on_press(change(default))
+            .into()
     };
     let control = widget::row::with_children(vec![
+        reset,
         ui_controls::icon_button(Icon::Minus, format!("Decrease {label}"))
             .on_press_maybe((current > min).then(|| change(current - step)))
             .into(),
-        widget::container(design::body(format!("{}{}", current, unit)))
+        widget::container(design::body(show(current)))
             .center_x(72)
             .center_y(design::PRIMARY_CONTROL_SIZE)
             .into(),
         ui_controls::icon_button(Icon::Plus, format!("Increase {label}"))
             .on_press_maybe((current < max).then(|| change(current + step)))
-            .into(),
-        ui_controls::icon_button(Icon::Undo, format!("Reset {label}"))
-            .on_press_maybe((current != default).then(|| change(default)))
             .into(),
     ])
     .spacing(space::XS)
@@ -195,59 +283,203 @@ fn setting_stepper<'a>(
     setting_field(label, detail, control)
 }
 
-/// What the side-by-side limit does, and how many panes this window has
-/// room for whatever the setting, so a person can pick a limit that matters.
+fn percent(value: f32) -> String {
+    format!("{:.0}%", value * 100.0)
+}
+
+fn pixels(value: f32) -> String {
+    format!("{} px", step_value(value))
+}
+
+/// Menu entries for values with everyday names, and which is current. A saved
+/// value without a name joins them in order, so opening the menu never hides
+/// or changes it.
+fn with_current<V: Copy + PartialOrd>(
+    named: impl IntoIterator<Item = (V, String)>,
+    current: V,
+    same: impl Fn(V, V) -> bool,
+    name: impl Fn(V) -> String,
+) -> (Vec<(V, String)>, usize) {
+    let mut options: Vec<_> = named.into_iter().collect();
+    if let Some(index) = options.iter().position(|(value, _)| same(*value, current)) {
+        return (options, index);
+    }
+    let index = options
+        .iter()
+        .position(|(value, _)| *value > current)
+        .unwrap_or(options.len());
+    options.insert(index, (current, name(current)));
+    (options, index)
+}
+
+/// How much of the window a new pane takes.
+fn pane_width_setting<'a>(value: &str) -> Setting<'a, Action> {
+    let current = value
+        .parse::<f32>()
+        .unwrap_or(settings::DEFAULT_PANE_FRACTION);
+    let (options, selected) = with_current(
+        [
+            (0.25, "A quarter of the window"),
+            (1.0 / 3.0, "A third of the window"),
+            (0.5, "Half the window"),
+            (2.0 / 3.0, "Two thirds of the window"),
+            (0.75, "Three quarters of the window"),
+            (1.0, "The whole window"),
+        ]
+        .map(|(value, name)| (value, name.to_owned())),
+        current,
+        |a, b| (a - b).abs() < 0.005,
+        |value| format!("{} of the window", percent(value)),
+    );
+    let (values, names): (Vec<_>, Vec<_>) = options.into_iter().unzip();
+    settings_widgets::choice(
+        SettingsField::DefaultColumnFraction.label(),
+        "",
+        names,
+        Some(selected),
+        move |index| Action::SettingsChanged {
+            field: SettingsField::DefaultColumnFraction,
+            value: step_value(values[index]),
+        },
+    )
+    .keywords(
+        "new pane width default column terminal browser chat fraction default_column_fraction",
+    )
+}
+
+/// How long a hidden pane is kept before its memory is freed.
+fn hibernation_setting<'a>(value: &str) -> Setting<'a, Action> {
+    let current = value
+        .parse::<u64>()
+        .unwrap_or_else(|_| settings::AppSettings::default().hibernation_delay_ms);
+    let (options, selected) = with_current(
+        [0, 10_000, 30_000, 60_000, 300_000, 900_000, 3_600_000]
+            .map(|delay| (delay, delay_name(delay))),
+        current,
+        |a, b| a == b,
+        delay_name,
+    );
+    let (values, names): (Vec<_>, Vec<_>) = options.into_iter().unzip();
+    settings_widgets::choice(
+        SettingsField::HibernationDelayMs.label(),
+        "Showing it again then takes a moment.",
+        names,
+        Some(selected),
+        move |index| Action::SettingsChanged {
+            field: SettingsField::HibernationDelayMs,
+            value: values[index].to_string(),
+        },
+    )
+    .keywords("hibernation delay hibernate suspend milliseconds hibernation_delay_ms")
+}
+
+/// A delay in milliseconds, in the largest unit that says it exactly.
+fn delay_name(milliseconds: u64) -> String {
+    let count =
+        |amount: u64, unit: &str| format!("{amount} {unit}{}", if amount == 1 { "" } else { "s" });
+    match milliseconds {
+        0 => "Right away".to_owned(),
+        delay if delay.is_multiple_of(3_600_000) => count(delay / 3_600_000, "hour"),
+        delay if delay.is_multiple_of(60_000) => count(delay / 60_000, "minute"),
+        delay if delay.is_multiple_of(1_000) => count(delay / 1_000, "second"),
+        delay => format!("{} seconds", delay as f64 / 1_000.0),
+    }
+}
+
+/// The editor's font size: the terminal's, or one of its own.
+fn editor_font_size_setting<'a>(
+    value: &str,
+    invalid: &'a HashMap<SettingsField, String>,
+) -> Setting<'a, Action> {
+    let field = SettingsField::EditorFontSize;
+    let mut values = vec![String::new()];
+    values.extend(
+        (8..=24)
+            .chain([26, 28, 32, 36, 40])
+            .map(|size: u32| size.to_string()),
+    );
+    let selected = values
+        .iter()
+        .position(|size| size == value)
+        .unwrap_or_else(|| {
+            values.push(value.to_owned());
+            values.len() - 1
+        });
+    let names = values
+        .iter()
+        .map(|size| {
+            if size.is_empty() {
+                SAME_AS_TERMINAL.to_owned()
+            } else {
+                format!("{size} px")
+            }
+        })
+        .collect();
+    settings_widgets::choice(field.label(), "", names, Some(selected), move |index| {
+        Action::SettingsChanged {
+            field,
+            value: values[index].clone(),
+        }
+    })
+    .error(invalid.get(&field).map(String::as_str))
+    .keywords("editor font size editor_font_size zoom")
+}
+
+const SAME_AS_TERMINAL: &str = "Same as the terminal";
+
+/// How many panes this window has room for whatever the setting, so a person
+/// can pick a limit that matters. Empty until the window is measured.
 fn side_by_side_detail(workspace_width: f32) -> String {
-    const DETAIL: &str = "The most panes Fit panes to window lays out across the workspace, and the narrowest width Cycle pane width offers. Fewer fit where a pane would be too narrow to read.";
     if !workspace_width.is_finite() || workspace_width <= 0.0 {
-        // Not measured yet.
-        return DETAIL.to_owned();
+        return String::new();
     }
     match cagents_ui_kit::workspace::panes_side_by_side(
         workspace_width,
         cagents_ui_kit::workspace::WorkspaceConfig::default(),
         *settings::PANES_SIDE_BY_SIDE.end() as usize,
     ) {
-        1 => format!("{DETAIL} This window is too narrow for two."),
-        room => format!("{DETAIL} This window fits up to {room}."),
+        1 => "This window is too narrow for two.".to_owned(),
+        room => format!("This window has room for {room}."),
     }
 }
 
 /// The switch that turns a routine question on again after "Don't ask
 /// again", or off without waiting for it to be asked.
 fn confirmation_setting<'a>(kind: settings::Confirmation, asks: bool) -> Setting<'a, Action> {
-    let (label, detail, keywords) = match kind {
-        settings::Confirmation::StopWorkingChat => (
-            "Confirm closing a working chat",
-            "Ask before closing a chat that is still working. Closing stops it; the conversation stays in history.",
-            "working_chats stop",
-        ),
+    let (detail, keywords) = match kind {
+        settings::Confirmation::StopWorkingChat => {
+            ("", "confirm closing a working chat working_chats stop")
+        }
         settings::Confirmation::CloseActiveTerminal => (
-            "Confirm closing active processes",
-            "Ask before closing a terminal with a foreground program or background jobs. Idle shells close immediately.",
-            "active_processes terminal",
+            "",
+            "confirm closing active processes active_processes terminal",
         ),
         settings::Confirmation::DeleteChannel => (
-            "Confirm deleting a channel",
-            "Ask before deleting a channel and closing its conversations and terminals. Unsaved editors are always asked about.",
-            "delete_channel",
+            "Files with unsaved changes always ask.",
+            "confirm deleting a channel delete_channel",
         ),
-        settings::Confirmation::RemoveProject => (
-            "Confirm removing a project",
-            "Ask before removing a project and closing its channels. Its files stay where they are.",
-            "remove_project",
-        ),
+        settings::Confirmation::RemoveProject => ("", "confirm removing a project remove_project"),
         settings::Confirmation::DeleteSidebarSelection => (
-            "Confirm deleting several at once",
-            "Ask before deleting several selected channels or removing several projects. Deleting worktrees always asks.",
-            "delete_selection channels projects",
+            "Deleting worktrees always asks.",
+            "confirm deleting several at once delete_selection channels projects",
         ),
     };
-    settings_widgets::toggle(label, detail, asks, move |ask| Action::SettingsChanged {
-        field: SettingsField::Confirm(kind),
-        value: ask.to_string(),
+    let field = SettingsField::Confirm(kind);
+    toggle(field, detail, asks).keywords(keywords)
+}
+
+/// A switch for a setting that is on or off, under its own label.
+fn toggle<'a>(
+    field: SettingsField,
+    detail: impl Into<Cow<'a, str>>,
+    on: bool,
+) -> Setting<'a, Action> {
+    settings_widgets::toggle(field.label(), detail, on, move |on| {
+        Action::SettingsChanged {
+            field,
+            value: on.to_string(),
+        }
     })
-    .keywords(keywords)
 }
 
 /// The switch for one experiment, saying when it waits for a restart.
@@ -279,46 +511,41 @@ fn experiment_setting<'a>(
     ))
 }
 
+/// A menu of a setting's choices: each one's words, its saved key, and
+/// whether it is the current one.
 fn settings_choice<'a>(
-    label: &'static str,
-    detail: &'static str,
+    detail: impl Into<Cow<'a, str>>,
     field: SettingsField,
     choices: impl IntoIterator<Item = (&'static str, &'static str, bool)>,
 ) -> Setting<'a, Action> {
-    let buttons: Vec<Element<'a, Action>> = choices
+    let choices: Vec<_> = choices.into_iter().collect();
+    let selected = choices.iter().position(|(_, _, selected)| *selected);
+    let (names, values): (Vec<_>, Vec<_>) = choices
         .into_iter()
-        .map(|(choice, value, selected)| {
-            let marker: Element<'a, Action> = if selected {
-                settings_icon(Icon::Check).into()
-            } else {
-                iced::widget::Space::new().width(16).height(16).into()
-            };
-            widget::button::custom(
-                widget::row::with_children(vec![marker, design::body(choice).into()])
-                    .spacing(space::S)
-                    .align_y(Alignment::Center),
-            )
-            .name(choice)
-            .class(sidebar::sidebar_button_style(selected))
-            .selected(selected)
-            .padding([space::XS, space::S])
-            .height(design::ROW_HEIGHT)
-            .width(Length::Fill)
-            .on_press(Action::SettingsChanged {
-                field,
-                value: value.to_owned(),
-            })
-            .into()
-        })
-        .collect();
-    setting_field(
-        label,
-        detail,
-        widget::column::with_children(buttons)
-            .spacing(space::XS)
-            .width(Length::Fill)
-            .into(),
-    )
+        .map(|(name, value, _)| (name, value))
+        .unzip();
+    settings_widgets::choice(field.label(), detail, names, selected, move |index| {
+        Action::SettingsChanged {
+            field,
+            value: values[index].to_owned(),
+        }
+    })
+}
+
+/// Whether usage counts up to a limit or down to it.
+fn usage_choices(
+    current: settings::AccountUsageDisplay,
+) -> [(&'static str, &'static str, bool); 2] {
+    settings::AccountUsageDisplay::ALL.map(|display| {
+        (
+            match display {
+                settings::AccountUsageDisplay::Left => "How much is left",
+                settings::AccountUsageDisplay::Used => "How much is used",
+            },
+            display.key(),
+            display == current,
+        )
+    })
 }
 
 /// One provider's default-account choice: the accounts it has, each marked
@@ -334,16 +561,10 @@ fn default_account_choice<'a>(
         Provider::Codex => "ChatGPT (Codex)",
         _ => provider.label(),
     };
-    let (detail, automatic) = if provider == Provider::Antigravity {
-        (
-            "Automatic can choose another signed-in account when the default cannot start a new conversation. Existing conversations stay with their account. Project choices take precedence.",
-            "Automatic — choose an account for new conversations",
-        )
+    let detail = if provider == Provider::Antigravity {
+        "Open chats keep their account."
     } else {
-        (
-            "Automatic uses a signed-in plan and switches when its allowance runs out. Choosing an account pins new conversations and terminals; project choices take precedence.",
-            "Automatic — use another signed-in plan when exhausted",
-        )
+        ""
     };
     let selected = Some(
         choices
@@ -351,21 +572,18 @@ fn default_account_choice<'a>(
             .position(|choice| choice.selected)
             .map_or(0, |index| index + 1),
     );
-    let labels = std::iter::once(automatic.to_owned())
+    let labels = std::iter::once("Automatic".to_owned())
         .chain(choices.iter().map(|choice| choice.label.clone()))
         .collect::<Vec<_>>();
     let ids = std::iter::once(None)
         .chain(choices.iter().map(|choice| Some(choice.id.clone())))
         .collect::<Vec<_>>();
-    setting_field(
-        label,
-        detail,
-        ui_controls::field::select(labels, selected, move |index| match &ids[index] {
+    settings_widgets::choice(label, detail, labels, selected, move |index| {
+        match &ids[index] {
             Some(id) => Action::SetDefaultAccount(id.clone()),
             None => Action::SetAutomaticAccount(provider),
-        })
-        .into(),
-    )
+        }
+    })
 }
 
 /// What the settings pane shows besides the draft being edited, gathered
@@ -415,77 +633,89 @@ fn settings_category_controls<'a>(
     match category {
         SettingsCategory::Notifications => {
             use notifications::Field;
-            let fields = [
-                (
-                    Field::Enabled,
-                    "System notifications",
-                    "Show desktop alerts for agent lifecycle events, including while all windows are closed.",
+            let on = draft.notifications.get(Field::Enabled);
+            let event = |field: Field| {
+                let setting = SettingsField::Notifications(field);
+                settings_widgets::toggle_enabled(
+                    setting.label(),
+                    "",
+                    draft.notifications.get(field),
+                    on,
+                    move |enabled| Action::SettingsChanged {
+                        field: setting,
+                        value: enabled.to_string(),
+                    },
+                )
+            };
+            vec![
+                settings_group(
+                    "",
+                    "",
+                    vec![
+                        toggle(
+                            SettingsField::Notifications(Field::Enabled),
+                            "Also while every cagents window is closed.",
+                            on,
+                        )
+                        .keywords("system notifications desktop alerts"),
+                    ],
                 ),
-                (
-                    Field::Success,
-                    "Successful completion",
-                    "Notify when a provider confirms that a turn finished.",
+                settings_group(
+                    "Notify me when",
+                    if on {
+                        ""
+                    } else {
+                        "Turn on Notifications to choose."
+                    },
+                    vec![
+                        event(Field::Success).keywords("successful completion success"),
+                        event(Field::Failure)
+                            .keywords("failure or cancellation cancelled not resumed"),
+                        event(Field::Waiting).keywords("waiting for you approval permission"),
+                        event(Field::ReviewRequests).keywords("review requests github pull"),
+                        event(Field::WhileFocused).keywords("notify while focused while_focused"),
+                    ],
                 ),
-                (
-                    Field::Failure,
-                    "Failure or cancellation",
-                    "Notify when a turn fails or is cancelled, or a session does not resume when this computer starts.",
+                // Both of these also change what cagents itself shows, so
+                // neither waits for system notifications to be on.
+                settings_group(
+                    "In notifications and in cagents",
+                    "",
+                    vec![
+                        toggle(
+                            SettingsField::Notifications(Field::MessagePreviews),
+                            "The chat’s name and a few words of the message, on your phone too. Others may read them on a shared or locked screen.",
+                            draft.notifications.get(Field::MessagePreviews),
+                        )
+                        .keywords("show message previews message_previews"),
+                        toggle(
+                            SettingsField::NotifyMergedWorktrees,
+                            "Such as uncommitted changes or an ignored .env file. Nothing is deleted.",
+                            draft.notify_merged_worktrees,
+                        )
+                        .keywords("notify about merged worktrees merged_worktrees notify_merged_worktrees delete"),
+                    ],
                 ),
-                (
-                    Field::Waiting,
-                    "Waiting for you",
-                    "Notify when an agent needs input or approval, or its outcome could not be confirmed.",
+                settings_group(
+                    "",
+                    "",
+                    vec![
+                        setting_field(
+                            "Test notification",
+                            "If nothing appears, your desktop is hiding notifications from cagents.",
+                            ui_controls::button::secondary("Send")
+                                .name("Send test notification")
+                                .instead("Sending…", testing_notification)
+                                .id(widget::Id::new("settings.notifications.test"))
+                                .on_press_maybe(
+                                    (!testing_notification).then_some(Action::TestNotification),
+                                )
+                                .into(),
+                        )
+                        .keywords("send test notification"),
+                    ],
                 ),
-                (
-                    Field::ReviewRequests,
-                    "Review requests",
-                    "Notify when GitHub requests your review, including requests discovered beyond the first page.",
-                ),
-                (
-                    Field::WhileFocused,
-                    "Notify while focused",
-                    "Also notify while you are watching that agent. Off by default.",
-                ),
-                (
-                    Field::MessagePreviews,
-                    "Show message previews",
-                    "Include conversation names and response or request excerpts on the desktop. These may be visible on a shared or locked screen. Off by default.",
-                ),
-            ];
-            let mut controls: Vec<_> = fields
-                .into_iter()
-                .map(|(field, label, detail)| {
-                    settings_widgets::toggle_enabled(
-                        label,
-                        detail,
-                        draft.notifications.get(field),
-                        matches!(field, Field::Enabled | Field::MessagePreviews)
-                            || draft.notifications.get(Field::Enabled),
-                        move |enabled| Action::SettingsChanged {
-                            field: SettingsField::Notifications(field),
-                            value: enabled.to_string(),
-                        },
-                    )
-                })
-                .collect();
-            controls.push(setting_field(
-                "Test notification",
-                "Your desktop controls presentation and sound. Unavailable delivery keeps attention inside cagents; the result appears in notices.",
-                ui_controls::button::secondary("Send test notification")
-                    .instead("Sending test notification…", testing_notification)
-                    .id(widget::Id::new("settings.notifications.test"))
-                    .on_press_maybe(
-                        (!testing_notification)
-                            .then_some(Action::TestNotification),
-                    )
-                    .into(),
-            )
-            .label_in_control());
-            vec![settings_group(
-                "Agent notifications",
-                "Private alerts show the provider and folder. Message previews are available when you choose to enable them.",
-                controls,
-            )]
+            ]
         }
         SettingsCategory::About => {
             let updates = &context.updates;
@@ -547,21 +777,21 @@ fn settings_category_controls<'a>(
                     );
                 }
             }
-            let mut fields = vec![setting_field(
-                "Window version",
-                "The application build running in this window.",
-                design::body(version).into(),
-            )];
+            let mut fields = vec![
+                setting_field("Version", "", design::body(version).into())
+                    .keywords("window version build"),
+            ];
             if let Some(browser_frames) = &context.browser_frames {
                 fields.push(
                     setting_field(
                         "Browser frames",
-                        "How in-app browser pages are drawn.",
+                        "",
                         design::body(browser_frames.as_ref().to_owned())
                             .wrapping(iced::widget::text::Wrapping::Word)
                             .width(Length::Fill)
                             .into(),
                     )
+                    .stacked()
                     .keywords("cef software gpu rendering"),
                 );
             }
@@ -594,24 +824,17 @@ fn settings_category_controls<'a>(
                         None => row.into(),
                     }
                 },
-            ));
+            )
+            .stacked());
             fields.push(
-                settings_widgets::toggle(
-                    "Check for updates automatically",
-                    "Look for a new release at startup, every six hours, and when you open About and the last check is over 15 minutes old. A check that cannot reach the server is retried quietly.",
+                toggle(
+                    SettingsField::CheckForUpdates,
+                    "When cagents starts, every six hours, and when you open this page.",
                     draft.check_for_updates,
-                    |enabled| Action::SettingsChanged {
-                        field: SettingsField::CheckForUpdates,
-                        value: enabled.to_string(),
-                    },
                 )
-                .keywords("check_for_updates"),
+                .keywords("automatic checks check_for_updates"),
             );
-            vec![settings_group(
-                "cagents",
-                "The build you are running and how it stays current.",
-                fields,
-            )]
+            vec![settings_group("", "", fields)]
         }
         SettingsCategory::Accounts => {
             let mut settings: Vec<Setting<'a, Action>> = context
@@ -620,271 +843,259 @@ fn settings_category_controls<'a>(
                 .filter(|(_, choices)| !choices.is_empty())
                 .map(|(provider, choices)| default_account_choice(*provider, choices))
                 .collect();
-            settings.push(setting_field(
-                "Manage accounts",
-                "Add, rename, sign in to or remove accounts, and compare their usage limits.",
-                ui_controls::button::secondary("Open Accounts")
-                    .on_press(Action::OpenAccounts)
-                    .into(),
-            )
-            .label_in_control());
+            settings.push(
+                setting_field(
+                    "All accounts",
+                    "Sign in, rename or remove accounts, and compare what each has left.",
+                    ui_controls::button::secondary("Open Accounts")
+                        .on_press(Action::OpenAccounts)
+                        .into(),
+                )
+                .keywords("manage accounts add login"),
+            );
             let providers = context
                 .providers
                 .iter()
                 .map(|(provider, status)| {
                     let provider = *provider;
                     let used = draft.providers.get(&provider).copied().unwrap_or(true);
-                    settings_widgets::toggle(
-                        provider.label(),
-                        if used { status.clone() } else { "Turned off".into() },
-                        used,
-                        move |used| Action::SettingsChanged {
-                            field: SettingsField::UseProvider(provider),
-                            value: used.to_string(),
+                    toggle(
+                        SettingsField::UseProvider(provider),
+                        if used {
+                            status.clone()
+                        } else {
+                            "Turned off".into()
                         },
+                        used,
                     )
-                    .keywords(format!("provider agent disable enable hide {}", provider.executable()))
+                    .keywords(format!("disable enable hide {}", provider.executable()))
                 })
                 .collect();
             vec![
                 settings_group(
-                    "Providers",
-                    "Turn off an agent you don't use. It is no longer offered for new conversations or automations, Accounts and the status bar leave it out, and its accounts are not checked. Conversations already open keep running.",
-                    providers,
-                ),
-                settings_group(
-                    "Default accounts",
-                    "Choose defaults for new conversations, or use Automatic to choose an account with available usage.",
+                    "New chats use",
+                    "Automatic moves to another account when one runs out. A project can choose its own.",
                     settings,
+                )
+                .keywords("default accounts"),
+                settings_group(
+                    "Usage limits",
+                    "",
+                    vec![
+                        settings_choice(
+                            "",
+                            SettingsField::AccountUsageDisplay,
+                            usage_choices(draft.account_usage_display),
+                        )
+                        .keywords("account usage account_usage_display remaining consumed"),
+                    ],
                 ),
                 settings_group(
-                    "Usage",
-                    "How account allowances and conversation context appear throughout the app.",
-                    vec![settings_choice(
-                        "Account usage",
-                        "Left shows remaining allowance in text and gauges. Used shows consumed allowance. Warning colours still indicate when an account is running low.",
-                        SettingsField::AccountUsageDisplay,
-                        settings::AccountUsageDisplay::ALL.map(|display| {
-                            (
-                                display.label(),
-                                display.key(),
-                                draft.account_usage_display == display,
-                            )
-                        }),
-                    )
-                    .keywords("account_usage_display remaining consumed"),
-                    settings_choice(
-                        "Context usage",
-                        "Used shows how much of a conversation's context is taken. Left shows how much room it has before the agent auto-compacts it, summarizing older messages to make space, or before its context window fills when auto-compaction is off.",
-                        SettingsField::ContextUsageDisplay,
-                        settings::AccountUsageDisplay::ALL.map(|display| {
-                            (
-                                display.label(),
-                                display.key(),
-                                draft.context_usage_display == display,
-                            )
-                        }),
-                    )
-                    .keywords("context_usage_display remaining consumed compaction autocompact window tokens")],
-                ),
+                    "Agents",
+                    "One you turn off is no longer offered or checked. Its open chats keep running.",
+                    providers,
+                )
+                .keywords("providers"),
             ]
         }
-        SettingsCategory::General => {
-            let reset = setting_field(
-                "Reset all settings",
-                "Restore default preferences; saved conversations and tabs are preserved.",
-                ui_controls::button::destructive("Reset all settings")
-                    .id(widget::Id::new("settings.reset"))
-                    .on_press(Action::ResetSettings)
-                    .into(),
-            )
-            .label_in_control();
-            let directory = setting_input(
-                "Absolute path, or relative to the repository root. Defaults to .worktrees/. Each new worktree gets its own subdirectory.",
-                &draft.managed_worktree_directory,
-                SettingsField::ManagedWorktreeDirectory,
-                invalid,
-            );
-            let worktree_pane = settings_choice(
-                "Default worktree pane",
-                "Open this pane in an empty worktree. An unused native chat is removed when you switch worktrees.",
-                SettingsField::DefaultWorktreePane,
-                settings::DefaultPane::ALL.map(|pane| {
-                    (
-                        pane.label(),
-                        pane.key(),
-                        draft.default_worktree_pane == pane,
-                    )
-                }),
-            );
-            let cleanup = settings_widgets::toggle(
-                "Notify about merged worktrees",
-                "Alert you in the background when a GitHub worktree's pull request merges and local uncommitted changes or ignored files such as .env would be discarded if deleted. Clean merges stay quiet, and worktrees are never deleted automatically. Turn on Notification message previews to name the specific ignored files in notifications and the Notices list.",
-                draft.notify_merged_worktrees,
-                |enabled| Action::SettingsChanged {
-                    field: SettingsField::NotifyMergedWorktrees,
-                    value: enabled.to_string(),
-                },
-            )
-            .keywords("merged_worktrees delete automation");
-            let channel_pane = settings_choice(
-                "Default channel pane",
-                "Open this pane in an empty channel. An unused native chat is removed when you switch channels.",
-                SettingsField::DefaultChannelPane,
-                settings::DefaultPane::ALL
-                    .map(|pane| (pane.label(), pane.key(), draft.default_channel_pane == pane)),
-            );
+        SettingsCategory::Projects => {
+            let default_pane = |field: SettingsField, current: settings::DefaultPane| {
+                settings_choice(
+                    "",
+                    field,
+                    settings::DefaultPane::ALL
+                        .map(|pane| (pane.label(), pane.key(), current == pane)),
+                )
+            };
             let sidebar_worktrees = settings_choice(
-                "Checkouts in sidebar",
-                "Checkouts start Hidden: each open pane is listed under its project instead, and no checkout gets a row, the repository's root checkout included. Grouped or Expanded shows each project's checkouts after its channels. Projects can override this default once checkouts show.",
+                "A project can choose its own.",
                 SettingsField::SidebarWorktrees,
                 settings::SidebarWorktrees::ALL
                     .map(|mode| (mode.label(), mode.key(), draft.sidebar_worktrees == mode)),
-            );
-            let order = settings_choice(
-                "Worktree order",
-                "Main stays first. Imported worktrees with unknown creation dates follow dated worktrees, ordered by path.",
-                SettingsField::WorktreeSort,
-                [
-                    ("Newest", "newest", draft.worktree_sort == "newest"),
-                    ("Oldest", "oldest", draft.worktree_sort == "oldest"),
-                    (
-                        "Alphabetical",
-                        "alphabetical",
-                        draft.worktree_sort == "alphabetical",
-                    ),
-                ],
-            );
-            let activation = settings_widgets::toggle(
-                "Focus follows mouse",
-                "When on, moving the pointer into a pane focuses it and puts the keyboard in its message input, terminal or editor, without scrolling. When off, click a pane or use pane navigation to focus it.",
-                draft.focus_follows_mouse,
-                |enabled| Action::SettingsChanged {
-                    field: SettingsField::FocusFollowsMouse,
-                    value: enabled.to_string(),
-                },
             )
-            .keywords("Pane focus pane_focus");
-            let commit_credit = settings_widgets::toggle(
-                "Credit cagents in agents' commits",
-                "Add a Co-authored-by: cagents line to commits by the chats and agent terminals this computer runs, from their next start. Your own commits, from a shell terminal or Source Control, are unchanged. Needs Git 2.54 or later.",
-                draft.credit_cagents_in_commits,
-                |enabled| Action::SettingsChanged {
-                    field: SettingsField::CreditCagentsInCommits,
-                    value: enabled.to_string(),
-                },
-            )
-            .keywords("co-author coauthor attribution trailer git commit");
-            let hot_panes = setting_input(
-                "At least 1 pane. Extra background panes may hibernate.",
-                &draft.max_hot_cards,
-                SettingsField::MaxHotCards,
-                invalid,
-            );
-            let hibernation = setting_input(
-                "Milliseconds before an inactive pane hibernates; 0 suspends immediately.",
-                &draft.hibernation_delay_ms,
-                SettingsField::HibernationDelayMs,
-                invalid,
-            );
-            let stale = setting_input(
-                "A card with no commits, file changes or agent work for this many days moves to Stale.",
-                &draft.work_stale_after_days,
-                SettingsField::WorkStaleAfterDays,
-                invalid,
-            );
-            let candidates = settings_widgets::toggle(
-                "Show candidates",
-                "Work that agents hand you to review before it becomes a pull request. When off, the Candidates view, its button, shortcut and links are hidden. Agents can still submit candidates, and they come back when you turn this on.",
-                draft.candidates_enabled,
-                |enabled| Action::SettingsChanged {
-                    field: SettingsField::CandidatesEnabled,
-                    value: enabled.to_string(),
-                },
-            )
-            .keywords("candidates_enabled review draft pull request");
+            .keywords("checkouts in sidebar sidebar_worktrees");
             vec![
                 settings_group(
-                    "Worktrees",
-                    "Locations, ordering and the first pane in a worktree.",
-                    // The sidebar lists no checkouts while their
-                    // experiment is off, so there is no mode to choose.
-                    draft
-                        .experiment(settings::Experiment::SidebarCheckouts)
-                        .then_some(sidebar_worktrees)
-                        .into_iter()
-                        .chain([directory, worktree_pane, cleanup, order])
-                        .collect(),
+                    "New channels and worktrees",
+                    "",
+                    [
+                        default_pane(SettingsField::DefaultChannelPane, draft.default_channel_pane)
+                            .keywords("default channel pane native chat default_channel_pane"),
+                        default_pane(
+                            SettingsField::DefaultWorktreePane,
+                            draft.default_worktree_pane,
+                        )
+                        .keywords("default worktree pane native chat default_worktree_pane"),
+                        setting_input(
+                            "A folder inside the project, or a full path. Each worktree gets its own folder there.",
+                            &draft.managed_worktree_directory,
+                            SettingsField::ManagedWorktreeDirectory,
+                            invalid,
+                        )
+                        .keywords("managed worktree directory location managed_worktree_directory"),
+                        settings_choice(
+                            "",
+                            SettingsField::WorktreeSort,
+                            [
+                                ("Newest first", "newest", draft.worktree_sort == "newest"),
+                                ("Oldest first", "oldest", draft.worktree_sort == "oldest"),
+                                (
+                                    "Name",
+                                    "alphabetical",
+                                    draft.worktree_sort == "alphabetical",
+                                ),
+                            ],
+                        )
+                        .keywords("worktree order alphabetical worktree_sort"),
+                    ]
+                    .into_iter()
+                    // The sidebar lists no worktrees while their experiment
+                    // is off, so there is no mode to choose.
+                    .chain(
+                        draft
+                            .experiment(settings::Experiment::SidebarCheckouts)
+                            .then_some(sidebar_worktrees),
+                    )
+                    .collect(),
                 ),
                 settings_group(
                     "Work",
-                    "The Work pane's candidates, and when its board calls work stale.",
-                    vec![candidates, stale],
-                ),
-                settings_group(
-                    "Workspace",
-                    "Channels and pane focus.",
-                    vec![channel_pane, activation],
+                    "",
+                    vec![
+                        setting_amount(
+                            "Without a commit, a changed file or an agent working on it.",
+                            &draft.work_stale_after_days,
+                            "days",
+                            SettingsField::WorkStaleAfterDays,
+                            invalid,
+                        )
+                        .keywords("stale after (days) work_stale_after_days"),
+                        toggle(
+                            SettingsField::CandidatesEnabled,
+                            "Work that agents hand you to review before it becomes a pull request.",
+                            draft.candidates_enabled,
+                        )
+                        .keywords("show candidates candidates_enabled draft"),
+                    ],
                 ),
                 settings_group(
                     "Commits",
-                    "Credit for the commits agents make on this computer.",
-                    vec![commit_credit],
-                ),
-                settings_group(
-                    "Performance",
-                    "Balance active panes and background resource use.",
-                    vec![hot_panes, hibernation],
-                ),
-                settings_group(
-                    "Confirmations",
-                    "Questions asked before closing or deleting. Turn one back on here after choosing Don't ask again.",
-                    settings::Confirmation::ALL
-                        .into_iter()
-                        .map(|kind| {
-                            confirmation_setting(
-                                kind,
-                                draft.confirmations.get(&kind).copied().unwrap_or(true),
-                            )
-                        })
-                        .collect(),
-                ),
-                settings_group(
-                    "Reset",
-                    "Restore preferences without removing conversations or panes.",
-                    vec![reset],
+                    "",
+                    vec![
+                        toggle(
+                            SettingsField::CreditCagentsInCommits,
+                            "Adds a Co-authored-by line, from an agent’s next start. Your own commits don’t change. Needs Git 2.54.",
+                            draft.credit_cagents_in_commits,
+                        )
+                        .keywords("co-author coauthor attribution trailer git commit credit_cagents_in_commits"),
+                    ],
                 ),
             ]
         }
+        SettingsCategory::General => vec![
+            settings_group(
+                "Ask before",
+                "",
+                settings::Confirmation::ALL
+                    .into_iter()
+                    .map(|kind| {
+                        confirmation_setting(
+                            kind,
+                            draft.confirmations.get(&kind).copied().unwrap_or(true),
+                        )
+                    })
+                    .collect(),
+            )
+            .keywords("confirmations confirm don't ask again"),
+            settings_group(
+                "When this computer restarts",
+                "",
+                vec![
+                    toggle(
+                        SettingsField::ResumeSessionsAfterReboot,
+                        "They wait for your next message.",
+                        draft.resume_sessions_after_reboot,
+                    )
+                    .keywords("resume sessions when this computer starts restarts reboot boot headless resume_sessions_after_reboot"),
+                ],
+            ),
+            settings_group(
+                "Updates",
+                "",
+                vec![
+                    toggle(
+                        SettingsField::RelaunchAgentsOnUpgrade,
+                        "cagents can’t always continue an agent in a terminal by itself. The update then stops it and shows a list of its past chats to pick yours from. When off, cagents won’t update while one is open.",
+                        draft.relaunch_agents_on_upgrade,
+                    )
+                    .keywords("relaunch unresumable agents on upgrade upgrades unresumable_agents relaunch_agents_on_upgrade"),
+                ],
+            ),
+            settings_group(
+                "Hidden panes",
+                "",
+                vec![
+                    setting_stepper(
+                        "More of them show at once, and use more memory.",
+                        &draft.max_hot_cards,
+                        SettingsField::MaxHotCards,
+                        Steps {
+                            min: 1.0,
+                            max: 50.0,
+                            step: 1.0,
+                            default: 6.0,
+                        },
+                        step_value,
+                    )
+                    .keywords("maximum hot panes max_hot_cards"),
+                    hibernation_setting(&draft.hibernation_delay_ms),
+                ],
+            )
+            .keywords("performance background"),
+            settings_group(
+                "",
+                "",
+                vec![
+                    setting_field(
+                        "Reset all settings",
+                        "Your chats, channels and accounts stay.",
+                        ui_controls::button::destructive("Reset…")
+                            .name("Reset all settings")
+                            .id(widget::Id::new("settings.reset"))
+                            .on_press(Action::ResetSettings)
+                            .into(),
+                    )
+                    .keywords("restore default preferences"),
+                ],
+            ),
+        ],
         SettingsCategory::NativeChat => {
             let messages = settings_group(
                 "Messages",
-                "Message composition and conversation presentation.",
+                "",
                 vec![
-                    settings_widgets::toggle(
-                        "Enter sends a chat message",
+                    toggle(
+                        SettingsField::ChatEnterSends,
                         if cfg!(target_os = "macos") {
-                            "Enter sends the message and Shift+Enter breaks the line. Turn this off to compose with Enter and send with Cmd+Enter."
+                            "Shift+Enter starts a new line. When off, Cmd+Enter sends."
                         } else {
-                            "Enter sends the message and Shift+Enter breaks the line. Turn this off to compose with Enter and send with Ctrl+Enter."
+                            "Shift+Enter starts a new line. When off, Ctrl+Enter sends."
                         },
                         draft.chat_enter_sends,
-                        |enabled| Action::SettingsChanged {
-                            field: SettingsField::ChatEnterSends,
-                            value: enabled.to_string(),
-                        },
                     )
-                    .keywords("Chat send key chat_send_key"),
-                    settings_widgets::toggle(
-                        "Expand tool groups by default",
-                        "Choose whether new tool-call groups start expanded. Individual disclosure choices are remembered while paging.",
+                    .keywords("chat send key chat_send_key"),
+                    toggle(
+                        SettingsField::ChatExpandToolGroups,
+                        "When off, they fold into one line you can open, such as “Ran 3 commands”.",
                         draft.chat_expand_tool_groups,
-                        |enabled| Action::SettingsChanged {
-                            field: SettingsField::ChatExpandToolGroups,
-                            value: enabled.to_string(),
-                        },
                     )
-                    .keywords("tool_groups"),
+                    .keywords("expand tool groups by default tool_groups"),
+                    settings_choice(
+                        "What’s left counts down to when the agent shortens the chat to make room.",
+                        SettingsField::ContextUsageDisplay,
+                        usage_choices(draft.context_usage_display),
+                    )
+                    .keywords("context usage context_usage_display remaining consumed compaction autocompact window tokens"),
                 ],
             );
             let status_bar_toggles = settings::ComposerStatusBarItem::ALL
@@ -892,33 +1103,24 @@ fn settings_category_controls<'a>(
                 .map(|item| {
                     let synonyms = match item {
                         settings::ComposerStatusBarItem::Branch => "git worktree",
-                        settings::ComposerStatusBarItem::Account => "usage ring provider",
+                        settings::ComposerStatusBarItem::Account => "usage ring",
                         settings::ComposerStatusBarItem::Model => "reasoning effort",
                         settings::ComposerStatusBarItem::Permissions => "approval mode",
                         settings::ComposerStatusBarItem::Context => "tokens usage ring",
                         settings::ComposerStatusBarItem::Cost => "dollars spend price",
-                        settings::ComposerStatusBarItem::Schedule => "loop cron recurring next run",
+                        settings::ComposerStatusBarItem::Schedule => "loop cron recurring",
                     };
-                    settings_widgets::toggle(
-                        item.label(),
+                    toggle(
+                        SettingsField::ComposerStatusBar(item),
                         item.description(),
                         draft.composer_status_bar.shows(item),
-                        move |shown| Action::SettingsChanged {
-                            field: SettingsField::ComposerStatusBar(item),
-                            value: shown.to_string(),
-                        },
                     )
-                    .keywords(format!(
-                        "composer status bar footer {} {synonyms}",
-                        item.key()
-                    ))
+                    .keywords(format!("footer {} {synonyms}", item.key()))
                 })
                 .collect();
-            let composer_status_bar = settings_group(
-                "Composer status bar",
-                "Choose which details appear beneath the chat composer. Keyboard shortcuts still open hidden pickers.",
-                status_bar_toggles,
-            );
+            let composer_status_bar =
+                settings_group("Under the message box", "", status_bar_toggles)
+                    .keywords("composer status bar");
             [messages, composer_status_bar]
                 .into_iter()
                 .chain(dictation_group(draft, &context.dictation))
@@ -926,59 +1128,48 @@ fn settings_category_controls<'a>(
         }
         SettingsCategory::Inspector => vec![
             settings_group(
-                "Inspector",
-                "The panel beside a pane that shows what its agent is doing, where it works and what it changed.",
+                "",
+                "",
                 vec![
-                    settings_widgets::toggle(
-                        SettingsField::InspectorOpenByDefault.label(),
+                    toggle(
+                        SettingsField::InspectorOpenByDefault,
                         inspector_default_detail(draft),
                         draft.inspector_open_by_default,
-                        |enabled| Action::SettingsChanged {
-                            field: SettingsField::InspectorOpenByDefault,
-                            value: enabled.to_string(),
-                        },
                     )
-                    .keywords("inspector open default closed panel new panes hide all inspectors show inspectors open with each pane inspector_open_by_default"),
+                    .keywords("open default closed panel new panes hide all inspectors show inspectors by default inspector_open_by_default"),
                     setting_stepper(
-                        "Inspector width",
-                        "Every docked inspector shares this width. Drag an inspector's edge to change it too.",
+                        "Or drag its edge.",
                         &draft.inspector_width,
                         SettingsField::InspectorWidth,
-                        design::INSPECTOR_MIN_WIDTH,
-                        design::INSPECTOR_MAX_WIDTH,
-                        20.0,
-                        design::INSPECTOR_DEFAULT_WIDTH,
-                        " px",
-                    ),
+                        Steps {
+                            min: design::INSPECTOR_MIN_WIDTH,
+                            max: design::INSPECTOR_MAX_WIDTH,
+                            step: 20.0,
+                            default: design::INSPECTOR_DEFAULT_WIDTH,
+                        },
+                        pixels,
+                    )
+                    .keywords("inspector_width"),
                 ],
             ),
             settings_group(
-                "Sections",
-                "Choose what an inspector shows. Changes and files are always available.",
+                "What it shows",
+                "Changes and files always show.",
                 vec![
-                    settings_widgets::toggle(
-                        "Work",
-                        "List the pull requests and worktrees a chat worked on.",
+                    toggle(
+                        SettingsField::InspectorShowWork,
+                        "",
                         draft.inspector_show_work,
-                        |enabled| Action::SettingsChanged {
-                            field: SettingsField::InspectorShowWork,
-                            value: enabled.to_string(),
-                        },
                     )
-                    .keywords("inspector pull requests worktrees inspector_show_work"),
-                    settings_widgets::toggle(
-                        "Mentioned pull requests",
-                        "Also list the pull requests a chat only mentioned, below its work.",
+                    .keywords("work section inspector_show_work"),
+                    toggle(
+                        SettingsField::ShowMentionedPullRequests,
+                        "",
                         draft.show_mentioned_pull_requests,
-                        |enabled| Action::SettingsChanged {
-                            field: SettingsField::ShowMentionedPullRequests,
-                            value: enabled.to_string(),
-                        },
                     )
-                    .keywords("Show mentioned pull requests show_mentioned_pull_requests"),
+                    .keywords("show mentioned pull requests show_mentioned_pull_requests"),
                     settings_choice(
-                        "Copy pull requests as",
-                        "What the Work section's copy button copies. Right-click the button, a pull request or the Merged row for other formats.",
+                        "Right-click the copy button for the others.",
                         SettingsField::PullRequestCopyFormat,
                         settings::PullRequestCopyFormat::ALL.map(|format| {
                             (
@@ -988,34 +1179,27 @@ fn settings_category_controls<'a>(
                             )
                         }),
                     )
-                    .keywords("copy pull requests numbers links urls markdown clipboard pull_request_copy_format"),
+                    .keywords("numbers links urls markdown clipboard pull_request_copy_format"),
                 ],
-            ),
+            )
+            .keywords("sections"),
         ],
         SettingsCategory::Editor => vec![
             settings_group(
-                "Font",
-                if cfg!(target_os = "macos") {
-                            "Leave a field blank to follow the terminal font. Cmd+=, Cmd+− and Cmd+0 zoom the focused editor or terminal."
-                        } else {
-                            "Leave a field blank to follow the terminal font. Ctrl+=, Ctrl+− and Ctrl+0 zoom the focused editor or terminal."
-                        },
+                "Text",
+                "",
                 vec![
-                    setting_input(
-                        "Monospace font family, or blank to follow the terminal.",
+                    monospace_font_setting(
                         &draft.editor_font_family,
+                        SAME_AS_TERMINAL,
                         SettingsField::EditorFontFamily,
                         invalid,
-                    ),
-                    setting_input(
-                        "8–40 logical pixels, or blank to follow the terminal.",
-                        &draft.editor_font_size,
-                        SettingsField::EditorFontSize,
-                        invalid,
-                    ),
+                    )
+                    .keywords("editor_font_family"),
+                    editor_font_size_setting(&draft.editor_font_size, invalid),
                 ],
             ),
-            settings_group("Editor", "Shared native editor and diff preferences.", {
+            settings_group("Files and changes", "", {
                 let mut options = settings_widgets::editor_options(
                     draft.editor_auto_save,
                     settings::EditorWrap {
@@ -1040,203 +1224,185 @@ fn settings_category_controls<'a>(
                         value: theme.key().into(),
                     },
                 );
-                options.push(settings_widgets::toggle(
-                    "Hide unchanged diff lines",
-                    "Fold unchanged context between hunks. Turn off to show the complete file.",
-                    draft.diff_hide_unchanged,
-                    |enabled| Action::SettingsChanged {
-                        field: SettingsField::DiffHideUnchanged,
-                        value: enabled.to_string(),
-                    },
-                ));
+                options.push(
+                    toggle(
+                        SettingsField::DiffHideUnchanged,
+                        "When off, the whole file shows.",
+                        draft.diff_hide_unchanged,
+                    )
+                    .keywords("hide unchanged diff lines diff_hide_unchanged"),
+                );
                 options
             }),
         ],
         SettingsCategory::Appearance => vec![
             settings_group(
-                "Interface",
-                "Make the workbench comfortable on your display. Changes apply immediately and are saved automatically.",
+                "",
+                "",
                 vec![
-                    setting_field(
-                        "App theme",
-                        "Colors for the entire application, including terminals and syntax colors that follow the app theme.",
-                        ui_controls::field::select(
-                            AppTheme::ALL
-                                .iter()
-                                .map(|theme| theme.label().to_owned())
-                                .collect::<Vec<_>>(),
-                            AppTheme::ALL
-                                .iter()
-                                .position(|theme| theme.key() == draft.app_theme),
-                            |index| Action::SettingsChanged {
-                                field: SettingsField::AppTheme,
-                                value: AppTheme::ALL[index].key().into(),
-                            },
-                        )
-                        .into(),
-                    ),
+                    settings_widgets::choice(
+                        SettingsField::AppTheme.label(),
+                        "",
+                        AppTheme::ALL
+                            .iter()
+                            .map(|theme| theme.label().to_owned())
+                            .collect(),
+                        AppTheme::ALL
+                            .iter()
+                            .position(|theme| theme.key() == draft.app_theme),
+                        |index| Action::SettingsChanged {
+                            field: SettingsField::AppTheme,
+                            value: AppTheme::ALL[index].key().into(),
+                        },
+                    )
+                    .keywords("app theme colors app_theme"),
                     setting_stepper(
-                        "Interface scale",
-                        "Scales the entire interface independently of display scaling.",
+                        "",
                         &draft.ui_scale,
                         SettingsField::UiScale,
-                        0.8,
-                        1.5,
-                        0.05,
-                        1.0,
-                        "×",
-                    ),
-                    settings_widgets::toggle(
-                        "Show the status bar",
-                        "See each signed-in account's usage limits at the bottom of the window.",
+                        Steps {
+                            min: 0.8,
+                            max: 1.5,
+                            step: 0.05,
+                            default: 1.0,
+                        },
+                        percent,
+                    )
+                    .keywords("interface scale zoom text ui_scale"),
+                    toggle(
+                        SettingsField::ShowStatusBar,
+                        "What your accounts have left, how busy this computer is, and your phone and other computers.",
                         draft.show_status_bar,
-                        |enabled| Action::SettingsChanged {
-                            field: SettingsField::ShowStatusBar,
-                            value: enabled.to_string(),
-                        },
                     )
-                    .keywords("status_bar"),
-                    settings_widgets::toggle(
-                        "Show worktree change badges",
-                        "Show a changes badge beside worktrees with uncommitted changes in Projects.",
+                    .keywords("show the status bar usage limits show_status_bar"),
+                    toggle(
+                        SettingsField::ShowWorktreeChangesIcons,
+                        "",
                         draft.show_worktree_changes_icons,
-                        |enabled| Action::SettingsChanged {
-                            field: SettingsField::ShowWorktreeChangesIcons,
-                            value: enabled.to_string(),
-                        },
                     )
-                    .keywords("Show worktree changes icons worktree_changes_icons show_worktree_changes_icons"),
+                    .keywords("show worktree change badges changes icons show_worktree_changes_icons"),
                 ],
             ),
             settings_group(
-                "Workspace layout",
-                "Keep navigation and context readable without giving up working space.",
+                "Panes",
+                "",
                 vec![
+                    pane_width_setting(&draft.default_column_fraction),
                     setting_stepper(
-                        "New pane width",
-                        "Fraction of the workspace a new pane takes beside others. A lone pane fills the workspace; existing pane widths are kept.",
-                        &draft.default_column_fraction,
-                        SettingsField::DefaultColumnFraction,
-                        0.25,
-                        1.0,
-                        0.05,
-                        settings::DEFAULT_PANE_FRACTION,
-                        "×",
-                    )
-                    .keywords("default column terminal browser chat native pane width fraction"),
-                    setting_stepper(
-                        "Panes side by side",
                         side_by_side_detail(context.workspace_width),
                         &draft.panes_side_by_side,
                         SettingsField::PanesSideBySide,
-                        *settings::PANES_SIDE_BY_SIDE.start() as f32,
-                        *settings::PANES_SIDE_BY_SIDE.end() as f32,
-                        1.0,
-                        settings::DEFAULT_PANES_SIDE_BY_SIDE as f32,
-                        "",
+                        Steps {
+                            min: *settings::PANES_SIDE_BY_SIDE.start() as f32,
+                            max: *settings::PANES_SIDE_BY_SIDE.end() as f32,
+                            step: 1.0,
+                            default: settings::DEFAULT_PANES_SIDE_BY_SIDE as f32,
+                        },
+                        step_value,
                     )
-                    .keywords("fit panes minimum pane width narrowest columns many panes ratio"),
+                    .keywords("fit panes to window cycle pane width narrowest columns panes_side_by_side"),
+                    toggle(
+                        SettingsField::FocusFollowsMouse,
+                        "What you type goes there without a click.",
+                        draft.focus_follows_mouse,
+                    )
+                    .keywords("focus follows mouse pane focus pane_focus focus_follows_mouse hover"),
                 ],
-            ),
+            )
+            .keywords("workspace layout"),
         ],
         SettingsCategory::Terminal => vec![
             settings_group(
-                "Text & cursor",
-                "Tune every open terminal live. Application colors are controlled by the shell or terminal program.",
+                "Text",
+                "",
                 vec![
-                    setting_stepper(
-                        "Font size",
-                        "Logical pixels before interface and display scaling.",
-                        &draft.terminal_font_size,
-                        SettingsField::TerminalFontSize,
-                        8.0,
-                        40.0,
-                        1.0,
-                        14.0,
-                        " px",
-                    ),
-                    setting_input(
-                        "Leave empty for system monospace. Use an installed fixed-pitch family, including a Nerd Font for Powerline glyphs. Saves after you pause typing.",
-                        &draft.terminal_font_family,
-                        SettingsField::TerminalFontFamily,
-                        invalid,
-                    ),
                     monospace_font_setting(
                         &draft.terminal_font_family,
+                        "System monospace",
                         SettingsField::TerminalFontFamily,
-                    ),
+                        invalid,
+                    )
+                    .keywords("terminal_font_family"),
                     setting_stepper(
-                        "Line height",
-                        "Space between text baselines, relative to font size.",
+                        "",
+                        &draft.terminal_font_size,
+                        SettingsField::TerminalFontSize,
+                        Steps {
+                            min: 8.0,
+                            max: 40.0,
+                            step: 1.0,
+                            default: 14.0,
+                        },
+                        pixels,
+                    )
+                    .keywords("terminal_font_size zoom"),
+                    setting_stepper(
+                        "",
                         &draft.terminal_line_height,
                         SettingsField::TerminalLineHeight,
-                        1.0,
-                        2.0,
-                        0.05,
-                        1.286,
-                        "×",
-                    ),
+                        Steps {
+                            min: 1.0,
+                            max: 2.0,
+                            step: 0.05,
+                            default: 1.286,
+                        },
+                        percent,
+                    )
+                    .keywords("terminal_line_height"),
                     setting_stepper(
-                        "Inner padding",
-                        "Breathing room between terminal text and the pane edge.",
+                        "",
                         &draft.terminal_padding,
                         SettingsField::TerminalPadding,
-                        0.0,
-                        24.0,
-                        2.0,
-                        8.0,
-                        " px",
-                    ),
-                    setting_input(
-                        "1–10 lines per mouse-wheel notch. Use scroll speed for high-resolution wheel or trackpad input.",
-                        &draft.terminal_scroll_size,
-                        SettingsField::TerminalScrollSize,
-                        invalid,
-                    ),
-                    setting_stepper(
-                        "Scroll speed",
-                        "Multiplier for wheel scrolling. One keeps the configured scroll size unchanged.",
-                        &draft.terminal_scroll_speed,
-                        SettingsField::TerminalScrollSpeed,
-                        0.25,
-                        4.0,
-                        0.25,
-                        1.0,
-                        "×",
-                    ),
+                        Steps {
+                            min: 0.0,
+                            max: 24.0,
+                            step: 2.0,
+                            default: 8.0,
+                        },
+                        pixels,
+                    )
+                    .keywords("inner padding terminal_padding margin"),
+                ],
+            ),
+            settings_group(
+                "Colors",
+                "",
+                vec![
                     terminal_theme_choice(&draft.terminal_theme, draft.has_custom_terminal_theme),
                     settings_choice(
-                        "Minimum text contrast",
-                        "3:1 is the default. Raise low-contrast and dim terminal text to at least 3:1 or 4.5:1 against its cell background, or choose Off to show exact program colors. Box-drawing lines stay as designed.",
+                        "Off shows the exact colors programs choose.",
                         SettingsField::TerminalMinimumContrast,
-                        cagents::terminal::TerminalMinimumContrast::ALL.map(|level| {
+                        terminal::TerminalMinimumContrast::ALL.map(|level| {
                             (
-                                level.label(),
+                                match level {
+                                    terminal::TerminalMinimumContrast::Off => "Off",
+                                    terminal::TerminalMinimumContrast::Standard => {
+                                        "Readable (3:1)"
+                                    }
+                                    terminal::TerminalMinimumContrast::High => {
+                                        "High contrast (4.5:1)"
+                                    }
+                                },
                                 level.key(),
                                 draft.terminal_minimum_contrast == level.key(),
                             )
                         }),
                     )
                     .keywords(
-                        "terminal_minimum_contrast contrast wcag dim faint legibility readability",
+                        "minimum text contrast terminal_minimum_contrast wcag dim legibility readability",
                     ),
-                    settings_widgets::toggle(
-                        "Confirm multiline paste",
-                        "Warn before pasting multiple lines when the program does not support bracketed paste.",
-                        draft.confirm_multiline_paste,
-                        |enabled| Action::SettingsChanged {
-                            field: SettingsField::ConfirmMultilinePaste,
-                            value: enabled.to_string(),
-                        },
-                    )
-                    .keywords("multiline_paste"),
+                ],
+            ),
+            settings_group(
+                "Cursor, scrolling and pasting",
+                "",
+                vec![
                     settings_choice(
-                        "Cursor shape",
-                        "Bar is the default. Application follows program cursor requests; explicit shapes override requests without forcing a hidden cursor visible.",
+                        "A shape you pick is used even when a program asks for another.",
                         SettingsField::TerminalCursorStyle,
                         [
                             (
-                                "Application",
+                                "The program’s choice",
                                 "application",
                                 draft.terminal_cursor_style == "application",
                             ),
@@ -1248,135 +1414,152 @@ fn settings_category_controls<'a>(
                                 draft.terminal_cursor_style == "underline",
                             ),
                         ],
-                    ),
+                    )
+                    .keywords("application terminal_cursor_style"),
+                    setting_stepper(
+                        "",
+                        &draft.terminal_scroll_size,
+                        SettingsField::TerminalScrollSize,
+                        Steps {
+                            min: 1.0,
+                            max: settings::MAX_TERMINAL_SCROLL_SIZE as f32,
+                            step: 1.0,
+                            default: settings::AppSettings::default().terminal_scroll_size as f32,
+                        },
+                        step_value,
+                    )
+                    .keywords("scroll size mouse terminal_scroll_size"),
+                    setting_stepper(
+                        "For the wheel and the trackpad.",
+                        &draft.terminal_scroll_speed,
+                        SettingsField::TerminalScrollSpeed,
+                        Steps {
+                            min: 0.25,
+                            max: 4.0,
+                            step: 0.25,
+                            default: 1.0,
+                        },
+                        percent,
+                    )
+                    .keywords("terminal_scroll_speed"),
+                    toggle(
+                        SettingsField::ConfirmMultilinePaste,
+                        "Only where each line would run as it arrives.",
+                        draft.confirm_multiline_paste,
+                    )
+                    .keywords("confirm multiline paste multiline_paste bracketed"),
                 ],
             ),
             settings_group(
                 "History",
-                "Keep enough output to investigate a task without retaining unlimited terminal history.",
-                vec![setting_input(
-                    "0–1,024 MiB per newly started terminal, allocated as needed. Existing history is preserved.",
-                    &draft.terminal_scrollback_mib,
-                    SettingsField::TerminalScrollbackMib,
-                    invalid,
-                )],
-            ),
-            settings_group(
-                "Upgrades",
-                "Replacing the daemon checkpoints terminals and conversations, then resumes them.",
-                vec![settings_widgets::toggle(
-                    "Relaunch unresumable agents on upgrade",
-                    "Reopen an agent whose conversation cannot be resumed exactly in its resume picker, instead of refusing the upgrade. Other running jobs still block it.",
-                    draft.relaunch_agents_on_upgrade,
-                    |enabled| Action::SettingsChanged {
-                        field: SettingsField::RelaunchAgentsOnUpgrade,
-                        value: enabled.to_string(),
-                    },
-                )
-                .keywords("unresumable_agents")],
-            ),
-            settings_group(
-                "Restarts",
-                "What happens when this computer starts again after a shutdown or reboot.",
-                vec![settings_widgets::toggle(
-                    "Resume sessions when this computer starts",
-                    "After this computer restarts, reopen its stopped chats and agents the first time the daemon starts, such as when you open the app or run a cagents command. They start idle; any that cannot resume are reported in notifications. For another computer, run cagents daemon boot enable --resume-sessions on it, for example over SSH; that also starts its daemon when it starts.",
-                    draft.resume_sessions_after_reboot,
-                    |enabled| Action::SettingsChanged {
-                        field: SettingsField::ResumeSessionsAfterReboot,
-                        value: enabled.to_string(),
-                    },
-                )
-                .keywords("reboot boot resume headless")],
+                "",
+                vec![
+                    setting_amount(
+                        "For each new terminal. Open ones keep what they have.",
+                        &draft.terminal_scrollback_mib,
+                        "MB",
+                        SettingsField::TerminalScrollbackMib,
+                        invalid,
+                    )
+                    .keywords("scrollback mib terminal_scrollback_mib"),
+                ],
             ),
         ],
-        SettingsCategory::Links => vec![settings_group(
-            "Link handling",
-            "Choose the default browser for links. Modified clicks explicitly choose either browser.",
-            vec![
-                setting_input(
-                    "Use {query} where the search terms belong, for example https://duckduckgo.com/?q={query}.",
-                    &draft.browser_search_url,
-                    SettingsField::BrowserSearchUrl,
-                    invalid,
-                ),
-                #[cfg(target_os = "linux")]
-                setting_field(
-                    "Browser logins",
-                    "Choose sites from local browser profiles to import into this app session.",
-                    ui_controls::button::secondary("Import browser logins")
-                        .on_press(Action::ImportBrowserLogins)
-                        .into(),
-                )
-                .label_in_control(),
-                settings_choice(
-                    "Open links in",
-                    if cfg!(target_os = "macos") {
-                            "Regular clicks use this destination. Cmd+click and Cmd+Shift+click override it."
-                        } else {
-                            "Regular clicks use this destination. Ctrl+click and Ctrl+Shift+click override it."
-                        },
-                    SettingsField::LinkOpenDestination,
-                    [
-                        (
-                            "In-app browser",
-                            LinkOpenDestination::IntegratedBrowser.as_str(),
-                            draft.link_open_destination == LinkOpenDestination::IntegratedBrowser,
-                        ),
-                        (
-                            "System default",
-                            LinkOpenDestination::SystemDefault.as_str(),
-                            draft.link_open_destination == LinkOpenDestination::SystemDefault,
-                        ),
-                    ],
-                ),
-                settings_choice(
-                    "System default gesture",
-                    "Opens a link in the system browser, and a file an agent names in its default app. The other gesture opens either one in cagents. Both work regardless of the default above.",
-                    SettingsField::LinkOpenGesture,
-                    [
-                        (
-                            if cfg!(target_os = "macos") {
-                            "Cmd+Click"
-                        } else {
-                            "Ctrl+Click"
-                        },
-                            LinkOpenGesture::ControlClick.as_str(),
-                            draft.link_open_gesture == LinkOpenGesture::ControlClick,
-                        ),
-                        (
-                            if cfg!(target_os = "macos") {
-                            "Cmd+Shift+Click"
-                        } else {
-                            "Ctrl+Shift+Click"
-                        },
-                            LinkOpenGesture::ControlShiftClick.as_str(),
-                            draft.link_open_gesture == LinkOpenGesture::ControlShiftClick,
-                        ),
-                    ],
-                ),
-                settings_choice(
-                    "Open pull requests in",
-                    "Where a pull request row in Projects opens. The review pane fetches the changes and tracks which files you have viewed.",
-                    SettingsField::PullRequestOpenTarget,
-                    [
-                        (
-                            "Review pane",
-                            PullRequestOpenTarget::Review.as_str(),
-                            draft.pull_request_open_target == PullRequestOpenTarget::Review,
-                        ),
-                        (
-                            "Browser link",
-                            PullRequestOpenTarget::Link.as_str(),
-                            draft.pull_request_open_target == PullRequestOpenTarget::Link,
-                        ),
-                    ],
-                ),
-            ],
-        )],
+        SettingsCategory::Links => vec![
+            settings_group(
+                "Links",
+                "",
+                vec![
+                    settings_choice(
+                        "",
+                        SettingsField::LinkOpenDestination,
+                        [
+                            (
+                                "The browser in cagents",
+                                LinkOpenDestination::IntegratedBrowser.as_str(),
+                                draft.link_open_destination
+                                    == LinkOpenDestination::IntegratedBrowser,
+                            ),
+                            (
+                                "Your system’s browser",
+                                LinkOpenDestination::SystemDefault.as_str(),
+                                draft.link_open_destination == LinkOpenDestination::SystemDefault,
+                            ),
+                        ],
+                    )
+                    .keywords("in-app browser system default link_open_destination"),
+                    settings_choice(
+                        "The other of the two opens it in cagents. This works for files an agent names too.",
+                        SettingsField::LinkOpenGesture,
+                        [
+                            (
+                                if cfg!(target_os = "macos") {
+                                    "Cmd+click"
+                                } else {
+                                    "Ctrl+click"
+                                },
+                                LinkOpenGesture::ControlClick.as_str(),
+                                draft.link_open_gesture == LinkOpenGesture::ControlClick,
+                            ),
+                            (
+                                if cfg!(target_os = "macos") {
+                                    "Cmd+Shift+click"
+                                } else {
+                                    "Ctrl+Shift+click"
+                                },
+                                LinkOpenGesture::ControlShiftClick.as_str(),
+                                draft.link_open_gesture == LinkOpenGesture::ControlShiftClick,
+                            ),
+                        ],
+                    )
+                    .keywords("system default gesture modifier link_open_gesture"),
+                    settings_choice(
+                        "",
+                        SettingsField::PullRequestOpenTarget,
+                        [
+                            (
+                                "A review in cagents",
+                                PullRequestOpenTarget::Review.as_str(),
+                                draft.pull_request_open_target == PullRequestOpenTarget::Review,
+                            ),
+                            (
+                                "The browser",
+                                PullRequestOpenTarget::Link.as_str(),
+                                draft.pull_request_open_target == PullRequestOpenTarget::Link,
+                            ),
+                        ],
+                    )
+                    .keywords("review pane browser link pull_request_open_target"),
+                ],
+            )
+            .keywords("link handling"),
+            settings_group(
+                "The browser in cagents",
+                "",
+                vec![
+                    setting_input(
+                        "{query} stands for what you type.",
+                        &draft.browser_search_url,
+                        SettingsField::BrowserSearchUrl,
+                        invalid,
+                    )
+                    .keywords("browser search url engine browser_search_url"),
+                    #[cfg(target_os = "linux")]
+                    setting_field(
+                        "Logins from another browser",
+                        "Stay signed in on the sites you choose.",
+                        ui_controls::button::secondary("Import…")
+                            .name("Import browser logins")
+                            .on_press(Action::ImportBrowserLogins)
+                            .into(),
+                    )
+                    .keywords("browser logins import cookies profiles"),
+                ],
+            ),
+        ],
         SettingsCategory::Experimental => vec![settings_group(
             "Experimental",
-            "Features still being worked out. Each is off until you turn it on, and may change or go away in a later version.",
+            "Not finished: these may change or go away in a later version.",
             settings::Experiment::ALL
                 .iter()
                 .map(|&experiment| experiment_setting(experiment, draft))
@@ -1400,6 +1583,7 @@ fn category_icon(category: SettingsCategory) -> Icon {
         SettingsCategory::Appearance => Icon::Display,
         SettingsCategory::Terminal => Icon::Terminal,
         SettingsCategory::Links => Icon::Browser,
+        SettingsCategory::Projects => Icon::Folder,
         SettingsCategory::Keyboard => Icon::Keyboard,
         SettingsCategory::NativeChat => Icon::Chat,
         SettingsCategory::Inspector => Icon::SplitPanel,
@@ -1416,11 +1600,11 @@ fn settings_icon(name: Icon) -> widget::icon::Icon {
 
 fn category_button<'a>(
     item: SettingsCategory,
-    selected: SettingsCategory,
+    selected: bool,
     refused: bool,
 ) -> Element<'a, Action> {
     let mut row = ui_controls::list_row(Some(category_icon(item)), item.label())
-        .selected(item == selected)
+        .selected(selected)
         .on_press(Action::SelectSettingsCategory(item));
     if refused {
         // Points back to a refused value from wherever the user went next.
@@ -1585,8 +1769,11 @@ fn settings_layout<'a>(
         let categories = widget::scrollable(
             widget::container(
                 widget::column::with_children(
-                    SettingsCategory::listed()
-                        .map(|item| category_button(item, category, refused(item))),
+                    // Results come from every page, so none is marked as the
+                    // one being read.
+                    SettingsCategory::listed().map(|item| {
+                        category_button(item, !searching && item == category, refused(item))
+                    }),
                 )
                 .spacing(space::XXS)
                 .width(Length::Fill),
@@ -1627,6 +1814,9 @@ fn settings_layout<'a>(
     for category in categories {
         let filter = if context.pressed_key.is_some()
             || settings_widgets::matches(category.label(), query)
+            || category
+                .former_label()
+                .is_some_and(|label| settings_widgets::matches(label, query))
         {
             ""
         } else {
@@ -1808,15 +1998,17 @@ fn terminal_theme_choice<'a>(selected: &str, has_custom: bool) -> Setting<'a, Ac
         .iter()
         .map(|(label, _)| (*label).to_owned())
         .collect();
-    setting_field(
-        "Color theme",
-        "Live terminal colors. Add a custom_terminal_theme table to settings.toml to create your own; application color overrides remain intact.",
-        ui_controls::field::select(labels, index, move |index| Action::SettingsChanged {
+    settings_widgets::choice(
+        SettingsField::TerminalTheme.label(),
+        "",
+        labels,
+        index,
+        move |index| Action::SettingsChanged {
             field: SettingsField::TerminalTheme,
             value: choices[index].1.to_owned(),
-        })
-        .into(),
+        },
     )
+    .keywords("color theme colors terminal_theme custom_terminal_theme")
 }
 
 /// Dictation: which speech model, downloading or removing it, and whether
@@ -1917,33 +2109,22 @@ fn dictation_group<'a>(
         .collect();
     let models = setting_field(
         "Speech model",
-        format!(
-            "Speech is recognized on this computer; your voice is not sent anywhere. \
-             The model is downloaded once, here or when you first dictate. {}.",
-            chosen.attribution
-        ),
+        format!("Your voice stays on this computer. {}.", chosen.attribution),
         widget::column::with_children(rows)
             .spacing(space::XS)
             .width(Length::Fill)
             .into(),
     )
+    .stacked()
     .error(dictation.problem)
     .keywords("dictation speech voice microphone parakeet dictation_model");
-    let sends = settings_widgets::toggle(
-        "Send when dictation stops",
-        "Stopping with the microphone or the Dictate shortcut sends the message once the last words are in. Done and Escape always leave it in the draft for you to read and send.",
+    let sends = toggle(
+        SettingsField::DictationSends,
+        "When you stop with the microphone or its shortcut. Done and Escape never send.",
         draft.dictation_sends,
-        |enabled| Action::SettingsChanged {
-            field: SettingsField::DictationSends,
-            value: enabled.to_string(),
-        },
     )
     .keywords("dictation speech voice dictation_sends");
-    Some(settings_group(
-        "Dictation",
-        "Speak a message instead of typing it, with the microphone beside the draft or its shortcut.",
-        vec![models, sends],
-    ))
+    Some(settings_group("Dictation", "", vec![models, sends]))
 }
 
 /// What the inspector default applies to, and how to show or hide every
@@ -1957,14 +2138,11 @@ fn inspector_default_detail(draft: &SettingsDraft) -> String {
                 .into_iter()
                 .find(|chord| settings::parse_shortcut(chord).is_ok())
         });
-    let button = match chord {
-        Some(chord) => format!("the inspectors button at its top right, or {chord},"),
-        None => "the inspectors button at its top right".to_owned(),
+    let all = match chord {
+        Some(chord) => format!("{chord} shows or hides it in all of them."),
+        None => "The button at the top right shows or hides it in all of them.".to_owned(),
     };
-    format!(
-        "Applies to every pane whose inspector you haven't shown or hidden yourself. \
-         When a strip has panes with inspectors, {button} shows or hides them all at once."
-    )
+    format!("Panes where you showed or hid it yourself stay that way. {all}")
 }
 
 fn shortcut_group(field: SettingsField) -> &'static str {
@@ -2122,11 +2300,14 @@ fn keyboard_groups<'a>(
             .into(),
         ));
     }
-    let mut groups = vec![settings_group(
-        "Keyboard shortcuts",
-        "Leave blank to unbind optional actions. Required actions need at least one chord. Fixed chords belong to native surfaces.",
-        controls,
-    ).compact()];
+    let mut groups = vec![
+        settings_group(
+            "Keyboard shortcuts",
+            "Actions marked required need at least one shortcut. Fixed ones can’t change.",
+            controls,
+        )
+        .compact(),
+    ];
     for group in ["Panes", "Navigation", "Chat", "Review", "Editor"] {
         let mut rows: Vec<_> = SettingsField::shortcuts_in_display_order()
             .filter(|field| shortcut_group(*field) == group && draft.offers_shortcut(*field))
@@ -2193,7 +2374,7 @@ fn keyboard_groups<'a>(
             );
         }
         if !rows.is_empty() {
-            groups.push(settings_group(group, "Action · Keys · Source", rows).compact());
+            groups.push(settings_group(group, "", rows).compact());
         }
     }
     groups
@@ -2221,7 +2402,11 @@ fn shortcut_input<'a>(
         .expect("shortcut index");
     let chords = settings::parse_chords(value);
     let default = workspace_widget::shortcut_chords(action, &KeyboardShortcuts::default());
-    let source = if value == default { "Default" } else { "User" };
+    let source = if value == default {
+        "Default"
+    } else {
+        "Changed"
+    };
     let mut controls: Vec<Element<'a, Action>> = chords
         .iter()
         .enumerate()
@@ -2353,7 +2538,10 @@ fn shortcut_input<'a>(
     .label_in_control()
     .keywords(value)
     .keywords(settings::shortcut_search_keywords(value))
-    .keywords(format!("keyboard_shortcuts {source} {keywords}"))
+    .keywords(format!(
+        "keyboard_shortcuts {source} {keywords} {}",
+        if value == default { "" } else { "user" }
+    ))
 }
 
 #[cfg(test)]
@@ -2375,24 +2563,16 @@ mod keyboard_table_tests {
 
     #[test]
     fn the_side_by_side_hint_says_how_many_this_window_has_room_for() {
-        let room = |width: f32| {
-            side_by_side_detail(width)
-                .rsplit_once(". ")
-                .map(|(_, hint)| hint.to_owned())
-        };
+        assert_eq!(side_by_side_detail(0.0), "", "unmeasured");
+        assert_eq!(side_by_side_detail(f32::NAN), "", "unmeasured");
         assert_eq!(
-            room(0.0),
-            Some("Fewer fit where a pane would be too narrow to read.".into())
-        );
-        assert_eq!(room(f32::NAN), room(0.0), "unmeasured");
-        assert_eq!(
-            room(700.0).as_deref(),
-            Some("This window is too narrow for two.")
+            side_by_side_detail(700.0),
+            "This window is too narrow for two."
         );
         // A 2560 px window less the sidebar, whatever the setting says.
-        assert_eq!(room(2_300.0).as_deref(), Some("This window fits up to 4."));
+        assert_eq!(side_by_side_detail(2_300.0), "This window has room for 4.");
         // Wider than the largest setting still names that most.
-        assert_eq!(room(8_000.0).as_deref(), Some("This window fits up to 8."));
+        assert_eq!(side_by_side_detail(8_000.0), "This window has room for 8.");
     }
 
     #[cfg(target_os = "linux")]
@@ -2622,7 +2802,7 @@ mod keyboard_table_tests {
                 self.buttons.push(bounds);
             }
             fn text(&mut self, _: Option<&widget::Id>, bounds: Rectangle, text: &str) {
-                if matches!(text, "Default" | "User") {
+                if matches!(text, "Default" | "Changed") {
                     self.source = Some(bounds);
                 } else if text.starts_with(self.label) {
                     self.label_bounds = Some(bounds);
@@ -2776,7 +2956,7 @@ mod keyboard_table_tests {
     }
 
     #[test]
-    fn antigravity_default_setting_describes_fresh_conversation_routing() {
+    fn antigravity_default_setting_says_open_chats_keep_their_account() {
         use iced::advanced::{Layout, layout, widget::Tree};
 
         let choice = default_account_choice(agent::Provider::Antigravity, &[]);
@@ -2796,9 +2976,10 @@ mod keyboard_table_tests {
             .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
         assert!(found.1.iter().any(|(text, _)| text == "Antigravity"));
         assert!(
-            found.1.iter().any(|(text, _)| {
-                text.contains("Existing conversations stay with their account.")
-            })
+            found
+                .1
+                .iter()
+                .any(|(text, _)| text == "Open chats keep their account.")
         );
         assert!(!found.1.iter().any(|(text, _)| text.contains("terminals")));
     }
@@ -2981,7 +3162,7 @@ mod keyboard_table_tests {
         for enabled in [false, true] {
             settings.set_experiment(settings::Experiment::SidebarCheckouts, enabled);
             for (category, name) in [
-                (SettingsCategory::General, "Checkouts in sidebar"),
+                (SettingsCategory::Projects, "Worktrees in the sidebar"),
                 (SettingsCategory::Keyboard, "Show or hide checkouts"),
             ] {
                 let controls =
@@ -2999,7 +3180,7 @@ mod keyboard_table_tests {
         }
     }
 
-    /// General always offers the candidates toggle, on by default; Keyboard
+    /// Projects always offers the candidates toggle, on by default; Keyboard
     /// lists their shortcut only while they are on, as the window offers it.
     #[test]
     fn the_candidates_shortcut_waits_for_candidates() {
@@ -3012,10 +3193,10 @@ mod keyboard_table_tests {
                     .map(|control| control.name)
                     .collect::<Vec<_>>()
             };
-            let general = names(SettingsCategory::General);
+            let projects = names(SettingsCategory::Projects);
             assert!(
-                general.iter().any(|name| name.contains("Show candidates")),
-                "{general:#?}"
+                projects.iter().any(|name| name.contains("Candidates")),
+                "{projects:#?}"
             );
             let keyboard = names(SettingsCategory::Keyboard);
             assert_eq!(
@@ -3216,7 +3397,7 @@ mod keyboard_table_tests {
     /// set once, above its settings.
     #[test]
     fn a_page_names_its_category_once_at_every_width() {
-        let category = SettingsCategory::NativeChat;
+        let category = SettingsCategory::Experimental;
         for (width, titles) in [(900.0, 1), (400.0, 0)] {
             let texts = laid_out(category, width).1;
             let display = texts
@@ -3235,9 +3416,297 @@ mod keyboard_table_tests {
             assert_eq!(sections, 0, "section titled like its page at {width}");
             let description = texts
                 .iter()
-                .filter(|(text, _)| text.starts_with("Message composition"))
+                .filter(|(text, _)| text.starts_with("Not finished"))
                 .count();
             assert_eq!(description, 1, "page description at {width}");
+        }
+    }
+
+    /// What people learned to call a setting still finds it, whatever page it
+    /// moved to.
+    #[test]
+    fn every_earlier_name_finds_its_setting() {
+        use settings::{ComposerStatusBarItem, Confirmation, Experiment};
+        let mut settings = AppSettings::default();
+        settings.set_experiment(Experiment::SidebarCheckouts, true);
+        let confirm = SettingsField::Confirm;
+        let notifies = SettingsField::Notifications;
+        for (earlier, field) in [
+            (
+                "System notifications",
+                notifies(notifications::Field::Enabled),
+            ),
+            (
+                "Successful completion",
+                notifies(notifications::Field::Success),
+            ),
+            (
+                "Failure or cancellation",
+                notifies(notifications::Field::Failure),
+            ),
+            ("Waiting for you", notifies(notifications::Field::Waiting)),
+            (
+                "Review requests",
+                notifies(notifications::Field::ReviewRequests),
+            ),
+            (
+                "Notify while focused",
+                notifies(notifications::Field::WhileFocused),
+            ),
+            (
+                "Show message previews",
+                notifies(notifications::Field::MessagePreviews),
+            ),
+            (
+                "Notify about merged worktrees",
+                SettingsField::NotifyMergedWorktrees,
+            ),
+            ("Account usage", SettingsField::AccountUsageDisplay),
+            ("Context usage", SettingsField::ContextUsageDisplay),
+            (
+                "Providers",
+                SettingsField::UseProvider(agent::Provider::Codex),
+            ),
+            (
+                "Managed worktree directory",
+                SettingsField::ManagedWorktreeDirectory,
+            ),
+            ("Default worktree pane", SettingsField::DefaultWorktreePane),
+            ("Default channel pane", SettingsField::DefaultChannelPane),
+            ("Checkouts in sidebar", SettingsField::SidebarWorktrees),
+            ("Worktree order", SettingsField::WorktreeSort),
+            ("Focus follows mouse", SettingsField::FocusFollowsMouse),
+            ("Pane focus", SettingsField::FocusFollowsMouse),
+            (
+                "Credit cagents in agents' commits",
+                SettingsField::CreditCagentsInCommits,
+            ),
+            ("Maximum hot panes", SettingsField::MaxHotCards),
+            ("Hibernation delay", SettingsField::HibernationDelayMs),
+            ("Performance", SettingsField::HibernationDelayMs),
+            ("Stale after (days)", SettingsField::WorkStaleAfterDays),
+            ("Show candidates", SettingsField::CandidatesEnabled),
+            ("Confirmations", confirm(Confirmation::DeleteChannel)),
+            (
+                "Confirm closing a working chat",
+                confirm(Confirmation::StopWorkingChat),
+            ),
+            (
+                "Confirm closing active processes",
+                confirm(Confirmation::CloseActiveTerminal),
+            ),
+            (
+                "Confirm deleting a channel",
+                confirm(Confirmation::DeleteChannel),
+            ),
+            (
+                "Confirm removing a project",
+                confirm(Confirmation::RemoveProject),
+            ),
+            (
+                "Confirm deleting several at once",
+                confirm(Confirmation::DeleteSidebarSelection),
+            ),
+            ("Enter sends a chat message", SettingsField::ChatEnterSends),
+            ("Chat send key", SettingsField::ChatEnterSends),
+            (
+                "Expand tool groups by default",
+                SettingsField::ChatExpandToolGroups,
+            ),
+            (
+                "Schedule",
+                SettingsField::ComposerStatusBar(ComposerStatusBarItem::Schedule),
+            ),
+            (
+                "Show inspectors by default",
+                SettingsField::InspectorOpenByDefault,
+            ),
+            ("Inspector width", SettingsField::InspectorWidth),
+            ("Work section", SettingsField::InspectorShowWork),
+            (
+                "Mentioned pull requests",
+                SettingsField::ShowMentionedPullRequests,
+            ),
+            ("Editor font family", SettingsField::EditorFontFamily),
+            ("Editor font size", SettingsField::EditorFontSize),
+            ("Auto-save", SettingsField::EditorAutoSave),
+            ("Word wrap", SettingsField::EditorWrapLines),
+            ("Syntax theme", SettingsField::EditorSyntaxTheme),
+            (
+                "Hide unchanged diff lines",
+                SettingsField::DiffHideUnchanged,
+            ),
+            ("App theme", SettingsField::AppTheme),
+            ("Interface scale", SettingsField::UiScale),
+            ("Show the status bar", SettingsField::ShowStatusBar),
+            (
+                "Show worktree change badges",
+                SettingsField::ShowWorktreeChangesIcons,
+            ),
+            (
+                "Worktree changes icons",
+                SettingsField::ShowWorktreeChangesIcons,
+            ),
+            ("New pane width", SettingsField::DefaultColumnFraction),
+            ("Workspace layout", SettingsField::DefaultColumnFraction),
+            ("Panes side by side", SettingsField::PanesSideBySide),
+            ("Font family", SettingsField::TerminalFontFamily),
+            (
+                "Installed monospace fonts",
+                SettingsField::TerminalFontFamily,
+            ),
+            ("Inner padding", SettingsField::TerminalPadding),
+            ("Scroll size", SettingsField::TerminalScrollSize),
+            (
+                "Minimum text contrast",
+                SettingsField::TerminalMinimumContrast,
+            ),
+            (
+                "Confirm multiline paste",
+                SettingsField::ConfirmMultilinePaste,
+            ),
+            ("Scrollback (MiB)", SettingsField::TerminalScrollbackMib),
+            (
+                "Relaunch unresumable agents on upgrade",
+                SettingsField::RelaunchAgentsOnUpgrade,
+            ),
+            ("Unresumable agents", SettingsField::RelaunchAgentsOnUpgrade),
+            (
+                "Resume sessions when this computer starts",
+                SettingsField::ResumeSessionsAfterReboot,
+            ),
+            ("Automatic checks", SettingsField::CheckForUpdates),
+            ("Browser search URL", SettingsField::BrowserSearchUrl),
+            ("System default gesture", SettingsField::LinkOpenGesture),
+            ("Link handling", SettingsField::LinkOpenDestination),
+            ("Native chat", SettingsField::ChatEnterSends),
+        ] {
+            let found = announced_from(
+                &settings,
+                SettingsCategory::About,
+                earlier,
+                DictationSettings::default(),
+            );
+            assert!(
+                found
+                    .iter()
+                    .any(|control| control.name.contains(field.label())),
+                "{earlier:?} no longer finds {:?}",
+                field.label()
+            );
+        }
+    }
+
+    /// Every control of a setting is on the page its category names, so a
+    /// refused value is marked beside the page that holds it.
+    #[test]
+    fn each_setting_is_on_the_page_its_category_names() {
+        let settings = AppSettings::default();
+        for field in [
+            SettingsField::ContextUsageDisplay,
+            SettingsField::NotifyMergedWorktrees,
+            SettingsField::FocusFollowsMouse,
+            SettingsField::WorkStaleAfterDays,
+            SettingsField::ManagedWorktreeDirectory,
+            SettingsField::CreditCagentsInCommits,
+            SettingsField::ResumeSessionsAfterReboot,
+            SettingsField::RelaunchAgentsOnUpgrade,
+            SettingsField::MaxHotCards,
+            SettingsField::PanesSideBySide,
+        ] {
+            let page = announced_from(
+                &settings,
+                field.category(),
+                "",
+                DictationSettings::default(),
+            );
+            assert!(
+                page.iter()
+                    .any(|control| control.name.contains(field.label())),
+                "{field:?} is not on {:?}",
+                field.category()
+            );
+        }
+    }
+
+    /// A saved value the menus and steppers don't offer is shown as it is.
+    #[test]
+    fn values_saved_by_an_earlier_version_are_shown_as_they_are() {
+        use iced::advanced::{Layout, layout, widget::Tree};
+        let (settings, _) = super::super::form::tests::settings_from_0_2_19();
+        let draft = SettingsDraft::from_settings(&settings);
+        let invalid = HashMap::new();
+        let context = test_context(&invalid, DictationSettings::default());
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        for (category, shown) in [
+            (
+                SettingsCategory::Appearance,
+                vec!["55% of the window", "Nord"],
+            ),
+            (SettingsCategory::General, vec!["72", "12.345 seconds"]),
+            (
+                SettingsCategory::Terminal,
+                vec!["Fira Code", "15.5 px", "140%", "5 px", "110%"],
+            ),
+            (SettingsCategory::Editor, vec!["Iosevka", "13.5 px"]),
+            (SettingsCategory::Inspector, vec!["405 px"]),
+        ] {
+            let mut element = settings_layout(category, &draft, "", &context, 900.0);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 4000.0)),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                iced::advanced::mouse::Cursor::Unavailable,
+            );
+            let texts: Vec<String> = nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .flat_map(|node| {
+                    let node = node.node();
+                    [node.label(), node.value()].map(|text| text.map(str::to_owned))
+                })
+                .flatten()
+                .collect();
+            for value in shown {
+                assert!(
+                    texts.iter().any(|text| text == value),
+                    "{category:?} doesn't show {value:?}: {texts:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_is_written_the_way_the_settings_file_spells_it() {
+        for (value, written) in [
+            (6.0, "6"),
+            (10.0, "10"),
+            (0.0, "0"),
+            (1.05, "1.05"),
+            (1.0 / 3.0, "0.333"),
+            (1.286, "1.286"),
+        ] {
+            assert_eq!(step_value(value), written);
+        }
+    }
+
+    #[test]
+    fn delays_are_named_in_the_largest_exact_unit() {
+        for (milliseconds, name) in [
+            (0, "Right away"),
+            (1_000, "1 second"),
+            (90_000, "90 seconds"),
+            (60_000, "1 minute"),
+            (7_200_000, "2 hours"),
+            (1_500, "1.5 seconds"),
+        ] {
+            assert_eq!(delay_name(milliseconds), name);
         }
     }
 
@@ -3288,9 +3757,9 @@ mod keyboard_table_tests {
     fn the_inspector_default_names_the_bulk_toggles_chord_as_drafted() {
         let mut draft = SettingsDraft::from_settings(&AppSettings::default());
         let detail = inspector_default_detail(&draft);
-        assert!(detail.starts_with("Applies to every pane whose inspector"));
+        assert!(detail.starts_with("Panes where you showed or hid it yourself stay that way."));
         assert!(
-            detail.contains("or Alt+Shift+I, shows or hides"),
+            detail.contains("Alt+Shift+I shows or hides it in all of them."),
             "{detail}"
         );
 
@@ -3298,12 +3767,12 @@ mod keyboard_table_tests {
             SettingsField::ShortcutToggleAllInspectors,
             "Hyper+Nope, Ctrl+Alt+J".into(),
         );
-        assert!(inspector_default_detail(&draft).contains("or Ctrl+Alt+J, shows"));
+        assert!(inspector_default_detail(&draft).contains("Ctrl+Alt+J shows"));
 
         draft.set(SettingsField::ShortcutToggleAllInspectors, String::new());
         let detail = inspector_default_detail(&draft);
         assert!(
-            detail.contains("at its top right shows or hides them all"),
+            detail.contains("The button at the top right shows or hides it in all of them."),
             "{detail}"
         );
     }

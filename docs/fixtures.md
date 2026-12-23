@@ -232,7 +232,7 @@ already be open when the chat opens, so they toggle it only when it is not:
 ```sh
 # List mentioned pull requests too; the setting is off by default.
 evidence drive key ctrl+comma >/dev/null
-evidence drive wait 'App theme' --timeout 15 >/dev/null
+evidence drive wait 'Interface size' --timeout 15 >/dev/null
 # OCR splits the search field's placeholder unpredictably; its icon sits at its left.
 search=$(evidence drive --json observe | python3 -c '
 import json, sys

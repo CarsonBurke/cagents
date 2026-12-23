@@ -46,8 +46,8 @@ sudo loginctl enable-linger "$USER"   # once, if enable reports linger is off
 cagents daemon boot status
 ```
 
-`--resume-sessions` also turns on that computer's **Resume sessions when this
-computer starts** setting (`resume_sessions_after_reboot` in its
+`--resume-sessions` also turns on that computer's **Reopen chats and agents**
+setting (`resume_sessions_after_reboot` in its
 `settings.toml`), so the daemon reopens stopped chats and agents after a
 restart without waiting for a window; `--no-resume-sessions` turns it off, and
 leaving both out keeps it as it is. It changes only that setting, which takes
@@ -107,8 +107,7 @@ write. To manage another machine, run the command there, for example
 `ssh HOST cagents daemon boot enable`.
 
 After a restart, the daemon reopens stopped chats and agents by itself only
-when the computer's **Resume sessions when this computer starts** setting is
-on, as `cagents daemon boot enable --resume-sessions` turns it on; otherwise,
+when the computer's **Reopen chats and agents** setting is on, as `cagents daemon boot enable --resume-sessions` turns it on; otherwise,
 resume them with `cagents resume`. A session that could not resume is reported
 in notifications, which a computer with no window never shows, so there run
 `cagents resume`: it lists whatever is still stopped, and counts the chats only
@@ -525,8 +524,8 @@ An identified agent with no exact resume identity is relaunched into its
 provider's resume picker by default (`claude --resume`, `codex resume` or
 `omp --resume` with its original options), or as a fresh conversation when its
 provider reports it had none yet: the checkpoint records the choice and its
-pane says **Relaunched after upgrade**. Turning off **Relaunch agents on upgrade** in
-Settings (`relaunch_agents_on_upgrade = false` in `settings.toml`) makes the
+pane says **Relaunched after upgrade**. Turning off **Update even if an
+agent has to be reopened by hand** in Settings (`relaunch_agents_on_upgrade = false` in `settings.toml`) makes the
 upgrade refuse instead and list every blocker. `daemon prepare-upgrade` reads
 that setting unless `--relaunch-agents` or `--no-relaunch-agents` chooses for
 one invocation; a settings file it cannot read is an error rather than the
@@ -812,7 +811,7 @@ Manual sidebar order is stored by the selected device daemon and shared across w
 
 ### Merged worktree notices
 
-Settings → General → **Merged worktrees** is disabled by default. When enabled, sidebar PR refreshes look for GitHub worktrees whose exact branch and current commit were merged, one at a time, and show a notice naming what deleting each would discard, such as uncommitted changes or an ignored `.env`. The worktree, its catalog entry and its branch are always kept: an inventory cannot exclude files another program writes later, so only an explicitly confirmed **Delete worktree** removes it. The daemon refuses automatic-removal requests from older clients. See [Merged worktree notices and ignored files](configuration.md#merged-worktree-notices-and-ignored-files).
+Settings → Notifications → **Tell me when a merged worktree still has my files** is disabled by default. When enabled, sidebar PR refreshes look for GitHub worktrees whose exact branch and current commit were merged, one at a time, and show a notice naming what deleting each would discard, such as uncommitted changes or an ignored `.env`. The worktree, its catalog entry and its branch are always kept: an inventory cannot exclude files another program writes later, so only an explicitly confirmed **Delete worktree** removes it. The daemon refuses automatic-removal requests from older clients. See [Merged worktree notices and ignored files](configuration.md#merged-worktree-notices-and-ignored-files).
 
 Directory protection covers both the pathname and a held directory identity. Moving an open checkout with `git worktree move` preserves its protection, and replacing its old pathname does not bypass the original path lease.
 

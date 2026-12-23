@@ -106,7 +106,7 @@ pub fn description(key: &str) -> Option<&'static str> {
             "Answers the permission prompts and questions your sessions stop on, as you would: it approves what a session's task clearly needs, denies destructive or irreversible actions the task doesn't call for, and leaves a prompt for you when it can't tell. You can answer any prompt first.",
         ),
         MERGED_WORKTREES => Some(
-            "When the pull request of one of your worktrees merges, a small agent checks the worktree and tells you whether you can delete it without losing uncommitted changes, unmerged commits or ignored files worth keeping. It runs read-only and changes nothing; its answer is in Run history. Edit it to act after a merge, such as tidying up. If you only want a lightweight alert when a merged worktree has changes deletion would discard, turn on Notify about merged worktrees in Settings instead.",
+            "When the pull request of one of your worktrees merges, a small agent checks the worktree and tells you whether you can delete it without losing uncommitted changes, unmerged commits or ignored files worth keeping. It runs read-only and changes nothing; its answer is in Run history. Edit it to act after a merge, such as tidying up. To be told only that a merged worktree still has files of yours, turn on Tell me when a merged worktree still has my files in Settings instead.",
         ),
         CANDIDATE_STEWARD => Some(
             "Processes candidates you queue for Soft or Merge stewarding one at a time in each candidate's verified checkout, even with every window closed. Verifies outcomes against Git and flags anything that changes or fails for your decision.",

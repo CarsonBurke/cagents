@@ -65,6 +65,7 @@ where
     selected: Option<usize>,
     on_select: Box<dyn Fn(usize) -> Message + 'static>,
     placeholder: Option<Cow<'a, str>>,
+    name: Option<Cow<'a, str>>,
     width: Length,
     text_size: f32,
 }
@@ -86,6 +87,7 @@ where
         selected,
         on_select: Box::new(on_select),
         placeholder: None,
+        name: None,
         width: Length::Shrink,
         text_size: design::TEXT_BODY,
     }
@@ -103,6 +105,13 @@ where
 
     pub fn placeholder(mut self, placeholder: impl Into<Cow<'a, str>>) -> Self {
         self.placeholder = Some(placeholder.into());
+        self
+    }
+
+    /// What the choice is for, for assistive technology. Without it the
+    /// control is announced by its current choice alone.
+    pub fn name(mut self, name: impl Into<Cow<'a, str>>) -> Self {
+        self.name = Some(name.into());
         self
     }
 
@@ -595,6 +604,9 @@ where
         {
             node.set_value(label);
             node.set_label(label);
+        }
+        if let Some(name) = self.name.as_deref() {
+            node.set_label(name);
         }
         node.set_expanded(state.is_open);
         if !self.options.is_empty() {
@@ -1176,6 +1188,27 @@ mod tests {
             .id()
             .clone();
         assert_eq!(id_before, id_after);
+    }
+
+    #[test]
+    fn a_named_select_announces_its_purpose_and_its_choice() {
+        let renderer = headless_renderer();
+        let mut element: Element<'_, usize> = select(&["Light", "Dark"][..], Some(1), |i| i)
+            .name("Theme")
+            .into();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 300.0)),
+        );
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let select = nodes.root().first().expect("a11y root").node();
+        assert_eq!(select.label(), Some("Theme"));
+        assert_eq!(select.value(), Some("Dark"));
     }
 
     #[test]

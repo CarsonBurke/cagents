@@ -877,12 +877,12 @@ impl Cagents {
         }
         self.status = Some(
             TransientNotice::warning(if slots == most {
-                format!("The workspace has {most} slots, the most Panes side by side allows.")
+                format!("The workspace has {most} slots, the most your settings allow.")
             } else {
-                format!("The workspace has {slots} slots, and Panes side by side allows {most}.")
+                format!("The workspace has {slots} slots, and your settings allow {most}.")
             })
             .with_details(
-                "Put the pane in one of the slots instead, remove a slot, or raise Panes side by side in Settings > Appearance.",
+                "Put the pane in one of the slots instead, remove a slot, or raise Most panes side by side in Settings > Appearance.",
             )
             .with_key(NoticeKey::SlotLimit)
             .answering_gesture()
@@ -1511,7 +1511,7 @@ impl Cagents {
         let used = self.slots_ui.slots.cards().len();
         let most = self.panes_side_by_side();
         let full_reason = format!(
-            "Slots full ({used} of {most}): raise Panes side by side in Settings > Appearance"
+            "Slots full ({used} of {most}): raise Most panes side by side in Settings > Appearance"
         );
         let open_tip = format!("Add slot ({used} of {most})");
         if self.slots_add_compact() {
