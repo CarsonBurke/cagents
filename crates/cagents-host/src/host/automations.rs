@@ -10,7 +10,7 @@ pub(super) mod precheck;
 pub(super) mod prompts;
 pub(super) use crate::automations::schedule;
 pub(super) mod service;
-pub(in crate::host) mod target;
+pub(super) mod target;
 
 pub(super) fn helper_entry() -> Option<Result<(), String>> {
     precheck::worker::entry()

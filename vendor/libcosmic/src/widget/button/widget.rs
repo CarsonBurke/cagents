@@ -713,8 +713,20 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
         node.add_action(Action::Focus);
         node.add_action(Action::Click);
         node.set_bounds(bounds);
-        if let Some(name) = self.name.as_ref() {
+        let child_tree = child_tree.map(|child_tree| {
+            self.content.as_widget().a11y_nodes(
+                child_layout.with_virtual_offset(layout.virtual_offset()),
+                child_tree,
+                p,
+            )
+        });
+
+        if let Some(name) = self.name.as_ref().filter(|name| !name.is_empty()) {
             node.set_label(name.clone());
+        } else if self.label.is_none()
+            && let Some(name) = child_tree.as_ref().and_then(name_from_content)
+        {
+            node.set_label(name);
         }
         match self.description.as_ref() {
             Some(iced_accessibility::Description::Id(id)) => {
@@ -738,13 +750,7 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
         //     node.set_hovered();
         // }
 
-        if let Some(child_tree) = child_tree.map(|child_tree| {
-            self.content.as_widget().a11y_nodes(
-                child_layout.with_virtual_offset(layout.virtual_offset()),
-                child_tree,
-                p,
-            )
-        }) {
+        if let Some(child_tree) = child_tree {
             A11yTree::node_with_child_tree(A11yNode::new(node, self.id.clone()), child_tree)
         } else {
             A11yTree::leaf(node, self.id.clone())
@@ -758,6 +764,39 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
     fn set_id(&mut self, id: Id) {
         self.id = id;
     }
+}
+
+/// The text a button shows, in reading order, as the name of one given none.
+/// A control inside it has a name of its own, so its text is left out.
+#[cfg(feature = "a11y")]
+fn name_from_content(content: &iced_accessibility::A11yTree) -> Option<String> {
+    use iced_accessibility::A11yNode;
+    use iced_accessibility::accesskit::{Action, NodeId, Role};
+
+    fn collect<'a>(node: &'a A11yNode, descendants: &'a [A11yNode], words: &mut Vec<&'a str>) {
+        let node = node.node();
+        if node.supports_action(Action::Click) || node.supports_action(Action::Focus) {
+            return;
+        }
+        if matches!(node.role(), Role::Label | Role::Paragraph) {
+            words.extend(node.label().filter(|text| !text.trim().is_empty()));
+            return;
+        }
+        for child in node.children() {
+            if let Some(child) = descendants
+                .iter()
+                .find(|node| NodeId::from(node.id().clone()) == *child)
+            {
+                collect(child, descendants, words);
+            }
+        }
+    }
+
+    let mut words = Vec::new();
+    for node in content.root() {
+        collect(node, content.children(), &mut words);
+    }
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
 impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for crate::Element<'a, Message> {

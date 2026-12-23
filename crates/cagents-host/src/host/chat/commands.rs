@@ -21,6 +21,19 @@ pub(super) fn reads_chat_cache(command: &chat::Command) -> bool {
     command.queries_file_changes() || matches!(command, chat::Command::ReadTextCopy { .. })
 }
 
+/// Closes the process of `chat_id`, which `client` is attached to.
+pub(super) fn close_attached(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: crate::model::TerminalId,
+) -> Result<ServerResponse, ProtocolError> {
+    let target = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        attached(&state, client, chat_id).and_then(|record| CloseTarget::capture(&state, record))
+    }?;
+    close_captured(host, target)
+}
+
 /// A message its provider was given and has yet to answer. Nothing is held
 /// for it: other requests, such as Stop, run meanwhile.
 pub(in crate::host) struct Unanswered(chat::runtime::Unanswered);
@@ -92,6 +105,18 @@ pub(super) fn begin_chat_command(
     let (handle, provider) =
         host.chat_presentation()
             .command_target(client, chat_id, reads_cache)?;
+    if matches!(command, chat::Command::Interrupt) {
+        super::super::agent_execution::continuation::interrupted(host, chat_id);
+    }
+    if matches!(
+        command,
+        chat::Command::SetModel { .. } | chat::Command::SetPermissionMode { .. }
+    ) && super::super::agent_execution::continuation::arriving(host, chat_id)
+    {
+        return Err(unavailable(
+            super::super::agent_execution::continuation::SETTINGS_ON_THE_WAY,
+        ));
+    }
     let deliveries = delivery.and_then(|_| host.services().chat_deliveries());
     let registry = delivery.and_then(|_| host.services().execution_registry());
     let awaits_prompt_receipt = command.awaits_prompt_receipt(provider);
@@ -187,6 +212,10 @@ pub(super) fn begin_chat_command(
         chat::Command::SetModel { model, reasoning } => Some((model.clone(), reasoning.clone())),
         _ => None,
     };
+    let set_mode = match &command {
+        chat::Command::SetPermissionMode { mode } => Some(mode.clone()),
+        _ => None,
+    };
     let interrupts = matches!(command, chat::Command::Interrupt);
     let outcome = if interrupts {
         super::super::unfinished::stopping(host, Some(chat_id), &handle, || {
@@ -249,6 +278,9 @@ pub(super) fn begin_chat_command(
         let undelivered = parked_before_input.get() || (delivery.is_some() && tried.get());
         command_failure(error, undelivered, awaits_prompt_receipt)
     })?;
+    if let Some(mode) = set_mode {
+        super::super::agent_execution::continuation::mode_chosen(host, chat_id, &handle, mode);
+    }
     if let Some((model, reasoning)) = set_model {
         super::super::agent_execution::settings::sync_session_model_settings(
             host, chat_id, model, reasoning,
@@ -1160,11 +1192,33 @@ pub(super) fn process_inner(
             terminal_handoff::commit(host, terminal_id)
         }
         ClientRequest::ChatClose { chat_id } => {
-            let target = {
-                let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                CloseTarget::capture(&state, attached(&state, client, chat_id)?)?
-            };
-            let closed = close_captured(host, target)?;
+            // Also where its process has already ended on the way to another
+            // account. The move then asks nothing of the next one, and
+            // closes it. One that has just arrived is closed there first.
+            use super::super::agent_execution::continuation::{self, Elsewhere};
+            let elsewhere = continuation::closed_wherever(host, chat_id)?;
+            // One that ended before this close left the conversation to its
+            // next process. One still there takes the whole of it along.
+            let left = host
+                .chat_presentation()
+                .handle(chat_id)
+                .is_none_or(|handle| handle.is_completed() || handle.is_read_only_history());
+            let closed = match (close_attached(host, client, chat_id), elsewhere) {
+                // It still runs, until the move ends.
+                (closed, Elsewhere::ClosesThere) if left || closed.is_err() => {
+                    Err(ProtocolError::new(
+                        ProtocolErrorCode::DaemonBusy,
+                        "This conversation is changing accounts, and closes once it has.",
+                        true,
+                    ))
+                }
+                // One that runs here again is closed only by closing it here.
+                (Err(_), Elsewhere::Closed) if left => Ok(ServerResponse::ChatClosed {
+                    chat_id,
+                    snapshot: Default::default(),
+                }),
+                (closed, _) => closed,
+            }?;
             // What the reader closes for good takes its schedule with it.
             super::super::schedules::closed(host, chat_id);
             Ok(closed)
