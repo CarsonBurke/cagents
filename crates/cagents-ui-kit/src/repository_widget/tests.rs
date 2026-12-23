@@ -308,11 +308,9 @@ async fn restored_editor_marks_uncommitted_lines_without_visiting_the_diff() {
         "the index baseline is read for the restored editor"
     );
     // The application drives the live-buffer comparison after every action.
+    // Git has just compared this very text.
     drop(runtime.working_diff_task(card));
-    runtime.working_diff.deadline = Some(Instant::now());
-    let ticket = runtime.working_diff.timer.expect("a comparison is due");
-    let task = runtime.start_working_diff(card, ticket);
-    settle(&mut runtime, task).await;
+    assert_eq!(runtime.working_diff.timer, None);
     assert!(runtime.working_annotations_current());
     assert_eq!(runtime.working_diff.additions, vec![1, 3]);
 }
@@ -1074,8 +1072,9 @@ fn equal_baseline_bytes_from_a_new_basis_request_cannot_accept_an_old_worker() {
             crate::diff_view::build_diff("old\n", "obsolete\n"),
         )))),
     ));
-    assert!(runtime.working_diff.applied.is_none());
     let current = runtime.diff_model().unwrap();
+    let (_, _, applied) = runtime.working_diff.applied.as_ref().unwrap();
+    assert!(Arc::ptr_eq(applied, &current.before));
     assert_eq!(
         current.inline_text(current.inline_rows.last().unwrap()),
         "new"
