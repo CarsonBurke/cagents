@@ -355,6 +355,7 @@ fn source_control_requests_are_answered_by_the_devices_git() {
             message: "#42 Keep the full subject".into(),
         },
         amend: false,
+        amends: None,
     });
     let RepositoryReply::Commit(CommitOutcome::Created { oid, warnings }) = commit else {
         panic!("expected a created commit, got {commit:?}");
@@ -432,6 +433,29 @@ fn an_expired_device_push_does_not_start_another_git_command() {
         .unwrap_err();
     assert_eq!(failure.kind, ProcessFailureKind::TimedOut);
     assert!(!failure.started);
+}
+
+/// The fetch before it may have used up the time, as when it waited for
+/// another worktree's.
+#[test]
+fn a_device_pull_joins_nothing_it_would_have_no_time_to_undo() {
+    use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
+    let executor = DeadlineExecutor {
+        deadline: std::time::Instant::now() + UNDO_JOIN,
+        per_command: std::time::Duration::from_secs(60),
+        review: false,
+    };
+    let run = |arguments: &[&str]| {
+        let mut command = CommandSpec::new("true");
+        command.arguments = arguments.iter().map(Into::into).collect();
+        executor.execute(&command, &CancellationToken::new())
+    };
+    for how in [PullHow::FastForward, PullHow::Merge, PullHow::Rebase] {
+        let failure = run(crate::upstream::join_arguments(how)).unwrap_err();
+        assert_eq!(failure.kind, ProcessFailureKind::TimedOut);
+        assert!(!failure.started);
+    }
+    run(&["merge", "--abort"]).unwrap();
 }
 
 /// A device reads a project's GitHub through its own checkout's remotes,
@@ -533,6 +557,7 @@ fn a_device_github_request_runs_under_a_deadline() {
             message: "subject".into(),
         },
         amend: false,
+        amends: None,
     };
     let commit = DeadlineExecutor::for_request(&commit).unwrap();
     let budget = commit

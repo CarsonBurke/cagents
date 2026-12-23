@@ -1,5 +1,6 @@
 //! Applying source control results to the bound worktree: a loaded status
 //! snapshot, a page of commit history, and the end of a staged mutation.
+use super::source_control_binding::show_mutation_in;
 use super::*;
 use crate::device_folders::{DeviceFolders, DeviceSession};
 use crate::repository::SnapshotDigest;
@@ -178,7 +179,12 @@ impl Cagents {
                 // comparison are kept current exactly as a rebuild would.
                 self.apply_worktree_status(&key, &snapshot.status);
                 let branch = self.refresh_branch_changes(&snapshot);
-                return ControlFlow::Continue(Task::batch([branch, self.load_deferred_files()]));
+                let amended = self.load_amended_message(&key);
+                return ControlFlow::Continue(Task::batch([
+                    branch,
+                    amended,
+                    self.load_deferred_files(),
+                ]));
             }
             Err(error) => {
                 self.replace_source_control(SourceControlModel::failed(key, error));
@@ -202,7 +208,8 @@ impl Cagents {
             self.sidebar_state.adopt_operation_message(source);
         }
         let branch = self.refresh_branch_changes(&snapshot);
-        ControlFlow::Continue(Task::batch([branch, self.load_deferred_files()]))
+        let amended = self.load_amended_message(&key);
+        ControlFlow::Continue(Task::batch([branch, amended, self.load_deferred_files()]))
     }
 
     /// Reads the bound worktree again when Files is shown over rows whose
@@ -419,7 +426,7 @@ impl Cagents {
         &mut self,
         key: ActiveWorktreeKey,
         operation: uuid::Uuid,
-        report: Option<MutationReport>,
+        mut report: Option<MutationReport>,
         committed: bool,
     ) -> Handled {
         if self
@@ -427,6 +434,10 @@ impl Cagents {
             .get(&key.canonical_path)
             .is_some_and(|mutation| mutation.id == operation)
         {
+            report = match self.next_index_change(&key, report) {
+                Ok(next) => return ControlFlow::Continue(next),
+                Err(report) => report,
+            };
             for runtime in self.cards.values_mut() {
                 if let CardRuntime::Repository(runtime) = runtime
                     && runtime.descriptor.worktree == key.canonical_path
@@ -453,8 +464,30 @@ impl Cagents {
         else {
             return ControlFlow::Break(Task::none());
         };
-        let notice_key =
-            (mutation.kind == MutationKind::Commit).then(|| NoticeKey::GitCommit(key.clone()));
+        let kind = mutation.queue.behind.unwrap_or(mutation.kind);
+        let fetched = kind == MutationKind::Fetch && report.is_none();
+        // Otherwise "Cancelling…" would end as if it had been cancelled.
+        let outran_cancel = match kind {
+            _ if report.is_some() || !mutation.cancellation.is_cancelled() => None,
+            MutationKind::Commit => Some("The commit finished before it could be cancelled"),
+            MutationKind::Push => Some("The push finished before it could be cancelled"),
+            // It may have stopped at a conflict rather than finished.
+            MutationKind::Pull => Some("The pull was too far along to cancel"),
+            _ => None,
+        };
+        let notice_key = match kind {
+            MutationKind::Commit => Some(NoticeKey::GitCommit(key.clone())),
+            MutationKind::Push => Some(NoticeKey::GitPush(key.clone())),
+            MutationKind::Fetch => Some(NoticeKey::GitFetch(key.clone())),
+            MutationKind::Pull => Some(NoticeKey::GitPull(key.clone())),
+            MutationKind::Stage
+            | MutationKind::Unstage
+            | MutationKind::Discard
+            | MutationKind::RestoreDiscarded
+            | MutationKind::Abort
+            | MutationKind::Continue
+            | MutationKind::Skip => None,
+        };
         self.source_control_mutations.remove(&key.canonical_path);
         if committed && let Some(revision) = mutation.commit_revision {
             self.sidebar_state.clear_submitted_commit(&key, revision);
@@ -475,6 +508,7 @@ impl Cagents {
             .filter(|source| source.key.canonical_path == key.canonical_path)
             .map(|source| {
                 source.set_mutation(None);
+                source.settle_index_clicks();
                 source.set_error(inline_error.clone());
                 source.key.clone()
             });
@@ -485,6 +519,7 @@ impl Cagents {
             .filter(|entry| entry.model.key.canonical_path == key.canonical_path)
             .map(|entry| {
                 entry.model.set_mutation(None);
+                entry.model.settle_index_clicks();
                 entry.model.set_error(inline_error.clone());
                 entry.model.key.clone()
             })
@@ -514,10 +549,17 @@ impl Cagents {
                 None => notice,
             });
         } else if let Some(notice_key) = notice_key {
-            // Only an admitted Commit's complete success resolves its
-            // report. Path selections and push targets are not captured
-            // here, so other Git actions retain their unkeyed notices.
+            // The next attempt answers the last one's report, which would
+            // otherwise keep calling for attention. Path selections are not
+            // captured here, so the other Git actions keep their notices.
             self.resolve_notice(notice_key);
+        }
+        if fetched {
+            // It may have found nothing, and then nothing else would change.
+            self.status =
+                Some(TransientNotice::success("Fetched the remote’s commits").answering_gesture());
+        } else if let Some(notice) = outran_cancel {
+            self.status = Some(TransientNotice::warning(notice).answering_gesture());
         }
         // Navigation does not cancel Git. Only this exact completion
         // releases the worktree, then the index is read afresh.
@@ -614,7 +656,10 @@ impl Cagents {
                     } else {
                         SourceControlModel::loading(key.clone())
                     };
-                    source.resume_mutation(self.running_mutation(&key.canonical_path));
+                    show_mutation_in(
+                        self.source_control_mutations.get(&key.canonical_path),
+                        &mut source,
+                    );
                     self.inspector_sources.entries.insert(
                         key.clone(),
                         SecondarySource {
@@ -701,12 +746,13 @@ impl Cagents {
         if let Some(status) = status {
             self.apply_worktree_status(&key, &status);
         }
+        let amended = self.load_amended_message(&key);
         let follow_up = if dirty_during_read {
             self.secondary_source_snapshot_task(key)
         } else {
             self.load_pending_history()
         };
-        ControlFlow::Continue(follow_up)
+        ControlFlow::Continue(Task::batch([amended, follow_up]))
     }
 
     pub(super) fn secondary_directory_files_loaded(
@@ -1142,6 +1188,7 @@ mod tests {
             remote_refs: Vec::new(),
             remote_heads: Vec::new(),
             operation: None,
+            upstream_replaced: 0,
         }
     }
 

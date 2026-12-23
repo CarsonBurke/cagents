@@ -129,9 +129,12 @@ impl SourceControlModel {
             remotes: Vec::new(),
             mutation: None,
             mutation_wait: MutationWait::Brief,
+            index_clicks: None,
+            settled_clicks: IndexClicks::default(),
             error: None,
             staged_count: 0,
             operation: None,
+            upstream_replaced: 0,
             files: Vec::new(),
             ignored_directory_errors: BTreeMap::new(),
             groups: Vec::new(),
@@ -243,9 +246,12 @@ impl SourceControlModel {
             remotes,
             mutation: None,
             mutation_wait: MutationWait::Brief,
+            index_clicks: None,
+            settled_clicks: IndexClicks::default(),
             error: None,
             staged_count,
             operation: snapshot.operation.clone(),
+            upstream_replaced: snapshot.upstream_replaced,
             files,
             ignored_directory_errors: snapshot.files.ignored_directory_errors.clone(),
             groups,
@@ -425,6 +431,9 @@ impl SourceControlModel {
 
     pub fn set_reloading(&mut self, reloading: bool) {
         self.reloading = reloading;
+        if !reloading {
+            self.settled_clicks = IndexClicks::default();
+        }
     }
 
     pub fn set_mutation(&mut self, mutation: Option<MutationKind>) {
@@ -436,11 +445,74 @@ impl SourceControlModel {
         self.mutation_wait = wait;
     }
 
-    /// Shows a mutation this model did not start, as the panel that started
-    /// it does.
-    pub fn resume_mutation(&mut self, running: Option<(MutationKind, MutationWait)>) {
-        self.mutation = running.map(|(kind, _)| kind);
-        self.mutation_wait = running.map(|(_, wait)| wait).unwrap_or_default();
+    pub fn set_index_clicks(&mut self, clicks: Option<Arc<IndexClicks>>) {
+        self.index_clicks = clicks;
+    }
+
+    /// Keeps the clicks Git has just settled marked until a read that began
+    /// since then lands. The next click may come before it does.
+    pub fn settle_index_clicks(&mut self) {
+        if let Some(clicks) = self.index_clicks.take() {
+            self.settled_clicks.append(&clicks);
+        }
+    }
+
+    /// Whether Git lists `path` as an unresolved conflict.
+    pub fn is_conflicted(&self, path: &RepoPath) -> bool {
+        self.group(ChangeArea::Conflict)
+            .is_some_and(|conflicts| conflicts.visible_path(path).is_some())
+    }
+
+    /// Whether the upstream already has the last commit, so that amending it
+    /// splits the branch from its upstream.
+    pub fn head_is_pushed(&self) -> bool {
+        self.upstream.is_some() && self.up_to_date
+    }
+
+    /// Whether a file Git tracks has changes to commit, which Git refuses to
+    /// rebase over. It looks past those inside a submodule.
+    pub fn has_tracked_changes(&self) -> bool {
+        self.groups
+            .iter()
+            .filter(|group| group.area != ChangeArea::Untracked)
+            .flat_map(|group| group.rows())
+            .any(|row| !row.entry.submodule)
+    }
+
+    /// Whether another stage or unstage would be taken now: with nothing
+    /// running, or queued behind a mutation that leaves the working tree's
+    /// changes as the user sees them.
+    pub fn accepts_index_changes(&self) -> bool {
+        match self.mutation {
+            None => true,
+            Some(kind) => kind.queues_index_changes() && self.index_clicks.is_some(),
+        }
+    }
+
+    /// What to say of `path` in `area` when it was staged or unstaged and
+    /// doesn't show it yet.
+    pub(super) fn pending_index_change(
+        &self,
+        area: ChangeArea,
+        path: &RepoPath,
+    ) -> Option<&'static str> {
+        let clicked = self.busy()
+            && self
+                .index_clicks
+                .as_ref()
+                .is_some_and(|clicks| clicks.contains(area, path));
+        if clicked
+            && matches!(
+                self.mutation,
+                Some(MutationKind::Push | MutationKind::Fetch)
+            )
+        {
+            return Some("Waiting…");
+        }
+        (clicked || self.settled_clicks.contains(area, path)).then_some(match area {
+            ChangeArea::Staged => "Unstaging…",
+            _ => "Staging…",
+        })
     }
 
     pub fn set_error(&mut self, error: Option<MutationProblem>) {
@@ -483,7 +555,16 @@ impl SourceControlModel {
         }
         next.mutation = self.mutation;
         next.mutation_wait = self.mutation_wait;
+        // The rows just read show every click settled before the read began,
+        // which a read does afresh each time some settle.
+        next.index_clicks = self.index_clicks.clone();
         next.error = self.error.clone();
+        if next.branch != self.branch
+            && let Some(problem) = &mut next.error
+        {
+            // It was another branch the remote was ahead of.
+            problem.behind = false;
+        }
         next.commit_changes = self.commit_changes.clone();
         // The loading placeholder between two snapshots has not read `HEAD`
         // yet, and that gap must not look like a `HEAD` that moved.
@@ -784,6 +865,8 @@ pub enum MutationOperation {
     RestoreDiscarded,
     Commit,
     Push,
+    Fetch,
+    Pull,
     Abort(Option<crate::repository::OperationKind>),
     Continue(Option<crate::repository::OperationKind>),
     Skip,
@@ -799,9 +882,57 @@ impl MutationOperation {
             Self::RestoreDiscarded => "Undo",
             Self::Commit => "Commit",
             Self::Push => "Push",
+            Self::Fetch => "Fetch",
+            Self::Pull => "Pull",
             Self::Abort(_) => "Abort",
             Self::Continue(_) => "Continue",
             Self::Skip => "Skip",
+        }
+    }
+}
+
+/// The paths whose stage or unstage was clicked and is not on screen yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexClicks {
+    staging: HashSet<RepoPath>,
+    unstaging: HashSet<RepoPath>,
+}
+
+impl IndexClicks {
+    /// Adds a click. The last one on a path decides what becomes of it.
+    pub fn extend(&mut self, unstage: bool, paths: impl IntoIterator<Item = RepoPath>) {
+        let (into, from) = if unstage {
+            (&mut self.unstaging, &mut self.staging)
+        } else {
+            (&mut self.staging, &mut self.unstaging)
+        };
+        for path in paths {
+            from.remove(&path);
+            into.insert(path);
+        }
+    }
+
+    /// Takes back a click that Git refused.
+    pub fn remove<'a>(&mut self, unstage: bool, paths: impl IntoIterator<Item = &'a RepoPath>) {
+        let clicks = if unstage {
+            &mut self.unstaging
+        } else {
+            &mut self.staging
+        };
+        for path in paths {
+            clicks.remove(path);
+        }
+    }
+
+    fn append(&mut self, later: &Self) {
+        self.extend(false, later.staging.iter().cloned());
+        self.extend(true, later.unstaging.iter().cloned());
+    }
+
+    fn contains(&self, area: ChangeArea, path: &RepoPath) -> bool {
+        match area {
+            ChangeArea::Staged => self.unstaging.contains(path),
+            _ => self.staging.contains(path),
         }
     }
 }
@@ -848,6 +979,11 @@ pub struct MutationReport {
     pub output: Option<String>,
     /// Git ended by itself, so cancelling afterwards didn't cause this.
     git_exited: bool,
+    /// Git turned the request down, perhaps because of only one of the paths
+    /// it named.
+    pub refused: bool,
+    /// The remote refused a push for commits the branch doesn't have.
+    behind: bool,
     /// True specifically when staging was refused because conflict markers remain.
     pub conflict_markers: bool,
 }
@@ -858,6 +994,8 @@ struct Cause {
     output: Option<String>,
     /// See [`MutationReport::git_exited`].
     git_exited: bool,
+    /// See [`MutationReport::behind`].
+    behind: bool,
 }
 
 /// How many lines, or failures, a summary gives before the rest are left to
@@ -870,6 +1008,7 @@ impl Cause {
             summary: reason,
             output: None,
             git_exited: false,
+            behind: false,
         }
     }
 
@@ -901,6 +1040,7 @@ impl Cause {
                     .join("\n"),
             ),
             git_exited: false,
+            behind: false,
         }
     }
 
@@ -920,8 +1060,14 @@ impl Cause {
             _ => return Self::said(failure.to_string()),
         }
         let lead = summary.len();
-        if let Some(refusal) = push_refusal(&lines) {
-            summary.push(refusal);
+        let refusal = push_refusal(&lines);
+        let behind = refusal == Some(PushRefusal::Behind);
+        match refusal {
+            Some(PushRefusal::Behind) => {
+                summary.push("The remote branch has commits this one doesn’t.")
+            }
+            Some(PushRefusal::Other(reason)) => summary.push(reason),
+            None => {}
         }
         let telling = lines
             .iter()
@@ -950,24 +1096,33 @@ impl Cause {
             summary: summary.join("\n"),
             output: (lines.len() > shown || telling.len() != lines.len()).then(|| lines.join("\n")),
             git_exited,
+            behind,
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushRefusal<'a> {
+    /// The remote branch has commits the pushed one doesn't.
+    Behind,
+    /// Anything else, as Git put it.
+    Other(&'a str),
+}
+
 /// Why the remote turned a push down, from the line `git push --porcelain`
 /// prints for the ref: `!`, the refspec, then `[rejected] (fetch first)`.
-fn push_refusal(lines: &[String]) -> Option<&str> {
+fn push_refusal(lines: &[String]) -> Option<PushRefusal<'_>> {
     let summary = lines
         .iter()
         .filter(|line| line.starts_with("! ") && line.contains(":refs/"))
         .find_map(|line| line.find("[re").map(|at| &line[at..]))?;
-    if summary.ends_with("(fetch first)") || summary.ends_with("(non-fast-forward)") {
-        Some(
-            "The remote branch has commits this one doesn’t. Merge or rebase onto them, then push again.",
-        )
-    } else {
-        Some(summary)
-    }
+    Some(
+        if summary.ends_with("(fetch first)") || summary.ends_with("(non-fast-forward)") {
+            PushRefusal::Behind
+        } else {
+            PushRefusal::Other(summary)
+        },
+    )
 }
 
 impl MutationReport {
@@ -979,6 +1134,8 @@ impl MutationReport {
             cause: cause.summary,
             output: cause.output,
             git_exited: cause.git_exited,
+            refused: false,
+            behind: cause.behind,
             conflict_markers: false,
         }
     }
@@ -1001,12 +1158,44 @@ impl MutationReport {
         self
     }
 
+    /// This report with a later one's beside it, for a queue that reports
+    /// once. The headline is the more serious one's, or else the first's; what
+    /// the other says of a different operation comes with its own.
+    #[must_use]
+    pub fn and(mut self, later: Self) -> Self {
+        let weight = |report: &Self| match report.outcome {
+            MutationReportOutcome::Failed => 2,
+            MutationReportOutcome::Cancelled => 0,
+            _ => 1,
+        };
+        if weight(&later) > weight(&self) {
+            return later.and(self);
+        }
+        let mut other = later.cause.trim().to_owned();
+        if later.operation != self.operation {
+            other = format!("{} {other}", later.headline_for(None));
+        }
+        let other = other.trim();
+        if !other.is_empty() && !self.cause.contains(other) {
+            if !self.cause.is_empty() {
+                self.cause.push('\n');
+            }
+            self.cause.push_str(other);
+        }
+        self.output = match (self.output, later.output) {
+            (Some(first), Some(second)) if first != second => Some(format!("{first}\n{second}")),
+            (first, second) => first.or(second),
+        };
+        self
+    }
+
     /// What the panel says about this beneath the worktree's header.
     pub fn problem(&self) -> MutationProblem {
         MutationProblem {
             headline: self.headline_for(None),
             cause: self.cause.trim().to_owned(),
             output: self.output.clone(),
+            behind: self.behind,
         }
     }
 
@@ -1048,6 +1237,8 @@ impl MutationReport {
                     }
                     MutationOperation::Commit => format!("Couldn't commit{in_loc}."),
                     MutationOperation::Push => format!("Couldn't push{in_loc}."),
+                    MutationOperation::Fetch => format!("Couldn't fetch{in_loc}."),
+                    MutationOperation::Pull => format!("Couldn't pull{in_loc}."),
                     MutationOperation::Abort(kind) => {
                         format!("Couldn't abort the {}{in_loc}.", operation_noun(kind))
                     }
@@ -1142,6 +1333,9 @@ impl MutationReport {
                         MutationOperation::Skip => {
                             format!("Skipped a step{in_loc}, then stopped.")
                         }
+                        MutationOperation::Pull => {
+                            format!("The pull{in_loc} didn't finish cleanly.")
+                        }
                         _ => format!("Only part of the operation finished{in_loc}."),
                     }
                 }
@@ -1172,6 +1366,10 @@ impl MutationReport {
                 ),
                 MutationOperation::Commit => format!(
                     "Commit{in_loc} may or may not have been created. Checking what Git holds now."
+                ),
+                MutationOperation::Fetch | MutationOperation::Pull => format!(
+                    "{}{in_loc} may or may not have finished. Checking what Git holds now.",
+                    self.operation.noun()
                 ),
                 MutationOperation::Stage => format!(
                     "Staging{in_loc} may or may not have finished. Checking what Git holds now."
@@ -1301,6 +1499,7 @@ pub fn mutation_report(
             };
             Some(MutationReport {
                 paths,
+                refused: refused_by_git(&failure),
                 conflict_markers,
                 ..MutationReport::new(
                     operation,
@@ -1309,16 +1508,38 @@ pub fn mutation_report(
                 )
             })
         }
-        Ok(MutationOutcome::OutcomeUnknown { failure }) => Some(MutationReport::new(
-            operation,
-            MutationReportOutcome::Uncertain,
-            Cause::of(&failure),
-        )),
+        Ok(MutationOutcome::OutcomeUnknown { failure }) => Some(MutationReport {
+            // As `git add` does for a sparse checkout.
+            refused: refused_by_git(&failure),
+            ..MutationReport::new(
+                operation,
+                MutationReportOutcome::Uncertain,
+                Cause::of(&failure),
+            )
+        }),
         Err(error) => Some(MutationReport::new(
             operation,
             MutationReportOutcome::Failed,
-            Cause::said(error),
+            Cause::said(match crate::device::selected() {
+                Some(device) if crate::repository::predates_request(&error) => format!(
+                    "{0} has an older cagents that can’t do this. Update {0} from the device banner, then try again.",
+                    device.name
+                ),
+                _ => error,
+            }),
         )),
+    }
+}
+
+/// Whether Git, or a check made for it, looked at the request and said no.
+fn refused_by_git(failure: &crate::repository::MutationFailure) -> bool {
+    use crate::repository::MutationFailure;
+    match failure {
+        MutationFailure::Rejected { .. } | MutationFailure::Path { .. } => true,
+        MutationFailure::Process(failure) => {
+            failure.kind == crate::process::ProcessFailureKind::Exit
+        }
+        _ => false,
     }
 }
 
@@ -1524,6 +1745,7 @@ mod report_tests {
             "error: failed to push some refs to 'https://example.invalid/a.git'\nhint: Updates were rejected\n",
         );
         assert!(behind.cause.starts_with("The remote branch has commits"));
+        assert!(behind.problem().behind);
         assert!(!behind.cause.contains('\n'), "{}", behind.cause);
         assert!(behind.output.unwrap().contains("hint: Updates"));
 
@@ -1541,6 +1763,7 @@ mod report_tests {
             "error: failed to push some refs to 'x'\n",
         );
         assert_eq!(hook.cause, "3 tests failed");
+        assert!(!hook.problem().behind);
     }
 
     #[test]

@@ -263,7 +263,7 @@ The Source control and Files views:
 
 - **Files** browses the selected worktree and can list untracked, nonignored
   file names.
-- **Source control** provides diffs, staging, commits, push/publish, and history. Its
+- **Source control** provides diffs, staging, commits, push/publish, fetch/pull, and history. Its
   views are **Changes** (staged, unstaged, and untracked files), **Branch**
   (everything changed since the merge base with the default branch), and
   **History** (commits, their changed files, and diffs against the first
@@ -272,9 +272,33 @@ The Source control and Files views:
   The commit form has separate subject and optional description fields.
   Drafts stay with their worktree when you navigate elsewhere. You can edit the
   next draft while a commit runs; success clears only the submitted draft.
+  **Amend** fills an empty message with the last commit's. If the last commit
+  changes after you edit that message, untick **Amend** and tick it again to
+  amend the new one.
+  Beside push is **Fetch**, which asks the remote for new commits, or **Pull**
+  once there are some. If the branch has commits of its own too, Pull asks
+  whether to rebase or merge. When a push is refused because the remote has
+  commits you don't, the same choice appears under the error. Files both sides
+  changed show as conflicts, with **Continue** and **Abort**. Pulling never
+  stashes: Git won't rebase until your changes are committed, and won't merge
+  over a file you have changed. If you amended or rebased commits that were
+  already pushed, pulling would bring the old ones back, so it isn't offered.
   A running Git command keeps its progress and blocks another command in that
-  worktree until it finishes, including after leaving and returning.
+  worktree until it finishes, including after leaving and returning. Files you
+  stage or unstage during a push or fetch, or while others are being staged,
+  wait their turn instead. **Cancel** stops a commit, push or fetch, though not
+  yet in a worktree on another device. Cancelling a pull stops its fetch; once
+  the commits have arrived, Git has ten seconds to finish joining them. After
+  that it is stopped, and a rebase or merge left half done is undone. If only a
+  hook that runs after a merge was left, the commits stay.
   `Ctrl+Enter` commits when either field is focused and staged changes are ready.
+  With a changed file focused, `Space` stages or unstages it and `Delete` asks
+  whether to discard its changes. The focus stays on that file while others come
+  and go, and moves to the next one when it leaves the list, from **Unstaged** on
+  to **Untracked**. At the end it moves to the one before, and once no file is
+  left to a heading. After a discard, **Undo** in the panel puts the files back,
+  except any changed since. It stays until you use it, dismiss it or close the
+  window.
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for

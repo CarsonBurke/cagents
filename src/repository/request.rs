@@ -52,6 +52,10 @@ pub enum RepositoryRequest {
     Commit {
         request: CommitRequest,
         amend: bool,
+        /// The last commit as the person amending it saw it: a different one,
+        /// made since, isn't amended. A device from before this ignores it.
+        #[serde(default)]
+        amends: Option<Oid>,
     },
     Push(PushRequest),
     Abort {
@@ -113,6 +117,24 @@ pub enum RepositoryRequest {
     SavedDiscards {
         worktree: PathBuf,
     },
+    /// The whole message of one commit, as Git stored it. Appended.
+    CommitMessage {
+        worktree: PathBuf,
+        oid: Oid,
+    },
+    /// Reads what `remote` holds now into its tracking branches. Appended.
+    Fetch {
+        worktree: PathBuf,
+        remote: String,
+    },
+    /// Fetches `remote` and joins `branch`, the one checked out, with its
+    /// upstream. Appended.
+    Pull {
+        worktree: PathBuf,
+        remote: String,
+        branch: ValidatedBranchName,
+        how: PullHow,
+    },
 }
 
 /// How a device's daemon begins its refusal of a request it can't read,
@@ -155,6 +177,7 @@ pub enum RepositoryReply {
     Discarded(Discarded),
     /// Latest first.
     SavedDiscards(Vec<SavedDiscard>),
+    CommitMessage(String),
 }
 
 /// One discard whose files can be put back.
@@ -215,7 +238,10 @@ impl RepositoryRequest {
             | Self::FileInventory { worktree, .. }
             | Self::Review { worktree, .. }
             | Self::RestoreDiscarded { worktree, .. }
-            | Self::SavedDiscards { worktree } => worktree,
+            | Self::SavedDiscards { worktree }
+            | Self::CommitMessage { worktree, .. }
+            | Self::Fetch { worktree, .. }
+            | Self::Pull { worktree, .. } => worktree,
             Self::ReadFile(request) => &request.worktree,
             Self::WriteFile(request) => &request.worktree,
             Self::History(request) => &request.worktree,
@@ -251,6 +277,7 @@ impl RepositoryRequest {
                 | Self::CreatePullRequest { .. }
                 | Self::FileInventory { .. }
                 | Self::ReadFile(_)
+                | Self::CommitMessage { .. }
         )
     }
 
@@ -274,6 +301,8 @@ impl RepositoryRequest {
             | Self::Continue { worktree, .. }
             | Self::Skip { worktree, .. }
             | Self::RestoreDiscarded { worktree, .. }
+            | Self::Fetch { worktree, .. }
+            | Self::Pull { worktree, .. }
             // Its Git and gh run in the checkout the lock is taken for.
             | Self::Review { worktree, .. } => worktree,
             Self::Discard(_)
@@ -288,7 +317,8 @@ impl RepositoryRequest {
             | Self::GitHub { .. }
             | Self::CreatePullRequest { .. }
             | Self::FileInventory { .. }
-            | Self::ReadFile(_) => return,
+            | Self::ReadFile(_)
+            | Self::CommitMessage { .. } => return,
         };
         *worktree = selected.to_path_buf();
     }
@@ -352,6 +382,13 @@ impl RepositoryReply {
         match self {
             Self::History(commits) => Ok(commits),
             _ => Err(unexpected("history")),
+        }
+    }
+
+    pub fn into_commit_message(self) -> Result<String, String> {
+        match self {
+            Self::CommitMessage(message) => Ok(message),
+            _ => Err(unexpected("a commit's message")),
         }
     }
 

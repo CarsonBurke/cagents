@@ -622,11 +622,18 @@ pub struct SourceControlModel {
     /// The mutation currently in flight, which disables every command.
     pub mutation: Option<MutationKind>,
     pub mutation_wait: MutationWait,
+    /// The stage and unstage clicks being settled, for an owner that queues
+    /// more of them behind the running mutation; `None` for one that doesn't.
+    pub index_clicks: Option<Arc<IndexClicks>>,
+    /// Those Git has settled, until the read that shows them lands.
+    pub(super) settled_clicks: IndexClicks,
     /// The most recent mutation failure, retained until the next attempt.
     pub error: Option<MutationProblem>,
     pub staged_count: usize,
     /// The merge, rebase, cherry-pick or revert the worktree stopped in.
     pub operation: Option<InProgressOperation>,
+    /// See [`crate::repository::RepositorySnapshot::upstream_replaced`].
+    pub upstream_replaced: u64,
     pub files: Vec<FileRow>,
     pub(super) ignored_directory_errors: BTreeMap<RepoPath, String>,
     pub(super) groups: Vec<ChangeGroup>,
