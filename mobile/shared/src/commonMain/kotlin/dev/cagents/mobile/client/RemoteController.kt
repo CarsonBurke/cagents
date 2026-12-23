@@ -1,5 +1,6 @@
 package dev.cagents.mobile.client
 
+import dev.cagents.mobile.protocol.Accounts
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.DetailPage
 import dev.cagents.mobile.protocol.ErrorCode
@@ -13,6 +14,8 @@ import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.RequestSummary
+import dev.cagents.mobile.protocol.LimitWait
+import dev.cagents.mobile.protocol.LimitWaitChange
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
@@ -25,6 +28,8 @@ import dev.cagents.mobile.protocol.Welcome
 import dev.cagents.mobile.protocol.PullRequestPage
 import dev.cagents.mobile.protocol.Work
 import dev.cagents.mobile.protocol.WorkChanges
+import dev.cagents.mobile.protocol.WorkDone
+import dev.cagents.mobile.protocol.WorkNext
 import dev.cagents.mobile.protocol.WorkOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -668,6 +673,14 @@ class RemoteController(
         return page
     }
 
+    /** What can be done next with the work [item]; see docs/mobile-api.md#committing-pushing-and-pull-requests. */
+    suspend fun workNext(item: String): WorkNext =
+        answer(Call.ReadWorkNext(item)).next ?: throw unexpected("what can be done next")
+
+    /** Commits, pushes or opens a pull request, as [step] asks, and says what came of it. */
+    suspend fun takeStep(step: Call): WorkDone =
+        answer(step).done ?: throw unexpected("what came of it", ErrorCode.OutcomeUnknown)
+
     /** What [request] found; see docs/mobile-api.md#saved-conversations. */
     suspend fun searchHistory(request: Call.SearchHistory): SavedConversations =
         answer(request).saved ?: throw unexpected("what it found")
@@ -681,6 +694,16 @@ class RemoteController(
         val ok = answer(request)
         return StartedAgent(ok.agent ?: throw unexpected("the agent it started", ErrorCode.OutcomeUnknown), ok.session)
     }
+
+    /** The computer's accounts and what each has left; see docs/mobile-api.md#accounts-and-usage-limits. */
+    suspend fun readAccounts(): Accounts = answer(Call.ReadAccounts).accounts ?: throw unexpected("its accounts")
+
+    /** How [session]'s conversation goes on after a usage limit; null when none stops it. */
+    suspend fun readLimitWait(session: String): LimitWait? = answer(Call.ReadLimitWait(session)).limit
+
+    /** Changes how it goes on, and says how it does since. */
+    suspend fun changeLimitWait(session: String, change: LimitWaitChange): LimitWait? =
+        answer(Call.ChangeLimitWait(session, change)).limit
 
     private fun unexpected(what: String, code: ErrorCode = ErrorCode.Internal) =
         RequestFailed(RemoteError(code, "The computer didn't say $what."))

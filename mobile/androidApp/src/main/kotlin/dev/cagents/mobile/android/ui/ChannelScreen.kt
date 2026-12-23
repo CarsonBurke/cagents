@@ -106,6 +106,7 @@ fun ChannelScreen(
     /** Null while the list shows beside the channel, which needs no way back to it. */
     onBack: (() -> Unit)?,
     onSettings: () -> Unit,
+    onUsage: () -> Unit,
     /** The person settled on a tab; the route keeps it, for the list's selection and Back. */
     onShown: (session: String) -> Unit,
     /** Opens a branch or pull request in progress, by its item. */
@@ -126,7 +127,7 @@ fun ChannelScreen(
     val computer = computerName(settings.name, link.host, settings.host).ifBlank { "your computer" }
     // A short window, as a phone on its side, keeps the chrome to a line each.
     val short = !currentWindowAdaptiveInfoV2().windowSizeClass.isHeightAtLeastBreakpoint(WindowSizeClass.HEIGHT_DP_MEDIUM_LOWER_BOUND)
-    val frame = PlaceFrame(vm, link, computer, snackbar, onBack, onSettings, onShown, onOpenWork, short)
+    val frame = PlaceFrame(vm, link, computer, snackbar, onBack, onSettings, onUsage, onShown, onOpenWork, short)
     // A closed tab's conversation is no longer followed, even when it was the place's last.
     val stores = viewModel { TabStores() }
     val open = place?.tabs?.map { it.id }.orEmpty()
@@ -205,6 +206,7 @@ private class PlaceFrame(
     val snackbar: SnackbarHostState,
     val onBack: (() -> Unit)?,
     val onSettings: () -> Unit,
+    val onUsage: () -> Unit,
     val onShown: (session: String) -> Unit,
     val onOpenWork: (item: String) -> Unit,
     /** The window is short: the bar leaves out its second line, and a tab's header its name. */
@@ -303,11 +305,16 @@ private fun Tabs(
         }
     }
     // Shows the current tab as tabs open and close, or another is asked for;
-    // a gone one gives way to the tab now in its place.
+    // one that goes on under another id is followed there, and a gone one
+    // gives way to the tab now in its place.
     LaunchedEffect(current, tabs.map { it.id }) {
         val index = indexOf(current)
         when {
-            index < 0 -> current = latestTabs[pager.currentPage.coerceAtMost(latestTabs.lastIndex)].id
+            index < 0 -> {
+                val next = vm.wentTo(current)?.takeIf { indexOf(it) >= 0 }
+                current = next ?: latestTabs[pager.currentPage.coerceAtMost(latestTabs.lastIndex)].id
+                if (current !in visited) visited = visited + current
+            }
             pager.currentPage != index && !pager.isScrollInProgress -> pager.scrollToPage(index)
         }
     }
@@ -411,6 +418,7 @@ private fun Tabs(
                             vm, session.id, frame.snackbar,
                             onBack = null,
                             onSettings = frame.onSettings,
+                            onUsage = frame.onUsage,
                             inChannel = InChannel(above = chrome, shown = shown, chrome = asks),
                         )
                     }

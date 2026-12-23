@@ -27,7 +27,10 @@ use serde_json::json;
 mod history;
 
 /// A pairing that allows starting work.
-const ALL: super::super::Scope = super::super::Scope { start_work: true };
+const ALL: super::super::Scope = super::super::Scope {
+    start_work: true,
+    publish: true,
+};
 
 fn proof() -> HostSessionProof {
     HostSessionProof {
@@ -1532,7 +1535,10 @@ fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
     let root = tempfile::tempdir().unwrap();
     let mut bridge = Bridge::new(
         root.path().join("daemon"),
-        Scope { start_work: false },
+        Scope {
+            start_work: false,
+            publish: false,
+        },
         control,
         outbox,
         None,
@@ -1561,6 +1567,12 @@ fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
             json!({"session": TerminalId::new().to_string()}),
         ),
         (7, "history.resume", history::resume_params()),
+        (8, "accounts.read", json!({})),
+        (
+            9,
+            "limit.change",
+            json!({"session": TerminalId::new().to_string(), "change": "start"}),
+        ),
     ] {
         let line = json!({"type": "request", "id": id, "op": op, "params": params}).to_string();
         assert_eq!(bridge.handle(line.as_bytes()), None);

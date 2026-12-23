@@ -83,6 +83,7 @@ import dev.cagents.mobile.client.sendQueueNowLabel
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
+import dev.cagents.mobile.protocol.SessionLimit
 import kotlin.time.TimeMark
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -102,6 +103,7 @@ fun ConversationScreen(
     /** Null while the list shows beside the conversation, which needs no way back to it. */
     onBack: (() -> Unit)?,
     onSettings: () -> Unit,
+    onUsage: () -> Unit,
     /** Set when it shows as a tab of its channel, whose bar and tab name it. */
     inChannel: InChannel? = null,
 ) {
@@ -190,7 +192,10 @@ fun ConversationScreen(
                     val caps = if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.withoutHints()
                     // Measured from the screen's top: in a channel, its bar and tabs are above this one.
                     val above = { topBar + (inChannel?.above?.invoke() ?: 0.dp) }
-                    BottomPanel(vm, session, conversation, view.directory, view.leadingRequest, live, caps, watch, snackbar, above) {
+                    BottomPanel(
+                        vm, session, conversation, view.directory, view.leadingRequest, live, caps, watch, snackbar, above,
+                        limited = { LimitNoticeBar(vm, watch.limitWaits, view, title, live, onUsage) },
+                    ) {
                         follow = true
                     }
                 }
@@ -264,6 +269,10 @@ internal data class ConversationView(
     val leadingRequest: String? = null,
     /** The provider, as the bridge names it, for its mark. */
     val provider: String? = null,
+    /** The usage limit that stopped its agent. */
+    val limit: SessionLimit? = null,
+    /** Whether this phone can't have it go on until it is paired again. */
+    val startWorkWithheld: Boolean = false,
 ) {
     val computer: String get() = capabilities.computer
 
@@ -288,6 +297,8 @@ internal data class ConversationView(
                 remote.connection, Capabilities.of(remote, settings), remote.live, remote.lastHeard,
                 leadingRequest = listed?.request?.id,
                 provider = listed?.provider,
+                limit = listed?.limit,
+                startWorkWithheld = remote.withholds(Feature.StartWork),
             )
         }
     }
@@ -469,6 +480,8 @@ private fun BottomPanel(
     watch: ConversationWatch,
     snackbar: SnackbarHostState,
     above: () -> Dp,
+    /** What it waits for once it ran out of usage. */
+    limited: @Composable () -> Unit,
     onSent: () -> Unit,
 ) {
     val state = conversation.state
@@ -513,6 +526,8 @@ private fun BottomPanel(
             }
             Column(Modifier.clearOfSides()) {
                 if (requests.isNotEmpty() && blocked == null) DecisionReminder(requests, decisions)
+
+                if (blocked == null) limited()
 
                 if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
 

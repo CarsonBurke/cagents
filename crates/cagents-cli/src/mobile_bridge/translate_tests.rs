@@ -561,7 +561,11 @@ fn delegated_sessions_show_their_owners() {
         exited: false,
         failure: None,
         active_at: Some(42),
-        limit: None,
+        limit: Some(directory::UsageLimit {
+            summary: "Codex weekly limit reached".into(),
+            reset: Some("Monday".into()),
+            resets_at: Some(1_700_000_000),
+        }),
         account: None,
         cache: None,
         context: None,
@@ -573,6 +577,13 @@ fn delegated_sessions_show_their_owners() {
     assert_eq!(translated.provider.as_deref(), Some("codex"));
     assert_eq!(translated.activity, api::Activity::Working);
     assert!(translated.watchable);
+    assert_eq!(
+        translated.limit,
+        Some(api::SessionLimit {
+            resets_at: Some(1_700_000_000_000),
+            reset: Some("Monday".into()),
+        })
+    );
     assert_eq!(
         translated.agent,
         Some(api::Agent {

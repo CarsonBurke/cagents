@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -101,6 +102,8 @@ fun SettingsScreen(
     /** Saved and reconnecting; [firstRun] when this set the app up. */
     onConnected: (firstRun: Boolean) -> Unit,
     onScan: () -> Unit,
+    /** Shows what the computer's accounts have left. */
+    onUsage: () -> Unit,
 ) {
     val saved by vm.settings.collectAsStateWithLifecycle()
     val phoneKey by vm.phoneKey.collectAsStateWithLifecycle()
@@ -264,6 +267,12 @@ fun SettingsScreen(
                 Column(Modifier.bringIntoViewRequester(keySection), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     PhoneKeySection(phoneKey, draft.user, snackbar)
                 }
+            }
+
+            if (!firstRun) {
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                SectionTitle("Accounts")
+                OutlinedButton(onClick = onUsage, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("See usage") }
             }
 
             if (pinned.isNotEmpty() && saved.isComplete) {

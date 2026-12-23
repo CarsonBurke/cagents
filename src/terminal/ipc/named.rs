@@ -4196,7 +4196,7 @@ mod tests {
 
     #[test]
     fn phone_access_frames_match_the_recording() {
-        use crate::mobile::access::{Allowed, AllowedPhone, Claim, Reply, Request};
+        use crate::mobile::access::{Ability, Allowed, AllowedPhone, Claim, Reply, Request};
 
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/wire-formats/capabilities/mobile.phone_access.v1.json");
@@ -4214,11 +4214,13 @@ mod tests {
             hex(&bytes)
         };
         let phone = || "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg".to_owned();
+        // As recorded, whatever pairing asks about since.
+        let starting = || -> Allowed { [Ability::StartWork].into_iter().collect() };
         let requests = [
             Request::List,
             Request::Allow {
                 phone: phone(),
-                allowed: Allowed::asked(),
+                allowed: starting(),
             },
             Request::Remove { phone: phone() },
             Request::Connect {
@@ -4234,7 +4236,7 @@ mod tests {
                 allowed: Allowed::follow(),
             }]),
             Reply::Recorded,
-            Reply::Connected(Allowed::asked()),
+            Reply::Connected(starting()),
         ];
         let recording = serde_json::json!({
             "feature": feature.name(),

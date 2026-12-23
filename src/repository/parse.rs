@@ -1363,6 +1363,68 @@ pub(super) fn push_never_connected(stderr: &[u8]) -> bool {
         })
 }
 
+/// The submodules for whose commits Git refused a push, as
+/// `--recurse-submodules=check` has it do before it sends anything. It then
+/// hangs up on the remote, which otherwise reads as a lost connection.
+pub(super) fn push_refused_for_submodules(
+    stdout: &[u8],
+    stderr: &[u8],
+    refspec: &str,
+) -> Option<Vec<String>> {
+    if push_may_have_sent(stdout, b"", refspec, Some(&[OsString::new()])) {
+        return None;
+    }
+    let mut lines = stderr.split(|byte| *byte == b'\n');
+    lines.find(|line| *line == b"The following submodule paths contain changes that can")?;
+    lines
+        .next()
+        .filter(|line| *line == b"not be found on any remote:")?;
+    let mut submodules = Vec::new();
+    for line in lines.by_ref() {
+        let Some(path) = line.strip_prefix(b"  ") else {
+            break;
+        };
+        submodules.push(String::from_utf8_lossy(path).into_owned());
+    }
+    (!submodules.is_empty() && lines.any(|line| line == b"fatal: Aborting.")).then_some(submodules)
+}
+
+/// Whether a push must find the commits its submodules are at on a remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubmoduleCheck {
+    Off,
+    On,
+}
+
+impl SubmoduleCheck {
+    /// From `git config -z --get-regexp` of `push.recurseSubmodules` and
+    /// `submodule.recurse`, of which Git takes the last. A value this doesn't
+    /// know is no reason to skip the check.
+    pub(super) fn configured(output: &[u8]) -> Self {
+        let last = output
+            .split(|byte| *byte == 0)
+            .rfind(|entry| !entry.is_empty());
+        // A key without a value means true.
+        let value = last.map(|entry| {
+            entry
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(b"true".as_slice(), |at| &entry[at + 1..])
+        });
+        match value {
+            None => Self::Off,
+            Some(value)
+                if [b"no".as_slice(), b"false", b"off", b"0", b""]
+                    .iter()
+                    .any(|off| value.eq_ignore_ascii_case(off)) =>
+            {
+                Self::Off
+            }
+            Some(_) => Self::On,
+        }
+    }
+}
+
 /// Classifies raw bytes without ever decoding them lossily.
 pub(super) fn classify_bytes(bytes: Vec<u8>) -> DiffSide {
     let size = bytes.len() as u64;

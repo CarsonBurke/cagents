@@ -42,7 +42,9 @@ sealed interface ServerLine {
      * what `work.options` offers ([start]), the worktree, channel and agent
      * made, and the agent's [session] once the computer has one, the
      * [history] of a terminal, for work in progress its [pullRequest] or its
-     * [changes], or the [saved] conversations found.
+     * [changes], its [next] steps or what one of them [done], the [saved]
+     * conversations found, the computer's [accounts], or the [limit] a
+     * conversation waits out.
      */
     data class Ok(
         val id: Long,
@@ -56,6 +58,10 @@ sealed interface ServerLine {
         val pullRequest: PullRequestPage? = null,
         val changes: WorkChanges? = null,
         val saved: SavedConversations? = null,
+        val next: WorkNext? = null,
+        val done: WorkDone? = null,
+        val accounts: Accounts? = null,
+        val limit: LimitWait? = null,
     ) : ServerLine
 
     /** [id] is null for an error that answers no request. */
@@ -104,6 +110,10 @@ fun decodeServerLine(line: String): ServerLine {
             pullRequest = obj["pull_request"]?.let { WireJson.decodeFromJsonElement<PullRequestPage>(it) },
             changes = obj["changes"]?.let { WireJson.decodeFromJsonElement<WorkChanges>(it) },
             saved = obj["saved"]?.let { WireJson.decodeFromJsonElement<SavedConversations>(it) },
+            next = obj["next"]?.let { WireJson.decodeFromJsonElement<WorkNext>(it) },
+            done = obj["done"]?.let { WireJson.decodeFromJsonElement<WorkDone>(it) },
+            accounts = obj["accounts"]?.let { WireJson.decodeFromJsonElement<Accounts>(it) },
+            limit = obj["limit"]?.let { WireJson.decodeFromJsonElement<LimitWait>(it) },
         )
         "error" -> ServerLine.Error(
             id = obj.long("id"),
@@ -253,6 +263,46 @@ sealed class Call(val op: String) {
             from?.let { put("from", it) }
             range?.let { put("range", it) }
             cursor?.let { put("cursor", it) }
+        }
+    }
+
+    /** Reads what can be done next with the [WorkItem] [item]. */
+    data class ReadWorkNext(val item: String) : Call("work.next") {
+        override fun params() = buildJsonObject { put("item", item) }
+    }
+
+    /** Commits what the [CommitOffer] named [seen] listed: everything, or with [stagedOnly] its [CommitOffer.staged]. */
+    data class CommitWork(val item: String, val seen: String, val message: String, val stagedOnly: Boolean = false) : Call("work.commit") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            put("seen", seen)
+            put("message", message)
+            if (stagedOnly) put("staged_only", true)
+        }
+    }
+
+    /** Pushes what the [BranchPush] named [seen] listed, where it said. */
+    data class PushWork(val item: String, val seen: String) : Call("work.push") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            put("seen", seen)
+        }
+    }
+
+    /** Opens the pull request the [PullRequestOffer] named [seen] described, in the person's words. */
+    data class OpenPullRequest(
+        val item: String,
+        val seen: String,
+        val title: String,
+        val body: String = "",
+        val draft: Boolean = false,
+    ) : Call("work.open_pull_request") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            put("seen", seen)
+            put("title", title)
+            if (body.isNotEmpty()) put("body", body)
+            if (draft) put("draft", true)
         }
     }
 
@@ -538,6 +588,24 @@ sealed class Call(val op: String) {
         }
 
         override fun toString() = "ResumeConversation($idempotencyKey)"
+    }
+
+    /** Reads the computer's accounts and what each had left when it last read them. */
+    data object ReadAccounts : Call("accounts.read") {
+        override fun params() = JsonObject(emptyMap())
+    }
+
+    /** Reads how the conversation [session] has goes on after a usage limit; answered without one when none stops it. */
+    data class ReadLimitWait(val session: String) : Call("limit.read") {
+        override fun params() = buildJsonObject { put("session", session) }
+    }
+
+    /** Changes how it goes on, and answers with how it does since. */
+    data class ChangeLimitWait(val session: String, val change: LimitWaitChange) : Call("limit.change") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("change", change.wire)
+        }
     }
 
     /** What a new agent in [project], or in its worktree [worktree], can start on, and the project's worktrees. */

@@ -30,10 +30,12 @@ mod files;
 mod history;
 mod overview;
 mod presence;
+mod publish;
 mod push;
 mod terminal;
 mod terminal_history;
 mod translate;
+mod usage;
 mod work;
 
 use std::{
@@ -70,6 +72,10 @@ const MAX_FRESH_READS: usize = 2;
 /// at once: enough to open files while a page is still being read.
 const MAX_BOARD_READS: usize = 4;
 
+/// How many reads of accounts, and of how conversations that ran out of
+/// usage go on, one phone may have under way at once.
+const MAX_USAGE_READS: usize = 4;
+
 /// How many lines may wait for the phone before conversations stop reading
 /// new publications. A slow link then gets fewer, larger updates rather than
 /// a growing queue: each conversation sends what changed since what the
@@ -87,12 +93,15 @@ pub struct Scope {
     /// It may start work: create worktrees and channels and start agents in
     /// open projects.
     pub start_work: bool,
+    /// It may commit, push and open pull requests.
+    pub publish: bool,
 }
 
 impl From<Allowed> for Scope {
     fn from(allowed: Allowed) -> Self {
         Self {
             start_work: allowed.allows(Ability::StartWork),
+            publish: allowed.allows(Ability::Publish),
         }
     }
 }
@@ -101,9 +110,10 @@ impl Scope {
     /// Refuses a call the person hasn't allowed this phone. Every call passes here
     /// before anything is asked of the daemon.
     fn admit(self, call: &api::Call) -> Result<(), api::Error> {
-        let allowed = match call.access() {
-            api::Access::Read | api::Access::Attend | api::Access::Direct => true,
-            api::Access::StartWork => self.start_work,
+        let (allowed, what) = match call.access() {
+            api::Access::Read | api::Access::Attend | api::Access::Direct => return Ok(()),
+            api::Access::StartWork => (self.start_work, "start work"),
+            api::Access::Publish => (self.publish, "commit, push or open pull requests"),
         };
         if allowed {
             return Ok(());
@@ -111,19 +121,22 @@ impl Scope {
         Err(api::Error {
             open_url: None,
             code: api::ErrorCode::NotAllowed,
-            message: "This phone isn't allowed to start work on this computer. Allow it \
-                      from the phone menu in cagents there."
-                .into(),
+            message: format!(
+                "This phone isn't allowed to {what} on this computer. Allow it from the phone \
+                 menu in cagents there."
+            ),
         })
     }
 
     /// The features [`FEATURES`] lists that this pairing doesn't allow.
     fn withheld(self) -> Vec<api::Feature> {
-        if self.start_work {
-            Vec::new()
-        } else {
-            vec![api::Feature::StartWork]
-        }
+        [
+            (self.start_work, api::Feature::StartWork),
+            (self.publish, api::Feature::Publish),
+        ]
+        .into_iter()
+        .filter_map(|(allowed, feature)| (!allowed).then_some(feature))
+        .collect()
     }
 }
 
@@ -348,6 +361,8 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::TerminalHistory,
     api::Feature::StartChoices,
     api::Feature::Work,
+    api::Feature::Publish,
+    api::Feature::Usage,
 ];
 
 /// How long the computer waits to take an answer given outside its
@@ -418,6 +433,8 @@ struct Daemon {
     answers_pending: bool,
     /// It searches conversations' histories and goes on with one.
     continues_saved: bool,
+    /// It says how conversations that ran out of usage go on.
+    limit_waits: bool,
     /// It stores files sent to it in parts.
     stages_files: bool,
 }
@@ -427,6 +444,7 @@ impl Daemon {
         Self {
             answers_pending: control.answers_pending(),
             continues_saved: control.continues_saved_conversations(),
+            limit_waits: control.tells_limit_waits(),
             stages_files: control.stages_files(),
         }
     }
@@ -434,8 +452,9 @@ impl Daemon {
 
 /// The welcome, offering [`api::Feature::PushWake`] only with this
 /// computer's VAPID key to name, without which a phone couldn't subscribe,
-/// and [`api::Feature::AnswerUnwatched`], [`api::Feature::History`] and
-/// [`api::Feature::AttachFiles`] only when the daemon serves them. What `scope` doesn't allow is withheld.
+/// and [`api::Feature::AnswerUnwatched`], [`api::Feature::History`],
+/// [`api::Feature::LimitWaits`] and [`api::Feature::AttachFiles`] only when
+/// the daemon serves them. What `scope` doesn't allow is withheld.
 fn welcome(
     api_version: u32,
     scope: Scope,
@@ -450,6 +469,9 @@ fn welcome(
     }
     if daemon.continues_saved {
         features.push(api::Feature::History);
+    }
+    if daemon.limit_waits {
+        features.push(api::Feature::LimitWaits);
     }
     if daemon.stages_files {
         features.push(api::Feature::AttachFiles);
@@ -771,6 +793,13 @@ struct Bridge {
     fresh_slots: Arc<()>,
     /// Held by each read of a branch or pull request.
     board_slots: Arc<()>,
+    /// Held by a commit, a push or a new pull request: one at a time, so that
+    /// none is judged against what another is changing.
+    publish_slot: Arc<()>,
+    /// Held by each read of accounts, or of how a conversation goes on.
+    usage_slots: Arc<()>,
+    /// Held while a conversation is told how to go on.
+    limit_slot: Arc<()>,
     searches: Arc<Mutex<Searches>>,
     /// The person's settings, read for each start.
     settings: work::LoadSettings,
@@ -842,6 +871,9 @@ impl Bridge {
             options_slots: Arc::new(()),
             fresh_slots: Arc::new(()),
             board_slots: Arc::new(()),
+            publish_slot: Arc::new(()),
+            usage_slots: Arc::new(()),
+            limit_slot: Arc::new(()),
             searches: Arc::default(),
             settings: work::installation_settings(),
             detail: Arc::default(),
@@ -974,6 +1006,41 @@ impl Bridge {
                     )?,
                     move |control, _| request.run(control),
                 )
+            }
+            call @ (api::Call::ReadWorkNext { .. }
+            | api::Call::CommitWork { .. }
+            | api::Call::PushWork { .. }
+            | api::Call::OpenPullRequest { .. }) => {
+                let request = publish::Request::of(call).expect("a step of work");
+                let slot = if request.changes() {
+                    Slot::take(
+                        &self.publish_slot,
+                        1,
+                        "The computer is still committing or pushing other work; try again \
+                         shortly.",
+                    )
+                } else {
+                    Slot::take(
+                        &self.board_slots,
+                        MAX_BOARD_READS,
+                        "The computer is still reading other work; try again shortly.",
+                    )
+                }?;
+                let daemon = self.welcomed();
+                self.apart(id, "mobile-publish", slot, move |control, _| {
+                    let opens = request.opens_pull_request();
+                    let done = request.run(control)?;
+                    if opens {
+                        // The daemon sees commits and pushes by itself, but
+                        // asks GitHub only now and then.
+                        thread::spawn(move || {
+                            if let Ok(mut control) = daemon.connect() {
+                                board::refresh(&mut control);
+                            }
+                        });
+                    }
+                    Ok(done)
+                })
             }
             api::Call::AcknowledgeNotification { id: notice } => {
                 let notice = uuid::Uuid::parse_str(&notice)
@@ -1177,6 +1244,30 @@ impl Bridge {
                 } else {
                     self.start_work(id, request)
                 }
+            }
+            api::Call::ReadAccounts {} => {
+                self.apart(id, "mobile-usage", self.usage_slot()?, |control, _| {
+                    usage::read(control)
+                })
+            }
+            api::Call::ReadLimitWait { session } => {
+                let session = parse_session(&session)?;
+                let named = self.scope.start_work;
+                self.apart(id, "mobile-usage", self.usage_slot()?, move |control, _| {
+                    usage::read_wait(control, session, named)
+                })
+            }
+            api::Call::ChangeLimitWait { session, change } => {
+                let session = parse_session(&session)?;
+                let change = usage::change(change).map_err(Failure::Refused)?;
+                let slot = Slot::take(
+                    &self.limit_slot,
+                    1,
+                    "Another conversation is still being asked to go on; try again shortly.",
+                )?;
+                self.apart(id, "mobile-limit", slot, move |control, _| {
+                    usage::change_wait(control, session, change)
+                })
             }
             api::Call::ListCommands {} | api::Call::RunCommand { .. } => {
                 Err(Failure::Refused(api::Error {
@@ -1408,6 +1499,14 @@ impl Bridge {
                 })
             })?;
         Ok(Answered::Later)
+    }
+
+    fn usage_slot(&self) -> Result<Slot, Failure> {
+        Slot::take(
+            &self.usage_slots,
+            MAX_USAGE_READS,
+            "The computer is still reading its accounts; try again shortly.",
+        )
     }
 
     /// Searches the histories on a connection of its own, after the search

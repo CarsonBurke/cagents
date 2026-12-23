@@ -18,6 +18,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.rememberNavBackStack
+import dev.cagents.mobile.client.ChannelPlace
 import kotlinx.serialization.Serializable
 
 /** The app's four places, in the order the navigation bar lists them. */
@@ -42,6 +43,10 @@ data object ProjectsRoute : NavKey
 /** The conversations the computer's providers keep, opened from Projects. */
 @Serializable
 data object HistoryRoute : NavKey
+
+/** What the computer's accounts have left, over whichever screen asked. */
+@Serializable
+data object UsageRoute : NavKey
 
 @Serializable
 data object AttentionRoute : NavKey
@@ -250,6 +255,27 @@ class Navigator(
             else -> return false
         }
         return true
+    }
+
+    /** Session [from] goes on as [to]: wherever it is open, [to] is now. */
+    fun follow(from: String, to: String) {
+        for (stack in stacks.values) {
+            stack.forEachIndexed { index, key ->
+                val now = when (key) {
+                    is ConversationRoute -> if (key.session == from) key.copy(session = to) else key
+                    is ChannelRoute -> {
+                        val moved = key.copy(
+                            place = if (key.place == ChannelPlace.sessionKey(from)) ChannelPlace.sessionKey(to) else key.place,
+                            tab = if (key.tab == from) to else key.tab,
+                        )
+                        // Asked for, as the screen may have settled on another tab while neither was listed.
+                        if (key.shown == from) moved.copy(tab = to, ask = key.ask + 1, shown = null) else moved
+                    }
+                    else -> key
+                }
+                if (now != key) stack[index] = now
+            }
+        }
     }
 
     /** Removes what [predicate] matches from every stack, keeping each destination's top. */

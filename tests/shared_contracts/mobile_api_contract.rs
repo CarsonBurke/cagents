@@ -743,6 +743,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     request: None,
                     exited: false,
                     failure: Some("Usage limit reached".into()),
+                    limit: None,
                     active_at: Some(1_700_000_000_000),
                     agent: Some(Agent {
                         id: "5e3c1d2a-7b8f-4a6e-9c0d-2f1e3a4b5c6d".into(),
@@ -1251,6 +1252,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     request: None,
                     exited: false,
                     failure: None,
+                    limit: None,
                     active_at: None,
                     agent: None,
                     watchable: false,
@@ -1280,6 +1282,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     request: None,
                     exited: false,
                     failure: None,
+                    limit: None,
                     active_at: None,
                     agent: None,
                     watchable: true,
@@ -1309,6 +1312,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     request: None,
                     exited: false,
                     failure: None,
+                    limit: None,
                     active_at: Some(1_700_000_000_000),
                     agent: None,
                     watchable: true,
@@ -1360,6 +1364,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         }),
                         exited: false,
                         failure: None,
+                        limit: None,
                         active_at: Some(1_700_000_000_000),
                         agent: None,
                         watchable: true,
@@ -1389,6 +1394,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         }),
                         exited: false,
                         failure: None,
+                        limit: None,
                         active_at: Some(1_700_000_000_000),
                         agent: None,
                         watchable: true,
@@ -1454,6 +1460,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     }),
                     exited: false,
                     failure: None,
+                    limit: None,
                     active_at: Some(1_700_000_000_000),
                     agent: None,
                     watchable: true,
@@ -2384,6 +2391,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         touched_at: Some(1700000040000),
                         stale: true,
                         sessions: vec![session()],
+                        sent_back: None,
                     },
                     WorkItem {
                         id: "0c6b7e5a108d4f2a8e3c554b8e9d2a5f".into(),
@@ -2407,9 +2415,182 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         touched_at: None,
                         stale: false,
                         sessions: Vec::new(),
+                        sent_back: None,
                     },
                 ],
             })),
+        ),
+        (
+            "event work sent back",
+            event(Event::Work(Work {
+                projects: Vec::new(),
+                items: vec![WorkItem {
+                    id: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    project: "/home/person/shop/.git".into(),
+                    title: "Total invoices by currency".into(),
+                    summary: None,
+                    branch: None,
+                    pull_request: None,
+                    size: None,
+                    uncommitted: 0,
+                    unpushed: false,
+                    touched_at: None,
+                    stale: false,
+                    sessions: Vec::new(),
+                    sent_back: Some(SentBack {
+                        text: "Needs you: its agent is closed".into(),
+                        needs_you: true,
+                    }),
+                }],
+            })),
+        ),
+        (
+            "welcome publish withheld",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.3.4".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::Work],
+                push: None,
+                withheld: vec![Feature::StartWork, Feature::Publish],
+            })),
+        ),
+        (
+            "work.next",
+            request(
+                80,
+                Call::ReadWorkNext {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                },
+            ),
+        ),
+        (
+            "work.commit",
+            request(
+                81,
+                Call::CommitWork {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    seen: "9d2a1f0c6b7e5a10".into(),
+                    message: "Total invoices by currency".into(),
+                    staged_only: false,
+                },
+            ),
+        ),
+        (
+            "work.commit of what is staged",
+            request(
+                82,
+                Call::CommitWork {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    seen: "9d2a1f0c6b7e5a10".into(),
+                    message: "Total invoices by currency".into(),
+                    staged_only: true,
+                },
+            ),
+        ),
+        (
+            "work.push",
+            request(
+                83,
+                Call::PushWork {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    seen: "9d2a1f0c6b7e5a10".into(),
+                },
+            ),
+        ),
+        (
+            "work.open_pull_request",
+            request(
+                84,
+                Call::OpenPullRequest {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    seen: "9d2a1f0c6b7e5a10".into(),
+                    title: "Total invoices by currency".into(),
+                    body: "Adding them as one was wrong.".into(),
+                    draft: true,
+                },
+            ),
+        ),
+        (
+            "ok work next",
+            server(ServerLine::Ok {
+                id: 80,
+                reply: Reply {
+                    next: Some(Box::new(WorkNext {
+                        commit: Some(CommitOffer {
+                            seen: "9d2a1f0c6b7e5a10".into(),
+                            branch: "invoice-totals".into(),
+                            files: vec![FileChange {
+                                path: "src/totals.rs".into(),
+                                change: ChangeKind::Updated,
+                                from: None,
+                                added_lines: 14,
+                                removed_lines: 3,
+                                preview: Vec::new(),
+                            }],
+                            more_files: 2,
+                            staged: vec![FileChange {
+                                path: "src/totals.rs".into(),
+                                change: ChangeKind::Updated,
+                                from: None,
+                                added_lines: 14,
+                                removed_lines: 3,
+                                preview: Vec::new(),
+                            }],
+                        }),
+                        push: Some(PushOffer {
+                            seen: "1f0c6b7e5a109d2a".into(),
+                            branch: "invoice-totals".into(),
+                            commits: vec![WorkCommit {
+                                id: "b".repeat(40),
+                                subject: "Total invoices by currency".into(),
+                                body: String::new(),
+                                author: "Ada".into(),
+                                at: 1700000000000,
+                            }],
+                            more_commits: true,
+                            remote: "origin".into(),
+                            address: "github.com/acme/shop".into(),
+                            remote_branch: "invoice-totals".into(),
+                            creates: true,
+                        }),
+                        pull_request: Some(PullRequestOffer {
+                            seen: "6b7e5a109d2a1f0c".into(),
+                            repository: "github.com/acme/shop".into(),
+                            base: "main".into(),
+                            head: "invoice-totals".into(),
+                            title: "Total invoices by currency".into(),
+                            body: "Adding them as one was wrong.".into(),
+                        }),
+                        blocked: Some("The project has no remote to push to.".into()),
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok work next with nothing",
+            server(ServerLine::Ok {
+                id: 80,
+                reply: Reply {
+                    next: Some(Box::default()),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok work done",
+            server(ServerLine::Ok {
+                id: 84,
+                reply: Reply {
+                    done: Some(Box::new(WorkDone {
+                        text: "Opened pull request #12.".into(),
+                        url: Some("https://github.com/acme/shop/pull/12".into()),
+                    })),
+                    ..Default::default()
+                },
+            }),
         ),
         (
             "welcome history",
@@ -2523,6 +2704,179 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95".into(),
                 },
             ),
+        ),
+        (
+            "welcome usage",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.2.21".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::Usage,
+                    Feature::LimitWaits,
+                ],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        ("accounts.read", request(76, Call::ReadAccounts {})),
+        (
+            "limit.read",
+            request(77, Call::ReadLimitWait { session: session() }),
+        ),
+        (
+            "limit.change",
+            request(
+                78,
+                Call::ChangeLimitWait {
+                    session: session(),
+                    change: LimitWaitChange::Start,
+                },
+            ),
+        ),
+        (
+            "ok accounts",
+            server(ServerLine::Ok {
+                id: 76,
+                reply: Reply {
+                    accounts: Some(Box::new(Accounts {
+                        read_at: 1_700_000_000_000,
+                        providers: vec![
+                            AccountProvider {
+                                id: "claude".into(),
+                                label: "Claude Code".into(),
+                                automatic: false,
+                                unreported: false,
+                                accounts: vec![
+                                    AccountUsage {
+                                        name: "Work".into(),
+                                        plan: Some("Max 20x".into()),
+                                        default: true,
+                                        state: AccountState::Limited,
+                                        detail: None,
+                                        back_at: Some(1_700_009_000_000),
+                                        observed_at: Some(1_699_999_880_000),
+                                        stale: true,
+                                        windows: vec![
+                                            UsageWindow {
+                                                label: "5-hour".into(),
+                                                left_percent: 0,
+                                                resets_at: Some(1_700_009_000_000),
+                                                refilled: false,
+                                            },
+                                            UsageWindow {
+                                                label: "Weekly".into(),
+                                                left_percent: 41,
+                                                resets_at: Some(1_699_999_990_000),
+                                                refilled: true,
+                                            },
+                                        ],
+                                        extra: Some("$4.20 of $50 used".into()),
+                                    },
+                                    AccountUsage {
+                                        name: "person@example.com".into(),
+                                        plan: None,
+                                        default: false,
+                                        state: AccountState::SignedOut,
+                                        detail: None,
+                                        back_at: None,
+                                        observed_at: Some(1_699_999_880_000),
+                                        stale: false,
+                                        windows: Vec::new(),
+                                        extra: None,
+                                    },
+                                ],
+                            },
+                            AccountProvider {
+                                id: "muse".into(),
+                                label: "Muse".into(),
+                                automatic: true,
+                                unreported: true,
+                                accounts: vec![AccountUsage {
+                                    name: "Muse's own login".into(),
+                                    plan: None,
+                                    default: false,
+                                    state: AccountState::Unavailable,
+                                    detail: Some("Muse didn't answer in time".into()),
+                                    back_at: None,
+                                    observed_at: None,
+                                    stale: false,
+                                    windows: Vec::new(),
+                                    extra: None,
+                                }],
+                            },
+                        ],
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "ok limit",
+            server(ServerLine::Ok {
+                id: 77,
+                reply: Reply {
+                    limit: Some(Box::new(LimitWait {
+                        state: LimitWaitState::Ended,
+                        until: Some(1_700_009_000_000),
+                        back: false,
+                        own: false,
+                        account: Some("Work".into()),
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "ok limit of its own account",
+            server(ServerLine::Ok {
+                id: 77,
+                reply: Reply {
+                    limit: Some(Box::new(LimitWait {
+                        state: LimitWaitState::Overdue,
+                        until: Some(1_699_900_000_000),
+                        back: true,
+                        own: true,
+                        account: None,
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "event sessions out of usage",
+            event(Event::Sessions(Sessions {
+                sessions: vec![Session {
+                    id: session(),
+                    lineage: session(),
+                    surface: Surface::Chat,
+                    provider: Some("claude".into()),
+                    provider_label: Some("Claude Code".into()),
+                    title: Some("Fix the invoice totals".into()),
+                    project: Some("shop".into()),
+                    project_id: None,
+                    channel: None,
+                    worktree: None,
+                    directory: Some("/home/person/shop".into()),
+                    activity: Activity::Idle,
+                    waiting_for: None,
+                    background: None,
+                    request: None,
+                    exited: false,
+                    failure: Some("Claude session limit reached".into()),
+                    limit: Some(SessionLimit {
+                        resets_at: Some(1_700_009_000_000),
+                        reset: Some("3am (UTC)".into()),
+                    }),
+                    active_at: Some(1_700_000_000_000),
+                    agent: None,
+                    watchable: true,
+                    terminal_watchable: false,
+                }],
+                projects: None,
+            })),
         ),
         (
             "event closing",

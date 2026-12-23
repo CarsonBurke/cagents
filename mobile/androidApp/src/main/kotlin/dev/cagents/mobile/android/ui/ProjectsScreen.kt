@@ -84,6 +84,7 @@ import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.SessionEntry
 import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.placeOf
+import dev.cagents.mobile.client.problemText
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.SavedConversation
 import dev.cagents.mobile.protocol.Session
@@ -214,7 +215,8 @@ fun ProjectsScreen(
                 contentPadding = PaddingValues(bottom = padding.calculateBottomPadding() + if (link.canStartChat && words.isEmpty()) NewChatRoom else 16.dp),
                 modifier = Modifier.fillMaxWidth().weight(1f),
             ) {
-                if (finding.active || found.counts.isNotEmpty()) {
+                // A chosen state stays to be let go of, though nothing is in it.
+                if (state != null || found.counts.isNotEmpty()) {
                     item(key = "states", contentType = "states") {
                         StateChips(found.counts, state) { finding.look(finding.query, it, list) }
                     }
@@ -604,7 +606,9 @@ private fun SidebarRow(
 ) {
     val about = mark.about.takeIf { mark.needsYou }
     val failed = mark.state == RowState.Failed
-    val detail = (why ?: about?.let { if (failed) it.failure else askText(it) })?.takeIf { it.isNotBlank() }
+    // Only a limit says when, which takes the time.
+    val clock = if (failed && about?.limit != null) rememberLocalClock() else null
+    val detail = (why ?: about?.let { if (failed) clock?.let { now -> problemText(it, now) } ?: it.failure else askText(it) })?.takeIf { it.isNotBlank() }
     Row(
         modifier
             .fillMaxWidth()
