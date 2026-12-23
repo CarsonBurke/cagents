@@ -172,6 +172,8 @@ internal fun SessionBar(
     live: Boolean,
     plan: List<PlanStep> = emptyList(),
     onSettings: (() -> Unit)? = null,
+    /** Opens what the session changed, when it has a branch or a pull request in progress. */
+    onChanges: (() -> Unit)? = null,
     tabs: TabsBadge? = null,
     onTabs: (() -> Unit)? = null,
     short: Boolean = false,
@@ -186,6 +188,7 @@ internal fun SessionBar(
         },
         actions = {
             if (plan.isNotEmpty()) PlanButton(plan)
+            onChanges?.let { IconButton(onClick = it) { Icon(DesktopMark.Diff, "Changes", Modifier.size(22.dp)) } }
             onSettings?.let { IconButton(onClick = it) { Icon(Icons.Outlined.Tune, "Conversation settings") } }
         },
         title = {

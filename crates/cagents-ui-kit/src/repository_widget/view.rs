@@ -83,6 +83,11 @@ pub fn focus_restore_id(card: CardId) -> widget::Id {
 pub fn toolbar_overflow_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.more"))
 }
+
+/// What that control opens, where the keyboard goes with it.
+pub fn toolbar_overflow_content_id(card: CardId) -> widget::Id {
+    widget::Id::new(format!("repository.{card}.more.content"))
+}
 fn branch_comparison_icon() -> widget::icon::Handle {
     static ICON: LazyLock<widget::icon::Handle> = LazyLock::new(|| {
         widget::icon::from_svg_bytes(&br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="5" r="2"/><path d="M6 7v10M18 7c0 7-12 3-12 10"/></g></svg>"#[..]).symbolic(true)
@@ -617,6 +622,7 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
                     widget::column::with_children(overflow)
                         .spacing(crate::design::TOOLBAR_GROUP_SPACING),
                 )
+                .id(toolbar_overflow_content_id(card))
                 .padding(crate::design::TOOLBAR_INSET)
                 .into()
             }),
@@ -1581,6 +1587,8 @@ fn disk_notice<'a>(
     }
     let choosable = !runtime.is_saving() && !runtime.has_editor_recovery();
     let reload = (!runtime.is_saving()).then_some(RepositoryAction::Reload { card });
+    // What the failing component reported, beneath what it means.
+    let mut cause = None;
     let (heading, detail, actions): (Option<&str>, &str, Vec<Element<'a, RepositoryAction>>) =
         if let Some(version) = &document.disk_version {
             let comparing = runtime.current_disk_comparison().is_some();
@@ -1631,7 +1639,46 @@ fn disk_notice<'a>(
                         .into(),
                 ],
             )
-        } else if let Some(error) = document.error.as_deref() {
+        } else if let Some(unconfirmed) =
+            document.durability_warning().filter(|_| !document.conflict)
+        {
+            cause = Some(unconfirmed);
+            let (heading, detail) = match document.error.as_deref() {
+                Some(error) => (None, error),
+                // Says what each button does to the text, since the file and
+                // the buffer may differ by now.
+                None if runtime.auto_save => (
+                    Some("Saved, but not confirmed"),
+                    "Your last save is in the file, but it might not survive a power cut, because the disk didn't confirm it. Autosave waits until you choose: Retry save writes your text again; Reload keeps the file as it is, without anything you typed since.",
+                ),
+                None => (
+                    Some("Saved, but not confirmed"),
+                    "Your last save is in the file, but it might not survive a power cut, because the disk didn't confirm it. Retry save writes your text again; Reload keeps the file as it is, without anything you typed since.",
+                ),
+            };
+            (
+                heading,
+                detail,
+                vec![
+                    button::primary("Retry save")
+                        .description("Write your text to the file again")
+                        .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
+                            card,
+                            overwrite: false,
+                        }))
+                        .into(),
+                    button::secondary("Reload")
+                        .description(if document.dirty {
+                            "Drop what you typed since the save. You can undo it"
+                        } else {
+                            "Keep the file as it is on disk"
+                        })
+                        .on_press_maybe(reload)
+                        .into(),
+                ],
+            )
+        } else {
+            let error = document.error.as_deref()?;
             let mut actions: Vec<Element<'a, RepositoryAction>> = Vec::new();
             if document.conflict {
                 actions.push(
@@ -1653,21 +1700,6 @@ fn disk_notice<'a>(
                 );
             }
             (None, error, actions)
-        } else {
-            let warning = document.durability_warning()?;
-            (
-                None,
-                warning,
-                vec![
-                    button::primary("Retry save")
-                        .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
-                            card,
-                            overwrite: false,
-                        }))
-                        .into(),
-                    button::secondary("Reload").on_press_maybe(reload).into(),
-                ],
-            )
         };
     let text = widget::column::with_children(
         heading
@@ -1678,6 +1710,12 @@ fn disk_notice<'a>(
                     .wrapping(iced::widget::text::Wrapping::Word)
                     .into(),
             ))
+            .chain(cause.map(|cause| {
+                crate::design::caption(cause)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .class(cosmic::theme::Text::Custom(crate::design::muted_text))
+                    .into()
+            }))
             .collect::<Vec<Element<'a, RepositoryAction>>>(),
     )
     .spacing(space::XXS)

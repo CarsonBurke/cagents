@@ -1,30 +1,9 @@
 name: Script contracts, more
 
-# scripts/land-pr reads the base from a pull request's run: a run planned
-# against another, before a retarget, says nothing about the merge into main.
-run-name: ${{ github.base_ref && format('{0} (into {1})', github.event.pull_request.title, github.base_ref) }}
-
 # The jobs of the suites' plan after the first, which script-contracts.yml has
-# with the source checks. A pull request starts them only when it changes a path
-# whose suites could need more than one job: not Rust sources, for one, which
-# few and short suites read. GitHub decides that without a runner, and a job
-# that the plan turns out not to need ends as soon as it has planned.
-# tests/script_contracts.py holds these paths to the plan, and scripts/land-pr
-# refuses a pull request whose plan needs a job that did not run.
+# with the source checks. A job that the plan does not need ends as soon as it has
+# planned.
 on:
-  pull_request:
-    paths:
-      - "**"
-      - "!src/**"
-      - "!crates/**"
-      - "!vendor/**"
-      - "!examples/**"
-      - "!website/**"
-      - "!mobile/**"
-      - "!**.rs"
-      - "!**.md"
-      - "crates/*/Cargo.toml"
-      - "vendor/*/Cargo.toml"
   push:
     branches:
       - main
@@ -34,9 +13,8 @@ permissions:
 
 concurrency:
   group: script-contracts-more-${{ github.ref }}
-  # A newer push supersedes a pull request's run. A started main run finishes;
-  # GitHub still replaces a main run that is only queued with the newest one.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A started run finishes. Pushes made meanwhile share the next one: GitHub
+  # replaces a run that is only queued with the newest.
 
 env:
   RUSTUP_TOOLCHAIN: 1.93.0
@@ -66,7 +44,7 @@ jobs:
       - name: Plan this job
         id: plan
         run: |
-          units=$(python3 -I -B scripts/script-contracts plan --event "$GITHUB_EVENT_NAME" --job "${{ matrix.job }}")
+          units=$(python3 -I -B scripts/script-contracts plan --job "${{ matrix.job }}")
           printf 'units=%s\n' "$units" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/script-contracts-setup

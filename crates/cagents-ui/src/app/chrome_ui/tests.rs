@@ -530,9 +530,7 @@ fn terminal_ordinals_survive_an_unrelated_tab_closing() {
     let before = app.card_chrome[&survivor].title.clone();
     assert!(before.ends_with("(3)"), "{before}");
     assert_eq!(
-        app.card_chrome[&survivor]
-            .terminal_ordinal_suffix
-            .as_deref(),
+        app.card_chrome[&survivor].number_suffix.as_deref(),
         Some(" (3)")
     );
     Arc::make_mut(&mut app.durable).cards.remove(0);
@@ -563,13 +561,13 @@ fn only_terminals_titled_alike_show_their_numbers() {
     let mut app = tab_fixture(3, 1600.0);
     let ids: Vec<_> = app.durable.cards.iter().map(|card| card.id).collect();
     for id in &ids {
-        assert!(app.card_chrome[id].terminal_ordinal_suffix.is_some());
+        assert!(app.card_chrome[id].number_suffix.is_some());
     }
     // An agent names its tab; the shells beside it keep their numbers.
     app.apply_reported_title(ids[0], "agy · casmi".into());
     drop(app.sync_scoped_chrome(&[ids[0]]));
     assert_eq!(app.card_chrome[&ids[0]].title, "agy · casmi");
-    assert_eq!(app.card_chrome[&ids[0]].terminal_ordinal_suffix, None);
+    assert_eq!(app.card_chrome[&ids[0]].number_suffix, None);
     assert!(app.card_chrome[&ids[1]].title.ends_with(" (2)"));
     // Once no other tab shares its title, a shell's number goes too.
     app.apply_reported_title(ids[1], "Offline-mode cleanup".into());
@@ -579,7 +577,7 @@ fn only_terminals_titled_alike_show_their_numbers() {
         .zip(["agy · casmi", "Offline-mode cleanup", "Terminal"])
     {
         assert_eq!(app.card_chrome[id].title, title);
-        assert_eq!(app.card_chrome[id].terminal_ordinal_suffix, None);
+        assert_eq!(app.card_chrome[id].number_suffix, None);
     }
     // Titled alike again, both show the numbers they always had, and
     // the scoped pass agrees with the full one.
@@ -1526,15 +1524,18 @@ fn confirmations_retire_only_while_someone_could_read_them() {
     let pause = || std::thread::sleep(Duration::from_millis(5));
     let mut app = super::super::tests::context_inspector_test_app(true);
     focus_main_window(&mut app, true);
-    app.notices.record(TransientNotice::error("Still failing."));
+    app.notices
+        .record(TransientNotice::error(Raised::Background, "Still failing."));
     assert_eq!(
         app.notices.next_expiry(),
         None,
         "an idle window arms no timer"
     );
     let recorded = Instant::now();
-    app.notices
-        .record_at(TransientNotice::success("Account added."), recorded);
+    app.notices.record_at(
+        TransientNotice::success(Raised::Background, "Account added."),
+        recorded,
+    );
     let due = recorded + NOTICE_SUCCESS_LIFETIME;
     assert_eq!(app.notices.next_expiry(), Some(due));
 
@@ -1578,7 +1579,7 @@ fn confirmations_retire_only_while_someone_could_read_them() {
 
     // Backdated, so the repeat is already due when the timer fires.
     app.notices.record_at(
-        TransientNotice::success("Account added."),
+        TransientNotice::success(Raised::Background, "Account added."),
         recorded - NOTICE_SUCCESS_LIFETIME,
     );
     let _ = app.update(Message::ExpireNotices);
@@ -1696,7 +1697,7 @@ fn the_last_notice_going_moves_the_keyboard_off_its_control() {
     let removals: [(&str, fn(&mut Cagents) -> Task<Message>); 2] = [
         ("timer", |app| {
             app.notices.record_at(
-                TransientNotice::success("Copied."),
+                TransientNotice::success(Raised::Background, "Copied."),
                 Instant::now() - NOTICE_SUCCESS_LIFETIME,
             );
             app.update(Message::ExpireNotices)
@@ -1722,7 +1723,8 @@ fn the_last_notice_going_moves_the_keyboard_off_its_control() {
         for holds_keyboard in [true, false] {
             let mut app = super::super::tests::context_inspector_test_app(true);
             focus_main_window(&mut app, true);
-            app.notices.record(TransientNotice::warning("Placeholder."));
+            app.notices
+                .record(TransientNotice::warning(Raised::Background, "Placeholder."));
             let renderer = super::super::tests::headless_renderer();
             let mut tree = iced::advanced::widget::Tree::new(notice_header(&app).as_widget());
             let target = if holds_keyboard {
@@ -1761,7 +1763,7 @@ fn the_last_notice_going_moves_the_keyboard_off_its_control() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     focus_main_window(&mut app, true);
     app.notices.record_at(
-        TransientNotice::success("Copied."),
+        TransientNotice::success(Raised::Background, "Copied."),
         Instant::now() - NOTICE_SUCCESS_LIFETIME,
     );
     let query = app.update(Message::ExpireNotices);
@@ -1804,7 +1806,7 @@ fn retiring_notices_never_take_focus_from_a_newer_keyboard_owner() {
             let mut app = rename_test_app();
             focus_main_window(&mut app, true);
             app.notices.record_at(
-                TransientNotice::success("Copied."),
+                TransientNotice::success(Raised::Background, "Copied."),
                 Instant::now() - NOTICE_SUCCESS_LIFETIME,
             );
             let renderer = super::super::tests::headless_renderer();
@@ -1876,7 +1878,7 @@ fn a_new_notice_cancels_the_pending_focus_handoff() {
     let mut app = rename_test_app();
     focus_main_window(&mut app, true);
     app.notices.record_at(
-        TransientNotice::success("Copied."),
+        TransientNotice::success(Raised::Background, "Copied."),
         Instant::now() - NOTICE_SUCCESS_LIFETIME,
     );
     let renderer = super::super::tests::headless_renderer();
@@ -1888,8 +1890,10 @@ fn a_new_notice_cancels_the_pending_focus_handoff() {
         iced::widget::operation::focus(widget::Id::new(NOTICES_CONTROL_ID)),
     );
     let retirement = app.update(Message::ExpireNotices);
-    app.notices
-        .record(TransientNotice::warning("A newer report."));
+    app.notices.record(TransientNotice::warning(
+        Raised::Background,
+        "A newer report.",
+    ));
     let (mut replies, focused) = apply_to_header(&app, &mut tree, &renderer, retirement);
     assert_eq!(focused, [NOTICES_CONTROL_ID.to_owned()]);
     assert!(matches!(
@@ -1982,8 +1986,10 @@ fn the_window_controls_say_what_they_do() {
 fn showing_a_switch_failure_keeps_its_explanation_open() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
-    app.notices
-        .record(TransientNotice::error("Native attachment failed."));
+    app.notices.record(TransientNotice::error(
+        Raised::Background,
+        "Native attachment failed.",
+    ));
     let _ = app.update_chrome(Action::ShowNoticesFor(card));
     assert_eq!(app.chrome_ui.popup, Some(Popup::Notices));
     let focus = app.chrome_ui.focus_index;
@@ -1998,8 +2004,10 @@ fn showing_a_switch_failure_keeps_its_explanation_open() {
 fn a_late_switch_failure_does_not_take_over_another_pane_or_dialog() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     let source = app.workspace.focused().unwrap();
-    app.notices
-        .record(TransientNotice::error("Native attachment failed."));
+    app.notices.record(TransientNotice::error(
+        Raised::Background,
+        "Native attachment failed.",
+    ));
     let next = super::super::tests::terminal_card_state();
     let destination = next.id;
     let durable = Arc::make_mut(&mut app.durable);
@@ -2049,8 +2057,10 @@ fn restored_codex_status_is_an_icon_not_a_tab_or_window_name() {
 #[test]
 fn tab_reaches_every_control_in_the_notices_popup() {
     let mut app = super::super::tests::context_inspector_test_app(false);
-    app.notices.record(TransientNotice::warning("first"));
-    app.notices.record(TransientNotice::error("second"));
+    app.notices
+        .record(TransientNotice::warning(Raised::Background, "first"));
+    app.notices
+        .record(TransientNotice::error(Raised::Background, "second"));
     let _ = app.update_chrome(Action::ToggleNotices);
     let ring = app.popup_focus_ring(Popup::Notices);
     let ids: Vec<String> = app
@@ -2108,10 +2118,13 @@ fn tab_reaches_every_control_in_the_notices_popup() {
 fn tab_reaches_the_copy_control_of_a_notice_command() {
     let mut app = super::super::tests::context_inspector_test_app(false);
     app.notices.record(TransientNotice::warning(
+        Raised::Background,
         "box was reached over SSH, but its cagents daemon did not answer within 30 seconds. It may be busy or stuck: try again, or check it with `ssh box cagents daemon status`.",
     ));
-    app.notices
-        .record(TransientNotice::warning("`/srv/repo` is not a directory"));
+    app.notices.record(TransientNotice::warning(
+        Raised::Background,
+        "`/srv/repo` is not a directory",
+    ));
     let _ = app.update_chrome(Action::ToggleNotices);
     // Newest first: the path, then the command.
     let ids: Vec<u64> = app.notices.recent().map(|entry| entry.id).collect();
@@ -2130,7 +2143,8 @@ fn tab_reaches_the_copy_control_of_a_notice_command() {
 #[test]
 fn an_open_popup_owns_tab_until_it_closes() {
     let mut app = super::super::tests::context_inspector_test_app(false);
-    app.notices.record(TransientNotice::warning("first"));
+    app.notices
+        .record(TransientNotice::warning(Raised::Background, "first"));
     app.core.set_keyboard_nav(true);
     let _ = app.update(Message::ChromeUi(Action::ToggleNotices));
     // The shell's traversal would move focus a second time per Tab.

@@ -58,6 +58,12 @@ pub enum Capability {
     CandidateItems,
     WorktreeClearing,
     PhoneAccess,
+    ChatUnfinished,
+    MobileSessionsV2,
+    SessionListingV2,
+    ChatLatest,
+    DeviceAccountModels,
+    UsageReport,
 }
 
 impl Capability {
@@ -107,6 +113,12 @@ impl Capability {
         Self::CandidateItems,
         Self::WorktreeClearing,
         Self::PhoneAccess,
+        Self::ChatUnfinished,
+        Self::MobileSessionsV2,
+        Self::SessionListingV2,
+        Self::ChatLatest,
+        Self::DeviceAccountModels,
+        Self::UsageReport,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -156,6 +168,12 @@ impl Capability {
             Self::CandidateItems => "candidate.items.v1",
             Self::WorktreeClearing => "worktree.clearing.v1",
             Self::PhoneAccess => "mobile.phone_access.v1",
+            Self::ChatUnfinished => "chat.unfinished.v1",
+            Self::MobileSessionsV2 => "mobile.sessions.v2",
+            Self::SessionListingV2 => "agent.session_listing.v2",
+            Self::ChatLatest => "chat.latest.v1",
+            Self::DeviceAccountModels => "device.accounts.models.v1",
+            Self::UsageReport => "usage.report.v1",
         }
     }
 

@@ -334,16 +334,10 @@ fn default_account_choice<'a>(
         Provider::Codex => "ChatGPT (Codex)",
         _ => provider.label(),
     };
-    let (detail, automatic) = if provider == Provider::Antigravity {
-        (
-            "Automatic can choose another signed-in account when the default cannot start a new conversation. Existing conversations stay with their account. Project choices take precedence.",
-            "Automatic — choose an account for new conversations",
-        )
+    let detail = if provider == Provider::Antigravity {
+        "Automatic picks the account for each new conversation by what every account has left. An account chosen here comes first, and others stand in only while it is out. Existing conversations stay with their account."
     } else {
-        (
-            "Automatic uses a signed-in plan and switches when its allowance runs out. Choosing an account pins new conversations and terminals; project choices take precedence.",
-            "Automatic — use another signed-in plan when exhausted",
-        )
+        "Automatic picks the account for each new conversation by what every account has left; terminals start on the command line's own sign-in until that runs out. An account chosen here comes first for both, and others stand in only while it is out. Projects with their own account stay on it."
     };
     let selected = Some(
         choices
@@ -351,7 +345,7 @@ fn default_account_choice<'a>(
             .position(|choice| choice.selected)
             .map_or(0, |index| index + 1),
     );
-    let labels = std::iter::once(automatic.to_owned())
+    let labels = std::iter::once("Automatic — by what each account has left".to_owned())
         .chain(choices.iter().map(|choice| choice.label.clone()))
         .collect::<Vec<_>>();
     let ids = std::iter::once(None)
@@ -941,7 +935,7 @@ fn settings_category_controls<'a>(
                     .keywords("inspector open default closed panel new panes hide all inspectors show inspectors open with each pane inspector_open_by_default"),
                     setting_stepper(
                         "Inspector width",
-                        "Every docked inspector shares this width. Drag an inspector's edge to change it too.",
+                        "How wide an inspector is in a wide pane. A narrower pane gives it less. Drag an inspector's edge to set its width in panes of that size.",
                         &draft.inspector_width,
                         SettingsField::InspectorWidth,
                         design::INSPECTOR_MIN_WIDTH,
@@ -1393,7 +1387,8 @@ fn settings_category_controls<'a>(
     }
 }
 
-fn category_icon(category: SettingsCategory) -> Icon {
+/// The glyph a page of Settings goes by.
+pub fn category_icon(category: SettingsCategory) -> Icon {
     match category {
         SettingsCategory::Notifications => Icon::Attention,
         SettingsCategory::General => Icon::Settings,
@@ -1991,7 +1986,8 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::OpenProject
         | Action::OpenSettings
         | Action::OpenWorktrees
-        | Action::OpenCandidates => "Navigation",
+        | Action::OpenCandidates
+        | Action::NextDecision => "Navigation",
         Action::ToggleTabFocus => "Editor",
         _ => "Panes",
     }

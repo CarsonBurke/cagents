@@ -1126,7 +1126,7 @@ impl HostState {
                     .handle()
                     .title()
                     .as_deref()
-                    .unwrap_or(record.session().launch.provider.label()),
+                    .unwrap_or(crate::workspace_model::NEW_CHAT),
                 &record.session().launch.recipe.working_directory,
             ),
             // The paired console shares this id and is not listed on its

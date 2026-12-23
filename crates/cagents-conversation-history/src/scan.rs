@@ -39,6 +39,10 @@ pub struct Summary {
     /// The name the reader or the provider gave it, if any.
     pub name: Option<String>,
     pub first_prompt: Option<String>,
+    /// The title its requests give it: that of the first that names a task,
+    /// else of the first with words. A device's older daemon sends none.
+    #[serde(default)]
+    pub request: Option<String>,
     pub last_prompt: Option<String>,
     pub last_reply: Option<String>,
     /// Messages the reader wrote, and replies the provider gave.
@@ -49,20 +53,13 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// The conversation's title: its name, or what it was first asked. A
-    /// prompt too short to read as a task, such as "Restore me", still names
-    /// the conversation better than its provider does.
+    /// The conversation's title: its name, or what it was asked, as its chat
+    /// calls it.
     pub fn title(&self) -> Option<String> {
-        self.name.clone().or_else(|| {
-            let prompt = self.first_prompt.as_deref()?;
-            crate::workspace_model::channel_title_from_prompt(prompt).or_else(|| {
-                prompt
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .and_then(crate::workspace_model::channel_title)
-            })
-        })
+        self.name
+            .clone()
+            .or_else(|| self.request.clone())
+            .or_else(|| crate::workspace_model::request_title(self.first_prompt.as_deref()?))
     }
 
     pub fn messages(&self) -> u32 {
@@ -142,7 +139,7 @@ pub fn scan(
         &mut file,
         &mut reader,
         (position, len),
-        READ_CHUNK,
+        (READ_CHUNK, MAX_LINE_BYTES),
         cancel,
         |reader| reader.scan.settled_negative(),
     )?;
@@ -158,19 +155,26 @@ pub fn scan(
     Some(scan)
 }
 
+/// What [`read_records`] feeds.
+pub(crate) trait Reader {
+    fn record(&mut self, line: &[u8]);
+    /// Every record before `offset` has been read or skipped.
+    fn reached(&mut self, offset: u64);
+}
+
 /// Feeds `reader` each whole record of `file` from `position`, where the file
-/// is positioned, up to `end`, `chunk` bytes at a time, keeping the scan's
-/// offset after the last one.
-/// A record longer than [`MAX_LINE_BYTES`] is skipped, and one cut off at
-/// `end` is left for a later read. Answers whether `stop` ended the read
-/// early, or `None` when `cancel` was set or the file could not be read.
-fn read_records(
+/// is positioned, up to `end`, `chunk` bytes at a time, telling it the offset
+/// after each one.
+/// A record longer than `longest` is skipped, and one cut off at `end` is
+/// left for a later read. Answers whether `stop` ended the read early, or
+/// `None` when `cancel` was set or the file could not be read.
+pub(crate) fn read_records<R: Reader>(
     file: &mut std::fs::File,
-    reader: &mut Records<'_>,
+    reader: &mut R,
     (mut position, end): (u64, u64),
-    chunk: usize,
+    (chunk, longest): (usize, usize),
     cancel: &AtomicBool,
-    mut stop: impl FnMut(&mut Records<'_>) -> bool,
+    mut stop: impl FnMut(&mut R) -> bool,
 ) -> Option<bool> {
     let mut buffer = vec![0; chunk.min(end.saturating_sub(position) as usize)];
     let mut pending = Vec::new();
@@ -189,7 +193,7 @@ fn read_records(
         let mut start = 0;
         for newline in memchr::memchr_iter(b'\n', &buffer[..read]) {
             let piece = &buffer[start..newline];
-            if !oversized && pending.len() + piece.len() <= MAX_LINE_BYTES {
+            if !oversized && pending.len() + piece.len() <= longest {
                 if pending.is_empty() {
                     reader.record(piece);
                 } else {
@@ -200,7 +204,7 @@ fn read_records(
             pending.clear();
             oversized = false;
             position += (newline + 1 - start) as u64;
-            reader.scan.offset = position;
+            reader.reached(position);
             start = newline + 1;
             if stop(reader) {
                 return Some(true);
@@ -209,7 +213,7 @@ fn read_records(
         let rest = &buffer[start..read];
         position += rest.len() as u64;
         if !oversized {
-            if pending.len() + rest.len() <= MAX_LINE_BYTES {
+            if pending.len() + rest.len() <= longest {
                 pending.extend_from_slice(rest);
             } else {
                 pending = Vec::new();
@@ -270,7 +274,7 @@ pub(crate) fn first_prompt_with_images<T>(
         &mut file,
         &mut reader,
         (0, metadata.len().min(limit)),
-        HEAD_CHUNK,
+        (HEAD_CHUNK, MAX_LINE_BYTES),
         cancel,
         |reader| {
             if let Some((prompt, has_image)) = reader.newest_prompt.as_mut().and_then(Option::take)
@@ -298,8 +302,19 @@ fn boundary(file: &mut std::fs::File, scan: &Scan) -> Option<u64> {
     } else {
         scan.offset.saturating_sub(BOUNDARY_BYTES)
     };
+    hash_between(file, start, scan.offset)
+}
+
+/// A hash of the bytes just before `offset`, which confirms that a file read
+/// that far only grew since.
+#[cfg(feature = "host")]
+pub(crate) fn tail_hash(file: &mut std::fs::File, offset: u64) -> Option<u64> {
+    hash_between(file, offset.saturating_sub(BOUNDARY_BYTES), offset)
+}
+
+fn hash_between(file: &mut std::fs::File, start: u64, end: u64) -> Option<u64> {
     file.seek(SeekFrom::Start(start)).ok()?;
-    let length = scan.offset - start;
+    let length = end - start;
     let mut bytes = file.by_ref().take(length);
     let mut buffer = [0; 8192];
     // FNV-1a: stable across builds, unlike the standard library's hasher.
@@ -320,14 +335,14 @@ fn boundary(file: &mut std::fs::File, scan: &Scan) -> Option<u64> {
 
 /// Linux drops a large transcript's pages once it has been read.
 #[cfg(target_os = "linux")]
-fn read_uncached(_file: &std::fs::File) {}
+pub(crate) fn read_uncached(_file: &std::fs::File) {}
 
 /// Darwin cannot drop a file's cached pages after the fact, so a large
 /// transcript is read without caching it instead. Advisory only. Unlike
 /// Linux, which keeps the pages of a scan that settles as a negative partway
 /// through, this cannot know in advance, so those reads go uncached too.
 #[cfg(target_os = "macos")]
-fn read_uncached(file: &std::fs::File) {
+pub(crate) fn read_uncached(file: &std::fs::File) {
     use std::os::fd::AsRawFd;
     // SAFETY: F_NOCACHE takes an integer flag, on a descriptor this function
     // borrows.
@@ -337,7 +352,7 @@ fn read_uncached(file: &std::fs::File) {
 }
 
 #[cfg(target_os = "linux")]
-fn uncache(file: &std::fs::File) {
+pub(crate) fn uncache(file: &std::fs::File) {
     use std::os::fd::AsRawFd;
     // SAFETY: advisory only, on a descriptor this function borrows.
     unsafe {
@@ -347,7 +362,7 @@ fn uncache(file: &std::fs::File) {
 
 /// See [`read_uncached`]: Darwin read it without caching it.
 #[cfg(target_os = "macos")]
-fn uncache(_file: &std::fs::File) {}
+pub(crate) fn uncache(_file: &std::fs::File) {}
 
 /// Reads records into a scan.
 struct Records<'a> {
@@ -432,6 +447,16 @@ impl Finders {
     }
 }
 
+impl Reader for Records<'_> {
+    fn record(&mut self, line: &[u8]) {
+        self.read(line);
+    }
+
+    fn reached(&mut self, offset: u64) {
+        self.scan.offset = offset;
+    }
+}
+
 impl<'a> Records<'a> {
     fn new(provider: Provider, path: &Path, scan: &'a mut Scan) -> Self {
         let name =
@@ -452,7 +477,7 @@ impl<'a> Records<'a> {
         }
     }
 
-    fn record(&mut self, line: &[u8]) {
+    fn read(&mut self, line: &[u8]) {
         let has = |finder: &memmem::Finder<'_>| finder.find(line).is_some();
         let declared = self.scan.identity.is_some();
         let titled = self.finder.titles.iter().any(&has)
@@ -738,6 +763,7 @@ impl<'a> Records<'a> {
         if found.first_prompt.is_none() {
             found.first_prompt = Some(excerpt.clone());
         }
+        crate::workspace_model::title_from_next_request(&mut found.request, &prompt, has_image);
         let room = ASKED_CHARS.saturating_sub(found.asked.chars().count());
         if room > 0 {
             if !found.asked.is_empty() {

@@ -720,18 +720,6 @@ print(json.dumps(dict(reason='compiler-artifact',target=dict(name='cagents',kind
         self.assertEqual(report["data"]["source"], "cache")
         self.assertIn("review decision is unknown", report["data"]["limitations"][0])
 
-    def test_the_fallback_and_land_pr_agree_on_which_checks_passed(self):
-        land = script_loader.load_repo_script(ROOT, "scripts/land-pr", name="land_pr", register=False)
-        runs = [{"__typename": "CheckRun", "status": status, "conclusion": conclusion}
-                for status in ("COMPLETED", "IN_PROGRESS", "QUEUED")
-                for conclusion in ("SUCCESS", "NEUTRAL", "SKIPPED", "FAILURE", "CANCELLED", "TIMED_OUT", None)]
-        contexts = [{"__typename": "StatusContext", "state": state}
-                    for state in ("SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED")]
-        for check in runs + contexts:
-            with self.subTest(check=check):
-                self.assertEqual(status.check_passed(check), land.passed(check))
-        self.assertEqual(sum(map(status.check_passed, runs + contexts)), 4)
-
     def test_an_account_switch_during_a_cache_hit_discards_the_private_snapshot(self):
         key = status.target("o/r", "github.com", 7)
         first = status.credentials()

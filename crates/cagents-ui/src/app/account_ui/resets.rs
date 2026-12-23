@@ -327,6 +327,15 @@ fn retry_blocked_by_login(
     }
 }
 
+/// Whether another check of the account can be asked for now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Recheck {
+    Ready,
+    Running,
+    /// Refused as too soon after the last one.
+    Recent,
+}
+
 /// Owned presentation data lets transcript cards reuse the account controls
 /// without keeping provider credentials or a second mutable account state.
 #[derive(Clone)]
@@ -340,6 +349,9 @@ pub(in crate::app) struct Controls {
     enabled: bool,
     recovery_enabled: bool,
     checking: bool,
+    /// Absent where checking again isn't this account's remedy, or is
+    /// offered with the failure of the last check.
+    recheck: Option<Recheck>,
     limit_context: bool,
     surface: String,
     identity: Option<Identity>,
@@ -381,10 +393,14 @@ fn normalized_scopes(reset: &UsageReset) -> Vec<account::resets::ResetScope> {
 
 fn scope_count(snapshot: &UsageSnapshot, reset: &UsageReset, now: Millis) -> u64 {
     let scopes = normalized_scopes(reset);
-    account::resets::inventory_groups(&snapshot.resets, unix_seconds(now))
-        .into_iter()
-        .find(|group| group.scopes == scopes && group.usable_now())
-        .map_or(0, |group| group.count)
+    account::resets::inventory_groups(
+        &snapshot.resets,
+        snapshot.unread_resets().is_some(),
+        unix_seconds(now),
+    )
+    .into_iter()
+    .find(|group| group.scopes == scopes && group.usable_now())
+    .map_or(0, |group| group.count)
 }
 
 fn reset_order(left: &UsageReset, right: &UsageReset) -> std::cmp::Ordering {
@@ -448,7 +464,7 @@ struct ScopeChoice {
 
 impl ScopeChoice {
     fn label(&self) -> String {
-        format!("{} · {} available", self.reset.label(), self.count)
+        format!("{} · {} available", self.reset.short_label(), self.count)
     }
 }
 
@@ -613,6 +629,8 @@ impl Controls {
         self.enabled.hash(&mut hasher);
         self.recovery_enabled.hash(&mut hasher);
         self.checking.hash(&mut hasher);
+        self.recheck.hash(&mut hasher);
+        self.snapshot.unread_resets().hash(&mut hasher);
         self.limit_context.hash(&mut hasher);
         self.surface.hash(&mut hasher);
         self.state.confirmation.is_some().hash(&mut hasher);
@@ -749,12 +767,14 @@ impl Controls {
                 plan_display_name: None,
                 rate_limit_tier: None,
                 detail: None,
+                resets_unread: None,
             },
             state,
             now: 10_000,
             enabled: true,
             recovery_enabled: true,
             checking: false,
+            recheck: Some(Recheck::Ready),
             limit_context: true,
             surface: "chat".into(),
             identity: None,
@@ -931,13 +951,18 @@ impl Controls {
     pub(in crate::app) fn view(self) -> Element<'static, Message> {
         let identity = self.identity.as_ref();
         let mut rows: Vec<Element<'static, Message>> = Vec::new();
-        for line in account::resets::inventory_lines(&self.snapshot.resets, unix_seconds(self.now))
+        let unread = self.snapshot.unread_resets().is_some();
+        for line in
+            account::resets::inventory_lines(&self.snapshot.resets, unread, unix_seconds(self.now))
         {
             rows.push(
                 design::caption(line)
                     .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
                     .into(),
             );
+        }
+        if self.state.pending.is_none() && self.state.confirmation.is_none() {
+            rows.extend(self.check_again());
         }
         if self.checking && self.state.pending.is_none() {
             rows.push(design::caption("Checking usage…").into());
@@ -1099,6 +1124,73 @@ impl Controls {
             .width(Length::Fill)
             .into()
     }
+
+    /// Why a reset above could not be checked, and the way to check again,
+    /// where another check could change what it says.
+    fn check_again(&self) -> Vec<Element<'static, Message>> {
+        use account::resets::ResetAvailability;
+        let Some(recheck) = self.recheck else {
+            return Vec::new();
+        };
+        let reason = self.snapshot.unread_resets();
+        let groups = account::resets::inventory_groups(
+            &self.snapshot.resets,
+            reason.is_some(),
+            unix_seconds(self.now),
+        );
+        if reason.is_none()
+            && !groups
+                .iter()
+                .any(|group| group.availability.worth_checking())
+        {
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        if let Some(reason) = reason {
+            // A row that couldn't be checked says so itself.
+            let subject = if groups.is_empty() {
+                "Resets couldn't be checked. "
+            } else if groups
+                .iter()
+                .any(|group| group.availability == ResetAvailability::Unread)
+            {
+                ""
+            } else {
+                "Some resets couldn't be checked. "
+            };
+            let stop = if reason.is_empty() || reason.ends_with('.') {
+                ""
+            } else {
+                "."
+            };
+            let note = format!("{subject}{reason}{stop}");
+            if !note.trim().is_empty() {
+                rows.push(
+                    design::caption(note.trim_end().to_owned())
+                        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                        .into(),
+                );
+            }
+        }
+        // It stays in place while a check runs, so the rows below hold still
+        // and the keyboard can rest on it.
+        rows.push(
+            crate::ui_controls::button::secondary("Check again")
+                .id(reset_control_id(&self.id, &self.surface, "check"))
+                .name(format!("Check {}'s resets again", self.name))
+                .on_press_maybe(
+                    (recheck == Recheck::Ready)
+                        .then(|| Message::AccountUi(Action::Refresh(self.id.clone()))),
+                )
+                .focus_stop(true)
+                .disabled_reason(match recheck {
+                    Recheck::Running => "Checking now",
+                    _ => "Checked moments ago",
+                })
+                .into(),
+        );
+        rows
+    }
 }
 
 /// Failure summaries are produced by our classifier, never provider titles or
@@ -1174,6 +1266,8 @@ impl Cagents {
             && reset_state.uncertain.is_empty()
             && reset_state.confirmed.is_empty()
             && !checking
+            // Out of usage, whether there is a reset is what matters.
+            && !(snapshot.status == UsageStatus::Limited && snapshot.unread_resets().is_some())
         {
             return None;
         }
@@ -1181,6 +1275,16 @@ impl Cagents {
             && !state.reset.in_flight()
             && conflict_free()
             && !self.account_sign_in_running(&state.account);
+        let now = self.account_ui.now_ms;
+        let recheck = (recoverable && state.usage().failure.is_none()).then(|| {
+            if state.schedule().in_flight(now) || state.queued.is_some() {
+                Recheck::Running
+            } else if state.schedule().manual_ready(now) {
+                Recheck::Ready
+            } else {
+                Recheck::Recent
+            }
+        });
         Some(Controls {
             id: state.id.clone(),
             name: name(),
@@ -1189,6 +1293,7 @@ impl Cagents {
             state: reset_state,
             identity: state.usage().identity.clone(),
             checking,
+            recheck,
             limit_context: false,
             surface: "accounts".into(),
             now: self.account_ui.now_ms,

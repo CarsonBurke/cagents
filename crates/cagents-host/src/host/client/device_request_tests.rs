@@ -122,6 +122,92 @@ fn accounts_history_reads_the_daemon_cache_with_accounts_read_admission() {
     daemon.join().unwrap();
 }
 
+/// The daemon asks an account's CLI for its models alone, answers the next
+/// request from its cache, and leaves out an account it doesn't have.
+#[test]
+fn account_models_are_read_without_usage_and_then_cached() {
+    use crate::{
+        account::{Account, probe},
+        agent::Provider,
+        control::{ControlClient, ControlError},
+        host::fixture_test,
+        process::CommandSpec,
+    };
+    use std::{
+        fs,
+        os::unix::{fs::PermissionsExt, net::UnixStream},
+        thread,
+    };
+
+    const ROOT: &str = "CAGENTS_TEST_ACCOUNT_MODELS_ROOT";
+    let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+        let directory = fixture_test::root("account-models-", &std::env::temp_dir());
+        let root = directory.path();
+        let name = fixture_test::libtest_name(concat!(
+            module_path!(),
+            "::account_models_are_read_without_usage_and_then_cached"
+        ));
+        let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), name);
+        let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
+        let command = fixture_test::private_paths(command, root, &root.join("run"))
+            .env(ROOT, root)
+            .env("CODEX_HOME", root.join("codex"))
+            .timeout(Duration::from_secs(20));
+        fixture_test::run(&command);
+        return;
+    };
+
+    let bin = root.join("bin");
+    let home = root.join("codex");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&home).unwrap();
+    let program = bin.join("codex");
+    fs::write(&program, r#"#!/bin/sh
+echo start >> "$CODEX_HOME/asked"
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+        *'"method":"model/list"'*) printf '%s\n' '{"id":4,"result":{"data":[{"model":"mini","displayName":"Mini","isDefault":true,"supportedReasoningEfforts":[]}]}}' ;;
+        *'"method":"config/read"'*) printf '%s\n' '{"id":5,"result":{"config":{}}}' ;;
+        *'"method":"account/'*) echo usage >> "$CODEX_HOME/asked" ;;
+    esac
+done
+"#).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    probe::set_fixture_search_path(bin.into_os_string());
+
+    let host = fixture();
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let daemon = thread::spawn(move || super::serve_fixture_user(peer, USER, daemon_host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let codex = Account::system(Provider::Codex).id();
+    let missing = Account::managed(Provider::Codex, uuid::Uuid::new_v4(), root.join("gone")).id();
+    for _ in 0..2 {
+        let listed = client
+            .account_models(vec![codex.clone(), missing.clone()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(listed.keys().collect::<Vec<_>>(), [&codex]);
+        assert_eq!(listed[&codex].default_model.as_deref(), Some("mini"));
+        assert_eq!(fs::read_to_string(home.join("asked")).unwrap(), "start\n");
+    }
+
+    host.client_standing()
+        .lock()
+        .agent_clients
+        .insert(USER, Lineage(TerminalId::new()));
+    assert!(matches!(
+        client.account_models(vec![codex]),
+        Err(ControlError::Remote {
+            code: ProtocolErrorCode::PermissionDenied,
+            ..
+        })
+    ));
+    drop(client);
+    daemon.join().unwrap();
+}
+
 #[test]
 fn routing_usage_allows_shutdown_preflight_while_the_provider_is_waiting() {
     exercise_routing_usage(
@@ -722,6 +808,44 @@ fn worktree_sessions_close_in_one_user_request_without_attaching() {
     }
     let worker = host.lock().unwrap().terminals[&kept].handle.clone();
     worker.shutdown().unwrap();
+}
+
+/// Closing a worktree's sessions handles one request inside another. An
+/// unoptimized build reserves stack for every local of every match arm in a
+/// function, so while the arms were part of the dispatcher, this took more
+/// than half of a thread's 2 MB before doing any work.
+#[test]
+fn a_request_inside_another_fits_a_small_stack() {
+    use crate::device_service::SessionCloseScope;
+
+    let root = tempfile::tempdir().unwrap();
+    let host = fixture();
+    host.lock().unwrap().install_model(
+        crate::host::model::Registry::at(&root.path().join("model.sqlite3")).unwrap(),
+    );
+    let session = spawn(&host, root.path()).id;
+    let request = ClientRequest::DeviceOperation {
+        operation: Operation::CloseSessions(SessionCloseScope::Worktree {
+            path: root.path().into(),
+        }),
+    };
+    std::thread::scope(|scope| {
+        let (response, _, _) = std::thread::Builder::new()
+            .name("a dispatcher's frame grew; move its arms' locals out".into())
+            .stack_size(768 * 1024)
+            .spawn_scoped(scope, || process_request(&host, USER, request))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            response,
+            ServerResponse::DeviceOperation {
+                reply: Reply::SessionsClosed(None),
+            }
+        ));
+    });
+    assert!(!host.lock().unwrap().terminals.contains_key(&session));
 }
 
 fn spawn(host: &SharedHost, cwd: &Path) -> crate::model::TerminalSession {

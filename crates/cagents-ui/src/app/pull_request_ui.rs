@@ -94,11 +94,12 @@ pub enum Action {
     /// A shown inspector's conversation's pull requests changed.
     Conversation(conversation::Watch),
     /// Open a listed pull request, in the review pane or on GitHub as the
-    /// settings choose.
+    /// settings choose. The pane shows its description, or its `changes`.
     Open {
         repository: GitHubRepoKey,
         number: u64,
         url: Url,
+        changes: bool,
     },
     /// Open the uncommitted changes of the worktree at `path`, from its row
     /// in `card`'s inspector.
@@ -316,6 +317,17 @@ impl State {
         self.conversations.get(&card)
     }
 
+    /// The pull request whose row in `card`'s inspector shows the edited
+    /// worktree that is on `branch` at a path `at` accepts.
+    pub(super) fn pull_request_on(
+        &self,
+        card: CardId,
+        branch: &str,
+        at: impl Fn(&Path) -> bool,
+    ) -> Option<u64> {
+        self.conversation(card)?.pull_request_on(branch, at)
+    }
+
     /// Drops what was kept for `card`, a pane that is gone.
     pub(super) fn forget_card(&mut self, card: CardId) {
         self.conversations.remove(&card);
@@ -345,14 +357,27 @@ impl Cagents {
         &mut self,
         take: impl FnOnce(&mut crate::pull_request_observations::Observations) -> bool,
     ) {
+        if self.observe_pull_requests_beside_work(take) {
+            self.work_ui
+                .show_pull_requests(&self.pull_request_observations);
+            self.show_candidates_board();
+        }
+    }
+
+    /// [`Self::observe_pull_requests`] for everything but the Work pane, which
+    /// takes the reads together with the board they came on. Whether any of
+    /// them was newer.
+    pub(super) fn observe_pull_requests_beside_work(
+        &mut self,
+        take: impl FnOnce(&mut crate::pull_request_observations::Observations) -> bool,
+    ) -> bool {
         if !take(Arc::make_mut(&mut self.pull_request_observations)) {
-            return;
+            return false;
         }
         let seen = &self.pull_request_observations;
         for project in &mut self.sidebar_model.projects {
             project.show_newest_pull_requests(seen);
         }
-        self.work_ui.show_pull_requests(seen);
         let relisted: HashSet<TerminalId> = self
             .pull_request_inspector
             .conversations
@@ -370,7 +395,7 @@ impl Cagents {
                 _ => {}
             }
         }
-        self.show_candidates_board();
+        true
     }
 
     /// Shows the pull requests a poll just listed for `project` as the newest
@@ -503,7 +528,7 @@ impl Cagents {
             }
             Action::Copy { text, notice } => {
                 chat_ui::invalidate_copy_intent();
-                self.status = Some(TransientNotice::success(notice));
+                self.status = Some(TransientNotice::success(Raised::Asked, notice));
                 iced::clipboard::write(text)
             }
             Action::CopyPullRequests {
@@ -518,22 +543,22 @@ impl Cagents {
                     // Said over the status bar, where the copy's own notice
                     // would have been.
                     let one = matches!(copying, Copying::One(_));
-                    self.status = Some(
-                        TransientNotice::warning(match format {
+                    self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
+                        match format {
                             CopyAs::Branch if one => {
                                 "GitHub hasn't named this pull request's branch"
                             }
                             CopyAs::Branch => "GitHub hasn't named these pull requests' branches",
                             _ => "No pull requests to copy",
-                        })
-                        .answering_gesture(),
-                    );
+                        },
+                    ));
                     return Task::none();
                 };
                 chat_ui::invalidate_copy_intent();
                 // A menu closes as it copies, so the status bar says so
                 // briefly; the header's button turns to a check as well.
-                self.status = Some(TransientNotice::success(notice).answering_gesture());
+                self.status = Some(TransientNotice::success(Raised::Asked, notice));
                 let written = iced::clipboard::write(text);
                 if !header {
                     return written;
@@ -570,11 +595,12 @@ impl Cagents {
                 repository,
                 number,
                 url,
+                changes,
             } => {
                 // It is what the user asked for last.
                 self.pull_request_inspector.unread_review = None;
                 match self.reviewable_project(&repository) {
-                    Some(project) => self.review_pull_request(project, number),
+                    Some(project) => self.review_pull_request(project, number, changes),
                     None => self.open_clicked_link(url),
                 }
             }
@@ -742,12 +768,10 @@ impl Cagents {
                 .conversation(card)
                 .and_then(|conversation| conversation.worktree_label(&path))
                 .unwrap_or_else(|| path.display().to_string());
-            self.status = Some(
-                TransientNotice::warning(format!(
-                    "{label} isn't in Projects, so its changes can't be shown here"
-                ))
-                .answering_gesture(),
-            );
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                format!("{label} isn't in Projects, so its changes can't be shown here"),
+            ));
             return Task::none();
         };
         let show = self.show_worktree_changes(card, path);
@@ -1255,7 +1279,7 @@ impl Cagents {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::work::Relation;
 
@@ -1290,7 +1314,7 @@ mod tests {
     }
 
     /// The panes of [`conversation_app`].
-    pub(super) struct Panes {
+    pub(in crate::app) struct Panes {
         pub conversation: TerminalId,
         pub chat: CardId,
         pub terminal: CardId,
@@ -1346,13 +1370,14 @@ mod tests {
                 "https://listed-inspector.invalid/o/r/pull/{number}"
             ))
             .unwrap(),
+            changes: false,
         }
     }
 
     /// As [`conversation_app`], with Projects listing the panel fixture's
     /// `/repo/main` and `/repo/fix-sidebar`, and the conversation's list
     /// holding `rows` and `worktrees`.
-    fn working_app(
+    pub(in crate::app) fn working_app(
         rows: &[(u64, Relation)],
         worktrees: Vec<crate::work::ConversationWorktree>,
     ) -> (Cagents, Panes) {
@@ -1409,6 +1434,27 @@ mod tests {
                 worktrees,
             }),
             first,
+        })
+    }
+
+    /// GitHub's first answer about `conversation`: these pull requests.
+    pub(in crate::app) fn listed_rows(
+        conversation: TerminalId,
+        pull_requests: Vec<crate::work::ConversationPullRequest>,
+    ) -> Action {
+        Action::Conversation(conversation::Watch::Listed {
+            conversation,
+            revision: 1,
+            list: Arc::new(crate::work::ConversationPullRequests {
+                issues: Vec::new(),
+                generated_at_unix_ms: 0,
+                repository: pull_requests.first().map(|row| row.repository.clone()),
+                pull_requests,
+                transcript: crate::work::TranscriptCoverage::Complete,
+                forge_error: None,
+                worktrees: Vec::new(),
+            }),
+            first: true,
         })
     }
 
@@ -1640,7 +1686,7 @@ mod tests {
         let before = inspector(&app);
         assert_eq!(
             before.1,
-            [Section::Environment, Section::Work, Section::Workspace]
+            [Section::Environment, Section::Workspace, Section::Work]
         );
         assert!(marked(&app).is_empty());
 
@@ -1779,7 +1825,7 @@ mod tests {
         assert!(
             app.status
                 .as_ref()
-                .is_some_and(|notice| notice.message.contains("Wait for the checkout"))
+                .is_some_and(|notice| notice.message.contains("still being checked out"))
         );
     }
 
@@ -2115,7 +2161,7 @@ mod tests {
             [Section::Environment, Section::Workspace],
             "a chat that has done no work has no Work section"
         );
-        // Collapsed while absent, it comes back collapsed, and ahead of the
+        // Collapsed while absent, it comes back collapsed, and beneath the
         // workspace as it always stands.
         app.context_sections.set_open(Section::Work, false);
         drop(app.handle_pull_request_ui(listed(
@@ -2126,7 +2172,7 @@ mod tests {
         )));
         assert_eq!(
             app.context_section_order(chat),
-            [Section::Environment, Section::Work, Section::Workspace]
+            [Section::Environment, Section::Workspace, Section::Work]
         );
         assert!(!app.context_sections.is_open(Section::Work));
         app.context_sections.set_open(Section::Work, true);
@@ -2144,9 +2190,9 @@ mod tests {
             app.context_section_order(chat),
             [
                 Section::Environment,
+                Section::Workspace,
                 Section::Work,
-                Section::Mentioned,
-                Section::Workspace
+                Section::Mentioned
             ]
         );
         // With two sections to order beneath Environment, each has a grip.
@@ -2170,7 +2216,7 @@ mod tests {
         assert_eq!((summary.count, summary.mentioned), (0, 1));
         assert_eq!(
             app.context_section_order(chat),
-            [Section::Environment, Section::Mentioned, Section::Workspace]
+            [Section::Environment, Section::Workspace, Section::Mentioned]
         );
         app.settings.show_mentioned_pull_requests = false;
         assert!(!app.tracks_mentions(chat));
@@ -2459,7 +2505,10 @@ mod tests {
         assert!(builds() > before);
     }
 
-    fn edited(path: &str, pull_request: Option<u64>) -> crate::work::ConversationWorktree {
+    pub(in crate::app) fn edited(
+        path: &str,
+        pull_request: Option<u64>,
+    ) -> crate::work::ConversationWorktree {
         crate::work::ConversationWorktree {
             path: PathBuf::from(path),
             branch: Some(path.rsplit('/').next().unwrap().into()),

@@ -43,6 +43,7 @@ pub struct Button<'a, Message> {
     shown: usize,
     weight: Weight,
     compact: bool,
+    outdent: bool,
     name: Option<Cow<'a, str>>,
     description: Option<Cow<'a, str>>,
     /// What the tooltip says, and the description announces, while the
@@ -105,6 +106,7 @@ impl<'a, Message> Button<'a, Message> {
             shown: 0,
             weight,
             compact: false,
+            outdent: false,
             name: None,
             description: None,
             disabled_reason: None,
@@ -199,6 +201,15 @@ impl<'a, Message> Button<'a, Message> {
         self
     }
 
+    /// Puts the label, not the padding ahead of it, at the left edge of what
+    /// the button is in. A [`quiet`] button shows no edge of its own until it
+    /// is hovered, so beneath text or another button its label otherwise
+    /// reads as indented. Whatever it is in must leave its padding free.
+    pub fn outdent(mut self) -> Self {
+        self.outdent = true;
+        self
+    }
+
     /// A button wider than its label centers the label.
     pub fn width(mut self, width: impl Into<Length>) -> Self {
         self.width = width.into();
@@ -218,6 +229,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             shown,
             weight,
             compact,
+            outdent,
             name,
             description,
             disabled_reason,
@@ -290,13 +302,23 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             button = button.description(description);
         }
         // A text button's label names it, so only a reason has a tooltip.
-        disabled_reason.wrap(button.name(name).into(), |button| {
+        let button = disabled_reason.wrap(button.name(name).into(), |button| {
             if explains {
                 crate::interaction::tipless_tooltip(button)
             } else {
                 button
             }
-        })
+        });
+        if !outdent {
+            return button;
+        }
+        widget::container(button)
+            .class(design::transparent())
+            .padding(iced::Padding {
+                left: -padding,
+                ..iced::Padding::ZERO
+            })
+            .into()
     }
 }
 
@@ -463,6 +485,12 @@ pub fn stock_instead<'a, Message: Clone + 'a>(
 /// focus ring.
 pub fn quiet_class() -> cosmic::theme::Button {
     style(Weight::Quiet)
+}
+
+/// The secondary weight's look for a control with content of its own, such
+/// as one that leads with a status mark and ends with a count.
+pub fn secondary_class() -> cosmic::theme::Button {
+    style(Weight::Secondary)
 }
 
 /// The soft weight's look for a control with content of its own, such as
@@ -1117,6 +1145,35 @@ mod tests {
             [None],
             "a button that shows no text still needs a name of its own"
         );
+    }
+
+    /// An outdented button's label starts where the text above it does, and
+    /// its padding takes no room of its own.
+    #[test]
+    fn an_outdented_button_starts_its_label_at_the_edge() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{Layout, layout, widget::Tree};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let lay_out = |button: super::Button<'static, ()>| {
+            let mut element: Element<'_, ()> =
+                widget::column::with_children(vec![button.on_press(()).into()]).into();
+            let mut tree = Tree::new(element.as_widget());
+            element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+            )
+        };
+        let plain = lay_out(super::quiet("Copy details"));
+        let outdented = lay_out(super::quiet("Copy details").outdent());
+        let plain = Layout::new(&plain).child(0).bounds();
+        let outer = Layout::new(&outdented);
+        let button = outer.child(0).child(0);
+        assert_eq!(button.bounds().x, -space::M);
+        assert_eq!(button.child(0).bounds().x, 0.0);
+        assert_eq!(button.bounds().size(), plain.size());
+        assert_eq!(outer.child(0).bounds().width, plain.width - space::M);
     }
 
     /// A button taller than its content draws it on its middle, between its

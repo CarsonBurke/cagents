@@ -23,9 +23,28 @@ pub(super) struct State {
     /// The pane focus-follows-mouse gave focus to, and the pane the person
     /// last clicked or typed in before it; see [`Cagents::placement_anchor`].
     pub(super) hover_focus: Option<HoverFocus>,
+    /// The comparison last opened from the source control panel with the
+    /// keyboard; see [`Cagents::return_to_review_row`].
+    pub(super) reviewed: Option<Reviewed>,
+    /// The agent panes last in front, the latest first: the status bar goes
+    /// on naming the account of the last one while a file or a page is; see
+    /// [`Cagents::note_agent_in_front`].
+    pub(super) recent_agents: Vec<CardId>,
     /// The main window's latest input, whichever widget or overlay took it;
     /// hover activation reads it. See [`crate::input_trace`].
     pub(super) input_trace: crate::input_trace::InputTrace,
+    /// The pane whose commit box takes the keyboard once its changes are
+    /// read, and since when; see [`Cagents::commit_box_due`].
+    pub(super) commit_box: Option<(CardId, Instant)>,
+}
+
+/// A file's comparison and the pane whose inspector it was opened from. It
+/// says nothing about the pane once that shows something else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Reviewed {
+    pub(super) card: CardId,
+    pub(super) path: RepoPath,
+    pub(super) opener: CardId,
 }
 
 impl State {
@@ -225,14 +244,19 @@ impl Cagents {
     /// a control that takes focus - a find field, transcript text being
     /// selected, a terminal - keeps it; a press anywhere else in a chat,
     /// terminal or editor puts the keyboard in that pane's own control,
-    /// with the draft and caret as they were.
+    /// with the draft and caret as they were. So does one in a browser whose
+    /// page waits on a dialog, which only its own controls answer.
     pub(super) fn focus_pane_keyboard_after_press(&mut self, card: CardId) -> Task<Message> {
-        if !self.card_holds_keyboard(card)
-            || !matches!(
-                self.cards.get(&card),
-                Some(CardRuntime::Chat(_) | CardRuntime::Terminal(_) | CardRuntime::Repository(_))
-            )
-        {
+        self.end_sign_in_return();
+        let has_control = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(_) | CardRuntime::Terminal(_) | CardRuntime::Repository(_)) => {
+                true
+            }
+            #[cfg(target_os = "linux")]
+            Some(CardRuntime::Browser(browser)) => browser.dialog.is_some(),
+            _ => false,
+        };
+        if !has_control || !self.card_holds_keyboard(card) {
             return Task::none();
         }
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
@@ -741,6 +765,9 @@ impl Cagents {
             if let Some(dismiss) = self.pane_escape() {
                 return (self.dispatch(dismiss), Projection::Full);
             }
+            if let Some(task) = self.return_to_review_row() {
+                return (task, Projection::Full);
+            }
         }
         if let Some(backwards) = is_tab_press(&event)
             && self.dialogs.dirty_repository_close.is_some()
@@ -822,6 +849,16 @@ impl Cagents {
             && let Some(action) = self.candidates_ui.key(&event)
         {
             return (self.update_candidates_ui(action), Projection::Full);
+        }
+        // So do the agents, and typing searches them.
+        if !captured
+            && let Some(card) = self.workspace.focused()
+            && !self.pane_content_inputs_blocked(card)
+            && matches!(self.cards.get(&card), Some(CardRuntime::Work))
+            && self.work_ui.shows_agents()
+            && let Some(action) = self.agents_ui.key(&event)
+        {
+            return (self.update_agents_ui(action), Projection::Full);
         }
         if is_save_press(&event)
             && let Some(card) = self.workspace.focused()

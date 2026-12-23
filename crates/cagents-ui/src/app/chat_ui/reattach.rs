@@ -901,18 +901,24 @@ impl Cagents {
         let chats = |count: usize| if count == 1 { "chat" } else { "chats" };
         let notice = match (reconnected, failed) {
             (0, 0) => return self.resolve_notice(NoticeKey::ChatReattach),
-            (reconnected, 0) => TransientNotice::success(format!(
-                "Reconnected {reconnected} {}.",
-                chats(reconnected)
-            )),
-            (0, failed) => TransientNotice::warning(format!(
-                "{failed} {} couldn't reconnect. {FAILED_NEXT}",
-                chats(failed)
-            )),
-            (reconnected, failed) => TransientNotice::warning(format!(
-                "Reconnected {reconnected} {}; {failed} couldn't reconnect. {FAILED_NEXT}",
-                chats(reconnected)
-            )),
+            (reconnected, 0) => TransientNotice::success(
+                Raised::Background,
+                format!("Reconnected {reconnected} {}.", chats(reconnected)),
+            ),
+            (0, failed) => TransientNotice::warning(
+                Raised::Background,
+                format!(
+                    "{failed} {} couldn't reconnect. {FAILED_NEXT}",
+                    chats(failed)
+                ),
+            ),
+            (reconnected, failed) => TransientNotice::warning(
+                Raised::Background,
+                format!(
+                    "Reconnected {reconnected} {}; {failed} couldn't reconnect. {FAILED_NEXT}",
+                    chats(reconnected)
+                ),
+            ),
         };
         self.report_notice(notice.with_key(NoticeKey::ChatReattach));
     }

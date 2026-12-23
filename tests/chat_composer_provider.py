@@ -245,6 +245,39 @@ esac
         self.assertEqual(status(self.root / "unconfigured-account"), default)
         self.assertEqual(status(), system)
 
+    def test_a_refused_sign_in_fails_prompts_until_a_terminal_signs_in(self):
+        refused = "Failed to authenticate: this login reached its time limit"
+        (self.config / "fixture-login-refused").write_text(refused + "\n")
+        (self.config / "fixture-login-seconds").write_text("0\n")
+        (self.config / "fixture-turn-seconds").write_text("0\n")
+
+        def failure():
+            _, output, _ = self.run_provider()
+            self.assertEqual([f["type"] for f in output].count("result"), 1)
+            return [(f["error"], f["message"]["content"][0]["text"])
+                    for f in output if "error" in f]
+
+        self.assertEqual(failure(), [("authentication_failed", refused)])
+
+        def sign_in():
+            # The app's terminals put their message hooks ahead of the command.
+            return subprocess.run(
+                [str(SCRIPT), "--plugin-dir=/hooks", "auth", "login", "--claudeai"],
+                cwd=self.project, env={"HOME": str(self.root / "home"), "CLAUDE_CONFIG_DIR": str(self.config),
+                                       "PATH": "/usr/local/bin:/usr/bin:/bin"},
+                capture_output=True, text=True, timeout=HANG_GUARD)
+
+        fails = self.config / "fixture-login-fails"
+        fails.touch()
+        self.assertEqual(sign_in().returncode, 1)
+        self.assertEqual(failure(), [("authentication_failed", refused)])
+        fails.unlink()
+        signed_in = sign_in()
+        self.assertEqual(signed_in.returncode, 0, signed_in.stderr)
+        self.assertIn("Login successful.", signed_in.stdout)
+        self.assertFalse((self.config / "fixture-login-refused").exists())
+        self.assertEqual(failure(), [])
+
     def test_unconfirmed_model_keeps_catalog_and_turn_lifecycle_then_reports_on_next_turn(self):
         catalog = Path(__file__).resolve().parent.parent / "fixtures/accounts/claude-initialize-models.json"
         shutil.copyfile(catalog, self.config / "fixture-models.json")

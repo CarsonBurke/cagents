@@ -116,8 +116,12 @@ impl Cagents {
     /// empty string, and a title of nothing but formatting normalises to one.
     /// Storing it would blank the card header, the card's accessible name and
     /// the window title all at once, so the card keeps the name it already had.
+    ///
+    /// A sign-in keeps the name it was opened with, which says what it is for;
+    /// its program would only name itself and where it runs.
     pub(super) fn apply_reported_title(&mut self, id: CardId, title: String) -> bool {
-        if self.shared_views.reopening.is_some()
+        if self.card_signs_in_to(id).is_some()
+            || self.shared_views.reopening.is_some()
             || self
                 .card_state(id)
                 .is_some_and(|card| self.managed_agent_title(card).is_some())
@@ -188,6 +192,7 @@ impl Cagents {
             projection_stage!("worktree_panes", self.refresh_sidebar_worktree_panes());
         projection_stage!("worktrees_pane", self.refresh_worktrees_pane());
         projection_stage!("candidates_pane", self.refresh_candidates_pane());
+        projection_stage!("agents_pane", self.sync_agents_panes());
         // Ahead of the rebind, which pins what the inspector drawing source
         // control chose: a pane that has just arrived, closed or taken focus
         // must not show the last binding for a frame.
@@ -281,6 +286,29 @@ impl Cagents {
                 }
             }
         }
+        let chat_names = {
+            let roots = self.indexed_worktree_roots();
+            self.durable
+                .cards
+                .iter()
+                .filter_map(|card| {
+                    let name = self.chat_name_beside_others(
+                        card,
+                        titled_channels.get(&card.id).copied(),
+                        home_channels.get(&card.id).copied(),
+                        &held_closed,
+                        &roots,
+                    )?;
+                    Some((card.id, name))
+                })
+                .collect()
+        };
+        self.chrome_ui.chat_names.replace(chat_names);
+        let positions = &self.card_indices.positions;
+        let renumbered = self
+            .chrome_ui
+            .chat_names
+            .renumber(|id| positions.get(id).copied().unwrap_or(usize::MAX));
         let mut presentation_updates = Vec::new();
         let mut dressed = 0;
         for card in &self.durable.cards {
@@ -314,6 +342,10 @@ impl Cagents {
                     .and_then(|index| durable.cards.get(*index))
                     .is_some_and(|card| Self::wears_chrome(card, &held_closed))
             });
+        }
+        if renumbered {
+            // A chat outside every channel has a sidebar row, named as its tab.
+            self.refresh_attention_card_rows();
         }
         // After the titles above, which set the width a renewed hold takes.
         self.refresh_tabs_hold();
@@ -413,11 +445,13 @@ impl Cagents {
             .terminal_titles
             .get(&card.id)
             .map(|title| title.reported.as_str());
+        let mut number = None;
         let title = self.repository_chrome_with(card, || {
             reported.unwrap_or_else(|| {
-                self.card_display_title_with_chat_title(card, || {
-                    self.chat_channel_title(card, channel)
-                })
+                let name = self
+                    .card_display_title_in_channel(card, || self.leading_channel(card, channel));
+                number = self.chrome_ui.chat_names.suffix(card.id, name);
+                name
             })
         });
         // The strip names each card as its tab does, given name included.
@@ -444,7 +478,7 @@ impl Cagents {
                 && self.chrome_ui.terminal_ordinals.contains_key(&card.id)
             {
                 let ordinal = self.shown_terminal_ordinal(card.id);
-                chrome.terminal_ordinal_suffix = ordinal.map(|ordinal| format!(" ({ordinal})"));
+                chrome.number_suffix = ordinal.map(|ordinal| format!(" ({ordinal})"));
                 let reported = reported.unwrap_or_else(|| self.card_display_title(card));
                 let directory = self
                     .terminal_ui
@@ -458,6 +492,8 @@ impl Cagents {
                     ordinal,
                     fallback: TerminalTitleSource::fallback(reported),
                 });
+            } else if matches!(card.kind, CardKind::Chat(_)) {
+                chrome.number_suffix = number.map(str::to_owned);
             }
             Some(chrome)
         } else {
@@ -510,10 +546,10 @@ impl Cagents {
         // A terminal retitled, moved or closed can make another's title
         // ambiguous or plain again, which only the full pass renumbers.
         let mut retitled = false;
-        let titles = {
+        let (titles, names) = {
             let roots = self.indexed_worktree_roots();
             let channeled = worktree_ui::channeled_cards(&self.durable);
-            cards
+            let titles = cards
                 .iter()
                 .map(|id| {
                     let title = self.card_state(*id).and_then(|card| {
@@ -521,7 +557,27 @@ impl Cagents {
                     });
                     (*id, title)
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            let names = cards
+                .iter()
+                .map(|id| {
+                    let name = self.card_state(*id).and_then(|card| {
+                        let mut holding = self
+                            .durable
+                            .channels
+                            .iter()
+                            .filter(|channel| channel.cards.contains(id));
+                        let home = holding.next();
+                        let titled = home
+                            .into_iter()
+                            .chain(holding)
+                            .find(|channel| !channel.title.is_empty());
+                        self.chat_name_beside_others(card, titled, home, &held_closed, &roots)
+                    });
+                    (*id, name)
+                })
+                .collect::<Vec<_>>();
+            (titles, names)
         };
         for (id, title) in titles {
             let id = &id;
@@ -534,6 +590,21 @@ impl Cagents {
             }
         }
         if retitled && self.find_ambiguous_terminals() {
+            return self.sync_chrome();
+        }
+        // So can a chat, for the chats beside it.
+        let mut renamed = false;
+        for (id, name) in names {
+            renamed |= self.chrome_ui.chat_names.set(id, name);
+        }
+        let positions = &self.card_indices.positions;
+        if renamed
+            && self
+                .chrome_ui
+                .chat_names
+                .renumber(|id| positions.get(id).copied().unwrap_or(usize::MAX))
+        {
+            self.refresh_attention_card_rows();
             return self.sync_chrome();
         }
         #[cfg(test)]
@@ -616,7 +687,39 @@ impl Cagents {
             }
             return title;
         }
-        Cow::Borrowed(title)
+        Cow::Borrowed(self.chrome_ui.chat_names.shown(card.id, title))
+    }
+
+    /// Where and as what chat `card` is listed beside others, or `None` for a
+    /// pane that shows no number: another kind, closed beyond the strip, or
+    /// named by the person or an agent. `titled` is the first titled channel
+    /// holding it and `home` the first holding it at all.
+    fn chat_name_beside_others<'a>(
+        &'a self,
+        card: &'a CardState,
+        titled: Option<&'a crate::model::ProjectChannel>,
+        home: Option<&'a crate::model::ProjectChannel>,
+        held_closed: &[CardId],
+        roots: &impl worktree_ui::ResolveRoot<'a>,
+    ) -> Option<(chrome_ui::ChatPlace, String)> {
+        if !matches!(card.kind, CardKind::Chat(_))
+            || !Self::wears_chrome(card, held_closed)
+            || self.given_pane_name(card.id).is_some()
+        {
+            return None;
+        }
+        let place = home.map_or_else(
+            || {
+                chrome_ui::ChatPlace::Checkout(
+                    self.unchanneled_card_worktree_indexed(card, roots)
+                        .unwrap_or_else(|| Path::new(""))
+                        .to_owned(),
+                )
+            },
+            |home| chrome_ui::ChatPlace::Channel(home.id),
+        );
+        let title = self.card_own_title_in_channel(card, || self.leading_channel(card, titled));
+        Some((place, title.to_owned()))
     }
 
     /// `title`, or for a terminal that reported none, the "command ·
@@ -823,8 +926,8 @@ impl Cagents {
     /// What `card` is titled without a name someone gave it: its terminal's,
     /// page's or conversation's own title, which clearing the name shows.
     pub(super) fn card_own_title<'a>(&'a self, card: &'a CardState) -> &'a str {
-        self.card_own_title_with_chat_title(card, || {
-            self.chat_channel_title(
+        self.card_own_title_in_channel(card, || {
+            self.leading_channel(
                 card,
                 self.durable
                     .channels
@@ -832,6 +935,25 @@ impl Cagents {
                     .find(|channel| channel.cards.contains(&card.id) && !channel.title.is_empty()),
             )
         })
+    }
+
+    /// [`Self::card_display_title`] for a chat whose conversation is titled
+    /// `own`, which may be newer than what its pane saved.
+    pub(super) fn chat_display_title<'a>(&'a self, card: &CardState, own: &'a str) -> &'a str {
+        if let Some(name) = self.given_pane_name(card.id) {
+            return name;
+        }
+        let CardKind::Chat(session) = &card.kind else {
+            return own;
+        };
+        let leads = self.leading_channel(
+            card,
+            self.durable
+                .channels
+                .iter()
+                .find(|channel| channel.cards.contains(&card.id) && !channel.title.is_empty()),
+        );
+        self.chat_title(card, session, own, leads)
     }
 
     /// `title`, as a row that names the pane's checkout `place` beside it
@@ -876,48 +998,83 @@ impl Cagents {
     pub(super) fn pane_row_title<'a>(&'a self, card: &'a CardState) -> &'a str {
         self.titled_beside_place(
             card,
-            self.card_display_title(card),
+            self.chrome_ui
+                .chat_names
+                .shown(card.id, self.card_display_title(card)),
             self.card_worktree(card),
         )
     }
 
-    /// The title a chat card shows from `channel`, the first titled channel
-    /// holding it: a provider-default chat, or the primary chat of a channel
-    /// the user named, is presented by its channel's name.
-    pub(super) fn chat_channel_title<'a>(
+    /// `channel`, the first titled channel holding `card`, if the card is its
+    /// first chat: the one whose title and the channel's name each other.
+    pub(super) fn leading_channel<'a>(
         &self,
         card: &CardState,
         channel: Option<&'a crate::model::ProjectChannel>,
-    ) -> Option<&'a str> {
-        let CardKind::Chat(session) = &card.kind else {
-            return None;
-        };
-        let channel = channel?;
-        ((card.title == session.launch.provider.chat_title()
-            && self.managed_agent_title(card).is_none())
-            || (channel.title_source == crate::model::ChannelTitleSource::Manual
-                && self.channel_primary_chat(channel) == Some(card.id)))
-        .then_some(channel.title.as_str())
+    ) -> Option<&'a crate::model::ProjectChannel> {
+        matches!(card.kind, CardKind::Chat(_))
+            .then_some(channel)
+            .flatten()
+            .filter(|channel| self.channel_primary_chat(channel) == Some(card.id))
     }
 
     /// Batch projections can resolve channel membership once while sharing the
-    /// same user-title, browser-title and provider-title precedence.
-    pub(super) fn card_display_title_with_chat_title<'a>(
+    /// same precedence. `leads` gives the titled channel the card is the first
+    /// chat of; see [`Self::leading_channel`].
+    pub(super) fn card_display_title_in_channel<'a>(
         &'a self,
         card: &'a CardState,
-        chat_title: impl FnOnce() -> Option<&'a str>,
+        leads: impl FnOnce() -> Option<&'a crate::model::ProjectChannel>,
     ) -> &'a str {
         match self.given_pane_name(card.id) {
             Some(title) => title,
-            None => self.card_own_title_with_chat_title(card, chat_title),
+            None => self.card_own_title_in_channel(card, leads),
         }
     }
 
-    /// [`Self::card_own_title`] with the chat's channel title supplied.
-    pub(super) fn card_own_title_with_chat_title<'a>(
+    /// What chat `card` is called without a name given to its pane, by the
+    /// order [`crate::workspace_model::ChatNames`] keeps for every place that
+    /// names a chat. `own` is what its conversation is titled.
+    fn chat_title<'a>(
+        &'a self,
+        card: &CardState,
+        session: &crate::chat::Session,
+        own: &'a str,
+        leads: Option<&'a crate::model::ProjectChannel>,
+    ) -> &'a str {
+        use crate::{
+            model::ChannelTitleSource,
+            workspace_model::{ChatNames, NEW_CHAT, is_unnamed_chat},
+        };
+        let named = |title: &&str| !is_unnamed_chat(title, session.launch.provider);
+        ChatNames {
+            person: None,
+            agent: None,
+            channel: leads
+                .filter(|channel| channel.title_source == ChannelTitleSource::Manual)
+                .map(|channel| channel.title.as_str()),
+            started_as: self.managed_agent_title(card),
+            conversation: Some(own).filter(named).or_else(|| {
+                // What the channel took from this conversation, which a pane
+                // saved before it was named never heard. One that has not
+                // begun gave it nothing: an earlier chat did.
+                leads
+                    .filter(|channel| {
+                        !channel.title_source.is_given() && session.launch.session_id.is_some()
+                    })
+                    .map(|channel| channel.title.as_str())
+                    .filter(named)
+            }),
+        }
+        .title()
+        .unwrap_or(NEW_CHAT)
+    }
+
+    /// [`Self::card_own_title`] with the channel the chat leads supplied.
+    pub(super) fn card_own_title_in_channel<'a>(
         &'a self,
         card: &'a CardState,
-        chat_title: impl FnOnce() -> Option<&'a str>,
+        leads: impl FnOnce() -> Option<&'a crate::model::ProjectChannel>,
     ) -> &'a str {
         // The Work pane is named for the view it shows.
         if card.kind == CardKind::Work && self.work_ui.shows_worktrees() {
@@ -940,10 +1097,8 @@ impl Cagents {
                 .browser_agent_title(session.id)
                 .unwrap_or(browser_host::TITLE);
         }
-        if matches!(card.kind, CardKind::Chat(_))
-            && let Some(title) = chat_title()
-        {
-            return title;
+        if let CardKind::Chat(session) = &card.kind {
+            return self.chat_title(card, session, &card.title, leads());
         }
         if let Some(title) = self.managed_agent_title(card) {
             return title;
@@ -988,6 +1143,9 @@ impl Cagents {
     /// The header bar shows only what is being shown, because the application
     /// name is already the window's identity everywhere the header is visible;
     /// the window title appends it, because a task switcher shows nothing else.
+    /// The window title leads with how many agents wait for the user, so a
+    /// window behind others still says it. The header bar leaves that out:
+    /// the sidebar beside it says it already.
     /// `header_title` doubles as the record of what was last applied, so an
     /// unchanged title costs one string comparison and no allocation.
     pub(super) fn sync_window_title(&mut self) -> Task<Message> {
@@ -1005,23 +1163,34 @@ impl Cagents {
                 showing
             };
             if self.core.window.header_title == showing {
-                return Task::none();
+                return self.sync_waiting_in_title().unwrap_or_else(Task::none);
             }
             showing.to_owned()
         };
-        let mut window_title = if header == APPLICATION_NAME {
-            header.clone()
-        } else {
-            format!("{header}{WINDOW_TITLE_SEPARATOR}{APPLICATION_NAME}")
-        };
-        if let Some(device) = crate::device::selected() {
-            window_title = format!("{} · {}", device.name, window_title);
-        }
         self.set_header_title(header);
-        match self.core.main_window_id() {
-            Some(id) => self.set_window_title(window_title, id),
-            None => Task::none(),
-        }
+        self.apply_window_title()
+    }
+
+    /// Follows the number of agents waiting, which changes between
+    /// projections, in the window title.
+    pub(super) fn sync_waiting_in_title(&mut self) -> Option<Task<Message>> {
+        let current = self.decision_inbox.titled == self.sidebar_state.decisions().pending;
+        (!current && !self.core.window.header_title.is_empty()).then(|| self.apply_window_title())
+    }
+
+    fn apply_window_title(&mut self) -> Task<Message> {
+        let waiting = self.sidebar_state.decisions().pending;
+        self.decision_inbox.titled = waiting;
+        let Some(window) = self.core.main_window_id() else {
+            return Task::none();
+        };
+        let device = crate::device::selected();
+        let title = window_title(
+            &self.core.window.header_title,
+            device.as_ref().map(|device| device.name.as_str()),
+            waiting,
+        );
+        self.set_window_title(title, window)
     }
 
     pub(super) fn finish_initial_hydration(
@@ -1087,12 +1256,12 @@ impl Cagents {
         self.mark_runtime_failed(card, failure.message().to_owned());
         self.cards.insert(card, CardRuntime::Failed(failure));
         self.status = Some(
-            TransientNotice::error(terminal_failure::creation_title(
-                self.notice_pane_name(card).as_deref(),
-            ))
+            TransientNotice::error(
+                Raised::asked_if(requested),
+                terminal_failure::creation_title(self.notice_pane_name(card).as_deref()),
+            )
             .with_details(reason.to_owned())
-            .with_key(NoticeKey::TerminalStart(card))
-            .answering_request_if(requested),
+            .with_key(NoticeKey::TerminalStart(card)),
         );
     }
 
@@ -1202,6 +1371,7 @@ impl Cagents {
     /// and otherwise `headline` naming the pane. `cause` stays beneath.
     pub(super) fn fail_runtime_notice(
         &mut self,
+        raised: Raised,
         card: CardId,
         cause: String,
         headline: PaneFailure,
@@ -1210,7 +1380,7 @@ impl Cagents {
         let message = self.missing_terminal_notice(card).unwrap_or_else(|| {
             headline.message(&self.pane_notice_name(card), self.failed_pane_advice(card))
         });
-        self.keyed_for_pane_failure(card, TransientNotice::failure(message, cause))
+        self.keyed_for_pane_failure(card, TransientNotice::failure(raised, message, cause))
     }
 
     /// What a failed pane's controls lead with. The pane draws them from
@@ -1255,10 +1425,13 @@ impl Cagents {
     /// apart from what the pane's terminal reports, and showing the pane
     /// again, a later unload, or the pane failing or closing withdraws it.
     pub(super) fn unload_failed_notice(&self, card: CardId, cause: String) -> TransientNotice {
-        TransientNotice::warning(format!(
-            "Couldn't unload {} while it's out of view, so it keeps using memory.",
-            self.pane_notice_name(card)
-        ))
+        TransientNotice::warning(
+            Raised::Background,
+            format!(
+                "Couldn't unload {} while it's out of view, so it keeps using memory.",
+                self.pane_notice_name(card)
+            ),
+        )
         .with_cause(cause)
         .with_key(NoticeKey::PaneUnload(card))
     }
@@ -1380,10 +1553,19 @@ impl Cagents {
         self.sidebar_state.clear_agent_activity(card);
         self.set_residency(card, Residency::Hibernated);
         if !already_ended && !intentional && (exit_code != 0 || signal.is_some()) {
-            let pane = self.terminal_notice_pane(card);
-            self.status = Some(terminal_notices::exit_notice(
-                card, &pane, exit_code, signal,
-            ));
+            match self.card_signs_in_to(card) {
+                // In view, it says so itself, with the way to start it over.
+                Some(_) if self.workspace.visibility(card) == Some(VisibilityClass::Visible) => {}
+                Some(provider) => {
+                    self.status = Some(terminal_notices::sign_in_notice(card, provider));
+                }
+                None => {
+                    let pane = self.terminal_notice_pane(card);
+                    self.status = Some(terminal_notices::exit_notice(
+                        card, &pane, exit_code, signal,
+                    ));
+                }
+            }
         }
     }
 
@@ -1460,7 +1642,10 @@ impl Cagents {
             return Task::none();
         }
         if self.failed_card_retry_waits_for_workspace(card) {
-            self.status = Some(TransientNotice::warning(chat_ui::WAITING_FOR_WORKSPACE));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                chat_ui::WAITING_FOR_WORKSPACE,
+            ));
             return Task::none();
         }
         // Nothing has started in a pane whose reopen failed: it asks the
@@ -1532,6 +1717,7 @@ impl Cagents {
             && self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
         {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Cagents needs to reach this pane's shared workspace before it can retry the terminal. Reconnect, then try again.",
             ));
             return Task::none();
@@ -1641,8 +1827,12 @@ impl Cagents {
                             .insert(card, CardRuntime::Browser(Box::new(runtime)));
                     }
                     Err(error) => {
-                        self.status =
-                            Some(self.fail_runtime_notice(card, error, PaneFailure::Open));
+                        self.status = Some(self.fail_runtime_notice(
+                            Raised::Asked,
+                            card,
+                            error,
+                            PaneFailure::Open,
+                        ));
                     }
                 }
                 Task::none()
@@ -1705,6 +1895,7 @@ impl Cagents {
                             .and_then(|state| self.notice_pane_name(state.id))
                             .unwrap_or_else(|| "a closed terminal".to_owned());
                         self.status = Some(TransientNotice::failure(
+                            Raised::Background,
                             format!(
                                 "Couldn't stop the program in {pane}, so it may still be running. Check for it and end it from a terminal if you need to."
                             ),
@@ -1780,6 +1971,39 @@ pub(super) enum FailedPaneLead {
 
 /// Where a browser pane's Retry goes when there is no embedded browser.
 const SYSTEM_BROWSER_RETRY: &str = "Open in system browser";
+
+/// The window's name outside the application: how many agents wait for the
+/// user, the device shown when it is not this one, what the window shows, and
+/// the application.
+fn window_title(header: &str, device: Option<&str>, waiting: usize) -> String {
+    let mut title = String::new();
+    if waiting > 0 {
+        title.push_str(&format!("({waiting}) "));
+    }
+    if let Some(device) = device {
+        title.push_str(&format!("{device} · "));
+    }
+    title.push_str(header);
+    if header != APPLICATION_NAME {
+        title.push_str(WINDOW_TITLE_SEPARATOR);
+        title.push_str(APPLICATION_NAME);
+    }
+    title
+}
+
+#[cfg(test)]
+#[test]
+fn the_window_title_leads_with_how_many_agents_wait() {
+    assert_eq!(window_title(APPLICATION_NAME, None, 0), APPLICATION_NAME);
+    assert_eq!(
+        window_title("Fix login", None, 0),
+        format!("Fix login{WINDOW_TITLE_SEPARATOR}{APPLICATION_NAME}")
+    );
+    assert_eq!(
+        window_title("Fix login", Some("Laptop"), 2),
+        format!("(2) Laptop · Fix login{WINDOW_TITLE_SEPARATOR}{APPLICATION_NAME}")
+    );
+}
 
 /// The label of a failed pane's Retry: a browser pane without the embedded
 /// browser opens the page in the system browser instead.

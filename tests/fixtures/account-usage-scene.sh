@@ -1,7 +1,7 @@
 #!/bin/bash
 # Native evidence for how each summary of an account's usage leads: the chat
-# footer's ring, the status bar's chip, and the rows of the composer's account
-# picker and of the status bar's account switcher. Two offline Codex accounts
+# footer's ring, the status bar, and the rows of the composer's account
+# picker and of the status bar's accounts menu. Two offline Codex accounts
 # with invented figures: the first has spent most of its 5-hour window and
 # little of its week, the second the reverse.
 #
@@ -11,7 +11,7 @@
 # each theme in THEMES (default "light dark") relaunches the app on fresh
 # figures, so its startup probe reads both accounts, and takes its shots: the
 # draft, the composer's picker opened from the keyboard, and the status bar's
-# switcher. Shots are named after the width and theme, such as
+# accounts menu. Shots are named after the width and theme, such as
 # 1200-dark-picker. `prepare` only links the account and writes the figures.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
@@ -109,7 +109,8 @@ open_codex_draft() { # with the project's own new-chat button
     "$ne" drive hover 70,108 >/dev/null
     sleep 1
     "$ne" drive click 174,108 >/dev/null
-    await 'Codex chat' --timeout 30
+    # The draft's composer. Builds differ in what they call an untitled chat.
+    await Message --timeout 30
     dismiss_inspector
 }
 
@@ -131,10 +132,10 @@ for theme in ${THEMES:-light dark}; do
     "$ne" drive key Escape >/dev/null
     sleep 1
 
-    # The status bar's chip, which follows the Claude one, and the switcher
-    # it opens.
-    "$ne" drive click 190,886 >/dev/null
+    # The status bar's account control, at its left end, and the menu it
+    # opens.
+    "$ne" drive click 40,886 >/dev/null
     await 'second@invalid' --timeout 10
-    shot switcher keep-pointer
+    shot accounts keep-pointer
     "$ne" drive key Escape >/dev/null
 done

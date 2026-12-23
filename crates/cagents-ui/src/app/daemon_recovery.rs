@@ -301,13 +301,17 @@ pub(super) fn list_terminals(
     client.list().map_err(|error| error.to_string())
 }
 
-/// What a shared pane attaches to: its terminal if the daemon hosts it, and
-/// otherwise what Retry will find, once an absence can be shown.
+/// What a shared pane attaches to: its terminal if the daemon hosts it, or can
+/// reconnect it as the console of an agent it holds, and otherwise what Retry
+/// will find, once an absence can be shown.
 pub(super) fn hosted_proving_absence(
     session: &TerminalSession,
     client: &mut ControlClient,
 ) -> Result<TerminalDescriptor, String> {
-    let terminals = inventory_proving_absence(session, client, list_terminals, ensure_admitted)?;
+    let terminals = inventory_proving_absence(session, client, list_terminals, |client| {
+        ensure_admitted(client)?;
+        recovery::reconnect_held(client, session)
+    })?;
     let proof = client.proof().clone();
     Ok(hosted_or_missing(session, &proof, terminals)?)
 }

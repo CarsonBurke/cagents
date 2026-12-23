@@ -590,6 +590,17 @@ for line in sys.stdin:
             );
         } else {
             assert_eq!(snapshot.resets.len(), 3);
+            assert_eq!(
+                snapshot.resets_unread.as_deref(),
+                Some("The reset fixture marker is not valid JSON")
+            );
+            assert_eq!(
+                super::super::resets::inventory_groups(&snapshot.resets, true, 0)
+                    .iter()
+                    .map(|group| (group.count, group.availability))
+                    .collect::<Vec<_>>(),
+                [(27, super::super::resets::ResetAvailability::Unread)]
+            );
             assert!(
                 snapshot.resets.iter().all(|reset| !reset.usable),
                 "failed inventory must disable the old action"
@@ -614,6 +625,46 @@ for line in sys.stdin:
     }
     std::fs::remove_file(root.join("home/.claude/fixture-auth-email")).unwrap();
     std::fs::write(&marker, saved_marker).unwrap();
+
+    // The service answers one read and refuses the other. What it counted is
+    // shown, nothing it could not confirm is spent, and the next check that
+    // reads both settles it.
+    change_state(&root, "claude", |state| {
+        state["refused_reads"] = json!(["cedar_ember"]);
+        state["usage"]["rate_limits"]["cedar_ember"]["grants"][0]["resets_left"] = 1.into();
+        state["usage"]["rate_limits"]["cedar_ember"]["grants"][0]["usable_now"] = true.into();
+    });
+    let spent = state(&root, "claude")["consume_count"].clone();
+    let response = consume(
+        claude.clone(),
+        "cedar_ember/fable-fixture".into(),
+        "claude-unread".into(),
+        claude_identity.clone(),
+        cache.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, ConsumeStatus::Unavailable, "{response:?}");
+    assert_eq!(
+        response.message.as_deref(),
+        Some(
+            "The reset couldn't be checked, so none was used. Claude is limiting checks \
+             (HTTP 429) when reading the reset list"
+        )
+    );
+    assert_eq!(state(&root, "claude")["consume_count"], spent);
+    let snapshot = response.snapshot.unwrap();
+    let grant = snapshot
+        .resets
+        .iter()
+        .find(|reset| reset.id == "cedar_ember/fable-fixture")
+        .unwrap();
+    assert_eq!((grant.available_count, grant.usable), (1, false));
+    change_state(&root, "claude", |state| {
+        state["refused_reads"] = json!([]);
+        state["usage"]["rate_limits"]["cedar_ember"]["grants"][0]["resets_left"] = 0.into();
+        state["usage"]["rate_limits"]["cedar_ember"]["grants"][0]["usable_now"] = false.into();
+    });
 
     change_state(&root, "claude", |state| {
         state["mode"] = "disconnect".into();

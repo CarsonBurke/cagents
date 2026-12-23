@@ -2729,11 +2729,9 @@ fn post_persist_failure_uses_submitted_snapshot_as_baseline_and_fences_edit_back
         document
             .durability_warning
             .as_deref()
-            .is_some_and(|warning| {
-                warning.contains("replaced on disk")
-                    && warning.contains("Reload from disk or retry")
-            })
+            .is_some_and(|cause| !cause.is_empty())
     );
+    assert_eq!(runtime.save_error(), Some(UNCONFIRMED_SAVE));
     assert!(runtime.blocks_navigation());
     assert!(runtime.can_save());
     assert!(runtime.inspector_context().can_reload);
@@ -2803,18 +2801,17 @@ fn failed_retry_keeps_post_persist_warning_visible_and_navigation_fenced() {
 
     let message = runtime.save_error().expect("combined warning is visible");
     assert!(message.contains("retry failure before persist"));
-    assert!(message.contains("replaced on disk"));
-    assert!(message.contains("Reload from disk or retry"));
+    assert!(message.ends_with(UNCONFIRMED_SAVE));
     assert!(runtime.blocks_navigation());
     assert!(runtime.can_save());
     let context = runtime.inspector_context();
-    assert_eq!(context.document, "Durability warning");
+    assert_eq!(context.document, "Save not confirmed");
     assert!(
         context
             .document_error
             .as_deref()
             .is_some_and(|message| message.contains("retry failure before persist")
-                && message.contains("replaced on disk"))
+                && message.ends_with(UNCONFIRMED_SAVE))
     );
     assert!(context.can_reload);
     assert!(context.can_save);
@@ -14636,6 +14633,35 @@ fn dismissing_the_toolbar_overflow_returns_to_its_control() {
     let task = runtime.update(RepositoryAction::CloseToolbarOverflow { card });
     assert!(!runtime.toolbar_overflow_open);
     assert!(!focuses(task, &more));
+}
+
+/// More opens with the keyboard on its first command, and a command that
+/// closes it gives the keyboard back to More.
+#[test]
+fn the_toolbar_overflow_takes_the_keyboard_and_gives_it_back() {
+    use crate::ui_controls::{accessibility_probe::keyboard_enters, focuses};
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "notes.txt");
+    let task = runtime.update(RepositoryAction::ToggleToolbarOverflow { card });
+    let toolbar = selected_file_toolbar(card, &runtime).expect("a selected file has a toolbar");
+    assert!(keyboard_enters(
+        toolbar,
+        task,
+        &toolbar_overflow_content_id(card)
+    ));
+
+    // The comparison it shows is read on a worker.
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
+    let more = toolbar_overflow_id(card);
+    let diff = RepositoryAction::ApplySourceSurface { card, diff: true };
+    let task = runtime.update(diff.clone());
+    assert!(!runtime.toolbar_overflow_open);
+    assert!(focuses(task, &more));
+    // With nothing open, the same command from the toolbar moves nothing.
+    assert!(!focuses(runtime.update(diff), &more));
 }
 
 /// #3430: the preview's fences are drawn in the editor's syntax theme, which

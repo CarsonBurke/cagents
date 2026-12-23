@@ -957,7 +957,10 @@ fn neither_the_review_nor_the_browser_offers_a_refresh() {
 
 /// What pressing the control named `name` in `element`, laid out 900
 /// wide, asks for; nothing when there is no such control or it is off.
-fn press_named<'a>(element: impl Fn() -> Element<'a, Action>, name: &str) -> Option<Vec<Action>> {
+pub(super) fn press_named<'a>(
+    element: impl Fn() -> Element<'a, Action>,
+    name: &str,
+) -> Option<Vec<Action>> {
     use crate::ui_controls::accessibility_probe::{control_bounds, headless_renderer};
     use cosmic::iced::advanced::{clipboard, mouse};
     use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
@@ -1324,7 +1327,7 @@ fn browser_texts(state: &State) -> Vec<String> {
     element_texts(state.browser(false))
 }
 
-fn element_texts(mut element: Element<'_, Action>) -> Vec<String> {
+pub(super) fn element_texts(mut element: Element<'_, Action>) -> Vec<String> {
     use cosmic::iced::advanced::{
         Layout, layout,
         widget::{Operation, Tree},
@@ -1461,7 +1464,7 @@ fn an_older_device_tells_the_list_to_update_it() {
 }
 
 /// Runs `task` to its end and hands the pane what it answered.
-fn settle(state: &mut State, task: ActionTask) {
+pub(super) fn settle(state: &mut State, task: ActionTask) {
     use cosmic::iced::futures::StreamExt;
 
     let Some(mut stream) = iced::runtime::task::into_stream(task) else {
@@ -2198,8 +2201,9 @@ fn browser_credential_scoped_observation_extends_state_without_extending_checks(
 
 /// A pull request opened by its number has the pane from the moment it is
 /// asked for: its number shows while it is looked up, not the list it may
-/// not be on. Asked for again it keeps its place, unless it couldn't be
-/// read. One that can't be found, or is closed first, gives the list back.
+/// not be on. Asked for again it keeps its place, and is read again if it
+/// couldn't be. One that can't be found, or is closed first, gives the list
+/// back.
 #[test]
 fn a_pull_request_opened_by_number_has_the_pane_while_it_is_looked_up() {
     let (mut state, _) = state();
@@ -2235,12 +2239,17 @@ fn a_pull_request_opened_by_number_has_the_pane_while_it_is_looked_up() {
     drop(state.update(Action::OpenNumber(35)));
     assert_eq!(state.generation, read, "the open review keeps its place");
     state.load = LoadState::Failed("Offline.".into());
+    state.force_conversation = false;
     drop(state.update(Action::OpenNumber(35)));
-    assert!(state.shows(&repository, 35) && state.target().is_none());
+    assert_eq!(state.load, LoadState::Loading);
+    assert!(state.force_conversation, "a retry waits for no backoff");
+    assert!(state.target().is_some(), "what is known of it stays");
 
+    drop(state.update(Action::OpenNumber(36)));
+    assert!(state.shows(&repository, 36) && state.target().is_none());
     drop(state.update(Action::TargetLoaded {
         generation: state.generation,
-        number: 35,
+        number: 36,
         result: Err("Not found.".into()),
     }));
     assert!(!state.is_open());
@@ -2261,22 +2270,21 @@ fn a_listed_pull_request_opened_again_keeps_its_place() {
     state.target = Some(read.clone());
     state.load = LoadState::Ready;
 
-    let generation = state.generation;
     drop(state.update(Action::Open(target(35))));
-    assert_eq!(state.generation, generation);
     assert_eq!(state.target(), Some(&read));
+    assert_eq!(state.load, LoadState::Ready);
     assert!(!state.refreshing);
 
     // What it read before stays, and is read again once that failed.
     state.read_error = Some("Offline.".into());
     drop(state.update(Action::Open(target(35))));
-    assert_eq!(state.generation, generation);
+    assert_eq!(state.load, LoadState::Ready);
     assert!(state.refreshing);
     state.refreshing = false;
 
     state.load = LoadState::Failed("Offline.".into());
     drop(state.update(Action::Open(target(35))));
-    assert_ne!(state.generation, generation);
+    assert_eq!(state.target(), Some(&read));
     assert_eq!(state.load, LoadState::Loading);
 
     let elsewhere = ReviewTarget {
@@ -2319,6 +2327,29 @@ fn github_spelling_the_repository_differently_closes_nothing() {
     assert!(state.shows(&named, 35));
     drop(state.set_source(source(&spelled, "/elsewhere")));
     assert!(!state.is_open());
+}
+
+/// GitHub's words for a pull request it doesn't have mean nothing to a
+/// person, and what never loaded can't be counted or reviewed.
+#[test]
+fn a_missing_pull_request_says_so_and_offers_no_review() {
+    assert_eq!(
+        read_failure(
+            "gh: gh: Could not resolve to a PullRequest with the number of 143. (repository.pullRequest)"
+        ),
+        PULL_REQUEST_MISSING
+    );
+    assert_eq!(read_failure("Offline."), "Offline.");
+
+    let (mut state, _) = state();
+    drop(state.update(Action::Open(target(143))));
+    let summary = |state: &State| element_texts(state.summary(false));
+    assert!(summary(&state).iter().any(|text| text == "Review"));
+    state.load = LoadState::Failed(PULL_REQUEST_MISSING.into());
+    assert!(!summary(&state).iter().any(|text| text == "Review"));
+    let notice = element_texts(state.notice(false)).join(" ");
+    assert!(notice.contains(PULL_REQUEST_MISSING), "{notice}");
+    assert!(!notice.contains("Couldn’t load"), "{notice}");
 }
 
 /// With the side panel hidden, the pane's main area is all there is to say
@@ -2375,16 +2406,7 @@ fn the_main_area_says_what_is_opening_and_why_it_failed() {
         number: 35,
         result: Ok(target(35)),
     }));
-    assert!(says(&state, true).contains("Loading #35"));
-    state.load = LoadState::Failed("Offline.".into());
-    let failed = says(&state, true);
-    assert!(
-        failed.contains("Couldn’t load #35") && failed.contains("Offline."),
-        "{failed}"
-    );
-    assert_eq!(says(&state, false), "");
-    state.load = LoadState::Ready;
-    assert_eq!(says(&state, true), "", "its files take over");
+    assert_eq!(says(&state, true), "", "its description takes over");
 }
 
 #[test]

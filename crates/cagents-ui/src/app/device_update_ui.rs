@@ -188,9 +188,12 @@ impl Cagents {
                 let running = self.device_update_running().map(str::to_owned);
                 if let Some(running) = running.as_ref().filter(|running| **running != device) {
                     // One update at a time; the strip keeps following it.
-                    self.status = Some(TransientNotice::warning(format!(
-                        "Couldn't open {device}. Try again once {running} has finished updating."
-                    )));
+                    self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
+                        format!(
+                            "Couldn't open {device}. Try again once {running} has finished updating."
+                        ),
+                    ));
                     return Task::none();
                 }
                 let state = &mut self.device_update_ui;
@@ -262,8 +265,10 @@ impl Cagents {
                             format!("{} now has cagents {}.", run.device, crate::version())
                         };
                         self.status = Some(match note {
-                            Some(note) => TransientNotice::warning(format!("{summary} {note}")),
-                            None => TransientNotice::success(summary),
+                            Some(note) => {
+                                TransientNotice::warning(Raised::Asked, format!("{summary} {note}"))
+                            }
+                            None => TransientNotice::success(Raised::Asked, summary),
                         });
                         // A device window reconnects on its own once the
                         // daemon answers; a failed open is tried again.

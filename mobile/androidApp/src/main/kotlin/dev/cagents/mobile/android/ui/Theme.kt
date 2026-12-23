@@ -68,10 +68,10 @@ private val DarkScheme = darkColorScheme(
  * for what needs the person, as work in progress takes the accent.
  */
 @Immutable
-data class StatusColors(val attention: Color, val onAttention: Color, val working: Color, val success: Color)
+data class StatusColors(val attention: Color, val onAttention: Color, val working: Color, val success: Color, val merged: Color)
 
 val LocalStatusColors = staticCompositionLocalOf {
-    StatusColors(Color(0xFF8E5F00), Color.White, Color(0xFF3B4A99), Color(0xFF2E7D32))
+    StatusColors(Color(0xFF8E5F00), Color.White, Color(0xFF3B4A99), Color(0xFF2E7D32), Color(0xFF7A3FD0))
 }
 
 @Composable
@@ -79,9 +79,9 @@ fun CagentsTheme(content: @Composable () -> Unit) {
     val dark = isSystemInDarkTheme()
     val scheme = if (dark) DarkScheme else LightScheme
     val status = if (dark) {
-        StatusColors(Color(0xFFF7E062), Color(0xFF1B1B1B), scheme.primary, Color(0xFF8CD48F))
+        StatusColors(Color(0xFFF7E062), Color(0xFF1B1B1B), scheme.primary, Color(0xFF8CD48F), Color(0xFFC3A1FF))
     } else {
-        StatusColors(Color(0xFF8E5F00), Color.White, scheme.primary, Color(0xFF2E7D32))
+        StatusColors(Color(0xFF8E5F00), Color.White, scheme.primary, Color(0xFF2E7D32), Color(0xFF7A3FD0))
     }
     androidx.compose.runtime.CompositionLocalProvider(LocalStatusColors provides status) {
         MaterialTheme(colorScheme = scheme, content = content)

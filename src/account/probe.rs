@@ -59,7 +59,8 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// Total time account routing can wait for provider evidence.
 pub use super::routing::ROUTING_TIMEOUT;
 /// How much of a CLI's stdout a probe reads before giving up on it.
-pub const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
+/// Omp's list of models, the longest answer there is, takes 2.5 MB.
+pub const OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// A cached identity cannot override the provider explicitly rejecting its
 /// credentials. Unsupported quota reporting can still confirm an identity.
@@ -340,6 +341,7 @@ async fn run_reading(
         .as_mut()
         .ok()
         .and_then(|probed| probed.antigravity.take());
+    let unread_resets = result.as_ref().ok().and_then(|probed| probed.unread_resets);
     let mut outcome = completed_probe(result);
     if let (
         Outcome::Answered {
@@ -373,23 +375,29 @@ async fn run_reading(
     {
         return Outcome::Failed("The background probe did not obtain usage".into());
     }
-    // Failed inventory is unknown, not zero. Retain disabled prior rows.
+    // A reset that could not be read is unknown, not gone. Keep its earlier
+    // row, disabled until a check reads it.
     if let Outcome::Answered {
         identity, snapshot, ..
     } = &mut outcome
-        && snapshot.detail.as_deref() == Some("Reset availability could not be refreshed")
+        && let Some(unread) = unread_resets
         && let Some(previous) = cache.as_ref().and_then(|cache| {
             key.as_ref()
                 .and_then(|key| cache.load(now_ms()).remove(key))
         })
         && super::resets::may_act_for(identity.as_ref(), previous.identity.as_ref())
     {
-        snapshot.resets = previous.snapshot.resets;
-        for reset in &mut snapshot.resets {
+        for mut reset in previous.snapshot.resets {
+            if !unread.contains(reset.kind)
+                || snapshot.resets.iter().any(|read| read.id == reset.id)
+            {
+                continue;
+            }
             reset.usable = false;
             reset.unused_limit_hold = None;
             reset.restriction = None;
             reset.claude_usage = None;
+            snapshot.resets.push(reset);
         }
     }
     // Scheduled checks keep previous quota through transient failures. An
@@ -668,6 +676,9 @@ struct Probed {
     /// A model response has its own observation, independent of quota.
     catalog: Option<CatalogObservation>,
     antigravity: Option<AntigravityProbe>,
+    /// The kinds of reset this check could not read, for which an earlier
+    /// check's rows are kept. The snapshot says why.
+    unread_resets: Option<reset_transport::UnreadKinds>,
 }
 
 struct AntigravityProbe {
@@ -690,7 +701,26 @@ impl Probed {
             plan_metadata: Default::default(),
             catalog,
             antigravity: None,
+            unread_resets: None,
         }
+    }
+
+    /// Record and log why resets could not be read. `reason` comes from
+    /// fixed words and statuses, never from a request or an answer.
+    fn resets_unread(
+        &mut self,
+        account: &Account,
+        kinds: reset_transport::UnreadKinds,
+        reason: String,
+    ) {
+        tracing::warn!(account = %account.id(), %reason, "Claude resets could not be read");
+        // The CLI's own usage answer can list resets too, but not in the
+        // context they are offered in, so it can't stand in for the read.
+        if kinds == reset_transport::UnreadKinds::ALL {
+            self.snapshot.resets.clear();
+        }
+        self.snapshot.set_resets_unread(reason);
+        self.unread_resets = Some(kinds);
     }
 
     fn into_outcome(self) -> Outcome {
@@ -1859,12 +1889,12 @@ async fn probe_claude_with_path(
                     }
                 };
                 let (plan, inventory) = tokio::join!(plan, client.inventory());
-                if let (Ok(resets), Some(previous)) = (&inventory, previous)
+                if let (Ok(inventory), Some(previous)) = (&inventory, previous)
                     && super::resets::may_act_for(
                         probed.identity.as_ref(),
                         previous.identity.as_ref(),
                     )
-                    && reset_inventory_decreased(&previous.snapshot.resets, resets)
+                    && reset_inventory_decreased(&previous.snapshot.resets, inventory)
                 {
                     // The first usage answer predates the inventory read and
                     // may be from before the reset. Do not publish the lower
@@ -1893,18 +1923,22 @@ async fn probe_claude_with_path(
                     probed.snapshot.rate_limit_tier = metadata.rate_limit_tier;
                 }
                 match inventory {
-                    Ok(resets) => probed.snapshot.resets = resets,
-                    Err(_) => {
-                        probed.snapshot.detail =
-                            Some("Reset availability could not be refreshed".into())
+                    Ok(inventory) => {
+                        probed.snapshot.resets = inventory.resets;
+                        if let Some(unread) = inventory.unread {
+                            probed.resets_unread(account, unread.kinds, unread.reason);
+                        }
+                    }
+                    Err(reason) => {
+                        probed.resets_unread(account, reset_transport::UnreadKinds::ALL, reason)
                     }
                 }
             }
-            Err(_) => {
+            Err(reason) => {
                 if reset_transport::login_was_removed(account).await {
                     invalidate_claude_plan(cache).await?;
                 }
-                probed.snapshot.detail = Some("Reset availability could not be refreshed".into())
+                probed.resets_unread(account, reset_transport::UnreadKinds::ALL, reason);
             }
         }
     }
@@ -1912,11 +1946,21 @@ async fn probe_claude_with_path(
 }
 
 // Compare by provider selection. Changes in availability or eligibility
-// alone (for example, moving off the limit) do not imply a reset was spent.
-fn reset_inventory_decreased(before: &[super::UsageReset], after: &[super::UsageReset]) -> bool {
+// alone (for example, moving off the limit) do not imply a reset was spent,
+// and neither does a reset this check could not read.
+fn reset_inventory_decreased(
+    before: &[super::UsageReset],
+    after: &reset_transport::Inventory,
+) -> bool {
     before.iter().any(|prior| {
+        let unread = after
+            .unread
+            .as_ref()
+            .is_some_and(|unread| unread.kinds.contains(prior.kind));
         prior.available_count > 0
+            && !unread
             && after
+                .resets
                 .iter()
                 .find(|reset| reset.id == prior.id && reset.kind == prior.kind)
                 .map_or(0, |reset| reset.available_count)
@@ -2178,6 +2222,7 @@ fn finish_claude_probe(
         plan_metadata,
         catalog,
         antigravity: None,
+        unread_resets: None,
     })
 }
 
@@ -2443,6 +2488,7 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, St
         plan_metadata: Default::default(),
         catalog,
         antigravity: None,
+        unread_resets: None,
     })
 }
 

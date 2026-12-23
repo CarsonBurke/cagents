@@ -241,11 +241,17 @@ fn a_dispatched_notice_survives_notices_raised_by_its_caller() {
     let (mut app, _, _) = two_pane_app();
     let before = projections();
     app.dispatching = 1;
-    app.status = Some(TransientNotice::warning("An earlier worktree notice"));
+    app.status = Some(TransientNotice::warning(
+        Raised::Background,
+        "An earlier worktree notice",
+    ));
     let task = app.dispatch(Message::FileRevealed(Err(
         "The file could not be revealed".into()
     )));
-    app.status = Some(TransientNotice::warning("A later worktree notice"));
+    app.status = Some(TransientNotice::warning(
+        Raised::Background,
+        "A later worktree notice",
+    ));
     app.dispatching = 0;
     assert_eq!(projections(), before);
     drop(app.finish_update(
@@ -269,7 +275,7 @@ fn a_dispatched_notice_survives_notices_raised_by_its_caller() {
         notices,
         [
             "An earlier worktree notice",
-            "The file could not be revealed",
+            "Couldn't show that in your file manager.",
             "A later worktree notice",
         ]
     );
