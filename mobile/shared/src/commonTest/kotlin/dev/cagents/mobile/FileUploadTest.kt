@@ -9,6 +9,7 @@ import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.fileName
 import dev.cagents.mobile.client.fileSize
 import dev.cagents.mobile.protocol.ErrorCode
+import dev.cagents.mobile.protocol.MessageOutcome
 import dev.cagents.mobile.protocol.SendMode
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -215,6 +216,51 @@ class FileUploadTest {
         second.ok(message)
         sending.await()
         assertEquals("conversation.unwatch", second.nextRequest().op)
+    }
+
+    /** It is what the connection the message itself goes over leads to that can say what became of it. */
+    @Test
+    fun theMessageNamesWhatItGoesToRightBeforeItGoes() = runTest {
+        val controller = controller()
+        val serves = arrayOf("conversation_details", "attach_files", "resume_uploads", "message_keys")
+        controller.start()
+        val first = bridge.acceptWelcomed(*serves, service = "first")
+        controller.open(S)
+        first.ok(first.expect("conversation.watch"))
+        runCurrent()
+        val went = mutableListOf<String?>()
+        val sending = async {
+            controller.sendFiles(S, "Look", SendMode.Send, emptyList(), listOf(file("a.txt", 3)), {}, key = "k") { went += it }
+        }
+        first.expect("file.resume")
+        first.hangUp()
+        val second = bridge.acceptWelcomed(*serves, service = "second")
+        second.received(second.expect("file.resume"), 3)
+        val message = second.expect("conversation.send_files")
+        assertEquals("k", message.text("key"))
+        assertEquals(listOf<String?>("second"), went)
+        second.ok(message)
+        sending.await()
+
+        val asking = async { controller.messageOutcome("k", "second") }
+        val asked = second.nextRequest()
+        assertEquals(listOf("message.outcome", "k", "second"), listOf(asked.op, asked.text("key"), asked.text("service")))
+        second.send("""{"type":"ok","id":${asked.id},"message":"sent"}""")
+        assertEquals(MessageOutcome.Sent, asking.await())
+    }
+
+    /** It could never be asked about it. */
+    @Test
+    fun aComputerWithoutKeysIsSentNone() = runTest {
+        val controller = controller()
+        val connection = opened(controller, "conversation_details")
+        val went = mutableListOf<String?>()
+        val sending = async { controller.send(S, "Look", SendMode.Send, key = "k") { went += it } }
+        val message = connection.expect("conversation.send")
+        assertFalse("key" in message.params)
+        assertEquals(listOf<String?>(null), went)
+        connection.ok(message)
+        sending.await()
     }
 
     /** Only the files are carried on with: the message may be there already. */

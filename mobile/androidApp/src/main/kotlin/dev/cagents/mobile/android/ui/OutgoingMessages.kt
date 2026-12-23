@@ -86,9 +86,11 @@ internal class OutgoingMessages {
         messages[now(session)]?.job = job
     }
 
-    /** Stops sending while the files are still on their way, before the message goes. */
-    fun cancel(session: String) {
-        messages[now(session)]?.takeIf { it.filesSent != null }?.job?.cancel()
+    /** Stops sending while the files are still on their way, before the message goes; whether it did. */
+    fun cancel(session: String): Boolean {
+        val job = messages[now(session)]?.takeIf { it.filesSent != null }?.job ?: return false
+        job.cancel()
+        return true
     }
 
     /** The message to [session] was [delivered] or not. Its draft goes before Send comes back. */

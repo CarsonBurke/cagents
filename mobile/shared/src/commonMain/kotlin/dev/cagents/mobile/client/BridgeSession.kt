@@ -3,6 +3,7 @@ package dev.cagents.mobile.client
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.Event
+import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.RemoteError
 import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.Welcome
@@ -71,6 +72,11 @@ class BridgeSession(
     @kotlin.concurrent.Volatile
     private var lastSent: TimeMark = timeSource.markNow()
 
+    /** What its messages go to, as the computer names it, once it has answered; null when it can't be asked after one. */
+    @kotlin.concurrent.Volatile
+    var service: String? = null
+        private set
+
     private val lock = Mutex()
     private var nextId = 1L
     private val pending = HashMap<Long, CompletableDeferred<ServerLine.Ok>>()
@@ -85,7 +91,9 @@ class BridgeSession(
                 ?: throw ConnectFailure.Network("The computer closed the connection before cagents answered.")
             if (line.isBlank()) continue
             return when (val decoded = decode(line)) {
-                is ServerLine.WelcomeLine -> decoded.welcome
+                is ServerLine.WelcomeLine -> decoded.welcome.also { welcome ->
+                    service = welcome.service.takeIf { welcome.supports(Feature.MessageKeys) }
+                }
                 is ServerLine.Error -> throw ConnectFailure.Refused(
                     decoded.error.message,
                     passing = decoded.error.code == ErrorCode.Unavailable || decoded.error.code == ErrorCode.Internal,

@@ -34,6 +34,7 @@ import dev.cagents.mobile.protocol.RequestKind
 import dev.cagents.mobile.protocol.ReviewState
 import dev.cagents.mobile.protocol.Role
 import dev.cagents.mobile.protocol.RunState
+import dev.cagents.mobile.protocol.MessageOutcome
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.SendNow
 import dev.cagents.mobile.protocol.SentBack
@@ -509,6 +510,10 @@ class RecordedMessagesTest {
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome attach files")).welcome.supports(Feature.AttachFiles))
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome resume uploads")).welcome.supports(Feature.ResumeUploads))
         assertEquals(6, assertIs<ServerLine.Ok>(server("ok received")).received)
+        val keyed = assertIs<ServerLine.WelcomeLine>(server("welcome message keys")).welcome
+        assertTrue(keyed.supports(Feature.MessageKeys))
+        assertEquals("service", keyed.service)
+        assertEquals(MessageOutcome.NotSent, assertIs<ServerLine.Ok>(server("ok message")).message)
         assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome multiple images")).welcome.supports(Feature.AttachFiles))
     }
 
@@ -760,6 +765,9 @@ class RecordedMessagesTest {
                 "5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10", "build.log", 11,
                 "7ba4c6a4bc4d2b0cb0b1f5b2a62ae0ff6b8e0f3ab8e1f3bb1c1e1c1b7e3f9a55", 6, "ZXJyb3I=",
             ),
+            "conversation.send keyed" to
+                Call.Send(session, "Run the tests", SendMode.Send, key = "0d5f5a63-52d1-4f6c-8f8e-6f3d3c0a7b11"),
+            "message.outcome" to Call.MessageOutcome("0d5f5a63-52d1-4f6c-8f8e-6f3d3c0a7b11", "service"),
             "file.resume" to Call.ResumeFile(
                 "5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10", "build.log", 11,
                 "7ba4c6a4bc4d2b0cb0b1f5b2a62ae0ff6b8e0f3ab8e1f3bb1c1e1c1b7e3f9a55",

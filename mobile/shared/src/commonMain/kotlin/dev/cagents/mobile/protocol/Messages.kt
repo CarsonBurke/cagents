@@ -28,6 +28,8 @@ data class Welcome(
      * was asked about it; pairing the phone again allows them.
      */
     val withheld: Set<String> = emptySet(),
+    /** Names what this connection's messages go to, for [Call.MessageOutcome], under [Feature.MessageKeys]. */
+    val service: String? = null,
 ) {
     /** Whether the computer serves [feature]; a computer from before `features` names none but details. */
     fun supports(feature: Feature): Boolean =
@@ -102,6 +104,9 @@ enum class Feature(override val wire: String) : WireEnum {
     /** Going on with a file whose connection dropped from what the computer has of it, with [Call.ResumeFile]. */
     ResumeUploads("resume_uploads"),
 
+    /** Finding out what became of a message whose answer was lost, by the key it went under; see [Call.MessageOutcome]. */
+    MessageKeys("message_keys"),
+
     /** Reading the computer's accounts and what each has left, with [Call.ReadAccounts]. */
     Usage("usage"),
 
@@ -144,6 +149,23 @@ enum class ErrorCode(override val wire: String) : WireEnum {
     Unknown("");
 
     object Serializer : WireEnumSerializer<ErrorCode>("ErrorCode", entries, Unknown)
+}
+
+/** What became of a message, as [Call.MessageOutcome] finds. */
+@Serializable(with = MessageOutcome.Serializer::class)
+enum class MessageOutcome(override val wire: String) : WireEnum {
+    Sent("sent"),
+
+    /** It never arrived, and can't any more under its key: sending it again sends it once. */
+    NotSent("not_sent"),
+
+    /** The provider has yet to answer: ask again. */
+    Pending("pending"),
+
+    /** It may have been sent. */
+    Unknown("unknown");
+
+    object Serializer : WireEnumSerializer<MessageOutcome>("MessageOutcome", entries, Unknown)
 }
 
 // ---------------------------------------------------------------------------

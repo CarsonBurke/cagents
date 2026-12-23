@@ -6,11 +6,12 @@ import androidx.lifecycle.viewModelScope
 import dev.cagents.mobile.android.data.CollapsedGroups
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.DismissedProblems
-import dev.cagents.mobile.android.data.DraftFile
+import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.android.data.PreferencesSetStore
 import dev.cagents.mobile.android.data.PreferencesStartStore
 import dev.cagents.mobile.android.data.PreferencesTextStore
+import dev.cagents.mobile.android.data.SendsUnderWay
 import dev.cagents.mobile.android.data.SettledRequests
 import dev.cagents.mobile.android.data.StartsUnderWay
 import dev.cagents.mobile.android.data.SeenAlerts
@@ -48,7 +49,6 @@ import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.client.unknownOpHint
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
-import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Project
@@ -142,6 +142,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** What is being sent to each conversation, outliving its screens. Made before moves are followed, which it follows too. */
     internal val outgoing = OutgoingMessages()
 
+    /** The messages that weren't sent or may not have been, also from before the app last ended. */
+    internal val unconfirmed = UnconfirmedMessages(
+        SendsUnderWay(PreferencesStartStore(app.getSharedPreferences("sends", android.content.Context.MODE_PRIVATE)), graph.scope),
+        graph.drafts,
+    ) { _messages.trySend(it) }
+
     /** The id [session] goes by now; null when it hasn't changed. */
     internal fun wentTo(session: String): String? = generateSequence(moved.value[session]) { moved.value[it] }.lastOrNull()
 
@@ -161,6 +167,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 openDrafts.filter { it.first == from }.forEach { (_, keep) -> keep() }
                 drafts.move(settings.value.computer, from, to)
                 outgoing.moved(from, to)
+                unconfirmed.moved(from, to)
             }
             // One that is back under an earlier id is there, so following never leads round in a circle.
             if (gone.isNotEmpty()) _moved.update { it - gone.values.toSet() + gone }
@@ -288,7 +295,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 seenAlerts.load(computer, changes)
                 dismissedProblems.load(computer, changes)
                 settledRequests.load(computer, changes)
+                unconfirmed.load(computer)
             }
+            .launchIn(viewModelScope)
+        // Asked on each connection, until none is left that the computer can say of.
+        remote
+            .map { it.live && it.supports(Feature.MessageKeys) }
+            .combine(unconfirmed.left.map { left -> left.any { it.askable } }) { reachable, asking -> reachable && asking }
+            .distinctUntilChanged()
+            .onEach { if (it) unconfirmed.resolve(controller::messageOutcome) }
             .launchIn(viewModelScope)
         // A dismissed problem is forgotten once its session no longer
         // reports it, or works again, so the same one coming back later shows.
@@ -577,31 +592,49 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         controller.readConversation(session, checkpoint)
     fun rewatch(session: String) = controller.rewatch(session)
 
-    /** Sends a message; [done] says whether the computer took it. */
-    fun send(session: String, text: String, mode: SendMode, images: List<ImageAttachment>, done: (Boolean) -> Unit) =
-        act(onSuccess = { done(true) }, onFailure = { done(false) }, explain = ::explainUnsent) { controller.send(session, text, mode, images) }
-
-    /** [send] with [files], which go to the computer first; see [RemoteController.sendFiles]. */
-    fun sendFiles(
-        session: String,
-        text: String,
-        mode: SendMode,
-        images: List<ImageAttachment>,
-        files: List<DraftFile>,
-        progress: (Float?) -> Unit,
-        done: (Boolean) -> Unit,
-    ) = act(
+    /**
+     * Sends [draft]; [done] says whether the computer took it. Its files go to
+     * the computer first, which [progress] follows; see [RemoteController.sendFiles].
+     */
+    fun send(session: String, draft: Draft, mode: SendMode, progress: (Float?) -> Unit, done: (Boolean) -> Unit) = act(
         onSuccess = { done(true) },
         onFailure = { done(false) },
         explain = { e ->
-            if (e is RequestFailed && !mayHaveBeenDone(e) && wentTo(session) != null) {
+            if (draft.files.isNotEmpty() && e is RequestFailed && !mayHaveBeenDone(e) && wentTo(session) != null) {
                 "The chat moved while your files were on their way, so your message wasn’t sent. Send it again."
             } else {
                 explainUnsent(e)
             }
         },
     ) {
-        controller.sendFiles(session, text, mode, images, files.map(drafts::outgoing), progress)
+        val text = draft.text.trim()
+        val chat = remote.value.sessions?.firstOrNull { it.id == session }?.let(::sessionTitle) ?: "Conversation"
+        val key = unconfirmed.begin(settings.value.computer, session, chat, draft)
+        val goes: suspend (String?) -> Unit = { service -> unconfirmed.goes(key, service) }
+        try {
+            if (draft.files.isEmpty()) {
+                controller.send(session, text, mode, draft.images, key, goes)
+            } else {
+                controller.sendFiles(session, text, mode, draft.images, draft.files.map(drafts::outgoing), progress, key, goes)
+            }
+        } catch (e: CancellationException) {
+            // The app is closing, unless the person stopped it: next time it says so.
+            throw e
+        } catch (e: Exception) {
+            unconfirmed.ended(key, unknown = mayHaveBeenDone(e))
+            throw e
+        }
+        unconfirmed.ended(key, unknown = false)
+    }
+
+    /** Stops the message to [session] while its files are still on their way; the draft stays. */
+    fun stopSending(session: String) {
+        if (outgoing.cancel(session)) unconfirmed.stopped(wentTo(session) ?: session)
+    }
+
+    /** Forgets a message that wasn't sent, or may not have been, with its draft. */
+    fun discardUnsent(key: String) {
+        viewModelScope.launch { unconfirmed.discard(key) }
     }
 
     /** Why a message is still a draft: one the connection was lost under may have arrived. */

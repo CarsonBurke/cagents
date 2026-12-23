@@ -1,0 +1,84 @@
+package dev.cagents.mobile.android.data
+
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
+
+/** A message the person sent, kept until what became of it is known. */
+@Serializable
+data class SentMessage(
+    /** A UUID the computer delivers it at most once under. */
+    val key: String,
+    val computer: String,
+    val session: String,
+    /** What the chat was called. */
+    val chat: String,
+    val text: String,
+    val photos: Int = 0,
+    val files: List<DraftFile> = emptyList(),
+    val at: Long = 0,
+    /** Set right before the message itself goes. Until then, as while its files do, it certainly hasn't been sent. */
+    val handed: Handed? = null,
+    /** Whether the person has been told, on opening the app, that it may not have arrived. */
+    val told: Boolean = false,
+) {
+    /** Whether [draft] is this message, unchanged since. */
+    fun isOf(draft: Draft): Boolean = draft.text == text && draft.images.size == photos && draft.files == files
+}
+
+/** A message went to [service], which can say what became of it; null when the computer can't. */
+@Serializable
+data class Handed(val service: String? = null)
+
+/**
+ * The messages being sent, on disk from before the first request for each, so
+ * the app can say after Android ended it which didn't arrive or may not have.
+ * Changes are written in the order they were asked for.
+ */
+class SendsUnderWay(
+    private val store: StartStore,
+    private val scope: CoroutineScope,
+    private val now: () -> Long = System::currentTimeMillis,
+    private val writer: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
+) {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    /** Those kept for [computer], oldest first. Any other's are forgotten, as its drafts are. */
+    fun load(computer: String): List<SentMessage> {
+        val (kept, stale) = store.all().entries.map { it.key to decode(it.value) }
+            .partition { (_, message) -> message != null && message.computer == computer && now() - message.at <= MAX_AGE_MS }
+        if (stale.isNotEmpty()) forget(stale.map { it.first })
+        return kept.mapNotNull { it.second }.sortedBy { it.at }
+    }
+
+    /** Keeps [message], on disk before it returns. */
+    suspend fun keep(message: SentMessage) = withContext(writer) { put(message) }
+
+    /** Keeps [message] as it is now, without waiting. */
+    fun update(message: SentMessage) {
+        scope.launch(writer) { put(message) }
+    }
+
+    fun forget(keys: Collection<String>) {
+        if (keys.isNotEmpty()) scope.launch(writer) { store.remove(keys) }
+    }
+
+    private fun put(message: SentMessage) = store.write(message.key, json.encodeToString(SentMessage.serializer(), message))
+
+    private fun decode(text: String): SentMessage? = try {
+        json.decodeFromString(SentMessage.serializer(), text)
+    } catch (_: SerializationException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+
+    private companion object {
+        const val MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
+    }
+}

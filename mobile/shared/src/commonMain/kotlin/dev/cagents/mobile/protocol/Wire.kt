@@ -63,6 +63,7 @@ sealed interface ServerLine {
         val accounts: Accounts? = null,
         val limit: LimitWait? = null,
         val received: Long? = null,
+        val message: MessageOutcome? = null,
     ) : ServerLine
 
     /** [id] is null for an error that answers no request. */
@@ -116,6 +117,7 @@ fun decodeServerLine(line: String): ServerLine {
             accounts = obj["accounts"]?.let { WireJson.decodeFromJsonElement<Accounts>(it) },
             limit = obj["limit"]?.let { WireJson.decodeFromJsonElement<LimitWait>(it) },
             received = obj.long("received"),
+            message = obj["message"]?.let { WireJson.decodeFromJsonElement<MessageOutcome>(it) },
         )
         "error" -> ServerLine.Error(
             id = obj.long("id"),
@@ -433,6 +435,8 @@ sealed class Call(val op: String) {
         val text: String,
         val mode: SendMode,
         val image: ImageAttachment,
+        /** As in [Send]. */
+        val key: String? = null,
     ) : OnSession("conversation.send_image") {
         override fun params() = buildJsonObject {
             put("session", session)
@@ -440,6 +444,7 @@ sealed class Call(val op: String) {
             put("mode", mode.wire)
             put("name", image.name)
             put("png_base64", image.pngBase64)
+            key?.let { put("key", it) }
         }
     }
 
@@ -453,12 +458,15 @@ sealed class Call(val op: String) {
         val text: String,
         val mode: SendMode,
         val images: List<ImageAttachment>,
+        /** As in [Send]. */
+        val key: String? = null,
     ) : OnSession("conversation.send_images") {
         override fun params() = buildJsonObject {
             put("session", session)
             put("text", text)
             put("mode", mode.wire)
             put("images", imageUploads(images))
+            key?.let { put("key", it) }
         }
     }
 
@@ -514,6 +522,8 @@ sealed class Call(val op: String) {
         val mode: SendMode,
         val images: List<ImageAttachment>,
         val files: List<String>,
+        /** As in [Send]. */
+        val key: String? = null,
     ) : OnSession("conversation.send_files") {
         override fun params() = buildJsonObject {
             put("session", session)
@@ -521,15 +531,30 @@ sealed class Call(val op: String) {
             put("mode", mode.wire)
             put("images", imageUploads(images))
             put("files", buildJsonArray { files.forEach { add(JsonPrimitive(it)) } })
+            key?.let { put("key", it) }
         }
     }
 
-    data class Send(override val session: String, val text: String, val mode: SendMode) :
-        OnSession("conversation.send") {
+    data class Send(
+        override val session: String,
+        val text: String,
+        val mode: SendMode,
+        /** A UUID the computer delivers the message at most once under, for [MessageOutcome], under [Feature.MessageKeys]. */
+        val key: String? = null,
+    ) : OnSession("conversation.send") {
         override fun params() = buildJsonObject {
             put("session", session)
             put("text", text)
             put("mode", mode.wire)
+            key?.let { put("key", it) }
+        }
+    }
+
+    /** Asks what became of the message sent under [key] on a connection to [service], its [Welcome.service]. */
+    data class MessageOutcome(val key: String, val service: String) : Call("message.outcome") {
+        override fun params() = buildJsonObject {
+            put("key", key)
+            put("service", service)
         }
     }
 
