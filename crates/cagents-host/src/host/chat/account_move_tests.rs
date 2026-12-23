@@ -48,13 +48,16 @@ impl Drop for CloseOnDrop {
     }
 }
 
-/// Ends by writing to the history, and to the other account's copy as another
-/// process would, when it is given both.
-struct Idle(Option<(PathBuf, PathBuf)>);
+struct Idle {
+    conversation: String,
+    /// Ends by writing to the history, and to the other account's copy as
+    /// another process would, when it is given both.
+    ending: Option<(PathBuf, PathBuf)>,
+}
 
 impl Drop for Idle {
     fn drop(&mut self) {
-        if let Some((transcript, moved)) = &self.0 {
+        if let Some((transcript, moved)) = &self.ending {
             use std::io::Write;
             writeln!(
                 std::fs::OpenOptions::new()
@@ -103,7 +106,7 @@ impl Adapter for Idle {
         }
         Ok(Step {
             events: vec![Event::Session {
-                id: CONVERSATION.into(),
+                id: self.conversation.clone(),
                 title: Some("Changed".into()),
             }],
             ..Step::default()
@@ -114,13 +117,81 @@ impl Adapter for Idle {
             events: vec![
                 Event::Ready(true),
                 Event::Session {
-                    id: CONVERSATION.into(),
+                    id: self.conversation.clone(),
                     title: None,
                 },
             ],
             ..Step::default()
         })
     }
+}
+
+/// Hosts `session` for client 1 and waits until its conversation is confirmed.
+fn open(host: &SharedHost, session: &Session, ending: Option<(PathBuf, PathBuf)>) -> Handle {
+    let conversation = session.launch.session_id.clone().unwrap();
+    let mut recipe = session.launch.recipe.clone();
+    recipe.program = "/bin/cat".into();
+    let spec = ProcessSpec::from(&recipe);
+    let mut initial = Step {
+        writes: vec![json!({"ready": true})],
+        events: vec![
+            Event::Ready(true),
+            Event::Session {
+                id: conversation.clone(),
+                title: None,
+            },
+        ],
+        ..Step::default()
+    };
+    let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
+    let handle = Handle::start_owned(
+        spec,
+        Box::new(Idle {
+            conversation,
+            ending,
+        }),
+        initial,
+        store,
+        session.clone(),
+        Default::default(),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    let stream = crate::host::chat::presentation::ChatStream::shared(
+        handle.clone(),
+        uuid::Uuid::new_v4(),
+        session,
+        BTreeMap::from([(1, false)]),
+        BTreeMap::new(),
+    );
+    host.lock().unwrap().chats.insert(
+        session.id,
+        Record {
+            console_recipe: None,
+            paired_terminal: None,
+            source_process: None,
+            completion_observed: false,
+            stream,
+        },
+    );
+    crate::test_timing::eventually("the confirmed conversation", || {
+        handle.confirmed_session_id().is_some()
+    });
+    handle
+}
+
+/// Sends `request` as client 1 does from its own connection. A move runs its
+/// steps on the thread that asked for it, so this returns before it goes on.
+fn meanwhile(host: &SharedHost, request: ClientRequest) -> Result<ServerResponse, ProtocolError> {
+    let (sender, answer) = std::sync::mpsc::channel();
+    let host = Arc::clone(host);
+    std::thread::spawn(move || {
+        let _ = sender.send(process_request(&host, 1, request).map(|(response, _, _)| response));
+    });
+    answer
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the request waited for the move")
 }
 
 impl AccountMove {
@@ -198,54 +269,12 @@ done
                 draft_model: None,
             },
         };
-        let mut process_recipe = source.launch.recipe.clone();
-        process_recipe.program = "/bin/cat".into();
-        let spec = ProcessSpec::from(&process_recipe);
-        let mut initial = Step {
-            writes: vec![json!({"ready": true})],
-            events: vec![
-                Event::Ready(true),
-                Event::Session {
-                    id: CONVERSATION.into(),
-                    title: None,
-                },
-            ],
-            ..Step::default()
-        };
-        let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
-        let handle = Handle::start_owned(
-            spec,
-            Box::new(Idle(conflict.then(|| (transcript.clone(), moved.clone())))),
-            initial,
-            store,
-            source.clone(),
-            Default::default(),
-            None,
-            |_| {},
-        )
-        .unwrap();
-        {
-            let mut state = host.lock().unwrap();
-            state.register_client(1);
-            let instance = uuid::Uuid::new_v4();
-            let stream = crate::host::chat::presentation::ChatStream::shared(
-                handle.clone(),
-                instance,
-                &source,
-                BTreeMap::from([(1, false)]),
-                BTreeMap::new(),
-            );
-            state.chats.insert(
-                source.id,
-                Record {
-                    console_recipe: None,
-                    paired_terminal: None,
-                    source_process: None,
-                    completion_observed: false,
-                    stream,
-                },
-            );
-        }
+        host.lock().unwrap().register_client(1);
+        let handle = open(
+            &host,
+            &source,
+            conflict.then(|| (transcript.clone(), moved.clone())),
+        );
         let mut replacement = source.clone();
         replacement.id = TerminalId::new();
         replacement.proof = None;
@@ -253,9 +282,6 @@ done
             "CLAUDE_CONFIG_DIR".into(),
             alternate_home.to_str().unwrap().into(),
         );
-        crate::test_timing::eventually("the original's confirmed conversation", || {
-            handle.confirmed_session_id().is_some()
-        });
         let generation = handle.snapshot(None).unwrap().generation;
         Self {
             host,
@@ -366,6 +392,65 @@ fn the_slow_parts_of_a_move_hold_nobody_up() {
         if step != Reached::Closed {
             assert!(control_gate(&host).try_exclusive().is_some(), "{step:?}");
         }
+    });
+    assert_eq!(steps, STEPS);
+    chat.assert_moved(response);
+}
+
+/// Only the conversation that moves waits, also between its two processes.
+#[test]
+fn other_panes_take_input_at_every_step_of_a_move() {
+    let chat = AccountMove::new(false);
+    let host = Arc::clone(&chat.host);
+    let shell = TerminalId::new();
+    let worker = crate::terminal::RenderStreamFixture::new(|_| {});
+    host.lock()
+        .unwrap()
+        .finish_spawn(
+            1,
+            crate::terminal_ipc::TerminalDescriptor::relaunchable(
+                shell,
+                chat.source.launch.recipe.clone(),
+                None,
+            )
+            .session,
+            worker.handle.clone(),
+            false,
+        )
+        .unwrap();
+    // One for each step, so that each prompt starts a turn.
+    let others = STEPS.map(|step| {
+        let mut other = chat.source.clone();
+        other.id = TerminalId::new();
+        other.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        let handle = CloseOnDrop(open(&host, &other, None));
+        (step, other.id, handle)
+    });
+    let (response, steps) = chat.run(move |step| {
+        let queued = worker.queued_commands();
+        meanwhile(
+            &host,
+            ClientRequest::Input {
+                terminal_id: shell,
+                bytes: b"ls\n".to_vec(),
+            },
+        )
+        .unwrap_or_else(|error| panic!("{step:?}: {error:?}"));
+        assert_eq!(worker.queued_commands(), queued + 1, "{step:?}");
+        let (_, chat_id, other) = others.iter().find(|(at, ..)| *at == step).unwrap();
+        meanwhile(
+            &host,
+            ClientRequest::ChatCommand {
+                chat_id: *chat_id,
+                command: Command::Prompt {
+                    text: "Carry on".into(),
+                    attachments: Vec::new(),
+                    mode: chat::PromptMode::Send,
+                },
+            },
+        )
+        .unwrap_or_else(|error| panic!("{step:?}: {error:?}"));
+        crate::test_timing::eventually("the other turn starting", || !other.0.is_idle());
     });
     assert_eq!(steps, STEPS);
     chat.assert_moved(response);
