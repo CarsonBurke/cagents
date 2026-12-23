@@ -54,6 +54,28 @@ impl ResumePoint {
         })
     }
 
+    /// The turn that `item`, a message of the reader's in `snapshot`, began
+    /// or was sent into.
+    pub fn of_message(provider: Provider, snapshot: &Snapshot, item: &Item) -> Option<Self> {
+        Some(Self {
+            provider,
+            session: snapshot.session_id.clone()?,
+            turn: Self::message_id(provider, item)?.to_owned(),
+        })
+    }
+
+    /// What names the message that `item` is part of, in every process of its
+    /// conversation. Codex names the turn it is in.
+    pub fn message_id(provider: Provider, item: &Item) -> Option<&str> {
+        item.reader_message()
+            .then(|| Self::item_turn(provider, item))?
+    }
+
+    /// The turn it stands for, as [`Self::message_id`] names it.
+    pub fn turn(&self) -> &str {
+        &self.turn
+    }
+
     pub fn matches_launch(&self, launch: &crate::chat::Launch) -> bool {
         self.provider == launch.provider
             && launch.session_id.as_deref() == Some(self.session.as_str())

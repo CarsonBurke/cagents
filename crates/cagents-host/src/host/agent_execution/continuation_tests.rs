@@ -3856,6 +3856,20 @@ impl Limited {
         assert!(said.contains(why), "{said}");
     }
 
+    /// What the person is told of the prompts at `sent`, which the
+    /// conversation doesn't have.
+    fn missing(&self, sent: &[usize]) -> Unsaved {
+        let prompts = self.prompts();
+        let id = |sent: &usize| {
+            let frame: serde_json::Value = serde_json::from_str(&prompts[*sent]).unwrap();
+            frame["uuid"].as_str().unwrap().to_owned()
+        };
+        Unsaved {
+            known: LastMessage::Missing,
+            messages: sent.iter().map(id).collect(),
+        }
+    }
+
     /// The login of its account runs out during a turn. `marker` says whether
     /// someone chose that account.
     fn signed_out(marker: &str, prompt: &str) -> Self {
@@ -3981,7 +3995,7 @@ fn an_interrupt_during_the_persons_move_asks_nothing_of_the_conversation() {
         std::fs::write(chat.root.join("initialize-release"), "").unwrap();
         moved.join().unwrap()
     });
-    assert_eq!(end, Ok(ChatContinueOnReply::Withdrawn));
+    assert_eq!(end, Ok(ChatContinueOnReply::Withdrawn { moved: true }));
     chat.assert_moved();
     assert_eq!(chat.prompts().len(), 1);
 }
@@ -4010,7 +4024,7 @@ fn the_persons_move_that_fails_leaves_the_conversation_where_it_was() {
     });
     chat.run_out();
     chat.settled();
-    chat.assert_refused(&chat.accounts.other, "stays where it was");
+    chat.assert_refused(&chat.accounts.other, "didn't move to that account");
     let home = chat.accounts.default.resolved_home().unwrap();
     let running = chat.running();
     assert_eq!(running.len(), 1, "{running:?}");
@@ -4077,7 +4091,7 @@ fn a_message_that_was_never_saved_is_left_for_the_person_to_send() {
     let chat = Limited::signed_out("0", "SIGNED_OUT");
     assert_eq!(
         chat.continue_on(chat.chat.id, &chat.accounts.other),
-        Ok(ChatContinueOnReply::Moved(LastMessage::Missing))
+        Ok(ChatContinueOnReply::Moved(chat.missing(&[0])))
     );
     let successor = chat.assert_moved();
     let handle = chat.handle(successor);
@@ -4159,12 +4173,15 @@ fn a_stop_after_the_persons_choice_holds_while_it_waits_for_its_turn() {
     chat.run_out();
     chat.settled();
     let interrupted = chat.chosen_behind_another(|| interrupted(&chat.host, chat.chat.id));
-    assert_eq!(interrupted, Ok(ChatContinueOnReply::Withdrawn));
+    assert_eq!(
+        interrupted,
+        Ok(ChatContinueOnReply::Withdrawn { moved: false })
+    );
     chat.assert_stays(1);
     let stopped = chat.chosen_behind_another(|| {
         chat.plan(Some(LimitWaitChange::Stop));
     });
-    assert_eq!(stopped, Ok(ChatContinueOnReply::Withdrawn));
+    assert_eq!(stopped, Ok(ChatContinueOnReply::Withdrawn { moved: false }));
     chat.assert_stays(1);
 
     assert_eq!(
@@ -4192,7 +4209,7 @@ fn an_interrupt_during_the_move_still_gives_an_unsaved_message_back() {
         std::fs::write(chat.root.join("initialize-release"), "").unwrap();
         moved.join().unwrap()
     });
-    assert_eq!(end, Ok(ChatContinueOnReply::Moved(LastMessage::Missing)));
+    assert_eq!(end, Ok(ChatContinueOnReply::Moved(chat.missing(&[0]))));
     chat.assert_moved();
     assert_eq!(chat.prompts().len(), 1);
 }
@@ -4209,7 +4226,7 @@ fn a_move_that_fails_gives_an_unsaved_message_back() {
     assert_eq!(
         chat.continue_on(chat.chat.id, &chat.accounts.other),
         Ok(ChatContinueOnReply::Stayed {
-            message: LastMessage::Missing,
+            unsaved: chat.missing(&[0]),
             why: Some(COULD_NOT_MOVE.into()),
         })
     );
@@ -4233,7 +4250,7 @@ fn the_person_is_told_what_the_account_they_chose_lacks() {
     let other = &chat.accounts.other;
     chat.assert_refused(other, "signed in again");
     chat.accounts.keep(other, UsageStatus::Unavailable, 0.0);
-    chat.assert_refused(other, "couldn't read that account's usage");
+    chat.assert_refused(other, "can't tell whether that account");
     chat.accounts.keep(other, UsageStatus::Limited, 1.0);
     chat.assert_refused(other, "no usage left now");
     chat.assert_stays(1);
@@ -4282,4 +4299,66 @@ fn a_paused_conversation_whose_account_was_signed_in_elsewhere_stays() {
         .reported(default, UsageStatus::Ok, 0.1, 0.0, now() + 1);
     chat.assert_refused(&chat.accounts.other, "works again");
     assert_eq!(chat.prompts().len(), 1);
+}
+
+/// Nothing waits for usage any more by then, so only their choice can be
+/// taken back.
+#[test]
+fn a_choice_called_off_while_it_moves_asks_nothing() {
+    if isolated("host::agent_execution::continuation::tests::a_choice_called_off_while_it_moves_asks_nothing").is_some() {
+        return;
+    }
+    let chat = Limited::signed_out("0", "SIGNED_OUT");
+    chat.keep_history(&[]);
+    let home = chat.accounts.other.resolved_home().unwrap();
+    std::fs::write(home.join("hold-initialize"), "").unwrap();
+    let original = chat.handle(chat.chat.id);
+    let end = std::thread::scope(|scope| {
+        let moved = scope.spawn(|| chat.continue_on(chat.chat.id, &chat.accounts.other));
+        eventually("the original ending", || original.is_completed());
+        assert_eq!(chat.plan(Some(LimitWaitChange::Stop)), None);
+        std::fs::write(chat.root.join("initialize-release"), "").unwrap();
+        moved.join().unwrap()
+    });
+    assert_eq!(end, Ok(ChatContinueOnReply::Withdrawn { moved: true }));
+    chat.assert_moved();
+    assert_eq!(chat.prompts().len(), 1);
+}
+
+/// Each was refused, and the next process has neither.
+#[test]
+fn every_message_refused_since_the_last_answer_comes_back() {
+    if isolated("host::agent_execution::continuation::tests::every_message_refused_since_the_last_answer_comes_back").is_some() {
+        return;
+    }
+    let chat = Limited::signed_out("0", "SIGNED_OUT");
+    let handle = chat.handle(chat.chat.id);
+    let turn = handle.turn_generation();
+    chat.prompt(chat.chat.id, "SIGNED_OUT again");
+    eventually("the second refusal", || {
+        handle.turn_generation() > turn
+            && !handle.turn_accepted()
+            && handle.finished_at().is_some()
+            && super::signed_out(Provider::Claude, &handle)
+    });
+    assert_eq!(
+        chat.continue_on(chat.chat.id, &chat.accounts.other),
+        Ok(ChatContinueOnReply::Moved(chat.missing(&[0, 1])))
+    );
+}
+
+/// The account had room, and the move failed only once the agent was theirs.
+#[test]
+fn a_move_that_fails_says_that_the_agent_is_the_persons_now() {
+    if isolated("host::agent_execution::continuation::tests::a_move_that_fails_says_that_the_agent_is_the_persons_now").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("refuse-start"), "").unwrap();
+    });
+    agent.stopped_and_undecided();
+    let other = &agent.chat.accounts.other;
+    agent.chat.assert_refused(other, TAKEN_OVER);
+    assert!(agent.registry(|registry| registry.agent_is_interactive(agent.agent).unwrap()));
 }

@@ -403,6 +403,7 @@ pub(super) fn view(
         }
         if let Some(elsewhere) = &elsewhere {
             controls.push(elsewhere.button(target));
+            controls.extend(elsewhere.cancel(target));
             accounts = elsewhere.list(target);
         }
         if let Some(detail) = recovery.login_change {

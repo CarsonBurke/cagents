@@ -6,7 +6,7 @@ use cagents::{
     model::{RecoveredChatPromptScope, RecoveredChatPrompts},
 };
 
-pub use cagents::model::RecoveredChatPrompt as Prompt;
+pub use cagents::{chat::unanswered::message_key, model::RecoveredChatPrompt as Prompt};
 
 /// Sent prompts, recoverable submissions, and the draft set aside during recall.
 pub struct History<Editor> {
@@ -479,28 +479,6 @@ pub fn last_sent(provider: Provider, items: &[Arc<chat::Item>]) -> Option<Prompt
             .join(" "),
     };
     (!text.is_empty() || !attachments.is_empty()).then_some(Prompt { text, attachments })
-}
-
-/// IDs below are constructed by cagents' provider decoders, not image labels
-/// or model prose. Strip only the final canonical block suffix, retaining any
-/// delimiters inside the provider's opaque message identity. This groups
-/// adjacent image-only user messages without borrowing another turn's text.
-pub fn message_key(provider: Provider, item_id: &str) -> Option<&str> {
-    let (message, index) = match provider {
-        Provider::Codex => item_id.rsplit_once("/input/")?,
-        Provider::Claude | Provider::Omp => item_id.rsplit_once(':')?,
-        // No native chat decodes their messages yet.
-        Provider::Antigravity | Provider::Muse => return None,
-    };
-    if message.is_empty()
-        || index.is_empty()
-        || !index.bytes().all(|b| b.is_ascii_digit())
-        || (index.len() > 1 && index.starts_with('0'))
-        || index.parse::<usize>().is_err()
-    {
-        return None;
-    }
-    Some(message)
 }
 
 #[cfg(test)]

@@ -53,7 +53,7 @@ use crate::{
     moment::{Calendar, timestamp_ms},
     terminal_ipc::{
         ProtocolError, ProtocolErrorCode, ServerResponse,
-        named::{ChatContinueOnReply, LastMessage},
+        named::{ChatContinueOnReply, LastMessage, Unsaved},
     },
     update::in_flight::ResumePoint,
 };
@@ -106,8 +106,10 @@ const TRIES: u8 = 3;
 /// What the person is told where they chose an account for a conversation.
 const NOT_OPEN: &str = "This chat isn't open any more. Open it again, then try again.";
 const WORKS_AGAIN: &str = "The account this chat is on works again. Send a message to go on.";
-const COULD_NOT_MOVE: &str =
-    "The chat couldn't move to that account now, so it stays where it was. Try again in a moment.";
+const COULD_NOT_MOVE: &str = "The chat didn't move to that account. Try again in a moment.";
+/// Added where they took an agent over for a move that then failed.
+const TAKEN_OVER: &str =
+    "What started this agent no longer follows it, so what it does next is up to you.";
 
 /// Why a conversation takes no message in a mode it wasn't in before.
 const MODE_NOT_RESTORED: &str = "This conversation's permission mode could not be set after it changed accounts. Choose a permission mode, then send again.";
@@ -201,6 +203,12 @@ impl State {
             }
         }
         asked
+    }
+
+    /// Whether the person did something else since they asked `chat` to go on
+    /// elsewhere.
+    fn withdrawn(&self, chat: TerminalId) -> bool {
+        self.pressed.get(&chat) != Some(&false)
     }
 
     fn wrote_since(&self, chat: TerminalId, stop: &Stop) -> bool {
@@ -952,7 +960,7 @@ impl Continuations {
         loop {
             {
                 let mut state = self.state();
-                if state.pressed.get(&press.chat) != Some(&false) {
+                if state.withdrawn(press.chat) {
                     return Ok(false);
                 }
                 match &state.moving {
@@ -1016,7 +1024,7 @@ struct Press<'a> {
 impl Press<'_> {
     /// Whether they did something else about the conversation since.
     fn withdrawn(&self) -> bool {
-        self.continuations.state().pressed.get(&self.chat) != Some(&false)
+        self.continuations.state().withdrawn(self.chat)
     }
 }
 
@@ -1134,7 +1142,10 @@ struct Pick {
     said_by: uuid::Uuid,
     /// Set where the conversation may not have the message that was refused,
     /// so there may be nothing in it to go on with.
-    unsent: Option<LastMessage>,
+    unsent: Option<Unsaved>,
+    /// The process they asked it of, which names what [`State::pressed`] has
+    /// of it.
+    pressed: TerminalId,
 }
 
 impl Pick {
@@ -1206,10 +1217,18 @@ impl<'a> Attempt<'a> {
     fn ended(&self) -> bool {
         // Whoever ends an agent's work ends the run that waits.
         self.during(|moving| moving.stopped)
+            || self.withdrawn()
             || self
                 .turn
                 .is_some_and(|turn| self.continuations.has_ended(self.chat, &turn))
             || self.wait.run.is_some_and(|run| !may_go_on(self.host, run))
+    }
+
+    /// Whether the person did something else since they asked for this
+    /// themselves, also where that names a process it had before.
+    fn withdrawn(&self) -> bool {
+        let pick = self.begin.pick.as_ref();
+        pick.is_some_and(|pick| self.continuations.state().withdrawn(pick.pressed))
     }
 
     /// What the person did about the conversation while it moves.
@@ -1812,6 +1831,7 @@ impl<'a> Attempt<'a> {
             self.turn
                 .is_some_and(|turn| self.continuations.has_ended(chat, &turn))
                 || self.wrote()
+                || self.withdrawn()
         };
         let owing = match self.owe(&conversation, kept) {
             Ok(owing) => owing,
@@ -2177,7 +2197,7 @@ fn no_room(
         }
         Lack::SignIn => "That account has to be signed in again, so the chat stays where it is.",
         Lack::Reading => {
-            "cagents couldn't read that account's usage, so the chat stays where it is. Try again in a moment."
+            "cagents can't tell whether that account has usage left, so the chat stays where it is. Try again in a moment."
         }
     };
     Ok(Some(why.into()))
@@ -2204,25 +2224,36 @@ pub(in crate::host) fn continue_on(
         return Err(why);
     }
     if press.withdrawn() {
-        return Ok(ChatContinueOnReply::Withdrawn);
+        return Ok(ChatContinueOnReply::Withdrawn { moved: false });
     }
+    let owned = with_registry(host, |registry| match registry.agent_for_session(chat)? {
+        Some(agent) if !agent.closed => Ok(!registry.agent_is_interactive(agent.id)?),
+        _ => Ok(false),
+    })
+    .unwrap_or(false);
     mailbox::with_control(host, || {
         super::take_over(host, client, chat).map_err(|error| error.message)
     })
     .unwrap_or_else(|| Err("cagents is closing or updating. Try again in a moment.".into()))?;
     let mut replaced = false;
-    let end = carry_picked(host, &courier, chat, &pick, &press, &mut replaced);
-    let Some(message) = pick.unsent.filter(|_| replaced) else {
+    let end = carry_picked(host, &courier, chat, &pick, &press, &mut replaced).map_err(|why| {
+        if owned {
+            format!("{why} {TAKEN_OVER}")
+        } else {
+            why
+        }
+    });
+    let Some(unsaved) = pick.unsent.filter(|_| replaced) else {
         return end;
     };
     // The process that showed the refused message is gone, and the one that
     // took its place may not have it.
     match end {
-        Ok(ChatContinueOnReply::Withdrawn) => {
-            Ok(ChatContinueOnReply::Stayed { message, why: None })
+        Ok(ChatContinueOnReply::Withdrawn { moved: false }) => {
+            Ok(ChatContinueOnReply::Stayed { unsaved, why: None })
         }
         Err(why) => Ok(ChatContinueOnReply::Stayed {
-            message,
+            unsaved,
             why: Some(why),
         }),
         end => end,
@@ -2244,18 +2275,21 @@ fn carry_picked(
         tries += 1;
         let Some((outcome, yielded)) = attempt_picked(host, courier, chat, pick, press, replaced)?
         else {
-            return Ok(ChatContinueOnReply::Withdrawn);
+            return Ok(ChatContinueOnReply::Withdrawn { moved: false });
         };
         if outcome.moved
-            && let Some(message) = pick.unsent
+            && let Some(unsaved) = &pick.unsent
         {
             // Whatever else the person did meanwhile, they need it back.
-            return Ok(ChatContinueOnReply::Moved(message));
+            return Ok(ChatContinueOnReply::Moved(unsaved.clone()));
         }
+        let withdrawn = ChatContinueOnReply::Withdrawn {
+            moved: outcome.moved,
+        };
         return match outcome.after {
             // Whether it was asked may not be known, and it is asked once.
             After::Asked | After::Unsure => Ok(ChatContinueOnReply::Continued),
-            _ if yielded || press.withdrawn() => Ok(ChatContinueOnReply::Withdrawn),
+            _ if yielded || press.withdrawn() => Ok(withdrawn),
             _ if outcome.moved => Err(
                 "The chat is on that account now, but it couldn't be asked to go on. Send it a message to continue.".into(),
             ),
@@ -2267,13 +2301,13 @@ fn carry_picked(
                 continue;
             }
             After::Waits => Err(no_room(host, chat, &pick.account)?.unwrap_or_else(|| {
-                "That account had no usage left a moment ago, so the chat stays where it is. Try again.".into()
+                "That account couldn't take the chat a moment ago, so it stays where it is. Try again.".into()
             })),
             After::Closed => {
                 Err("This chat is paused and couldn't be opened again. Resume it, then try again.".into())
             }
             // Someone went on with it, or it was put away.
-            After::Over => Ok(ChatContinueOnReply::Withdrawn),
+            After::Over => Ok(withdrawn),
             After::Look | After::Refused | After::Stays => Err(COULD_NOT_MOVE.into()),
         };
     }
@@ -2333,33 +2367,59 @@ fn picked(
         return Err(WORKS_AGAIN.into());
     }
     stays_for(host, chat, &handle, left)?;
-    let unsent = if refused_before_it_began(failure.as_deref()) {
-        Some(LastMessage::Missing)
-    } else if left == LeftAccount::SignedOut {
-        last_message(&session, &handle)
-    } else {
-        None
-    };
+    let refused = refused_before_it_began(failure.as_deref());
+    let unsent = (refused || left == LeftAccount::SignedOut)
+        .then(|| unsaved(&session, &handle, refused))
+        .flatten();
     Ok(Pick {
         account: account.clone(),
         left,
+        pressed: chat,
         said_by: turn.instance,
         unsent,
     })
 }
 
-/// What is known of the last message in `handle`, where the conversation its
-/// provider saved, which another process of it opens, may not have it.
-fn last_message(session: &chat::Session, handle: &runtime::Handle) -> Option<LastMessage> {
-    let saved = handle
+/// The messages in `handle` since the last one answered that the conversation
+/// its provider saved, which another process of it opens, may not have.
+/// `refused` says that it doesn't have the one sent last, which `handle` may
+/// not show either.
+fn unsaved(session: &chat::Session, handle: &runtime::Handle, refused: bool) -> Option<Unsaved> {
+    let provider = session.launch.provider;
+    let snapshot = handle
         .snapshot(None)
-        .and_then(|snapshot| ResumePoint::capture(session.launch.provider, &snapshot))
-        .and_then(|last| last.is_saved(&session.launch));
-    match saved {
-        Some(true) => None,
-        Some(false) => Some(LastMessage::Missing),
-        None => Some(LastMessage::Unknown),
+        .filter(|snapshot| !snapshot.has_later && !snapshot.history_loading);
+    let mut points: Vec<_> = snapshot
+        .iter()
+        .flat_map(|snapshot| {
+            chat::unanswered::unanswered(provider, &snapshot.items)
+                .into_iter()
+                .flat_map(|asked| asked.items)
+                .filter_map(move |item| ResumePoint::of_message(provider, snapshot, item))
+        })
+        .collect();
+    points.dedup();
+    if points.is_empty() {
+        // The last thing said there was not a message of the person's.
+        points.extend(snapshot.and_then(|last| ResumePoint::capture(provider, &last)));
     }
+    let mut known = match (points.is_empty(), refused) {
+        (_, true) => Some(LastMessage::Missing),
+        (true, false) => Some(LastMessage::Unknown),
+        (false, false) => None,
+    };
+    let mut messages = Vec::new();
+    for point in points {
+        match point.is_saved(&session.launch) {
+            Some(true) => continue,
+            Some(false) => {
+                known.get_or_insert(LastMessage::Missing);
+            }
+            None => known = Some(LastMessage::Unknown),
+        }
+        messages.push(point.turn().to_owned());
+    }
+    known.map(|known| Unsaved { known, messages })
 }
 
 /// Refuses the person's move of `chat` where it would end or lose work, and

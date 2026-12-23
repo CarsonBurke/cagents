@@ -7,17 +7,137 @@
 use super::*;
 use crate::{
     control::ControlError,
-    terminal_ipc::named::{ChatContinueOn, ChatContinueOnReply, LastMessage},
+    terminal_ipc::named::{
+        ChatContinueOn, ChatContinueOnReply, LastMessage, LimitWaitChange, Unsaved,
+    },
 };
 use cagents_ui_composer::history::Prompt;
+use kept::{Said, still_there};
+
+mod kept;
 
 /// The person's choice of another account for a stopped chat, until the daemon
 /// answers.
 pub(super) struct Continuing {
     pub(super) account: AccountId,
-    /// The message its account refused, for a chat that turns out not to have
-    /// it.
-    pub(super) message: Option<Prompt>,
+    /// What its account refused, for a chat that turns out not to have it.
+    pub(super) refused: Refused,
+    /// Whether they took it back, which the daemon has yet to answer.
+    pub(super) cancelling: bool,
+}
+
+/// The messages a chat's account refused since the last one it answered, as
+/// the chat showed them when the person chose another.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Refused {
+    /// The oldest first.
+    messages: Vec<RefusedMessage>,
+    /// Every message of the reader's the chat showed.
+    shown: Vec<Said>,
+}
+
+#[derive(Debug, Clone)]
+struct RefusedMessage {
+    /// As [`ResumePoint::message_id`] names it.
+    id: Option<String>,
+    /// None where the chat no longer has all of it, so it can't be sent as it
+    /// was.
+    prompt: Option<Prompt>,
+    /// Whether the agent had begun on it.
+    begun: bool,
+    /// Which of [`Refused::shown`] it is.
+    at: usize,
+}
+
+/// The messages of the reader's in `items`, each as the parts it has.
+fn messages(provider: Provider, items: &[Arc<chat::Item>]) -> Vec<Vec<&Arc<chat::Item>>> {
+    let key = |item: &chat::Item| {
+        cagents_ui_composer::history::message_key(provider, &item.id).map(str::to_owned)
+    };
+    let mut messages: Vec<Vec<&Arc<chat::Item>>> = Vec::new();
+    let mut last = None;
+    for item in items.iter().filter(|item| item.reader_message()) {
+        let own = key(item);
+        match messages.last_mut() {
+            Some(message) if own.is_some() && own == last => message.push(item),
+            _ => messages.push(vec![item]),
+        }
+        last = own;
+    }
+    messages
+}
+
+fn said(messages: &[Vec<&Arc<chat::Item>>]) -> Vec<Said> {
+    messages
+        .iter()
+        .map(|parts| Said::of(parts.iter().map(|item| &***item)))
+        .collect()
+}
+
+impl Refused {
+    fn of(provider: Provider, snapshot: &Snapshot) -> Self {
+        let all = messages(provider, &snapshot.items);
+        let mut refused = Vec::new();
+        for asked in chat::unanswered::unanswered(provider, &snapshot.items) {
+            for (at, parts) in all.iter().enumerate() {
+                if !asked.items.iter().any(|item| Arc::ptr_eq(item, parts[0])) {
+                    continue;
+                }
+                let parts: Vec<_> = parts.iter().copied().cloned().collect();
+                refused.push(RefusedMessage {
+                    id: ResumePoint::message_id(provider, &parts[0]).map(str::to_owned),
+                    prompt: cagents_ui_composer::history::last_sent(provider, &parts),
+                    begun: asked.worked,
+                    at,
+                });
+            }
+        }
+        Self {
+            messages: refused,
+            shown: said(&all),
+        }
+    }
+
+    /// Those the daemon says the chat may not have.
+    fn only(mut self, unsaved: &Unsaved) -> Self {
+        self.messages.retain(|message| match &message.id {
+            Some(id) => unsaved.messages.contains(id),
+            None => unsaved.known == LastMessage::Unknown,
+        });
+        self
+    }
+
+    /// How many of them the composer can have back.
+    fn returning(&self) -> usize {
+        let whole = |message: &&RefusedMessage| message.prompt.is_some();
+        self.messages.iter().filter(whole).count()
+    }
+
+    /// That `chat` may not have these, which are back in the composer.
+    fn lost_words(&self, chat: &str, known: LastMessage) -> String {
+        let returning = self.returning();
+        let one = returning == 1;
+        let what = if one {
+            "your last message, which is back here"
+        } else {
+            "your last messages, which are back here"
+        };
+        let it = if one { "it" } else { "them" };
+        let words = if self.messages.iter().any(|message| message.begun) {
+            format!(
+                "{chat} may not have {what}. The agent had begun on {it}, so check what it did before you send {it} again."
+            )
+        } else if known == LastMessage::Unknown {
+            format!("{chat} may not have {what}. Check before you send {it} again.")
+        } else {
+            format!("{chat} doesn't have {what} to send.")
+        };
+        match self.messages.len() - returning {
+            0 => words,
+            1 => format!("{words} Another has to be written again."),
+            more => format!("{words} {more} others have to be written again."),
+        }
+    }
 }
 
 /// Why the daemon didn't say how the person's choice went.
@@ -29,30 +149,30 @@ pub struct NoAnswer {
     pub(super) may_have_moved: bool,
 }
 
-/// A message its account refused, which the chat may not have where it is
-/// now. It is kept until it is in the composer again, or known not to be
-/// needed there.
+/// What its account refused, which the chat may not have where it is now. It
+/// is kept until it is in the composer again, or known not to be needed there.
 pub(super) struct Kept {
-    message: Prompt,
-    /// What the chat says once the message is back.
+    refused: Refused,
+    /// What the chat says once they are back.
     note: String,
     /// Whether it goes back at once. Otherwise only the chat's transcript
     /// tells whether it is needed.
     lost: bool,
 }
 
-/// What becomes of a [`Kept`] message now.
+/// What becomes of what is [`Kept`] now.
 #[derive(Debug, PartialEq, Eq)]
 enum Fate {
     Returns,
-    /// The transcript still ends with it, or can't be read yet.
+    /// The transcript still ends with them, or can't be read yet.
     Waits,
-    /// The chat has it, and went on from there.
+    /// The chat has them, and went on from there.
     Settled,
 }
 
 impl Kept {
-    fn fate(&self, runtime: &Runtime) -> Fate {
+    /// Leaves only what the chat turns out not to have, where that returns.
+    fn fate(&mut self, runtime: &Runtime) -> Fate {
         if self.lost {
             return Fate::Returns;
         }
@@ -64,19 +184,26 @@ impl Kept {
             && !snapshot.history_loading
             && !snapshot.has_later
             && (snapshot.ready || runtime.is_saved_history_snapshot(snapshot));
-        // A move that is still under way can yet take it away.
-        if !shows_all || runtime.last_message().as_ref() == Some(&self.message) {
+        if !shows_all {
             return Fate::Waits;
         }
-        let words = self.message.text.trim();
-        match user_messages(snapshot)
-            .rev()
-            .position(|(_, said)| said.trim() == words)
-        {
-            Some(0) => Fate::Waits,
-            Some(_) => Fate::Settled,
-            None => Fate::Returns,
+        let after = said(&messages(runtime.session.launch.provider, &snapshot.items));
+        let Refused { messages, shown } = &mut self.refused;
+        let shown = &*shown;
+        let last = messages.last().map(|message| &shown[message.at]);
+        // A move that is still under way can yet take them away.
+        let ends_with_them = last.is_some() && after.last() == last;
+        let complete = !snapshot.has_earlier;
+        let there = |message: &RefusedMessage| still_there(shown, message.at, &after, complete);
+        if messages.iter().all(there) {
+            return if ends_with_them {
+                Fate::Waits
+            } else {
+                Fate::Settled
+            };
         }
+        messages.retain(|message| !there(message));
+        Fate::Returns
     }
 }
 
@@ -88,6 +215,8 @@ pub(super) struct ContinueOn {
     accounts: Vec<(AccountId, String, String)>,
     /// The one being moved to, by name.
     going: Option<String>,
+    /// Whether they took that back.
+    cancelling: bool,
     /// Whether the list of several is open.
     open: bool,
 }
@@ -116,6 +245,21 @@ impl ContinueOn {
             .compact()
             .on_press_maybe(press.map(action))
             .into()
+    }
+
+    /// What takes the choice back while the chat is on its way.
+    pub(super) fn cancel(&self, target: Target) -> Option<Element<'static, Message>> {
+        self.is_going().then(|| {
+            crate::ui_controls::button::quiet("Cancel")
+                .instead("Cancelling…", self.cancelling)
+                .compact()
+                .description("Don't continue on the other account")
+                .on_press_maybe(
+                    (!self.cancelling)
+                        .then(|| action(Action::ChangeLimitWait(target, LimitWaitChange::Stop))),
+                )
+                .into()
+        })
     }
 
     /// The accounts to choose from, once the person opened them.
@@ -183,13 +327,19 @@ impl Cagents {
             return None;
         }
         // The chat may be on the account by now, which leaves it no choice.
-        if let Some(Continuing { account, .. }) = self.chat_ui.continuing_on.get(&card) {
+        if let Some(Continuing {
+            account,
+            cancelling,
+            ..
+        }) = self.chat_ui.continuing_on.get(&card)
+        {
             return Some(ContinueOn {
                 accounts: Vec::new(),
                 going: Some(
                     self.account_label(account)
                         .unwrap_or_else(|| "the other account".into()),
                 ),
+                cancelling: *cancelling,
                 open: false,
             });
         }
@@ -219,6 +369,7 @@ impl Cagents {
         (!accounts.is_empty()).then(|| ContinueOn {
             accounts,
             going: None,
+            cancelling: false,
             open: self.chat_ui.choosing_continue.contains(&card),
         })
     }
@@ -240,12 +391,17 @@ impl Cagents {
             chat: runtime.session.id,
             account: account.clone(),
         };
-        let message = runtime.refused_message();
+        let refused = Refused::of(runtime.session.launch.provider, &runtime.snapshot);
         self.chat_ui.choosing_continue.remove(&card);
         self.chat_ui.kept_messages.remove(&card);
-        self.chat_ui
-            .continuing_on
-            .insert(card, Continuing { account, message });
+        self.chat_ui.continuing_on.insert(
+            card,
+            Continuing {
+                account,
+                refused,
+                cancelling: false,
+            },
+        );
         let context = transport::Context::capture();
         cosmic::task::future(async move {
             let activity = Activity::MoveChat;
@@ -299,69 +455,69 @@ impl Cagents {
     }
 
     /// Says how the person's move of `card`'s chat ended, where the chat
-    /// itself doesn't, and gives them back the message it lost on the way.
+    /// itself doesn't, and gives them back what it lost on the way.
     pub(super) fn chat_continued_on(
         &mut self,
         card: CardId,
         result: Result<ChatContinueOnReply, NoAnswer>,
     ) {
-        let (account, message) = self
+        let (account, refused) = self
             .chat_ui
             .continuing_on
             .remove(&card)
-            .map_or((None, None), |continuing| {
-                (Some(continuing.account), continuing.message)
+            .map_or_else(Default::default, |continuing| {
+                (Some(continuing.account), continuing.refused)
             });
-        let (now, last) = match result {
-            // Its transcript says it moved, or does what the person asked for
-            // instead.
-            Ok(ChatContinueOnReply::Continued | ChatContinueOnReply::Withdrawn) => return,
-            Ok(ChatContinueOnReply::Moved(last)) => {
-                let label = account
-                    .and_then(|account| self.account_label(&account))
-                    .unwrap_or_else(|| "the other account".into());
-                (format!("This chat is on {label} now."), last)
+        let there = || {
+            let label = account
+                .as_ref()
+                .and_then(|account| self.account_label(account))
+                .unwrap_or_else(|| "the other account".into());
+            format!("This chat is on {label} now.")
+        };
+        let (now, unsaved) = match result {
+            // Its transcript says it moved, or it is where it was and does
+            // what the person asked for instead.
+            Ok(
+                ChatContinueOnReply::Continued | ChatContinueOnReply::Withdrawn { moved: false },
+            ) => return,
+            Ok(ChatContinueOnReply::Withdrawn { moved: true }) => {
+                let note = format!("{} It wasn't asked to go on.", there());
+                self.say_in_chat(card, note);
+                return;
             }
-            Ok(ChatContinueOnReply::Stayed { message, why }) => (
+            Ok(ChatContinueOnReply::Moved(unsaved)) => (there(), unsaved),
+            Ok(ChatContinueOnReply::Stayed { unsaved, why }) => (
                 why.unwrap_or_else(|| "This chat stays on the account it had.".into()),
-                message,
+                unsaved,
             ),
             Err(unanswered) => {
                 self.say_in_chat(card, unanswered.why);
                 if unanswered.may_have_moved {
-                    let note = "This chat may not have your last message, which is back here. \
-                                Check before you send it again.";
-                    self.keep_message(card, message, note.into(), false);
+                    self.keep_refused(card, refused, String::new(), false);
                 }
                 return;
             }
         };
-        if message.is_none() {
+        let refused = refused.only(&unsaved);
+        if refused.returning() == 0 {
             self.say_in_chat(card, format!("{now} Send your message again to go on."));
             return;
         }
-        let note = match last {
-            LastMessage::Missing => {
-                format!("{now} It doesn't have your last message, which is back here to send.")
-            }
-            LastMessage::Unknown => format!(
-                "{now} It may not have your last message, which is back here. \
-                 Check before you send it again."
-            ),
-        };
-        self.keep_message(card, message, note, true);
+        let note = format!("{now} {}", refused.lost_words("It", unsaved.known));
+        self.keep_refused(card, refused, note, true);
     }
 
-    /// Keeps the message `card`'s chat may have lost until it is back in the
+    /// Keeps what `card`'s chat may have lost until it is back in the
     /// composer.
-    fn keep_message(&mut self, card: CardId, message: Option<Prompt>, note: String, lost: bool) {
-        if let Some(message) = message
+    fn keep_refused(&mut self, card: CardId, refused: Refused, note: String, lost: bool) {
+        if refused.returning() > 0
             && self
                 .card_state(card)
                 .is_some_and(|state| state.existence.is_open())
         {
             let kept = Kept {
-                message,
+                refused,
                 note,
                 lost,
             };
@@ -370,13 +526,13 @@ impl Cagents {
         }
     }
 
-    /// Puts each message a chat turned out not to have back in its composer,
-    /// ahead of what was typed there since.
+    /// Puts what each chat turned out not to have back in its composer, ahead
+    /// of what was typed there since.
     pub(super) fn return_kept_messages(&mut self) {
         if self.chat_ui.kept_messages.is_empty() {
             return;
         }
-        for (card, kept) in std::mem::take(&mut self.chat_ui.kept_messages) {
+        for (card, mut kept) in std::mem::take(&mut self.chat_ui.kept_messages) {
             let runtime = match self.cards.get_mut(&card) {
                 Some(CardRuntime::Chat(runtime)) => Some(runtime.as_mut()),
                 _ => self.chat_ui.parked.get_mut(&card).map(Box::as_mut),
@@ -386,9 +542,23 @@ impl Cagents {
                 .as_deref()
                 .map_or(Fate::Waits, |runtime| kept.fate(runtime));
             match (fate, runtime) {
+                // The one it lost is one that can't be sent again as it was.
+                (Fate::Returns, Some(runtime)) if kept.refused.returning() == 0 => {
+                    runtime.note_attempt(
+                        "This chat may not have your last message. Check before you write it again.",
+                    );
+                }
                 (Fate::Returns, Some(runtime)) => {
-                    runtime.prepend_to_draft(&kept.message.text, kept.message.attachments);
-                    runtime.note_attempt(kept.note);
+                    let note = if kept.lost {
+                        kept.note
+                    } else {
+                        kept.refused.lost_words("This chat", LastMessage::Unknown)
+                    };
+                    let messages = kept.refused.messages.into_iter().rev();
+                    for prompt in messages.filter_map(|message| message.prompt) {
+                        runtime.prepend_to_draft(&prompt.text, prompt.attachments);
+                    }
+                    runtime.note_attempt(note);
                 }
                 (Fate::Settled, _) => {}
                 (Fate::Waits | Fate::Returns, _) => {

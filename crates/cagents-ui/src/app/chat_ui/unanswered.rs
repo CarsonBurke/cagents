@@ -98,25 +98,6 @@ impl Runtime {
         self.composer_is_untouched() && !self.continuing.get()
     }
 
-    /// The reader's last message, where all that followed it is that it was
-    /// refused.
-    pub(super) fn refused_message(&self) -> Option<cagents_ui_composer::history::Prompt> {
-        let provider = self.session.launch.provider;
-        for item in self.snapshot.items.iter().rev() {
-            if item.role == chat::Role::User
-                && !matches!(item.content, ItemContent::Delivery { .. })
-            {
-                return self.last_message();
-            }
-            if turn::renders(&item.content)
-                && chat::failure::provider_error_text(provider, item).is_none()
-            {
-                return None;
-            }
-        }
-        None
-    }
-
     /// The reader's last message as the composer would send it again.
     pub(super) fn last_message(&self) -> Option<cagents_ui_composer::history::Prompt> {
         cagents_ui_composer::history::last_sent(self.session.launch.provider, &self.snapshot.items)

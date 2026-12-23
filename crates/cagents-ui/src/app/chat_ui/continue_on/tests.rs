@@ -72,10 +72,14 @@ fn a_chat_that_keeps_its_account_can_continue_on_another() {
         card,
         Continuing {
             account: other.clone(),
-            message: None,
+            refused: Refused::default(),
+            cancelling: false,
         },
     );
-    let reply = ChatContinueOnReply::Moved(LastMessage::Missing);
+    let reply = ChatContinueOnReply::Moved(Unsaved {
+        known: LastMessage::Missing,
+        messages: Vec::new(),
+    });
     drop(app.handle_chat_ui(Action::ContinuedOn(card, Ok(reply))));
     let moved = format!("This chat is on {label} now. Send your message again to go on.");
     assert_eq!(
