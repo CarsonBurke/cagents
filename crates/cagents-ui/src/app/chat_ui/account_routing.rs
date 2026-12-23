@@ -1189,6 +1189,13 @@ impl Cagents {
                     )
                     .is_some()
                 }),
+            another_account: self
+                .chat_account(
+                    runtime.session.launch.provider,
+                    &runtime.session.launch.recipe,
+                )
+                .and_then(|id| self.known_account(&id))
+                .is_some_and(|current| self.another_account(&current)),
             offer: self.accounts_to_continue_on(runtime),
         }
     }
