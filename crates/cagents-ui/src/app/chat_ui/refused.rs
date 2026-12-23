@@ -573,6 +573,14 @@ mod tests {
             snapshot.turn_generation = 5;
         });
         assert_ne!(status(&app), chat::TURN_STOPPING);
+        // An agent started again counts from the beginning, and its turn with
+        // the same number was never told to stop.
+        publish(&mut app, target, &handle, |snapshot| snapshot.busy = false);
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation = 4;
+        });
+        assert_ne!(status(&app), chat::TURN_STOPPING);
     }
 
     /// What was said of a waiting message is still there once more has been

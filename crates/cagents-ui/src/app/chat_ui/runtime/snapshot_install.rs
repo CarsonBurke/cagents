@@ -80,6 +80,11 @@ impl Runtime {
         // number it first appeared with for as long as it stays listed.
         self.child_ordinals.observe(&snapshot.subagents);
         self.observe_stopped_followups(&snapshot);
+        // The turn that was told to stop has ended. An agent started again
+        // here counts its turns anew, so a later one could share its number.
+        if self.snapshot.busy && !snapshot.busy {
+            self.stopped_turn = None;
+        }
         let now = chat::now_ms().unwrap_or_default();
         // Details of a run that is no longer scheduled are not shown again
         // should another of its name be.
