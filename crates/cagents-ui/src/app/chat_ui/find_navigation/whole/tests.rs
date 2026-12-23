@@ -12,6 +12,7 @@ fn answer(start: u64, end: u64, at: &[u64], done: bool) -> Found {
         start,
         end,
         next: place(end as i64),
+        known: None,
         newest: Some(place(start as i64 - 1)),
         since: None,
         done,
@@ -220,6 +221,56 @@ fn earlier_messages_that_arrive_move_every_match() {
     // The window learns of them on its own.
     show_named(&mut whole, 90..110, 110, &[95, 107], |at| name(at - 10));
     assert_eq!((whole.rank(), whole.len()), (Some(4), 4));
+}
+
+#[test]
+fn a_window_that_has_not_heard_of_earlier_messages_counts_each_match_once() {
+    let window = |whole: &mut Whole| show(whole, 80..100, 100, &[85, 97]);
+    // The search of the window can end on either side of the answer.
+    for early in [true, false] {
+        let mut whole = Whole::default();
+        whole.begin();
+        whole.set_origin(Some((95, 99)));
+        whole.know(&(80..100).map(|at| (name(at), at)).collect());
+        assert_eq!(whole.known(), Some("item-80"));
+        if early {
+            window(&mut whole);
+        }
+        // Ten more came before all of these.
+        let mut all = answer(110, 0, &[], true);
+        all.known = Some(90);
+        all.matches = [97, 85, 3]
+            .map(|at| Match {
+                index: at + 10,
+                ..found(at)
+            })
+            .into();
+        reply(&mut whole, all);
+        for _ in 0..2 {
+            window(&mut whole);
+            assert_eq!(whole.len(), 3);
+            assert_eq!(whole.hit(107).unwrap().item, name(97));
+        }
+        assert_eq!(whole.go(), Some(107));
+        assert_eq!(whole.rank(), Some(3));
+        whole.step(false);
+        assert_eq!(whole.go(), Some(95));
+    }
+}
+
+#[test]
+fn a_conversation_that_lost_items_is_searched_again() {
+    let mut whole = typed(&[85, 97]);
+    whole.go();
+    reply(&mut whole, answer(100, 60, &[97, 85, 70], false));
+    reply(&mut whole, answer(50, 0, &[3], true));
+    assert_eq!(whole.len(), 0);
+    show(&mut whole, 70..90, 90, &[75, 87]);
+    assert_eq!(
+        reply(&mut whole, answer(90, 0, &[87, 75, 3], true)),
+        Start::Newest
+    );
+    assert_eq!((whole.rank(), whole.len()), (None, 3));
 }
 
 #[test]

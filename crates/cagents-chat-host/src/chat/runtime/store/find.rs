@@ -11,7 +11,7 @@ use crate::chat::{
         Stream, captions, holds,
     },
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -26,8 +26,8 @@ const PROSE_BYTES: usize = 1024 * 1024;
 /// earlier pages read for it, unless it asks again.
 const LEASE: Duration = Duration::from_secs(5);
 /// How much is quoted around text in the part of an output left out.
-const QUOTE_BEFORE: usize = 40;
-const QUOTE_AFTER: usize = 80;
+const QUOTE_BEFORE: usize = 24;
+const QUOTE_AFTER: usize = 40;
 
 impl CacheReader {
     pub(in crate::chat::runtime) fn find(&self, request: &Request) -> Result<Found, String> {
@@ -128,6 +128,20 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
         [from.item],
         |row| row.get(0),
     )?;
+    let known = request
+        .known
+        .as_ref()
+        .map(|item| {
+            db.query_row(
+                "SELECT (SELECT COUNT(*) FROM items AS before WHERE before.ordinal<items.ordinal) \
+                 FROM items WHERE id=?1",
+                [item],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .transpose()?
+        .flatten();
     let mut statement = db.prepare(if newer {
         "SELECT id,ordinal,metadata,len0,len1 FROM items WHERE ordinal>?1 ORDER BY ordinal"
     } else if within.is_some() {
@@ -141,6 +155,7 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
         start,
         end: start,
         next: from,
+        known,
         newest: None,
         since: None,
         done: false,
@@ -403,6 +418,7 @@ mod tests {
             directory: String::new(),
             home: None,
             retry: false,
+            known: None,
         }
     }
     fn within(store: &Store, query: &str, from: Start, bytes: usize) -> Found {
@@ -569,8 +585,12 @@ mod tests {
 
         let rest = store
             .reader()
-            .find(&request("word", Start::Before(first.next)))
+            .find(&Request {
+                known: Some("two".into()),
+                ..request("word", Start::Before(first.next))
+            })
             .unwrap();
+        assert_eq!(rest.known, Some(2), "the window last saw it at 0");
         assert_eq!(rest.start, 3, "two items arrived before the place");
         assert_eq!(ids(&rest), [("two", 2), ("zero", 0)]);
         let newer = store

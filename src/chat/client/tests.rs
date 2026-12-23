@@ -7987,6 +7987,7 @@ fn find_is_answered_on_the_chats_own_connection() {
             item: 1,
             inside: None,
         },
+        known: None,
         newest: None,
         since: None,
         done: true,

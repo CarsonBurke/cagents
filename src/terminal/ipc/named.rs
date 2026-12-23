@@ -1664,6 +1664,7 @@ mod tests {
             directory: "/project".into(),
             home: Some("/home/person".into()),
             retry: false,
+            known: Some("item".into()),
         });
         let framed =
             NamedEnvelope::new(319, 46, proof.clone(), ChatFind::CAPABILITY, &newest).unwrap();
@@ -1681,6 +1682,7 @@ mod tests {
             start: 5,
             end: 3,
             next: place,
+            known: Some(3),
             newest: Some(place),
             since: Some(1_700_000_000_000),
             done: false,

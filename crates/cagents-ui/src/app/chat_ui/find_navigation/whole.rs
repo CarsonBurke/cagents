@@ -104,6 +104,9 @@ pub(in crate::app::chat_ui) struct Whole {
     /// has been asked for.
     arriving: Option<(u64, u8)>,
     window: Window,
+    /// An item of the window and its place, by which places given before
+    /// earlier messages arrived and after are told apart.
+    known: Option<(String, u64)>,
     /// The place of every item the window draws.
     places: HashMap<String, u64>,
     /// Whether the window has been searched for this query.
@@ -129,6 +132,7 @@ impl Whole {
         *self = Self {
             want: Some(Want::First),
             origin: self.origin,
+            known: self.known.take(),
             asked: self.asked,
             ..Self::default()
         };
@@ -141,6 +145,7 @@ impl Whole {
         *self = Self {
             want: self.want,
             origin: self.origin,
+            known: self.known.take(),
             asked: self.asked,
             current: current.as_ref().map(|(at, _)| *at),
             hits: current.into_iter().collect(),
@@ -174,21 +179,38 @@ impl Whole {
         });
     }
 
+    /// Brings what is known up to `places`, the window's, where earlier
+    /// messages have arrived since. How far the window's are behind instead,
+    /// where the daemon told of those messages first.
+    pub(super) fn align(&mut self, places: &HashMap<String, u64>) -> u64 {
+        let mut known = (self.known.iter().map(|(item, at)| (item, *at)))
+            .chain(self.hits.iter().map(|(at, hit)| (&hit.item, *at)));
+        let Some((known, now)) = known.find_map(|(item, at)| Some((at, *places.get(item)?))) else {
+            return 0;
+        };
+        self.shift(now.saturating_sub(known));
+        known.saturating_sub(now)
+    }
+
     /// Takes the window's own matches, each with its item's place in the
     /// conversation, and the place of every item it draws.
     pub(super) fn window(
         &mut self,
-        window: Window,
-        places: HashMap<String, u64>,
-        found: Vec<(u64, String)>,
+        mut window: Window,
+        mut places: HashMap<String, u64>,
+        mut found: Vec<(u64, String)>,
     ) {
         let reading = self.current().map(|hit| hit.item.clone());
-        // Earlier messages that arrived moved everything known by as much.
-        if let Some(moved) = self.hits.iter().find_map(|(at, hit)| {
-            let now = *places.get(hit.item.as_str())?;
-            (now != *at).then(|| now.wrapping_sub(*at))
-        }) {
-            self.shift(moved);
+        let behind = if self.progress == Progress::Unasked {
+            // The first answer gives the place of the item it was asked with.
+            self.align(&places)
+        } else {
+            self.know(&places)
+        };
+        if behind > 0 {
+            window.items = window.items.start + behind..window.items.end + behind;
+            places.values_mut().for_each(|at| *at += behind);
+            found.iter_mut().for_each(|(at, _)| *at += behind);
         }
         let loaded: HashMap<u64, &str> = found.iter().map(|(at, id)| (*at, id.as_str())).collect();
         self.hits.retain(|at, hit| {
@@ -216,8 +238,30 @@ impl Whole {
         self.window_searched = false;
     }
 
+    /// The item whose place the daemon is asked for.
+    pub(super) fn known(&self) -> Option<&str> {
+        self.known.as_ref().map(|(item, _)| item.as_str())
+    }
+    /// Takes the first item that has one of `places`, the window's, as known,
+    /// and says how far those are behind.
+    pub(super) fn know(&mut self, places: &HashMap<String, u64>) -> u64 {
+        let behind = self.align(places);
+        self.known = places
+            .iter()
+            .min_by_key(|(_, at)| **at)
+            .map(|(item, at)| (item.clone(), *at + behind));
+        behind
+    }
+    pub(super) fn window_searched(&self) -> bool {
+        self.window_searched
+    }
+
+    /// Moves every place by as many items as arrived before them.
     fn shift(&mut self, by: u64) {
-        let move_ = |at: u64| at.wrapping_add(by);
+        if by == 0 {
+            return;
+        }
+        let move_ = |at: u64| at + by;
         self.hits = std::mem::take(&mut self.hits)
             .into_iter()
             .map(|(at, hit)| (move_(at), hit))
@@ -230,6 +274,9 @@ impl Whole {
         }
         if let Some((_, count)) = &mut self.newest {
             *count = move_(*count);
+        }
+        if let Some((_, at)) = &mut self.known {
+            *at = move_(*at);
         }
         for at in self.places.values_mut() {
             *at = move_(*at);
@@ -248,6 +295,15 @@ impl Whole {
         }
     }
 
+    /// Whether an answer is still to come before another can be asked for.
+    fn busy(&self, epoch: u64) -> bool {
+        self.asked
+            .is_some_and(|(asked, waits)| asked == epoch || !waits)
+    }
+    /// Whether the search for `epoch` is about to begin.
+    pub(super) fn begins(&self, epoch: u64) -> bool {
+        self.progress == Progress::Unasked && !self.busy(epoch)
+    }
     /// What to ask the daemon for next. `loaded` says why it isn't asked.
     pub(super) fn ask(
         &mut self,
@@ -261,10 +317,7 @@ impl Whole {
         {
             self.progress = Progress::Loaded(loaded);
         }
-        if self
-            .asked
-            .is_some_and(|(asked, waits)| asked == epoch || !waits)
-        {
+        if self.busy(epoch) {
             return None;
         }
         let retry = self.retry;
@@ -328,23 +381,22 @@ impl Whole {
                 return;
             }
         };
-        let expected = match ask.from {
-            Start::Newest => None,
-            Start::Before(_) => self.searched,
+        // Where something known was, and where it is now.
+        let placed = match ask.from {
+            Start::Newest => (self.known.as_ref().map(|(_, at)| *at)).zip(found.known),
+            Start::Before(_) => self.searched.map(|at| (at, found.start)),
             Start::After(place) => self
                 .newest
                 .filter(|(known, _)| *known == place)
-                .map(|(_, count)| count),
+                .map(|(_, at)| (at, found.start)),
         };
-        if let Some(expected) = expected {
-            if found.start < expected {
+        if let Some((was, now)) = placed {
+            if now < was {
                 // Items went, so nothing known can be placed any more.
-                self.restart();
+                self.clear();
                 return;
             }
-            if found.start > expected {
-                self.shift(found.start - expected);
-            }
+            self.shift(now - was);
         }
         let reading = self.current().map(|hit| hit.item.clone());
         for found in found.matches {

@@ -513,6 +513,10 @@ impl Cagents {
         let search = runtime.find_navigation.search.clone();
         let epoch = search.load(Ordering::Acquire);
         let generation = runtime.snapshot.generation;
+        if loaded.is_none() && runtime.find_navigation.whole.begins(epoch) {
+            let (_, places) = find_places(runtime);
+            runtime.find_navigation.whole.know(&places);
+        }
         let Some(ask) =
             runtime
                 .find_navigation
@@ -537,6 +541,7 @@ impl Cagents {
                 .into_owned(),
             home: crate::ui_controls::home_folder().map(|home| home.to_string_lossy().into_owned()),
             retry: ask.retry,
+            known: runtime.find_navigation.whole.known().map(str::to_owned),
         };
         cosmic::task::future(async move {
             if !ask.after.is_zero() {
@@ -570,6 +575,13 @@ impl Cagents {
                 .find_navigation
                 .whole
                 .answer(epoch, current, ask, found, Instant::now());
+            // Where the answer started it over, the window's matches are as
+            // they were.
+            if runtime.find_navigation.raw.complete
+                && !runtime.find_navigation.whole.window_searched()
+            {
+                runtime.take_window_matches();
+            }
         }
         self.follow_whole_find(target)
     }
@@ -580,13 +592,10 @@ impl Cagents {
         seen: Option<(String, String)>,
     ) -> Task<Message> {
         if let Some(runtime) = self.chat_runtime_mut(target) {
-            let seen = seen.and_then(|(first, last)| {
-                let (_, places) = find_places(runtime);
-                Some((
-                    *places.get(canonical(&first))?,
-                    *places.get(canonical(&last))?,
-                ))
-            });
+            let (_, places) = find_places(runtime);
+            let behind = runtime.find_navigation.whole.align(&places);
+            let place = |item: &str| Some(*places.get(canonical(item))? + behind);
+            let seen = seen.and_then(|(first, last)| Some((place(&first)?, place(&last)?)));
             runtime.find_navigation.whole.set_origin(seen);
         }
         self.follow_whole_find(target)
@@ -1313,10 +1322,6 @@ impl Runtime {
             .collect();
         found.sort_unstable();
         found.dedup();
-        let places = places
-            .into_iter()
-            .map(|(item, at)| (item.to_owned(), at))
-            .collect();
         self.find_navigation.whole.window(window, places, found);
     }
 
@@ -2489,7 +2494,7 @@ pub(super) fn inline_highlights(target: Target, text: &str) -> Marks {
 
 /// The loaded window as places in the conversation, and the place of each
 /// item it draws.
-fn find_places(runtime: &Runtime) -> (whole::Window, HashMap<&str, u64>) {
+fn find_places(runtime: &Runtime) -> (whole::Window, HashMap<String, u64>) {
     let items = raw_items(runtime);
     let (before, starts, window) = if runtime.selected_subagent.is_some() {
         (0, (0..items.len()).collect::<Vec<_>>(), None)
@@ -2523,7 +2528,11 @@ fn find_places(runtime: &Runtime) -> (whole::Window, HashMap<&str, u64>) {
                 .map(|item| canonical(&item.id)),
         );
     }
-    places.retain(|item, _| drawn.contains(item));
+    let places = places
+        .into_iter()
+        .filter(|(item, _)| drawn.contains(item))
+        .map(|(item, at)| (item.to_owned(), at))
+        .collect();
     let window = whole::Window {
         items: before..before + starts.len() as u64,
         newest: window.is_none_or(|history| history.after == 0),

@@ -32,6 +32,10 @@ pub struct Request {
     /// Asks the provider once more for earlier messages it failed to give.
     #[serde(default)]
     pub retry: bool,
+    /// An item the window holds. The daemon's copy can have gained earlier
+    /// messages the window has not heard of, which moves every place.
+    #[serde(default)]
+    pub known: Option<String>,
 }
 
 /// Leaves out the query, which a log must not hold.
@@ -100,6 +104,10 @@ pub struct Found {
     /// as a place.
     pub end: u64,
     pub next: Place,
+    /// How many items come before the one asked about in
+    /// [`Request::known`].
+    #[serde(default)]
+    pub known: Option<u64>,
     /// The place before the newest item this answer covered. Asking for what
     /// comes after it finds what has been added since, that item's own
     /// growth among it.
