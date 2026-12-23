@@ -3047,7 +3047,11 @@ fn close_with_target_inner(
                     ));
                 }
                 Some(owner) if !chat::native_holder::retire_abandoned(owner)? => {}
-                _ => return super::settle_lost_execution(host, requested, &proof),
+                _ => {
+                    return settle_lost_actor(host, requested, &proof, || {
+                        super::console_relaunch::close_orphaned(host, requested, &proof)
+                    });
+                }
             }
         }
         if let Some(exited) = exited {
@@ -3196,27 +3200,15 @@ fn close_with_target_inner(
                     let holds = super::Holds::Running;
                     return Err(super::lost_execution_refusal(&source, holds));
                 }
-                // The actor's roster cannot see a paired console, which runs
-                // outside it. That console's own worker still answers an
-                // exact close, and its receipt proves the console ended; the
-                // roster proves the rest.
-                let actor = Session {
-                    terminal: None,
-                    ..source.clone()
-                };
-                // Everything that can still refuse comes before the console
-                // is closed, so a refused Close keeps the pane as it was.
-                super::refuse_scheduled_agent(host, &actor)?;
-                if let Some(holds) = super::what_holds(host, &actor, &proof)? {
-                    return Err(super::lost_execution_refusal(&source, holds));
-                }
-                if let Some((terminal, worker)) = &paired {
+                settle_lost_actor(host, &source, &proof, || {
+                    let Some((terminal, worker)) = &paired else {
+                        return Ok(());
+                    };
                     target
                         .require_current(host)
                         .map_err(|error| error.message)?;
-                    close_paired_worker(host, terminal, worker, &proof)?;
-                }
-                super::settle_lost_execution(host, &actor, &proof)?;
+                    close_paired_worker(host, terminal, worker, &proof)
+                })?;
                 let paired = paired.as_ref();
                 return remove_closed_resident(
                     host, &proof, &source, &target, paired, ending, authority,
@@ -3290,6 +3282,9 @@ fn close_with_target_inner(
     authority.require_current(host, &target)?;
     if let Some((terminal, worker)) = &paired {
         close_paired_worker(host, terminal, worker, &proof)?;
+    } else if ending == Ending::Closed && source.terminal.is_none() {
+        // A console its helper was never paired with has no other owner.
+        super::console_relaunch::close_attached(host, source.id, &proof)?;
     }
     authority.require_current(host, &target)?;
     if let Some(verified) = retired {
@@ -3311,6 +3306,31 @@ fn close_with_target_inner(
         ending,
         authority,
     )
+}
+
+/// Settles an actor that died without its retirement, once nothing of it can
+/// still run.
+///
+/// The actor's roster cannot see a paired console, which runs outside it. The
+/// console's own evidence proves that it ended; the roster proves the rest.
+/// Everything that can still refuse comes before `close_console`, so a refused
+/// Close keeps the pane as it was.
+fn settle_lost_actor(
+    host: &SharedHost,
+    source: &Session,
+    proof: &HostSessionProof,
+    close_console: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let actor = Session {
+        terminal: None,
+        ..source.clone()
+    };
+    super::refuse_scheduled_agent(host, &actor)?;
+    if let Some(holds) = super::what_holds(host, &actor, proof)? {
+        return Err(super::lost_execution_refusal(source, holds));
+    }
+    close_console()?;
+    super::settle_lost_execution(host, &actor, proof)
 }
 
 /// Closes a retained actor's paired console through its own worker, unless

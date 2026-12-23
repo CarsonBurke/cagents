@@ -89,6 +89,15 @@ fn closing_a_held_agent_ends_its_hold_and_its_provider() {
     run_case(Some("unpair"), false, WayOut::Close);
 }
 
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_ends_the_console_it_never_paired() {
+    run_case(Some("spawn"), false, WayOut::Close);
+}
+
 /// Its helper leaves no receipt when it is killed, so the Close settles what
 /// is left of it, and with that the hold.
 #[test]
@@ -100,6 +109,37 @@ fn closing_a_held_agent_whose_helper_died_ends_its_hold() {
     run_case(Some("unpair"), false, WayOut::CloseDead);
 }
 
+/// The replacement a failed reconnection started outlives the helper it was
+/// for, so the Close ends it too.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_whose_helper_died_ends_the_console_it_started() {
+    run_case(Some("spawn"), false, WayOut::CloseDead);
+}
+
+/// With no worker left here to ask, the relaunch record says that the console
+/// closed.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_an_agent_whose_helper_died_accepts_a_console_recorded_closed() {
+    run_case(Some("unpair"), false, WayOut::CloseDeadUnattached);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_an_agent_whose_helper_died_refuses_while_its_console_runs_unattached() {
+    run_case(Some("spawn"), false, WayOut::CloseDeadUnattached);
+}
+
 /// How an agent whose console could not reconnect stops being held.
 #[derive(Clone, Copy, PartialEq)]
 enum WayOut {
@@ -107,6 +147,8 @@ enum WayOut {
     Reopen,
     Close,
     CloseDead,
+    /// As [`WayOut::CloseDead`], with no worker of its console in this daemon.
+    CloseDeadUnattached,
 }
 
 /// Only the agent whose console failed waits: the daemon is Ready, its
@@ -644,19 +686,68 @@ while True:
             assert!(intent.replacement_holder.is_none());
         }
     }
-    if crash.is_some() && matches!(way_out, WayOut::Close | WayOut::CloseDead) {
-        if way_out == WayOut::CloseDead {
+    if crash.is_some()
+        && matches!(
+            way_out,
+            WayOut::Close | WayOut::CloseDead | WayOut::CloseDeadUnattached
+        )
+    {
+        if way_out != WayOut::Close {
             for process in [&identity.record.holder, &identity.record.root] {
                 super::retained_resolution_tests::stop_fixture_process(process);
                 wait(|| !process.is_current(), "the killed helper stayed alive");
             }
         }
-        super::super::agent_execution::process(
+        let console = successor
+            .lock()
+            .unwrap()
+            .terminals
+            .get(&id)
+            .map(|record| record.handle.clone());
+        let view = console
+            .as_ref()
+            .and_then(|console| console.holder_identity())
+            .unwrap_or(&pair)
+            .clone();
+        assert_eq!(view != pair, crash == Some("spawn"));
+        if way_out == WayOut::CloseDeadUnattached
+            && let Some(console) = console
+        {
+            if !console.is_completed() {
+                console.preserve_for_restart().unwrap();
+            }
+            let retired = successor.lock().unwrap().retire_terminal(id);
+            drop(retired);
+        }
+        let closed = super::super::agent_execution::process(
             &successor,
             crate::agent_execution::Authority::default(),
             crate::agent_execution::Operation::Close(accepted.agent.id),
-        )
-        .unwrap();
+        );
+        if way_out == WayOut::CloseDeadUnattached && crash == Some("spawn") {
+            assert!(view.root.is_current());
+            let refused = closed.unwrap_err();
+            assert!(
+                refused.starts_with(super::LOST_EXECUTION_UNPROVED),
+                "{refused}"
+            );
+            assert!(successor.lock().unwrap().held_agent(id).is_some());
+            assert!(
+                !registry
+                    .lock()
+                    .unwrap()
+                    .agent(accepted.agent.id)
+                    .unwrap()
+                    .closed
+            );
+            super::retained_resolution_tests::stop_fixture_process(&view.holder);
+            super::retained_resolution_tests::stop_fixture_process(&view.root);
+            drop((notifications, successor, lease));
+            return;
+        }
+        closed.unwrap();
+        assert!(!view.root.is_current(), "its console is still running");
+        assert!(!successor.lock().unwrap().terminals.contains_key(&id));
         assert!(successor.lock().unwrap().held_agent(id).is_none());
         assert!(!successor.lifecycle().holds_originals());
         wait(

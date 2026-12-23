@@ -96,6 +96,95 @@ pub(super) fn hold(
     );
 }
 
+/// Closes the agent console this daemon has at the pane `id`, for its receipt,
+/// and says whether there was one. It is the original, or the replacement of a
+/// reconnection that failed before pairing it with its helper.
+pub(super) fn close_attached(
+    host: &SharedHost,
+    id: TerminalId,
+    proof: &HostSessionProof,
+) -> Result<bool, String> {
+    let console = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .terminals
+        .get(&id)
+        .filter(|record| crate::agent_execution::console_agent(&record.session.launch).is_some())
+        .map(|record| (record.handle.clone(), record.session.clone()));
+    let Some((worker, issued)) = console else {
+        return Ok(false);
+    };
+    worker.close_with_receipt(&issued, proof)?;
+    let retired = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retire_terminal_if_current(id, &worker);
+    drop(retired);
+    Ok(true)
+}
+
+/// Ends the console of `source`, whose helper died with no resident here to
+/// name that console's worker, or refuses while nothing proves it ended.
+///
+/// Of a console with no worker here, only the relaunch record can tell: it is
+/// written once the original has proved its release, and names a replacement.
+pub(super) fn close_orphaned(
+    host: &SharedHost,
+    source: &Session,
+    proof: &HostSessionProof,
+) -> Result<(), String> {
+    let Some(terminal) = source.terminal.as_deref() else {
+        return Ok(());
+    };
+    if close_attached(host, terminal.id, proof)? {
+        return Ok(());
+    }
+    let unproved = || Err(lost_execution_refusal(source, Holds::Unproved));
+    // A changed kernel boot ended it with everything else.
+    if source
+        .proof
+        .as_ref()
+        .is_some_and(|issued| issued.boot_id != proof.boot_id)
+    {
+        return Ok(());
+    }
+    let Some(agent) = crate::agent_execution::console_agent(&terminal.launch) else {
+        return unproved();
+    };
+    let relaunch = super::super::agent_execution::registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_console_relaunch(agent)?;
+    let Some(relaunch) = relaunch.filter(|relaunch| relaunch.source.id == source.id) else {
+        return unproved();
+    };
+    // A replacement publishes its holder before the record can name it.
+    let socket = holder::socket(&holder::directory()?, terminal.id);
+    if crate::daemon::holder_registry::recovery_candidate(
+        &socket,
+        crate::daemon::holder_registry::Kind::Terminal,
+    )?
+    .is_some()
+    {
+        return unproved();
+    }
+    if let Some(owner) = &relaunch.replacement_holder {
+        let original = relaunch
+            .target
+            .continuity
+            .live_proof()
+            .ok_or("The issued replacement lacks its startup owner")?;
+        let role =
+            crate::daemon::holder_registry::OriginalRole::authenticated(owner, &original, proof)?;
+        if !holder::cleanup::confirmed_owner_with_role(owner, proof, role.as_ref())?
+            && !holder::cleanup::dead_holder_missing_receipt_settled(owner, proof)?
+        {
+            return unproved();
+        }
+    }
+    Ok(())
+}
+
 /// Only the helper's exact execution-console pairing and a durable agent
 /// binding authorize this operation. Merely recognizing console argv does not.
 pub(super) fn prepare(
