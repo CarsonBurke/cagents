@@ -13,12 +13,12 @@
 #   tests/fixtures/agents-view-scene.sh open        # the view with no agents
 #   tests/fixtures/agents-view-scene.sh live        # one or more of each kind
 #   tests/fixtures/agents-view-scene.sh width 900   # the window, then `width 1600`
-#   tests/fixtures/agents-view-scene.sh many 200    # that many finished chats more
+#   tests/fixtures/agents-view-scene.sh many 200    # that many finished, read chats more
 #
-# `many` closes the window while the chats run and opens it again, so they
-# read as finished before today rather than as two hundred unread answers.
+# `many` puts its chats in a channel for each project and marks them read, so
+# most of them fold into the view's last line, as finished work does.
 #
-# Each chat has a channel of its own, which names it. The agents are synthetic
+# Every other chat has a channel of its own, which names it. The agents are synthetic
 # (tests/fixtures/chat-composer-claude.sh) and every name is invented. They
 # all start as the scene runs, so their times are minutes apart at most. A
 # stopped session keeps no running agent, so `live` runs in every session.
@@ -223,24 +223,38 @@ cmd_theme() {
 }
 
 cmd_many() {
-    local count=${1:-200} before n
-    local verbs=(Cache Document Test Simplify Trace Validate Batch Rename Retry Log)
-    local things=('session tokens' 'invoice totals' 'the colour ramp' 'proxy headers' 'the note editor'
-        'search filters' 'refund emails' 'icon sizes' 'rate limits' 'the export queue'
-        'the signup form' 'webhook retries' 'focus rings' 'health checks' 'shared folders'
-        'query plans' 'tax regions' 'empty states' 'request logs' 'image uploads')
+    local count=${1:-200} before n channel=()
+    local verbs=(cache document test simplify trace validate batch rename retry log)
+    local things=(session-tokens invoice-totals colour-ramp proxy-headers note-editor
+        search-filters refund-emails icon-sizes rate-limits export-queue
+        signup-form webhook-retries focus-rings health-checks shared-folders
+        query-plans tax-regions empty-states request-logs image-uploads)
+    local titles=('Search chores' 'Billing chores' 'Token audit' 'Proxy audit' 'Editor chores')
     ensure_projects
+    # The daemon stops older idle chats at its limit, which the view then
+    # doesn't list.
+    evidence cli chat capacity set $((count + 64)) >/dev/null
     close_window
+    for n in "${!names[@]}"; do
+        channel[n]=$(evidence cli --json channel spawn --repository "$projects/${names[n]}" --title "${titles[n]}" |
+            jq -er '.data.channel.id')
+    done
     before=$(taken)
     written finished 'It is in place, with tests.' "$frames"
     for ((n = 0; n < count; n++)); do
-        spawned "${names[n % 5]}" \
-            "${verbs[n / 20 % 10]} ${things[n % 20]}" "Work on item $n" >/dev/null
+        evidence cli --json agent spawn --provider claude --model haiku --surface chat \
+            --name "${verbs[n / 20 % 10]}-${things[n % 20]}" --repository "$projects/${names[n % 5]}" \
+            --channel "${channel[n % 5]}" --prompt "Work on item $n" >/dev/null
     done
     wait_taken $((before + count))
     sleep 3
     rm -f -- "$frames"
     reopen_window
+    for n in "${titles[@]}"; do
+        evidence drive click --button right "$n" >/dev/null
+        evidence drive click 'Mark as read' >/dev/null
+        sleep 1
+    done
 }
 
 # The window's width, within the session's own.
