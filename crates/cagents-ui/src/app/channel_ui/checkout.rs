@@ -2085,6 +2085,185 @@ mod tests {
         }
     }
 
+    /// Connects `fixture`, whose strip holds panes, to a daemon holding
+    /// `model`: the strip is seeded and the daemon asked for its channel. It
+    /// moves the panes into the channel it names, or names none as an older
+    /// one does. Returns the channel they end in.
+    fn place_strip(
+        fixture: &mut Fixture,
+        mut model: crate::workspace_model::WorkspaceModel,
+        pane: CardId,
+        named: bool,
+    ) -> ChannelId {
+        use crate::app::workspace_model_sync::{ModelUpdate, model_channel, test_server};
+        use crate::workspace_model::{
+            ModelEdit,
+            views::{Scope, View},
+        };
+        let (publisher, requests) = model_channel();
+        fixture.app.workspace_model_tx = publisher;
+        drop(
+            fixture
+                .app
+                .apply_workspace_model_update(test_server::connected(model.clone())),
+        );
+        let mut asked = None;
+        for request in std::iter::from_fn(|| requests.try_recv().ok()) {
+            if request.strip_channel {
+                let ModelEdit::CreateChannel { id, .. } = request.edit else {
+                    panic!("the question carries the channel it may make");
+                };
+                asked = Some(id);
+            } else if matches!(request.edit, ModelEdit::SeedView { .. }) {
+                commit_seed(&mut fixture.app, &mut model, request);
+            }
+        }
+        let request = asked.expect("the window asks for the strip's channel");
+
+        let chosen = named.then(ChannelId::new);
+        if let Some(chosen) = chosen {
+            model.sequence += 1;
+            let mut view = View::empty(Scope::Channel(chosen));
+            view.revision = model.sequence;
+            for strip in &mut model.views {
+                if matches!(strip.scope, Scope::Worktree { .. }) {
+                    view.panes.append(&mut strip.panes);
+                    strip.revision = model.sequence;
+                }
+            }
+            model.views.push(view);
+            model.channels.push(registry_channel(fixture, chosen));
+            drop(
+                fixture
+                    .app
+                    .apply_workspace_model_update(ModelUpdate::Read(model)),
+            );
+        }
+        drop(
+            fixture
+                .app
+                .apply_workspace_model_update(ModelUpdate::StripChannelAnswered {
+                    request,
+                    channel: chosen,
+                }),
+        );
+        let channel = fixture
+            .app
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&pane))
+            .expect("the strip's panes are in a channel")
+            .id;
+        if let Some(chosen) = chosen {
+            assert_eq!(channel, chosen);
+        }
+        channel
+    }
+
+    /// A window showing the strip goes with its panes and stays on the one it
+    /// was on, whether the daemon moved them or the window did.
+    #[test]
+    fn a_window_showing_a_strip_goes_with_its_panes() {
+        for named in [true, false] {
+            let mut fixture = fixture();
+            let linked = fixture.linked.path().to_path_buf();
+            let panes = [strip_pane(&linked), strip_pane(&linked)];
+            let [first, second] = [panes[0].id, panes[1].id];
+            Arc::make_mut(&mut fixture.app.durable).cards = panes.to_vec().into();
+            drop(fixture.app.select_worktree(linked.clone(), false));
+            drop(fixture.app.focus_workspace_card(second));
+            assert_eq!(fixture.app.durable.active_channel, None);
+            assert_eq!(fixture.app.active_workspace.as_ref(), Some(&linked));
+            assert_eq!(fixture.app.workspace.focused(), Some(second));
+
+            let model = registry(&fixture);
+            let channel = place_strip(&mut fixture, model, second, named);
+
+            let app = &fixture.app;
+            assert_eq!(app.durable.active_channel, Some(channel), "named: {named}");
+            assert_eq!(app.workspace.focused(), Some(second), "named: {named}");
+            assert_eq!(app.workspace.order().collect::<Vec<_>>(), [first, second]);
+            assert!(app.card_holds_keyboard(second), "named: {named}");
+        }
+    }
+
+    /// A window held still for an update stays put, and goes to the channel
+    /// with the first change after the hold ends.
+    #[test]
+    fn a_window_held_still_goes_with_its_strip_afterwards() {
+        use crate::app::workspace_model_sync::ModelUpdate;
+        let mut fixture = fixture();
+        let linked = fixture.linked.path().to_path_buf();
+        let pane = strip_pane(&linked);
+        Arc::make_mut(&mut fixture.app.durable).cards = vec![pane.clone()].into();
+        drop(fixture.app.select_worktree(linked, false));
+        fixture.app.window_exit.update_prepared = true;
+
+        let model = registry(&fixture);
+        let channel = place_strip(&mut fixture, model, pane.id, true);
+        assert_eq!(fixture.app.durable.active_channel, None);
+
+        fixture.app.window_exit.update_prepared = false;
+        drop(
+            fixture
+                .app
+                .apply_workspace_model_update(ModelUpdate::AgentLabels(Default::default())),
+        );
+        assert_eq!(fixture.app.durable.active_channel, Some(channel));
+        assert_eq!(fixture.app.workspace.focused(), Some(pane.id));
+    }
+
+    /// A window on another channel stays there while a strip's panes move.
+    #[test]
+    fn a_window_showing_something_else_stays_when_a_strip_moves() {
+        use crate::workspace_model::{
+            ModelChannel,
+            views::{Pane, Scope, View},
+        };
+        for named in [true, false] {
+            let mut fixture = fixture();
+            let main = fixture.main.path().to_path_buf();
+            let stripped = strip_pane(fixture.linked.path());
+            let open = [strip_pane(&main), strip_pane(&main)];
+            let shown = open[1].id;
+            Arc::make_mut(&mut fixture.app.durable).cards =
+                vec![open[0].clone(), open[1].clone(), stripped.clone()].into();
+            let here = fixture.channel(1, None);
+            Arc::make_mut(&mut fixture.app.durable).channels[0].cards =
+                open.iter().map(|pane| pane.id).collect();
+            drop(fixture.app.select_channel(here));
+            drop(fixture.app.focus_workspace_card(shown));
+            let workspace = fixture.app.active_workspace.clone();
+            assert_eq!(fixture.app.workspace.focused(), Some(shown));
+
+            let mut model = registry(&fixture);
+            model.channels.push(ModelChannel {
+                title: "Channel 1".into(),
+                checkout: None,
+                ..registry_channel(&fixture, here)
+            });
+            let mut view = View::empty(Scope::Channel(here));
+            view.revision = 1;
+            view.panes = open
+                .iter()
+                .map(|pane| Pane::from_card(pane, Some(main.clone())).unwrap())
+                .collect();
+            model.views.push(view);
+            let channel = place_strip(&mut fixture, model, stripped.id, named);
+
+            let app = &fixture.app;
+            assert_ne!(channel, here);
+            assert_eq!(app.durable.active_channel, Some(here), "named: {named}");
+            assert_eq!(app.active_workspace, workspace);
+            assert_eq!(app.workspace.focused(), Some(shown), "named: {named}");
+            assert_eq!(
+                app.workspace.order().collect::<Vec<_>>(),
+                open.each_ref().map(|pane| pane.id)
+            );
+        }
+    }
+
     /// A strip's panes the daemon already lists wait for the project's rows,
     /// which say what checkout they are in, and are asked about when those load.
     #[test]
