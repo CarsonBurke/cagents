@@ -2,11 +2,11 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AccountsHistory, AgentSchedule, AgentSettings, AgentSubmitImages, AgentSubmitImagesReply, ArtifactShow, AttachCheckedTerminal,
-    AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
-    AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
-    AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
-    CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
+    AccountsHistory, AgentSchedule, AgentSettings, AgentSubmitImages, AgentSubmitImagesReply,
+    ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson,
+    AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup,
+    AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply,
+    CandidateList, CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
     ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
     ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, MobileSessions,
     NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,

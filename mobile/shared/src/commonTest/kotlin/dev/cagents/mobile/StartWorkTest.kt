@@ -180,7 +180,7 @@ class StartWorkTest {
         val unknown = start.await().exceptionOrNull() as StartFailed
         assertEquals(StartStep.Agent, unknown.step)
         assertEquals(
-            "workstation couldn't tell whether the agent started. Try again to find out; if it still can't, look in the channel, or start over for a new one.",
+            "workstation couldn't tell whether the agent started. Send again to find out; if it still can't, look in the channel, or start over for a new one.",
             unknown.describe("workstation"),
         )
 
@@ -236,7 +236,7 @@ class StartWorkTest {
         connection.hangUp()
         val dropped = start.await().exceptionOrNull() as StartFailed
         assertTrue(dropped.uncertain)
-        assertEquals("The answer was lost, so the agent may have started. Try again to find out; it won't start a second one.", dropped.describe("desk"))
+        assertEquals("The answer was lost, so the agent may have started. Send again to find out; it won't start a second one.", dropped.describe("desk"))
         assertTrue(starter.memory.agentFixed)
 
         // Kept with the sheet as the app is ended, and started again: the same agent, with the same key.
@@ -355,6 +355,13 @@ class StartWorkTest {
         assertNotEquals(first.param("idempotency_key"), session.param("idempotency_key"))
         connection.send("""{"type":"ok","id":${session.id},"agent":"a2"}""")
         start.await().getOrThrow()
+
+        // The worktree kept doesn't fix another branch the computer refuses to make.
+        starter.startOver()
+        start = async { runCatching { starter.start(newChannel.copy(place = StartPlace.NewChannel(PROJECT, "", Checkout.NewWorktree("taken")))) } }
+        connection.error(connection.expect("worktree.create"), "bad_request", "That branch already exists")
+        assertTrue((start.await().exceptionOrNull() as StartFailed).branchRefused)
+        assertFalse(starter.memory.placeFixed)
     }
 
     @Test
@@ -468,7 +475,7 @@ class StartWorkTest {
         val controller = RemoteController(backgroundScope, bridge, ControllerConfig(pingInterval = 10.hours), Random(1), testScheduler.timeSource)
         val failed = runCatching { WorkStarter(controller, newId).start(newChannel) }.exceptionOrNull() as StartFailed
         assertFalse(failed.uncertain)
-        assertEquals("Not connected to workstation. Try again once it reconnects.", failed.describe("workstation"))
+        assertEquals("Not connected to workstation. Send again once it reconnects.", failed.describe("workstation"))
     }
 
     @Test
@@ -793,6 +800,10 @@ class StartWorkTest {
         assertNull(branchProblem("release-1.2_rc"))
         assertEquals("A branch name can't start or end with a space.", branchProblem("fix "))
         listOf("-x", "fix totals", "fix/ümlaut", "a".repeat(81), "..").forEach { assertTrue(branchProblem(it) != null, it) }
+        // What Git refuses, once no more typing could mend it.
+        listOf("bad..name", "/fix", "fix//totals", ".fix", "fix/.totals", "fix.lock", "fix.lock/totals")
+            .forEach { assertTrue(branchProblem(it) != null, it) }
+        listOf("fix/", "v1.", "fix/totals.locked", "v1.2").forEach { assertNull(branchProblem(it), it) }
         assertEquals("One line", channelTitleInput("One\nline"))
         assertEquals(200, channelTitleInput("x".repeat(300)).length)
         // The bidirectional marks the computer refuses, which could make a name read otherwise.

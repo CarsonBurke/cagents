@@ -101,6 +101,7 @@ import dev.cagents.mobile.client.ResolvedStart
 import dev.cagents.mobile.client.StartChoices
 import dev.cagents.mobile.client.StartFailed
 import dev.cagents.mobile.client.StartMemory
+import dev.cagents.mobile.client.StartPlace
 import dev.cagents.mobile.client.StartRequest
 import dev.cagents.mobile.client.StartStep
 import dev.cagents.mobile.client.Started
@@ -265,6 +266,8 @@ internal class StartOptions(
 internal data class StartProgress(
     val busy: Boolean = false,
     val error: String? = null,
+    /** The new worktree's branch, when the computer wouldn't make one on it. */
+    val refusedBranch: String? = null,
     val memory: StartMemory = StartMemory(),
     val started: Started? = null,
 )
@@ -358,7 +361,7 @@ internal class NewWorkRun(
     /** Starts [request], once at a time; [label] names what starts while it does. */
     fun start(request: StartRequest, label: String) {
         if (_progress.value.busy || _progress.value.started != null) return
-        _progress.update { it.copy(busy = true, error = null) }
+        _progress.update { it.copy(busy = true, error = null, refusedBranch = null) }
         scope.launch {
             try {
                 val started = starter.start(request)
@@ -368,7 +371,8 @@ internal class NewWorkRun(
             } catch (e: StartFailed) {
                 // Refused now, an agent asked for before may still have started.
                 val stillUnsure = !e.uncertain && e.step == StartStep.Agent && starter.memory.agentFixed
-                failed(if (stillUnsure) "${describe(e)} $EARLIER_MAY_HAVE_STARTED" else describe(e))
+                val branch = ((request.place as? StartPlace.NewChannel)?.checkout as? Checkout.NewWorktree)?.branch
+                failed(if (stillUnsure) "${describe(e)} $EARLIER_MAY_HAVE_STARTED" else describe(e), branch?.takeIf { e.branchRefused })
             } catch (e: CancellationException) {
                 _progress.update { it.copy(busy = false, memory = starter.memory) }
                 throw e
@@ -378,10 +382,10 @@ internal class NewWorkRun(
         }
     }
 
-    private suspend fun failed(error: String) {
+    private suspend fun failed(error: String, refusedBranch: String? = null) {
         // Kept first: once the sheet can close, nothing of it is written after it is forgotten.
         keep(starter.memory, error)
-        _progress.value = StartProgress(error = error, memory = starter.memory)
+        _progress.value = StartProgress(error = error, refusedBranch = refusedBranch, memory = starter.memory)
     }
 
     /** Forgets the start under way, so the next is a new one; see [WorkStarter.startOver]. */
@@ -463,13 +467,13 @@ internal class NewWorkRuns(
 }
 
 private const val STOPPED_MID_START =
-    "The app was closed before it heard back, so the agent may have started. Try again to find out; it won't start a second."
+    "The app was closed before it heard back, so the agent may have started. Send again to find out; it won't start a second."
 
 private const val STOPPED_CHANNEL_MADE =
-    "The app was closed while starting. The channel is made; Try again carries on in it."
+    "The app was closed while starting. The channel is made; sending again carries on in it."
 
 private const val STOPPED_MID_CHANNEL =
-    "The app was closed before it heard back, so the channel may have been made. Try again carries on without making it twice."
+    "The app was closed before it heard back, so the channel may have been made. Sending again carries on without making it twice."
 
 private const val EARLIER_MAY_HAVE_STARTED =
     "An earlier try may have started it all the same, so look in the channel before starting over."
@@ -761,7 +765,9 @@ internal fun NewWorkSheet(
                 }
             }
             if (newChannel && resolved?.checkout == CheckoutChoice.New) {
+                // Why is by the composer; the name stays marked until it is another.
                 val problem = branchProblem(branch)
+                    ?: "Try another branch name.".takeIf { shownBranch.isNotEmpty() && shownBranch == progress.refusedBranch }
                 val name = remember { FocusRequester() }
                 LaunchedEffect(revealed) {
                     if (revealed == Revealed.Branch) {
@@ -815,12 +821,11 @@ internal fun NewWorkSheet(
             // By the composer, so it is in view with what to do about it.
             progress.error?.let { message ->
                 SheetProblem(message)
-                // What may have been made can be left behind, when it can't be found or finished.
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.End) {
-                    if (mayHaveMade && !busy && started == null) {
+                // What may have been made can be left behind, when it can't be found or finished. Send tries again.
+                if (mayHaveMade && !busy && started == null) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.End) {
                         TextButton(onClick = { confirmStartOver = true }) { Text("Start over") }
                     }
-                    TextButton(onClick = start, enabled = canStart) { Text("Try again") }
                 }
             }
             val starting = busy || started != null
@@ -896,7 +901,7 @@ internal fun NewWorkSheet(
                     // A computer that can't take a choice still says what would start.
                     AgentControls(resolved, where, enabled = !agentFixed, choosesModel = !remote.lacks(Feature.StartChoices), pick)
                     if (progress.memory.agentFixed && !busy) {
-                        Hint("Kept as it was, in case it started. Trying again finds out without starting a second.")
+                        Hint("Kept as it was, in case it started. Sending again finds out without starting a second.")
                     }
                 }
             }

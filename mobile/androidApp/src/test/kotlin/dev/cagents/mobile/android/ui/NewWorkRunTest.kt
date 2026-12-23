@@ -59,8 +59,10 @@ class NewWorkRunTest {
     /** Each agent asked for, to answer as the test needs. */
     private val asked = mutableListOf<Pair<Call.StartSession, CompletableDeferred<StartedAgent>>>()
     private val channels = mutableListOf<String>()
+    private var refusal: RemoteError? = null
     private val computer = object : StartRemote {
-        override suspend fun createWorktree(project: String, branch: String) = branch
+        override suspend fun createWorktree(project: String, branch: String) =
+            refusal?.let { throw RequestFailed(it) } ?: branch
         override suspend fun createChannel(request: Call.CreateChannel) = request.channel.also { channels += it }
         override suspend fun startSession(request: Call.StartSession) =
             CompletableDeferred<StartedAgent>().also { asked += request to it }.await()
@@ -166,6 +168,26 @@ class NewWorkRunTest {
         app.runs.close("a")
         settle()
         assertEquals(Draft(PROMPT), kept())
+        app.cancel()
+    }
+
+    @Test
+    fun aRefusedBranchIsNamedUntilTheNextTry() = runTest {
+        val app = app()
+        val run = app.sheet("a")
+        type(run, PROMPT)
+        val onBranch = request.copy(place = StartPlace.NewChannel("shop", "", Checkout.NewWorktree("fix/totals")))
+        // Only a refusal of the worktree itself is about its branch.
+        for ((code, named) in listOf(ErrorCode.Unavailable to null, ErrorCode.BadRequest to "fix/totals")) {
+            refusal = RemoteError(code, "No.")
+            run.start(onBranch, "Claude Code")
+            while (run.progress.value.busy) settle()
+            assertEquals("No." to named, run.progress.value.error to run.progress.value.refusedBranch)
+        }
+        refusal = null
+        run.start(onBranch, "Claude Code")
+        assertNull(run.progress.value.refusedBranch)
+        asks(1)
         app.cancel()
     }
 

@@ -90,6 +90,10 @@ class StartFailed(val step: StartStep, override val cause: Exception) : Exceptio
      */
     val uncertain: Boolean
         get() = (cause is ConnectionLost && !cause.unsent) || (cause as? RequestFailed)?.code == ErrorCode.OutcomeUnknown
+
+    /** Whether the computer wouldn't make the worktree as asked, so another branch name is what may help. */
+    val branchRefused: Boolean
+        get() = step == StartStep.Worktree && (cause as? RequestFailed)?.code == ErrorCode.BadRequest
 }
 
 /** What a start's agent is, apart from its first message. */
@@ -291,7 +295,9 @@ class WorkStarter(
                 // attempt may have made stays fixed; the rest is the person's
                 // to change. A refusal after a lost answer, such as the
                 // computer being busy, says nothing about that answer.
-                val madeSomething = memory.madeChannel != null || memory.worktrees.isNotEmpty() || memory.placeUnsure
+                val checkout = memory.place?.checkout as? Checkout.NewWorktree
+                val madeWorktree = memory.worktrees.any { it.project == memory.place?.project && it.branch == checkout?.branch }
+                val madeSomething = memory.madeChannel != null || madeWorktree || memory.placeUnsure
                 update(memory.copy(place = memory.place?.takeIf { madeSomething }, agent = memory.agent.takeIf { memory.agentUnsure }))
             }
             throw e
@@ -365,17 +371,17 @@ fun pairAgainToStartWork(computer: String): String =
 fun StartFailed.describe(computer: String, withheld: Boolean = false): String {
     if (uncertain) {
         return when (step) {
-            StartStep.Worktree -> "The answer about the new worktree was lost. Try again to carry on; nothing is made twice."
-            StartStep.Channel -> "The answer about the new channel was lost. Try again to carry on; nothing is made twice."
+            StartStep.Worktree -> "The answer about the new worktree was lost. Send again to carry on; nothing is made twice."
+            StartStep.Channel -> "The answer about the new channel was lost. Send again to carry on; nothing is made twice."
             // The computer answered that it can't tell, which asking again may not settle.
             StartStep.Agent -> if (cause is RequestFailed) {
-                "${computer.ifBlank { "The computer" }} couldn't tell whether the agent started. Try again to find out; if it still can't, look in the channel, or start over for a new one."
+                "${computer.ifBlank { "The computer" }} couldn't tell whether the agent started. Send again to find out; if it still can't, look in the channel, or start over for a new one."
             } else {
-                "The answer was lost, so the agent may have started. Try again to find out; it won't start a second one."
+                "The answer was lost, so the agent may have started. Send again to find out; it won't start a second one."
             }
         }
     }
-    if (cause is ConnectionLost) return "Not connected to ${computer.ifBlank { "the computer" }}. Try again once it reconnects."
+    if (cause is ConnectionLost) return "Not connected to ${computer.ifBlank { "the computer" }}. Send again once it reconnects."
     val error = (cause as? RequestFailed)?.error
     if (error?.code == ErrorCode.UnknownOp) return unknownOpHint(computer)
     if (error?.code == ErrorCode.NotAllowed && withheld) return pairAgainToStartWork(computer)
@@ -466,7 +472,16 @@ fun branchProblem(branch: String): String? {
     val folder = branch.replace('/', '-')
     val fits = folder.length <= 80 && folder != "." && folder != ".." && !folder.startsWith('-') &&
         folder.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' || it == '.' }
-    return if (fits) null else "A branch name can have at most 80 letters, digits, dots, hyphens, underscores or slashes, and can't start with a hyphen."
+    val parts = branch.split('/')
+    return when {
+        !fits -> "A branch name can have at most 80 letters, digits, dots, hyphens, underscores or slashes, and can't start with a hyphen."
+        // What Git refuses besides, but for a slash or dot at the end, which more may yet follow.
+        ".." in branch -> "A branch name can't have two dots in a row."
+        parts.dropLast(1).any(String::isEmpty) -> "A branch name can't start with a slash or have two in a row."
+        parts.any { it.startsWith('.') } -> "No part of a branch name can start with a dot."
+        parts.any { it.endsWith(".lock") } -> "No part of a branch name can end with .lock."
+        else -> null
+    }
 }
 
 /**
