@@ -327,12 +327,7 @@ impl Cagents {
         // `SidebarAction`s that arrive right here, so refusing
         // everything while it is up would strand it with no way out - a
         // worse fault than the one this guard exists for.
-        // The pointer's coming and going is reported whatever is open, so a
-        // hold does not outlast the dialog.
-        if self.modal_is_open()
-            && !action.answers_confirmation()
-            && !matches!(action, SidebarAction::ListHover(_))
-        {
+        if self.modal_is_open() && !action.answers_confirmation() && !action.is_report() {
             return ControlFlow::Break(Task::none());
         }
         // Nothing reaches the primary, or this computer's disk, for another
@@ -793,7 +788,7 @@ impl Cagents {
             | SidebarAction::CommitEditorCursor { .. }
             | SidebarAction::CommitSubjectEditorAction { .. }
             | SidebarAction::CommitEditorAction { .. }
-            | SidebarAction::AmendChanged { .. }
+            | SidebarAction::AmendedMessageRead { .. }
             | SidebarAction::PublishRemoteChanged { .. }
             | SidebarAction::PublishBranchChanged { .. }
             | SidebarAction::CancelPublish
@@ -849,34 +844,13 @@ impl Cagents {
                 self.open_working_change(key, path, area, opener)
             }
             SidebarAction::Stage { key, selection } => {
-                let Some(operation) = self.begin_mutation(&key, MutationKind::Stage, None) else {
-                    return ControlFlow::Break(Task::none());
-                };
-                Self::stage_task(key, operation, selection)
+                self.change_index(key, IndexChangeKind::Stage, selection)
             }
             SidebarAction::ConfirmStageConflictMarkers { key, selection } => {
-                let Some(operation) = self.begin_mutation(&key, MutationKind::Stage, None) else {
-                    return ControlFlow::Break(Task::none());
-                };
-                let request = StageRequest {
-                    worktree: key.canonical_path.clone(),
-                    selection,
-                };
-                self.mutation_task(
-                    key,
-                    operation,
-                    MutationOperation::MarkResolved,
-                    RepositoryRequest::StageWithConflictMarkers(request),
-                    |reply| {
-                        (
-                            mutation_report(
-                                MutationOperation::MarkResolved,
-                                reply.and_then(RepositoryReply::into_mutation),
-                            ),
-                            false,
-                        )
-                    },
-                )
+                self.change_index(key, IndexChangeKind::MarkResolved, selection)
+            }
+            SidebarAction::Unstage { key, selection } => {
+                self.change_index(key, IndexChangeKind::Unstage, selection)
             }
             SidebarAction::ConfirmAbortOperation { key, kind } => {
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Abort, None) else {
@@ -948,30 +922,6 @@ impl Cagents {
                     (mutation_report(action, outcome), applied)
                 })
             }
-            SidebarAction::Unstage { key, selection } => {
-                let Some(operation) = self.begin_mutation(&key, MutationKind::Unstage, None) else {
-                    return ControlFlow::Break(Task::none());
-                };
-                let request = UnstageRequest {
-                    worktree: key.canonical_path.clone(),
-                    selection,
-                };
-                self.mutation_task(
-                    key,
-                    operation,
-                    MutationOperation::Unstage,
-                    RepositoryRequest::Unstage(request),
-                    |reply| {
-                        (
-                            mutation_report(
-                                MutationOperation::Unstage,
-                                reply.and_then(RepositoryReply::into_mutation),
-                            ),
-                            false,
-                        )
-                    },
-                )
-            }
             // The only arm that takes work away, and the only one the
             // dialog can raise: `RequestDiscard` builds the request
             // with `confirmed: false`, the dialog rebuilds it with
@@ -1003,11 +953,12 @@ impl Cagents {
                     worktree: key.canonical_path.clone(),
                     message,
                 };
+                let amends = self.commit_to_amend(&key).filter(|_| amend);
                 self.mutation_task(
                     key,
                     operation,
                     MutationOperation::Commit,
-                    RepositoryRequest::Commit { request, amend },
+                    RepositoryRequest::Commit { request, amend, amends },
                     |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
                 )
             }
@@ -1032,6 +983,7 @@ impl Cagents {
                     |reply| (push_report(reply.and_then(RepositoryReply::into_push)), false),
                 )
             }
+            SidebarAction::AmendChanged { key, .. } => self.load_amended_message(&key),
             SidebarAction::CancelMutation { key } => {
                 self.cancel_mutation(&key);
                 Task::none()

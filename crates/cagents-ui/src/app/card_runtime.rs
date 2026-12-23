@@ -652,6 +652,7 @@ pub(super) struct SourceControlMutation {
     pub(super) commit_revision: Option<u64>,
     pub(super) cancellation: CancellationToken,
     pub(super) wait: sidebar::MutationWait,
+    pub(super) queue: super::index_changes::IndexQueue,
 }
 
 /// Focus that the pointer passing over a pane gave it. The person has not

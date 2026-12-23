@@ -1883,7 +1883,7 @@ pub(super) fn install_workspace(
 }
 
 /// Shows the sidebar's panel fixture and returns its active worktree.
-fn install_panel(app: &mut Cagents) -> ActiveWorktreeKey {
+pub(super) fn install_panel(app: &mut Cagents) -> ActiveWorktreeKey {
     app.sidebar_model = sidebar::test_support::panel_model();
     app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
     app.sidebar_state.active_worktree().unwrap().clone()
@@ -13326,6 +13326,7 @@ async fn cancelling_from_the_panel_stops_the_running_hook() {
                 message: "second".into(),
             },
             amend: false,
+            amends: None,
         },
         |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
     );

@@ -67,7 +67,7 @@ mod project_list;
 mod rail;
 mod source_control;
 pub use source_control::{
-    MutationOperation, MutationReport, MutationReportOutcome, commit_report,
+    IndexClicks, MutationOperation, MutationReport, MutationReportOutcome, commit_report,
     join_mutation_failures, mutation_report, push_report,
 };
 mod state;
@@ -2771,6 +2771,12 @@ impl MutationKind {
 }
 
 impl MutationKind {
+    /// Whether stage and unstage clicks can wait behind it: it leaves the
+    /// rows they were made on as they are.
+    pub fn queues_index_changes(self) -> bool {
+        matches!(self, Self::Stage | Self::Unstage | Self::Push)
+    }
+
     /// Whether it replaces files in the worktree, which must not be edited
     /// meanwhile and are read again afterwards.
     pub fn rewrites_files(self) -> bool {
@@ -3076,6 +3082,21 @@ struct CommitDraft {
     /// draft adopted it, with the revision it was adopted at. A draft still
     /// at that revision is Git's text rather than the user's.
     adopted: Option<(String, u64)>,
+    /// What this draft amends, while Amend is ticked.
+    amended: Option<AmendedCommit>,
+}
+
+/// The commit an amending draft replaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AmendedCommit {
+    /// The last commit when the draft was begun for it. A message written for
+    /// this one must not end up on another.
+    head: String,
+    /// The revision the draft took this commit's own message at: a draft
+    /// still there holds Git's text rather than the user's.
+    revision: Option<u64>,
+    /// Its message couldn't be read, and is worth asking for again.
+    unread: bool,
 }
 
 /// The exact ordered roots the projection owns, borrowed on a cache hit.
@@ -4163,6 +4184,14 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         action: cosmic::iced::widget::text_editor::Action,
     },
+    /// The message of `head`, the last commit, read for a draft that amends
+    /// it.
+    AmendedMessageRead {
+        key: ActiveWorktreeKey,
+        head: String,
+        /// `None` when it couldn't be read.
+        message: Option<String>,
+    },
     AmendChanged {
         key: ActiveWorktreeKey,
         amend: bool,
@@ -4223,6 +4252,13 @@ pub enum SidebarAction {
 }
 
 impl SidebarAction {
+    /// Whether this reports something rather than asks for it, so that it is
+    /// taken whatever dialog or menu is open: the pointer's coming and going,
+    /// which must not leave a hold behind, and a message read for a draft.
+    pub fn is_report(&self) -> bool {
+        matches!(self, Self::ListHover(_) | Self::AmendedMessageRead { .. })
+    }
+
     /// Whether this action answers one of the sidebar's own confirmation
     /// dialogs (discard or destructive Git confirmation).
     ///

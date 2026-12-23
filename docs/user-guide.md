@@ -351,8 +351,13 @@ The Source control and Files views:
   The commit form has separate subject and optional description fields.
   Drafts stay with their worktree when you navigate elsewhere. You can edit the
   next draft while a commit runs; success clears only the submitted draft.
+  **Amend** fills an empty message with the last commit's. If the last commit
+  changes after you edit that message, untick **Amend** and tick it again to
+  amend the new one.
   A running Git command keeps its progress and blocks another command in that
-  worktree until it finishes, including after leaving and returning.
+  worktree until it finishes, including after leaving and returning. Files you
+  stage or unstage during a push, or while others are being staged, wait their
+  turn instead.
   `Ctrl+Enter` commits when either field is focused and staged changes are ready.
 
 File lists support **Tree** and **Flat** modes, and filters open from their

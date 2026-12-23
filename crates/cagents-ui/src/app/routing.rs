@@ -248,7 +248,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
         Message::PullRequestReview { action, .. } => !action.allowed_while_modal(),
         Message::Sidebar(action) | Message::InspectorSidebar(_, action) => {
-            !action.answers_confirmation() && !matches!(action, SidebarAction::ListHover(_))
+            !action.answers_confirmation() && !action.is_report()
         }
         #[cfg(target_os = "linux")]
         Message::BrowserBack(_)

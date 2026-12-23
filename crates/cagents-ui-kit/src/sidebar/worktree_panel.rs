@@ -2440,11 +2440,9 @@ fn changes_section<'a>(
         // can still be reworded: amending brings the box back for it. Not
         // once it is pushed, where amending would split the branch from its
         // upstream so that a plain push could no longer send it.
-        let pushed = source.upstream.is_some()
-            && matches!(source.tracking, TrackingState::Compared { ahead: 0, .. });
         if source.head_oid.is_some()
             && source.operation.is_none()
-            && !pushed
+            && !source.head_is_pushed()
             && !offers_commit(state, source)
         {
             column = column.push(
@@ -2779,41 +2777,47 @@ fn change_row_view<'a>(
     let mut status = widget::row::with_capacity(3)
         .align_y(Alignment::Center)
         .spacing(space::XS);
-    status = status.push(
-        if row.entry.conflict.is_none()
-            && matches!(row.entry.kind, ChangeKind::Added | ChangeKind::Untracked)
-        {
-            status_icon(Icon::AddedFile, "Added file", tone)
-        } else {
-            semantic_caption(
-                if row.entry.conflict.is_some() {
-                    "U"
-                } else {
-                    &chrome.status
-                },
-                tone,
-            )
-        },
-    );
-    if let Some(split) = chrome.counts_split {
-        status = status
-            .push(semantic_caption(
-                &chrome.counts[..split],
-                BadgeTone::Success,
-            ))
-            .push(semantic_caption(
-                &chrome.counts[split + 1..],
-                BadgeTone::Danger,
-            ));
-    } else if !chrome.counts.is_empty() {
-        status = status.push(semantic_caption(
-            &*chrome.counts,
-            if chrome.counts.starts_with('+') {
-                BadgeTone::Success
+    if let Some(pending) = source.pending_index_change(area, &row.entry.path) {
+        // It stays where it is until Git has settled every click, so the
+        // next row to press doesn't move from under the pointer.
+        status = status.push(semantic_caption(pending, BadgeTone::Neutral));
+    } else {
+        status = status.push(
+            if row.entry.conflict.is_none()
+                && matches!(row.entry.kind, ChangeKind::Added | ChangeKind::Untracked)
+            {
+                status_icon(Icon::AddedFile, "Added file", tone)
             } else {
-                BadgeTone::Danger
+                semantic_caption(
+                    if row.entry.conflict.is_some() {
+                        "U"
+                    } else {
+                        &chrome.status
+                    },
+                    tone,
+                )
             },
-        ));
+        );
+        if let Some(split) = chrome.counts_split {
+            status = status
+                .push(semantic_caption(
+                    &chrome.counts[..split],
+                    BadgeTone::Success,
+                ))
+                .push(semantic_caption(
+                    &chrome.counts[split + 1..],
+                    BadgeTone::Danger,
+                ));
+        } else if !chrome.counts.is_empty() {
+            status = status.push(semantic_caption(
+                &*chrome.counts,
+                if chrome.counts.starts_with('+') {
+                    BadgeTone::Success
+                } else {
+                    BadgeTone::Danger
+                },
+            ));
+        }
     }
     let identity = panel_row(
         &*chrome.accessible_name,
@@ -2962,7 +2966,7 @@ fn group_commands_scoped<'a>(
                     area: group.area,
                     command: ChangeGroupCommand::Unstage,
                 },
-                modal_open || source.busy(),
+                modal_open || !source.accepts_index_changes(),
             ),
             id: scope.id(&chrome.unstage_all_id, "panel.group.unstage", &suffix),
         });
@@ -2976,7 +2980,7 @@ fn group_commands_scoped<'a>(
                     area: group.area,
                     command: ChangeGroupCommand::Stage,
                 },
-                modal_open || source.busy(),
+                modal_open || !source.accepts_index_changes(),
             ),
             id: scope.id(&chrome.stage_all_id, "panel.group.stage", &suffix),
         });
@@ -3008,7 +3012,11 @@ pub fn resolve_group_command(
     let SidebarAction::ChangeGroup { key, area, command } = action else {
         return None;
     };
-    if key != &source.key || source.busy() {
+    let refused = match command {
+        ChangeGroupCommand::Discard => source.busy(),
+        _ => !source.accepts_index_changes(),
+    };
+    if key != &source.key || refused {
         return None;
     }
     let group = source.group(*area)?;
@@ -3016,15 +3024,29 @@ pub fn resolve_group_command(
         return None;
     }
     let selection = || group.rows().iter().map(ChangeRow::selection).collect();
+    // Git would refuse to stage or unstage some of those already clicked a
+    // second time, and the rest with them.
+    let unclicked = || {
+        let rows = group.rows().iter();
+        let selection: Vec<_> = rows
+            .filter(|row| {
+                source
+                    .pending_index_change(*area, &row.entry.path)
+                    .is_none()
+            })
+            .map(ChangeRow::selection)
+            .collect();
+        (!selection.is_empty()).then_some(selection)
+    };
     match command {
         ChangeGroupCommand::Stage if *area != ChangeArea::Staged => Some(SidebarAction::Stage {
             key: key.clone(),
-            selection: selection(),
+            selection: unclicked()?,
         }),
         ChangeGroupCommand::Unstage if *area == ChangeArea::Staged => {
             Some(SidebarAction::Unstage {
                 key: key.clone(),
-                selection: selection(),
+                selection: unclicked()?,
             })
         }
         ChangeGroupCommand::Discard
@@ -3065,6 +3087,9 @@ fn row_commands_scoped<'a>(
         area,
         row.entry.path.as_path().display()
     );
+    if source.pending_index_change(area, &row.entry.path).is_some() {
+        return Vec::new();
+    }
     let mut commands = Vec::with_capacity(2);
     if area == ChangeArea::Staged {
         commands.push(IconCommand {
@@ -3075,7 +3100,7 @@ fn row_commands_scoped<'a>(
                     key: key.clone(),
                     selection: vec![row.selection()],
                 },
-                modal_open || source.busy(),
+                modal_open || !source.accepts_index_changes(),
             ),
             id: scope.id(&chrome.unstage_id, "panel.change.unstage", &suffix),
         });
@@ -3088,7 +3113,7 @@ fn row_commands_scoped<'a>(
                     key: key.clone(),
                     selection: vec![row.selection()],
                 },
-                modal_open || source.busy(),
+                modal_open || !source.accepts_index_changes(),
             ),
             id: scope.id(&chrome.stage_id, "panel.change.stage", &suffix),
         });
@@ -3385,6 +3410,7 @@ fn changes_footer<'a>(
     // Git refuses to amend in the middle of a merge, cherry-pick or rebase,
     // so a ticked Amend waits until the operation is over.
     let amending = draft.amend && source.operation.is_none();
+    let amends_another = amending && state.amends_another_commit(source);
     let continuing = source.commits_by_continuing();
     // With nothing staged, Continue commits nothing for the step and the
     // message is not used, so it needs none.
@@ -3395,7 +3421,7 @@ fn changes_footer<'a>(
         && (if continuing {
             source.conflict_count() == 0 && !source.has_unstaged_changes()
         } else if amending {
-            source.head_oid.is_some() && source.conflict_count() == 0
+            source.head_oid.is_some() && source.conflict_count() == 0 && !amends_another
         } else {
             source.has_commit_content()
         });
@@ -3556,6 +3582,8 @@ fn changes_footer<'a>(
             Some(OperationKind::Revert) => "Commit to conclude the revert",
             _ => "Commit to conclude the merge",
         }
+    } else if amends_another {
+        "The last commit has changed"
     } else if !can_commit && amending && source.head_oid.is_none() {
         "No commit to amend"
     } else {
@@ -3585,6 +3613,23 @@ fn changes_footer<'a>(
 
     if has_subject {
         column = column.push(commit_input);
+    }
+    let warning = if amends_another {
+        Some(
+            "The last commit has changed since you began this message. To amend the new one, untick Amend and tick it again.",
+        )
+    } else {
+        (amending && source.head_is_pushed()).then_some(
+            "The last commit is already pushed. After amending it, a normal push will be refused.",
+        )
+    };
+    if let Some(warning) = warning {
+        column = column.push(
+            design::caption(warning)
+                .class(theme::Text::Custom(design::warning_text))
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .width(Length::Fill),
+        );
     }
     // Amending needs a commit; an unborn branch has none to offer, and Git
     // will not amend while an operation is stopped.

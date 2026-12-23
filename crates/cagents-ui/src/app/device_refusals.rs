@@ -84,6 +84,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::CommitSubjectEditorAction { key, .. }
         | A::CommitEditorAction { key, .. }
         | A::AmendChanged { key, .. }
+        | A::AmendedMessageRead { key, .. }
         | A::Commit { key, .. }
         | A::Push { key, .. }
         | A::CancelMutation { key }
