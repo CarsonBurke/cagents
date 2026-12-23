@@ -484,6 +484,8 @@ class AgentNotifications(
      */
     @Synchronized
     fun appOpened() {
+        // Asked again now: the lock may have closed, or the person left, since what led here.
+        if (!inApp()) return
         val active = manager.activeNotifications
         val showing = agentsShowing(active)
         showing.forEach { (computer, sessions) ->
