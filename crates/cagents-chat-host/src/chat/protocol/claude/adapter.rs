@@ -125,8 +125,9 @@ impl Adapter for Claude {
         self.controls
             .retain(|_, request| interrupt_generation(request) != Some(generation));
         // A named abort can arrive in a success envelope. The turn ended
-        // early, but only the matching reply can attribute that to Stop.
-        ended.outcome = crate::notifications::Kind::Failed;
+        // early, but only the matching reply can attribute that to Stop, and
+        // the reader asked for one, so it is no failure to try again either.
+        ended.outcome = crate::notifications::Kind::Interrupted;
         let reason = "Claude ended the turn before confirming Stop";
         ended.abort_diagnostic = Some(match ended.abort_diagnostic.take() {
             Some(detail) => format!("{reason}. {detail}"),
@@ -506,19 +507,16 @@ impl Adapter for Claude {
         if self.history_only {
             self.observe_title(&mut step);
             let reason = if self.forced_history {
-                "Saved conversation history is read-only; no provider was started.".to_owned()
+                "Saved conversation history is read-only; no provider was started.".into()
             } else {
-                format!(
-                    "The saved working directory {} is unavailable. Conversation history is read-only.",
-                    self.cwd.display()
-                )
+                chat::ReadOnlyReason::FolderMissing(self.cwd.clone())
             };
             step.events.push(Event::ReadOnlyHistory {
                 reason: reason.clone(),
             });
             step.events.push(Event::Status {
                 busy: false,
-                detail: reason,
+                detail: reason.into(),
             });
             step.events.push(Event::Exited { code: None });
         } else {

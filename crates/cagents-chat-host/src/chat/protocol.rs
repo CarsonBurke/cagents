@@ -1424,6 +1424,10 @@ pub fn create_history_for_start(
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     match launch.provider {
         crate::agent::Provider::Claude => claude::create_history_for_start(launch),
+        crate::agent::Provider::Codex => codex::create_history_for_start(
+            launch,
+            "Saved conversation history is read-only; no provider was started.",
+        ),
         // An ACP agent replays a conversation only to the process serving it,
         // and keeps no history cagents could read without starting one.
         _ => {
@@ -1433,13 +1437,14 @@ pub fn create_history_for_start(
 }
 
 /// Reopen transcripts for an automation whose exact provider stop is
-/// already recorded. In this path Codex can read its rollout without starting
-/// or connecting to an app-server.
+/// already recorded.
 pub fn create_automation_history_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     match launch.provider {
-        crate::agent::Provider::Codex => codex::create_history_for_start(launch),
+        crate::agent::Provider::Codex => {
+            codex::create_history_for_start(launch, "This automation run has finished.")
+        }
         _ => create_history_for_start(launch),
     }
 }

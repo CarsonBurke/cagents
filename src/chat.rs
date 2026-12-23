@@ -27,6 +27,7 @@ pub mod plan;
 pub mod presentation;
 pub mod pricing;
 pub mod prompt_cache;
+mod read_only;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod readable;
 mod request_answer;
@@ -40,6 +41,7 @@ pub mod subject;
 pub mod tool_title;
 pub mod turn_outcome;
 pub mod unfinished;
+pub use read_only::ReadOnlyReason;
 pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
 pub use request_summary::{
     ApprovalLine, ApprovalTarget, CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION,
@@ -1227,7 +1229,8 @@ pub struct Snapshot {
     pub opening_title: Option<OpeningTitle>,
     pub error: Option<String>,
     /// Why this snapshot shows saved history without an executable provider.
-    /// Carried over IPC so every client explains the same read-only state.
+    /// Carried over IPC so every client explains the same read-only state;
+    /// [`ReadOnlyReason`] reads its kind back.
     #[serde(default)]
     pub read_only_reason: Option<String>,
     pub exited: bool,
@@ -2960,6 +2963,11 @@ pub const TURN_INTERRUPTED: &str = "Turn interrupted";
 /// [`TURN_INTERRUPTED`]; an older client takes it for an ordinary finish.
 pub const TURN_OUTCOME_UNKNOWN: &str = "Turn outcome unknown";
 
+/// The status detail of a conversation whose last turn the provider ended
+/// with a failure, whichever provider ran it. Clients read it from a
+/// snapshot's `detail`, as they read [`TURN_INTERRUPTED`].
+pub const TURN_FAILED: &str = "Turn failed";
+
 /// Evidence kept when a turn settled without a confirmed provider outcome.
 #[cfg(feature = "host")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -4211,7 +4219,7 @@ pub enum Event {
     AccountUsage(crate::account::LiveReport),
     /// The actor can page saved history but cannot execute provider commands.
     ReadOnlyHistory {
-        reason: String,
+        reason: ReadOnlyReason,
     },
     /// Whether the provider now takes commands. A provider refuses them
     /// while it connects or loads a conversation, and says so only by

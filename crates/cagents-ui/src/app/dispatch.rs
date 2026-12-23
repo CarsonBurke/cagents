@@ -114,7 +114,7 @@ impl Cagents {
         // Freeze user input, not lifecycle completions. Dropping a completed
         // save/Git/spawn result would strand that operation if another window vetoed.
         let closing = match message {
-            Message::CloseCard(card) => Some(card),
+            Message::CloseCard(card) | Message::EndCard(card) => Some(card),
             _ => None,
         };
         let sending = match &message {
@@ -1203,8 +1203,9 @@ impl Cagents {
                 }
                 self.apply_viewport(update, true, DurableChange::None)
             }
-            Message::CloseCard(_) if self.dialogs.dirty_repository_close.is_some() => Task::none(),
-            Message::CloseCard(id)
+            Message::CloseCard(_) | Message::EndCard(_)
+                if self.dialogs.dirty_repository_close.is_some() => Task::none(),
+            Message::CloseCard(id) | Message::EndCard(id)
                 if self
                     .cards
                     .get(&id)
@@ -1215,6 +1216,7 @@ impl Cagents {
             Message::UpdateUi(action) => self.update_update_ui(action),
             Message::UpdateResume(action) => self.update_update_resume(action),
             Message::MovedPane(action) => self.update_pane_follow(action),
+            Message::PutAway(action) => self.update_put_away(action),
             Message::NoticeRow(action) => {
                 // The pointer coming and going changes nothing but the row.
                 if matches!(action, notice_row::Action::Attended(_))
@@ -1708,15 +1710,11 @@ impl Cagents {
                         .map(cosmic::Action::App),
                 ])
             }
-            Message::CloseCard(id)
-                if self
-                    .card_state(id)
-                    .is_some_and(|state| matches!(state.kind, CardKind::Chat(_)))
-                    || self.chat_has_parked_runtime(id) =>
-            {
-                self.request_chat_close(id)
-            }
-            Message::CloseCard(id) => self.begin_card_close(id),
+            // A tab whose chat still has something going is only put away.
+            Message::CloseCard(id) => self
+                .put_away(id)
+                .unwrap_or_else(|| self.end_chat_asking(id)),
+            Message::EndCard(id) => self.end_chat_asking(id),
             Message::CloseCardUnasked(id) => self.close_card_unasked(id),
             Message::Slots(action) => self.handle_slots(action),
             Message::ConfirmTerminalClose => self.confirm_terminal_close(),
@@ -3512,6 +3510,7 @@ impl Cagents {
             self.reconcile_startup_pane_notice();
         }
         self.retire_pane_follow_notice();
+        self.settle_put_away();
         self.settle_notice_row();
         // A canonical save can arrive before the retry reply. Restore input
         // after either path retires the focused Retry save control.
@@ -3620,6 +3619,7 @@ impl Cagents {
         let limit_usage =
             projection_stage!("chat_limit_accounts", self.refresh_chat_limit_accounts());
         let signed_in = projection_stage!("chat_sign_ins", self.check_signed_in_chats());
+        let saved_views = projection_stage!("chat_saved_views", self.open_saved_views());
         // After everything above that may open, end or close a terminal or
         // change the accounts, so the frame looks the sign-ins up.
         let sign_ins = projection_stage!("sign_ins", self.sync_sign_ins());
@@ -3643,6 +3643,7 @@ impl Cagents {
             signed_in,
             sign_ins,
             sign_in_return,
+            saved_views,
             start_page,
         ])
     }

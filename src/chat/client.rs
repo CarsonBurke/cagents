@@ -1523,6 +1523,35 @@ impl ClientHandle {
         )
     }
 
+    /// Reads the saved conversation `launch` names, under an identity of its
+    /// own, so whichever chat last wrote it is neither attached nor ended.
+    /// Only a daemon that is already running is asked, and no provider starts.
+    pub fn open_saved_history(
+        endpoint: DeviceEndpoint,
+        launch: super::Launch,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        Self::connect_on(
+            endpoint,
+            chat_stream(endpoint, Intent::RestoreExisting)?,
+            Session {
+                id: crate::model::TerminalId::new(),
+                launch,
+                proof: None,
+                terminal: None,
+                owned_codex_listener: None,
+                native_continuity: super::NativeContinuity::ReconnectOnly,
+            },
+            Intent::OpenHistory,
+            None,
+            false,
+            None,
+            None,
+            None,
+            wake,
+        )
+    }
+
     pub fn resume_in_pane(
         endpoint: DeviceEndpoint,
         origin: ipc::PaneResumeOrigin,
@@ -1776,9 +1805,9 @@ impl ClientHandle {
                 || session.terminal.is_some()
                 || session.owned_codex_listener.is_some()
                 || session.native_continuity.retains_provider()
-                || !session.launch.reads_history_once_gone())
+                || !session.launch.opens_saved_history())
         {
-            return Err("Read-only history must name a saved Claude conversation".into());
+            return Err("Read-only history must name a saved Claude or Codex conversation".into());
         }
         let parked_codex_retry =
             intent == Intent::RetryStart && is_parked_codex_retry_source(&session);

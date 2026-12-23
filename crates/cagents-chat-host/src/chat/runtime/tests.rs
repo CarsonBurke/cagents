@@ -1410,19 +1410,25 @@ fn steps_left_running_by_an_ended_provider_read_as_stopped() {
 fn read_only_history_reason_survives_exit_and_snapshot_serialization() {
     let mut state = Snapshot::default();
     let mut indices = BTreeMap::new();
-    let reason = "The saved working directory is unavailable. Conversation history is read-only.";
+    let missing = crate::chat::ReadOnlyReason::FolderMissing("/work/shed".into());
+    let reason = String::from(missing.clone());
     apply_event(
         &mut state,
         &mut indices,
         Event::ReadOnlyHistory {
-            reason: reason.into(),
+            reason: missing.clone(),
         },
     );
     apply_event(&mut state, &mut indices, Event::Exited { code: None });
-    assert_eq!(state.read_only_reason.as_deref(), Some(reason));
+    assert_eq!(state.read_only_reason, Some(reason));
     let mut wire = serde_json::to_value(&state).unwrap();
     let restored: Snapshot = serde_json::from_value(wire.clone()).unwrap();
-    assert_eq!(restored.read_only_reason, state.read_only_reason);
+    assert_eq!(
+        restored
+            .read_only_reason
+            .map(crate::chat::ReadOnlyReason::from),
+        Some(missing)
+    );
     wire.as_object_mut().unwrap().remove("read_only_reason");
     let legacy: Snapshot = serde_json::from_value(wire).unwrap();
     assert!(legacy.read_only_reason.is_none());
@@ -2959,6 +2965,33 @@ fn a_settled_turn_without_an_outcome_says_so_until_the_next_turn() {
         },
     );
     assert_eq!(state.detail, crate::chat::TURN_INTERRUPTED);
+    apply_event(&mut state, &mut indices, Event::TurnStarted);
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::TurnFinished {
+            key: None,
+            outcome: Kind::Succeeded,
+        },
+    );
+    apply_event(
+        &mut state,
+        &mut indices,
+        status(false, "Claude turn complete"),
+    );
+    assert_eq!(state.detail, "Claude turn complete");
+
+    // A failure reads as one whatever the provider calls its idle state.
+    apply_event(&mut state, &mut indices, Event::TurnStarted);
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::TurnFinished {
+            key: None,
+            outcome: Kind::Failed,
+        },
+    );
+    assert_eq!(state.detail, crate::chat::TURN_FAILED);
     apply_event(&mut state, &mut indices, Event::TurnStarted);
     apply_event(
         &mut state,
@@ -6879,7 +6912,7 @@ sys.stdin.read()
     handle.command(Command::Interrupt).unwrap();
 
     let (run, state, result) = receive.recv_timeout(Duration::from_secs(15)).unwrap();
-    assert_eq!((run, state), (first, State::Failed));
+    assert_eq!((run, state), (first, State::Interrupted));
     assert_eq!(result.text, "Partial answer");
     assert_eq!(
         (result.usage.input_tokens, result.usage.output_tokens),

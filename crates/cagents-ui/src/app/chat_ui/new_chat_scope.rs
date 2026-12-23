@@ -1101,7 +1101,7 @@ impl Cagents {
             tasks.push(self.open_scope_picker(target, ScopeKind::Project, true));
         }
         let here = match current_device() {
-            "local" => "this device",
+            "local" => "this computer",
             name => name,
         };
         let mut notes = Vec::new();

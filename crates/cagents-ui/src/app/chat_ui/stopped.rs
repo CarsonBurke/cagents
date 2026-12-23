@@ -93,6 +93,15 @@ pub(super) enum Readiness {
     Cannot,
 }
 
+/// The folder a conversation needs back before it can continue, when that is
+/// what keeps it read-only.
+pub(super) fn missing_folder(snapshot: &Snapshot) -> Option<std::path::PathBuf> {
+    match chat::ReadOnlyReason::from(snapshot.read_only_reason.as_deref()?) {
+        chat::ReadOnlyReason::FolderMissing(folder) => Some(folder),
+        chat::ReadOnlyReason::Other(_) => None,
+    }
+}
+
 impl Runtime {
     /// Whether this card can take a message, and what must bring its
     /// provider back first. A stopped card answers as its pane does: with
@@ -112,6 +121,10 @@ impl Runtime {
             } else {
                 Readiness::Cannot
             };
+        }
+        // Its Resume works only once the person has put the folder back.
+        if !self.disconnected && missing_folder(&self.snapshot).is_some() {
+            return Readiness::Cannot;
         }
         let stopped = self.disconnected || self.provider_stopped();
         if self.start_blocked.is_some() || (stopped && self.auth_error().is_none()) {
@@ -203,10 +216,10 @@ impl Runtime {
         }
         if saved_history {
             return Stopped {
-                guidance: snapshot
-                    .read_only_reason
-                    .clone()
-                    .unwrap_or_else(|| "Saved conversation history is read-only.".into()),
+                guidance: snapshot.read_only_reason.as_deref().map_or_else(
+                    || "Saved conversation history is read-only.".into(),
+                    |reason| chat::ReadOnlyReason::from(reason).into(),
+                ),
                 primary: Some(("Resume conversation", Press::ResumeSaved, enabled)),
                 secondary: None,
                 primary_labels: &[],
@@ -216,7 +229,7 @@ impl Runtime {
             && self.connected()
         {
             return Stopped {
-                guidance: reason.clone(),
+                guidance: chat::ReadOnlyReason::from(reason.as_str()).to_string(),
                 primary: None,
                 secondary: None,
                 primary_labels: &[],
@@ -358,16 +371,32 @@ impl Runtime {
             reattach::Rejoin::Following | reattach::Rejoin::Lingering | reattach::Rejoin::Left => {}
         }
         let reattaching = rejoin.follows();
-        Stopped {
-            guidance: if reattaching {
-                format!(
-                    "Lost the connection to this chat. Reconnecting; {provider} may still be working, and your draft is kept."
-                )
-            } else {
-                format!(
+        // One this window never reached lost nothing here.
+        let lost = self.handle().is_some();
+        let guidance = if reattaching {
+            format!(
+                "Lost the connection to this chat. Reconnecting; {provider} may still be working, and your draft is kept."
+            )
+        } else {
+            match (lost, self.sends_by_reconnecting()) {
+                (false, true) => {
+                    format!("{provider} isn't connected. Send a message to continue.")
+                }
+                (false, false) => {
+                    format!(
+                        "{provider} isn't connected. Reconnect to continue; your draft is kept."
+                    )
+                }
+                (true, true) => format!(
+                    "Lost the connection to this chat. {provider} may still be working. Send a message to continue."
+                ),
+                (true, false) => format!(
                     "Lost the connection to this chat. {provider} may still be working; your draft is kept."
-                )
-            },
+                ),
+            }
+        };
+        Stopped {
+            guidance,
             primary: Some((
                 if reattaching {
                     "Reconnect now"
@@ -433,7 +462,7 @@ impl Runtime {
                     .into(),
             ));
         }
-        if self.can_send_after_idle_resume() {
+        if self.can_send_after_idle_resume() || self.sends_by_reconnecting() {
             return None;
         }
         if self.snapshot.read_only_reason.is_some()
@@ -473,6 +502,54 @@ impl Runtime {
         })
     }
 
+    /// Whether sending in this chat connects it first, and delivers the
+    /// message once it is back. Only where Reconnect alone would do: a chat
+    /// that needs an answer of the reader's, or still holds a message whose
+    /// connection was lost with it, asks for that first.
+    pub(super) fn sends_by_reconnecting(&self) -> bool {
+        self.connection_offer_stands()
+            && !self.provider_stopped()
+            && self.snapshot.read_only_reason.is_none()
+            && self.session.launch.session_id.is_some()
+            && self.queued.is_none()
+            && self.followups.is_empty()
+            && self.commands.is_idle()
+    }
+
+    /// Whether the pane's own line above the composer says this chat isn't
+    /// connected and leaves the way back to the reader. It then discloses why
+    /// under Details, which the transcript would only repeat.
+    pub(super) fn connection_offer_stands(&self) -> bool {
+        self.disconnected
+            && matches!(
+                self.rejoin,
+                reattach::Rejoin::Left | reattach::Rejoin::Lingering
+            )
+            && !self.closed_elsewhere
+            && !self.is_draft()
+            && self.start_blocked.is_none()
+            && !self.capacity_refused()
+            && self.auth_error().is_none()
+    }
+
+    /// Whether that line has the conversation's own error to disclose, so
+    /// the transcript leaves it out.
+    pub(super) fn connection_offer_discloses_error(&self) -> bool {
+        self.own_error().is_some() && self.connection_offer_stands()
+    }
+
+    /// Why this chat isn't connected, where the pane's line speaks for it.
+    pub(super) fn connection_failure(&self) -> Option<&failure::Incident> {
+        self.connection_offer_stands()
+            .then(|| {
+                self.failure_ui
+                    .incidents
+                    .iter()
+                    .find(|incident| incident.active_recovery)
+            })
+            .flatten()
+    }
+
     /// The step the pane above shows as the way back to a provider that
     /// can take `then` (a message, a side question), in the order it shows
     /// them: Retry after a provider limit, then the sign-in steps, then the
@@ -484,9 +561,14 @@ impl Runtime {
         if self.auth_error().is_some() {
             return Some(format!("Follow the sign-in steps above, then {then}."));
         }
-        let (label, _, enabled) = self
+        let (label, press, enabled) = self
             .stopped_with_offer(false, false, fresh_available)
             .primary?;
+        if press == Press::ResumeSaved && missing_folder(&self.snapshot).is_some() {
+            return Some(format!(
+                "Restore the folder this conversation ran in, press {label} above, then {then}."
+            ));
+        }
         Some(if enabled {
             format!("Press {label} above, then {then}.")
         } else {
@@ -526,6 +608,9 @@ impl Runtime {
         // The notice stays against the composer it is about. A disconnected
         // card reads no live saved history.
         if self.disconnected {
+            if self.connection_offer_stands() && self.connect == saved_view::Connect::Failed {
+                return self.connection_failed_card(shown(stopped));
+            }
             let enabled = self.offer_enabled(transitioning, false);
             let outage = reattach::Rejoin::ALL
                 .map(|rejoin| (rejoin, self.disconnected_offer(rejoin, enabled)));
@@ -535,26 +620,129 @@ impl Runtime {
                 };
                 let current = shown(stopped);
                 let group = alike(self.rejoin, &current);
+                // Sending connects it too, or the window does by itself, so
+                // the button is no more than another way.
+                let quiet = !group.1 && (self.rejoin.follows() || self.sends_by_reconnecting());
+                let notice = |state, details| {
+                    if quiet {
+                        self.quiet_notice(state, details)
+                    } else {
+                        self.stopped_notice(state, details)
+                    }
+                };
                 let mut states: Vec<Stopped> = Vec::with_capacity(outage.len());
-                for (rejoin, state) in outage {
-                    let state = shown(state);
-                    if alike(rejoin, &state) == group && !states.contains(&state) {
-                        states.push(state);
+                // One this window never reached has no attempts to follow.
+                if self.handle().is_some() {
+                    for (rejoin, state) in outage {
+                        let state = shown(state);
+                        if alike(rejoin, &state) == group && !states.contains(&state) {
+                            states.push(state);
+                        }
                     }
                 }
-                return crate::ui_controls::reserving(
-                    self.stopped_notice(current),
-                    states.into_iter().map(|state| self.stopped_notice(state)),
+                let failure = self.connection_failure();
+                let line = crate::ui_controls::reserving(
+                    notice(
+                        current,
+                        failure.map(|incident| self.diagnostics_toggle(incident)),
+                    ),
+                    // Details comes only once the attempts have a reason.
+                    states.into_iter().map(|state| {
+                        let details = state.acts().then(failure::diagnostics_room);
+                        notice(state, details)
+                    }),
                     cosmic::iced::alignment::Vertical::Bottom,
                 );
+                let Some((incident, details)) = failure.and_then(|incident| {
+                    Some((incident, self.opened_diagnostics(incident, design::base)?))
+                }) else {
+                    return line;
+                };
+                return widget::container(
+                    widget::column::with_children(vec![
+                        line,
+                        failure::card_text(self.connection_cause()),
+                        details,
+                    ])
+                    .spacing(space::S),
+                )
+                .id(self.find_anchor(&format!("failure:{}", incident.key)))
+                .into();
             }
         }
-        self.stopped_notice(shown(stopped))
+        self.stopped_notice(shown(stopped), None)
+    }
+
+    /// Why this chat isn't connected, in the reader's words.
+    fn connection_cause(&self) -> String {
+        chat::failure::connection_cause(
+            self.session.launch.provider,
+            self.error.as_deref().unwrap_or_default(),
+        )
+        .into_owned()
+    }
+
+    /// The card for a chat its reader asked to connect, and that didn't.
+    fn connection_failed_card(&self, stopped: Stopped) -> Element<'static, Message> {
+        let mut said = self.connection_cause();
+        if self.composer_has_draft() {
+            said.push_str(" Nothing was sent. What you wrote is kept below.");
+        }
+        let again = stopped.primary.map(|(_, pressed, enabled)| {
+            crate::ui_controls::button::primary("Reconnect")
+                .description("Connects this chat again")
+                .on_press_maybe(enabled.then(|| pressed.message(self.target)))
+                .into()
+        });
+        let failure = self.connection_failure();
+        let card = self.failure_card(
+            crate::ui_controls::passive_icon(Icon::Warning, design::LEADING_ICON_SIZE),
+            format!("{} didn't connect", self.session.launch.provider.label()),
+            vec![failure::card_text(said)],
+            again.into_iter().collect(),
+            failure,
+        );
+        match failure {
+            Some(incident) => widget::container(card)
+                .id(self.find_anchor(&format!("failure:{}", incident.key)))
+                .into(),
+            None => card,
+        }
+    }
+
+    /// How `stopped` reads where nothing has to be pressed: one row, with its
+    /// buttons as text after what it says.
+    pub(super) fn quiet_notice(
+        &self,
+        stopped: Stopped,
+        details: Option<Element<'static, Message>>,
+    ) -> Element<'_, Message> {
+        let mut row = vec![design::caption(stopped.guidance).width(Length::Fill).into()];
+        row.extend(
+            stopped
+                .primary
+                .into_iter()
+                .map(|(label, pressed, enabled)| {
+                    crate::ui_controls::button::quiet(label)
+                        .keep_room_for(stopped.primary_labels.iter().copied())
+                        .on_press_maybe(enabled.then(|| pressed.message(self.target)))
+                        .into()
+                }),
+        );
+        row.extend(details);
+        widget::row::with_children(row)
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into()
     }
 
     /// How `stopped` reads above the composer: its guidance, then its
-    /// buttons.
-    pub(super) fn stopped_notice(&self, stopped: Stopped) -> Element<'_, Message> {
+    /// buttons, with the `details` of the failure behind it last.
+    pub(super) fn stopped_notice(
+        &self,
+        stopped: Stopped,
+        details: Option<Element<'static, Message>>,
+    ) -> Element<'_, Message> {
         let Stopped {
             guidance,
             primary,
@@ -582,6 +770,7 @@ impl Runtime {
                     .into(),
             );
         }
+        controls.extend(details);
         let mut rows = Vec::new();
         if !guidance.is_empty() {
             rows.push(design::caption(guidance).width(Length::Fill).into());

@@ -132,6 +132,9 @@ impl Runtime {
         self.disconnected = disconnected;
         if disconnected {
             self.deferred_hold = false;
+        } else {
+            self.saved_view = None;
+            self.connect = saved_view::Connect::default();
         }
     }
 
@@ -245,7 +248,7 @@ impl Runtime {
     pub(in crate::app) fn keeps_warm(&self) -> bool {
         !self.presentation_evicted
             && (self.retains_source_body()
-                || self.handle().is_some_and(|handle| {
+                || self.reader().is_some_and(|handle| {
                     handle.is_connected() && handle.resident_snapshot_with_clock().is_some()
                 }))
             && self.warm_bytes() <= warm::CHAT_BYTES
@@ -304,7 +307,7 @@ impl Runtime {
             return;
         }
         if told
-            && self.handle().is_some_and(|handle| {
+            && self.reader().is_some_and(|handle| {
                 // Notice suppression is not permission to discard the last
                 // body: a lost client may already have installed metadata.
                 // A live daemon can hydrate again; a disconnected resident
@@ -323,7 +326,7 @@ impl Runtime {
                     .any(|child| !child.items.is_empty()))
         {
             self.release_transcript_presentation();
-        } else if self.handle().is_some()
+        } else if self.reader().is_some()
             && (!self.cache.is_empty()
                 || !self.child_cache.is_empty()
                 || !self.kept_children.is_empty()
@@ -437,10 +440,12 @@ impl Runtime {
         let retain_body = !frozen && (self.presents() || self.awaits_answer.is_some());
         let interested =
             !frozen && (self.visible.load(Ordering::Relaxed) || self.sends_while_hidden());
-        match self.handle() {
+        match self.reader() {
             Some(handle) if frozen || handle.is_connected() => {
                 let result = if frozen {
                     handle.hand_off_source_body()
+                } else if self.reads_saved_view() {
+                    handle.set_interest(interested, retain_body)
                 } else {
                     // The daemon's courier waits while the person has
                     // messages lined up here, so they go before its own.

@@ -1133,13 +1133,13 @@ pub(in crate::host) fn open_saved_history(
     client: ClientId,
     mut session: Session,
 ) -> Result<ServerResponse, ProtocolError> {
-    if !session.launch.reads_history_once_gone()
+    if !session.launch.opens_saved_history()
         || session.terminal.is_some()
         || session.owned_codex_listener.is_some()
         || session.native_continuity.retains_provider()
     {
         return Err(error(
-            "Read-only history must name a saved Claude conversation",
+            "Read-only history must name a saved Claude or Codex conversation",
         ));
     }
     let attachment = {
@@ -1178,7 +1178,7 @@ pub(in crate::host) fn open_saved_history(
     if let Some((session, handle, execution)) = attachment {
         return current_session_snapshot(host, session, handle, execution);
     }
-    restore_saved_history(host, client, session)
+    install_saved_history(host, client, session, None)
 }
 
 pub(super) fn restore_saved_history(

@@ -253,14 +253,14 @@ impl Cagents {
             "Discard this message?".to_owned()
         } else {
             name.map_or_else(
-                || "Stop this conversation?".to_owned(),
+                || "Stop this chat?".to_owned(),
                 |name| format!("Stop \u{201c}{name}\u{201d}?"),
             )
         };
         let body = if discard_draft {
             "Closing this tab discards your unsent message."
         } else if first_message.is_some() {
-            "Its first message is still on its way. Closing it stops the conversation, discards that message and closes it in every window."
+            "Its first message is still on its way. Closing it stops the chat, discards that message and closes it in every window."
         } else if intent.is_some_and(|intent| intent.certain) {
             "It is still working. Closing it stops it and closes it in every window."
         } else {
@@ -286,17 +286,16 @@ impl Cagents {
                         Some(crate::design::title(title).into()),
                         Some(crate::design::body(body).into()),
                         kept.map(|kept| crate::design::body(kept).into()),
-                        Some(match question.skippable() {
-                            Some(confirmation) => self.dont_ask_again_control(confirmation, true),
-                            None => iced::widget::Space::new().into(),
-                        }),
                     ]
                     .into_iter()
                     .flatten()
                     .collect::<Vec<_>>(),
                 )
                 .spacing(space::M),
-                dialog_ui::confirmation_actions(
+                dialog_ui::confirmation_actions_beside(
+                    question
+                        .skippable()
+                        .map(|confirmation| self.dont_ask_again_control(confirmation, true)),
                     crate::ui_controls::button::secondary(if discard_draft {
                         "Cancel"
                     } else {

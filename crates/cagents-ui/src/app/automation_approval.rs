@@ -440,17 +440,17 @@ fn approval_summary(
             .agent
             .model
             .as_deref()
-            .unwrap_or("Provider default"),
+            .unwrap_or("The agent's default"),
         definition
             .agent
             .reasoning_effort
             .as_deref()
-            .unwrap_or("Provider default"),
+            .unwrap_or("The agent's default"),
         definition
             .agent
             .permission_mode
             .as_deref()
-            .unwrap_or("Provider default"),
+            .unwrap_or("The agent's default"),
         match definition.agent.surface {
             crate::agent_execution::Surface::Chat => "A chat",
             crate::agent_execution::Surface::Terminal => "A terminal",
@@ -588,15 +588,15 @@ fn command_approval_summary(
         lines.push(format!(
             "{prefix}: {} · Model: {} · Reasoning effort: {} · Permissions: {}",
             variant.provider.label(),
-            variant.model.as_deref().unwrap_or("Provider default"),
+            variant.model.as_deref().unwrap_or("The agent's default"),
             variant
                 .reasoning_effort
                 .as_deref()
-                .unwrap_or("Provider default"),
+                .unwrap_or("The agent's default"),
             variant
                 .permission_mode
                 .as_deref()
-                .unwrap_or("Provider default"),
+                .unwrap_or("The agent's default"),
         ));
     }
     lines.join("\n")
@@ -1562,7 +1562,7 @@ impl Cagents {
                 .spacing(space::M);
                 if let Some(precheck) = &definition.precheck {
                     content = content.push(notice_body(format!(
-                        "Shell precheck ({} seconds):\n{}",
+                        "Command to run first (up to {} seconds):\n{}",
                         precheck.timeout_seconds, precheck.command
                     )));
                 }

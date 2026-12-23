@@ -13411,7 +13411,11 @@ fn enter_and_send_say_why_a_message_cannot_go_and_keep_it() {
         (
             Provider::Claude,
             "hello",
-            &disconnected,
+            // Without a conversation to go back to, sending can't connect it.
+            &|runtime| {
+                runtime.disconnected = true;
+                runtime.session.launch.session_id = None;
+            },
             "Press Reconnect above, then send. Your message is kept.",
         ),
         (
@@ -13563,6 +13567,7 @@ fn enter_while_a_pane_changes_says_what_it_waits_for() {
                 recovery: None,
                 disconnect: None,
                 upgrade_committed: false,
+                upgrade_unsaved: false,
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: None,
@@ -16801,7 +16806,7 @@ fn fixture_handle_continuing(
 }
 
 /// A conversation that started, optionally with a provider-confirmed id.
-pub(super) fn live_chat(app: &mut Cagents, session_id: Option<&str>) -> CardId {
+pub(in crate::app) fn live_chat(app: &mut Cagents, session_id: Option<&str>) -> CardId {
     live_chat_for_provider(app, Provider::Codex, session_id)
 }
 pub(in crate::app) fn live_chat_for_provider(
@@ -18524,7 +18529,9 @@ fn late_native_ownership_is_saved_even_while_the_chat_is_hidden() {
 /// retry has reopened it.
 #[test]
 fn a_successful_retry_clears_the_failed_reopen_notice() {
-    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    // A provider whose conversations only it can read; another's would open
+    // to be read.
+    let (mut app, card, _) = live_app_for(Provider::Muse, Some(KNOWN_THREAD));
     let session = chat_runtime(&app, card).session.clone();
     app.chat_forget(card);
     app.cards.insert(card, CardRuntime::Loading);
@@ -19113,6 +19120,95 @@ fn saved_history_snapshot(source: &chat::Session) -> Snapshot {
         read_only_reason: Some("Saved history; no provider was started".into()),
         ..Default::default()
     }
+}
+
+/// Puts `card`, reading `source`'s saved history, in a folder that is gone,
+/// as a daemon that gives `reason` for it does.
+fn lose_folder(app: &mut Cagents, card: CardId, source: &chat::Session, reason: &str) -> Snapshot {
+    let snapshot = Snapshot {
+        read_only_reason: Some(reason.into()),
+        ..saved_history_snapshot(source)
+    };
+    let target = chat_runtime(app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.connection = Connection::Live(Arc::new(ClientHandle::fixture(
+        source.clone(),
+        snapshot.clone(),
+    )));
+    runtime.snapshot = Arc::new(snapshot.clone());
+    snapshot
+}
+
+/// The card says which folder is gone and what to do, whichever daemon said
+/// so, and nothing is sent there until it is back.
+#[test]
+fn a_missing_folder_is_named_with_the_way_to_continue() {
+    for reason in [
+        String::from(chat::ReadOnlyReason::FolderMissing("/work/shed".into())),
+        "The saved working directory /work/shed is unavailable. Conversation history is read-only."
+            .into(),
+    ] {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = reading_saved_history(&mut app, card);
+        assert!(app.chat_takes_resume(card));
+        lose_folder(&mut app, card, &source, &reason);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.stopped(false, false).guidance,
+            "This conversation ran in /work/shed, which no longer exists. Restore that folder to continue it."
+        );
+        assert_eq!(
+            runtime.way_back("send", false).as_deref(),
+            Some(
+                "Restore the folder this conversation ran in, press Resume conversation above, then send."
+            )
+        );
+        assert!(!app.chat_takes_resume(card));
+    }
+}
+
+/// Resume pressed with the folder still gone changes nothing on the card, so
+/// it says it tried. With the folder back, the same press continues.
+#[test]
+fn resume_says_when_its_folder_is_still_missing() {
+    const STILL_MISSING: &str =
+        "That folder still isn't there. Restore it, then press Resume conversation again.";
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    let missing = lose_folder(
+        &mut app,
+        card,
+        &source,
+        &String::from(chat::ReadOnlyReason::FolderMissing("/work/shed".into())),
+    );
+    let target = chat_runtime(&app, card).target;
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Keep this unsent"));
+    let resume = |app: &mut Cagents| {
+        let target = chat_runtime(app, card).target;
+        drop(app.handle_chat_ui(Action::ResumeSaved(target)));
+        let attempt = app.chat_ui.attempt(card).expect("it asks again");
+        assert_eq!(attempt.intent, chat::Intent::Start);
+        attempt.target
+    };
+
+    let asked = resume(&mut app);
+    answer_start(
+        &mut app,
+        asked,
+        Ok(Arc::new(ClientHandle::fixture(source.clone(), missing))),
+    );
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), Some(STILL_MISSING));
+    assert_eq!(runtime.composer.text(), "Keep this unsent");
+
+    let asked = resume(&mut app);
+    answer_start(&mut app, asked, Ok(ready_provider(&source)));
+    let runtime = chat_runtime(&app, card);
+    assert_ne!(runtime.composer_note(), Some(STILL_MISSING));
+    assert_eq!(runtime.composer.text(), "Keep this unsent");
+    assert!(runtime.snapshot.ready);
 }
 
 /// A provider ready for its first message on `source`'s conversation.
@@ -29292,6 +29388,7 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                 recovery: None,
                 disconnect: None,
                 upgrade_committed: false,
+                upgrade_unsaved: false,
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: None,
@@ -29353,6 +29450,7 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                     recovery: None,
                     disconnect: None,
                     upgrade_committed: false,
+                    upgrade_unsaved: false,
                     resume_committed: false,
                     shared_attachment: None,
                     reopening_admission: None,
@@ -29421,6 +29519,7 @@ fn explicit_codex_reopen_attaches_after_the_workspace_projects_its_successor() {
             recovery: None,
             disconnect: None,
             upgrade_committed: false,
+            upgrade_unsaved: false,
             resume_committed: false,
             shared_attachment: None,
             reopening_admission: None,
@@ -36004,6 +36103,7 @@ fn retained_live_model_upgrade_does_not_supersede_account_return_or_close_owners
                 }),
                 disconnect: None,
                 upgrade_committed: false,
+                upgrade_unsaved: false,
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: None,
@@ -36024,6 +36124,7 @@ fn retained_live_model_upgrade_does_not_supersede_account_return_or_close_owners
                     recovery: None,
                     disconnect: None,
                     upgrade_committed: false,
+                    upgrade_unsaved: false,
                     resume_committed: false,
                     shared_attachment: None,
                     reopening_admission: None,
@@ -36313,6 +36414,7 @@ fn retained_claude_identity_is_installed_only_after_its_exact_durable_receipt() 
                 recovery: None,
                 disconnect: None,
                 upgrade_committed: false,
+                upgrade_unsaved: false,
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: None,
@@ -36394,6 +36496,7 @@ fn retained_claude_identity_is_installed_only_after_its_exact_durable_receipt() 
                     recovery: None,
                     disconnect: None,
                     upgrade_committed: false,
+                    upgrade_unsaved: false,
                     resume_committed: false,
                     shared_attachment: None,
                     reopening_admission: None,

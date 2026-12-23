@@ -111,5 +111,5 @@ send 'Then draft the first answer.'
 shot waiting
 
 "$ne" drive click 'Don’t continue' >/dev/null
-"$ne" drive wait 'won’t continue by itself' --timeout 20 >/dev/null
+"$ne" drive wait 'Continue by itself again' --timeout 20 >/dev/null
 shot kept

@@ -455,6 +455,7 @@ impl Cagents {
                 })
                 .collect(),
             Some(NoticeKey::PaneMoved) => self.moved_pane_action().into_iter().collect(),
+            Some(NoticeKey::PutAway) => self.put_away_actions(),
             Some(NoticeKey::UpdateVerification(_)) => {
                 self.update_way_on(entry).into_iter().collect()
             }

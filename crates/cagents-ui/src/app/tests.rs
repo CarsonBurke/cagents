@@ -15125,6 +15125,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         update_ui: update_ui::State::default(),
         update_resume: update_resume::State::default(),
         pane_follow: None,
+        put_away: Default::default(),
         chrome_ui: chrome_ui::State::default(),
         pull_request_inspector: pull_request_ui::State::default(),
         pull_request_memory: Default::default(),
@@ -17295,16 +17296,20 @@ fn settle_repository_read(
     (answered, remaining)
 }
 
+/// The first message `task` gives the application. The start page follows
+/// every update with messages of its own, which are not the answer to one.
 pub(super) fn task_app_message(task: Task<Message>) -> Message {
     let mut stream = iced::runtime::task::into_stream(task).expect("task has an output");
-    let action = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
-        .unwrap()
-        .block_on(stream.next())
-        .expect("task produced an action");
-    match action {
-        iced::runtime::Action::Output(cosmic::Action::App(message)) => message,
-        _ => panic!("task did not produce an application message"),
+        .unwrap();
+    loop {
+        match runtime.block_on(stream.next()) {
+            Some(iced::runtime::Action::Output(cosmic::Action::App(Message::Start(_)))) => {}
+            Some(iced::runtime::Action::Output(cosmic::Action::App(message))) => return message,
+            Some(_) => panic!("task did not produce an application message"),
+            None => panic!("task produced no message but the start page's"),
+        }
     }
 }
 

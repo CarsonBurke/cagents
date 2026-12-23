@@ -175,6 +175,7 @@ use pull_request_labels::LabelSources;
 pub(super) use test_helpers::*;
 mod disclosure;
 mod edits;
+mod failed_reply;
 mod failure;
 mod file_suggestions;
 mod find_navigation;
@@ -219,6 +220,7 @@ pub(super) use closed_draft::closed_draft_source_matches;
 pub(super) mod blocked_recovery;
 mod pane_resume;
 pub(in crate::app) use update_recovery::UpdateWait;
+mod saved_view;
 mod scroll;
 mod selectable_prose;
 mod selection;
@@ -805,6 +807,8 @@ struct Attempt {
     /// A new reader can close before this exact attachment reaches Ready.
     disconnect: Option<String>,
     upgrade_committed: bool,
+    /// Whether where the upgrade left the conversation couldn't be saved.
+    upgrade_unsaved: bool,
     /// Whether the daemon-prepared successor of a stranded retained card has
     /// been saved in that card's place.
     resume_committed: bool,
@@ -4457,6 +4461,10 @@ pub(super) struct Runtime {
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,
+    /// What the page reads while the chat isn't connected.
+    saved_view: Option<saved_view::SavedView>,
+    /// How the reader's press to connect it went, until it connects.
+    connect: saved_view::Connect,
     /// How the window is putting this disconnected conversation back by
     /// itself (see `reattach`), as its pane says it.
     rejoin: reattach::Rejoin,

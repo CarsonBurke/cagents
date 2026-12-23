@@ -10,12 +10,25 @@ use cosmic::{
 };
 use std::borrow::Cow;
 
+/// The narrowest a setting's name may become beside its control before the
+/// control moves beneath it.
+const LABEL_MIN_WIDTH: f32 = 140.0;
+
+/// Room kept clear beneath a switch, so the line under its name ends where
+/// the switch begins.
+const SWITCH_COLUMN: f32 = 2.0 * design::STATUS_ICON_SIZE as f32 + space::M;
+
+/// The height of a setting's line, whichever control ends it.
+const ROW_LINE_HEIGHT: f32 = design::PRIMARY_CONTROL_SIZE;
+
 pub struct Setting<'a, Message> {
     label: &'static str,
     detail: Cow<'a, str>,
     control: Element<'a, Message>,
     error: Option<&'a str>,
     label_in_control: bool,
+    stacked: bool,
+    switch: bool,
     keywords: String,
 }
 
@@ -26,6 +39,13 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
         self
     }
 
+    /// Gives the control the whole width beneath the name, for a list or a
+    /// long value that no line could hold beside it.
+    pub fn stacked(mut self) -> Self {
+        self.stacked = true;
+        self
+    }
+
     /// Reports why the value last entered was not saved, directly under the
     /// control that holds it.
     pub fn error(mut self, error: Option<&'a str>) -> Self {
@@ -33,7 +53,8 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
         self
     }
 
-    /// Searchable TOML keys, choice labels, captions and current values.
+    /// Searchable TOML keys, choice labels, captions, earlier names and
+    /// current values.
     pub fn keywords(mut self, keywords: impl AsRef<str>) -> Self {
         self.keywords.push(' ');
         self.keywords.push_str(keywords.as_ref());
@@ -47,18 +68,33 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
         )
     }
 
-    /// Label, control, error and description, at the fixed distances
-    /// [`design::rhythm`] sets between those roles, shown together when the
-    /// keyboard focuses the control.
+    /// One row: the name, with what the choice depends on beneath it, and
+    /// the control at the end of the line. The control moves beneath the
+    /// name where the line can't hold both. The parts are shown together
+    /// when the keyboard focuses the control.
     fn view(self, query: &str) -> Element<'a, Message> {
         use design::rhythm;
         let gap = |height: f32| -> Element<'a, Message> {
             iced::widget::Space::new().height(height).into()
         };
         let mut children = Vec::new();
-        if !self.label_in_control {
-            children.push(if query.trim().is_empty() {
-                design::heading(self.label).width(Length::Fill).into()
+        if self.label_in_control {
+            children.push(self.control);
+            if !self.detail.is_empty() {
+                children.push(gap(rhythm::LABEL_TO_DESCRIPTION));
+                children.push(
+                    widget::container(design::description(self.detail))
+                        .padding(iced::Padding {
+                            right: if self.switch { SWITCH_COLUMN } else { 0.0 },
+                            ..iced::Padding::ZERO
+                        })
+                        .width(Length::Fill)
+                        .into(),
+                );
+            }
+        } else {
+            let name: Element<'a, Message> = if query.trim().is_empty() {
+                design::heading(self.label).into()
             } else {
                 highlighted(
                     self.label.to_owned(),
@@ -67,29 +103,38 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
                     design::TEXT_HEADING,
                     design::LINE_BODY,
                 )
-            });
-            children.push(gap(rhythm::LABEL_TO_CONTROL));
+            };
+            let named = if self.detail.is_empty() {
+                name
+            } else {
+                widget::column::with_children([
+                    name,
+                    gap(rhythm::LABEL_TO_DESCRIPTION),
+                    design::description(self.detail).into(),
+                ])
+                .width(Length::Fill)
+                .into()
+            };
+            if self.stacked {
+                children.push(named);
+                children.push(gap(rhythm::LABEL_TO_CONTROL));
+                children.push(self.control);
+            } else {
+                children.push(
+                    crate::ui_controls::labeled_controls(named, [self.control])
+                        .min_label(LABEL_MIN_WIDTH)
+                        .label_gap(space::S)
+                        .into(),
+                );
+            }
         }
-        children.push(self.control);
-        // A switch carries its label on its own line, so what follows reads
-        // as the label's description; under a control below its label it
-        // reads as the control's.
-        let after_control = if self.label_in_control {
-            rhythm::LABEL_TO_DESCRIPTION
-        } else {
-            rhythm::LABEL_TO_CONTROL
-        };
         if let Some(error) = self.error {
-            children.push(gap(after_control));
+            children.push(gap(rhythm::LABEL_TO_CONTROL));
             children.push(
                 design::description(error)
                     .class(cosmic::theme::Text::Custom(design::destructive_text))
                     .into(),
             );
-        }
-        if !self.detail.is_empty() {
-            children.push(gap(after_control));
-            children.push(design::description(self.detail).into());
         }
         crate::interaction::focus_group(widget::column::with_children(children).width(Length::Fill))
     }
@@ -116,7 +161,7 @@ fn highlighted_spans(
     query: &str,
     font: iced::Font,
 ) -> Vec<iced::widget::text::Span<'static, ()>> {
-    let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+    let words: Vec<_> = query.split_whitespace().map(folded).collect();
     let mut spans = Vec::new();
     let boundaries: Vec<_> = text
         .char_indices()
@@ -126,10 +171,7 @@ fn highlighted_spans(
     let mut highlighted = vec![false; text.len()];
     for (offset, &start) in boundaries.iter().enumerate() {
         for &end in &boundaries[offset + 1..] {
-            if words
-                .iter()
-                .any(|word| text[start..end].to_lowercase() == *word)
-            {
+            if words.iter().any(|word| folded(&text[start..end]) == *word) {
                 highlighted[start..end].fill(true);
             }
         }
@@ -152,11 +194,18 @@ fn highlighted_spans(
     spans
 }
 
+/// Whether `text` holds every word of `query`, in any case and with either
+/// kind of apostrophe.
 pub fn matches(text: &str, query: &str) -> bool {
-    let text = text.to_lowercase();
+    let text = folded(text);
     query
         .split_whitespace()
-        .all(|word| text.contains(&word.to_lowercase()))
+        .all(|word| text.contains(&folded(word)))
+}
+
+/// `text` as a search compares it.
+fn folded(text: &str) -> String {
+    text.to_lowercase().replace('’', "'")
 }
 
 pub fn field<'a, Message: Clone + 'a>(
@@ -170,18 +219,50 @@ pub fn field<'a, Message: Clone + 'a>(
         control,
         error: None,
         label_in_control: false,
+        stacked: false,
+        switch: false,
         keywords: label.to_lowercase().replace([' ', '-'], "_"),
     }
+}
+
+/// A setting that takes one of a few values, chosen from a menu.
+pub fn choice<'a, S, Message>(
+    label: &'static str,
+    detail: impl Into<Cow<'a, str>>,
+    options: Vec<S>,
+    selected: Option<usize>,
+    on_select: impl Fn(usize) -> Message + 'static,
+) -> Setting<'a, Message>
+where
+    S: AsRef<str> + Clone + 'static,
+    Message: Clone + 'static,
+{
+    let keywords = options
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join(" ");
+    field(
+        label,
+        detail,
+        crate::ui_controls::field::select(options, selected, on_select)
+            .name(label)
+            .into(),
+    )
+    .keywords(keywords)
 }
 
 pub struct Group<'a, Message> {
     title: &'static str,
     detail: &'static str,
+    keywords: &'static str,
     settings: Vec<Setting<'a, Message>>,
     compact: bool,
     untitled: bool,
 }
 
+/// A titled run of settings. A group with an empty title continues the page
+/// under the one before it.
 pub fn group<'a, Message>(
     title: &'static str,
     detail: &'static str,
@@ -190,6 +271,7 @@ pub fn group<'a, Message>(
     Group {
         title,
         detail,
+        keywords: "",
         settings,
         compact: false,
         untitled: false,
@@ -197,15 +279,24 @@ pub fn group<'a, Message>(
 }
 
 impl<'a, Message: Clone + 'a> Group<'a, Message> {
+    /// Sets the rows close together with no card around them, as a table.
     pub fn compact(mut self) -> Self {
         self.compact = true;
         self
     }
 
-    /// Where a search result sits: the category, then the group unless the
-    /// group is named after it, which would read "Editor > Editor".
+    /// Words that find every setting in the group, such as the name of a
+    /// page or a group they used to be under.
+    pub fn keywords(mut self, keywords: &'static str) -> Self {
+        self.keywords = keywords;
+        self
+    }
+
+    /// Where a search result sits: the category, then the group unless it
+    /// has no title or is named after the category, which would read
+    /// "Editor > Editor".
     pub fn breadcrumb(&self, category: &str) -> String {
-        if self.title == category {
+        if self.title.is_empty() || self.title == category {
             category.to_owned()
         } else {
             format!("{category} > {}", self.title)
@@ -227,12 +318,31 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
     pub fn view(self, category: &str, query: &str) -> Option<Element<'a, Message>> {
         use design::rhythm;
         let breadcrumb = self.breadcrumb(category);
-        let context = format!("{category} {} {}", self.title, self.detail);
+        let context = format!(
+            "{category} {} {} {}",
+            self.title, self.detail, self.keywords
+        );
         let settings: Vec<_> = self
             .settings
             .into_iter()
             .filter(|setting| setting.matches(&context, query))
-            .map(|setting| setting.view(query))
+            .map(|setting| {
+                // A lone line is as tall whether a switch or a button ends
+                // it, so the rows of a card keep one rhythm.
+                let line = !self.compact
+                    && setting.label_in_control
+                    && setting.detail.is_empty()
+                    && setting.error.is_none();
+                let row = setting.view(query);
+                if line {
+                    widget::container(row)
+                        .center_y(Length::Fixed(ROW_LINE_HEIGHT))
+                        .width(Length::Fill)
+                        .into()
+                } else {
+                    row
+                }
+            })
             .collect();
         if settings.is_empty() {
             return None;
@@ -247,7 +357,7 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
                 design::TEXT_TITLE,
                 design::LINE_TITLE,
             ));
-        } else if !self.untitled {
+        } else if !self.untitled && !self.title.is_empty() {
             heading.push(design::title(self.title).width(Length::Fill).into());
         }
         if !self.detail.is_empty() && (searching || !self.untitled) {
@@ -268,18 +378,49 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
                     .into(),
             );
         }
-        children.extend(settings);
+        if self.compact {
+            children.extend(settings);
+        } else {
+            children.push(card(settings));
+        }
         Some(
             widget::column::with_children(children)
-                .spacing(if self.compact {
-                    space::XS
-                } else {
-                    rhythm::ITEM_TO_ITEM
-                })
+                .spacing(if self.compact { space::XS } else { space::S })
                 .width(Length::Fill)
                 .into(),
         )
     }
+}
+
+/// The settings of a group on one raised surface, parted by rules.
+fn card<'a, Message: 'a>(settings: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    let mut rows = Vec::with_capacity(settings.len() * 2);
+    for setting in settings {
+        if !rows.is_empty() {
+            rows.push(design::horizontal_rule());
+        }
+        rows.push(
+            widget::container(setting)
+                .padding([space::S, space::M])
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    widget::container(widget::column::with_children(rows).width(Length::Fill))
+        .padding(design::BORDER_WIDTH)
+        .class(cosmic::theme::Container::custom(|theme| {
+            widget::container::Style {
+                background: Some(design::raised(theme).into()),
+                border: iced::Border {
+                    color: design::hairline(theme),
+                    width: design::BORDER_WIDTH,
+                    radius: design::RADIUS_M.into(),
+                },
+                ..Default::default()
+            }
+        }))
+        .width(Length::Fill)
+        .into()
 }
 
 /// A setting with one label beside its switch and supporting detail below.
@@ -311,7 +452,9 @@ pub fn toggle_enabled<'a, Message: Clone + 'static>(
         .width(Length::Fill)
         .on_toggle_maybe(enabled.then_some(on_toggle))
         .into();
-    field(label, detail, control).label_in_control()
+    let mut setting = field(label, detail, control).label_in_control();
+    setting.switch = true;
+    setting
 }
 
 pub fn editor_options<'a, Message: Clone + 'static>(
@@ -326,41 +469,32 @@ pub fn editor_options<'a, Message: Clone + 'static>(
     vec![
         toggle(
             "Save files automatically",
-            "Save files after a pause. Conflicting disk changes still require a decision.",
+            "If a file also changed on disk, you choose which version to keep.",
             auto_save,
             on_save,
         )
         .keywords("Auto-save auto_save"),
-        toggle(
-            "Wrap long lines",
-            "Wrap long lines in every file, code included, to the available width.",
-            wrap.lines,
-            on_wrap,
-        )
-        .keywords("Word wrap word_wrap"),
+        toggle("Wrap long lines", "", wrap.lines, on_wrap).keywords("Word wrap word_wrap"),
         toggle(
             "Wrap Markdown and text",
-            "Wrap Markdown and plain-text files even while Wrap long lines is off.",
+            "Even when long lines aren’t wrapped in other files.",
             wrap.prose,
             on_wrap_prose,
         )
         .keywords("Word wrap word_wrap prose markdown"),
-        field(
-            "Syntax theme",
-            "Syntax highlighting in editors, diffs and chat code blocks. Match app uses a named app theme's own colors, or a light or dark palette for System, Dark and Light.",
-            crate::ui_controls::field::select(
-                EditorSyntaxTheme::ALL
-                    .iter()
-                    .map(|theme| theme.label().to_owned())
-                    .collect::<Vec<_>>(),
-                EditorSyntaxTheme::ALL
-                    .iter()
-                    .position(|theme| *theme == syntax),
-                move |index| on_syntax(EditorSyntaxTheme::ALL[index]),
-            )
-            .name("Syntax theme")
-            .into(),
-        ),
+        choice(
+            "Code colors",
+            "In editors, diffs and chats. Match app follows the app’s theme.",
+            EditorSyntaxTheme::ALL
+                .iter()
+                .map(|theme| theme.label().to_owned())
+                .collect(),
+            EditorSyntaxTheme::ALL
+                .iter()
+                .position(|theme| *theme == syntax),
+            move |index| on_syntax(EditorSyntaxTheme::ALL[index]),
+        )
+        .keywords("Syntax theme highlighting editor_syntax_theme"),
     ]
 }
 
@@ -568,6 +702,62 @@ mod tests {
         // A group named after its category is not named twice.
         let named_after = group::<()>("Editor", "", vec![]);
         assert_eq!(named_after.breadcrumb("Editor"), "Editor");
+        let untitled = group::<()>("", "", vec![]);
+        assert_eq!(untitled.breadcrumb("Editor"), "Editor");
+    }
+
+    #[test]
+    fn a_groups_earlier_name_finds_its_settings() {
+        let panes = || {
+            let row = field::<()>("Panes kept ready", "", widget::text("").into());
+            group("Hidden panes", "", vec![row]).keywords("performance")
+        };
+        assert!(panes().view("General", "performance").is_some());
+        assert!(
+            panes()
+                .view("General", "general performance ready")
+                .is_some()
+        );
+        assert!(panes().view("General", "accounts").is_none());
+    }
+
+    /// The control ends the name's line while the name keeps readable room,
+    /// and moves beneath it otherwise.
+    #[test]
+    fn a_control_sits_beside_its_name_or_beneath_it_by_width() {
+        use iced::advanced::{layout, widget::Tree};
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        for (width, beside) in [(560.0, true), (300.0, false)] {
+            let control = widget::Space::new().width(200).height(30).into();
+            let mut setting = field::<()>(
+                "Order worktrees by",
+                "In the sidebar and the lists.",
+                control,
+            )
+            .view("");
+            let mut tree = Tree::new(&setting);
+            let node = setting.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 600.0)),
+            );
+            let [name, control] = node.children()[0].children() else {
+                panic!("a name and its control");
+            };
+            let (name, control) = (name.bounds(), control.bounds());
+            assert_eq!(control.x + control.width, width, "at {width}");
+            if beside {
+                assert!(name.x + name.width <= control.x, "{name:?} {control:?}");
+            } else {
+                assert!(name.y + name.height <= control.y, "{name:?} {control:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_reads_either_apostrophe() {
+        assert!(matches("Free a hidden pane’s memory", "pane's"));
+        assert!(matches("agents' commits", "agents’"));
     }
 
     #[test]

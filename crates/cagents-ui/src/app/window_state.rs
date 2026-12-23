@@ -221,6 +221,10 @@ pub(super) struct WindowView {
     /// Absent from a window saved before it had a workspace.
     #[serde(default, skip_serializing_if = "slots::Slots::is_empty")]
     pub(super) slots: slots::Slots,
+    /// The panes whose tabs were closed while their chats carry on. Absent
+    /// from a window saved when closing a tab always closed the chat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) put_away: Vec<CardId>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
