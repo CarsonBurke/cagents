@@ -6404,7 +6404,7 @@ fn a_press_held_on_cancel_run_does_not_cancel_the_run_that_replaces_it() {
 #[test]
 fn retained_history_press_cannot_open_a_replacement_after_explicit_refresh() {
     use cosmic::iced::runtime::user_interface::Cache;
-    use cosmic::iced::{Event, Point, Rectangle, Size, mouse};
+    use cosmic::iced::{Event, Rectangle, Size, mouse};
     fn row_label(firing: &Firing) -> String {
         format!(
             "{} · {} · Manual · {}",
