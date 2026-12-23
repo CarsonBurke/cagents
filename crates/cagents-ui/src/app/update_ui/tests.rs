@@ -816,7 +816,7 @@ fn the_update_icon_sits_immediately_right_of_the_alerts() {
     let update_only = custom_widget_ids(&mut app.view());
     assert!(
         !update_only.iter().any(|id| id == "chrome.notices"),
-        "available updates must not duplicate their toolbar icon in application notices"
+        "available updates must not duplicate their toolbar icon in Notices"
     );
     app.notices
         .record(TransientNotice::warning("A saved notice"));

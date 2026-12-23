@@ -9,17 +9,22 @@ impl Cagents {
         }
         let now = self.account_ui.now_ms;
         let compact = self.window_geometry.width < COMPACT_WIDTH;
-        let chips: Vec<Element<'_, Message>> = Account::REPORTED
-            .into_iter()
-            .filter_map(|provider| self.provider_chip(provider, now, compact))
-            .collect();
+        // In a narrow window the figures make way for an answer.
+        let chips: Vec<Element<'_, Message>> = if self.answer_takes_figures() {
+            Vec::new()
+        } else {
+            Account::REPORTED
+                .into_iter()
+                .filter_map(|provider| self.provider_chip(provider, now, compact))
+                .collect()
+        };
         let bar = widget::container(
             widget::row::with_children(vec![
                 widget::row::with_children(chips)
                     .spacing(space::XS)
                     .align_y(Alignment::Center)
                     .into(),
-                iced::widget::Space::new().width(Length::Fill).into(),
+                self.notice_row(),
                 widget::row::with_children(vec![
                     // Read-only, beside the device chooser it describes.
                     self.device_load_status(compact),
@@ -34,6 +39,7 @@ impl Cagents {
                 .align_y(Alignment::Center)
                 .into(),
             ])
+            .spacing(space::S)
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)

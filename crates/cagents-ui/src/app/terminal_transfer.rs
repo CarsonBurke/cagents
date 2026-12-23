@@ -482,8 +482,11 @@ impl Cagents {
         };
         if let Err(error) = result {
             self.report_terminal_request_failure(card, TerminalRequest::Drop, error);
-        } else if let Some(refusal) = refusal {
-            self.status = Some(TransientNotice::warning(refusal));
+        } else {
+            self.terminal_took_request(card);
+            if let Some(refusal) = refusal {
+                self.status = Some(TransientNotice::warning(refusal));
+            }
         }
         // A drop is aimed the way a click is, so typing carries on in
         // the pane the drop landed in.
@@ -584,8 +587,9 @@ impl Cagents {
         request: TerminalRequest,
         result: Result<(), crate::terminal::TerminalSendError>,
     ) {
-        if let Err(error) = result {
-            self.report_terminal_request_failure(card, request, error);
+        match result {
+            Ok(()) => self.terminal_took_request(card),
+            Err(error) => self.report_terminal_request_failure(card, request, error),
         }
     }
 }

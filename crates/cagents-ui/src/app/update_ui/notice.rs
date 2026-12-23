@@ -420,11 +420,10 @@ impl Cagents {
     }
 
     /// On-demand technical disclosure controls and expandable diagnostics for
-    /// an update notice inside the Application Notices popover.
+    /// an update notice inside Notices.
     pub(in crate::app) fn update_notice_disclosure_views(
         &self,
         entry_id: u64,
-        severity: NoticeSeverity,
         job_id: &str,
     ) -> Vec<Element<'_, Message>> {
         let Some(record) = self.update_ui.notice_records.get(job_id) else {
@@ -440,7 +439,6 @@ impl Cagents {
         };
         let mut buttons = vec![
             super::super::notice_surface_quiet_action(
-                severity,
                 toggle_label,
                 if record.details_expanded {
                     "Hide technical update details"
@@ -451,7 +449,6 @@ impl Cagents {
                 Message::UpdateUi(Action::ToggleNoticeDetails(job_id.to_owned())),
             ),
             super::super::notice_surface_quiet_action(
-                severity,
                 "Copy details",
                 "Copy technical update details to the clipboard",
                 widget::Id::new(notice_copy_details_id(entry_id)),
@@ -460,7 +457,6 @@ impl Cagents {
         ];
         if record.log_path.is_some() {
             buttons.push(super::super::notice_surface_quiet_action(
-                severity,
                 "Open log",
                 "Open the update log file",
                 widget::Id::new(notice_open_log_id(entry_id)),
@@ -476,7 +472,7 @@ impl Cagents {
                 }
                 body.push_str(&format!("Log: {}", path.display()));
             }
-            views.push(super::super::notice_surface_detail(severity, body));
+            views.push(super::super::notice_detail(body));
         }
         views
     }

@@ -19,16 +19,22 @@ pub(super) enum NoticeSeverity {
 }
 
 impl NoticeSeverity {
-    /// The mark a notice surface of this severity leads with, `size` pixels
-    /// across. A static icon takes the surface's foreground from its
-    /// container. Work under way turns instead, in that same foreground, on
-    /// the spinner's own clock, so it asks no redraws of the application.
+    /// The mark a notice of this severity leads with, `size` pixels across,
+    /// and the only part of a notice in the severity's colour: the words
+    /// beside it are ordinary text. Work under way turns, on the spinner's
+    /// own clock, so it asks no redraws of the application.
     pub(super) fn mark<'a>(self, size: u16) -> Element<'a, Message> {
+        let tone = self.tone();
         match self.icon() {
-            Some(icon) => icon.handle().icon().size(size).into(),
-            None => crate::ui_controls::activity_spinner(f32::from(size), |theme| {
-                NoticeSeverity::Progress.on(theme)
-            }),
+            Some(icon) => widget::icon(icon.handle())
+                .size(size)
+                .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
+                    cosmic::iced::widget::svg::Style {
+                        color: Some(tone(theme)),
+                    }
+                })))
+                .into(),
+            None => crate::ui_controls::activity_spinner(f32::from(size), tone),
         }
     }
 
@@ -42,32 +48,20 @@ impl NoticeSeverity {
         }
     }
 
-    /// The component whose filled `base` a notice surface paints itself with.
-    /// Work under way takes the accent, as the rest of the shell draws work
-    /// the person started (`design::activity_color`).
-    pub(super) fn component(
-        self,
-        theme: &cosmic::theme::CosmicTheme,
-    ) -> &cosmic::cosmic_theme::Component {
+    /// The colour of this severity's mark. Work under way takes the accent, as
+    /// the rest of the shell draws work the person started.
+    pub(super) fn tone(self) -> fn(&cosmic::Theme) -> iced::Color {
         match self {
-            Self::Success => &theme.success,
-            Self::Progress => &theme.accent,
-            Self::Warning => &theme.warning,
-            Self::Error => &theme.destructive,
+            Self::Success => design::success_color,
+            Self::Progress => design::activity_color,
+            Self::Warning => design::warning_color,
+            Self::Error => design::destructive_color,
         }
     }
 
-    /// The foreground of this severity's filled surface.
-    pub(super) fn on(self, theme: &cosmic::Theme) -> iced::Color {
-        self.component(theme.cosmic()).on.into()
-    }
-
-    /// Subordinate text on that filled surface: the surface's own foreground,
-    /// dimmed, so the hierarchy reads without losing legibility.
-    pub(super) fn detail_color(self) -> iced::Color {
-        let cosmic = cosmic::theme::active();
-        let on: iced::Color = self.component(cosmic.cosmic()).on.into();
-        on.scale_alpha(0.75)
+    /// Whether something didn't happen, or needs the person.
+    pub(super) fn is_failure(self) -> bool {
+        self >= Self::Warning
     }
 }
 
@@ -169,6 +163,9 @@ pub(super) enum NoticeKey {
     MergedWorktree(crate::model::WorktreeId),
     /// Preparing to check out the pull request reviewed in this card.
     PrCheckout(CardId),
+    /// The pane that last left the channel this window shows, and the way to
+    /// it or back.
+    PaneMoved,
 }
 
 /// What a pane's terminal notice is about. Each holds its own report, so an
@@ -231,20 +228,24 @@ pub(super) struct TransientNotice {
     /// can't say that this request failed, and goes once the daemon answers.
     pub(super) answers_request: bool,
     /// Whether this answers a gesture on the spot, as a paste that could not
-    /// read the clipboard does: drawn over the status bar, and gone as a
-    /// confirmation goes.
+    /// read the clipboard does.
     pub(super) answers_gesture: bool,
 }
 
 /// Notices retained for review. Bounded because nothing else bounds them: the
-/// shell raises a notice from almost a hundred call sites, several of them on
-/// per-frame or per-poll paths.
-pub(super) const NOTICE_LOG_CAPACITY: usize = 24;
+/// shell raises a notice from hundreds of call sites, several of them on
+/// per-frame or per-poll paths. One cause can fail dozens at once, which the
+/// notices show as one.
+pub(super) const NOTICE_LOG_CAPACITY: usize = 100;
 
 /// How long a confirmation stays before it retires on its own: long enough to
 /// read one sentence, short enough that a success glyph in the header still
 /// means something just happened.
 pub(super) const NOTICE_SUCCESS_LIFETIME: Duration = Duration::from_secs(6);
+
+/// How long a confirmation that offers something to press stays: long enough
+/// to read it, decide and reach for the control.
+pub(super) const NOTICE_OFFER_LIFETIME: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LoggedNotice {
@@ -253,12 +254,29 @@ pub(super) struct LoggedNotice {
     /// Repeats of an identical message collapse onto one entry rather than
     /// flooding the log; a failing poll would otherwise evict everything else.
     pub(super) repeats: u32,
-    /// When a short-lived notice retires. Other notices stay until they
-    /// resolve or the reader dismisses them.
+    /// When it was last raised.
+    pub(super) raised_at: Instant,
+    /// When a confirmation retires. Other notices stay until they resolve or
+    /// the reader dismisses them.
     pub(super) expires_at: Option<Instant>,
+    /// Taken out of the status bar by the reader, who can still find it in
+    /// Notices. It comes back there only if it happens again.
+    pub(super) put_away: bool,
+    /// Whether the background service didn't answer, however the failing
+    /// component put it.
+    pub(super) unanswered: bool,
 }
 
 impl LoggedNotice {
+    /// Whether this failed for the reason `other` did, so that the two are
+    /// one thing gone wrong, told once.
+    pub(super) fn shares_cause(&self, other: &Self) -> bool {
+        self.notice.severity.is_failure()
+            && other.notice.severity.is_failure()
+            && (self.unanswered && other.unanswered
+                || self.notice.details.is_some() && self.notice.details == other.notice.details)
+    }
+
     pub(super) fn worktree_close_retry(&self) -> Option<CardId> {
         match self.notice.key {
             Some(NoticeKey::SharedWorktreeClose(card))
@@ -295,8 +313,9 @@ impl NoticeLog {
         let counted_from = self.paused_at.unwrap_or(now);
         // Work under way stays until its operation resolves it, however long
         // it takes: the person is waiting on it.
-        let expires_at = (notice.severity == NoticeSeverity::Success || notice.answers_gesture)
-            .then(|| counted_from + NOTICE_SUCCESS_LIFETIME);
+        // A failure stays too, however small: only the reader or its own
+        // operation knows that it has been dealt with.
+        let expires_at = notice.lifetime().map(|lifetime| counted_from + lifetime);
         // A keyed notice takes over its key's entry, whatever either says, so
         // a key never holds more than one. An unkeyed one only collapses onto
         // an identical message. Scanning the whole log rather than only its
@@ -318,7 +337,9 @@ impl NoticeLog {
                 // "Repeated 2 times" would read as a second copy running.
                 if notice.severity != NoticeSeverity::Progress {
                     entry.repeats = entry.repeats.saturating_add(1);
+                    entry.put_away = false;
                 }
+                entry.raised_at = now;
                 entry.expires_at = expires_at;
                 self.entries.push_back(entry);
                 return;
@@ -327,11 +348,18 @@ impl NoticeLog {
             // Dismiss aimed at the old one cannot remove it.
         }
         self.next_id = self.next_id.wrapping_add(1);
+        let unanswered = notice.severity.is_failure()
+            && std::iter::once(&notice.message)
+                .chain(&notice.details)
+                .any(|text| crate::daemon_health::is_transport_failure(text));
         self.entries.push_back(LoggedNotice {
             id: self.next_id,
             notice,
             repeats: 1,
+            raised_at: now,
             expires_at,
+            put_away: false,
+            unanswered,
         });
         while self.entries.len() > NOTICE_LOG_CAPACITY {
             // The notice just recorded always stays: it is what the reader is
@@ -425,14 +453,35 @@ impl NoticeLog {
         self.entries.retain(|entry| entry.id != id);
     }
 
+    pub(super) fn get(&self, id: u64) -> Option<&LoggedNotice> {
+        self.entries.iter().find(|entry| entry.id == id)
+    }
+
+    /// What the reader is owed an answer to and hasn't put away, newest first.
+    pub(super) fn answers(&self) -> impl Iterator<Item = &LoggedNotice> {
+        self.recent()
+            .filter(|entry| entry.notice.is_answer() && !entry.put_away)
+    }
+
+    /// Takes the notice of `id` out of the status bar, with every other there
+    /// for the same reason. They stay in Notices.
+    pub(super) fn put_away(&mut self, id: u64) {
+        let Some(shown) = self.get(id).cloned() else {
+            return;
+        };
+        for entry in &mut self.entries {
+            entry.put_away |= entry.id == id || entry.shares_cause(&shown);
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.entries.clear();
     }
 
     /// Newest first: the log reads downward from the most recent event.
     ///
-    /// Confirmations and the inline clipboard error expire once shown. Other
-    /// errors stay until the operation resolves them or the reader dismisses them.
+    /// Confirmations expire once shown. Everything else stays until its
+    /// operation resolves it or the reader dismisses it.
     pub(super) fn recent(&self) -> impl Iterator<Item = &LoggedNotice> {
         self.entries.iter().rev()
     }
@@ -617,8 +666,22 @@ impl TransientNotice {
         }
     }
 
-    /// Shows the notice over the status bar, briefly; see
-    /// [`Self::answers_gesture`].
+    /// Whether the reader is owed this where they are looking, as it happens,
+    /// rather than only in Notices.
+    pub(super) fn is_answer(&self) -> bool {
+        self.answers_request || self.answers_gesture
+    }
+
+    /// How long the notice stays when nobody dismisses it: `None` for a
+    /// failure, which waits for them, and for work still under way.
+    fn lifetime(&self) -> Option<Duration> {
+        (self.severity == NoticeSeverity::Success).then(|| match self.key {
+            Some(NoticeKey::PaneMoved) => NOTICE_OFFER_LIFETIME,
+            _ => NOTICE_SUCCESS_LIFETIME,
+        })
+    }
+
+    /// Shows the notice in the status bar; see [`Self::answers_gesture`].
     pub(super) fn answering_gesture(mut self) -> Self {
         self.answers_gesture = true;
         self
@@ -760,6 +823,10 @@ pub(super) fn last_success_label(value: Option<i64>) -> String {
     value.map_or_else(|| "none in this run".to_owned(), unix_time_label)
 }
 
+/// A notice in place: its mark, its words and its controls on a raised
+/// surface. The severity's colour is the mark's alone, so that a notice reads
+/// as text to be read and not as an alarm, and its controls look as they do
+/// anywhere else.
 pub(super) fn notice_surface<'a>(
     severity: NoticeSeverity,
     body: Element<'a, Message>,
@@ -788,9 +855,7 @@ pub(super) fn notice_surface_with_footer<'a>(
         .spacing(space::S)
         .into();
     let content = match footer {
-        // Aligned with the body, past the severity icon. A row rather than
-        // a padded container, whose default style would replace the
-        // severity's text colour with the window's.
+        // Aligned with the body, past the severity icon.
         Some(footer) => widget::column::with_children(vec![
             row,
             widget::row::with_children(vec![
@@ -807,16 +872,16 @@ pub(super) fn notice_surface_with_footer<'a>(
         None => row,
     };
     let mut surface = widget::container(content)
-        .class(cosmic::theme::Container::custom(move |theme| {
-            let component = severity.component(theme.cosmic());
+        .class(cosmic::theme::Container::custom(|theme| {
+            let ink: iced::Color = theme.current_container().on.into();
             cosmic::iced::widget::container::Style {
-                icon_color: Some(component.on.into()),
-                text_color: Some(component.on.into()),
-                background: Some(iced::Background::Color(component.base.into())),
+                icon_color: Some(ink),
+                text_color: Some(ink),
+                background: Some(iced::Background::Color(design::raised(theme))),
                 border: iced::Border {
-                    width: 1.0,
-                    color: component.border.into(),
-                    ..Default::default()
+                    width: design::BORDER_WIDTH,
+                    color: design::rule(theme),
+                    radius: design::RADIUS_S.into(),
                 },
                 ..Default::default()
             }
@@ -837,13 +902,8 @@ pub(super) fn notice_surface_with_footer<'a>(
 
 /// Notice text the user has to read and often copy.
 ///
-/// Two reasons this is not `design::body`/`design::caption`. Notice bodies
-/// carry database paths, URLs and error strings, so they must be selectable —
-/// the chat transcript already uses `selectable_text` for exactly that. And
-/// `design::caption` attaches its own muted text class, which resolves against
-/// the *ambient* container and therefore overrides the `text_color` that
-/// `notice_surface` sets for the severity, leaving the title in the severity
-/// foreground and the detail lines in the ambient one.
+/// Not `design::body`: notice bodies carry database paths, URLs and error
+/// strings, so they must be selectable, as the chat transcript's are.
 pub(super) fn notice_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
     widget::selectable_text(text)
         .size(design::TEXT_BODY)
@@ -854,11 +914,7 @@ pub(super) fn notice_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a,
 /// The command a notice ends with, on its own line across the notice's
 /// whole width, with a control, `copy_id`, that copies it (see
 /// [`command_text`]).
-pub(super) fn notice_command<'a>(
-    severity: NoticeSeverity,
-    command: &'a str,
-    copy_id: widget::Id,
-) -> Element<'a, Message> {
+pub(super) fn notice_command<'a>(command: &'a str, copy_id: widget::Id) -> Element<'a, Message> {
     command_text::command_row(
         command,
         crate::interaction::tooltip(
@@ -867,48 +923,36 @@ pub(super) fn notice_command<'a>(
                 .name(format!("Copy the command {command}"))
                 .width(ICON_CONTROL_SIZE)
                 .height(ICON_CONTROL_SIZE)
-                .class(notice_surface_button(severity))
+                .class(notice_surface_button())
                 .on_press(Message::ChromeUi(chrome_ui::Action::CopyCommand(
                     command.to_owned(),
                 ))),
             "Copy command",
         ),
-        move |theme| severity.component(theme.cosmic()).base.into(),
+        design::raised,
     )
 }
 /// Selectable equivalent of `design::caption`: diagnostic detail the user
-/// needs to copy into a bug report, a shell, or a search. For a plain dialog
-/// surface; subordinate text on a filled severity surface belongs in
-/// `notice_surface_detail`.
+/// needs to copy into a bug report, a shell, or a search.
 pub(super) fn notice_detail<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    notice_detail_text(text).into()
+}
+
+fn notice_detail_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
         .size(design::TEXT_CAPTION)
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
         .class(cosmic::theme::Text::Custom(design::muted_text))
-        .into()
-}
-
-/// Subordinate text inside a `notice_surface`.
-///
-/// The tone comes from the surface's own foreground rather than
-/// `design::muted_text`, which resolves against the window background: on a
-/// filled severity surface that produced a near-illegible grey on pink.
-pub(super) fn notice_surface_detail<'a>(
-    severity: NoticeSeverity,
-    text: impl Into<Cow<'a, str>> + 'a,
-) -> Element<'a, Message> {
-    notice_detail_text(severity, text).into()
 }
 
 /// A notice's underlying reason, kept to a few lines so one long error chain
 /// cannot crowd the rest of the notices out of the popup. The whole of it is
 /// in the log, which records every warning and error with its details.
 pub(super) fn notice_surface_details<'a>(
-    severity: NoticeSeverity,
     text: impl Into<Cow<'a, str>> + 'a,
 ) -> Element<'a, Message> {
-    notice_detail_text(severity, text)
+    notice_detail_text(text)
         .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
             EllipsizeHeightLimit::Lines(NOTICE_DETAIL_LINES),
         ))
@@ -917,83 +961,18 @@ pub(super) fn notice_surface_details<'a>(
 
 pub(super) const NOTICE_DETAIL_LINES: usize = 4;
 
-pub(super) fn notice_detail_text<'a>(
-    severity: NoticeSeverity,
-    text: impl Into<Cow<'a, str>> + 'a,
-) -> widget::SelectableText<'a> {
-    widget::selectable_text(text)
-        .size(design::TEXT_CAPTION)
-        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
-        .width(Length::Fill)
-        .class(cosmic::theme::Text::Color(severity.detail_color()))
-}
-
 /// Button styling for a control inside a `notice_surface`.
-///
-/// The default button classes resolve their text and hover fills against the
-/// window background, so on a filled severity surface they rendered close to
-/// invisible — a pink label on a pink error surface. Every colour here comes
-/// from the surface's own component instead.
-pub(super) fn notice_surface_button(severity: NoticeSeverity) -> cosmic::theme::Button {
-    notice_surface_button_class(severity, true)
+pub(super) fn notice_surface_button() -> cosmic::theme::Button {
+    crate::ui_controls::button::soft_class()
 }
 
-/// Button styling for a notice's lesser action: the surface's own colours
-/// as `notice_surface_button`, without the resting outline, so it reads as
-/// the quieter choice. Focus still draws the outline.
-pub(super) fn notice_surface_quiet_button(severity: NoticeSeverity) -> cosmic::theme::Button {
-    notice_surface_button_class(severity, false)
-}
-
-pub(super) fn notice_surface_button_class(
-    severity: NoticeSeverity,
-    outlined: bool,
-) -> cosmic::theme::Button {
-    // Keyboard focus draws the outline at full strength and wider: the
-    // shell's accent focus ring would vanish against a severity fill.
-    let appearance = move |focused: bool, theme: &cosmic::Theme| {
-        let component = severity.component(theme.cosmic());
-        let on: iced::Color = component.on.into();
-        widget::button::Style {
-            background: None,
-            text_color: Some(on),
-            icon_color: Some(on),
-            border_radius: theme.cosmic().corner_radii.radius_s.into(),
-            border_width: match (focused, outlined) {
-                (true, _) => 2.0,
-                (false, true) => 1.0,
-                (false, false) => 0.0,
-            },
-            border_color: if focused { on } else { on.scale_alpha(0.4) },
-            ..widget::button::Style::new()
-        }
-    };
-    // A wash of the surface's own foreground: the only fill guaranteed to read
-    // as raised whichever severity colour is underneath it.
-    let wash = move |theme: &cosmic::Theme, alpha: f32| {
-        let on: iced::Color = severity.component(theme.cosmic()).on.into();
-        iced::Background::Color(on.scale_alpha(alpha))
-    };
-    cosmic::theme::Button::Custom {
-        active: Box::new(move |focused, theme| appearance(focused, theme)),
-        disabled: Box::new(move |theme| widget::button::Style {
-            text_color: Some(severity.detail_color()),
-            icon_color: Some(severity.detail_color()),
-            ..appearance(false, theme)
-        }),
-        hovered: Box::new(move |focused, theme| widget::button::Style {
-            background: Some(wash(theme, 0.12)),
-            ..appearance(focused, theme)
-        }),
-        pressed: Box::new(move |focused, theme| widget::button::Style {
-            background: Some(wash(theme, 0.2)),
-            ..appearance(focused, theme)
-        }),
-    }
+/// Button styling for a notice's lesser action: without a resting surface, so
+/// it reads as the quieter choice.
+pub(super) fn notice_surface_quiet_button() -> cosmic::theme::Button {
+    crate::ui_controls::button::quiet_class()
 }
 
 pub(super) fn notice_surface_action<'a>(
-    severity: NoticeSeverity,
     label: impl Into<std::borrow::Cow<'a, str>>,
     accessible_name: impl Into<std::borrow::Cow<'a, str>>,
     id: widget::Id,
@@ -1002,14 +981,13 @@ pub(super) fn notice_surface_action<'a>(
     widget::button::text(label)
         .id(id)
         .name(accessible_name)
-        .class(notice_surface_button(severity))
+        .class(notice_surface_button())
         .on_press(message)
         .into()
 }
 
-/// A notice's lesser action, as `notice_surface_action` without its outline.
+/// A notice's lesser action, as `notice_surface_action` without its surface.
 pub(super) fn notice_surface_quiet_action<'a>(
-    severity: NoticeSeverity,
     label: impl Into<std::borrow::Cow<'a, str>>,
     accessible_name: impl Into<std::borrow::Cow<'a, str>>,
     id: widget::Id,
@@ -1018,7 +996,7 @@ pub(super) fn notice_surface_quiet_action<'a>(
     widget::button::text(label)
         .id(id)
         .name(accessible_name)
-        .class(notice_surface_quiet_button(severity))
+        .class(notice_surface_quiet_button())
         .on_press(message)
         .into()
 }
@@ -1027,7 +1005,6 @@ pub(super) fn notice_surface_quiet_action<'a>(
 /// `busy_label` and can't be pressed again. It keeps the room of the wider
 /// label throughout, so the notice's other controls stay where they are.
 pub(super) fn notice_surface_busy_action<'a>(
-    severity: NoticeSeverity,
     label: &'a str,
     busy_label: &'a str,
     busy: bool,
@@ -1038,7 +1015,7 @@ pub(super) fn notice_surface_busy_action<'a>(
     crate::ui_controls::button::stock_instead(label, busy_label, busy)
         .id(id)
         .name(if busy { busy_label } else { accessible_name })
-        .class(notice_surface_button(severity))
+        .class(notice_surface_button())
         .on_press_maybe((!busy).then_some(message))
         .into()
 }
@@ -1158,7 +1135,6 @@ pub(super) fn save_quarantine_view<'a>(
     let action =
         ((health.offers_retry() || health.retry_requested) && !lane_offers_retry).then(|| {
             notice_surface_busy_action(
-                NoticeSeverity::Error,
                 "Retry save",
                 "Retrying save…",
                 health.retry_requested,
@@ -1176,8 +1152,8 @@ pub(super) fn save_quarantine_view<'a>(
     });
     let mut body = vec![
         notice_body(title),
-        notice_surface_detail(NoticeSeverity::Error, detail.join("\n")),
-        notice_surface_detail(NoticeSeverity::Error, guidance),
+        notice_detail(detail.join("\n")),
+        notice_detail(guidance),
     ];
     // Keep the explanation readable in the bounded Notices popover. Multiple
     // actions alongside it would reserve almost the entire text width.
@@ -1232,7 +1208,6 @@ pub(super) fn save_lane_view(
             // the retry is under way.
             let guidance = category.guidance();
             let action = Some(notice_surface_busy_action(
-                NoticeSeverity::Error,
                 "Retry save",
                 "Retrying save…",
                 health.retry_requested,
@@ -1267,7 +1242,7 @@ pub(super) fn save_lane_view(
                     .name("Acknowledge session save recovery")
                     .width(ICON_CONTROL_SIZE)
                     .height(ICON_CONTROL_SIZE)
-                    .class(notice_surface_button(NoticeSeverity::Success))
+                    .class(notice_surface_button())
                     .on_press(Message::AcknowledgeSessionRecovery),
                 "Acknowledge recovery",
             )),
@@ -1284,8 +1259,8 @@ pub(super) fn save_lane_view(
         severity,
         widget::column::with_children(vec![
             notice_body(title),
-            notice_surface_detail(severity, detail),
-            notice_surface_detail(severity, guidance),
+            notice_detail(detail),
+            notice_detail(guidance),
         ])
         .spacing(space::XS)
         .width(Length::Fill)

@@ -1,0 +1,863 @@
+//! What the person asked for and its answer, told as it happens in the status
+//! bar's own row: what didn't happen, or that it did, with the way on.
+//!
+//! The row is always there, so nothing the person is reading, typing or about
+//! to press moves when it speaks. It says one thing at a time, the newest,
+//! joins what failed for one reason, and counts the rest, all of which stand
+//! in Notices. A failure stays until it is dealt with or put away. With the
+//! status bar hidden the same words come on a card over the sidebar, again
+//! moving nothing.
+use super::*;
+use crate::terminal::TerminalId;
+use std::collections::HashSet;
+
+/// The narrowest window whose status bar holds an answer beside the usage
+/// figures. Below it they make way while the answer stands.
+const ROOM_FOR_FIGURES: f32 = 1_200.0;
+/// The control size of the status bar's row.
+const CONTROL_HEIGHT: f32 = 20.0;
+/// The most actions an answer offers in the row; Notices has them all.
+const ROW_ACTIONS: usize = 2;
+/// How many of the things one cause stopped a notice names.
+const JOINED_LINES: usize = 6;
+/// The card's width while the sidebar is too narrow to hold it.
+const CARD_WIDTH: f32 = 320.0;
+
+/// Something a notice offers to do about what it says.
+#[derive(Debug, Clone)]
+pub(super) struct NoticeAction {
+    pub(super) label: Cow<'static, str>,
+    /// What pressing it does, for someone who hears it apart from the notice.
+    pub(super) name: Cow<'static, str>,
+    /// Its focus identity in Notices.
+    pub(super) id: String,
+    pub(super) message: Message,
+}
+
+impl NoticeAction {
+    pub(super) fn new(
+        label: impl Into<Cow<'static, str>>,
+        name: impl Into<Cow<'static, str>>,
+        id: impl Into<String>,
+        message: Message,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            name: name.into(),
+            id: id.into(),
+            message,
+        }
+    }
+
+    pub(super) fn view<'a>(self) -> Element<'a, Message> {
+        notice_surface_action(
+            self.label,
+            self.name,
+            widget::Id::new(self.id),
+            self.message,
+        )
+    }
+
+    pub(super) fn quiet_view<'a>(self) -> Element<'a, Message> {
+        notice_surface_quiet_action(
+            self.label,
+            self.name,
+            widget::Id::new(self.id),
+            self.message,
+        )
+    }
+}
+
+/// A notice that stands outside the log, with what it offers.
+pub(super) struct NoticeContent<'a> {
+    pub(super) severity: NoticeSeverity,
+    pub(super) message: String,
+    /// A lesser line under it: why an action is missing, or what goes on.
+    pub(super) note: Option<Cow<'a, str>>,
+    pub(super) details: Option<Cow<'a, str>>,
+    pub(super) actions: Vec<NoticeAction>,
+    pub(super) dismiss: Option<NoticeAction>,
+}
+
+impl<'a> NoticeContent<'a> {
+    /// Its controls, in the order Tab takes them.
+    pub(super) fn focus_ids(self) -> impl Iterator<Item = String> {
+        self.dismiss
+            .into_iter()
+            .chain(self.actions)
+            .map(|action| action.id)
+    }
+
+    /// The notice as Notices lists it.
+    pub(super) fn view(self) -> Element<'a, Message> {
+        let mut lines = vec![notice_body(self.message)];
+        lines.extend(self.note.map(notice_detail));
+        lines.extend(self.details.map(notice_surface_details));
+        lines.extend(actions_view(self.actions));
+        notice_surface(
+            self.severity,
+            widget::column::with_children(lines)
+                .spacing(space::XS)
+                .width(Length::Fill)
+                .into(),
+            self.dismiss.map(NoticeAction::quiet_view),
+            false,
+        )
+    }
+}
+
+/// A notice's actions beneath its words, wrapped rather than squeezed.
+pub(super) fn actions_view<'a>(actions: Vec<NoticeAction>) -> Option<Element<'a, Message>> {
+    (!actions.is_empty()).then(|| {
+        widget::flex_row(actions.into_iter().map(NoticeAction::view).collect())
+            .spacing(space::XS as u16)
+            .into()
+    })
+}
+
+/// What Notices lists from the log.
+pub(super) enum Listed<'a> {
+    One(&'a LoggedNotice),
+    /// Several that failed for one reason, newest first.
+    Joined(Vec<&'a LoggedNotice>),
+}
+
+/// Whose words the row has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Logged(u64),
+    /// How the stop of a closed chat went, which stands with the chat rather
+    /// than in the log.
+    Stop(TerminalId),
+}
+
+/// The stop of a chat the person closed, as they were last told of it.
+#[derive(Debug)]
+struct ToldStop {
+    id: TerminalId,
+    severity: NoticeSeverity,
+    at: Instant,
+    put_away: bool,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct State {
+    /// The pointer or the keyboard is on the answer: it stays, and nothing
+    /// newer takes its place.
+    attended: bool,
+    held: Option<Source>,
+    /// The stops asked for in this window's run. One a former run left is in
+    /// Notices alone.
+    asked_stops: HashSet<TerminalId>,
+    stops: Vec<ToldStop>,
+}
+
+impl State {
+    pub(super) fn is_attended(&self) -> bool {
+        self.attended
+    }
+
+    /// The person asked for the conversation `id` to stop, so how that goes
+    /// is theirs to hear.
+    pub(super) fn ask_stop(&mut self, id: TerminalId) {
+        self.asked_stops.insert(id);
+        self.stops.retain(|stop| stop.id != id);
+    }
+
+    /// Follows the stops standing now: one that settled leaves, and one that
+    /// went another way is told afresh.
+    fn follow_stops(&mut self, standing: &[(TerminalId, NoticeSeverity)], now: Instant) {
+        if self.stops.is_empty() && standing.is_empty() {
+            return;
+        }
+        self.stops
+            .retain(|stop| standing.contains(&(stop.id, stop.severity)));
+        for &(id, severity) in standing {
+            if self.asked_stops.contains(&id) && !self.stops.iter().any(|stop| stop.id == id) {
+                self.stops.push(ToldStop {
+                    id,
+                    severity,
+                    at: now,
+                    put_away: false,
+                });
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    /// The pointer or the keyboard came to the answer, or both have gone.
+    Attended(bool),
+    /// Take the answer out of the row. It stays in Notices.
+    PutAway(Source),
+    /// Dismiss everything in Notices that failed for this one's reason.
+    DismissAlike(u64),
+}
+
+/// What the row says.
+struct Answer<'a> {
+    source: Source,
+    severity: NoticeSeverity,
+    message: Cow<'a, str>,
+    actions: Vec<NoticeAction>,
+    /// How many other answers wait in Notices.
+    more: usize,
+}
+
+/// What `count` things that failed together, `first` among them, come to.
+pub(super) fn joined_message(first: &LoggedNotice, count: usize) -> String {
+    if first.unanswered {
+        format!("Cagents stopped responding, so {count} things didn't happen.")
+    } else {
+        format!("{count} things didn't happen, for the same reason.")
+    }
+}
+
+impl Cagents {
+    /// The answers standing, newest first.
+    fn standing_answers(&self) -> Vec<(Source, Instant)> {
+        let mut answers: Vec<_> = self
+            .notices
+            .answers()
+            .map(|entry| (Source::Logged(entry.id), entry.raised_at))
+            .chain(
+                self.notice_row
+                    .stops
+                    .iter()
+                    .filter(|stop| !stop.put_away)
+                    .map(|stop| (Source::Stop(stop.id), stop.at)),
+            )
+            .collect();
+        // Stable, so notices of one instant keep the log's own order.
+        answers.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+        answers
+    }
+
+    /// Settles what the row says once an update is done: a chat's stop that
+    /// went another way, and what the person is on, which nothing replaces.
+    pub(super) fn settle_notice_row(&mut self) {
+        let stops = self.standing_stops();
+        self.notice_row.follow_stops(&stops, Instant::now());
+        if !self.notice_row.attended {
+            self.notice_row.held = None;
+            return;
+        }
+        let answers = self.standing_answers();
+        let holds = |held| answers.iter().any(|(source, _)| *source == held);
+        if !self.notice_row.held.is_some_and(holds) {
+            self.notice_row.held = answers.first().map(|(source, _)| *source);
+        }
+    }
+
+    pub(super) fn update_notice_row(&mut self, action: Action) -> Task<Message> {
+        match action {
+            Action::Attended(attended) => self.notice_row.attended = attended,
+            Action::PutAway(source) => {
+                match source {
+                    Source::Logged(id) => self.notices.put_away(id),
+                    Source::Stop(id) => self
+                        .notice_row
+                        .stops
+                        .iter_mut()
+                        .filter(|stop| stop.id == id)
+                        .for_each(|stop| stop.put_away = true),
+                }
+                // The next one, if any, has its own control in the same
+                // place, for the pointer and the keyboard alike.
+                if self.standing_answers().is_empty()
+                    && let Some(card) = self.workspace.focused()
+                    && self.card_holds_keyboard(card)
+                {
+                    let target = self.card_keyboard_focus(card);
+                    return self.focus_unless_held_outside(target, None, None);
+                }
+            }
+            Action::DismissAlike(id) => {
+                let Some(shown) = self.notices.get(id).cloned() else {
+                    return Task::none();
+                };
+                let alike: Vec<_> = self
+                    .joined_notices(&shown)
+                    .into_iter()
+                    .map(|entry| entry.id)
+                    .collect();
+                for id in alike {
+                    self.notices.dismiss(id);
+                }
+                return Task::batch([self.reconcile_notice_popup(), self.refocus_notices()]);
+            }
+        }
+        Task::none()
+    }
+
+    /// The notices that say no more than that they failed for `shown`'s
+    /// reason, `shown` among them, newest first. One with something to press,
+    /// or that is tied to a record elsewhere, speaks for itself.
+    pub(super) fn joined_notices(&self, shown: &LoggedNotice) -> Vec<&LoggedNotice> {
+        let plain = |entry: &LoggedNotice| {
+            entry.notice.daemon_notice_id.is_none()
+                && !matches!(
+                    entry.notice.key,
+                    Some(
+                        NoticeKey::TerminalSave(..)
+                            | NoticeKey::UpdateVerification(_)
+                            | NoticeKey::MergedWorktree(_)
+                    )
+                )
+                && self.logged_actions(entry).is_empty()
+        };
+        if !plain(shown) {
+            return Vec::new();
+        }
+        self.notices
+            .recent()
+            .filter(|entry| entry.shares_cause(shown) && plain(entry))
+            .collect()
+    }
+
+    /// The log as Notices lists it, newest first, without what stands there
+    /// in a notice of its own.
+    pub(super) fn listed_notices(&self) -> Vec<Listed<'_>> {
+        let mut joined_ids = HashSet::new();
+        let mut listed = Vec::new();
+        for entry in self.notices.recent() {
+            if matches!(entry.notice.key, Some(NoticeKey::TerminalSave(..)))
+                || joined_ids.contains(&entry.id)
+            {
+                continue;
+            }
+            let joined = self.joined_notices(entry);
+            listed.push(if joined.len() > 1 {
+                joined_ids.extend(joined.iter().map(|entry| entry.id));
+                Listed::Joined(joined)
+            } else {
+                Listed::One(entry)
+            });
+        }
+        listed
+    }
+
+    /// Several notices of one cause, in Notices, as one.
+    pub(super) fn joined_notices_view<'a>(
+        &self,
+        joined: &[&'a LoggedNotice],
+    ) -> Element<'a, Message> {
+        let first = joined[0];
+        let mut lines = vec![notice_body(joined_message(first, joined.len()))];
+        lines.extend(
+            joined
+                .iter()
+                .take(JOINED_LINES)
+                .map(|entry| notice_detail(entry.notice.message.as_str())),
+        );
+        if joined.len() > JOINED_LINES {
+            lines.push(notice_detail(format!(
+                "and {} more",
+                joined.len() - JOINED_LINES
+            )));
+        }
+        if let Some(details) = &first.notice.details {
+            lines.push(notice_surface_details(details.as_str()));
+        }
+        let severity = joined
+            .iter()
+            .map(|entry| entry.notice.severity)
+            .max()
+            .unwrap_or(first.notice.severity);
+        notice_surface(
+            severity,
+            widget::column::with_children(lines)
+                .spacing(space::XS)
+                .width(Length::Fill)
+                .into(),
+            Some(
+                NoticeAction::new(
+                    "Dismiss",
+                    format!("Dismiss these {} notices", joined.len()),
+                    chrome_ui::notice_dismiss_id(first.id),
+                    Message::NoticeRow(Action::DismissAlike(first.id)),
+                )
+                .quiet_view(),
+            ),
+            false,
+        )
+    }
+
+    /// What the logged notice `entry` offers beside Dismiss.
+    pub(super) fn logged_actions(&self, entry: &LoggedNotice) -> Vec<NoticeAction> {
+        if entry.worktree_close_retry().is_some() {
+            return vec![NoticeAction::new(
+                "Close it there too",
+                "Retry closing this pane in other windows",
+                chrome_ui::notice_retry_close_id(entry.id),
+                Message::RetrySharedWorktreeClose(entry.id),
+            )];
+        }
+        match &entry.notice.key {
+            Some(NoticeKey::DeviceCopy(copy)) => self
+                .device_copy_choices(*copy)
+                .into_iter()
+                .map(|(label, name, message, choice)| {
+                    NoticeAction::new(
+                        label,
+                        name,
+                        chrome_ui::notice_device_copy_id(entry.id, choice),
+                        message,
+                    )
+                })
+                .collect(),
+            Some(NoticeKey::PaneMoved) => self.moved_pane_action().into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What the row says now.
+    fn answer(&self) -> Option<Answer<'_>> {
+        let answers = self.standing_answers();
+        let (source, _) = *answers
+            .iter()
+            .find(|(source, _)| Some(*source) == self.notice_row.held)
+            .or_else(|| answers.first())?;
+        match source {
+            Source::Logged(id) => {
+                let entry = self.notices.get(id)?;
+                let alike = self
+                    .notices
+                    .answers()
+                    .filter(|other| other.id != id && other.shares_cause(entry))
+                    .count();
+                Some(Answer {
+                    source,
+                    severity: entry.notice.severity,
+                    message: if alike == 0 {
+                        Cow::Borrowed(entry.notice.message.as_str())
+                    } else {
+                        Cow::Owned(joined_message(entry, alike + 1))
+                    },
+                    actions: if alike == 0 {
+                        self.logged_actions(entry)
+                    } else {
+                        Vec::new()
+                    },
+                    more: answers.len() - 1 - alike,
+                })
+            }
+            Source::Stop(id) => {
+                let stop = self.stop_notice(id)?;
+                Some(Answer {
+                    source,
+                    severity: stop.severity,
+                    message: Cow::Owned(stop.message),
+                    actions: stop.actions,
+                    more: answers.len() - 1,
+                })
+            }
+        }
+    }
+
+    /// Whether the status bar's usage figures make way for what the row says.
+    /// Not while one's popover is open, which hangs from it.
+    pub(super) fn answer_takes_figures(&self) -> bool {
+        self.window_geometry.width < ROOM_FOR_FIGURES
+            && self.account_popover().is_none()
+            && !self.standing_answers().is_empty()
+    }
+
+    /// The status bar's answer, in what room its other contents leave. Always
+    /// in place, so that a screen reader hears what comes to it.
+    pub(super) fn notice_row(&self) -> Element<'_, Message> {
+        let answer = self.answer();
+        let announcement = answer.as_ref().map(announcement);
+        let content: Element<'_, Message> = match answer {
+            Some(answer) => {
+                let mut row: Vec<Element<'_, Message>> = vec![
+                    answer.severity.mark(design::ROW_ICON_SIZE),
+                    crate::interaction::tooltip(
+                        crate::ui_controls::FadeText::caption(answer.message.clone())
+                            .class(cosmic::theme::Text::Default)
+                            .width(Length::Fill),
+                        answer.message.clone().into_owned(),
+                    ),
+                ];
+                row.extend(self.answer_controls(answer));
+                widget::row::with_children(row)
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center)
+                    .into()
+            }
+            None => iced::widget::Space::new().width(Length::Fill).into(),
+        };
+        self.attended_answer(
+            widget::container(content).width(Length::Fill).into(),
+            announcement,
+        )
+    }
+
+    /// With the status bar hidden, the answer on a card over the foot of the
+    /// sidebar, or under the header where the sidebar is too narrow for it:
+    /// nowhere the person types, and with nothing moved.
+    pub(super) fn notice_card(&self) -> Element<'_, Message> {
+        let empty = || iced::widget::Space::new().into();
+        if self.settings.show_status_bar {
+            return empty();
+        }
+        let answer = self.answer();
+        let announcement = answer.as_ref().map(announcement);
+        let sidebar = crate::sidebar::effective_width(
+            self.projects_sidebar_mode(),
+            self.settings.sidebar_width,
+        );
+        let beside = self.projects_sidebar_mode() == SidebarMode::Compact;
+        let card: Element<'_, Message> = match answer {
+            Some(answer) => {
+                let words = widget::row::with_children(vec![
+                    answer.severity.mark(design::ROW_ICON_SIZE),
+                    design::body(answer.message.clone())
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .spacing(space::XS);
+                widget::container(
+                    widget::column::with_children(vec![
+                        words.into(),
+                        widget::row::with_children(self.answer_controls(answer))
+                            .spacing(space::XS)
+                            .align_y(Alignment::Center)
+                            .into(),
+                    ])
+                    .spacing(space::XS)
+                    .align_x(Alignment::End),
+                )
+                .padding(space::S)
+                .width(if beside {
+                    CARD_WIDTH
+                } else {
+                    sidebar - 2.0 * space::XS
+                })
+                .class(design::elevated())
+                .into()
+            }
+            None => empty(),
+        };
+        let card = self.attended_answer(card, announcement);
+        let placed = if beside {
+            widget::container(card)
+                .align_y(Alignment::Start)
+                .padding(Padding {
+                    top: design::HEADER_HEIGHT + space::XS,
+                    left: sidebar + space::XS,
+                    ..Padding::ZERO
+                })
+        } else {
+            widget::container(card)
+                .align_y(Alignment::End)
+                .padding(space::XS)
+        };
+        placed.width(Length::Fill).height(Length::Fill).into()
+    }
+
+    fn attended_answer<'a>(
+        &'a self,
+        content: Element<'a, Message>,
+        announcement: Option<crate::interaction::Announcement<'a>>,
+    ) -> Element<'a, Message> {
+        crate::interaction::attended(
+            widget::Id::new("notices.row"),
+            content,
+            announcement,
+            self.notice_row.attended,
+            |attended| Message::NoticeRow(Action::Attended(attended)),
+        )
+    }
+
+    /// What the answer offers, then the way to the rest and out.
+    fn answer_controls<'a>(&self, answer: Answer<'_>) -> Vec<Element<'a, Message>> {
+        let enabled = !self.modal_is_open();
+        let control = |label: Cow<'static, str>, name, id: String, quiet, message| {
+            widget::button::custom(
+                design::caption(label)
+                    .class(cosmic::theme::Text::Default)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None),
+            )
+            .id(widget::Id::new(id))
+            .name(name)
+            .class(if quiet {
+                crate::ui_controls::control_style(false, None)
+            } else {
+                crate::ui_controls::button::soft_class()
+            })
+            .height(CONTROL_HEIGHT)
+            .padding(Padding::from([0.0, space::XS]))
+            .on_press_maybe(enabled.then_some(message))
+            .into()
+        };
+        let mut controls: Vec<Element<'a, Message>> = answer
+            .actions
+            .into_iter()
+            .take(ROW_ACTIONS)
+            .map(|action| {
+                control(
+                    action.label,
+                    action.name,
+                    format!("row.{}", action.id),
+                    false,
+                    action.message,
+                )
+            })
+            .collect();
+        // A failure always has more to say than fits the row.
+        let rest: Option<(Cow<'static, str>, Cow<'static, str>)> = match answer.more {
+            0 if answer.severity.is_failure() => {
+                Some(("Details".into(), "Show the details in Notices".into()))
+            }
+            0 => None,
+            more => Some((
+                format!("and {more} more").into(),
+                format!("Show {more} more in Notices").into(),
+            )),
+        };
+        if let Some((label, name)) = rest {
+            controls.push(control(
+                label,
+                name,
+                "notices.row.rest".to_owned(),
+                true,
+                Message::ChromeUi(chrome_ui::Action::ToggleNotices),
+            ));
+        }
+        controls.push(
+            crate::ui_controls::icon_button(Icon::Close, "Hide")
+                .compact()
+                .id(widget::Id::new("notices.row.hide"))
+                .on_press_maybe(
+                    enabled.then_some(Message::NoticeRow(Action::PutAway(answer.source))),
+                )
+                .into(),
+        );
+        controls
+    }
+}
+
+fn announcement<'a>(answer: &Answer<'a>) -> crate::interaction::Announcement<'a> {
+    crate::interaction::Announcement {
+        words: match answer.more {
+            0 => answer.message.clone(),
+            more => format!("{} {more} more in Notices.", answer.message).into(),
+        },
+        urgent: answer.severity.is_failure(),
+    }
+}
+
+#[cfg(test)]
+impl Cagents {
+    /// What the row says: its words, its actions' labels and how many more
+    /// wait in Notices.
+    pub(super) fn notice_row_says(&self) -> Option<(String, Vec<String>, usize)> {
+        self.answer().map(|answer| {
+            (
+                answer.message.into_owned(),
+                answer
+                    .actions
+                    .into_iter()
+                    .map(|action| action.label.into_owned())
+                    .collect(),
+                answer.more,
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{
+        DAEMON_OUTAGE_ERROR, accessible_nodes, context_inspector_test_app, headless_renderer,
+    };
+    use super::*;
+    use iced_accessibility::accesskit::Role;
+
+    fn app() -> Cagents {
+        let mut app = context_inspector_test_app(true);
+        app.settings.show_status_bar = true;
+        app.refresh_ui.focused = true;
+        app.notices.clear();
+        drop(app.resize_main_window(1_500.0, 900.0));
+        app
+    }
+
+    fn raise(app: &mut Cagents, notice: TransientNotice) {
+        app.notices.record(notice);
+        app.settle_notice_row();
+    }
+
+    fn says(app: &Cagents) -> Option<(String, usize)> {
+        app.notice_row_says()
+            .map(|(message, _, more)| (message, more))
+    }
+
+    fn attend(app: &mut Cagents, attended: bool) {
+        drop(app.update(Message::NoticeRow(Action::Attended(attended))));
+    }
+
+    /// The background service going away fails everything asked of it at
+    /// once: that is one thing to say, with whatever else stands counted.
+    #[test]
+    fn thirty_failures_of_one_cause_in_a_second_are_told_once() {
+        let mut app = app();
+        raise(
+            &mut app,
+            TransientNotice::warning("The channel is still in use.").answering_request(),
+        );
+        let start = Instant::now();
+        for index in 0..30 {
+            app.notices.record_at(
+                TransientNotice::failure(
+                    format!("Couldn't rename channel {index}."),
+                    // However each part puts it.
+                    if index % 2 == 0 {
+                        DAEMON_OUTAGE_ERROR.to_owned()
+                    } else {
+                        format!("rename channel {index}: {DAEMON_OUTAGE_ERROR}")
+                    },
+                )
+                .answering_request(),
+                start + Duration::from_millis(33 * index),
+            );
+        }
+        app.settle_notice_row();
+        assert_eq!(
+            says(&app),
+            Some((
+                "Cagents stopped responding, so 30 things didn't happen.".into(),
+                1
+            ))
+        );
+        let listed = app.listed_notices();
+        assert_eq!(listed.len(), 2, "Notices says it once too");
+        let Listed::Joined(joined) = &listed[0] else {
+            panic!("the thirty are one");
+        };
+        assert_eq!(joined.len(), 30);
+        let first = joined[0].id;
+        drop(app.notices_list());
+
+        // Hidden together, and dismissed together.
+        drop(app.update(Message::NoticeRow(Action::PutAway(Source::Logged(first)))));
+        assert_eq!(says(&app), Some(("The channel is still in use.".into(), 0)));
+        assert_eq!(app.notices.len(), 31, "hidden is not dismissed");
+        drop(app.update(Message::NoticeRow(Action::DismissAlike(first))));
+        assert_eq!(app.notices.len(), 1);
+    }
+
+    #[test]
+    fn failures_of_different_causes_are_counted_not_joined() {
+        let mut app = app();
+        for (what, why) in [("a", "disk full"), ("b", "no such file")] {
+            raise(
+                &mut app,
+                TransientNotice::failure(format!("Couldn't save {what}."), why).answering_request(),
+            );
+        }
+        assert_eq!(says(&app), Some(("Couldn't save b.".into(), 1)));
+        assert_eq!(app.listed_notices().len(), 2);
+    }
+
+    /// What nobody asked for waits in Notices, without a word in the row.
+    #[test]
+    fn background_reports_stay_out_of_the_row() {
+        let mut app = app();
+        raise(&mut app, TransientNotice::error("Couldn't read usage."));
+        assert_eq!(says(&app), None);
+        assert_eq!(app.notice_control_severity(), Some(NoticeSeverity::Error));
+    }
+
+    #[test]
+    fn a_failure_stays_until_it_is_hidden_and_comes_back_when_it_happens_again() {
+        let mut app = app();
+        let failure = || TransientNotice::warning("Couldn't paste into “zsh”.").answering_request();
+        raise(&mut app, failure());
+        app.notices
+            .expire(Instant::now() + Duration::from_secs(3_600));
+        app.settle_notice_row();
+        assert_eq!(says(&app), Some(("Couldn't paste into “zsh”.".into(), 0)));
+
+        let id = app.notices.recent().next().unwrap().id;
+        drop(app.update(Message::NoticeRow(Action::PutAway(Source::Logged(id)))));
+        assert_eq!(says(&app), None);
+        assert_eq!(app.notices.len(), 1, "Notices keeps it");
+
+        raise(&mut app, failure());
+        assert_eq!(says(&app), Some(("Couldn't paste into “zsh”.".into(), 0)));
+    }
+
+    /// While the pointer or the keyboard is on the answer it neither leaves
+    /// nor gives way, so a control doesn't change as it is pressed.
+    #[test]
+    fn the_answer_the_person_is_on_stays() {
+        let mut app = app();
+        app.notices.record_at(
+            TransientNotice::success("Saved.").answering_request(),
+            Instant::now(),
+        );
+        attend(&mut app, true);
+        assert_eq!(app.notices.next_expiry(), None, "it doesn't count down");
+        raise(
+            &mut app,
+            TransientNotice::error("Couldn't close “zsh”.").answering_request(),
+        );
+        assert_eq!(says(&app), Some(("Saved.".into(), 1)));
+
+        attend(&mut app, false);
+        assert!(app.notices.next_expiry().is_some());
+        assert_eq!(says(&app), Some(("Couldn't close “zsh”.".into(), 1)));
+    }
+
+    /// An answer appearing moves nothing: every pane control is where it was,
+    /// with the status bar and without it, in a wide window and a narrow one.
+    #[test]
+    fn an_answer_moves_nothing_in_the_workspace() {
+        for (width, bar) in [(1_500.0, true), (900.0, true), (1_500.0, false)] {
+            let mut app = app();
+            app.settings.show_status_bar = bar;
+            drop(app.resize_main_window(width, 900.0));
+            let controls = |app: &Cagents| {
+                accessible_nodes(
+                    &mut app.view(),
+                    &headless_renderer(),
+                    iced::Size::new(width, 900.0),
+                )
+                .iter()
+                .map(|node| node.node())
+                .filter(|node| node.role() == Role::Button)
+                .filter_map(|node| Some((node.label()?.to_owned(), node.bounds()?)))
+                .filter(|(_, bounds)| bounds.y1 < 860.0)
+                .filter(|(label, _)| {
+                    !matches!(label.as_str(), "Hide" | "Show the details in Notices")
+                })
+                .filter(|(label, _)| !label.starts_with("Notices"))
+                .map(|(label, bounds)| (label, format!("{bounds:?}")))
+                .collect::<Vec<_>>()
+            };
+            // The Notices control itself is in the header either way.
+            app.notices
+                .record(TransientNotice::error("Couldn't read usage."));
+            app.settle_notice_row();
+            let before = controls(&app);
+            assert!(before.len() > 4, "{before:?}");
+            raise(
+                &mut app,
+                TransientNotice::error("Couldn't close “zsh”.").answering_request(),
+            );
+            assert_eq!(controls(&app), before, "width {width}, bar {bar}");
+            let nodes = accessible_nodes(
+                &mut app.view(),
+                &headless_renderer(),
+                iced::Size::new(width, 900.0),
+            );
+            let shown = |label: &str| nodes.iter().any(|node| node.node().label() == Some(label));
+            assert!(shown("Couldn't close “zsh”."), "it is announced");
+            assert!(shown("Hide"), "it can be put away");
+            assert!(shown("Show the details in Notices"));
+        }
+    }
+}

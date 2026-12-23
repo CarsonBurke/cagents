@@ -845,6 +845,7 @@ impl Cagents {
                                 && !text.trim().is_empty()
                             {
                                 clipboard_task = pending.intent.write_literal(text);
+                                self.terminal_took_request(card);
                             }
                         }
                         Err(message) => {

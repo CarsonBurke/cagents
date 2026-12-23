@@ -980,18 +980,15 @@ impl Cagents {
         };
         notice_surface(
             severity,
-            widget::column::with_children(vec![
-                notice_body(title),
-                notice_surface_details(severity, detail),
-            ])
-            .spacing(space::XXS)
-            .width(Length::Fill)
-            .into(),
+            widget::column::with_children(vec![notice_body(title), notice_surface_details(detail)])
+                .spacing(space::XXS)
+                .width(Length::Fill)
+                .into(),
             Some(
                 widget::button::text("Review request")
                     .id(widget::Id::new("automation-request.review"))
                     .name(review_name)
-                    .class(notice_surface_button(severity))
+                    .class(notice_surface_button())
                     .on_press_maybe(self.review_message(proposal))
                     .into(),
             ),

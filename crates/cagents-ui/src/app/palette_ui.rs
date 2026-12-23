@@ -1155,7 +1155,7 @@ impl Cagents {
             let summary = self.sidebar_state.decisions();
             if summary.pending == 0 && summary.needs_refresh == 0 {
                 self.status =
-                    Some(TransientNotice::warning("No pending decisions").answering_gesture());
+                    Some(TransientNotice::success("No pending decisions").answering_gesture());
                 self.refuse_in_palette();
                 return Task::none();
             }

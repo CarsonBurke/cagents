@@ -372,8 +372,13 @@ OLD_PROTOCOL_VERDICT = records.OLD_PROTOCOL_VERDICT
 # What hovering a header control can say that the person would read as the
 # update going wrong: the update control's failure or retry labels, and the
 # notices control of a window holding an error or warning.
-HEADER_PROBLEMS = (*SHOWN_UPDATE_FAILURES, 'reopen windows to use it', 'Application errors',
-                   'Application notices')
+# The notices control's names, by what it holds, each with its name in builds
+# from before it was called Notices.
+NOTICES_FAILED = ('Notices: something failed', 'Application errors')
+NOTICES_DONE = ('Notices: done', 'Application notices: success')
+NOTICES_OPEN = ('Notices: needs attention', 'Notices: in progress', 'Application notices')
+NOTICES_CONTROL = (*NOTICES_FAILED, *NOTICES_DONE, *NOTICES_OPEN)
+HEADER_PROBLEMS = (*SHOWN_UPDATE_FAILURES, 'reopen windows to use it', *NOTICES_CONTROL)
 
 
 # What a warning in the notices popover says when the update went wrong:
@@ -390,16 +395,23 @@ def notices_problem(tooltip, popover, version, *, any_error=True):
     is an error without ANY_ERROR: after a deliberate restart, terminals
     whose daemon stopped rightly say so.
     """
-    if visible_phrase(tooltip, 'Application errors') and (any_error or UPDATE_WARNINGS.search(popover)):
-        return 'Application errors'
-    if visible_phrase(tooltip, 'Application notices success'):
+    warned = UPDATE_WARNINGS.search(popover)
+    failed = first_visible(tooltip, NOTICES_FAILED)
+    if failed and (any_error or warned):
+        return failed
+    if first_visible(tooltip, NOTICES_DONE) or not warned:
         return None
-    return 'Application notices' if UPDATE_WARNINGS.search(popover) else None
+    return first_visible(tooltip, NOTICES_OPEN) or NOTICES_OPEN[0]
 
 
 def header_problem(words):
     """The first HEADER_PROBLEMS phrase WORDS show, or None."""
-    return next((phrase for phrase in HEADER_PROBLEMS if visible_phrase(words, phrase)), None)
+    return first_visible(words, HEADER_PROBLEMS)
+
+
+def first_visible(words, phrases):
+    """The first of PHRASES that WORDS show, or None."""
+    return next((phrase for phrase in phrases if visible_phrase(words, phrase)), None)
 
 
 def shown_update_outcome(observations, version):
@@ -1769,7 +1781,7 @@ class Rehearsal:
         left from just before the window controls, and reads what it says.
 
         The update control's label ("Update failed: …") and the notices
-        control's ("Application errors") are tooltips only; a notices
+        control's ("Notices: something failed") are tooltips only; a notices
         control is also opened, and its popover read, then closed.
         """
         evidence = {'observed': False, 'controls': [], 'updated': False}
@@ -1790,7 +1802,7 @@ class Rehearsal:
                 continue
             seen.add(problem)
             control = {'x': x, 'problem': problem, 'words': words}
-            if problem.startswith('Application'):
+            if problem in NOTICES_CONTROL:
                 self.call('drive', 'click', f'{x},{row}', '--settle', '0', timeout=30)
                 # Away from the control, its tooltip goes and only an open
                 # popover still shows the heading; it must open and then close.
@@ -1801,8 +1813,8 @@ class Rehearsal:
                 self.call('drive', 'key', 'Escape', '--settle', '0', timeout=30)
                 closed = self.observe_window(window)
                 after = ' '.join(run.get('text','') for run in (closed or {}).get('runs',[]))
-                if (opened is None or closed is None or not visible_phrase(popover, 'Application notices')
-                        or visible_phrase(after, 'Application notices')):
+                if (opened is None or closed is None or not visible_phrase(popover, 'Notices')
+                        or visible_phrase(after, 'Notices')):
                     control['unread'] = True
                     evidence['observed'] = False
                 control['problem'] = notices_problem(words, popover, self.update_version, any_error=any_error)
@@ -1963,7 +1975,7 @@ class Rehearsal:
         shown = json.loads((self.root/'records/after/update-shown-after-restart.json').read_text())
         for slot, header in sorted(shown['headers'].items()):
             for control in header['controls']:
-                if control.get('popover') and not control['problem'] and visible_phrase(control['words'], 'Application errors'):
+                if control.get('popover') and not control['problem'] and first_visible(control['words'], NOTICES_FAILED):
                     self.notes.append(f'after the restart the {slot} window holds errors not about the update: '
                                       +control['popover'][:400])
         after, _ = update_status(self.root)

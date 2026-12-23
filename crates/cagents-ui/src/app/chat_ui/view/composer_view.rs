@@ -19,7 +19,7 @@ impl Runtime {
         let retry = widget::button::text("Retry")
             .id(card_control_id(self.target.card, "retry-earlier-history"))
             .name("Retry loading earlier history")
-            .class(crate::app::notice_surface_button(severity))
+            .class(crate::app::notice_surface_button())
             .on_press_maybe(
                 (!transitioning && self.can_retry_history_seek())
                     .then(|| action(Action::RetryEarlierHistory(self.target))),

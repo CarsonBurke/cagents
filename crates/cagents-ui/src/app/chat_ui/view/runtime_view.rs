@@ -1230,7 +1230,6 @@ impl Runtime {
         let mut actions = Vec::new();
         if again.is_some() {
             actions.push(crate::app::notice_surface_quiet_action(
-                severity,
                 "Scheduled",
                 "Show what is scheduled",
                 card_control_id(self.target.card, "unknown-outcome-scheduled"),
@@ -1246,21 +1245,9 @@ impl Runtime {
             let name = "Ask the agent to check its work, then carry on";
             // After the reader's own Stop, carrying on is the lesser choice.
             actions.push(if own_stop {
-                crate::app::notice_surface_quiet_action(
-                    severity,
-                    CHECK_AND_CONTINUE_LABEL,
-                    name,
-                    id,
-                    message,
-                )
+                crate::app::notice_surface_quiet_action(CHECK_AND_CONTINUE_LABEL, name, id, message)
             } else {
-                crate::app::notice_surface_action(
-                    severity,
-                    CHECK_AND_CONTINUE_LABEL,
-                    name,
-                    id,
-                    message,
-                )
+                crate::app::notice_surface_action(CHECK_AND_CONTINUE_LABEL, name, id, message)
             });
         }
         let notice_actions = match actions.len() {

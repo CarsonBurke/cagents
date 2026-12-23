@@ -44,6 +44,8 @@ mod reveal_focus;
 pub use reveal_focus::{focus_group, reveal_focus};
 mod focus_fallback;
 pub use focus_fallback::{Watch, focus_fallbacks, region_focus_fallback};
+mod attended;
+pub use attended::{Announcement, attended};
 mod focus_report;
 pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;

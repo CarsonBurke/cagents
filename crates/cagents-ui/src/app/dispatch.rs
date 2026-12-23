@@ -1172,6 +1172,15 @@ impl Cagents {
             Message::UpdateUi(action) => self.update_update_ui(action),
             Message::UpdateResume(action) => self.update_update_resume(action),
             Message::MovedPane(action) => self.update_pane_follow(action),
+            Message::NoticeRow(action) => {
+                // The pointer coming and going changes nothing but the row.
+                if matches!(action, notice_row::Action::Attended(_))
+                    && !self.update_tail_may_close_or_commit()
+                {
+                    projection = Projection::Unchanged;
+                }
+                self.update_notice_row(action)
+            }
             Message::MissingCheckout(action) => self.update_missing_checkout(action),
             Message::StartupWindowOpened(window) => {
                 if self.core.main_window_id() != Some(window) {
@@ -2320,6 +2329,9 @@ impl Cagents {
                 request,
                 value,
             } => {
+                if value.is_ok() {
+                    self.resolve_notice(NoticeKey::ClipboardRead);
+                }
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get(&card)
                     && browser.handle.event_source_id() == source
                 {
@@ -3315,6 +3327,7 @@ impl Cagents {
             self.reconcile_startup_pane_notice();
         }
         self.retire_pane_follow_notice();
+        self.settle_notice_row();
         // A canonical save can arrive before the retry reply. Restore input
         // after either path retires the focused Retry save control.
         let task = Task::batch([task, self.refocus_saved_terminal()]);

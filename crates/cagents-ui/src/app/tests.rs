@@ -14608,6 +14608,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         terminal_recovery: super::terminal_rejoin::RecoveryState::default(),
         settings_write_blocked: true,
         notices: NoticeLog::default(),
+        notice_row: Default::default(),
         sidebar_model: SidebarModel::ready(SidebarMode::Expanded, Vec::new()),
         sidebar_state: SidebarState::default(),
         project_ui: project_ui::State::default(),

@@ -44,8 +44,7 @@ fn key(card: CardId, topic: TerminalTopic) -> NoticeKey {
     NoticeKey::Terminal(card, topic)
 }
 
-/// A command for `card`'s terminal that was refused before it took effect. It
-/// answers what the reader just did, so it goes as a confirmation does.
+/// A command for `card`'s terminal that was refused before it took effect.
 pub(super) fn request_notice(
     card: CardId,
     pane: &str,
@@ -66,8 +65,7 @@ pub(super) fn request_notice(
         .answering_gesture()
 }
 
-/// Copying the selection, which the terminal failed to read out. It answers
-/// what the reader just did, so it goes as a confirmation does.
+/// Copying the selection, which the terminal failed to read out.
 pub(super) fn copy_failed_notice(card: CardId, pane: &str, message: String) -> TransientNotice {
     TransientNotice::warning(format!(
         "{}. Try copying again.",
@@ -223,6 +221,12 @@ impl Cagents {
     ) {
         let pane = self.terminal_notice_pane(card);
         self.status = Some(request_notice(card, &pane, request, error));
+    }
+
+    /// `card`'s terminal took what the reader asked of it, so what it refused
+    /// before no longer needs saying.
+    pub(super) fn terminal_took_request(&mut self, card: CardId) {
+        self.resolve_notice(key(card, TerminalTopic::Input));
     }
 }
 
@@ -394,11 +398,15 @@ mod tests {
             now,
         );
         assert_eq!(log.len(), 3, "each topic keeps its own report");
-        // The answer to the search goes as a confirmation does; the exit stays.
+        // None of them goes by itself.
         log.expire(now + NOTICE_SUCCESS_LIFETIME);
-        assert!(log.has(key(card, TerminalTopic::Runtime)));
-        assert!(log.has(key(card, TerminalTopic::Output)));
-        assert!(!log.has(key(card, TerminalTopic::Input)));
+        for topic in [
+            TerminalTopic::Runtime,
+            TerminalTopic::Output,
+            TerminalTopic::Input,
+        ] {
+            assert!(log.has(key(card, topic)));
+        }
     }
 
     #[test]

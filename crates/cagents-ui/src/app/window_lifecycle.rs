@@ -283,6 +283,9 @@ impl Cagents {
     pub(super) fn resolve_card_notices(&mut self) {
         self.prune_terminal_save_notices();
         self.resolve_worktree_close_notices();
+        if !self.slots_full() {
+            self.notices.resolve(NoticeKey::SlotLimit);
+        }
         let closed = self
             .notices
             .entries
@@ -1281,31 +1284,6 @@ impl Cagents {
             }
             self.notices.record(notice);
         }
-    }
-
-    /// The latest notice answering a gesture on the spot, such as a paste
-    /// that could not read the clipboard, until it retires.
-    pub(super) fn gesture_notice_banner(&self) -> Element<'_, Message> {
-        let Some(entry) = self
-            .notices
-            .entries
-            .iter()
-            .rev()
-            .find(|entry| entry.notice.answers_gesture)
-        else {
-            return iced::widget::Space::new().into();
-        };
-        let severity = entry.notice.severity;
-        let message = design::body(entry.notice.message.as_str()).width(Length::Fill);
-        let body = match entry.notice.details.as_deref() {
-            Some(details) => widget::column::with_children(vec![
-                message.into(),
-                notice_surface_detail(severity, details),
-            ])
-            .into(),
-            None => message.into(),
-        };
-        notice_surface(severity, body, None, true)
     }
 
     pub(super) fn report_status_notice(&mut self) {

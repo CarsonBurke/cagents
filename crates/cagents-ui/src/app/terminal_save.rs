@@ -100,7 +100,6 @@ pub(super) fn terminal_save_notice_view(
     // While it works, Retry stays, busy, so Copy beside it stays put.
     let retry = props.wait_reason.is_none().then(|| {
         notice_surface_busy_action(
-            severity,
             "Retry save",
             "Retrying save…",
             props.retrying,
@@ -118,7 +117,7 @@ pub(super) fn terminal_save_notice_view(
             .name("Copy terminal save details")
             .width(ICON_CONTROL_SIZE)
             .height(ICON_CONTROL_SIZE)
-            .class(notice_surface_button(severity))
+            .class(notice_surface_button())
             .on_press(Message::TerminalSave(Action::CopyDetails(card, terminal))),
         "Copy details",
     );
@@ -127,10 +126,10 @@ pub(super) fn terminal_save_notice_view(
             Some(title) => format!("{title}: {TITLE}"),
             None => TITLE.into(),
         }),
-        notice_surface_details(severity, props.reason.clone()),
+        notice_surface_details(props.reason.clone()),
     ];
     if let Some(reason) = props.wait_reason {
-        details.push(notice_surface_details(severity, reason.to_owned()));
+        details.push(notice_surface_details(reason.to_owned()));
     }
     notice_surface(
         severity,
@@ -461,6 +460,22 @@ impl Cagents {
             .collect()
     }
 
+    /// The controls of those notices, in the order they are drawn.
+    pub(super) fn terminal_save_focus_ids(&self) -> Vec<String> {
+        self.terminal_save
+            .entries
+            .keys()
+            .filter_map(|card| Some((card, self.terminal_save_notice_props(*card)?)))
+            .flat_map(|(card, props)| {
+                let control = |name: &str| format!("card.{card}.terminal-save.{name}.popup");
+                (props.wait_reason.is_none() && !props.retrying)
+                    .then(|| control("retry"))
+                    .into_iter()
+                    .chain([control("copy")])
+            })
+            .collect()
+    }
+
     pub(super) fn update_terminal_save(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::CopyDetails(card, terminal) => {
@@ -705,7 +720,6 @@ mod tests {
         let laid_out = |busy: bool| {
             let mut row: Element<'_, Message> = widget::row::with_children(vec![
                 notice_surface_busy_action(
-                    NoticeSeverity::Error,
                     "Retry save",
                     "Retrying save…",
                     busy,

@@ -96,6 +96,7 @@ mod lifecycle_reconcile;
 mod live_panes;
 mod lsp_ui;
 mod message;
+mod notice_row;
 mod notices;
 mod projection_state;
 mod pull_request_cards;
@@ -117,6 +118,7 @@ use lsp_ui::lsp_event_stream;
 #[cfg(test)]
 use lsp_ui::{LspInspectorState, PendingLspJump};
 pub use message::{Message, SourceControlRead};
+use notice_row::{Listed, NoticeAction, NoticeContent, actions_view};
 use notices::*;
 use projection_state::*;
 use repository_load::*;
@@ -533,6 +535,8 @@ pub struct Cagents {
     settings_write_blocked: bool,
     /// Bounded notice history, fed from `status` at the end of every `update`.
     notices: NoticeLog,
+    /// What the status bar's row says of them.
+    notice_row: notice_row::State,
     sidebar_model: SidebarModel,
     project_ui: project_ui::State,
     worktree_protections: crate::worktree_cleanup::WindowProtections,
@@ -544,7 +548,7 @@ pub struct Cagents {
     update_ui: update_ui::State,
     update_resume: update_resume::State,
     /// Where a pane another client moved out of this window's channel went.
-    pane_follow: Option<pane_follow::Notice>,
+    pane_follow: Option<pane_follow::Reported>,
     branch_ui: branch_ui::State,
     history_ui: history_ui::State,
     refresh_ui: refresh_ui::State,
@@ -1597,6 +1601,7 @@ impl Application for Cagents {
             settings_path,
             settings_write_blocked,
             notices: NoticeLog::default(),
+            notice_row: notice_row::State::default(),
             sidebar_model: SidebarModel::ready(SidebarMode::Expanded, sidebar_projects)
                 .on_device(crate::device::selected().map(|device| device.name.clone())),
             sidebar_state: SidebarState::default(),
@@ -1903,7 +1908,6 @@ impl Application for Cagents {
             part!("chat", self.chat_subscription()),
             part!("notification", self.notification_subscription()),
             part!("notice expiry", self.notice_expiry_subscription()),
-            part!("moved pane notice", self.pane_follow_subscription()),
             Subscription::run(device_health::daemon_health_stream).map(Message::DaemonHealth),
             part!("computer wake", self.computer_wake_subscription()),
             Subscription::run(crate::desktop_cursor_blink::stream).map(Message::CursorBlink),
@@ -2379,14 +2383,15 @@ impl Application for Cagents {
             self.daemon_health_banner(),
             self.device_switch_banner(),
             self.update_resume_banner(),
-            self.pane_follow_banner(),
             self.dictation_banner(),
-            self.gesture_notice_banner(),
             bar,
         ])
         .width(Length::Fill)
         .height(Length::Fill)
         .into();
+        // Over the window rather than in its layout, so nothing moves as it
+        // comes.
+        let surface = crate::interaction::layer(surface, self.notice_card());
         // Where they are surfaces of their own, the window only lays out the
         // palette's or rename's place.
         #[cfg(target_os = "linux")]

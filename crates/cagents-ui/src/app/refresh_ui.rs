@@ -990,7 +990,6 @@ impl Cagents {
             tasks.push(self.accounts_focus_changed(false, false));
         }
         if regained_focus {
-            self.pane_follow_focus_regained();
             // Coming back to the window is coming back to the pane in use.
             tasks.push(self.focus_pane_keyboard_on_activation());
             // Settings files edited while away show in an open permissions

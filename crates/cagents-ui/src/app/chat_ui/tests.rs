@@ -36761,7 +36761,7 @@ fn a_refused_background_close_is_reported_with_a_way_back() {
     let _ = app.update(Message::ChatUi(Action::Retired(target, Err(reason.into()))));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     assert!(app.has_close_failure_notices());
-    assert_eq!(app.close_failure_notice_views().len(), 1);
+    assert_eq!(app.stop_notices().len(), 1);
     assert_eq!(stopping(&app), vec![(source.id, Some(reason.into()))]);
     assert_eq!(
         app.persistent_workspace().stopping_chats,
@@ -36775,7 +36775,7 @@ fn a_refused_background_close_is_reported_with_a_way_back() {
 
     let _ = app.update(Message::ChatUi(Action::DismissCloseFailure(source.id)));
     assert!(!app.has_close_failure_notices());
-    assert!(app.close_failure_notice_views().is_empty());
+    assert!(app.stop_notices().is_empty());
     assert_eq!(
         stopping(&app),
         vec![(source.id, Some(reason.into()))],
