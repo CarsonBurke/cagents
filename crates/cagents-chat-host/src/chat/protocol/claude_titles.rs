@@ -14,12 +14,19 @@ use std::{
 
 /// An idle chat's transcript is checked on a timer: soon after a turn, when
 /// Claude appends the title it generated, then half as often each time until
-/// something is appended, down to every [`LATER`]. A file watch would report
-/// it at once, but needs an inotify instance in each chat's process, held for
-/// as long as the chat is open, and the user has few of those for all their
-/// apps.
+/// something is appended. A file watch would report it at once, but needs an
+/// inotify instance in each chat's process, held for as long as the chat is
+/// open, and the user has few of those for all their apps.
 const SOON: Duration = Duration::from_secs(1);
+/// Longest pause while the chat is on screen. It is also checked as it comes
+/// on screen.
+const ON_SCREEN: Duration = Duration::from_secs(5);
+/// Longest pause out of sight, until the chat has been idle for
+/// [`IDLE_SHARE`] times as long. From then on it is that share of the time
+/// idle, so that hundreds of chats left open wake rarely.
 const LATER: Duration = Duration::from_secs(30);
+const IDLE_SHARE: u32 = 60;
+const LONGEST: Duration = Duration::from_secs(600);
 
 pub(super) struct ClaudeTitles {
     config: PathBuf,
@@ -27,8 +34,11 @@ pub(super) struct ClaudeTitles {
     previous: Option<(String, String)>,
     transcript: Option<Transcript>,
     check_at: Option<Instant>,
-    /// How long the last check waits for the next.
+    /// The next check comes within this long of the last.
     pause: Duration,
+    /// When a turn last ended or the transcript was last found changed.
+    active_at: Instant,
+    on_screen: bool,
 }
 
 struct Transcript {
@@ -57,17 +67,45 @@ impl ClaudeTitles {
             transcript: None,
             check_at: None,
             pause: SOON,
+            active_at: Instant::now(),
+            on_screen: false,
         })
     }
 
-    pub(super) fn metadata_wake(&self) -> Option<MetadataWake<'_>> {
-        self.check_at.map(MetadataWake::retry)
+    pub(super) fn metadata_wake(&self) -> Option<MetadataWake> {
+        self.check_at.map(|at| MetadataWake {
+            at,
+            slack: self.pause / 3,
+        })
     }
 
     pub(super) fn reset(&mut self) {
         self.check_at = None;
         self.previous = None;
         self.transcript = None;
+    }
+
+    /// Check now as the chat comes on screen, and keep its name current there.
+    pub(super) fn set_visible(&mut self, visible: bool) {
+        self.on_screen = visible;
+        // Until a session is confirmed there is no title to check.
+        if visible && self.check_at.is_some() {
+            self.check_at = Some(Instant::now());
+        }
+    }
+
+    fn longest_pause(&self) -> Duration {
+        if self.on_screen {
+            ON_SCREEN
+        } else {
+            (self.active_at.elapsed() / IDLE_SHARE).clamp(LATER, LONGEST)
+        }
+    }
+
+    /// Check again within `pause`, the last third of it as slack.
+    fn check_within(&mut self, pause: Duration) {
+        self.pause = pause;
+        self.check_at = Some(Instant::now() + pause * 2 / 3);
     }
 
     /// Read what an idle chat's transcript gained since the last check.
@@ -80,19 +118,19 @@ impl ClaudeTitles {
         };
         let before = seen(self);
         let title = self.read(id);
-        self.pause = if seen(self) == before {
-            (self.pause * 2).min(LATER)
+        if seen(self) == before {
+            self.check_within((self.pause * 2).min(self.longest_pause()));
         } else {
-            SOON
-        };
-        self.check_at = Some(Instant::now() + self.pause);
+            self.active_at = Instant::now();
+            self.check_within(SOON);
+        }
         title
     }
 
     /// Read the title as a turn ends, and check again soon.
     pub(super) fn update(&mut self, id: &str) -> Option<String> {
-        self.pause = SOON;
-        self.check_at = Some(Instant::now() + self.pause);
+        self.active_at = Instant::now();
+        self.check_within(SOON);
         self.read(id)
     }
 
@@ -485,7 +523,9 @@ mod tests {
         let (_directory, launch, id, path) = live_fixture();
         history(&path, &id, &launch.recipe.working_directory, "First");
         let mut live = ClaudeTitles::new(&launch).unwrap();
+        live.set_visible(true);
         assert!(live.metadata_wake().is_none(), "nothing is known to check");
+        live.set_visible(false);
         assert_eq!(live.update(&id).as_deref(), Some("First"));
         let mut pauses = vec![live.pause];
         for _ in 0..7 {
@@ -496,8 +536,26 @@ mod tests {
             pauses,
             [1, 2, 4, 8, 16, 30, 30, 30].map(Duration::from_secs)
         );
-        let due = live.metadata_wake().unwrap().retry_at.unwrap();
-        assert!(due > Instant::now() + LATER / 2);
+        let wake = live.metadata_wake().unwrap();
+        assert!(wake.at > Instant::now() + LATER / 2);
+        assert!(wake.at + wake.slack <= Instant::now() + LATER);
+        // One left for hours is checked less often still, up to a limit.
+        for (idle, longest) in [(20, 30), (60, 60), (300, 300), (6000, 600)] {
+            let Some(active_at) = Instant::now().checked_sub(Duration::from_secs(idle * 60)) else {
+                continue; // The machine started since.
+            };
+            live.active_at = active_at;
+            live.pause = LONGEST;
+            live.refresh(&id);
+            assert_eq!(live.pause.as_secs(), longest, "idle for {idle} minutes");
+        }
+        // On screen it is checked at once, and stays current.
+        live.set_visible(true);
+        assert!(live.metadata_wake().unwrap().at <= Instant::now());
+        live.refresh(&id);
+        assert_eq!(live.pause, ON_SCREEN);
+        live.set_visible(false);
+        live.active_at = Instant::now();
         let mut file = File::options().append(true).open(&path).unwrap();
         let named = json!({"type":"custom-title","sessionId":id,"customTitle":"Second"});
         writeln!(file, "{named}").unwrap();

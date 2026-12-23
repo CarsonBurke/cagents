@@ -33,8 +33,8 @@
 //! is sent. A provider announces most commands that way, with the call that
 //! starts one, and a running command's own children start in its leaf. Text it
 //! streams announces none. So sweeps are [`FAST`] for [`FAST_FOR`] after
-//! anything else it writes or reads, and [`SLOW`] while it only streams text,
-//! as an agent does for most of its turn. Once the provider has been quiet for
+//! anything else it writes or reads, and [`SLOW`] while it only streams text.
+//! Once the provider has been quiet for
 //! a while, with no command left that only a timer would notice ending, sweeps
 //! slow towards [`QUIET`], until it writes or reads again. A provider idle for
 //! hours then wakes this thread rarely instead of every second.
@@ -777,14 +777,19 @@ impl LeafEvents {
                 },
             };
             // A file reports a change until it is first read.
-            for file in events.files() {
-                reread(file)?;
-            }
+            events.read()?;
             io::Result::Ok(events)
         })();
         opened
             .inspect_err(|error| tracing::debug!(%error, "command leaf is read on a timer"))
             .ok()
+    }
+
+    fn read(&self) -> io::Result<(String, Option<String>)> {
+        Ok((
+            reread(&self.populated)?,
+            self.memory.as_ref().map(reread).transpose()?,
+        ))
     }
 
     fn files(&self) -> impl Iterator<Item = &fs::File> {
@@ -812,19 +817,24 @@ struct Leaf {
 impl Leaf {
     /// Whether it holds a process, and how many the kernel's OOM killer has
     /// ended in it. Reads both files, so neither reports this change again.
-    fn read(&self) -> (bool, Option<u64>) {
-        let (populated, memory) = match &self.events {
-            Some(events) => (
-                reread(&events.populated),
-                events.memory.as_ref().and_then(|file| reread(file).ok()),
-            ),
-            None => (
-                read_at(&self.directory, "cgroup.events"),
+    fn read(&mut self) -> (bool, Option<u64>) {
+        let watched = self.events.as_ref().and_then(|events| {
+            events
+                .read()
+                .inspect_err(|error| tracing::debug!(%error, "command leaf is read on a timer"))
+                .ok()
+        });
+        let (populated, memory) = watched.unwrap_or_else(|| {
+            // A file that can't be read again, as after its controller is
+            // turned off, would report its change for ever.
+            self.events = None;
+            (
+                read_at(&self.directory, "cgroup.events").unwrap_or_default(),
                 read_at(&self.directory, "memory.events.local").ok(),
-            ),
-        };
+            )
+        });
         (
-            populated.is_ok_and(|events| events.lines().any(|line| line == "populated 1")),
+            populated.lines().any(|line| line == "populated 1"),
             memory.as_deref().and_then(oom_kills),
         )
     }
@@ -1126,10 +1136,12 @@ mod tests {
         assert!(!wait(&poked, leaves.changes(), quiet), "that was read");
         poke(&poked);
         poke(&poked);
+        let started = Instant::now();
         assert!(
             !wait(&poked, leaves.changes(), LONG),
-            "a poke wakes it but changes no leaf"
+            "a poke changes no leaf"
         );
+        assert!(started.elapsed() < LONG / 2, "but ends the wait");
         // SAFETY: the provider has not collected this child, so the number
         // still names it.
         assert_eq!(unsafe { libc::kill(command, libc::SIGKILL) }, 0);
@@ -1144,7 +1156,7 @@ mod tests {
     #[test]
     fn a_leaf_whose_files_do_not_all_open_is_read_on_a_timer() {
         let leaf = tempfile::tempdir().unwrap();
-        let directory = open_directory(leaf.path()).unwrap();
+        let directory = fs::File::open(leaf.path()).unwrap();
         assert!(LeafEvents::open(&directory).is_none());
         // Without the memory controller, only cgroup.events exists.
         fs::write(leaf.path().join("cgroup.events"), "populated 1\n").unwrap();
@@ -1153,14 +1165,20 @@ mod tests {
         let looped = leaf.path().join("memory.events.local");
         std::os::unix::fs::symlink(&looped, &looped).unwrap();
         assert!(LeafEvents::open(&directory).is_none());
-        let leaf = Leaf {
+        let mut leaf = Leaf {
+            // One that opened but can no longer be read, as a directory.
+            events: Some(LeafEvents {
+                populated: events.populated,
+                memory: Some(directory.try_clone().unwrap()),
+            }),
             directory,
             path: leaf.path().to_owned(),
             membership: String::new(),
             kernel_kills: 0,
-            events: None,
         };
         assert_eq!(leaf.read(), (true, None), "it is read all the same");
+        assert!(leaf.events.is_none(), "and no longer waited on");
+        assert_eq!(leaf.read(), (true, None));
     }
 
     #[test]
@@ -1211,5 +1229,31 @@ mod tests {
             .fast_until
             .store((SLOW * 3 - SLOW / 2).as_millis() as u64, Ordering::Release);
         assert!(!resumed.stay_awake());
+    }
+
+    #[test]
+    fn streamed_text_wakes_only_a_sweeper_that_went_quiet() {
+        // SAFETY: eventfd takes only an initial count and flags.
+        let poke = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(poke >= 0);
+        let sweeper = Sweeper {
+            shared: Arc::new(shared(Duration::from_secs(60), true)),
+            // SAFETY: eventfd returned a new descriptor that we own.
+            poke: Arc::new(unsafe { OwnedFd::from_raw_fd(poke) }),
+            thread: None,
+        };
+        let woken = || {
+            let mut count = [0u8; 8];
+            // SAFETY: the buffer holds the eight bytes an eventfd returns.
+            unsafe { libc::read(poke, count.as_mut_ptr().cast(), count.len()) == 8 }
+        };
+        sweeper.streamed();
+        assert!(woken(), "it may be in a QUIET wait");
+        for _ in 0..100 {
+            sweeper.streamed();
+        }
+        assert!(!woken(), "later text leaves it be");
+        sweeper.poke();
+        assert!(woken(), "a tool call hurries it");
     }
 }

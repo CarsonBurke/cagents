@@ -762,19 +762,21 @@ pub enum HeldStop {
     Dropped,
 }
 
-/// When an adapter's local metadata can be read again, independently of
+/// When an adapter's local metadata should be read again, independently of
 /// provider messages on the transport.
-#[derive(Default)]
-pub struct MetadataWake<'a> {
-    pub watch: Option<std::os::fd::BorrowedFd<'a>>,
-    pub retry_at: Option<std::time::Instant>,
+#[derive(Clone, Copy, Debug)]
+pub struct MetadataWake {
+    pub at: std::time::Instant,
+    /// How much later will do as well, for the kernel to join this wake with
+    /// another.
+    pub slack: std::time::Duration,
 }
 
-impl MetadataWake<'_> {
+impl MetadataWake {
     pub fn retry(at: std::time::Instant) -> Self {
         Self {
-            retry_at: Some(at),
-            ..Self::default()
+            at,
+            slack: std::time::Duration::ZERO,
         }
     }
 }
@@ -1117,7 +1119,10 @@ pub trait Adapter: Send {
     fn refresh_visible_context(&mut self, _observed: &dyn Fn() -> bool) -> Option<Step> {
         None
     }
-    fn metadata_wake(&self) -> Option<MetadataWake<'_>> {
+    /// The conversation came on screen, or left it. One on screen should show
+    /// what the provider's files say now.
+    fn set_visible(&mut self, _visible: bool) {}
+    fn metadata_wake(&self) -> Option<MetadataWake> {
         None
     }
     fn refresh_metadata(&mut self) -> Option<Step> {

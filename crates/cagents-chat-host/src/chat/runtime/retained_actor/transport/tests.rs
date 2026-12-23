@@ -374,11 +374,17 @@ fn serving_actor_reaps_adopted_orphans_as_they_exit_and_idles_without_a_file_wat
         .unwrap()
         .to_owned();
     // A saved conversation, whose title the actor follows after its turn.
-    let transcript =
-        crate::agent::claude_transcript(&home, &cwd.canonicalize().unwrap(), &session_id).unwrap();
-    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    // Claude names a project after its directory.
+    let project = cwd
+        .canonicalize()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .replace(|character: char| !character.is_ascii_alphanumeric(), "-");
+    let history = home.join("projects").join(project);
+    std::fs::create_dir_all(&history).unwrap();
     std::fs::write(
-        &transcript,
+        history.join(format!("{session_id}.jsonl")),
         format!(
             "{}\n",
             serde_json::json!({"type":"custom-title","sessionId":session_id,"customTitle":"Saved"})
@@ -426,6 +432,7 @@ while IFS= read -r frame; do :; done
     };
     let server = Server::start(startup, &control, || Ok(()), || {}).unwrap();
     let provider = server.identity.record.root.clone();
+    let actor = server.actor.clone();
     let mut parent = Some(parent);
     let (serving, serving_thread) = std::sync::mpsc::channel();
     let worker = thread::spawn(move || {
@@ -468,6 +475,11 @@ while IFS= read -r frame; do :; done
     assert!(!worker.is_finished(), "the actor must keep serving");
     // Idle, the actor sleeps until a child exits or a client calls. Its only
     // timer checks for a new title, each time after twice as long.
+    let titled = Instant::now() + Duration::from_secs(5);
+    while actor.title().as_deref() != Some("Saved") {
+        assert!(Instant::now() < titled, "the actor never read its title");
+        thread::sleep(Duration::from_millis(20));
+    }
     let switches = || {
         let mut total = 0;
         for task in std::fs::read_dir("/proc/self/task").unwrap() {
@@ -500,7 +512,7 @@ while IFS= read -r frame; do :; done
     thread::sleep(Duration::from_secs(2));
     let woken = switches() - before;
     // A 250 ms sweep timer alone woke the serve loop eight times here. Title
-    // checks wake the worker at most twice, 1 s and 3 s after the turn.
+    // checks wake the worker at most twice, within 1 s and 3 s of the turn.
     assert!(woken <= 3, "an idle actor woke {woken} times in 2 s");
     // A user has few inotify instances for all their apps, and every chat is
     // a process: 128 of them once held 256.

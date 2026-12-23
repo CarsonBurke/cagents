@@ -590,7 +590,7 @@ impl Adapter for Acp {
         self.first_model_deadline.is_some()
     }
 
-    fn metadata_wake(&self) -> Option<MetadataWake<'_>> {
+    fn metadata_wake(&self) -> Option<MetadataWake> {
         self.first_model_deadline.map(MetadataWake::retry)
     }
 

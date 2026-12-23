@@ -1490,8 +1490,7 @@ fn confirmed_claude_session_observes_saved_names_and_idle_updates() {
     )
     .unwrap();
     let wake = adapter.metadata_wake().expect("an idle chat checks again");
-    assert!(wake.watch.is_none());
-    assert!(wake.retry_at.unwrap() <= Instant::now() + Duration::from_secs(1));
+    assert!(wake.at + wake.slack <= Instant::now() + Duration::from_secs(1));
     let generated = adapter.refresh_metadata().unwrap();
     assert!(generated.events.iter().any(|event| matches!(event,
         Event::Session { title: Some(title), .. } if title == "Generated encryption review")));
@@ -3420,7 +3419,7 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
         .events;
     assert!(!transcript_order(&events).iter().any(notice));
     // The adapter asks to be woken when the wait runs out, and not before.
-    let Some(at) = adapter.metadata_wake().and_then(|wake| wake.retry_at) else {
+    let Some(at) = adapter.metadata_wake().map(|wake| wake.at) else {
         panic!("a held stop must ask to be woken");
     };
     assert!(at > Instant::now() && at <= Instant::now() + HELD_STOP_NOTICE_WAIT);
@@ -3434,11 +3433,7 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
             .count(),
         1
     );
-    assert!(
-        adapter
-            .metadata_wake()
-            .is_none_or(|wake| wake.retry_at.is_none())
-    );
+    assert!(adapter.metadata_wake().is_none());
     // The answer comes late, saying the stopped turn took the message in.
     events.extend(
         adapter
@@ -3618,12 +3613,7 @@ fn a_held_stop_notice_is_never_drawn_once_the_conversation_or_its_record_is_gone
         assert!(adapter.held_stop_notice.is_some(), "{gone}");
         events.extend(adapter.receive(gone.clone()).unwrap().events);
         assert!(adapter.held_stop_notice.is_none(), "{gone}");
-        assert!(
-            adapter
-                .metadata_wake()
-                .is_none_or(|wake| wake.retry_at.is_none()),
-            "{gone}"
-        );
+        assert!(adapter.metadata_wake().is_none(), "{gone}");
         for frame in [
             json!({"type":"control_response","response":{"subtype":"success",
                 "request_id":request,"response":{"still_queued":[]}}}),
