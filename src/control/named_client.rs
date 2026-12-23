@@ -209,7 +209,7 @@ impl ControlClient {
     /// wherever `request` leaves something out, and says what stood in for
     /// one that is gone; see [`crate::terminal_ipc::named::StartAgent`]. A daemon that
     /// predates it starts one on the provider's own defaults, as it always
-    /// has.
+    /// has, so its caller names the permission mode the person fixed.
     pub fn start_agent(
         &mut self,
         authority: crate::agent_execution::Authority,
