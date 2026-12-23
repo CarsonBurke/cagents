@@ -389,5 +389,6 @@ fn a_key_opens_the_menu_for_the_selection() {
         keyboard::Key::Named(Named::ContextMenu),
         keyboard::Modifiers::empty(),
     );
-    assert_eq!(pane.copied().as_deref(), Some("fn main() {"));
+    // The open menu has the keyboard now, so this asks the pane itself.
+    assert_eq!(pane.runtime.selected_text().as_deref(), Some("fn main() {"));
 }
