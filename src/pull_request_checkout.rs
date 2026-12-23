@@ -1,11 +1,54 @@
-//! The standalone shell uses the same durable worktree journal as the ADE.
-//! UI state owns cancellation; dropping a review never erases an accepted job.
+//! Checking a pull request out into a worktree: what the checkout needs, the
+//! plan a person confirms, and the creation or reconciliation that follows.
+//! The app runs it on this computer and the daemon for a window on another.
 
-use crate::repository::{
-    CancellationToken, CreateWorktreeRequest, PrWorktreeCreationConsent, RepositoryError,
-    RepositoryService, WorktreeInput, WorktreeOperationReport, WorktreeOperationStore,
-    WorktreeProgressEvent,
+use crate::{
+    github::{GitHubRepoKey, GitHubService, PullRequestKey},
+    repository::{
+        CancellationToken, CommandSpec, CreateWorktreeRequest, ExistingPrCheckoutPlan,
+        ExistingPrCheckoutRequest, LocalRefRecord, Oid, PrCheckoutDisposition, PrCheckoutTracking,
+        PrWorktreeCreationConsent, ProcessExecutor, RemoteRecord, RepositoryError,
+        RepositoryService, SystemProcessExecutor, ValidatedBranchName, VerifiedPrCheckout,
+        WorktreeInput, WorktreeOperationReport, WorktreeOperationStore, WorktreeProgress,
+        WorktreeRecord,
+    },
 };
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// A checkout always starts from the exact commit shown by the review. The
+/// private fetch ref can move when another window refreshes the same PR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutTarget {
+    pub repository: PathBuf,
+    pub number: u64,
+    pub head: Oid,
+    pub pull_request: Option<PullRequestKey>,
+    pub head_ref_name: String,
+    pub head_repository: Option<GitHubRepoKey>,
+}
+
+impl CheckoutTarget {
+    /// A caller without a forge identity can still request a local commit checkout.
+    pub fn read_only(repository: PathBuf, number: u64, head: Oid) -> Self {
+        Self {
+            repository,
+            number,
+            head,
+            pull_request: None,
+            head_ref_name: String::new(),
+            head_repository: None,
+        }
+    }
+
+    pub fn suggested_branch(&self) -> String {
+        if self.head_ref_name.is_empty() {
+            format!("pr/{}", self.number)
+        } else {
+            self.head_ref_name.clone()
+        }
+    }
+}
 
 /// Executes an already confirmed immutable request. The journal records every
 /// effect before Git starts and reconciles an interrupted checkout on reopen.
@@ -15,8 +58,7 @@ pub fn create(
     consent: Option<&PrWorktreeCreationConsent>,
     cancellation: &CancellationToken,
 ) -> WorktreeOperationReport {
-    let (progress, _receiver) = async_channel::bounded(8);
-    create_with_progress(store, request, consent, 1, cancellation, &progress)
+    create_with_progress(store, request, consent, 1, cancellation, &())
 }
 
 /// Executes an already confirmed immutable worktree request while streaming
@@ -27,7 +69,7 @@ pub fn create_with_progress(
     consent: Option<&PrWorktreeCreationConsent>,
     generation: u64,
     cancellation: &CancellationToken,
-    progress: &async_channel::Sender<WorktreeProgressEvent>,
+    progress: &impl WorktreeProgress,
 ) -> WorktreeOperationReport {
     let service = RepositoryService::system("git");
     match consent {
@@ -59,17 +101,7 @@ pub fn resolve_request(
     }
 }
 
-use crate::{
-    github::GitHubService,
-    repository::{
-        CommandSpec, ExistingPrCheckoutPlan, ExistingPrCheckoutRequest, LocalRefRecord,
-        PrCheckoutDisposition, PrCheckoutTracking, ProcessExecutor, RemoteRecord,
-        SystemProcessExecutor, ValidatedBranchName, VerifiedPrCheckout, WorktreeRecord,
-    },
-};
-use std::path::{Path, PathBuf};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedCheckout {
     pub repository: PathBuf,
     /// Remote-qualified input lets the shared journal fetch and set upstream.
@@ -165,7 +197,7 @@ impl PreparedCheckout {
 /// Both shells fence the backend's completed receipt to the review that the
 /// user confirmed. No filesystem lookup or Git command runs on the UI thread.
 pub fn verified_existing_path(
-    target: &super::CheckoutTarget,
+    target: &CheckoutTarget,
     plan: &ExistingPrCheckoutPlan,
     receipt: &VerifiedPrCheckout,
 ) -> Result<PathBuf, String> {
@@ -261,7 +293,7 @@ impl CheckoutGit for LocalGit<'_> {
 }
 
 pub fn prepare(
-    target: &super::CheckoutTarget,
+    target: &CheckoutTarget,
     cancellation: &CancellationToken,
 ) -> Result<PreparedCheckout, String> {
     if target.pull_request.is_none() {
@@ -307,7 +339,7 @@ pub fn prepare(
 
 /// All alternatives only prepare a confirmation. Opening preserved local work
 /// must remain an explicit decision and still needs a verified worker receipt.
-pub(super) fn prepare_existing_confirmation<E: ProcessExecutor>(
+pub fn prepare_existing_confirmation<E: ProcessExecutor>(
     service: &RepositoryService<E>,
     request: &ExistingPrCheckoutRequest,
     cancellation: &CancellationToken,
@@ -327,7 +359,7 @@ pub(super) fn prepare_existing_confirmation<E: ProcessExecutor>(
 /// Resolve identity before creating anything. Existing branches are never reset;
 /// the durable worktree service later verifies and fast-forwards them safely.
 pub fn plan(
-    target: &super::CheckoutTarget,
+    target: &CheckoutTarget,
     head: &crate::github::checkout::CheckoutHead,
     git: &impl CheckoutGit,
 ) -> Result<PreparedCheckout, String> {
@@ -495,10 +527,7 @@ pub fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        github::{GitHubRepoKey, PullRequestKey, checkout::CheckoutHead},
-        repository::{Oid, ValidatedRefName},
-    };
+    use crate::{github::checkout::CheckoutHead, repository::ValidatedRefName};
     use std::cell::RefCell;
     struct FakeGit {
         remotes: Vec<RemoteRecord>,
@@ -521,13 +550,10 @@ mod tests {
             Ok(())
         }
     }
-    fn fixture() -> (super::super::CheckoutTarget, CheckoutHead, FakeGit) {
+    fn fixture() -> (CheckoutTarget, CheckoutHead, FakeGit) {
         let repo = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
-        let mut target = super::super::CheckoutTarget::read_only(
-            "/repo".into(),
-            7,
-            Oid::parse("a".repeat(40)).unwrap(),
-        );
+        let mut target =
+            CheckoutTarget::read_only("/repo".into(), 7, Oid::parse("a".repeat(40)).unwrap());
         target.pull_request = Some(PullRequestKey::new(repo.clone(), 7).unwrap());
         target.head_ref_name = "feature/x".into();
         target.head_repository = Some(repo.clone());

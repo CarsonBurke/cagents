@@ -571,10 +571,19 @@ pub enum Message {
     WorktreeBaseChanged(String),
     WorktreeDestinationChanged(String),
     ToggleWorktreeAdvanced,
-    WorktreeSetupLoaded {
+    /// The device running a creation stopped answering.
+    DeviceWorktreeLost {
+        operation: crate::model::OperationId,
+        generation: u64,
+        reason: String,
+    },
+    DeviceWorktreesListed(
+        Result<Vec<crate::worktree_creation::Operation>, crate::device_service::Unanswered>,
+    ),
+    WorktreeProjectLoaded {
         project_id: ProjectId,
         repository: PathBuf,
-        result: Result<Option<Box<worktree_dialog::LoadedWorktreeSetup>>, String>,
+        result: Result<Box<crate::worktree_creation::Project>, crate::device_service::Unanswered>,
     },
     ToggleWorktreeSetupSkip,
     TrustWorktreeSetup,

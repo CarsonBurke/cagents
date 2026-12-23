@@ -8,6 +8,8 @@ use crate::{
     sidebar::{WorktreeOperationPhase, WorktreeOperationRow},
 };
 
+mod device;
+
 pub(super) struct ActiveWorktreeOperation {
     project: ProjectId,
     generation: u64,
@@ -29,6 +31,12 @@ pub(super) struct ActiveWorktreeOperation {
     /// What the user typed to start it, when this session started it: a
     /// failure can then be reopened in the dialog instead of retyped.
     draft: Option<WorktreeDraft>,
+    /// The device running it stopped answering. It is followed again once
+    /// the device answers.
+    lost: bool,
+    /// Another window, or this one before it was reopened, started it on the
+    /// device. That window opens what it makes; this one only shows it.
+    elsewhere: bool,
 }
 
 impl ActiveWorktreeOperation {
@@ -93,7 +101,9 @@ impl ActiveWorktreeOperation {
         worktrees: &[crate::sidebar::SidebarWorktree],
     ) -> Option<(WorktreeOperationPhase, String)> {
         if !self.finished {
-            let detail = if self.termination_requested {
+            let detail = if self.lost {
+                self.detail.clone()
+            } else if self.termination_requested {
                 "Cancelling".to_owned()
             } else {
                 format!("{} ({}s)", self.detail, self.started.elapsed().as_secs())
@@ -173,10 +183,14 @@ fn stage_order(stage: WorktreeProgressStage) -> u8 {
     }
 }
 impl Cagents {
+    /// Whether this process is creating a worktree. One on a device goes on
+    /// without it.
     pub(super) fn has_active_worktree_operations(&self) -> bool {
-        self.worktree_operations
-            .values()
-            .any(|operation| !operation.finished)
+        !crate::device::is_remote()
+            && self
+                .worktree_operations
+                .values()
+                .any(|operation| !operation.finished)
     }
 
     pub(super) fn start_worktree_operation(
@@ -195,13 +209,17 @@ impl Cagents {
             ));
             return Task::none();
         }
-        let Some(session) = self.session.as_ref() else {
+        // A device keeps the journal of what is created there.
+        let store = if crate::device::is_remote() {
+            None
+        } else if let Some(session) = self.session.as_ref() {
+            Some(session.operation_store())
+        } else {
             self.status = Some(TransientNotice::error(
                 "Worktree creation requires an available durable journal. No Git mutation was started.",
             ));
             return Task::none();
         };
-        let store = session.operation_store();
         let token = CancellationToken::new();
         let (sender, receiver) = async_channel::bounded(8);
         let id = request.operation_id;
@@ -225,15 +243,29 @@ impl Cagents {
                 created_worktree: None,
                 state: None,
                 draft,
+                lost: false,
+                elsewhere: false,
             },
         );
         self.sync_worktree_operation_rows();
+        let consent = origin.map(|origin| origin.consent);
+        let Some(store) = store else {
+            return device::run(id, generation, Duration::ZERO, move || {
+                crate::worktree_creation::create_on_device(
+                    &request,
+                    consent,
+                    generation,
+                    &token,
+                    device::reporter(id, generation, sender),
+                )
+            });
+        };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 pull_request_review::checkout::create_with_progress(
                     store.as_ref(),
                     &request,
-                    origin.as_ref().map(|origin| &origin.consent),
+                    consent.as_ref(),
                     generation,
                     &token,
                     &sender,
@@ -305,6 +337,10 @@ impl Cagents {
         if let Some(token) = operation.token.as_ref() {
             token.cancel();
             operation.termination_requested = true;
+        } else if operation.lost {
+            // Passed on once the device answers and it is followed again.
+            operation.termination_requested = true;
+            operation.detail = device::lost_detail(true);
         }
         self.sync_worktree_operation_rows();
         Task::none()
@@ -328,10 +364,12 @@ impl Cagents {
             return Task::none();
         }
         operation.finished = true;
+        operation.lost = false;
         operation.completed_elapsed = Some(operation.started.elapsed());
         operation.token = None;
         operation.receiver = None;
         let project_id = operation.project;
+        let elsewhere = operation.elsewhere;
         let origin = operation.pr_origin().cloned();
         let repository = operation
             .request
@@ -361,6 +399,16 @@ impl Cagents {
         };
         self.sync_worktree_operation_rows();
         let close = self.complete_closed_projects();
+        if elsewhere {
+            // Lists it, or shows that nothing was made.
+            return match repository {
+                Some(repository) => Task::batch([
+                    close,
+                    self.repository_load_task(repository, Some(project_id), false),
+                ]),
+                None => close,
+            };
+        }
         if let (Some(repository), Some(WorktreeCreationOutcome::Created { worktree, warnings })) =
             (repository, outcome)
         {
@@ -394,6 +442,10 @@ impl Cagents {
         close
     }
     pub(super) fn rehydrate_worktree_operations(&self) -> Task<Message> {
+        // A device's are asked for once it answers.
+        if crate::device::is_remote() {
+            return Task::none();
+        }
         let Some(session) = self.session.as_ref() else {
             return Task::none();
         };
@@ -409,6 +461,18 @@ impl Cagents {
             )
         })
     }
+    /// The listed project a creation asked for at `repository` belongs to: a
+    /// checkout of its own for a pull request reviewed there.
+    fn project_creating_in(&self, repository: &Path) -> Option<ProjectId> {
+        self.sidebar_model
+            .projects
+            .iter()
+            .find(|project| {
+                project.repository == repository
+                    || project.worktrees.iter().any(|row| row.path == repository)
+            })
+            .map(|project| project.id)
+    }
     pub(super) fn restore_worktree_operations(
         &mut self,
         result: Result<Vec<WorktreeOperationReport>, String>,
@@ -422,14 +486,12 @@ impl Cagents {
                     let project = report
                         .request
                         .as_ref()
-                        .and_then(|request| {
-                            self.sidebar_model
-                                .projects
-                                .iter()
-                                .find(|project| project.repository == request.repository)
-                        })
-                        .map(|project| project.id);
+                        .and_then(|request| self.project_creating_in(&request.repository));
                     let Some(project) = project else {
+                        // A device remembers what every window there made.
+                        if crate::device::is_remote() {
+                            continue;
+                        }
                         self.status =
                             Some(TransientNotice::warning(unowned_operation_notice(&report)));
                         continue;
@@ -458,6 +520,8 @@ impl Cagents {
                             detail: report.detail,
                             state: Some(report.state),
                             draft: None,
+                            lost: false,
+                            elsewhere: false,
                         },
                     );
                 }
@@ -509,7 +573,7 @@ impl Cagents {
                         phase,
                         cancellable: !operation.finished
                             && !operation.termination_requested
-                            && operation.token.is_some(),
+                            && (operation.token.is_some() || operation.lost),
                         reopenable: operation.reopenable_draft().is_some(),
                     })
                 })
@@ -643,6 +707,8 @@ mod tests {
                     label: "review".into(),
                     state: None,
                     draft: None,
+                    lost: false,
+                    elsewhere: false,
                 },
             );
             let _ = app.cancel_worktree_operation(id);
@@ -712,6 +778,8 @@ mod tests {
             label: path.into(),
             state: Some(WorktreeOperationState::Created),
             draft: None,
+            lost: false,
+            elsewhere: false,
         };
         let deleted = OperationId::new();
         let other = OperationId::new();

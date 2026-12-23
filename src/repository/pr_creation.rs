@@ -252,7 +252,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Ok(values[0].clone())
     }
 
-    #[cfg(feature = "ui")]
     pub(super) fn fetch_reviewed_pr_creation_head(
         &self,
         request: &CreateWorktreeRequest,

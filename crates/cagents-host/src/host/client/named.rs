@@ -13,6 +13,7 @@ use crate::terminal_ipc::named::{
     PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
     ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
     TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
+    WorktreeCreation,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -982,6 +983,11 @@ fn dispatch(
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false)
             })?;
             reply::<Request>(frame, proof, outcome, Vec::new())
+        }
+        Some(WorktreeCreation::CAPABILITY) => {
+            let WorktreeCreation(request) = payload::<WorktreeCreation>(frame)?;
+            let answer = worktree_creation::answer(host, client_id, stream, &request)?;
+            reply::<WorktreeCreation>(frame, proof, answer, Vec::new())
         }
         Some(crate::work::PlanClearing::CAPABILITY) => {
             let request = payload::<crate::work::PlanClearing>(frame)?;

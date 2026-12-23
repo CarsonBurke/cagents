@@ -1747,11 +1747,11 @@ fn ignored_symlink_ancestor_refuses_without_touching_its_external_target() {
 }
 
 #[test]
-fn plan_debug_never_formats_configuration_bytes_or_credential_urls() {
+fn a_confirmed_plan_never_carries_configuration_or_credential_urls() {
     if isolated_fixture_case(concat!(
         module_path!(),
         "::",
-        stringify!(plan_debug_never_formats_configuration_bytes_or_credential_urls)
+        stringify!(a_confirmed_plan_never_carries_configuration_or_credential_urls)
     )) {
         return;
     }
@@ -1768,12 +1768,25 @@ fn plan_debug_never_formats_configuration_bytes_or_credential_urls() {
         ],
     );
     let plan = fixture.prepare(&fixture.request(fixture.original.clone()));
-    let debug = format!("{plan:?}");
+    // The plan is logged in application messages and, for a checkout on
+    // another computer, sent to the window that confirms it.
+    for shown in [format!("{plan:?}"), serde_json::to_string(&plan).unwrap()] {
+        assert!(!shown.contains(secret), "{shown}");
+        assert!(!shown.contains(token), "{shown}");
+    }
+    let evidence = RepositoryService::system("git")
+        .recheck_existing_pr_checkout(
+            plan.request(),
+            plan.disposition(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    let debug = format!("{evidence:?}");
     assert!(!debug.contains(secret));
     assert!(!debug.contains(token));
     // Derived Vec<u8> Debug prints decimal bytes, not the original secret.
     // Rejecting the complete byte-vector representation catches that leak.
-    assert!(!debug.contains(&format!("{:?}", plan.config)));
+    assert!(!debug.contains(&format!("{:?}", evidence.config)));
     assert!(debug.contains("config_bytes"));
 }
 

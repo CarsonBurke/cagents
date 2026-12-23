@@ -66,6 +66,7 @@ mod user_fixture;
 mod wake;
 mod work;
 mod workspace;
+mod worktree_creation;
 mod worktree_removal;
 
 use std::{

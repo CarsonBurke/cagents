@@ -37,6 +37,7 @@ use super::{
 pub(super) mod older_clients;
 use older_clients::{is_cli_peer, older_client};
 
+mod abandonment;
 mod dispatch;
 use dispatch::process_admitted_request;
 mod named;
@@ -48,6 +49,7 @@ mod reply_fixture;
 pub(super) use reply_fixture::refuse_chat_cache_read;
 mod terminal_recovery;
 mod terminal_retained_close;
+mod worktree_creation;
 
 #[cfg(test)]
 mod automation_authority_tests;

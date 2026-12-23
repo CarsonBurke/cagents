@@ -48,17 +48,16 @@ pub use operation_store::{
 #[cfg(all(test, feature = "ui"))]
 use worktree_journal::worktree_lease;
 pub use worktree_journal::{
-    RemovedWorktree, WorktreeOperationReport, WorktreeOperationState, WorktreeProgressEvent,
-    WorktreeProgressStage, release_deleted_worktree_creations,
+    RemovedWorktree, WorktreeOperationReport, WorktreeOperationState, WorktreeProgress,
+    WorktreeProgressEvent, WorktreeProgressStage, release_deleted_worktree_creations,
+    release_vanished_worktree_creations,
 };
 use worktree_journal::{
     WorktreeJournal, canonical_future_path, canonical_managed_directory,
-    destination_within_managed_root, journal_identity,
+    destination_within_managed_root, inherited_worktree_lease, journal_identity,
 };
 #[cfg(feature = "ui")]
-use worktree_journal::{
-    inherited_worktree_lease, lease_file_identity, lock_worktree_lease, open_worktree_lease,
-};
+use worktree_journal::{lease_file_identity, lock_worktree_lease, open_worktree_lease};
 mod private_index;
 pub use private_index::{IndexCopy, PrivateIndexes};
 #[cfg(feature = "ui")]
@@ -2280,7 +2279,7 @@ fn missing_registration(worktree: &WorktreeRecord, destination: &Path) -> bool {
 }
 
 /// User intent, resolved without creating directories or changing Git refs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeInput {
     pub repository: PathBuf,
     pub input: String,
