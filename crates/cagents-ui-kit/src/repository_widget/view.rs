@@ -2809,10 +2809,10 @@ pub(super) fn diff_model_view<'a>(
                                 first.1.unwrap_or(0)..=last.1.unwrap_or(0),
                             )
                         });
-                        let wash = Element::new(diff_selection::FoldWash {
-                            document: runtime,
-                            rows: hidden.clone(),
-                        });
+                        let wash = crate::text_selection::document::wash(
+                            std::rc::Rc::new(runtime),
+                            hidden.clone(),
+                        );
                         let row = diff_fold_row(
                             card,
                             runtime,
@@ -2959,7 +2959,7 @@ pub(super) fn diff_model_view<'a>(
             });
             let body = crate::text_selection::document::document(
                 observed,
-                runtime,
+                std::rc::Rc::new(runtime),
                 diff_focus_id(card),
                 format!("Changes from {old_label} to {new_label}"),
                 diff_selection::columns(
@@ -3701,7 +3701,7 @@ fn diff_text<'a>(
         .wrapping(iced::widget::text::Wrapping::None);
     if let Some((document, side, row)) = document {
         code = code
-            .row(document, side, row)
+            .row(std::rc::Rc::new(document), side, row)
             .marks(document.diff_marks(side, row));
     }
     Element::new(DiffHorizontalContent {

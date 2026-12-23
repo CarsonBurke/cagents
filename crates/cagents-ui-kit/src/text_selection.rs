@@ -41,7 +41,11 @@ pub struct Rich<'a, Link, Message> {
     marks: Option<Marks<'a>>,
     line_height: LineHeight,
     /// The document this text is a row of, and which.
-    row: Option<(&'a dyn document::Document, document::Side, usize)>,
+    row: Option<(
+        std::rc::Rc<dyn document::Document + 'a>,
+        document::Side,
+        usize,
+    )>,
 }
 
 /// Find matches a [`rich`] text paints over its spans, as sorted,
@@ -115,7 +119,7 @@ impl<'a, Link, Message> Rich<'a, Link, Message> {
     /// selected in it. A surrounding [`scope`] selects it no longer.
     pub fn row(
         mut self,
-        document: &'a dyn document::Document,
+        document: std::rc::Rc<dyn document::Document + 'a>,
         side: document::Side,
         row: usize,
     ) -> Self {
@@ -219,7 +223,7 @@ where
         let font = self.font.unwrap_or_else(|| renderer.default_font());
         let wrapping = self.wrapping;
         let line_height = self.line_height;
-        state.text.row = self.row.map(|(_, side, row)| (side, row));
+        state.text.row = self.row.as_ref().map(|(_, side, row)| (*side, *row));
         layout::sized(limits, Length::Shrink, Length::Shrink, |limits| {
             let bounds = limits.max();
             if state.spans.as_slice() != spans {
@@ -286,7 +290,8 @@ where
         let ink = style.color.unwrap_or(defaults.text_color);
         let mark = self
             .row
-            .map(|(document, side, row)| document.mark(side, row));
+            .as_ref()
+            .map(|(document, side, row)| document.mark(*side, *row));
         let selection = mark
             .as_ref()
             .map_or(&state.text.selection, |mark| &mark.selected);

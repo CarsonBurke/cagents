@@ -1143,7 +1143,6 @@ impl Runtime {
                                         sides: patch_view::Sides::Change,
                                     },
                                     move |event| action(Action::ChangePatchView(target, event)),
-                                    patch_view::plain,
                                 )
                             });
                             if let Some(view) = view {

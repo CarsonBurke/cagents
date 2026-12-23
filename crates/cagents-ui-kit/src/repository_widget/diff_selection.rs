@@ -529,48 +529,5 @@ impl widget::menu::Action for DiffTextMenuCommand {
     }
 }
 
-/// A wash over a fold that stands for selected lines, which a copy includes.
-pub(super) struct FoldWash<'a> {
-    pub(super) document: &'a RepositoryRuntime,
-    pub(super) rows: Range<usize>,
-}
-
-impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for FoldWash<'_> {
-    fn size(&self) -> iced::Size<Length> {
-        iced::Size::new(Length::Fill, Length::Fill)
-    }
-
-    fn layout(
-        &mut self,
-        _tree: &mut Tree,
-        _renderer: &cosmic::Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        layout::Node::new(limits.max())
-    }
-
-    fn draw(
-        &self,
-        _tree: &Tree,
-        renderer: &mut cosmic::Renderer,
-        theme: &cosmic::Theme,
-        _style: &renderer::Style,
-        layout: Layout<'_>,
-        _cursor: iced::mouse::Cursor,
-        _viewport: &iced::Rectangle,
-    ) {
-        use iced::advanced::Renderer as _;
-        if self.document.covers(&self.rows) {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: layout.bounds(),
-                    ..Default::default()
-                },
-                crate::design::selection_wash(theme),
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 pub(super) mod tests;
