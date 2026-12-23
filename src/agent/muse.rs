@@ -455,3 +455,70 @@ pub(super) fn subcommand_program(program: &str, directory: &Path, path: &str) ->
 pub fn offers_model(model: &str) -> bool {
     !model.ends_with("-contributor")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    const SESSION: &str = "01a1f155-1f9e-7081-b35f-88ead0a9187d";
+    const CHILD: &str = "01a1f155-1f9e-7081-b35f-88ead0a9187e";
+
+    fn log_path(root: &Path, year: &str, session: &str) -> std::path::PathBuf {
+        root.join("sessions")
+            .join(year)
+            .join("12/02")
+            .join(session)
+            .join("session.jsonl")
+    }
+
+    #[test]
+    fn finds_only_an_exact_saved_session_in_its_date_tree() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Root::open(directory.path()).unwrap();
+        let earlier = log_path(directory.path(), "2025", SESSION);
+        let other = log_path(directory.path(), "2026", CHILD);
+        let outside_dates = log_path(directory.path(), "archive", SESSION);
+        for (path, text) in [
+            (&earlier, "wanted"),
+            (&other, "other"),
+            (&outside_dates, "archive"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let mut contents = String::new();
+        open_session_log(&root, SESSION)
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
+        assert_eq!(contents, "wanted");
+        assert!(open_session_log(&root, &SESSION[..8]).is_err());
+        assert!(open_session_log(&root, "../other/session.jsonl").is_err());
+
+        let duplicate = log_path(directory.path(), "2026", SESSION);
+        fs::create_dir_all(duplicate.parent().unwrap()).unwrap();
+        fs::write(duplicate, "duplicate").unwrap();
+        assert!(open_session_log(&root, SESSION).unwrap_err().contains("more than one"));
+    }
+
+    #[test]
+    fn a_session_or_log_symlink_is_not_a_transcript_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Root::open(directory.path()).unwrap();
+        let log = log_path(directory.path(), "2026", SESSION);
+        let session = log.parent().unwrap();
+        fs::create_dir_all(session.parent().unwrap()).unwrap();
+        let unrelated = directory.path().join("unrelated");
+        fs::create_dir(&unrelated).unwrap();
+        let other_log = unrelated.join("session.jsonl");
+        fs::write(&other_log, "not the requested conversation").unwrap();
+
+        symlink(&unrelated, session).unwrap();
+        assert!(open_session_log(&root, SESSION).is_err());
+        fs::remove_file(session).unwrap();
+        fs::create_dir(session).unwrap();
+        symlink(other_log, log).unwrap();
+        assert!(open_session_log(&root, SESSION).is_err());
+    }
+}

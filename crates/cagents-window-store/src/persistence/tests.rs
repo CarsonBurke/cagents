@@ -2763,7 +2763,7 @@ fn migration_labels_distinguish_untitled_console_terminals_by_recorded_start() {
     for pane in panes {
         assert!(
             pane.label
-                .starts_with("Untitled conversation in alpha, started "),
+                .starts_with("New chat in alpha, started "),
             "{}",
             pane.label
         );

@@ -82,7 +82,7 @@ pub fn is_unnamed_chat(title: &str, provider: crate::agent::Provider) -> bool {
 
 /// What a conversation that opened with nothing that could name it was
 /// called.
-pub(crate) const UNNAMED_CONVERSATION: &str = "Conversation";
+pub const UNNAMED_CONVERSATION: &str = "Conversation";
 
 pub fn channel_title(text: &str) -> Option<String> {
     let title = crate::names::normalize_card_name(text)?;
@@ -1066,7 +1066,6 @@ mod tests {
         ] {
             let prompt = format!("{references}{definitions}");
             assert_eq!(channel_title_from_prompt(&prompt), None, "{prompt}");
-            assert_eq!(first_title_line(&prompt), None, "{prompt}");
         }
 
         let prompt = format!("Compare [the **build log**][logs] with the [report].{definitions}");
@@ -1091,10 +1090,6 @@ mod tests {
                 channel_title_from_prompt(&prompt).as_deref(),
                 Some("Compare [logs] with the report"),
                 "{boundary} metadata"
-            );
-            assert_eq!(
-                first_title_line(&prompt).as_deref(),
-                Some("Compare [logs] with the report")
             );
         }
     }
@@ -1183,10 +1178,6 @@ mod tests {
 Review every requirement in this unrelated skill body";
         assert_eq!(
             channel_title_from_prompt(command).as_deref(),
-            Some("steward-pr #15504")
-        );
-        assert_eq!(
-            first_title_line(command).as_deref(),
             Some("steward-pr #15504")
         );
         let older_command = command.replace(

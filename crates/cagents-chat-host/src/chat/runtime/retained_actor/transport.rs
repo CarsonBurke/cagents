@@ -259,6 +259,10 @@ pub struct Resident {
     pub generation: u64,
     pub session_id: Option<String>,
     pub title: Option<String>,
+    /// See [`chat::Snapshot::provider_title_cleared`]. A helper that predates
+    /// it reports false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_title_cleared: bool,
     #[serde(default)]
     pub opening_title: Option<chat::OpeningTitle>,
     pub ready: bool,
@@ -828,6 +832,7 @@ impl RemoteActor {
             generation: 1,
             session_id: None,
             title: None,
+            provider_title_cleared: false,
             opening_title: None,
             ready: true,
             busy: false,
@@ -1477,7 +1482,7 @@ impl RemoteActor {
         super::super::ConversationNaming {
             session: state.session_id.clone(),
             provider: state.title.clone(),
-            provider_cleared: false,
+            provider_cleared: state.provider_title_cleared,
             opening: state.opening_title.clone(),
         }
     }
@@ -2154,6 +2159,7 @@ impl RemoteActor {
             let identity_changed = resident.confirmed_session != state.confirmed_session;
             if resident.session_id != state.session_id
                 || resident.title != state.title
+                || resident.provider_title_cleared != state.provider_title_cleared
                 || resident.opening_title != state.opening_title
             {
                 updates.push(Update::ConversationNameChanged);

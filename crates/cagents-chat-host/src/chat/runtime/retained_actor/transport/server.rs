@@ -386,6 +386,7 @@ impl Server {
         let exited = state.exited;
         let session_id = state.session_id.clone();
         let title = state.title.clone();
+        let provider_title_cleared = state.provider_title_cleared;
         let opening_title = state.opening_title.clone();
         let ready = state.ready;
         let busy = state.busy;
@@ -456,6 +457,7 @@ impl Server {
             generation,
             session_id,
             title,
+            provider_title_cleared,
             opening_title,
             ready,
             busy,
