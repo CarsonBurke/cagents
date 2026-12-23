@@ -908,7 +908,11 @@ fn held_child_diagnostic_controls_do_not_retarget_a_replacement_incident() {
             assert_eq!(live.selected_subagent.as_deref(), Some("same-child"));
             assert!(live.snapshot.subagents[0].items.is_empty());
             assert_eq!(live.failure_ui.incidents.len(), 1);
-            let summary = live.failure_ui.incidents[0].summary.clone();
+            // Nothing dates the child's report, so its line and its controls
+            // name the limit without a reset that may have passed.
+            let summary =
+                crate::app::chat_ui::limit_wait::limit_name(&live.failure_ui.incidents[0].summary)
+                    .to_owned();
             if scenario != 2 {
                 assert_eq!(summary, "Request failed");
             }
