@@ -639,9 +639,11 @@ tests/fixtures/factory-day.py run --binaries DIR --restart killed
 `--restart` is `update` (the default), `crash` (the daemon dies), `killed` (its
 agents die too) or `reboot`, which gives the daemon a new boot ID and an empty
 runtime directory. `--limits 32,32` sets how many agents may run, for each
-caller and in all. `--patience 60` waits that many seconds for cagents to tell
-an agent about a conflict, a failed check or a "no" by itself before the person
-does. `--keep` leaves the root in place, whose `commands.log` has every command
+caller and in all. `--night 780` lets up to that many seconds pass after the
+restart for cagents to tell agents about a conflict, a failed check or a "no" by
+itself before the person looks, and `--patience 780` as long again for each that
+turns up later. With no window open cagents reads GitHub every ten minutes, so
+less says little. `--keep` leaves the root in place, whose `commands.log` has every command
 with its answer and `ledger.jsonl` what every agent did.
 
 It prints JSON. The first four numbers are the measure: how many of the ten
