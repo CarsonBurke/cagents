@@ -1127,6 +1127,30 @@ impl Shared {
         self.figures.version()
     }
 
+    /// Whether image `url` is drawn as a preview, or as the line that says one
+    /// is on its way, rather than as a link to an image that isn't shown.
+    pub(in crate::app::chat_ui) fn previews(&self, url: &markdown::Uri) -> bool {
+        let store = self.figures.store();
+        let entry = store
+            .ids
+            .get(&Key {
+                url: url.clone(),
+                child: self.child,
+            })
+            .and_then(|id| store.entries.get(id));
+        match Kind::of(url) {
+            Kind::Local => !entry.is_some_and(|entry| matches!(entry.state, State::Failed { .. })),
+            Kind::Committed => entry.is_some_and(|entry| match entry.state {
+                State::Ready { .. } => true,
+                State::Unseen { size } | State::Loading { size } | State::Waiting { size } => {
+                    size.is_some()
+                }
+                State::Failed { .. } => false,
+            }),
+            Kind::Web | Kind::Other => false,
+        }
+    }
+
     /// Image `url` as an answer shows it: a preview, or a compact link to its
     /// source. `alt` names it for the tooltip and assistive technology; the
     /// answer draws a title beneath it.

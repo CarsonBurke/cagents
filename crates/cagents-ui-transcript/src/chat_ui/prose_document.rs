@@ -101,6 +101,10 @@ struct Metadata {
     columns: Box<[Measure]>,
 }
 
+/// The room an image's preview wants in a table: columns of them share the
+/// reading measure evenly.
+const PREVIEW: Measure = Measure { line: 60, word: 24 };
+
 /// How much room a cell's content wants. A table cell holds inline text, which
 /// the parser gives as paragraphs, and at most an image among it.
 fn measure_of_items(items: &[markdown::Item]) -> Measure {
@@ -109,6 +113,15 @@ fn measure_of_items(items: &[markdown::Item]) -> Measure {
         let next = match item {
             markdown::Item::Paragraph(text) | markdown::Item::Heading(_, text) => {
                 text.with_str(Measure::of_text)
+            }
+            // A preview wants room to be judged, whatever its name's length.
+            markdown::Item::Image { url, .. }
+                if matches!(
+                    image_preview::Kind::of(url),
+                    image_preview::Kind::Local | image_preview::Kind::Committed
+                ) =>
+            {
+                PREVIEW
             }
             markdown::Item::Image { alt, .. } => alt.with_str(Measure::of_text),
             markdown::Item::CodeBlock { code, .. } => Measure::of_text(code),
@@ -1144,6 +1157,9 @@ mod tests {
             ],
         );
         assert!(document.columns(&[0, 1]).is_empty(), "a row is no table");
+        let pictures = "| Before | After |\n|---|---|\n| ![b](/b.png) | ![a](/a.png) |\n";
+        let document = Document::new(Data::snapshot(&markdown::Content::parse(pictures)), drop);
+        assert_eq!(document.columns(&[0]), [PREVIEW, PREVIEW]);
     }
 
     #[test]

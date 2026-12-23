@@ -2483,6 +2483,16 @@ fn parse_with<'a>(
                     id,
                     ..
                 } if !metadata => {
+                    // Only the space between two images isn't text to draw,
+                    // so images written on one line go together.
+                    if spans.is_blank()
+                        && matches!(
+                            RefCell::borrow(&inline_items).last(),
+                            Some(Item::Image { .. })
+                        )
+                    {
+                        spans.clear();
+                    }
                     if !spans.is_empty() {
                         let text = spans.finish(true);
                         RefCell::borrow_mut(&inline_items).push(match inline_heading {
