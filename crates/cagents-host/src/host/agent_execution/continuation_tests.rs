@@ -1987,6 +1987,8 @@ fn a_move_never_admitted_reopens_nothing() {
         pressed: false,
         reread: false,
         not_before: 0,
+        pick: None,
+        saved: true,
     };
     let mut attempt = Attempt {
         host: &chat.host,
