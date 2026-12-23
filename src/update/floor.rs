@@ -2100,7 +2100,7 @@ fn capture_floor(
     record: crate::upgrade::floor::Record,
 ) -> Result<crate::upgrade::floor::Record, UpdateError> {
     let output = floor_record_helper(guard, record, true)?;
-    Ok(serde_json::from_reader(output)?)
+    read_json(output)
 }
 fn retain_floor(
     guard: &crate::instance::UiUpdateGuard,
