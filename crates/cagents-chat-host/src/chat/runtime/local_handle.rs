@@ -449,7 +449,7 @@ impl LocalHandle {
                     scanned: 0,
                     pending: VecDeque::new(),
                     first_model_reply: None,
-                    prompt_reply: None,
+                    prompt_replies: VecDeque::new(),
                     courier_reply: None,
                     output_read: false,
                     stdout_reserve: None,

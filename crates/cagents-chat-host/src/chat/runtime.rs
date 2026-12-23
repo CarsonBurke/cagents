@@ -131,6 +131,8 @@ fn session_id_if_available<T>(
     };
     Some(session_id(&state).clone())
 }
+/// How many prompts may await the provider's own answer at once.
+const MAX_PROMPT_REPLIES: usize = 64;
 /// How long a caller waits for the actor to acknowledge a command before its
 /// outcome is unknown.
 const COMMAND_ACKNOWLEDGEMENT: Duration = Duration::from_secs(10);
@@ -1081,8 +1083,9 @@ struct Actor {
     pending: VecDeque<QueuedWrite>,
     /// The provider's first model and effort replies may arrive separately.
     first_model_reply: Option<CommandReply>,
-    /// The interactive caller waiting for the provider's exact prompt reply.
-    prompt_reply: Option<(String, CommandReply)>,
+    /// The interactive callers waiting for the provider's exact reply to
+    /// their prompt, by its request, oldest first.
+    prompt_replies: VecDeque<(String, CommandReply)>,
     /// The courier waiting to hear whether the provider took its steer.
     courier_reply: Option<CommandReply>,
     /// The provider's output ended and every frame of it was read, so it

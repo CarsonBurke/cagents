@@ -3,7 +3,10 @@
 //! https://github.com/openai/codex/tree/rust-v0.153.4/codex-rs/app-server-protocol
 //! Pending requests are replayed to joining connections with the original ID;
 //! the first answer wins (app-server/src/outgoing_message.rs). Never auto-answer.
-use super::{Adapter, EmbeddedFrame, HeldStop, ProcessSpec, ServerIdentity, Step, TransportSpec};
+use super::{
+    Adapter, EmbeddedFrame, HeldStop, ProcessSpec, PromptAcknowledgement, ServerIdentity, Step,
+    TransportSpec,
+};
 use crate::account::{self, LiveReport};
 use crate::chat::activity::{NamedTurnBoundary, ParentActivity, RunActivity, TurnBoundary};
 use crate::chat::json_size::encoded_len;
@@ -886,6 +889,9 @@ enum Pending {
     Other,
     /// A `thread/settings/update` for permissions, until Codex answers.
     PermissionMode,
+    /// The person's steer of the turn, whose answer says whether Codex took
+    /// the message.
+    Steer,
     /// The courier's steer of the turn, whose answer says whether Codex took
     /// it into that turn.
     CourierSteer {
@@ -906,7 +912,11 @@ enum Pending {
         model: Option<String>,
         reasoning: Option<String>,
     },
+    /// The person's message for Codex's queue, whose answer says whether the
+    /// queue took it.
     QueueAdd,
+    /// Starting the turn of a message the queue already holds.
+    QueueStart,
     /// The effective configuration, for where the conversation compacts.
     Config,
     /// Removing the named entry, whose answer says whether it left the queue
@@ -1703,6 +1713,15 @@ fn plan_steps(value: &Value) -> Vec<PlanStep> {
             })
         })
         .collect()
+}
+/// The ID of the request for `method` that `step` sends.
+fn sent_request(step: &Step, method: &str) -> Result<String, String> {
+    step.writes
+        .iter()
+        .find(|frame| frame["method"] == method)
+        .and_then(|frame| frame["id"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("Codex did not create the {method} request"))
 }
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value[key]
