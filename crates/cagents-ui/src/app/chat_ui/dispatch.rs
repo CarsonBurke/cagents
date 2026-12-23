@@ -877,6 +877,7 @@ impl Cagents {
             }
             Action::DispatchQueued(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.usage_rechecking = false;
                     if let Some(queued) = runtime.queued.as_mut() {
                         queued.rechecking = false;
                     }
@@ -2219,6 +2220,9 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
+                if runtime.send_now_skips_usage() {
+                    return self.send_queue_before_usage(target);
+                }
                 if runtime.followups_wait_for_reader() {
                     runtime.release_followups(runtime.snapshot.turn_generation);
                     // What the provider holds has waited longer: the turn it

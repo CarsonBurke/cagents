@@ -7303,6 +7303,144 @@ fn codex_limit() -> crate::agent_execution::directory::UsageLimit {
     }
 }
 
+/// What waits for the next turn isn't sent to an account that has just run
+/// out: not while the daemon has yet to judge the turn, nor while the limit
+/// stands. It goes once, when the limit is gone.
+#[test]
+fn a_followup_waits_while_its_account_is_out_of_usage() {
+    for judged in [false, true] {
+        let (mut app, card, target) = live_app(Some("followup"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = true;
+            snapshot.capabilities.queue = false;
+        });
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text("next task"));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+        if judged {
+            app.chat_runtime_mut(target).unwrap().usage_limit = Some(codex_limit());
+        }
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = false;
+            snapshot.finished_at = chat::now_ms();
+            snapshot.error = Some("You've hit your usage limit.".into());
+        });
+        drop(app.dispatch_queued(target));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "nothing is sent");
+        assert_eq!(runtime.followups.len(), 1);
+        assert_eq!(runtime.queue_title(1), "Queued · 1 · waiting for usage");
+
+        app.chat_runtime_mut(target).unwrap().usage_limit = None;
+        publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+        // The fixture's connection reports no limit.
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Limit))));
+        let sent = chat_runtime(&app, card).commands.in_flight().unwrap();
+        assert_eq!(sent.sent.as_deref().unwrap().trim(), "next task");
+        settle(&mut app, card, Ok(()));
+        assert!(chat_runtime(&app, card).followups.is_empty());
+    }
+}
+
+/// A chat out of usage since `ago`, with one message waiting here for that
+/// and another account that has room.
+fn queued_out_of_usage(app: &mut Cagents, ago: u64) -> (CardId, Target) {
+    let (card, target) = limited_automatic_chat(app, "");
+    let handle = chat_runtime(app, card).handle().unwrap().clone();
+    publish(app, target, &handle, |snapshot| {
+        snapshot.finished_at = chat::now_ms().map(|now| now - ago);
+    });
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.usage_limit = Some(codex_limit());
+    runtime.hold_followup("next task".into());
+    (card, target)
+}
+
+/// Send now doesn't wait for the usage a queued message waits for: the
+/// message takes the chat to an account with room, as one sent from the
+/// composer does, and leaves the queue.
+#[test]
+fn send_now_takes_what_waits_for_usage_to_another_account() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = queued_out_of_usage(&mut app, 0);
+    drop(app.dispatch_queued(target));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.followups.len(), 1, "it waits by itself");
+    assert_eq!(runtime.queue_title(1), "Queued · 1 · waiting for usage");
+    assert!(runtime.can_send_now());
+    drop(app.update(Message::ChatUi(Action::SendQueuedNow(target))));
+    assert!(app.chat_ui.attempt(card).is_some(), "the chat moves");
+    assert!(chat_runtime(&app, card).followups.is_empty());
+}
+
+/// With no room anywhere, or a draft that would go too, it stays queued.
+#[test]
+fn send_now_keeps_a_message_queued_that_has_nowhere_to_go() {
+    for draft in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target) = queued_out_of_usage(&mut app, 0);
+        if draft {
+            write(&mut app, card, "Another thought");
+        } else {
+            let alternate = Account::managed(
+                Provider::Codex,
+                uuid::Uuid::from_u128(105),
+                std::path::PathBuf::new(),
+            );
+            report_codex_quota(&mut app, &alternate.id(), false);
+        }
+        drop(app.update(Message::ChatUi(Action::SendQueuedNow(target))));
+        assert!(app.chat_ui.attempt(card).is_none());
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.followups.len(), 1);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.composer_note().is_some(), "it says why");
+    }
+}
+
+/// The daemon leaves a chat where it is whose limit refused the person's own
+/// message. What is queued behind that then takes it to an account with room,
+/// but never ahead of a daemon that would still finish the stopped turn.
+#[test]
+fn what_waits_for_usage_moves_a_chat_the_daemon_left_alone() {
+    const LONG: u64 = 5 * 60 * 1000;
+    for (ago, left_alone, moves) in [(LONG, true, true), (LONG, false, false), (0, true, false)] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target) = queued_out_of_usage(&mut app, ago);
+        if left_alone {
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .limit_wait
+                .read_for_test();
+        }
+        drop(app.dispatch_queued(target));
+        assert_eq!(app.chat_ui.attempt(card).is_some(), moves);
+        assert_eq!(chat_runtime(&app, card).followups.is_empty(), moves);
+    }
+}
+
+/// A turn that failed for something else, or whose limit the daemon never
+/// judged, keeps nothing back for long.
+#[test]
+fn a_followup_goes_when_no_limit_was_judged() {
+    let (mut app, card, target) = live_app(Some("followup"));
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .hold_followup("next task".into());
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.usage_rechecking = true;
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.finished_at = chat::now_ms().map(|now| now - 6_000);
+        snapshot.error = Some("You've hit your usage limit.".into());
+    });
+    drop(app.handle_chat_ui(Action::DispatchQueued(target)));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.usage_rechecking);
+    assert!(runtime.commands.in_flight().is_some());
+}
+
 /// A draft whose Send was refused before the account ran out isn't a message
 /// that came after it, so it doesn't keep the conversation from going on.
 #[test]
