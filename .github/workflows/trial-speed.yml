@@ -1,0 +1,185 @@
+name: Trial speed
+on:
+  push:
+    branches: [ci/trial-speed]
+permissions:
+  contents: read
+concurrency:
+  group: trial-speed
+env:
+  RUSTUP_TOOLCHAIN: 1.93.0
+  RUSTUP_AUTO_INSTALL: "0"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  lane:
+    name: Speed ${{ matrix.lane }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [ui, host]
+    steps:
+      - name: Check out the tested revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # When the lane has nothing to test, every later step is skipped and the
+      # job passes. A plan that fails, or answers anything else, fails the job.
+      - name: Decide whether the lane has to run
+        id: plan
+        run: printf 'needed=true\n' >> "$GITHUB_OUTPUT"
+
+      - name: Choose where the logs go
+        if: steps.plan.outputs.needed == 'true'
+        run: printf 'RUST_CI_OUT=%s\n' "$RUNNER_TEMP/rust-ci" >> "$GITHUB_ENV"
+
+      - name: Install native build and test dependencies
+        if: steps.plan.outputs.needed == 'true'
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --yes --no-install-recommends \
+            bubblewrap gnome-keyring libasound2-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev \
+            libgbm-dev libgl1-mesa-dev libsecret-tools libssl-dev libudev-dev libwayland-dev libxkbcommon-dev xdg-utils
+
+      - name: Install the pinned toolchain
+        if: steps.plan.outputs.needed == 'true'
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+
+      # The tests start services under a user manager, and sandbox processes in
+      # user namespaces, which Ubuntu otherwise refuses to unconfined programs.
+      - name: Start a user session for the tests
+        if: steps.plan.outputs.needed == 'true'
+        run: |
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
+          sudo loginctl enable-linger "$USER"
+          runtime=/run/user/$(id -u)
+          for _ in $(seq 40); do [ -S "$runtime/bus" ] && break; sleep 0.5; done
+          test -S "$runtime/bus"
+          sudo install -d -m 755 -o "$USER" /var/tmp/ct
+          install -d -m 700 /var/tmp/ct/t
+          printf '%s\n' "XDG_RUNTIME_DIR=$runtime" "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" >> "$GITHUB_ENV"
+
+      # Tests of the app's shells pass without checking anything where fish is
+      # missing or is not the login shell. This is the version the build host has:
+      # Ubuntu's leaves a job running in a new home, which some take for work.
+      - name: Make fish the login shell
+        if: steps.plan.outputs.needed == 'true'
+        run: |
+          curl --proto '=https' -fsSL https://github.com/fish-shell/fish-shell/releases/download/4.6.0/fish-4.6.0-linux-x86_64.tar.xz -o "$RUNNER_TEMP/fish.tar.xz"
+          echo "497c9c4e3fb3c006fe9d2c9a5a5447c1c90490b6b4ce6bfaf75e53b495c82f36  $RUNNER_TEMP/fish.tar.xz" | sha256sum --check --strict
+          sudo tar -xJf "$RUNNER_TEMP/fish.tar.xz" --no-same-owner -C /usr/bin fish
+          sudo usermod --shell /usr/bin/fish "$USER"
+
+      - name: Install the pinned Zig
+        if: steps.plan.outputs.needed == 'true' && matrix.lane == 'host'
+        run: |
+          curl --proto '=https' -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+
+      # The UI's tests lay out text in the fonts its machines have, and measure it.
+      - name: Install the fonts the UI's tests lay text out in
+        if: steps.plan.outputs.needed == 'true' && matrix.lane == 'ui'
+        run: |
+          sudo apt-get -qq install --yes --no-install-recommends \
+            fonts-noto-core fonts-noto-mono fonts-noto-color-emoji fonts-open-sans
+          install -d ~/.config/fontconfig
+          cat > ~/.config/fontconfig/fonts.conf <<'EOF'
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+          <fontconfig>
+            <alias binding="same"><family>sans-serif</family><prefer><family>Noto Sans</family></prefer></alias>
+            <alias binding="same"><family>monospace</family><prefer><family>Noto Sans Mono</family></prefer></alias>
+          </fontconfig>
+          EOF
+          fc-cache -f
+          while IFS=: read -r asked wanted; do
+            found=$(fc-match --format '%{family[0]}' "$asked")
+            [ "$found" = "$wanted" ] || { echo "::error::The UI's tests need $wanted for $asked, and this machine has $found"; exit 1; }
+          done <<'EOF'
+          sans-serif:Noto Sans
+          monospace:Noto Sans Mono
+          Open Sans:Open Sans
+          Noto Color Emoji:Noto Color Emoji
+          EOF
+
+      - name: Download crates
+        if: steps.plan.outputs.needed == 'true'
+        run: cargo fetch --locked
+
+      # The build runs offline, and the terminal library's build script compiles
+      # Ghostty's release from these.
+      - name: Download Ghostty's release
+        if: steps.plan.outputs.needed == 'true' && matrix.lane == 'host'
+        run: |
+          archives=$RUNNER_TEMP/ghostty-vt
+          mkdir "$archives"
+          grep -E ' libghostty-vt-[0-9.]+(-deps)?\.tar\.gz$' crates/ghostty-vt-sys/upstream/SHA256SUMS > "$archives/SHA256SUMS"
+          cd "$archives"
+          while read -r _ name; do
+            version=${name#libghostty-vt-} version=${version%.tar.gz} version=${version%-deps}
+            curl --proto '=https' -fsSL --retry 3 "https://release.files.ghostty.org/libghostty-vt/$version/$name" -o "$name"
+          done < SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          printf '%s\n' "GHOSTTY_VT_ARCHIVE_DIR=$archives" >> "$GITHUB_ENV"
+
+      # A change to these alone does not run the lane, so if it comes to need one
+      # it has to fail here.
+      - name: Take away the scripts the lane is not known to use
+        if: steps.plan.outputs.needed == 'true'
+        run: python3 -I -B scripts/rust-ci hide-scripts ${{ matrix.lane }}
+
+      - name: Sample the processors
+        run: |
+          mkdir -p "$RUST_CI_OUT"
+          cat > "$RUNNER_TEMP/sample" <<'EOF'
+          #!/bin/bash
+          read -r _ a b c d e f g h _ < /proc/stat; pb=$((a+b+c+f+g+h)); pi=$d; pw=$e
+          while sleep 5; do
+            read -r _ a b c d e f g h _ < /proc/stat; nb=$((a+b+c+f+g+h)); t=$((nb-pb+d-pi+e-pw))
+            echo "$(date +%s) busy $((100*(nb-pb)/t)) iowait $((100*(e-pw)/t)) mem $(free -m | awk '/Mem/{print $3}')"; pb=$nb; pi=$d; pw=$e
+          done
+          EOF
+          chmod +x "$RUNNER_TEMP/sample"; nohup "$RUNNER_TEMP/sample" > "$RUST_CI_OUT/cpu.log" 2>&1 &
+          git ls-files -z vendor | xargs -0 touch -h -d 2020-01-01
+          nproc; lscpu | grep Model
+
+      - name: Build cold
+        run: echo "cold $(date +%s)" >> "$RUST_CI_OUT/marks"; python3 -I -B scripts/rust-ci build ${{ matrix.lane }}; cp "$RUST_CI_OUT/build.log" "$RUST_CI_OUT/build-cold.log"
+
+      - name: Test as now
+        run: echo "test4 $(date +%s)" >> "$RUST_CI_OUT/marks"; python3 -I -B scripts/rust-ci test ${{ matrix.lane }} || true; cp "$RUST_CI_OUT/test.log" "$RUST_CI_OUT/test-4.log"
+
+      - name: Test with eight threads
+        env:
+          RUST_TEST_THREADS: "8"
+        run: echo "test8 $(date +%s)" >> "$RUST_CI_OUT/marks"; python3 -I -B scripts/rust-ci test ${{ matrix.lane }} || true; cp "$RUST_CI_OUT/test.log" "$RUST_CI_OUT/test-8.log"
+
+      - name: Keep only what others wrote
+        run: |
+          echo "pack $(date +%s)" >> "$RUST_CI_OUT/marks"
+          du -sm target
+          cargo clean --offline --profile test --workspace
+          rm -rf target/debug/incremental; du -sm target; ls target target/debug; ls target/debug/deps | grep -c cagents || true
+          time tar -C target -cf - . | zstd -3 -T0 -q -o "$RUNNER_TEMP/deps.tar.zst"; ls -lm "$RUNNER_TEMP/deps.tar.zst"
+          rm -rf target vendor; git checkout -- vendor; git ls-files -z vendor | xargs -0 touch -h -d 2020-01-01
+          mkdir target; time zstd -dq -c "$RUNNER_TEMP/deps.tar.zst" | tar -C target -xf -
+
+      - name: Build with them
+        run: echo "warm $(date +%s)" >> "$RUST_CI_OUT/marks"; python3 -I -B scripts/rust-ci build ${{ matrix.lane }}; echo "end $(date +%s)" >> "$RUST_CI_OUT/marks"; cp "$RUST_CI_OUT/build.log" "$RUST_CI_OUT/build-warm.log"
+
+      # Losing the logs is not a reason to fail a lane that passed.
+      - name: Keep the verdict and logs
+        if: always() && steps.plan.outputs.needed == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: speed-${{ matrix.lane }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rust-ci/
+          retention-days: 3
+
