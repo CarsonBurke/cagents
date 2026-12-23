@@ -987,6 +987,12 @@ impl Cagents {
 
     /// Whether a chat that has `waited` for this window can open here now.
     pub(super) fn new_chat_reception(&self, waited: Duration) -> Reception {
+        self.new_chat_reception_in(waited, crate::device::is_remote())
+    }
+
+    /// [`Self::new_chat_reception`], in a window of another device where
+    /// `on_device`.
+    pub(super) fn new_chat_reception_in(&self, waited: Duration, on_device: bool) -> Reception {
         if self.workspace_write_held()
             || self.modal_is_open()
             // It is closing, or restarting for an update, and may yet stay.
@@ -998,10 +1004,19 @@ impl Cagents {
         }
         // The project it is for may be one this window hasn't read yet.
         let connecting = self.shared_registry_connecting();
-        if (connecting || self.shared_project_recovery.is_loading()) && waited < PROJECTS_WAIT {
+        let projects = &self.sidebar_model.projects;
+        // A device lists its projects before it has read where their checkouts
+        // are, which is where the chat works.
+        let reading = if on_device {
+            projects
+                .iter()
+                .any(|it| self.project_takes_chats(it) && it.awaits_device_checkouts())
+        } else {
+            self.shared_project_recovery.is_loading()
+        };
+        if (connecting || reading) && waited < PROJECTS_WAIT {
             return Reception::Wait;
         }
-        let projects = &self.sidebar_model.projects;
         if connecting {
             Reception::Refuse("Its window isn't connected to it yet.")
         } else if projects.is_empty() {
