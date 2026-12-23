@@ -47,6 +47,7 @@ fn finish(app: &mut Cagents, response: Response) {
 fn a_row_says_what_the_command_runs_on_or_asks_for() {
     let here = Context {
         project: Some("/work/app".into()),
+        repository: None,
         label: Some("app · main".into()),
         pull_request: Some(42),
     };
@@ -75,6 +76,7 @@ fn a_row_says_what_the_command_runs_on_or_asks_for() {
 fn a_command_on_the_worktrees_pull_request_runs_without_asking() {
     let context = Context {
         project: Some("/work/app".into()),
+        repository: None,
         label: None,
         pull_request: Some(42),
     };
@@ -367,6 +369,7 @@ fn a_daemon_refusal_of_what_was_entered_asks_again() {
 fn a_link_from_another_repository_is_not_sent_with_the_selected_project() {
     let context = Context {
         project: Some("/work/app".into()),
+        repository: None,
         label: None,
         pull_request: None,
     };
@@ -920,6 +923,39 @@ fn what_was_typed_for_a_command_waits_until_it_is_chosen_again() {
     let _ = app.update_command_run(Action::Choose(fix.id));
     assert_eq!(flow(&app).subject, "");
     assert_eq!(flow(&app).input, "the parser");
+    // It waits for that project, whatever becomes of the words here.
+    let _ = app.update_command_run(Action::Input("the lexer".into()));
+    let kept = &app.persistent_workspace().unsent_text.runs[&fix.id];
+    assert_eq!(kept.subject, Some((SubjectKind::Issue, "42".into())));
+    assert_eq!(kept.project, Some("/elsewhere".into()));
+    assert_eq!(kept.input, "the lexer");
+}
+
+/// A bare number means the same in every worktree of a project.
+#[test]
+fn a_number_typed_in_one_worktree_is_there_in_another_of_its_project() {
+    let on = |project: &str, repository: &str| {
+        Flow::new(
+            chosen("Fix", Accepts::Issue, Some("Focus")),
+            Context {
+                project: Some(project.into()),
+                repository: Some(repository.into()),
+                label: None,
+                pull_request: None,
+            },
+        )
+    };
+    let mut typed = on("/work/app", "/work/app/.git");
+    typed.subject = "42".into();
+    let unsent = typed.unsent();
+
+    let mut beside = on("/work/app-2", "/work/app/.git");
+    assert_eq!(beside.take_up(unsent.clone()), None);
+    assert_eq!(beside.subject, "42");
+
+    let mut elsewhere = on("/work/other", "/work/other/.git");
+    assert_eq!(elsewhere.take_up(unsent.clone()), Some(unsent));
+    assert_eq!(elsewhere.subject, "");
 }
 
 /// A run nobody had confirmed when its window went is sent again as the same
@@ -1099,6 +1135,7 @@ fn a_filled_in_pull_request_stays_with_its_project() {
         Chosen::from_summary(&review),
         Context {
             project: Some("/work/closed".into()),
+            repository: None,
             label: None,
             pull_request: Some(42),
         },

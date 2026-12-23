@@ -65,8 +65,18 @@ pub enum Action {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(in crate::app) struct Context {
     pub(in crate::app) project: Option<PathBuf>,
+    /// The repository `project` is a checkout of, when the sidebar has it.
+    pub(in crate::app) repository: Option<PathBuf>,
     pub(in crate::app) label: Option<String>,
     pub(in crate::app) pull_request: Option<u64>,
+}
+
+impl Context {
+    /// What a bare pull request or issue number belongs to, which every
+    /// worktree of a project shares.
+    fn numbers(&self) -> Option<&PathBuf> {
+        self.repository.as_ref().or(self.project.as_ref())
+    }
 }
 
 /// Which command a run is of, and how far it has got.
@@ -168,7 +178,7 @@ impl Flow {
         UnsentRun {
             subject,
             input: self.input.clone(),
-            project: self.context.project.clone(),
+            project: self.context.numbers().cloned(),
             unconfirmed: match &self.stage {
                 // Its answer may never come to a window that closes.
                 Stage::Running | Stage::Failed(_) | Stage::Refused(RunError::Unavailable(_)) => {
@@ -181,19 +191,21 @@ impl Flow {
 
     /// Fills in what was typed for an earlier run of the command that never
     /// started, as far as the command, as it now is, still takes it. A bare
-    /// number names something else in another project.
-    fn take_up(&mut self, unsent: UnsentRun) {
+    /// number names something else in another project. Returns what it
+    /// doesn't take, if anything.
+    fn take_up(&mut self, mut unsent: UnsentRun) -> Option<UnsentRun> {
         if self.command.input_label.is_some() {
-            self.input = unsent.input;
+            self.input = std::mem::take(&mut unsent.input);
         }
-        if let Some((kind, subject)) = unsent.subject
-            && self.subject_kind() == Some(kind)
-            && (unsent.project == self.context.project
-                || !subject.trim().bytes().all(|byte| byte.is_ascii_digit()))
-        {
+        let here = unsent.project.as_ref() == self.context.numbers();
+        if let Some((_, subject)) = unsent.subject.take_if(|(kind, subject)| {
+            self.subject_kind() == Some(*kind)
+                && (here || !subject.trim().bytes().all(|byte| byte.is_ascii_digit()))
+        }) {
             self.subject = subject;
         }
-        self.unconfirmed = unsent.unconfirmed;
+        self.unconfirmed = unsent.unconfirmed.take();
+        (unsent.subject.is_some() || !unsent.input.is_empty()).then_some(unsent)
     }
 
     /// Whether it waits for the answer to the request `key` names.
@@ -513,6 +525,21 @@ fn refusal(
     }
 }
 
+/// `typed` with what it lacks of what an earlier run of its command couldn't
+/// take up.
+fn with_left(mut typed: UnsentRun, left: Option<&UnsentRun>) -> UnsentRun {
+    if let Some(left) = left {
+        if typed.subject.is_none() && left.subject.is_some() {
+            typed.subject.clone_from(&left.subject);
+            typed.project.clone_from(&left.project);
+        }
+        if typed.input.is_empty() {
+            typed.input.clone_from(&left.input);
+        }
+    }
+    typed
+}
+
 impl State {
     /// What was typed for saved commands' runs that have not started, for the
     /// window to save.
@@ -522,7 +549,10 @@ impl State {
             self.runs_aside
                 .iter()
                 .chain(self.command_run.as_ref().filter(|flow| flow.typed()))
-                .map(|flow| (flow.command.id, flow.unsent())),
+                .map(|flow| {
+                    let id = flow.command.id;
+                    (id, with_left(flow.unsent(), self.unsent_runs.get(&id)))
+                }),
         );
         unsent
     }
@@ -537,7 +567,7 @@ impl State {
         self.runs_aside
             .iter()
             .position(|flow| flow.command.id == command)
-            .map(|index| self.runs_aside.remove(index).unsent())
+            .map(|index| with_left(self.runs_aside.remove(index).unsent(), saved.as_ref()))
             .or(saved)
     }
 }
@@ -557,6 +587,7 @@ impl Cagents {
                 return Context {
                     label: Some(format!("{} · {}", project.name, worktree.label())),
                     pull_request: worktree.pull_request().map(|pr| pr.number),
+                    repository: Some(project.repository.clone()),
                     project: Some(path),
                 };
             }
@@ -564,6 +595,7 @@ impl Cagents {
                 return Context {
                     label: Some(project.name.clone()),
                     pull_request: None,
+                    repository: Some(project.repository.clone()),
                     project: Some(path),
                 };
             }
@@ -571,6 +603,7 @@ impl Cagents {
         Context {
             label: None,
             pull_request: None,
+            repository: None,
             project: Some(path),
         }
     }
@@ -598,8 +631,8 @@ impl Cagents {
         self.set_command_run_aside();
         let unsent = self.palette.take_unsent_run(command.id);
         let mut flow = Flow::new(command, self.command_context());
-        if let Some(unsent) = unsent {
-            flow.take_up(unsent);
+        if let Some(left) = unsent.and_then(|unsent| flow.take_up(unsent)) {
+            self.palette.unsent_runs.insert(flow.command.id, left);
         }
         // What was typed for it earlier is looked over before it is sent.
         let asking = flow.asks() || flow.typed();
