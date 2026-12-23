@@ -1215,4 +1215,41 @@ mod tests {
         });
         assert_eq!(harness.step_to(1)[0].y, 100.0);
     }
+
+    /// Headers pinned over a list's rows are in the way of the rows, and
+    /// never have to be scrolled to themselves.
+    #[test]
+    fn a_row_comes_out_from_under_its_pinned_header() {
+        use crate::sticky_tree;
+        let mut rows = vec![sticky_tree::Row {
+            depth: 0,
+            directory: true,
+            element: buttons(100, 1).remove(0),
+        }];
+        rows.extend(buttons(0, 20).into_iter().map(|element| sticky_tree::Row {
+            depth: 1,
+            directory: false,
+            element,
+        }));
+        let list = widget::scrollable(widget::column::with_children(vec![
+            space(200.0, 300.0),
+            sticky_tree::rows(rows, 30.0),
+        ]))
+        .height(VIEW);
+        let mut harness = Harness::of(list.into());
+        harness.frame();
+        // The folder is below the view, unpinned: only as far as it takes.
+        assert_eq!(harness.step_to(100)[0].y, 330.0 + 24.0 - VIEW);
+        // Row 9 is at 600..630.
+        assert_eq!(harness.step_to(9)[0].y, 630.0 + 24.0 - VIEW);
+        harness.frame();
+        // Row 5, at 480..510, is under the header or its fade there.
+        assert_eq!(harness.step_to(5)[0].y, 480.0 - 24.0 - 30.0);
+        harness.frame();
+        assert_eq!(
+            harness.step_to(100)[0].y,
+            480.0 - 24.0 - 30.0,
+            "the pinned folder is in view already"
+        );
+    }
 }

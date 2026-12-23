@@ -145,6 +145,10 @@ enum Kind {
 #[derive(Default)]
 struct State {
     header: Option<layout::Node>,
+    /// Where the visible area's top is in a list that isn't scrolled, as it
+    /// last was in an event or a frame. An operation is told only how far the
+    /// list is scrolled.
+    top: Cell<Option<f32>>,
 }
 
 struct StickyTree<'a, Message> {
@@ -198,9 +202,11 @@ fn child_layouts<'a>(
 }
 
 impl<Message> StickyTree<'_, Message> {
-    fn refresh_position(&self, viewport: &Rectangle) {
+    fn refresh_position(&self, tree: &Tree, layout: Layout<'_>, viewport: &Rectangle) {
         if let Kind::Viewport(position) = &self.kind {
             position.0.set(viewport.y);
+            let top = viewport.y - layout.virtual_offset().y;
+            tree.state.downcast_ref::<State>().top.set(Some(top));
         }
     }
 }
@@ -262,9 +268,11 @@ impl<Message> Widget<Message, Theme, Renderer> for StickyTree<'_, Message> {
         operation: &mut dyn Operation,
     ) {
         if let Kind::Viewport(position) = &self.kind {
+            // Before the first frame nothing is scrolled, and nothing pinned.
+            let top = tree.state.downcast_ref::<State>().top.get();
             position
                 .0
-                .set(layout.bounds().y + layout.virtual_offset().y);
+                .set(top.unwrap_or(layout.bounds().y) + layout.virtual_offset().y);
         }
         operation.container(None, layout.bounds());
         operation.traverse(&mut |operation| {
@@ -307,7 +315,7 @@ impl<Message> Widget<Message, Theme, Renderer> for StickyTree<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        self.refresh_position(viewport);
+        self.refresh_position(tree, layout, viewport);
         let group = matches!(self.kind, Kind::Group { .. });
         let header = child_layouts(&self.kind, tree.state.downcast_ref::<State>(), layout)
             .next()
@@ -363,7 +371,7 @@ impl<Message> Widget<Message, Theme, Renderer> for StickyTree<'_, Message> {
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
-        self.refresh_position(viewport);
+        self.refresh_position(tree, layout, viewport);
         let header = child_layouts(&self.kind, tree.state.downcast_ref::<State>(), layout)
             .next()
             .unwrap()
@@ -407,7 +415,7 @@ impl<Message> Widget<Message, Theme, Renderer> for StickyTree<'_, Message> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        self.refresh_position(viewport);
+        self.refresh_position(tree, layout, viewport);
         if matches!(self.kind, Kind::Group { .. }) {
             let mut layouts = child_layouts(&self.kind, tree.state.downcast_ref::<State>(), layout);
             let header = layouts.next().unwrap();
