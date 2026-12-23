@@ -114,6 +114,32 @@ fn a_refused_idle_close_learns_the_generation_that_refused_it() {
     });
 }
 
+/// A window opened on such a chat holds the newer snapshot, and drops what is
+/// announced to it at an older generation.
+#[test]
+fn an_unpublished_snapshot_moves_the_seen_generation_on() {
+    isolated("CAGENTS_RETAINED_SEEN_GENERATION_TEST", || {
+        let mut proof = RemoteActor::fixture().0.proof.clone();
+        let _lease = leased_proof(&mut proof);
+        let proxy = Proxy::start(&proof, |_| {});
+        settled(&proxy);
+        let known = proxy.actor.state().generation;
+        assert_eq!(proxy.actor.seen_generation(), known);
+        let current = {
+            let mut state = proxy.local.0.state.lock().unwrap();
+            state.generation += 1;
+            state.generation
+        };
+        assert_eq!(
+            proxy.actor.snapshot(None).unwrap().generation,
+            current,
+            "the helper answers with what it holds now"
+        );
+        assert_eq!(proxy.actor.state().generation, known);
+        assert_eq!(proxy.actor.seen_generation(), current);
+    });
+}
+
 /// Real helpers have separate processes. These thread-hosted helpers share
 /// a process-wide orphan reaper, so finish every provider before any serve
 /// loop performs its final orphan check.

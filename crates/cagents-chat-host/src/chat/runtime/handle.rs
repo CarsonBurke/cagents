@@ -850,6 +850,15 @@ impl Handle {
             Owner::Remote(remote) => remote.state().generation,
         }
     }
+    /// [`Self::resident_generation`], or that of a newer snapshot already
+    /// handed out. A window drops what is announced at an older generation
+    /// than the snapshot it opened with.
+    pub fn seen_generation(&self) -> u64 {
+        match &self.0 {
+            Owner::Local(_) => self.resident_generation(),
+            Owner::Remote(remote) => remote.seen_generation(),
+        }
+    }
     pub fn try_close_if_idle(&self, generation: u64) -> Result<IdleCloseOutcome, String> {
         match &self.0 {
             Owner::Local(local) => local.try_close_if_idle(generation),

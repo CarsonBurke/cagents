@@ -647,6 +647,9 @@ struct Remote {
     /// Open inline frames for a helper built before their current format.
     frames: std::sync::OnceLock<Arc<crate::agent_execution::mailbox::Recognizer>>,
     receipt_presentation: Mutex<Arc<binary::ReceiptPresentation>>,
+    /// The newest generation a snapshot read from the helper carried, which
+    /// can be ahead of the last published state.
+    presented_generation: std::sync::atomic::AtomicU64,
     desired_observe: AtomicBool,
     notified_prompt_revision: std::sync::atomic::AtomicU64,
     input_sequence: Mutex<u64>,
@@ -1008,6 +1011,7 @@ impl RemoteActor {
             startup: Mutex::new(None),
             reread_at: Mutex::new(None),
             receipt_presentation: Mutex::default(),
+            presented_generation: Default::default(),
         }))
     }
     /// Complete the actual proxy's pending envelope without any external
@@ -1937,6 +1941,7 @@ impl RemoteActor {
             startup: Mutex::new(startup),
             reread_at: Mutex::new(None),
             receipt_presentation: Mutex::default(),
+            presented_generation: Default::default(),
         }));
         let watch = remote.watch()?;
         let wake = remote.0.wake.clone();
