@@ -307,6 +307,9 @@ once. If the daemon ended just as it asked, or the chat's history doesn't show
 whether someone went on with it, the line says to look at its last messages,
 and the chat waits for you to start it. It also waits for you when the usage
 has been back for more than a day, as after a computer was off over a weekend.
+The window lists both above the workspace: **Resume all** starts those whose
+usage came back long ago, together with any an update stopped, while those to
+look at first are only shown to you and started one by one, each in its chat.
 Chats that waited start a few seconds apart, and one that runs out again waits
 for the new reset. After the daemon ended without the computer restarting, a
 chat whose earlier process may still run goes on once you open it.

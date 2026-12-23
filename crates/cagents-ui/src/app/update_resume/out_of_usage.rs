@@ -18,8 +18,8 @@ use crate::{
 pub(super) struct Waits {
     /// Those that rest until the person starts them, in any window.
     resting: Vec<LimitWaitView>,
-    /// Those the person just decided about here, until the daemon answers.
-    asking: Vec<TerminalId>,
+    /// What the person just decided here, until the daemon answers.
+    asking: Vec<(TerminalId, LimitWaitChange)>,
 }
 
 /// What the daemon answered to a press.
@@ -146,7 +146,7 @@ impl Cagents {
         let waits = &self.update_resume.waits;
         waits.resting.iter().filter(move |wait| {
             wait.state == state
-                && !waits.asking.contains(&wait.chat)
+                && !waits.asking.iter().any(|(chat, _)| *chat == wait.chat)
                 && self
                     .session_card(wait.chat)
                     .is_some_and(|(card, _)| self.card_device(card) == DeviceKey::Primary)
@@ -175,7 +175,8 @@ impl Cagents {
         if chats.is_empty() {
             return Task::none();
         }
-        self.update_resume.waits.asking.extend(&chats);
+        let asking = &mut self.update_resume.waits.asking;
+        asking.extend(chats.iter().map(|chat| (*chat, asked)));
         cosmic::task::future(async move {
             let asking = chats.clone();
             let answer = tokio::task::spawn_blocking(move || change(chats, asked))
@@ -199,7 +200,7 @@ impl Cagents {
             waits,
         } = answer;
         let state = &mut self.update_resume.waits;
-        state.asking.retain(|chat| !chats.contains(chat));
+        state.asking.retain(|(chat, _)| !chats.contains(chat));
         match waits {
             Some(waits) => state.all(waits),
             None => state.resting.retain(|wait| {
@@ -223,3 +224,6 @@ impl Cagents {
             .unwrap_or_else(|| "A conversation".to_owned())
     }
 }
+
+#[cfg(test)]
+mod tests;
