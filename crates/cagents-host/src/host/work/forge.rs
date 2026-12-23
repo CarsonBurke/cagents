@@ -244,6 +244,10 @@ pub(super) struct Memory {
     others: BTreeMap<String, OtherLookup>,
     /// Which of those pull requests' checks went unread, and when.
     unread: BTreeMap<u64, Instant>,
+    /// Those GitHub was still working out the merging of when they were last
+    /// read, which the next poll asks about once more. Reading that is what
+    /// sets GitHub to work, usually for seconds.
+    unsettled: BTreeSet<u64>,
     listings: Listings,
     listing: Option<ListingLease>,
 }
@@ -254,6 +258,7 @@ impl Memory {
             repository: None,
             others: BTreeMap::new(),
             unread: BTreeMap::new(),
+            unsettled: BTreeSet::new(),
             listings,
             listing: None,
         }
@@ -277,6 +282,7 @@ impl Memory {
         {
             self.others.clear();
             self.unread.clear();
+            self.unsettled.clear();
             self.listing = None;
         }
         self.repository = Some((repository, remotes, Instant::now()));
@@ -490,15 +496,11 @@ impl Listing {
         let known = previous
             .pull_requests
             .iter()
-            .filter(|known| known.merges_cleanly().is_some())
             .map(|known| (known.number, known))
             .collect::<BTreeMap<_, _>>();
         for pull_request in &mut self.pull_requests {
-            if merge_unsettled(pull_request)
-                && let Some(known) = known.get(&pull_request.number)
-                && known.head_ref_oid == pull_request.head_ref_oid
-            {
-                pull_request.mergeable.clone_from(&known.mergeable);
+            if let Some(known) = known.get(&pull_request.number) {
+                keep_merge(pull_request, known);
             }
         }
     }
@@ -511,6 +513,18 @@ fn merge_unsettled(pull_request: &PullRequest) -> bool {
             .mergeable
             .as_ref()
             .is_some_and(|mergeable| mergeable.0 == "UNKNOWN")
+}
+
+/// Leaves `found` the answer on merging `held` has for the same commit while
+/// GitHub works it out again.
+fn keep_merge(found: &mut PullRequest, held: &PullRequest) {
+    if merge_unsettled(found)
+        && held.merges_cleanly().is_some()
+        && held.number == found.number
+        && held.head_ref_oid == found.head_ref_oid
+    {
+        found.mergeable.clone_from(&held.mergeable);
+    }
 }
 
 impl Listing {
@@ -737,6 +751,7 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
     memory
         .others
         .retain(|branch, _| checked_out.iter().any(|(_, name, _)| name == branch));
+    let mut unsettled = std::mem::take(&mut memory.unsettled);
     // Branches the listing doesn't cover and no standing lookup answers, a
     // batch of them per poll; the rest wait their turn.
     let mut ask = Vec::new();
@@ -784,6 +799,10 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
             let found = match answer {
                 crate::github::BranchPullRequest::Found(mut found) => {
                     found.summarize();
+                    unsettled.remove(&found.number);
+                    if merge_unsettled(&found) {
+                        memory.unsettled.insert(found.number);
+                    }
                     if let Some((_, _, Some((held, _)))) = memory.others.get(&head.branch) {
                         keep_details(&mut found, held);
                     }
@@ -802,27 +821,36 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
             }
         }
     }
-    list_other_checks(gh, memory, snapshot, cancellation);
+    list_other_checks(gh, memory, snapshot, unsettled, cancellation);
 }
 
 /// Reads each check of someone else's open pull requests, which the board
 /// counts and a branch's answer only sums up: a batch of them per poll, and
 /// one whose checks went unread before, alone, since it may be what fails a
-/// batch. Until read, each shows what its branch's answer said.
+/// batch. Until read, each shows what its branch's answer said. Those an
+/// earlier poll left `unsettled` are read with them, once each.
 fn list_other_checks<E: crate::repository::ProcessExecutor>(
     gh: &GitHubService<E>,
     memory: &mut Memory,
     snapshot: &mut Snapshot,
+    unsettled: BTreeSet<u64>,
     cancellation: &CancellationToken,
 ) {
-    let lacking = snapshot
-        .others
-        .values()
-        .filter(|found| lacks_checks(found))
-        .map(|found| found.number)
-        .collect::<BTreeSet<_>>();
-    memory.unread.retain(|number, _| lacking.contains(number));
-    let first = lacking
+    let numbers = |wanted: &dyn Fn(&PullRequest) -> bool| {
+        snapshot
+            .others
+            .values()
+            .filter(|found| wanted(found))
+            .map(|found| found.number)
+            .collect::<BTreeSet<_>>()
+    };
+    let lacking = numbers(&lacks_checks);
+    let mut unsettled = numbers(&|found| {
+        found.state.0 == "OPEN" && unsettled.contains(&found.number) && !lacks_checks(found)
+    });
+    let due = &lacking | &unsettled;
+    memory.unread.retain(|number, _| due.contains(number));
+    let first = due
         .into_iter()
         .filter(|number| !memory.unread.contains_key(number))
         .take(crate::github::PULL_REQUEST_CHECKS_BATCH)
@@ -848,28 +876,36 @@ fn list_other_checks<E: crate::repository::ProcessExecutor>(
         );
         let read = reading.finish();
         for (number, answer) in numbers.into_iter().zip(answers) {
-            let crate::github::Numbered::PullRequest(full) = answer else {
+            let crate::github::Numbered::PullRequest(mut full) = answer else {
                 memory.unread.insert(number, Instant::now());
                 continue;
             };
             memory.unread.remove(&number);
+            if !unsettled.remove(&number) && merge_unsettled(&full) {
+                memory.unsettled.insert(number);
+            } else {
+                memory.unsettled.remove(&number);
+            }
             for (branch, (_, _, found)) in &mut memory.others {
-                if found
-                    .as_ref()
-                    .is_some_and(|(found, _)| found.number == number)
+                if let Some((held, _)) = found
+                    && held.number == number
                 {
+                    keep_merge(&mut full, held);
                     *found = Some(((*full).clone(), read));
                     snapshot.insert_other(branch, (*full).clone(), read);
                 }
             }
         }
     }
+    // The rest wait their turn, or to be asked about again.
+    memory.unsettled.append(&mut unsettled);
 }
 
 /// Leaves `found`, a branch's answer, what `held` has beyond it until that is
-/// read again: what its description says, and the list of its checks while
-/// they are the same commit's and come to the same. A list that lacks some
-/// could lack the one that failed, which only the summary would then say.
+/// read again: what its description says, whether the same commit merges, and
+/// the list of its checks while they are that commit's and come to the same.
+/// A list that lacks some could lack the one that failed, which only the
+/// summary would then say.
 fn keep_details(found: &mut PullRequest, held: &PullRequest) {
     if found.number != held.number {
         return;
@@ -877,6 +913,7 @@ fn keep_details(found: &mut PullRequest, held: &PullRequest) {
     if found.summary.is_none() {
         found.summary.clone_from(&held.summary);
     }
+    keep_merge(found, held);
     let summed = found
         .check_summaries()
         .first()
