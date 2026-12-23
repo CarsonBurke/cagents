@@ -480,6 +480,10 @@ impl Cagents {
                     .map(|channel| channel.cards.clone()).unwrap_or_default();
                 self.mark_cards_read(cards)
             }
+            SidebarAction::MarkDone(row) => {
+                self.mark_row_done(row);
+                Task::none()
+            }
             SidebarAction::ScrollProjects(y) => iced::widget::operation::scroll_by(
                 widget::Id::new("sidebar.projects.scroll"),
                 iced::widget::operation::AbsoluteOffset { x: 0.0, y },

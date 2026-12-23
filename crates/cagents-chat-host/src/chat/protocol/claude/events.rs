@@ -296,6 +296,8 @@ impl Claude {
                 command_tasks,
                 subagent_tasks,
                 published_background_tasks,
+                background_commands,
+                published_background_commands,
                 background_agents,
                 waiting_agents,
                 agent_calls,
