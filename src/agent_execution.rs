@@ -1397,7 +1397,7 @@ mod tests {
             "check-expiry · Check expiry alerts"
         );
         let label = agent_label(&"界".repeat(100), Some(&"界".repeat(300)));
-        assert_eq!(label.chars().count(), 60 + 1 + 3 + 80);
+        assert_eq!(label.chars().count(), 60 + 1 + 3 + 36 + 1);
         assert!(!label.chars().any(char::is_control));
     }
 
