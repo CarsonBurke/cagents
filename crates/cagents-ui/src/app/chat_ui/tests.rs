@@ -38898,6 +38898,87 @@ fn a_message_that_arrived_is_recognised_after_reconnecting() {
     }
 }
 
+/// A follow-up sent while its chat is hidden goes without a transcript at
+/// hand. An earlier message that reads the same is not taken for it once the
+/// chat is shown, and it is not saved as sent where the conversation began.
+#[test]
+fn a_message_sent_from_a_hidden_chat_is_not_taken_for_an_earlier_one() {
+    for reconnects in [false, true] {
+        let (mut app, card, target) = live_app_for(Provider::Codex, Some(KNOWN_THREAD));
+        let said = [("u-1", "Continue")];
+        show_said(&mut app, card, &said, |_| {});
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.hold_followup("Continue".into());
+        let held = runtime.followups[0].anchor.clone();
+        assert!(held.is_some());
+        runtime.show(false);
+        runtime.cool();
+        let handle = runtime.handle().unwrap().clone();
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        handle.replace_snapshot_for_test(snapshot);
+        runtime.refresh();
+        assert!(!runtime.transcript_at_hand());
+        assert!(runtime.held_prompt_anchor().is_none());
+        assert_eq!(runtime.update_held_prompts(true)[0].anchor, held);
+
+        drop(app.dispatch_queued(target));
+        assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+        if reconnects {
+            reconnect_after_losing_a_send(&mut app, card, "restarted");
+        } else {
+            settle(
+                &mut app,
+                card,
+                Err(chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()),
+            );
+        }
+        show_said(&mut app, card, &said, |_| {});
+        let [unconfirmed] = chat_runtime(&app, card).commands.unconfirmed() else {
+            panic!("only the earlier message is shown, reconnected: {reconnects}");
+        };
+        assert!(unconfirmed.anchor.is_none());
+    }
+}
+
+/// A provider that ended can't still take a message, and its daemon knows no
+/// more of it, so the saved history is asked even where the daemon still runs.
+#[test]
+fn a_message_lost_with_its_provider_is_settled_by_saved_history() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut app, card) = codex_chat_with_history(home.path(), &[("first", "Start")]);
+    let target = chat_runtime(&app, card).target;
+    let start = history_input("first");
+    let said = [(start.as_str(), "Start")];
+    show_said(&mut app, card, &said, |_| {});
+    send_text(&mut app, card, "Only once");
+    settle(
+        &mut app,
+        card,
+        Err(chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()),
+    );
+    show_said(&mut app, card, &said, |snapshot| snapshot.exited = true);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.commands.unconfirmed().len(), 1);
+    let session = runtime.session.clone();
+    let mut snapshot = (*runtime.snapshot).clone();
+    snapshot.exited = false;
+    drop(app.handle_chat_ui(Action::Reconnect(target)));
+    let attempt = app.chat_ui.attempt(card).unwrap().target;
+    answer_start(
+        &mut app,
+        attempt,
+        Ok(Arc::new(ClientHandle::fixture(session, snapshot))),
+    );
+
+    let runtime = chat_runtime(&app, card);
+    let [unconfirmed] = runtime.commands.unconfirmed() else {
+        panic!("still not confirmed");
+    };
+    assert!(!runtime.can_retry(unconfirmed));
+    assert!(unconfirmed.looked_for, "attaching asks the saved history");
+}
+
 /// Another daemon can't say what became of a message, so it is never sent
 /// again from here. The provider's saved history settles it: gone where the
 /// message is there, back in the composer where it is not, and left as it

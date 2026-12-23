@@ -3168,6 +3168,9 @@ impl Cagents {
         if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
             runtime.commands.forget_draft_position();
         }
+        if runtime.presentation_evicted {
+            runtime.commands.forget_message_place();
+        }
         run_chat_command(target, dispatch, handle)
     }
 }

@@ -305,6 +305,9 @@ pub(super) struct Outgoing {
     /// The newest item of any kind the transcript held then, where its end
     /// was in view.
     newest_item: Option<String>,
+    /// Whether it went from a chat whose transcript was not at hand, as a
+    /// hidden one's is not: what it shows later may all have been there.
+    blind: bool,
     /// The messages the provider held for later when this went. A new one
     /// is this one arriving there.
     held: Vec<String>,
@@ -371,6 +374,7 @@ impl Outgoing {
             newest_user: None,
             placed: false,
             newest_item: None,
+            blind: false,
             held: Vec::new(),
             turns: 0,
             error: None,
@@ -398,6 +402,7 @@ impl Outgoing {
             .last()
             .filter(|_| at_end)
             .map(|item| item.id.as_str().to_owned());
+        self.blind = false;
         self.held = held_messages(snapshot).map(str::to_owned).collect();
         self.turns = snapshot.turn_generation;
         self.error = snapshot.error.clone();
@@ -490,7 +495,7 @@ impl Outgoing {
             Some(index + 1)
         };
         let user = after(&self.newest_user);
-        let since = if !self.reattached {
+        let since = if !self.reattached && !self.blind {
             user.unwrap_or(0)
         } else if self.placed && self.newest_user.is_none() {
             // The reader had written nothing before it.
@@ -518,6 +523,7 @@ impl Outgoing {
         }
         if self.in_transcript() {
             items
+                && !self.blind
                 && newest_user_message(snapshot).is_some_and(|(id, shown)| {
                     Some(id) != self.newest_user.as_deref() && shown.trim() == text
                 })
@@ -758,6 +764,30 @@ impl Commands {
     pub(super) fn forget_draft_position(&mut self) {
         if let Some(pending) = &mut self.in_flight {
             pending.sent_after = SentAfter::Unseen;
+        }
+    }
+
+    /// The message in flight went without the transcript at hand, so nothing
+    /// says where in it the message belongs.
+    pub(super) fn forget_message_place(&mut self) {
+        if let Some(outgoing) = self
+            .in_flight
+            .as_mut()
+            .and_then(|pending| pending.outgoing.as_mut())
+        {
+            outgoing.newest_user = None;
+            outgoing.placed = false;
+            outgoing.newest_item = None;
+            outgoing.blind = true;
+        }
+    }
+
+    /// The provider given the messages not confirmed has ended. Its daemon
+    /// can say nothing more of them, and none can still arrive, so the saved
+    /// history settles them.
+    pub(super) fn provider_ended(&mut self) {
+        for unconfirmed in &mut self.unconfirmed {
+            unconfirmed.asked = Asked::default();
         }
     }
 

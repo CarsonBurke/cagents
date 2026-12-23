@@ -410,6 +410,9 @@ impl Cagents {
                     // conversation shows it did.
                     let after = runtime.commands.reconnecting_draft_position();
                     let unsent = runtime.commands.abandon();
+                    if previous.exited {
+                        runtime.commands.provider_ended();
+                    }
                     if !unsent.is_empty() {
                         runtime.restore_outgoing(unsent);
                         if let Some(after) = after {

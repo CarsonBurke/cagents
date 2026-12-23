@@ -77,14 +77,17 @@ pub(super) enum Settled {
 
 impl Runtime {
     /// Where the conversation stands for a prompt held now, or none where
-    /// nothing in view can show later whether it arrived: the conversation's
-    /// latest messages are out of view, or something of the reader's that
+    /// nothing in view can show later whether it arrived: the conversation is
+    /// hidden or its latest messages are out of view, or something of the reader's that
     /// may still arrive, which could read the same, is on its way.
     pub(super) fn held_prompt_anchor(&self) -> Option<HeldPromptAnchor> {
         if !self.commands.is_idle()
             || self.commands.outgoing().next().is_some()
             || !self.commands.unconfirmed().is_empty()
         {
+            return None;
+        }
+        if !self.transcript_at_hand() {
             return None;
         }
         let snapshot = self.latest_snapshot();
@@ -457,7 +460,7 @@ impl Runtime {
         if evidence.delivery(anchored) == Delivery::Sent {
             return InView::Shows(Delivery::Sent);
         }
-        if snapshot.history_loading || snapshot.has_later {
+        if snapshot.history_loading || snapshot.has_later || !self.transcript_at_hand() {
             return InView::NotYet;
         }
         let items = &snapshot.items;

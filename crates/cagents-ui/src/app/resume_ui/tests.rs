@@ -3833,13 +3833,13 @@ fn a_queued_draft_keeps_its_name_once_its_agent_lists_the_conversation() {
                 "held".into(),
                 "Unsent text".into(),
             )],
-            confirmed_waiting: Some(crate::model::ConfirmedQueueSource {
+            confirmed_waiting: Some(Box::new(crate::model::ConfirmedQueueSource {
                 source: session,
                 account_scope: None,
                 confirmed_session: Some(OUTSIDE.into()),
                 fingerprint: None,
                 direct_queue_ids: None,
-            }),
+            })),
             ..Default::default()
         },
     );
