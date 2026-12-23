@@ -1920,6 +1920,24 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
     } else {
         said
     };
+    // So is one of quotes alone.
+    let (quotes, words) = quotes::parts(full);
+    let quotes = if words.trim().is_empty() {
+        Vec::new()
+    } else {
+        quotes
+    };
+    let quoted = quotes
+        .iter()
+        .map(quotes::Quote::name)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let said = if quotes.is_empty() {
+        said
+    } else {
+        let said = said.trim_end_matches('.');
+        format!("{said}. Quotes {quoted}").into()
+    };
     let glyph: Element<'_, Message> = match (ends.place, glyph) {
         (Some(place), Some(_)) => design::caption(place.to_string()).into(),
         (_, Some(glyph)) => crate::ui_controls::passive_icon(glyph, design::LEADING_ICON_SIZE),
@@ -1931,16 +1949,22 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
     let lead = crate::interaction::tooltip(crate::ui_controls::labelled(glyph, said), detail);
     debug_assert!(text.len() <= QUEUE_PREVIEW_BYTES);
     let mut marks: Vec<Element<'_, Message>> = Vec::new();
-    if marks_files {
-        marks.push(crate::interaction::tooltip(
+    let counted = |icon, count: usize, names| {
+        crate::interaction::tooltip(
             widget::row::with_children(vec![
-                crate::ui_controls::passive_icon(Icon::Attachment, design::COMPACT_ICON_SIZE),
-                design::caption(attachments.len().to_string()).into(),
+                crate::ui_controls::passive_icon(icon, design::COMPACT_ICON_SIZE),
+                design::caption(count.to_string()).into(),
             ])
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center),
-            files,
-        ));
+            names,
+        )
+    };
+    if !quotes.is_empty() {
+        marks.push(counted(Icon::Diff, quotes.len(), quoted));
+    }
+    if marks_files {
+        marks.push(counted(Icon::Attachment, attachments.len(), files));
     }
     let unconfirmed = matches!(
         timing,

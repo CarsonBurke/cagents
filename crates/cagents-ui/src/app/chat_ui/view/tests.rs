@@ -15955,6 +15955,30 @@ fn a_single_queued_message_is_one_line() {
     );
 }
 
+/// A waiting message shows its own words, with a mark for the lines it
+/// quotes. One of quotes alone has them for its title.
+#[test]
+fn a_queued_message_marks_the_lines_it_quotes() {
+    const QUOTE: &str = "About src/a.rs:3, in the staged changes:\n\n```rs\nlet a = 1;\n```\n\n";
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    let mut message = chat::QueuedMessage::new("a".into(), format!("{QUOTE}Why one?"));
+    message.delivery = chat::QueueDelivery::NextTurn;
+    snapshot.queued_messages = vec![message];
+    let quoted = "Next turn. Sent when this turn ends. Quotes src/a.rs, line 3, staged";
+    let (_, names) = queue_shown(&runtime, 900.0);
+    assert!(names.iter().any(|name| name == quoted), "{names:?}");
+
+    Arc::make_mut(&mut runtime.snapshot).queued_messages[0].text = QUOTE.into();
+    let (_, names) = queue_shown(&runtime, 900.0);
+    assert!(
+        !names.iter().any(|name| name.contains("Quotes")),
+        "{names:?}"
+    );
+}
+
 /// The mark for a message's files gives way to the row's controls, so what
 /// the row says first names them. A message of files alone has them for its
 /// title.
