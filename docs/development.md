@@ -2630,10 +2630,13 @@ runs, so it also fails on a warning from the workspace's crates. It runs four of
 the lane's test programs at once, though, each in a systemd scope of its own, so
 two programs' tests must not share a port, a fixed path or other machine state.
 A test that fails runs once more when nothing else does. The lane fails either
-way, but the log, the job's summary and `repeats` in `verdict.json` say `failed
-both times`, or `failed beside others, passed alone` when only its timing, or
-something it shares, is wrong. Fix that one too: make it wait for what it needs
-rather than for a time, or give it its own copy of what it shares.
+way, but the end of the job's log, its summary and `repeats` in `verdict.json`
+say `failed both times`, or `failed beside others, passed alone` when only its
+timing, or something it shares, is wrong. Fix that one too: make it wait for what
+it needs rather than for a time, or give it its own copy of what it shares. A
+test that takes over two minutes this time `did not end alone`. When more than 20
+tests of one program fail, or all this takes over ten minutes, the rest say `was
+not run alone`.
 
 A pull request runs `cli` and `editor`, each when its merge result changes
 something in that lane by the rule `scripts/land-pr` uses, and both when it
