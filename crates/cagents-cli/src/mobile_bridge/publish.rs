@@ -9,7 +9,10 @@
 //!
 //! Nothing here forces, resets, merges or pushes to the branch work lands on.
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use cagents_mobile_api as api;
 use serde::Serialize;
@@ -267,6 +270,15 @@ struct Destination {
     address: Option<String>,
     /// The submodules the push would be refused for.
     unpushed_submodules: Vec<String>,
+}
+
+/// What [`Steps::stage`] put in the index.
+enum Staged {
+    Nothing,
+    /// These paths, each as the object it was right after; `None` is a
+    /// deletion.
+    These(BTreeMap<RepoPath, Option<String>>),
+    Unknown,
 }
 
 struct Steps<'a, R> {
@@ -712,12 +724,13 @@ impl<R: Repository + Change> Steps<'_, R> {
             let shown: Vec<_> = status.area(ChangeArea::Staged).cloned().collect();
             return self.commit_staged(&standing, message, &shown);
         }
-        self.stage(&standing, &status.entries)
+        let mut staged = Staged::Nothing;
+        self.stage(&standing, &status.entries, &mut staged)
             .and_then(|()| self.commit_staged(&standing, message, &status.entries))
             .map_err(|error| match error.code {
                 // It may be under way still, with what is staged.
                 api::ErrorCode::OutcomeUnknown => error,
-                _ => self.put_back(&standing, error),
+                _ => self.put_back(&standing, staged, error),
             })
     }
 
@@ -763,30 +776,41 @@ impl<R: Repository + Change> Steps<'_, R> {
 
     /// Takes back out of the index what [`Self::stage`] put there for a
     /// commit that wasn't made, for the reason `error` gives, which also says
-    /// what is staged otherwise than before. The files themselves stay as
-    /// they are.
-    fn put_back(&mut self, standing: &Standing, mut error: api::Error) -> api::Error {
-        let before = &standing.snapshot.status;
-        let had: Vec<_> = before.area(ChangeArea::Staged).cloned().collect();
-        let (had, shown) = (paths(&had), paths(&before.entries));
+    /// what is staged otherwise than before. What an agent staged since stays,
+    /// and so do the files themselves.
+    fn put_back(
+        &mut self,
+        standing: &Standing,
+        staged: Staged,
+        mut error: api::Error,
+    ) -> api::Error {
+        let ours = match staged {
+            Staged::Nothing => return error,
+            Staged::These(ours) => ours,
+            Staged::Unknown => {
+                error.message.push_str(STILL_STAGED);
+                return error;
+            }
+        };
         let Ok(now) = self.reader.snapshot().map(|snapshot| snapshot.status) else {
             error.message.push_str(STILL_STAGED);
             return error;
         };
-        let (staged, rest): (Vec<_>, Vec<_>) = now
-            .entries
-            .into_iter()
-            .partition(|entry| entry.area == ChangeArea::Staged);
-        let staged = paths(&staged);
-        let selection: Vec<_> = staged
+        let before = &standing.snapshot.status.entries;
+        let had = staged_objects(before);
+        let has = staged_objects(&now.entries);
+        let (same, anew): (Vec<_>, Vec<_>) = ours
             .iter()
-            .filter(|path| shown.contains(*path) && !had.contains(*path))
-            .map(|path| PathSelection::new((*path).clone()))
-            .collect();
-        if !selection.is_empty() {
+            .filter(|(path, _)| !had.contains_key(path))
+            .filter_map(|(path, object)| Some((path, *has.get(path)? == object.as_deref())))
+            .partition(|(_, same)| *same);
+        if !same.is_empty() {
             let unstage = RepositoryRequest::Unstage(UnstageRequest {
                 worktree: standing.worktree.clone(),
-                selection,
+                selection: same
+                    .into_iter()
+                    .map(|(path, _)| PathSelection::new(path.clone()))
+                    .collect(),
             });
             let unstaged = self
                 .reader
@@ -797,26 +821,46 @@ impl<R: Repository + Change> Steps<'_, R> {
                 });
             if !unstaged {
                 error.message.push_str(STILL_STAGED);
-                return error;
             }
         }
+        let mut say = |n: usize, one: &str, more: &str| {
+            if n > 0 {
+                let files = count(n, "file");
+                let rest = if n == 1 { one } else { more };
+                error.message.push_str(&format!("\n{files} {rest}"));
+            }
+        };
+        say(
+            anew.len(),
+            "was staged again meanwhile and stays staged.",
+            "were staged again meanwhile and stay staged.",
+        );
         // What was staged of a file that had changed since is gone from the
-        // index, so only the whole of it can stay there.
-        let rest = paths(&rest);
-        let whole = before
+        // index: the whole of it is there instead, or nothing where it is
+        // as in the last commit.
+        let rest: BTreeSet<_> = now
             .entries
             .iter()
             .filter(|entry| entry.area != ChangeArea::Staged)
             .map(|entry| &entry.path)
-            .filter(|path| had.contains(path) && staged.contains(path) && !rest.contains(path))
+            .collect();
+        let whole = before
+            .iter()
+            .filter(|entry| entry.area != ChangeArea::Staged)
+            .map(|entry| &entry.path)
+            .filter(|path| had.contains_key(path) && has.contains_key(path) && !rest.contains(path))
             .count();
-        if whole > 0 {
-            error.message.push_str(&format!(
-                "\n{} staged in part before {} staged whole now.",
-                count(whole, "file"),
-                if whole == 1 { "is" } else { "are" }
-            ));
-        }
+        say(
+            whole,
+            "staged in part before is staged whole now.",
+            "staged in part before are staged whole now.",
+        );
+        let lost = had.keys().filter(|path| !has.contains_key(*path)).count();
+        say(
+            lost,
+            "that was staged before isn't any more.",
+            "that were staged before aren't any more.",
+        );
         error
     }
 
@@ -853,8 +897,14 @@ impl<R: Repository + Change> Steps<'_, R> {
     }
 
     /// Stages every change of `entries`, and makes sure nothing else is
-    /// staged besides: an agent may be at work in the checkout.
-    fn stage(&mut self, standing: &Standing, entries: &[ChangedPath]) -> Result<(), api::Error> {
+    /// staged besides: an agent may be at work in the checkout. `ours` is told
+    /// what that put in the index, whether or not this succeeds.
+    fn stage(
+        &mut self,
+        standing: &Standing,
+        entries: &[ChangedPath],
+        ours: &mut Staged,
+    ) -> Result<(), api::Error> {
         let selection: Vec<_> = entries
             .iter()
             .filter(|entry| entry.area != ChangeArea::Staged)
@@ -873,11 +923,36 @@ impl<R: Repository + Change> Steps<'_, R> {
             .change(stage, "staged the files")?
             .into_mutation()
             .map_err(|error| unsure("staged the files", &error))?;
-        let failure = match outcome {
-            MutationOutcome::Applied { .. } => None,
-            MutationOutcome::PartiallyApplied { failures, .. } => failures.into_iter().next(),
-            MutationOutcome::NotApplied { failure }
-            | MutationOutcome::OutcomeUnknown { failure } => Some(failure),
+        let (applied, failure) = match outcome {
+            MutationOutcome::Applied { paths } => (paths, None),
+            MutationOutcome::PartiallyApplied { paths, failures } => {
+                (paths, failures.into_iter().next())
+            }
+            MutationOutcome::NotApplied { failure } => (Vec::new(), Some(failure)),
+            MutationOutcome::OutcomeUnknown { failure } => {
+                *ours = Staged::Unknown;
+                (Vec::new(), Some(failure))
+            }
+        };
+        let now = if applied.is_empty() {
+            None
+        } else {
+            // Until the index is read, what is in it now isn't known.
+            *ours = Staged::Unknown;
+            let now = self.reader.snapshot().map(|snapshot| snapshot.status);
+            if let Ok(now) = &now {
+                let objects = staged_objects(&now.entries);
+                *ours = Staged::These(
+                    applied
+                        .into_iter()
+                        .filter_map(|path| {
+                            let object = objects.get(&path)?.map(str::to_owned);
+                            Some((path, object))
+                        })
+                        .collect(),
+                );
+            }
+            Some(now)
         };
         if let Some(failure) = failure {
             return Err(unavailable(&format!(
@@ -886,7 +961,10 @@ impl<R: Repository + Change> Steps<'_, R> {
             )));
         }
         let shown = paths(entries);
-        let now = self.reader.snapshot()?.status;
+        let now = match now {
+            Some(now) => now?,
+            None => self.reader.snapshot()?.status,
+        };
         let staged: Vec<_> = now.area(ChangeArea::Staged).cloned().collect();
         if now.branch() != Some(standing.branch.as_str()) || !paths(&staged).is_subset(&shown) {
             return Err(changed_since("committed"));
@@ -1121,6 +1199,24 @@ fn paths(entries: &[ChangedPath]) -> BTreeSet<&RepoPath> {
             [Some(&entry.path), from]
         })
         .flatten()
+        .collect()
+}
+
+/// The object each path `entries` have staged is staged as, `None` for one
+/// that is deleted.
+fn staged_objects(entries: &[ChangedPath]) -> BTreeMap<&RepoPath, Option<&str>> {
+    entries
+        .iter()
+        .filter(|entry| entry.area == ChangeArea::Staged)
+        .flat_map(|entry| {
+            let from = entry
+                .old_path
+                .as_ref()
+                .filter(|_| entry.kind == ChangeKind::Renamed)
+                .map(|path| (path, None));
+            from.into_iter()
+                .chain([(&entry.path, entry.index_oid.as_deref())])
+        })
         .collect()
 }
 

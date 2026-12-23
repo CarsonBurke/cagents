@@ -1185,8 +1185,10 @@ Show the person all of an offer before sending its op, with the offer's
 `bad_request`, when it would do other than what was shown, as when an agent
 has changed another file. So a repeated op does nothing twice. Nothing is
 ever forced, and no hook is skipped. `unavailable` means it wasn't done, with
-what Git, a hook or GitHub said; what was staged for a commit a hook refused is
-unstaged again, or the message says what stays staged. `outcome_unknown` means it may have been: read `work.next` again.
+what Git, a hook or GitHub said. What was staged for a commit a hook refused is
+unstaged again, except what an agent staged since; the message says what stays
+staged, and what was staged before and isn't any more. `outcome_unknown` means
+it may have been done: read `work.next` again.
 `done` has a `text` for the person and the `url` of a new pull request. The
 `work` event follows by itself. One step runs at a time on a connection.
 

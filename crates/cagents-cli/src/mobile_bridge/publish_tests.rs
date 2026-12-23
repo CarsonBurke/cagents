@@ -194,8 +194,14 @@ impl Change for Desk {
                         .into_iter()
                         .chain(paths.iter().map(|path| path.as_path().into())),
                 );
-                assert!(service.run(&stage, &never).unwrap().success);
-                RepositoryReply::Mutation(MutationOutcome::Applied { paths })
+                let output = service.run(&stage, &never).unwrap();
+                RepositoryReply::Mutation(if output.success {
+                    MutationOutcome::Applied { paths }
+                } else {
+                    MutationOutcome::NotApplied {
+                        failure: git_failure(&stage, output).into(),
+                    }
+                })
             }
             RepositoryRequest::Unstage(request) => {
                 let paths: Vec<_> = request
@@ -469,6 +475,78 @@ fn files_that_stay_staged_after_a_refused_commit_are_said_to() {
         refused.message,
         "Nothing was committed: Unsorted\nIts files may still be staged."
     );
+}
+
+#[test]
+fn what_an_agent_staged_stays_so_when_the_phones_files_could_not_be() {
+    let mut desk = Desk::new();
+    desk.computer.write("count", "3\n2\n1\n");
+    let offer = desk.next().commit.unwrap();
+    desk.first = Some(|root| {
+        git(root, &["add", "count"]);
+        std::fs::write(root.join(".git/index.lock"), "").unwrap();
+    });
+    desk.meanwhile = Some(|root| std::fs::remove_file(root.join(".git/index.lock")).unwrap());
+
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+
+    assert!(
+        refused.message.contains("index.lock"),
+        "{}",
+        refused.message
+    );
+    let staged = git(desk.root(), &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, "count");
+}
+
+#[cfg(unix)]
+#[test]
+fn what_an_agent_stages_while_a_hook_runs_stays_staged() {
+    let mut desk = Desk::new();
+    before_commits(
+        desk.root(),
+        "echo Newer > count; git add count; echo Unsorted >&2; exit 1",
+    );
+    desk.computer.write("count", "3\n2\n1\n");
+    desk.computer.write("notes.md", "Digits\n");
+    let offer = desk.next().commit.unwrap();
+
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+
+    assert_eq!(
+        refused.message,
+        "Nothing was committed: Unsorted\n1 file was staged again meanwhile and stays staged."
+    );
+    let root = desk.root();
+    let staged = git(root, &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, "count", "notes.md is unstaged again");
+    assert_eq!(git(root, &["show", ":count"]), "Newer");
+}
+
+/// The index had what neither the checkout nor the last commit does.
+#[cfg(unix)]
+#[test]
+fn what_a_refused_commit_lost_from_the_index_is_said() {
+    let mut desk = Desk::new();
+    before_commits(desk.root(), "echo Unsorted >&2; exit 1");
+    let root = desk.root().to_owned();
+    desk.computer.write("count", "3\n2\n1\n");
+    git(&root, &["add", "count"]);
+    git(
+        &root,
+        &["restore", "--source=HEAD", "--worktree", "--", "count"],
+    );
+    git(&root, &["rm", "--quiet", "--cached", "new name"]);
+    desk.computer.write("notes.md", "Digits\n");
+    let offer = desk.next().commit.unwrap();
+
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+
+    assert_eq!(
+        refused.message,
+        "Nothing was committed: Unsorted\n2 files that were staged before aren't any more."
+    );
+    assert_eq!(git(&root, &["status", "--porcelain"]), "?? notes.md");
 }
 
 #[test]
