@@ -379,6 +379,14 @@ impl State {
         ))
     }
 
+    /// As if the check that waits for account `id` had been made.
+    #[cfg(test)]
+    pub(in crate::app) fn check_made_for_test(&mut self, id: &AccountId) {
+        let state = self.account_mut(id).expect("fixture account");
+        state.queued = None;
+        state.limit_refresh_identity = None;
+    }
+
     /// Whether a reading of account `id` is under way.
     #[cfg(test)]
     pub(in crate::app) fn is_reading_for_test(&self, id: &AccountId) -> bool {
