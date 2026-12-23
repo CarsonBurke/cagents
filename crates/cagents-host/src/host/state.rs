@@ -2963,6 +2963,7 @@ impl HostState {
         let mut resident: BTreeSet<TerminalId> = self.terminals.keys().copied().collect();
         resident.extend(self.spawning.iter().copied());
         resident.extend(self.startup_custody.iter().copied());
+        resident.extend(self.held_agents().map(|(id, _)| id));
         resident.extend(self.terminal_retirements.keys().copied());
         resident.extend(self.publication_pending.keys().copied());
         resident.extend(self.chats.keys().copied());
@@ -4338,6 +4339,8 @@ impl HostState {
     /// its provider and accepted work stay owned by its helper.
     pub(super) fn hold_agent(&mut self, id: TerminalId, held: HeldAgent) {
         self.startup_custody.hold_agent(id, held);
+        // Its console leaves the list until it reconnects.
+        self.inventory_changed();
         self.held_by_itself();
     }
 
@@ -4346,6 +4349,7 @@ impl HostState {
     pub(super) fn settle_native_adoption(&mut self, id: TerminalId) {
         self.native_adoption_failures.clear(id);
         if self.startup_custody.release_agent(id) {
+            self.inventory_changed();
             crate::daemon::wake();
             // One closed without being adopted again never joins `chats`, whose
             // removal would forget what it was doing.

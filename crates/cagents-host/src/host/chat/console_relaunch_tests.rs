@@ -361,6 +361,19 @@ fn assert_only_the_agent_is_held(
     )
     .unwrap();
 
+    // A window takes a listed terminal for its pane's, and would save the pane
+    // as one that ended under this daemon.
+    {
+        use super::super::state::inventory;
+        assert!(
+            inventory::list(host, 7)
+                .iter()
+                .all(|row| row.session.id != id)
+        );
+        let (page, _) = inventory::next_page(host, 7, None, usize::MAX).unwrap();
+        assert!(page.iter().all(|row| row.session.id != id));
+    }
+
     // A window that reconnects resumes its panes by itself. It must not take
     // what is left of the console for one that merely exited.
     let (resumed, _) = super::super::client::prepare_resume(
