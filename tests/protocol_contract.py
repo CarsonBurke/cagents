@@ -276,6 +276,23 @@ class LedgerContractTests(unittest.TestCase):
         (self.root / path).unlink()
         self.refuses("--base-ref", base, contains=path)
 
+    def test_a_capability_may_record_each_kind_of_frame(self):
+        path = self.capability("example.edit.v1")
+        recorded = json.loads((self.root / path).read_text())
+        frame = recorded["request"]
+        several = {"feature": "example.edit.v1", "requests": [frame, frame], "response": frame}
+        self.write(path, json.dumps(several))
+        self.ok()
+        for changes, complaint in (
+            ({"requests": []}, "Malformed capability fixture"),
+            ({"requests": frame}, "Malformed capability fixture"),
+            ({"request": frame}, "Malformed capability fixture"),
+            ({"requests": [frame, frame[2:]]}, "missing its length or capability marker"),
+        ):
+            with self.subTest(changes=changes):
+                self.write(path, json.dumps({**several, **changes}))
+                self.refuses(contains=complaint)
+
     def test_selected_source_and_snapshot_symlinks_are_refused(self):
         path = self.root / "src/agent.rs"
         path.rename(path.with_suffix(".real"))

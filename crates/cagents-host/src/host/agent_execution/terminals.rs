@@ -81,6 +81,8 @@ pub(in crate::host) enum Guardrail {
     Accounts,
     /// Linking another computer, which gives it authority here.
     DeviceLinks,
+    /// Allowing a phone to act for the person here, and how much.
+    Phones,
     /// Words a conversation would record as the person's own.
     Voice,
     /// Input to a terminal the agent doesn't control, which could answer
@@ -121,6 +123,10 @@ impl Guardrail {
             Self::DeviceLinks => (
                 "Only the person links other computers to this one",
                 "Ask the person to link it in cagents.",
+            ),
+            Self::Phones => (
+                "Only the person says which phones may act for them on this computer, and how much",
+                "Ask the person to do it from the phone menu in cagents.",
             ),
             Self::Voice => (
                 "Only the person speaks in their own name in a conversation: it would record this as theirs",
