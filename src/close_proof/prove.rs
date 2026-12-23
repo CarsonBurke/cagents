@@ -35,10 +35,11 @@ pub fn registered_holder(terminal: crate::model::TerminalId) -> Result<Option<i3
     Ok(None)
 }
 
-/// Retry refuses too, so it isn't a way out of this one.
+/// Retry reconnects the console of an agent the daemon holds, and refuses for
+/// any other such process, which a reader can't tell apart from here.
 pub fn unadopted_refusal(pid: i32) -> String {
     format!(
-        "This terminal may still be running in process {pid}, which the daemon isn't showing, so the pane was kept. Retry can't reach that process. If you no longer need what it was running, stop it, then close the pane again. Otherwise leave the pane in place."
+        "This terminal may still be running in process {pid}, which the daemon isn't showing, so the pane was kept. Try Retry on the pane. If that can't reconnect it and you no longer need what it was running, stop that process, then close the pane again. Otherwise leave the pane in place."
     )
 }
 

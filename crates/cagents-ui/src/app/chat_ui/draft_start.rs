@@ -619,6 +619,10 @@ impl Cagents {
         candidate.id = id;
         let provider = candidate.launch.provider;
         let recipe = &mut candidate.launch.recipe;
+        // A draft with this isn't sent; no launch has it either way.
+        recipe
+            .environment
+            .remove(super::new_chat_scope::PROJECT_UNCHOSEN);
         let mut verify_route = None;
         let mut verify_local = None;
         let mut expected_permission = None;
@@ -3440,8 +3444,13 @@ impl Cagents {
         {
             return open;
         }
+        let changed = action.mutation_target();
         let task = self.apply_chat_ui_action(action);
         self.unfold_emptied_queues();
+        // Its account may be pinned now, or what it says keep it there.
+        if let Some(target) = changed {
+            self.note_unlisted_models(Some(target.card));
+        }
         task
     }
 

@@ -80,6 +80,7 @@ impl Cagents {
                 ) => return ControlFlow::Break(Task::none()),
                 Message::ProjectUi(action) if project_ui::runs_in_device_window(action) => {}
                 Message::OpenRepository => {
+                    self.chat_ui.awaiting_folder = None;
                     return ControlFlow::Break(
                         self.update_device(device_ui::Action::ChooseProject),
                     );
@@ -572,7 +573,9 @@ impl Cagents {
                 });
                 Task::none()
             }
-            Message::OpenRepository => cosmic::task::future(async {
+            Message::OpenRepository => {
+                self.chat_ui.awaiting_folder = None;
+                cosmic::task::future(async {
                 let dialog = file_chooser::open::Dialog::new().title("Open project folder");
                 let result = match dialog.open_folder().await {
                     Ok(response) => response
@@ -584,11 +587,16 @@ impl Cagents {
                     Err(error) => Err(error.to_string()),
                 };
                 Message::RepositorySelected(result)
-            }),
+            })
+            }
             Message::RepositorySelected(result) => match result {
                 Ok(Some(path)) => self.repository_load_task(path, None, true),
-                Ok(None) => Task::none(),
+                Ok(None) => {
+                    self.chat_ui.awaiting_folder = None;
+                    Task::none()
+                }
                 Err(error) => {
+                    self.chat_ui.awaiting_folder = None;
                     self.status = Some(TransientNotice::error(error));
                     Task::none()
                 }
@@ -2039,7 +2047,11 @@ impl Cagents {
                 ]);
                 filled
             }
-            Message::ActivateUi { token } => self.activate_main_window(token),
+            Message::ActivateUi { token } => Task::batch([
+                self.activate_main_window(token),
+                // The window that activated this one may have left it a chat.
+                self.receive_new_chat(),
+            ]),
             Message::ActivateSession { session, token } => {
                 let activation = match token {
                     Some(token) => self.activate_main_window(Some(token)),
@@ -2807,7 +2819,11 @@ impl Cagents {
             Message::SidebarSelection(action) => self.update_sidebar_selection(action),
             Message::CandidatesSelection(action) => self.update_candidates_selection(action),
             Message::BranchUi(action) => self.update_branch_ui(action),
-            Message::AccountUi(action) => self.update_account_ui(action),
+            Message::AccountUi(action) => {
+                let task = self.update_account_ui(action);
+                self.note_unlisted_models(None);
+                task
+            }
             Message::ResumeConversation(action) => {
                 // The picker's search, its scope, the row under the pointer
                 // and how far its list is scrolled are its own: the pointer
@@ -3507,7 +3523,8 @@ impl Cagents {
         let signed_in = projection_stage!("chat_sign_ins", self.check_signed_in_chats());
         // After everything above that may open, end or close a terminal or
         // change the accounts, so the frame looks the sign-ins up.
-        projection_stage!("sign_ins", self.sync_sign_ins());
+        let sign_ins = projection_stage!("sign_ins", self.sync_sign_ins());
+        let sign_in_return = self.settle_sign_in_return();
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
         projection_stage!(
@@ -3524,6 +3541,8 @@ impl Cagents {
             preview,
             limit_usage,
             signed_in,
+            sign_ins,
+            sign_in_return,
         ])
     }
 }
