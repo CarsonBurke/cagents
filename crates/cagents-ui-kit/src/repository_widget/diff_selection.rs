@@ -489,6 +489,10 @@ fn refused_entry(
 ) -> widget::menu::Tree<RepositoryAction> {
     widget::menu::Tree::from(Element::from(
         widget::menu::menu_button(vec![
+            // The room the menu's own entries leave for an icon.
+            widget::space::horizontal()
+                .width(14.0 + f32::from(cosmic::theme::spacing().space_xxs))
+                .into(),
             widget::column::with_children([
                 widget::text(label).into(),
                 crate::design::caption(refusal).into(),
