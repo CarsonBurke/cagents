@@ -480,10 +480,7 @@ impl Handle {
             .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
         client::ensure_control_open(host)?;
         let actor = actor(host, &authority)?;
-        let closing = matches!(
-            request,
-            Request::Discard { .. } | Request::Promote { .. }
-        );
+        let closing = matches!(request, Request::Discard { .. } | Request::Promote { .. });
         let candidate = match request {
             Request::Update {
                 id,
@@ -1383,10 +1380,7 @@ fn transition(
     Ok(events)
 }
 
-fn promote(
-    candidate: &mut Candidate,
-    pull_request: String,
-) -> Result<Vec<EventKind>, String> {
+fn promote(candidate: &mut Candidate, pull_request: String) -> Result<Vec<EventKind>, String> {
     let opened = EventKind::PullRequestOpened {
         url: pull_request.clone(),
     };

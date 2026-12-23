@@ -2894,7 +2894,6 @@ fn slot_wait_diagnostic(refusal: &crate::agent_execution::concurrency::LimitReac
     )
 }
 
-
 fn accept_firing(
     tx: &Transaction<'_>,
     automation: &mut Automation,

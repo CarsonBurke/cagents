@@ -58,8 +58,13 @@ pub enum State {
     Open,
     /// Queued for an agent to steward, which nothing does any more. A store
     /// opens such a candidate again, so only an older daemon still says this.
-    Queued { mode: StewardMode, attempt: Uuid },
-    Promoted { pull_request: String },
+    Queued {
+        mode: StewardMode,
+        attempt: Uuid,
+    },
+    Promoted {
+        pull_request: String,
+    },
     Discarded,
 }
 

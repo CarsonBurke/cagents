@@ -482,16 +482,14 @@ impl When {
     pub fn schedule(&self) -> Option<&Schedule> {
         match self {
             Self::Schedule(schedule) => Some(schedule),
-            Self::PermissionPrompt { .. }
-            | Self::PullRequestMerged { .. } => None,
+            Self::PermissionPrompt { .. } | Self::PullRequestMerged { .. } => None,
         }
     }
 
     pub fn schedule_mut(&mut self) -> Option<&mut Schedule> {
         match self {
             Self::Schedule(schedule) => Some(schedule),
-            Self::PermissionPrompt { .. }
-            | Self::PullRequestMerged { .. } => None,
+            Self::PermissionPrompt { .. } | Self::PullRequestMerged { .. } => None,
         }
     }
 
@@ -499,8 +497,7 @@ impl When {
     pub fn scope(&self) -> Option<PromptScope> {
         match self {
             Self::Schedule(_) => None,
-            Self::PermissionPrompt { scope }
-            | Self::PullRequestMerged { scope } => Some(*scope),
+            Self::PermissionPrompt { scope } | Self::PullRequestMerged { scope } => Some(*scope),
         }
     }
 

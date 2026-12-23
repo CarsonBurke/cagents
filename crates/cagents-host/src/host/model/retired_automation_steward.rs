@@ -209,7 +209,7 @@ mod tests {
         assert!(registry.automation(steward.id).is_err());
         assert!(
             registry
-                .automations()
+                .automations(None, 10)
                 .unwrap()
                 .iter()
                 .all(|automation| automation.id == kept.id)
