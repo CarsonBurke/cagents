@@ -492,7 +492,7 @@ impl Cagents {
         })
     }
 
-    fn modal_focus_target(&self, layer: ModalLayer) -> Option<widget::Id> {
+    pub(super) fn modal_focus_target(&self, layer: ModalLayer) -> Option<widget::Id> {
         match layer {
             // The restart question moves its own focus: see
             // `focus_daemon_health_after_cover`.

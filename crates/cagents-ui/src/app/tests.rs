@@ -14115,6 +14115,205 @@ pub(super) fn focused_element(
     found.lock().expect("the probe survived").clone()
 }
 
+/// The window of `app` from one frame to the next, menus and popovers
+/// included, as someone at its keyboard has it: what holds the keyboard keeps
+/// it for as long as it is drawn.
+pub(super) struct Keyboard<'a> {
+    pub(super) app: &'a mut Cagents,
+    cache: cosmic::iced::runtime::user_interface::Cache,
+    renderer: cosmic::Renderer,
+    executor: tokio::runtime::Runtime,
+}
+
+impl<'a> Keyboard<'a> {
+    pub(super) fn new(app: &'a mut Cagents) -> Self {
+        Self {
+            app,
+            cache: Default::default(),
+            renderer: headless_renderer(),
+            executor: current_thread_runtime(),
+        }
+    }
+
+    /// Presses `key` and applies what comes of it in the order the runtime
+    /// does: the messages of the control that took it, and then the key.
+    pub(super) fn press(&mut self, key: keyboard::key::Named) {
+        let (messages, answered) = self.deliver(key);
+        for message in messages {
+            self.update(message);
+        }
+        self.update(answered);
+    }
+
+    /// Presses `key` on what is drawn, and returns the messages of the
+    /// control that took it and the one the window hears of the key by.
+    pub(super) fn deliver(&mut self, key: keyboard::key::Named) -> (Vec<Message>, Message) {
+        let event = KeyPress::named(key).event();
+        let (messages, captured) = self.events(
+            &[iced::Event::Keyboard(event.clone())],
+            iced::mouse::Cursor::Unavailable,
+        );
+        (messages, Message::KeyEvent { event, captured })
+    }
+
+    /// Clicks `control`.
+    pub(super) fn click(&mut self, control: &widget::Id) {
+        use cosmic::iced::mouse;
+        let mut bounds = FocusableBounds(HashMap::new());
+        self.window(|ui, renderer| ui.operate(renderer, &mut bounds));
+        let at = bounds
+            .0
+            .get(&control.to_string())
+            .unwrap_or_else(|| panic!("{control} is in the window"))
+            .center();
+        let (messages, _) = self.events(
+            &[
+                iced::Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(at),
+        );
+        for message in messages {
+            self.update(message);
+        }
+    }
+
+    pub(super) fn update(&mut self, message: Message) {
+        let task = self.app.update(message);
+        self.run(task);
+    }
+
+    /// Puts the keyboard on `control`, as walking to it would.
+    pub(super) fn focus(&mut self, control: &widget::Id) {
+        self.run(iced::widget::operation::focus(control.clone()));
+        assert_eq!(
+            self.focused().as_ref(),
+            Some(control),
+            "it is in the window"
+        );
+    }
+
+    /// Runs what `task` does at once to the window, and applies what it
+    /// answers at once. What it waits for is left out.
+    pub(super) fn run(&mut self, task: Task<Message>) {
+        use cosmic::iced::advanced::widget::operation::Outcome;
+        use cosmic::iced::futures::FutureExt;
+        use cosmic::iced::runtime::Action;
+        let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else {
+            return;
+        };
+        let executor = self.executor.handle().clone();
+        let mut ready = || {
+            let _entered = executor.enter();
+            stream.next().now_or_never().flatten()
+        };
+        while let Some(action) = ready() {
+            match action {
+                Action::Widget(mut operation) => self.window(|ui, renderer| {
+                    loop {
+                        ui.operate(renderer, operation.as_mut());
+                        match operation.finish() {
+                            Outcome::Chain(next) => operation = next,
+                            _ => break,
+                        }
+                    }
+                }),
+                Action::Output(cosmic::Action::App(message)) => self.update(message),
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn focused(&mut self) -> Option<widget::Id> {
+        use cosmic::iced::advanced::widget::{Operation, operation};
+        let found: Arc<std::sync::Mutex<Option<widget::Id>>> = Default::default();
+        let sink = Arc::clone(&found);
+        let mut probe = operation::map(operation::focusable::find_focused(), move |id| {
+            *sink.lock().expect("the probe is not shared across a panic") = Some(id);
+        });
+        self.window(|ui, renderer| ui.operate(renderer, &mut probe));
+        let _ = probe.finish();
+        found.lock().expect("the probe survived").clone()
+    }
+
+    fn events(
+        &mut self,
+        events: &[iced::Event],
+        cursor: iced::mouse::Cursor,
+    ) -> (Vec<Message>, bool) {
+        use cosmic::iced::advanced::clipboard;
+        let mut published = Vec::new();
+        let captured = self.window(|ui, renderer| {
+            let (_, statuses) = ui.update(
+                events,
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut published,
+            );
+            statuses.contains(&iced::event::Status::Captured)
+        });
+        let messages = published
+            .into_iter()
+            .filter_map(|message| match message {
+                cosmic::Action::App(message) => Some(message),
+                _ => None,
+            })
+            .collect();
+        (messages, captured)
+    }
+
+    /// Does `work` in the frame `app` draws now, over what the last one left.
+    fn window<T>(
+        &mut self,
+        work: impl FnOnce(
+            &mut cosmic::iced::runtime::UserInterface<
+                '_,
+                cosmic::Action<Message>,
+                cosmic::Theme,
+                cosmic::Renderer,
+            >,
+            &mut cosmic::Renderer,
+        ) -> T,
+    ) -> T {
+        let mut ui = cosmic::iced::runtime::UserInterface::build(
+            frame(self.app),
+            CLICK_WINDOW,
+            std::mem::take(&mut self.cache),
+            &mut self.renderer,
+        );
+        let answer = work(&mut ui, &mut self.renderer);
+        self.cache = ui.into_cache();
+        answer
+    }
+}
+
+/// An Enter that took away the control it was on, as a dialog's step that
+/// another replaces does, leaves the keyboard in the dialog. One that nothing
+/// took, or that left the keyboard somewhere, moves nothing (#9081).
+#[test]
+fn an_enter_that_loses_the_keyboard_in_a_dialog_returns_it_there() {
+    use keyboard::key::Named;
+    let mut app = context_inspector_test_app(false);
+    drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));
+    drop(app.workspace.resize_viewport(1600.0));
+    drop(app.update(Message::ResetSettings));
+    let mut window = Keyboard::new(&mut app);
+    let layer = window.app.top_modal().expect("the question is open");
+    let first = window.app.modal_focus_target(layer).unwrap();
+    assert_eq!(window.focused(), None);
+    window.update(KeyPress::named(Named::Enter).message(false));
+    assert_eq!(window.focused(), None, "nothing took that key");
+    window.update(KeyPress::named(Named::Enter).message(true));
+    assert_eq!(window.focused().as_ref(), Some(&first));
+    let other = widget::Id::new("dialog.reset-settings.cancel");
+    assert_ne!(other, first);
+    window.focus(&other);
+    window.update(KeyPress::named(Named::Enter).message(true));
+    assert_eq!(window.focused(), Some(other), "what is held stays");
+}
+
 /// A jump that moves the caret must also hand the editor the keyboard.
 ///
 /// An unfocused `text_editor` draws no caret at all, so without this the

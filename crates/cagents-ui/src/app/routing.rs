@@ -13,6 +13,16 @@ pub(super) fn is_escape_press(event: &keyboard::Event) -> bool {
     )
 }
 
+pub(super) fn is_enter_press(event: &keyboard::Event) -> bool {
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            ..
+        }
+    )
+}
+
 pub(super) fn is_save_press(event: &keyboard::Event) -> bool {
     matches!(
         event,

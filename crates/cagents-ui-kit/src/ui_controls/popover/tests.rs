@@ -1100,6 +1100,128 @@ fn only_a_keyboard_dismissal_returns_focus_to_the_opener() {
     assert!(focuses(return_focus::<()>(opener.clone()), &opener));
 }
 
+/// A key that takes away the popover control it was pressed on leaves the
+/// keyboard in the popover while it is open, and otherwise returns it to the
+/// opener, or to the fallback where the opener can't take it. A key pressed
+/// in the window, beside an open popover, is none of the popover's.
+#[test]
+fn a_key_that_takes_its_control_away_keeps_the_keyboard_in_reach() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::advanced::widget::operation::{self, Outcome};
+    use cosmic::iced::futures::{FutureExt, StreamExt};
+    use cosmic::iced::runtime::{Action, UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, keyboard, mouse};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Copy)]
+    struct Shown {
+        opener: bool,
+        /// The control in the open popover.
+        step: Option<&'static str>,
+    }
+    let [opener, pane] = ["opener", "pane"].map(widget::Id::new);
+    let button = |id: widget::Id, enabled: bool| -> Element<'static, ()> {
+        widget::button::custom(design::caption("Action"))
+            .id(id)
+            .on_press_maybe(enabled.then_some(()))
+            .into()
+    };
+    let view = |shown: Shown| -> Element<'static, ()> {
+        crate::interaction::notes_input(widget::row::with_children(vec![
+            button(pane.clone(), true),
+            popover(
+                button(opener.clone(), shown.opener),
+                shown.step.map(|step| button(widget::Id::new(step), true)),
+                widget::popover::Position::Bottom,
+                Close::new((), opener.clone(), |_| ()),
+            ),
+        ]))
+    };
+    let mut renderer = headless_renderer();
+    let mut cache = Cache::new();
+    // Runs `task`, or presses Enter, over `shown`, and returns who holds the
+    // keyboard then.
+    let mut over = |shown: Shown, task: iced::Task<()>, enter: bool| {
+        let mut ui = UserInterface::build(
+            view(shown),
+            Size::new(400.0, 300.0),
+            std::mem::take(&mut cache),
+            &mut renderer,
+        );
+        if let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) {
+            while let Some(Some(action)) = stream.next().now_or_never() {
+                let Action::Widget(mut operation) = action else {
+                    continue;
+                };
+                loop {
+                    ui.operate(&renderer, operation.as_mut());
+                    match operation.finish() {
+                        Outcome::Chain(next) => operation = next,
+                        _ => break,
+                    }
+                }
+            }
+        }
+        if enter {
+            let key = keyboard::Key::Named(keyboard::key::Named::Enter);
+            let mut pressed = Vec::new();
+            let _ = ui.update(
+                &[Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                })],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut pressed,
+            );
+            assert_eq!(pressed, [()], "the control took the key");
+        }
+        let found: Arc<Mutex<Option<widget::Id>>> = Arc::default();
+        let sink = Arc::clone(&found);
+        let mut probe = operation::map(operation::focusable::find_focused(), move |id| {
+            *sink.lock().unwrap() = Some(id);
+        });
+        ui.operate(&renderer, &mut probe);
+        let _ = probe.finish();
+        cache = ui.into_cache();
+        found.lock().unwrap().clone()
+    };
+    let on = |control: &widget::Id| iced::widget::operation::focus(control.clone());
+    let keep = || keep_keyboard(opener.clone(), pane.clone());
+    let shows = |step| Shown { opener: true, step };
+    let [first, second] = ["first", "second"].map(widget::Id::new);
+
+    assert_eq!(over(shows(Some("first")), on(&first), true), Some(first));
+    assert_eq!(crate::interaction::key_popover(), Some(opener.clone()));
+    // The next step takes the first one's place.
+    assert_eq!(over(shows(Some("second")), iced::Task::none(), false), None);
+    assert_eq!(
+        over(shows(Some("second")), keep(), false),
+        Some(second.clone())
+    );
+    // Its answer closes the popover.
+    assert_eq!(over(shows(None), iced::Task::none(), false), None);
+    assert_eq!(over(shows(None), keep(), false), Some(opener.clone()));
+    let off = Shown {
+        opener: false,
+        step: None,
+    };
+    let unheld = || on(&widget::Id::new("nowhere"));
+    assert_eq!(over(off, unheld(), false), None);
+    assert_eq!(over(off, keep(), false), Some(pane.clone()));
+    // Whatever has the keyboard keeps it, and the window's keys are its own.
+    assert_eq!(over(shows(Some("first")), keep(), true), Some(pane));
+    assert_eq!(crate::interaction::key_popover(), None);
+}
+
 /// The messages `events` raise in an open popover holding a Close
 /// control, focused when `focused`, under a pointer over that control.
 fn close_control(events: &[cosmic::iced::Event], focused: bool) -> Vec<Closed> {
@@ -1713,6 +1835,7 @@ fn a_press_the_popovers_pane_never_sees_closes_it() {
                 crate::interaction::composer_popover(
                     anchor(),
                     open.then(|| choice().into()),
+                    widget::Id::new("composer"),
                     Pressed::Closed,
                 )
             }),

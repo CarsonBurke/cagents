@@ -297,6 +297,39 @@ impl Cagents {
         workspace_widget::focus_if_unheld(self.card_keyboard_focus(card)).map(cosmic::Action::App)
     }
 
+    /// Keeps the keyboard in reach once an Enter that a control took has been
+    /// answered, where the answer took the control away: a menu's item, or a
+    /// step of a menu or dialog that another replaces. It goes to the dialog
+    /// open now, or else to the menu the key was pressed in, and once that
+    /// has closed back to where it was opened from. See
+    /// [`crate::ui_controls::keep_keyboard`].
+    ///
+    /// The press reaches the window after its control's own message, so
+    /// whatever that opened or closed is settled by now. A handler that moves
+    /// the keyboard itself, or an answer that comes later, needs to do so
+    /// still.
+    pub(super) fn keep_keyboard(&mut self) -> Task<Message> {
+        if let Some(layer) = self.top_modal() {
+            return self
+                .modal_focus_target(layer)
+                .map_or_else(Task::none, |target| {
+                    workspace_widget::focus_if_unheld(target).map(cosmic::Action::App)
+                });
+        }
+        let Some(opener) = crate::interaction::key_popover() else {
+            return Task::none();
+        };
+        let fallback = match self.workspace.focused() {
+            Some(card) if self.card_holds_keyboard(card) => {
+                self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+                self.card_keyboard_focus(card)
+            }
+            Some(card) => self.card_header_widget_id(card),
+            None => widget::Id::new(TOOLBAR_FOCUS_ID),
+        };
+        crate::ui_controls::keep_keyboard(opener, fallback).map(cosmic::Action::App)
+    }
+
     /// Pays a debt [`Self::focus_pane_keyboard`] recorded once the chat's
     /// input is drawn. The pane's title held the keyboard in its place, so a
     /// control the person chose meanwhile keeps it. A debt for a pane that is

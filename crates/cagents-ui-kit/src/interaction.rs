@@ -1133,6 +1133,8 @@ thread_local! {
     /// The control the next Tab or Shift+Tab continues from while nothing
     /// holds keyboard focus: see [`continue_tab_from`].
     static TAB_START: RefCell<Option<Id>> = const { RefCell::new(None) };
+    /// The popover the last key was pressed in: see [`key_popover`].
+    static KEY_POPOVER: RefCell<Option<Id>> = const { RefCell::new(None) };
 }
 
 /// `content`, noting whether the reader's last press there was a key or the
@@ -1145,7 +1147,24 @@ pub fn notes_input<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::NotesInput,
+        kind: Kind::NotesInput { popover: None },
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// [`notes_input`] for the surface of the popover that `opener` opens, noting
+/// too that a key was pressed in it, for [`key_popover`].
+pub(crate) fn notes_popover_input<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    opener: Id,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::NotesInput {
+            popover: Some(opener),
+        },
         tip: None,
         on_focused_key: None,
     }
@@ -1192,6 +1211,12 @@ pub fn pointer_pressed_last() -> bool {
 /// entering a pane. A modifier pressed alone changes nothing.
 pub fn focus_stepped_last() -> bool {
     FOCUS_STEPPED_LAST.get()
+}
+
+/// The popover the last key was pressed in, by the control it returns the
+/// keyboard to, or `None` for a key the window beneath took.
+pub fn key_popover() -> Option<Id> {
+    KEY_POPOVER.with(|popover| popover.borrow().clone())
 }
 
 /// Lets the next Tab or Shift+Tab that finds nothing focused move on from
@@ -2772,7 +2797,6 @@ impl<Message> Widget<Message, Theme, Renderer> for WheelInput<'_, Message> {
 /// view keeps it this far from an edge that may be fading.
 pub const OVERFLOW_FADE: f32 = 24.0;
 
-#[derive(Clone, Copy)]
 enum Kind {
     A11yTarget,
     KeyboardList(bool),
@@ -2805,7 +2829,10 @@ enum Kind {
         form: bool,
     },
     SpacePresses,
-    NotesInput,
+    NotesInput {
+        /// The popover this is the surface of, by its opener.
+        popover: Option<Id>,
+    },
     WindowInput {
         keyboard_nav: bool,
     },
@@ -2976,7 +3003,7 @@ struct ContextMenuTag;
 struct RevealWidthTag;
 struct NotesInputTag;
 
-fn effect_layout(kind: Kind, layout: Layout<'_>) -> Layout<'_> {
+fn effect_layout<'a>(kind: &Kind, layout: Layout<'a>) -> Layout<'a> {
     if matches!(kind, Kind::RevealWidth { .. }) {
         layout
             .children()
@@ -3360,7 +3387,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::SpacePresses => tree::Tag::of::<SpacePressesTag>(),
             Kind::ContextMenu => tree::Tag::of::<ContextMenuTag>(),
             Kind::RevealWidth { .. } => tree::Tag::of::<RevealWidthTag>(),
-            Kind::NotesInput | Kind::WindowInput { .. } => tree::Tag::of::<NotesInputTag>(),
+            Kind::NotesInput { .. } | Kind::WindowInput { .. } => tree::Tag::of::<NotesInputTag>(),
         }
     }
     fn state(&self) -> tree::State {
@@ -3453,7 +3480,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         }
         self.content.as_widget_mut().operate(
             &mut tree.children[0],
-            effect_layout(self.kind, layout),
+            effect_layout(&self.kind, layout),
             renderer,
             operation,
         );
@@ -3469,7 +3496,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if matches!(self.kind, Kind::NotesInput | Kind::WindowInput { .. }) {
+        if matches!(
+            self.kind,
+            Kind::NotesInput { .. } | Kind::WindowInput { .. }
+        ) {
             // Wherever the press lands: one outside still means the reader
             // has the pointer in hand.
             match event {
@@ -3493,6 +3523,14 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     }
                     if tab_step(event).is_none() && !is_modifier_press(event) {
                         TAB_START.set(None);
+                    }
+                    // An open popover sees a key first, and the window only
+                    // one that no popover took.
+                    if !shell.is_event_captured() {
+                        KEY_POPOVER.set(match &self.kind {
+                            Kind::NotesInput { popover } => popover.clone(),
+                            _ => None,
+                        });
                     }
                 }
                 _ => {}
@@ -3693,7 +3731,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             self.content.as_widget_mut().update(
                 &mut tree.children[0],
                 event,
-                effect_layout(self.kind, layout),
+                effect_layout(&self.kind, layout),
                 cursor,
                 renderer,
                 clipboard,
@@ -3883,7 +3921,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         }
         // A popover overlay sees Tab before the window. Leave the opener
         // available unless the overlay claims the key or already has focus.
-        if matches!(self.kind, Kind::NotesInput)
+        if matches!(self.kind, Kind::NotesInput { .. })
             && tab_step(event).is_some()
             && TAB_START.with(|start| start.borrow().is_some())
         {
@@ -3943,7 +3981,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         }
         if matches!(
             self.kind,
-            Kind::TabHistory(_) | Kind::A11yTarget | Kind::NotesInput | Kind::WindowInput { .. }
+            Kind::TabHistory(_)
+                | Kind::A11yTarget
+                | Kind::NotesInput { .. }
+                | Kind::WindowInput { .. }
         ) {
             return;
         }
@@ -4193,7 +4234,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         }
         let interaction = self.content.as_widget().mouse_interaction(
             &tree.children[0],
-            effect_layout(self.kind, layout),
+            effect_layout(&self.kind, layout),
             cursor,
             viewport,
             renderer,
@@ -4225,7 +4266,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                         renderer,
                         theme,
                         style,
-                        effect_layout(self.kind, layout),
+                        effect_layout(&self.kind, layout),
                         cursor,
                         &clipped,
                     );
@@ -4319,7 +4360,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         let (content_state, tip_state) = tree.children.split_at_mut(1);
         let child = self.content.as_widget_mut().overlay(
             &mut content_state[0],
-            effect_layout(self.kind, layout),
+            effect_layout(&self.kind, layout),
             renderer,
             viewport,
             translation,
@@ -4348,7 +4389,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
         let mut accessible = self.content.as_widget().a11y_nodes(
-            effect_layout(self.kind, layout),
+            effect_layout(&self.kind, layout),
             &tree.children[0],
             cursor,
         );
@@ -4386,7 +4427,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         }
         self.content.as_widget().drag_destinations(
             &tree.children[0],
-            effect_layout(self.kind, layout),
+            effect_layout(&self.kind, layout),
             renderer,
             destinations,
         );
