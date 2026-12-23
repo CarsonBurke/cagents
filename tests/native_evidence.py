@@ -28,6 +28,16 @@ sys.path.insert(0, str(REPOSITORY / "scripts"))
 from script_loader import load_script
 
 SCRIPT = REPOSITORY / "scripts" / "native-evidence"
+# What a checkout's own development runner starts or loads: itself, the gate
+# and what installs with it, and the lane and CEF helpers.
+RUNNER_SCRIPTS = (
+    "run-development", "refuse-compile", "cargo-lane", "cargo_warnings.py", "lane_manifest.py", "cef-dist",
+    "script_loader.py", "cargo-gate", "cargo-gate-command.py", "cargo-gate-rustc-guard", "cargo-gate-sync.py",
+    "cargo-host-test-helper.py", "cargo-incremental-retry.py", "cargo-offload", "cargo_artifacts.py",
+    "cargo_build_layout.py", "cargo_lease_timing.py", "cargo_unit_store.py", "build-disk-guard", "build-host",
+    "git_ancestry.py", "install-cargo-gate", "memory-capped", "native_slots.py", "offload_client.py",
+    "prune-build-dirs", "seed-build-dir",
+)
 AUTHORITY_NAMES = ("CAGENTS_AGENT_AUTHORITY", "CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN")
 # Bounds only a hang: every wait it guards returns as soon as its event happens.
 HANG_GUARD = 60
@@ -1568,7 +1578,8 @@ class Evidence(unittest.TestCase):
 
     def checkout_with_repository_runner(self) -> Path:
         checkout = self.checkout("after")
-        shutil.copytree(REPOSITORY / "scripts", checkout / "scripts", dirs_exist_ok=True)
+        for script in RUNNER_SCRIPTS:
+            shutil.copy2(REPOSITORY / "scripts" / script, checkout / "scripts" / script)
         # Native evidence selects each product's build from its manifest.
         for package in ("cagents-cli", "cagents-ui", "cagents-host", "cagents-browser"):
             (checkout / "crates" / package).mkdir(parents=True)

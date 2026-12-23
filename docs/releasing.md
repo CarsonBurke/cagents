@@ -761,9 +761,12 @@ because the workflow only admits commits in main's history.
 1. Once a `main` tip passes every check and test lane on fw16, the sentinel
    automatically dispatches `gh workflow run release.yml --ref main -f verify_macos=true`
    so GitHub Actions qualifies Linux and Apple Silicon ahead of time and keeps
-   the bundles for three days. A newer `main` dispatch cancels any superseded
-   in-progress `main` qualification run (tag pushes are never cancelled). You
-   can also dispatch it by hand while fw16 tests a candidate.
+   the bundles for three days. A qualification run that has started finishes;
+   one still queued is replaced by a newer dispatch. You can also dispatch it
+   by hand while fw16 tests a candidate. Add `-f commit=SHA` to qualify a commit
+   that `main` has moved past; the run refuses one that is not on `main`, that
+   the newest release tag contains, or whose `release.yml` differs from the one
+   running.
 
    `mise run release -- cut --actions` picks the newest `main` commit with both
    a passing fw16 verdict and qualified Actions bundles (preferring commits
@@ -828,9 +831,11 @@ The workflow's jobs:
   The release is cut, signed and published locally for 0.2.4, for any change
   of trusted keys or generation, and when no Actions key is configured.
 - **build** has no signing secrets. It uses the qualified bundle of a manual
-  Release run from this repository's `main` branch at the exact tagged commit
-  whose "Qualify the Linux bundle" job succeeded, whatever became of its Apple
-  Silicon job or the run as a whole. It reads the jobs of each attempt, newest
+  Release run on this repository's `main` branch that built the exact tagged
+  commit and whose "Qualify the Linux bundle" job succeeded, whatever became of
+  its Apple Silicon job or the run as a whole. A run named "Qualify SHA" built
+  that commit, and one named "Release" built the commit it ran at. It reads the
+  jobs of each attempt, newest
   first, to find the attempt that ran that job. A rerun attempt lists the jobs
   it did not rerun under its own number with their original start and end, so
   a success belongs to the earliest of the consecutive attempts listing it
@@ -850,8 +855,8 @@ The workflow's jobs:
   **build**, they first look for the unexpired `qualified-macos-*` artifact of
   the attempt that ran a successful "Qualify the Apple Silicon bundle" (or its
   fallback) job in a Release qualification run (`verify_macos=true`) from this
-  repository's `main` branch at the exact tagged commit, whatever became of its
-  Linux job. They select the artifact by ID, verify its asset inventory,
+  repository's `main` branch that built the exact tagged commit, whatever became
+  of its Linux job. They select the artifact by ID, verify its asset inventory,
   `SHA256SUMS-macos`, disk image alias and mounted disk image (code signature,
   version metadata, launcher, bundled archive and installer), and reuse it
   without rebuilding when every check passes. When no valid prepared artifact

@@ -25,6 +25,7 @@ import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.StepTally
 import dev.cagents.mobile.protocol.StepTitle
 import dev.cagents.mobile.protocol.Surface
+import dev.cagents.mobile.protocol.TerminalHistory
 import dev.cagents.mobile.protocol.ToolStatus
 import dev.cagents.mobile.protocol.TurnEnd
 import dev.cagents.mobile.protocol.TurnOutcome
@@ -179,6 +180,13 @@ class RecordedMessagesTest {
         assertEquals(2, screen.rows)
         assertEquals(listOf("Running tests", "  3 passed"), screen.lines)
         assertFalse(screen.clipped)
+
+        assertFalse(screen.earlier)
+        assertTrue(event<Event.TerminalScreenUpdated>("event terminal_screen with rows above it").screen.earlier)
+        assertEquals(
+            TerminalHistory(80, listOf("Running tests", ""), above = "412-80-8-9f86d081884c7d65"),
+            assertIs<ServerLine.Ok>(server("ok terminal history")).history,
+        )
 
         val ending = event<Event.TerminalWatchEnded>("event terminal_ended").ending
         assertEquals(terminal.id, ending.session)
@@ -496,6 +504,8 @@ class RecordedMessagesTest {
             "conversation.unwatch" to Call.UnwatchConversation(session),
             "terminal.watch" to Call.WatchTerminal(session),
             "terminal.unwatch" to Call.UnwatchTerminal(session),
+            "terminal.history" to Call.ReadTerminalHistory(session),
+            "terminal.history above" to Call.ReadTerminalHistory(session, above = "412-80-8-9f86d081884c7d65"),
             "conversation.read_checkpoint" to Call.RefreshReadCheckpoint(session),
             "conversation.read" to Call.ReadConversation(session, "1d79da8a-cd02-454c-a74e-411012875f33"),
             "conversation.load_earlier" to Call.LoadEarlier(session),

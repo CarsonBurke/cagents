@@ -308,33 +308,26 @@ pub enum Done {
 }
 
 impl Done {
-    pub fn reply(self, id: u64) -> api::ServerLine {
-        let mut start = None;
-        let mut worktree = None;
-        let mut channel = None;
-        let mut agent = None;
-        let mut session = None;
+    pub fn reply(self) -> api::Reply {
+        let nothing = api::Reply::default();
         match self {
-            Self::Options(options) => start = Some(Box::new(options)),
-            Self::Worktree(name) => worktree = Some(name),
-            Self::Channel(id) => channel = Some(id.to_string()),
-            Self::Started {
-                agent: started,
-                session: began,
-            } => {
-                agent = Some(started);
-                session = began;
-            }
-        }
-        api::ServerLine::Ok {
-            id,
-            page: None,
-            commands: None,
-            session,
-            start,
-            worktree,
-            channel,
-            agent,
+            Self::Options(options) => api::Reply {
+                start: Some(Box::new(options)),
+                ..nothing
+            },
+            Self::Worktree(name) => api::Reply {
+                worktree: Some(name),
+                ..nothing
+            },
+            Self::Channel(id) => api::Reply {
+                channel: Some(id.to_string()),
+                ..nothing
+            },
+            Self::Started { agent, session } => api::Reply {
+                agent: Some(agent),
+                session,
+                ..nothing
+            },
         }
     }
 }
@@ -554,8 +547,8 @@ impl Accounts {
         if let Some(account) = registry.fixed_account(repository, provider, homes) {
             return RunsAs::Fixed(self.located(account));
         }
-        // Automatic switching keeps the project's default until it runs
-        // out, and then moves to another of the provider's accounts.
+        // The launch keeps the preferred account until it runs out, and then
+        // takes another of the provider's accounts.
         let preferred = registry.project_default_account(repository, provider, homes);
         let preferred_id = preferred.id();
         let others = registry
@@ -600,7 +593,7 @@ impl Accounts {
 enum RunsAs {
     /// This account, settled before it launches, which the start names.
     Fixed(Account),
-    /// Whichever of these automatic switching picks when it launches.
+    /// Whichever of these the daemon picks when it launches.
     Switched(Vec<Account>),
     /// The daemon couldn't say, so the start leaves it to the daemon.
     Unknown,

@@ -1755,6 +1755,8 @@ impl Runtime {
             asked_after: HashSet::new(),
             asked: HashSet::new(),
             opened: Revised::default(),
+            settled_folds: HashSet::new(),
+            settled_generation: 0,
             kept_previews: Revised::default(),
             edits_unfolded: Revised::default(),
             tool_groups_expanded: false,
@@ -1860,6 +1862,7 @@ impl Runtime {
         self.presentation_evicted = false;
         self.last_presented_tail = None;
         self.turns = Revised::default();
+        self.settled_folds.clear();
         self.reports.clear();
         self.selected_subagent = None;
         self.dismiss_image_viewer();
@@ -1935,6 +1938,7 @@ impl Runtime {
                 working: working_on_newest(snapshot),
                 subagents: &snapshot.subagents,
                 addresses: &self.agent_addresses,
+                settled_folds: &self.settled_folds,
                 plan_pinned: view::pinned_plan(snapshot, self.plan_turn).is_some(),
                 directory: &self.session.launch.recipe.working_directory,
             },
@@ -1943,7 +1947,8 @@ impl Runtime {
     /// Groups the installed snapshot's items again, for a change to what
     /// grouping reads beside them, carrying the reader's disclosures over.
     pub(in crate::app) fn regroup(&mut self) {
-        let turns = self.transcript_turns(&self.snapshot);
+        let mut turns = self.transcript_turns(&self.snapshot);
+        self.keep_folds_in_view(&mut turns, &self.snapshot.items);
         carry_step_disclosures(
             &mut self.opened,
             &mut self.kept_previews,
@@ -3372,6 +3377,7 @@ impl Runtime {
             id: item.id.clone(),
             item: owner.unwrap_or_default(),
             child: self.selected_subagent.clone(),
+            unique: !requires_row_identity(&self.colliding_row_ids, &item.id),
             #[cfg(test)]
             test_by_id: false,
         }

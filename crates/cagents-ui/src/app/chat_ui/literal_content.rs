@@ -162,6 +162,7 @@ impl Prepared {
                 path,
                 description,
                 reference,
+                ..
             } => {
                 let remote = path.starts_with("https://") || path.starts_with("http://");
                 let url: Option<markdown::Uri> = remote.then(|| Arc::from(path.as_str()));
