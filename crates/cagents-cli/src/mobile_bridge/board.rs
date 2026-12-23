@@ -26,9 +26,9 @@ use cagents::{
     github_identity::PullRequestKey,
     repository::{
         ChangeArea, ChangeKind, ChangedPath, DiffBasis, DiffContent, DiffRequest, DiffSide,
-        HistoryRevision, Oid, RepoPath, RepositoryReply, RepositoryRequest, ReviewAnswer,
-        ReviewOperation, SnapshotOptions, SnapshotRead, ValidatedBranchName, ValidatedRefName,
-        WorkRange,
+        HistoryRevision, Oid, PullRequestFetch, RepoPath, RepositoryReply, RepositoryRequest,
+        ReviewAnswer, ReviewOperation, SnapshotOptions, SnapshotRead, ValidatedBranchName,
+        ValidatedRefName, WorkRange,
     },
     unified_diff::unified,
     work::{Board, CheckState, Checks, Column, Forge, Item, Project, PullRequestState, Review},
@@ -586,13 +586,19 @@ impl<R: Repository> Reader<'_, R> {
             }
         };
         let unnamed = |_| unavailable("GitHub's answer doesn't name the pull request's commits.");
-        let fetch = ReviewOperation::FetchRange {
+        let fetch = ReviewOperation::FetchRange(PullRequestFetch {
             remote,
             number: pull_request.number,
             base_branch: ValidatedBranchName::parse(pull_request.base_ref_name.as_str())
                 .map_err(|_| unavailable("GitHub's answer names no base branch."))?,
+            base: pull_request
+                .base_ref_oid
+                .as_deref()
+                .map(Oid::parse_object)
+                .transpose()
+                .map_err(unnamed)?,
             head: Oid::parse_object(pull_request.head_ref_oid.as_str()).map_err(unnamed)?,
-        };
+        });
         let fetched = match self.review(fetch)? {
             ReviewAnswer::Range(range) => range,
             _ => return Err(unavailable("The pull request's commits weren't fetched.")),

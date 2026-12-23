@@ -26,8 +26,8 @@ use cagents::repository::{
     ConflictKind, DiffBasis, DiffContent, DiffRequest, DiffSide, DiscardRequest, HeadState,
     HistoryRequest, HistoryRevision, InProgressOperation, IndexPatchRequest, MutationFailure,
     MutationLocks, MutationOutcome, Oid, OperationKind, PathSelection, ProcessExecutor,
-    ProcessFailure, ProcessFailureKind, ProcessOutput, PushOutcome, PushRequest, PushTarget,
-    RemoteSideRef, RepoPath, RepositoryService, RepositorySnapshot, SnapshotDigest,
+    ProcessFailure, ProcessFailureKind, ProcessOutput, PullRequestFetch, PushOutcome, PushRequest,
+    PushTarget, RemoteSideRef, RepoPath, RepositoryService, RepositorySnapshot, SnapshotDigest,
     SnapshotOptions, SnapshotRead, StageRequest, SystemProcessExecutor, TrackingState,
     UnstageRequest, ValidatedBranchName, ValidatedRefName,
 };
@@ -3836,16 +3836,15 @@ fn a_pull_request_fetch_writes_only_its_private_refs_and_proves_the_head() {
     let fetch_head_before = fs::read(&fetch_head).ok();
 
     let service = fixture.service();
-    let main = ValidatedBranchName::parse("main").unwrap();
+    let fetch = PullRequestFetch {
+        remote: "origin".into(),
+        number: 12,
+        base_branch: ValidatedBranchName::parse("main").unwrap(),
+        base: Some(base_tip.clone()),
+        head: feature.clone(),
+    };
     let range = service
-        .fetch_pull_request_range(
-            &fixture.work(),
-            "origin",
-            12,
-            &main,
-            &feature,
-            &CancellationToken::new(),
-        )
+        .fetch_pull_request_range(&fixture.work(), &fetch, &CancellationToken::new())
         .expect("fetch pull request range");
     assert_eq!(range.number, 12);
     assert_eq!(range.head, feature);
@@ -3924,10 +3923,10 @@ fn a_pull_request_fetch_writes_only_its_private_refs_and_proves_the_head() {
     // A head the forge no longer serves is refused rather than reviewed.
     let moved = service.fetch_pull_request_range(
         &fixture.work(),
-        "origin",
-        12,
-        &main,
-        &root,
+        &PullRequestFetch {
+            head: root.clone(),
+            ..fetch.clone()
+        },
         &CancellationToken::new(),
     );
     assert!(
@@ -3942,10 +3941,10 @@ fn a_pull_request_fetch_writes_only_its_private_refs_and_proves_the_head() {
     // remote is refused by this application, not merely by Git.
     let refused = service.fetch_pull_request_range(
         &fixture.work(),
-        "../evil",
-        12,
-        &main,
-        &feature,
+        &PullRequestFetch {
+            remote: "../evil".into(),
+            ..fetch.clone()
+        },
         &CancellationToken::new(),
     );
     assert!(
@@ -3958,27 +3957,59 @@ fn a_pull_request_fetch_writes_only_its_private_refs_and_proves_the_head() {
         "{refused:?}"
     );
 
-    // A base branch the remote no longer serves is a distinct, actionable
-    // failure, and the head that did fetch stays in place.
-    let missing = service.fetch_pull_request_range(
+    // A base the remote doesn't serve, as a commit or, for a window that
+    // names none, as a branch, is a distinct failure. It leaves both refs as
+    // the last fetch wrote them.
+    let vanished = ValidatedBranchName::parse("vanished").unwrap();
+    for (base, base_branch, named) in [
+        (
+            Some(Oid::parse("d".repeat(40)).unwrap()),
+            fetch.base_branch.clone(),
+            "commit dddddddd of main",
+        ),
+        (None, vanished, "branch vanished"),
+    ] {
+        let missing = service.fetch_pull_request_range(
+            &fixture.work(),
+            &PullRequestFetch {
+                base,
+                base_branch,
+                ..fetch.clone()
+            },
+            &CancellationToken::new(),
+        );
+        assert!(
+            matches!(
+                missing,
+                Err(cagents::repository::RepositoryError::PullRequestBaseUnavailable { ref base, .. })
+                    if base == named
+            ),
+            "{missing:?}"
+        );
+        assert_eq!(
+            fixture.text(&["rev-parse", "refs/cagents/pull/12/head"]),
+            feature.as_str()
+        );
+        assert_eq!(
+            fixture.text(&["rev-parse", "refs/cagents/pull/12/base"]),
+            base_tip.as_str()
+        );
+    }
+    // A pull request the remote doesn't have is not a missing base.
+    let unknown = service.fetch_pull_request_range(
         &fixture.work(),
-        "origin",
-        12,
-        &ValidatedBranchName::parse("vanished").unwrap(),
-        &feature,
+        &PullRequestFetch {
+            number: 99,
+            ..fetch.clone()
+        },
         &CancellationToken::new(),
     );
     assert!(
         matches!(
-            missing,
-            Err(cagents::repository::RepositoryError::PullRequestBaseUnavailable { ref base_branch, .. })
-                if base_branch.as_str() == "vanished"
+            unknown,
+            Err(cagents::repository::RepositoryError::Process(_))
         ),
-        "{missing:?}"
-    );
-    assert_eq!(
-        fixture.text(&["rev-parse", "refs/cagents/pull/12/head"]),
-        feature.as_str()
+        "{unknown:?}"
     );
 
     // Pruning removes only the pairs the caller no longer retains.
@@ -3991,10 +4022,10 @@ fn a_pull_request_fetch_writes_only_its_private_refs_and_proves_the_head() {
     service
         .fetch_pull_request_range(
             &fixture.work(),
-            "origin",
-            13,
-            &main,
-            &feature,
+            &PullRequestFetch {
+                number: 13,
+                ..fetch
+            },
             &CancellationToken::new(),
         )
         .expect("fetch second pull request");
@@ -4019,11 +4050,99 @@ fn a_pull_request_fetch_writes_only_its_private_refs_and_proves_the_head() {
     );
 }
 
+/// A pull request is compared with the commit its forge recorded, whatever its
+/// base branch did since. Here the pull request was merged with a merge
+/// commit, so the branch's tip already holds every change it made and would
+/// compare as none; then the branch moved on and was deleted, so no ref leads
+/// to the recorded commit any more.
+#[test]
+fn a_merged_pull_request_is_compared_with_the_base_its_forge_recorded() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let root = publish_main(&fixture);
+    fixture.write("base.txt", b"base\n");
+    fixture.git_in_work(&["add", "-A"]);
+    let recorded = fixture.commit("base before the merge");
+    fixture.git_in_work(&["checkout", "--quiet", "-b", "feature", root.as_str()]);
+    fixture.write("a.txt", b"two\n");
+    fixture.git_in_work(&["add", "-A"]);
+    let feature = fixture.commit("feature");
+    fixture.git_in_work(&["push", "--quiet", "origin", "feature:refs/pull/12/head"]);
+    fixture.git_in_work(&["checkout", "--quiet", "main"]);
+    fixture.git_in_work(&["merge", "--quiet", "--no-ff", "--no-edit", "feature"]);
+    fixture.write("base.txt", b"moved on\n");
+    fixture.git_in_work(&["add", "-A"]);
+    fixture.commit("base moves on");
+    fixture.git_in_work(&["push", "--quiet", "origin", "main"]);
+
+    // A repository that has none of it yet, so everything comes from the
+    // remote.
+    let reviewer = fixture.root.path().join("reviewer");
+    fixture.run(fixture.root.path(), &["init", "--quiet", "reviewer"]);
+    let origin = fixture.origin();
+    fixture.run(
+        &reviewer,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    let service = fixture.service();
+    let range = |base: Option<&Oid>| {
+        service
+            .fetch_pull_request_range(
+                &reviewer,
+                &PullRequestFetch {
+                    remote: "origin".into(),
+                    number: 12,
+                    base_branch: ValidatedBranchName::parse("main").unwrap(),
+                    base: base.cloned(),
+                    head: feature.clone(),
+                },
+                &CancellationToken::new(),
+            )
+            .expect("fetch pull request range")
+    };
+    assert_eq!(
+        range(None).merge_base,
+        feature,
+        "the branch's tip holds the pull request, so the fixture tells the two apart"
+    );
+
+    fixture.run(
+        &reviewer,
+        &["update-ref", "-d", "refs/cagents/pull/12/base"],
+    );
+    fixture.run(
+        &reviewer,
+        &["update-ref", "-d", "refs/cagents/pull/12/head"],
+    );
+    fixture.run(&reviewer, &["gc", "--quiet", "--prune=now"]);
+    fixture.run(&origin, &["update-ref", "-d", "refs/heads/main"]);
+    let range = range(Some(&recorded));
+    assert_eq!(range.base_tip, recorded);
+    assert_eq!(range.merge_base, root);
+    let entries = service
+        .range_diff_entries(
+            &reviewer,
+            &range.merge_base,
+            &range.head,
+            &CancellationToken::new(),
+        )
+        .expect("range entries");
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>(),
+        vec![path("a.txt")]
+    );
+}
+
 /// Reviewing a pull request must not refresh the user's own view of the
 /// remote. Given a command-line refspec, Git also applies the remote's
 /// configured fetch mapping to what it transferred, which would advance a
 /// stale `origin/main` and change its ahead/behind counts and the expectation
-/// an implicit `--force-with-lease` relies on.
+/// an implicit `--force-with-lease` relies on. The base is asked for by name
+/// only by a window that names no commit.
 #[test]
 fn a_pull_request_fetch_leaves_a_stale_tracking_ref_where_the_user_left_it() {
     let Some(fixture) = Fixture::new() else {
@@ -4074,24 +4193,29 @@ fn a_pull_request_fetch_leaves_a_stale_tracking_ref_where_the_user_left_it() {
     )
     .unwrap();
 
-    let range = fixture
-        .service()
-        .fetch_pull_request_range(
-            &fixture.work(),
-            "origin",
-            7,
-            &ValidatedBranchName::parse("main").unwrap(),
-            &feature,
-            &CancellationToken::new(),
-        )
-        .expect("fetch pull request range");
-    assert_eq!(range.base_tip, base_tip);
-    assert_eq!(
-        fixture.text(&["rev-parse", "refs/remotes/origin/main"]),
-        tracking_before,
-        "the review fetch advanced the user's remote-tracking ref"
-    );
-    assert_eq!(remote_refs(), remote_refs_before);
+    for base in [None, Some(base_tip.clone())] {
+        let range = fixture
+            .service()
+            .fetch_pull_request_range(
+                &fixture.work(),
+                &PullRequestFetch {
+                    remote: "origin".into(),
+                    number: 7,
+                    base_branch: ValidatedBranchName::parse("main").unwrap(),
+                    base,
+                    head: feature.clone(),
+                },
+                &CancellationToken::new(),
+            )
+            .expect("fetch pull request range");
+        assert_eq!(range.base_tip, base_tip);
+        assert_eq!(
+            fixture.text(&["rev-parse", "refs/remotes/origin/main"]),
+            tracking_before,
+            "the review fetch advanced the user's remote-tracking ref"
+        );
+        assert_eq!(remote_refs(), remote_refs_before);
+    }
 }
 
 /// Multi-valued URLs use Git's first destination, so forge association cannot

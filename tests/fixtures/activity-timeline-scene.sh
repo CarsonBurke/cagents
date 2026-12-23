@@ -65,6 +65,7 @@ require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.cla
 
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
+. "$here/lib/palette.sh"
 : "${CAGENTS_EVIDENCE_TASK:?name a native-evidence task}"
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 config=$fixture/home/.claude
@@ -134,19 +135,7 @@ steering_composer() {
 }
 
 open_channel() {
-    local opened=false
-    for _ in 1 2 3; do
-        evidence drive key ctrl+shift+p >/dev/null
-        for words in 'Search commands' 'Open settings'; do
-            if evidence drive wait "$words" --timeout 3 >/dev/null 2>&1; then opened=true; fi
-        done
-        [ "$opened" = true ] && break
-        evidence drive key Escape >/dev/null
-        sleep 1
-    done
-    [ "$opened" = true ] || { printf '%s\n' 'activity-timeline-scene: command palette did not open' >&2; exit 1; }
-    evidence drive type "# $title" >/dev/null
-    evidence drive key Return >/dev/null
+    palette "# $title"
     sleep 2
 }
 

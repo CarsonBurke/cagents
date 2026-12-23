@@ -571,6 +571,7 @@ fn a_pull_request_whose_commits_are_not_here_is_fetched_to_be_read() {
     let mirror = |name: &str| ValidatedRefName::parse(format!("refs/cagents/pull/7/{name}"));
     computer.reviews.extend([
         ReviewAnswer::PullRequest(Box::new(PullRequest {
+            base_ref_oid: Some(base.clone()),
             head_ref_oid: head.clone(),
             ..github::fixture_pull_request(7)
         })),
@@ -592,10 +593,18 @@ fn a_pull_request_whose_commits_are_not_here_is_fetched_to_be_read() {
     assert_eq!(changes.range, Some(format!("{base}..{head}")));
     assert_eq!(changes.commits.len(), 2);
     assert_eq!(changes.uncommitted, []);
-    assert!(matches!(
-        &computer.asked[2],
-        ReviewOperation::FetchRange { remote, number: 7, .. } if remote == "origin"
-    ));
+    // From the base GitHub recorded, which the branch has moved on from once
+    // the pull request is merged.
+    assert_eq!(
+        computer.asked[2],
+        ReviewOperation::FetchRange(PullRequestFetch {
+            remote: "origin".into(),
+            number: 7,
+            base_branch: ValidatedBranchName::parse("main").unwrap(),
+            base: Some(Oid::parse(base.as_str()).unwrap()),
+            head: Oid::parse(head.as_str()).unwrap(),
+        })
+    );
 
     // Commits here are read as they are, without asking GitHub anything.
     computer.asked.clear();

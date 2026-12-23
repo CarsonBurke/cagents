@@ -675,11 +675,13 @@ const LASTING_ACTIONS: &[&str] = &[
     "acceptWithExecpolicyAmendment",
 ];
 
-/// How providers whose IDs are opaque label and describe lasting choices.
+/// How providers whose IDs are opaque label and describe lasting choices. A
+/// label can go on to name what it covers.
 const LASTING_WORDS: &[&str] = &[
     "Allow for session",
     "Grant for session",
-    "Allow and remember",
+    chat::ALLOW_AND_REMEMBER,
+    chat::DENY_AND_REMEMBER,
     "Allow from now on",
     "Refuse from now on",
 ];
@@ -692,8 +694,11 @@ pub fn may_choose(request: &chat::Request, action: &chat::Choice) -> bool {
     if LASTING_ACTIONS.contains(&action.id.as_str())
         || LASTING_WORDS
             .iter()
-            .any(|words| action.label == *words || action.description == *words)
+            .any(|words| action.label.starts_with(words) || action.description == *words)
     {
+        return false;
+    }
+    if chat::decides_with_terms(action) {
         return false;
     }
     match chat::plan_approval_mode(&action.id) {
