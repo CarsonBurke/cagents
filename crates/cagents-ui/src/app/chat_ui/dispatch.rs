@@ -4225,6 +4225,11 @@ impl Cagents {
                     runtime.request_cards.change_file(serial, file, event);
                 }
             }
+            Action::RequestEndSeen(target, serial) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.request_cards.note_end(serial);
+                }
+            }
             Action::OpenRequestWhole(target, serial) => {
                 if let Some(whole) = self
                     .chat_runtime(target)

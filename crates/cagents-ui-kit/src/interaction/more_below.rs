@@ -26,12 +26,30 @@ pub fn more_below<'a, Message: 'a>(
     Element::new(MoreBelow {
         content: content.into(),
         notice: Box::new(notice),
+        on_end: None,
+    })
+}
+
+/// [`more_below`], which also sends `on_end` while the end of the content is
+/// on screen, whether it was scrolled there or fits. Pass `None` once that
+/// was heard.
+pub fn more_below_until_read<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    notice: impl Fn(f32) -> String + 'a,
+    on_end: Option<Message>,
+) -> Element<'a, Message> {
+    Element::new(MoreBelow {
+        content: content.into(),
+        notice: Box::new(notice),
+        on_end: on_end
+            .map(|message| Box::new(move || message.clone()) as Box<dyn Fn() -> Message + 'a>),
     })
 }
 
 struct MoreBelow<'a, Message> {
     content: Element<'a, Message>,
     notice: Box<dyn Fn(f32) -> String + 'a>,
+    on_end: Option<Box<dyn Fn() -> Message + 'a>>,
 }
 
 /// The outermost scrollable's reach.
@@ -77,6 +95,15 @@ impl<Message> MoreBelow<'_, Message> {
             .operate(tree, layout, renderer, &mut probe);
         probe.0.unwrap_or_default()
     }
+}
+
+/// Whether the bottom edge of `content` is inside `viewport`.
+fn ends_within(content: Rectangle, viewport: Rectangle) -> bool {
+    let end = content.y + content.height;
+    content.height > 0.0
+        && end > viewport.y
+        && end <= viewport.y + viewport.height + 0.5
+        && content.intersects(&viewport)
 }
 
 /// The content's own layout within the widget's.
@@ -167,6 +194,18 @@ impl<Message> Widget<Message, Theme, Renderer> for MoreBelow<'_, Message> {
         if *state != reach {
             *state = reach;
             shell.request_redraw();
+        }
+        // Only a frame says what is on screen. The scroll around several
+        // cards can hold this one's end out of view.
+        if let Some(on_end) = &self.on_end
+            && matches!(
+                event,
+                Event::Window(cosmic::iced::window::Event::RedrawRequested(_))
+            )
+            && reach.below <= 0.5
+            && ends_within(content.bounds(), *viewport)
+        {
+            shell.publish(on_end());
         }
     }
     fn mouse_interaction(
@@ -335,5 +374,56 @@ mod tests {
         let (size, reach) = laid_out(500.0, overflow);
         assert_eq!(size.height, 200.0);
         assert_eq!((reach.overflow, reach.below), (overflow, 0.0));
+    }
+
+    #[test]
+    fn the_end_is_told_only_once_it_was_scrolled_to() {
+        let id = Id::new("scroll");
+        let mut element = more_below_until_read(
+            cosmic::iced::widget::scrollable(widget::Space::new().width(Length::Fill).height(500))
+                .id(id.clone())
+                .height(Length::Shrink),
+            |_| String::new(),
+            Some("end"),
+        );
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(&element);
+        let size = Size::new(300.0, 200.0);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let mut told = |offset| {
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut operation::scrollable::scroll_to::<()>(
+                    id.clone(),
+                    operation::scrollable::AbsoluteOffset {
+                        x: None,
+                        y: Some(offset),
+                    },
+                ),
+            );
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Window(cosmic::iced::window::Event::RedrawRequested(
+                    std::time::Instant::now(),
+                )),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &Rectangle::with_size(size),
+            );
+            messages
+        };
+        assert!(told(0.0).is_empty());
+        assert!(told(200.0).is_empty());
+        assert_eq!(told(500.0), ["end"]);
     }
 }

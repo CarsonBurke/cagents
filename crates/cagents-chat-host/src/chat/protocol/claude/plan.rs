@@ -179,8 +179,11 @@ pub(super) fn request(
     let subject = chat::Subject {
         heading: TITLE.into(),
         unshown: unshown.join(" "),
+        // Going back to a mode that never asks is a choice to make, not one
+        // to be nudged into.
         allows: modes
             .first()
+            .filter(|mode| **mode != "bypassPermissions")
             .map(|mode| format!("{}{mode}", chat::PLAN_APPROVAL)),
         refuses: Some(chat::DENY.into()),
         ..chat::Subject::default()

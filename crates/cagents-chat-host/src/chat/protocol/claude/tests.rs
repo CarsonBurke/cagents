@@ -5208,6 +5208,34 @@ fn a_plan_offers_the_looser_mode_the_session_had_before_planning() {
     );
 }
 
+/// A plan's plain approval is recommended, unless it goes back to a mode
+/// that never asks.
+#[test]
+fn no_approval_is_recommended_that_returns_to_never_asking() {
+    for (mode, main) in [
+        ("default", Some("approve:manual")),
+        ("acceptEdits", Some("approve:acceptEdits")),
+        ("auto", Some("approve:auto")),
+        ("bypassPermissions", None),
+    ] {
+        let mut adapter = Claude::default();
+        for mode in [mode, "plan"] {
+            adapter
+                .receive(
+                    json!({"type":"system","subtype":"status","status":null,"permissionMode":mode}),
+                )
+                .unwrap();
+        }
+        let step = adapter
+            .receive(plan_request("plan", json!({"plan":"Plan"})))
+            .unwrap();
+        let recommended = requested(&step)
+            .main_answer()
+            .map(|choice| choice.id.as_str());
+        assert_eq!(recommended, main, "{mode}");
+    }
+}
+
 /// Without the plan in its input, the plan is read from the file Claude
 /// names in the account's plans directory, and from nowhere else.
 #[test]

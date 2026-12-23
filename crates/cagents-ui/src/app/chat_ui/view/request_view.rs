@@ -251,7 +251,7 @@ impl<'a> RequestCard<'a> {
             }));
         }
         let files = card.files().len();
-        crate::interaction::more_below(
+        crate::interaction::more_below_until_read(
             crate::interaction::overflow_fade_y(
                 widget::scrollable(
                     widget::column::with_children(rows)
@@ -272,6 +272,7 @@ impl<'a> RequestCard<'a> {
                     lines_below(below)
                 }
             },
+            self.end_seen(card),
         )
     }
 
@@ -431,7 +432,7 @@ impl<'a> RequestCard<'a> {
             &plan.fences,
         )
         .map(move |uri| action(Action::OpenSharedUrl(target, uri.as_str().into())));
-        crate::interaction::more_below(
+        crate::interaction::more_below_until_read(
             widget::container(crate::interaction::overflow_fade_y(
                 widget::scrollable(
                     widget::container(plan)
@@ -451,7 +452,15 @@ impl<'a> RequestCard<'a> {
             ))
             .width(Length::Fill),
             lines_below,
+            self.card.and_then(|card| self.end_seen(card)),
         )
+    }
+
+    /// Says that the end of `card`'s request is on screen, until that was
+    /// heard. Until then no answer that allows it is recommended.
+    fn end_seen(&self, card: &Card) -> Option<Message> {
+        card.awaits_end()
+            .then(|| action(Action::RequestEndSeen(self.target, card.serial)))
     }
 
     /// Everything that stays in view under what the request is about.
@@ -1000,7 +1009,7 @@ mod tests {
     fn cards(request: &chat::Request) -> Cards {
         let mut cards = Cards::default();
         cards.follow(std::slice::from_ref(request), SyntaxTheme::default());
-        cards.read_for_test();
+        cards.read_to_end_for_test();
         cards
     }
 
@@ -1080,6 +1089,54 @@ mod tests {
             "{said:?}"
         );
         assert_eq!(buttons, ["Allow once", "Deny"], "nowhere else shows it");
+    }
+
+    /// What the card tells the app when a frame shows `request` in a window
+    /// of `size`.
+    fn told(request: &chat::Request, size: iced::Size) -> Vec<Message> {
+        let mut kept = Cards::default();
+        kept.follow(std::slice::from_ref(request), SyntaxTheme::default());
+        kept.read_for_test();
+        let renderer = crate::app::tests::headless_renderer();
+        let answers = Answers::new();
+        let mut element = on(&kept, &answers).view();
+        let (mut tree, node) = laid_out(&mut element, &renderer, PANE);
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut iced::advanced::Shell::new(&mut messages),
+            &iced::Rectangle::with_size(size),
+        );
+        messages
+    }
+
+    #[test]
+    fn a_card_says_when_the_end_of_its_request_is_on_screen() {
+        let ended = |request: &chat::Request, size| {
+            told(request, size)
+                .iter()
+                .any(|message| matches!(message, Message::ChatUi(Action::RequestEndSeen(..))))
+        };
+        assert!(ended(&asks(vec![edit("a.rs", 3)]), PANE));
+        assert!(ended(&plan(1), PANE));
+        // The rest is below the scroll.
+        assert!(!ended(&asks(vec![edit("a.rs", 60)]), PANE));
+        assert!(!ended(&plan(200), PANE));
+        // The end is there, but out of the window, as in a list of cards.
+        assert!(!ended(
+            &asks(vec![edit("a.rs", 3)]),
+            iced::Size::new(PANE.width, 60.0)
+        ));
+        // Some files are folded.
+        assert!(!ended(
+            &asks(vec![edit("a.rs", 290), edit("b.rs", 240)]),
+            PANE
+        ));
     }
 
     /// What an older daemon asks has no parts, and its words are the agent's
@@ -1337,7 +1394,7 @@ mod tests {
             (tree, cursor)
         };
         cards.follow(std::slice::from_ref(&second), SyntaxTheme::default());
-        cards.read_for_test();
+        cards.read_to_end_for_test();
         let mut element = on(&cards, &answers).view();
         tree.diff(element.as_widget_mut());
         let node = element.as_widget_mut().layout(

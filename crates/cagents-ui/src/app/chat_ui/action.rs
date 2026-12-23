@@ -645,6 +645,8 @@ pub enum Action {
     RequestsSettled(Target),
     /// Shows more of one file's change on a request's card.
     RequestFile(Target, u64, usize, super::request_card::FileEvent),
+    /// The end of the request on this card was on screen.
+    RequestEndSeen(Target, u64),
     /// Opens the file that holds what a request's card is too small for.
     OpenRequestWhole(Target, u64),
     /// Has the message in the composer ask for changes to the plan that waits.
@@ -1110,6 +1112,7 @@ impl Action {
             Self::RequestRead(..) => "RequestRead",
             Self::RequestsSettled(..) => "RequestsSettled",
             Self::RequestFile(..) => "RequestFile",
+            Self::RequestEndSeen(..) => "RequestEndSeen",
             Self::OpenRequestWhole(..) => "OpenRequestWhole",
             Self::AskForChangesWithDraft(..) => "AskForChangesWithDraft",
             Self::DenialNote(..) => "DenialNote",
@@ -1202,6 +1205,8 @@ impl Action {
                 | Self::ChangesRecoloured(..)
                 | Self::RequestRead(..)
                 | Self::RequestsSettled(..)
+                // Its card says it on every frame until it is heard.
+                | Self::RequestEndSeen(..)
                 | Self::ChangedFileResolved(..)
                 | Self::MessageCopied(..)
                 | Self::LogicalProseRead(..)

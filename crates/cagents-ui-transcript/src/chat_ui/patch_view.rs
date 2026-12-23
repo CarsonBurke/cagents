@@ -483,6 +483,15 @@ impl PatchModel {
         self.rows.as_ref().map_or(0, |rows| rows.lines)
     }
 
+    /// Whether the view still leaves lines out until the reader asks for
+    /// more. Folded runs of unchanged lines don't count: they are labelled
+    /// where they are.
+    pub fn capped(&self, state: &ViewState) -> bool {
+        self.rows
+            .as_ref()
+            .is_some_and(|rows| self.shown(rows, state).2)
+    }
+
     /// The lines the patch adds and removes, if it has all of them.
     pub fn counts(&self) -> Option<(u32, u32)> {
         self.rows

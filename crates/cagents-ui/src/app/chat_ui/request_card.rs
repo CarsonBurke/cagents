@@ -60,6 +60,9 @@ pub(super) struct Card {
     /// Whether the reader opened the file that holds what the card can't
     /// show.
     pub(super) opened: bool,
+    /// Whether the end of the request was on screen with nothing folded
+    /// above it.
+    read_to_end: bool,
 }
 
 /// A plan's Markdown, parsed once when it arrives.
@@ -262,6 +265,7 @@ impl Card {
             plan,
             changes,
             opened: false,
+            read_to_end: false,
         }
     }
 
@@ -301,10 +305,29 @@ impl Card {
                 .is_some_and(|mut read| read.all(|(change, _)| *change != Drawn::Unseen))
     }
 
+    /// Whether every file's change is open to its last line.
+    fn unfolded(&self) -> bool {
+        self.read().is_some_and(|mut read| {
+            read.all(|(change, view)| match change {
+                Drawn::Rows(model) => view.open && !model.capped(&view.patch),
+                Drawn::Text(_) => view.open,
+                Drawn::Nothing | Drawn::Unseen => true,
+            })
+        })
+    }
+
+    /// Whether the reader has yet to reach the end of the request, and would
+    /// have seen all of it there.
+    pub(super) fn awaits_end(&self) -> bool {
+        !self.read_to_end && self.unfolded()
+    }
+
     /// The answer the card may make its main one: the narrowest yes, once
-    /// what it allows is all there to see.
+    /// what it allows is all there to see and was read to its end.
     pub(super) fn main_answer(&self) -> Option<&chat::Choice> {
-        self.request.main_answer().filter(|_| self.shows_whole())
+        self.request
+            .main_answer()
+            .filter(|_| self.read_to_end && self.shows_whole())
     }
 
     fn unread(&self, theme: SyntaxTheme) -> bool {
@@ -414,6 +437,15 @@ impl Cards {
         }
     }
 
+    /// Notes that the end of a card's request was on screen.
+    pub(super) fn note_end(&mut self, serial: u64) {
+        if let Some(card) = self.by_serial(serial)
+            && card.awaits_end()
+        {
+            card.read_to_end = true;
+        }
+    }
+
     /// The file that holds the changes a card can't show.
     pub(super) fn whole(&self, serial: u64) -> Option<std::path::PathBuf> {
         let card = self.cards.values().find(|card| card.serial == serial)?;
@@ -488,6 +520,14 @@ impl Cards {
             .collect();
         for (serial, drawn) in read {
             self.take(serial, drawn, theme);
+        }
+    }
+
+    /// Reads the changes, and every card to its end.
+    pub(super) fn read_to_end_for_test(&mut self) {
+        self.read_for_test();
+        for serial in self.order.clone() {
+            self.note_end(serial);
         }
     }
 }
@@ -605,7 +645,7 @@ mod tests {
                 SyntaxTheme::default(),
             );
             let before = cards.get("ask").unwrap().main_answer().is_some();
-            cards.read_for_test();
+            cards.read_to_end_for_test();
             let card = cards.get("ask").unwrap();
             (before, card.main_answer().is_some())
         };
@@ -620,6 +660,46 @@ mod tests {
         assert_eq!(follow("@@ changed\n+b\n"), (false, true));
         let long = format!("@@ changed\n+{}\n", "b".repeat(MAX_TEXT));
         assert_eq!(follow(&long), (false, false));
+    }
+
+    #[test]
+    fn allowing_is_recommended_only_after_the_end_was_seen_with_nothing_folded() {
+        let theme = SyntaxTheme::default();
+        let mut cards = Cards::default();
+        let recommended = |cards: &Cards| cards.get("ask").unwrap().main_answer().is_some();
+        let first = asks(
+            "ask",
+            vec![change("a.rs", &patch(290)), change("b.rs", &patch(240))],
+        );
+        cards.follow(std::slice::from_ref(&first), theme);
+        cards.read_for_test();
+        let serial = cards.get("ask").unwrap().serial;
+        assert!(!recommended(&cards));
+
+        // The end, with a file above it folded.
+        cards.note_end(serial);
+        assert!(!recommended(&cards));
+        // Opened, but only as far as its first rows.
+        cards.change_file(serial, 1, FileEvent::Open);
+        cards.note_end(serial);
+        assert!(!recommended(&cards));
+        for _ in 0..2 {
+            cards.change_file(serial, 1, FileEvent::Patch(patch_view::Event::ShowMore));
+        }
+        assert!(!recommended(&cards), "the end has to be seen again");
+        cards.note_end(serial);
+        assert!(recommended(&cards));
+
+        // It stays for this request, and another starts over.
+        cards.follow(std::slice::from_ref(&first), theme);
+        assert!(recommended(&cards));
+        let second = asks("ask", vec![change("a.rs", &patch(3))]);
+        cards.follow(std::slice::from_ref(&second), theme);
+        cards.read_for_test();
+        cards.note_end(serial);
+        assert!(!recommended(&cards), "the end seen was the first request's");
+        cards.read_to_end_for_test();
+        assert!(recommended(&cards));
     }
 
     #[test]
