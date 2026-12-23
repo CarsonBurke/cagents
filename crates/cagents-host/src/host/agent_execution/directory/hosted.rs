@@ -3,7 +3,10 @@
 //! `HostMutex<HostState>`.
 
 use super::SharedHost;
-use crate::host::chat::Availability;
+use crate::host::{
+    chat::Availability,
+    model::{Registry, chat_names::SavedNames},
+};
 use crate::{
     agent::{ActivityState, Provider},
     agent_execution::directory::Surface,
@@ -19,6 +22,7 @@ pub(in crate::host) struct Live {
     pub(in crate::host) id: TerminalId,
     pub(in crate::host::agent_execution) surface: Surface,
     pub(in crate::host) provider: Option<Provider>,
+    /// What its conversation is called, by its provider or its first request.
     pub(in crate::host) title: Option<String>,
     /// What an agent's terminal title calls it, for one neither its provider
     /// nor its channel names.
@@ -33,6 +37,24 @@ pub(in crate::host) struct Live {
     pub(in crate::host) failure: Option<String>,
     /// A chat's runtime, for what a listing reads after releasing the host.
     pub(in crate::host) chat: Option<crate::chat::runtime::Handle>,
+}
+
+impl Live {
+    /// The one name this session has everywhere it is listed or spoken of,
+    /// given the names saved around it. A chat nothing has named yet, and an
+    /// agent's terminal nothing but its own title names, have none.
+    pub(in crate::host) fn name(&self, saved: &SavedNames) -> Option<String> {
+        saved.name(self.title.as_deref())
+    }
+
+    /// [`Self::name`], else what its terminal calls it.
+    pub(in crate::host) fn shown_name(&self, registry: &Registry) -> Option<String> {
+        let saved = registry.saved_names(self.id).unwrap_or_else(|error| {
+            tracing::warn!(session = %self.id, %error, "cannot read a session's saved names");
+            SavedNames::default()
+        });
+        self.name(&saved).or_else(|| self.terminal_title.clone())
+    }
 }
 
 /// Membership and the exact worker attached when it was captured. A paired
@@ -177,7 +199,7 @@ pub(in crate::host) fn live_sessions(host: &SharedHost) -> Vec<Live> {
     hosted_sessions(host, false)
 }
 
-pub(in crate::host::agent_execution) fn live_session(
+pub(in crate::host) fn live_session(
     host: &SharedHost,
     id: TerminalId,
 ) -> Option<Live> {

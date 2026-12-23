@@ -2194,7 +2194,7 @@ fn failure_notice(
     let title = stopped
         .title
         .clone()
-        .unwrap_or_else(|| stopped.provider.chat_title().to_owned());
+        .unwrap_or_else(|| crate::workspace_model::NEW_CHAT.to_owned());
     let reason = reason.trim();
     let reason = if reason.is_empty() || reason.ends_with(['.', '!', '?', '…']) {
         reason.to_owned()

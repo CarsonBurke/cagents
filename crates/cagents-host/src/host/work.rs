@@ -1174,10 +1174,15 @@ fn open_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
 /// automations that answer permission prompts are left out: they decide for
 /// the person, and are not their work.
 fn live_sessions(host: &SharedHost) -> Vec<board::LiveSession> {
-    let reviewers: Vec<crate::model::TerminalId> = agent_execution::registry(host)
+    let live = agent_execution::live_sessions(host);
+    let (reviewers, mut names) = agent_execution::registry(host)
         .and_then(|registry| {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let mut sessions = Vec::new();
+            let names: HashMap<_, _> = live
+                .iter()
+                .filter_map(|live| Some((live.id, live.shown_name(&registry)?)))
+                .collect();
+            let mut sessions: Vec<crate::model::TerminalId> = Vec::new();
             for id in registry.prompt_answering_automations()? {
                 sessions.extend(
                     registry
@@ -1186,16 +1191,15 @@ fn live_sessions(host: &SharedHost) -> Vec<board::LiveSession> {
                         .filter_map(|agent| agent.session.as_ref().map(|session| session.id())),
                 );
             }
-            Ok(sessions)
+            Ok((sessions, names))
         })
         .unwrap_or_default();
-    agent_execution::live_sessions(host)
-        .into_iter()
+    live.into_iter()
         .filter(|live| !reviewers.contains(&live.id))
         .map(|live| board::LiveSession {
             id: live.id,
             provider: live.provider,
-            title: live.title.or(live.terminal_title),
+            title: names.remove(&live.id),
             state: live.state,
             directory: std::fs::canonicalize(&live.directory).unwrap_or(live.directory),
         })

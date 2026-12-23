@@ -46,6 +46,7 @@ pub(super) mod browser_owners;
 mod channel_replay_tests;
 mod channel_retirement;
 mod chat_activity;
+pub(in crate::host) mod chat_names;
 mod command_rollback;
 pub(super) mod command_runs;
 mod command_schema;
@@ -736,17 +737,32 @@ impl Registry {
             .transpose()
     }
 
-    /// The channels that show no name yet: none given by a person, an agent
-    /// or their conversation.
+    /// The channels that may show no name yet: none given by a person, an
+    /// agent or their conversation. One named after a Muse conversation is
+    /// among them, since builds before Muse's own names were told from a
+    /// title saved those.
     pub(crate) fn unnamed_channels(&self) -> Result<Vec<ChannelId>, String> {
         self.db
             .prepare_cached(
                 "SELECT id FROM channels
-                  WHERE title = '' AND agent_title IS NULL AND internal = 0",
+                  WHERE agent_title IS NULL AND internal = 0
+                    AND (title = '' OR (title = ?1 AND title_source = ?2)
+                         OR (title_source = ?3 AND EXISTS (
+                               SELECT 1 FROM view_scopes s JOIN panes p ON p.scope = s.id
+                                WHERE s.channel = channels.id AND p.kind = 'chat'
+                                  AND p.provider = ?4)))",
             )
             .and_then(|mut statement| {
                 statement
-                    .query_map([], |row| row.get::<_, String>(0))?
+                    .query_map(
+                        params![
+                            crate::workspace_model::UNNAMED_CONVERSATION,
+                            ChannelTitleSource::Prompt as i64,
+                            ChannelTitleSource::Provider as i64,
+                            "muse",
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )?
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(|error| error.to_string())?
@@ -1764,10 +1780,15 @@ impl ChannelColumns {
             2 => ChannelTitleSource::Manual,
             _ => return Err("invalid stored channel title source".into()),
         };
-        let named_by_person = title_source == ChannelTitleSource::Manual && !self.title.is_empty();
+        // Builds before a chat could be a new one called one that opened with
+        // nothing to name it "Conversation", which is no name.
+        let unnamed = title_source == ChannelTitleSource::Prompt
+            && self.title == crate::workspace_model::UNNAMED_CONVERSATION;
+        let title = if unnamed { String::new() } else { self.title };
+        let named_by_person = title_source == ChannelTitleSource::Manual && !title.is_empty();
         let (title, title_source) = match &self.agent_title {
             Some(agent) if !named_by_person => (agent.clone(), ChannelTitleSource::Agent),
-            _ => (self.title, title_source),
+            _ => (title, title_source),
         };
         Ok(ModelChannel {
             title_source,

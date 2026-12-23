@@ -396,8 +396,8 @@ pub use conversation_titles::image_placeholder_prompt;
 pub(crate) use conversation_titles::UNNAMED_CONVERSATION;
 pub use conversation_titles::{
     ChatNames, NEW_CHAT, channel_title, channel_title_from_prompt,
-    channel_title_from_prompt_with_images, is_unnamed_chat, request_title,
-    request_title_with_images,
+    channel_title_from_prompt_with_images, is_unnamed_chat, names_task, request_title,
+    request_title_with_images, title_from_next_request,
 };
 
 /// The identity of a registry that has never been created.

@@ -116,6 +116,25 @@ pub fn request_title_with_images(prompt: &str, has_image: bool) -> Option<String
     best_task(lines).or(first)
 }
 
+/// Whether a request's short form names a task, so no later message of the
+/// conversation replaces it.
+pub fn names_task(title: &str) -> bool {
+    channel_title_from_prompt_with_images(title, true).is_some()
+}
+
+/// Keeps in `title` what a conversation's messages, given in turn, call it:
+/// the first that names a task, else the first with words.
+pub fn title_from_next_request(title: &mut Option<String>, prompt: &str, has_image: bool) {
+    if title.as_deref().is_some_and(names_task) {
+        return;
+    }
+    if let Some(next) = request_title_with_images(prompt, has_image)
+        && (title.is_none() || names_task(&next))
+    {
+        *title = Some(next);
+    }
+}
+
 /// Prefer a task-bearing instruction to greetings, quoted context, commands
 /// and pasted scaffolding. Equal candidates retain their original order.
 pub fn channel_title_from_prompt(prompt: &str) -> Option<String> {

@@ -36,21 +36,33 @@ pub fn store_path() -> Option<PathBuf> {
     crate::instance::project_dirs().map(|dirs| dirs.cache_dir().join("resume-catalog"))
 }
 
-/// The channel name the conversation `launch` resumes opens with: the first
-/// prompt in its transcript's head that names a task. `None` for a provider
-/// whose history this cannot locate by conversation, a missing, unreadable or
-/// linked transcript, or one with no such prompt within [`HEAD_BYTES`].
+/// The title the conversation `launch` resumes takes from its requests: the
+/// first in its transcript's head that names a task, else the first with
+/// words. `None` for a provider whose history this cannot locate by
+/// conversation, a missing, unreadable or linked transcript, or one with no
+/// request within [`HEAD_BYTES`].
 /// A device's daemon answers it for a device window
 /// ([`wire::Request::OpeningName`]).
 pub fn opening_name(launch: &chat::Launch) -> Option<String> {
+    if launch.provider == crate::agent::Provider::Muse {
+        return crate::agent::muse::request_title(launch);
+    }
     let path = crate::agent::native_history_path(launch)?;
+    let mut title = None;
     scan::first_prompt_with_images(
         launch.provider,
         &path,
         HEAD_BYTES,
         &AtomicBool::new(false),
-        crate::workspace_model::channel_title_from_prompt_with_images,
-    )
+        |prompt, has_image| {
+            crate::workspace_model::title_from_next_request(&mut title, prompt, has_image);
+            title
+                .as_deref()
+                .is_some_and(crate::workspace_model::names_task)
+                .then_some(())
+        },
+    );
+    title
 }
 
 /// Which of `directories` no longer exist, each looked at once.

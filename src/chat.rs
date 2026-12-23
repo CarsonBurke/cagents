@@ -4167,9 +4167,7 @@ impl OpeningTitle {
     pub fn provisional(&self) -> bool {
         match self {
             Self::Conversation | Self::Image => true,
-            Self::Prompt(title) => {
-                crate::workspace_model::channel_title_from_prompt_with_images(title, true).is_none()
-            }
+            Self::Prompt(title) => !crate::workspace_model::names_task(title),
         }
     }
 

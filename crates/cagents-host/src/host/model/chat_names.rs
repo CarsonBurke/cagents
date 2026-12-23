@@ -3,7 +3,11 @@
 //! the one name every listing, message and notification uses; see
 //! `workspace_model::ChatNames` for the order.
 use super::Registry;
-use crate::{agent_execution::agent_label, model::TerminalId, workspace_model::ChatNames};
+use crate::{
+    agent_execution::agent_label,
+    model::TerminalId,
+    workspace_model::{ChatNames, UNNAMED_CONVERSATION},
+};
 use rusqlite::{OptionalExtension, params};
 
 /// The names saved around one session.
@@ -81,7 +85,7 @@ impl Registry {
                 if source == Some(crate::model::ChannelTitleSource::Manual as i64) {
                     names.channel = title;
                 } else {
-                    names.learned = title;
+                    names.learned = title.filter(|title| title != UNNAMED_CONVERSATION);
                 }
             }
         }

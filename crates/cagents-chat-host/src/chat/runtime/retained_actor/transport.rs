@@ -1466,12 +1466,20 @@ impl RemoteActor {
             std::sync::TryLockError::WouldBlock => super::super::TitleUnavailable::Busy,
             std::sync::TryLockError::Poisoned(_) => super::super::TitleUnavailable::Poisoned,
         })?;
-        Ok(super::super::ConversationNaming {
+        Ok(Self::naming_of(&state))
+    }
+    /// What the conversation is called, from the helper's latest report.
+    pub fn title(&self) -> Option<String> {
+        let naming = Self::naming_of(&self.state());
+        naming.title().map(|(title, _)| title)
+    }
+    fn naming_of(state: &Resident) -> super::super::ConversationNaming {
+        super::super::ConversationNaming {
             session: state.session_id.clone(),
             provider: state.title.clone(),
             provider_cleared: false,
             opening: state.opening_title.clone(),
-        })
+        }
     }
     pub fn launch_account_scope(&self) -> Result<&crate::account::scope::LaunchAccountScope, &str> {
         self.0.launch_account_scope.as_ref().map_err(String::as_str)

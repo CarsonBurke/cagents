@@ -1412,10 +1412,12 @@ impl Handle {
             Owner::Remote(remote) => remote.state().agent_addresses.clone(),
         }
     }
+    /// What the conversation is called: the title its provider wrote, else
+    /// one from what it opened with ([`super::ConversationNaming::title`]).
     pub fn title(&self) -> Option<String> {
         match &self.0 {
             Owner::Local(local) => local.title(),
-            Owner::Remote(remote) => remote.state().title.clone(),
+            Owner::Remote(remote) => remote.title(),
         }
     }
     #[cfg(any(test, feature = "test-support"))]

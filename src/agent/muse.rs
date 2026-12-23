@@ -354,32 +354,36 @@ pub fn data_root(recipe: &crate::model::LaunchRecipe) -> Option<PathBuf> {
 /// took that name for a title. `None` keeps `saved`. It reads files, once for
 /// each conversation, so call it off the UI's thread.
 pub fn instead_of_own_name(launch: &crate::chat::Launch, saved: &str) -> Option<String> {
+    if saved.is_empty() || !opening(launch)?.is_own_name(saved) {
+        return None;
+    }
+    Some(request_title(launch).unwrap_or_else(|| Provider::Muse.chat_title().to_owned()))
+}
+
+/// The short form of the first request in the conversation of `launch`. It
+/// reads files, as [`instead_of_own_name`] does.
+pub fn request_title(launch: &crate::chat::Launch) -> Option<String> {
+    crate::workspace_model::request_title(opening(launch)?.request.as_deref()?)
+}
+
+fn opening(launch: &crate::chat::Launch) -> Option<Opening> {
     static READ: LazyLock<Mutex<HashMap<String, Opening>>> = LazyLock::new(Mutex::default);
     let id = launch.session_id.as_deref()?;
-    if launch.provider != Provider::Muse || saved.is_empty() {
+    if launch.provider != Provider::Muse {
         return None;
     }
     let known = READ.lock().unwrap_or_else(|p| p.into_inner()).get(id).cloned();
-    let opening = match known {
-        Some(opening) => opening,
-        None => {
-            let opening = Opening::read(&data_root(&launch.recipe)?, id).ok()?;
-            // A conversation with no request yet may still get one.
-            if opening.request.is_some() {
-                READ.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(id.to_owned(), opening.clone());
-            }
-            opening
-        }
-    };
-    opening.is_own_name(saved).then(|| {
-        opening
-            .request
-            .as_deref()
-            .and_then(crate::workspace_model::request_title)
-            .unwrap_or_else(|| Provider::Muse.chat_title().to_owned())
-    })
+    if known.is_some() {
+        return known;
+    }
+    let opening = Opening::read(&data_root(&launch.recipe)?, id).ok()?;
+    // A conversation with no request yet may still get one.
+    if opening.request.is_some() {
+        READ.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_owned(), opening.clone());
+    }
+    Some(opening)
 }
 
 /// Muse's ACP mode identifiers paired with their cagents names.

@@ -28,7 +28,7 @@ pub(super) use account_selection::selected_account;
 mod commands;
 pub(super) use commands::{command_recipient_mode, submit_command};
 mod directory;
-pub(super) use directory::{live_sessions, named};
+pub(super) use directory::{live_session, live_sessions, named};
 pub(super) mod mailbox;
 pub(super) mod observations;
 mod ownership;
