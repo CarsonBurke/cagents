@@ -257,6 +257,9 @@ pub enum Action {
     CancelAutomaticSend(CardId),
     CommandFinished(Target, u64, Result<(), String>),
     ProviderParkedBeforeSend(Target, u64),
+    /// The message the command carried was refused, with why, and nothing
+    /// sent under its key before reached the provider either.
+    MessageRefused(Target, u64, String),
     /// Sends again the message whose outcome was never confirmed under its
     /// key, which delivers it at most once.
     RetryUnconfirmed(Target, chat::DeliveryKey),
@@ -878,6 +881,7 @@ impl Action {
             Self::CancelAutomaticSend(..) => "CancelAutomaticSend",
             Self::CommandFinished(..) => "CommandFinished",
             Self::ProviderParkedBeforeSend(..) => "ProviderParkedBeforeSend",
+            Self::MessageRefused(..) => "MessageRefused",
             Self::RetryUnconfirmed(..) => "RetryUnconfirmed",
             Self::DismissUnconfirmed(..) => "DismissUnconfirmed",
             Self::CommandsDue(..) => "CommandsDue",
@@ -1107,6 +1111,7 @@ impl Action {
                 | Self::UpdatesAcknowledged(..)
                 | Self::CommandFinished(..)
                 | Self::ProviderParkedBeforeSend(..)
+                | Self::MessageRefused(..)
                 | Self::CommandsDue(..)
                 | Self::ChangesLoaded(..)
                 | Self::ChangesRecoloured(..)

@@ -2018,16 +2018,29 @@ pub struct TextCopySources {
 }
 
 impl Command {
-    /// A direct Oh My Pi submission waits for the provider's exact reply.
+    /// Whether the message this carries is answered by the provider's own
+    /// reply to it, rather than once it is written: one Oh My Pi is sent, or
+    /// one Codex is given for its running turn or its queue. Without that
+    /// reply the provider may have the message all the same, so its outcome
+    /// is unknown and not a refusal.
     pub fn awaits_prompt_receipt(&self, provider: crate::agent::Provider) -> bool {
-        provider == crate::agent::Provider::Omp
-            && matches!(
-                self,
+        use crate::agent::Provider;
+        matches!(
+            (provider, self),
+            (
+                Provider::Omp,
                 Self::Prompt {
                     mode: PromptMode::Send,
                     ..
                 }
+            ) | (
+                Provider::Codex,
+                Self::Prompt {
+                    mode: PromptMode::Steer | PromptMode::Queue,
+                    ..
+                }
             )
+        )
     }
 
     /// Whether the command gives the provider work: a turn, a reply to its

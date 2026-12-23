@@ -216,6 +216,29 @@ fn a_side_question_is_refused_before_it_reaches_a_provider() {
     assert!(!command.queries_file_changes());
 }
 
+/// A message whose outcome only the provider's reply tells is not taken for
+/// refused where that reply never comes.
+#[test]
+fn a_message_answered_by_its_own_reply_is_unknown_without_one() {
+    use super::PromptMode;
+    use crate::agent::Provider;
+    let awaits = |provider, mode| {
+        Command::Prompt {
+            text: "And the docs".into(),
+            attachments: Vec::new(),
+            mode,
+        }
+        .awaits_prompt_receipt(provider)
+    };
+    for mode in [PromptMode::Send, PromptMode::Steer, PromptMode::Queue] {
+        let send = mode == PromptMode::Send;
+        assert_eq!(awaits(Provider::Omp, mode), send, "{mode:?}");
+        assert_eq!(awaits(Provider::Codex, mode), !send, "{mode:?}");
+        assert!(!awaits(Provider::Claude, mode), "{mode:?}");
+    }
+    assert!(!Command::Interrupt.awaits_prompt_receipt(Provider::Codex));
+}
+
 #[test]
 fn transcript_part_ids_round_trip_and_reject_partial_claims() {
     let part = super::TranscriptPart {

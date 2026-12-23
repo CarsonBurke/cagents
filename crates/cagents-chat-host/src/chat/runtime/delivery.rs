@@ -20,8 +20,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
     collections::{HashMap, hash_map::Entry},
     path::{Path, PathBuf},
-    sync::Mutex,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 type Outcome = Result<(), Rejection>;
@@ -57,6 +57,76 @@ struct Ledger {
 pub struct Deliveries {
     ledger: Mutex<Ledger>,
     pending: Mutex<HashMap<Key, Pending>>,
+}
+
+/// What became of a message given under its key.
+pub enum Delivery {
+    Settled(Result<(), Rejection>),
+    /// The provider was given it, and has yet to answer.
+    Unanswered(Unanswered),
+}
+
+impl Delivery {
+    /// Waits for the provider's answer where it has yet to give one.
+    pub fn settle(self) -> Result<(), Rejection> {
+        match self {
+            Self::Settled(outcome) => outcome,
+            Self::Unanswered(unanswered) => unanswered.settle(),
+        }
+    }
+}
+
+/// A message the provider was given and has yet to answer. Its key stays
+/// claimed meanwhile, so that sending it again reads as not confirmed and
+/// gives it nothing twice. Dropped unsettled, it leaves the answer to the
+/// next request that asks for the key.
+pub struct Unanswered {
+    deliveries: Arc<Deliveries>,
+    key: Key,
+    answer: Option<(Reply, Option<Settled>)>,
+    unknown: fn() -> Rejection,
+    until: Instant,
+}
+
+/// Told whether a submission may have been taken.
+type Settled = Box<dyn FnOnce(bool) + Send>;
+
+impl Unanswered {
+    /// Waits for the provider's answer, as long as one is waited for, and
+    /// saves it.
+    pub fn settle(mut self) -> Result<(), Rejection> {
+        let Some((reply, settled)) = self.answer.take() else {
+            unreachable!("an answer is taken only as it settles");
+        };
+        let result = match reply.recv_deadline(self.until) {
+            Ok(result) => result,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Err((self.unknown)()),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                self.answer = Some((reply, settled));
+                return Err((self.unknown)());
+            }
+        };
+        if let Some(settled) = settled {
+            settled(!matches!(result, Err(Rejection::Refused(_))));
+        }
+        self.deliveries.finish(self.key, result)
+    }
+}
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        let Some((reply, settled)) = self.answer.take() else {
+            return;
+        };
+        if let Some(settled) = settled {
+            settled(true);
+        }
+        self.deliveries
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(self.key, Pending::Waiting(reply, self.unknown));
+    }
 }
 
 impl Deliveries {
@@ -99,34 +169,44 @@ impl Deliveries {
     /// proves the original attempt could safely be admitted again.
     #[cfg(test)]
     fn deliver(
-        &self,
+        self: &Arc<Self>,
         chat: TerminalId,
         key: DeliveryKey,
         wait: Duration,
         unknown: fn() -> Rejection,
         admit: impl FnOnce() -> Result<Reply, Rejection>,
     ) -> Outcome {
-        self.deliver_observed(chat, key, wait, unknown, || (admit(), |_| {}))
+        self.begin(chat, key, wait, unknown, false, || (admit(), |_| {}))
+            .settle()
     }
 
-    /// Observe this call's fresh submission before saving its outcome can
+    /// Gives a message under `key`, and returns once the provider has been
+    /// given it, not once it answers. `settled` hears whether this call's
+    /// fresh submission may have been taken, before saving its outcome can
     /// replace the actor's reply with a ledger error.
-    pub(crate) fn deliver_observed<F: FnOnce(bool)>(
-        &self,
+    ///
+    /// An earlier sending that is still unanswered comes first: its refusal
+    /// lets this one be admitted. With `aside`, for a caller that must not
+    /// wait here, its answer is returned as this sending's instead.
+    pub(crate) fn begin<F: FnOnce(bool) + Send + 'static>(
+        self: &Arc<Self>,
         chat: TerminalId,
         key: DeliveryKey,
         wait: Duration,
         unknown: fn() -> Rejection,
+        aside: bool,
         admit: impl FnOnce() -> (Result<Reply, Rejection>, F),
-    ) -> Outcome {
+    ) -> Delivery {
         let key = Key(chat, key);
         self.collect_replies();
         let earlier = {
             let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             match pending.entry(key) {
                 Entry::Occupied(mut entry) => match entry.get() {
-                    Pending::Sending => return Err(unknown()),
-                    Pending::Saving | Pending::Settled(_) => return Err(history_unavailable()),
+                    Pending::Sending => return Delivery::Settled(Err(unknown())),
+                    Pending::Saving | Pending::Settled(_) => {
+                        return Delivery::Settled(Err(history_unavailable()));
+                    }
                     Pending::Waiting(reply, _) => {
                         let reply = reply.clone();
                         entry.insert(Pending::Sending);
@@ -139,41 +219,45 @@ impl Deliveries {
                 }
             }
         };
-
-        let await_reply = |reply: Reply| match reply.recv_timeout(wait) {
-            Ok(result) => Ok(result),
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => Err(reply),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Ok(Err(unknown())),
+        let unanswered = |reply, settled| Unanswered {
+            deliveries: Arc::clone(self),
+            key,
+            answer: Some((reply, settled)),
+            unknown,
+            until: Instant::now() + wait,
         };
-        let earlier = earlier.map(await_reply);
+
         let retry = earlier.is_some();
-        let outcome = match earlier {
-            Some(Ok(Err(Rejection::Refused(_)))) | None => {
-                // A refusal lets us reuse an unsettled reservation. A disk
-                // ledger restored since then might already know this key.
-                if let Some(result) = self.reserve(key, retry) {
-                    return result;
+        if let Some(reply) = earlier {
+            let patience = if aside { Duration::ZERO } else { wait };
+            let earlier = match reply.recv_timeout(patience) {
+                Ok(result) => result,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Err(unknown()),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    let earlier = unanswered(reply, None);
+                    if aside {
+                        return Delivery::Unanswered(earlier);
+                    }
+                    // Dropped, it leaves the key to the next request.
+                    return Delivery::Settled(Err(unknown()));
                 }
-                let (reply, settled) = admit();
-                let outcome = match reply {
-                    Ok(reply) => await_reply(reply),
-                    Err(refusal) => Ok(Err(refusal)),
-                };
-                settled(!matches!(outcome, Ok(Err(Rejection::Refused(_)))));
-                outcome
+            };
+            if !matches!(earlier, Err(Rejection::Refused(_))) {
+                return Delivery::Settled(self.finish(key, earlier));
             }
-            Some(outcome) => outcome,
-        };
-
-        match outcome {
-            Err(reply) => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(key, Pending::Waiting(reply, unknown));
-                Err(unknown())
+        }
+        // A refusal lets us reuse an unsettled reservation. A disk
+        // ledger restored since then might already know this key.
+        if let Some(result) = self.reserve(key, retry) {
+            return Delivery::Settled(result);
+        }
+        let (reply, settled) = admit();
+        match reply {
+            Ok(reply) => Delivery::Unanswered(unanswered(reply, Some(Box::new(settled)))),
+            Err(rejection) => {
+                settled(!matches!(rejection, Rejection::Refused(_)));
+                Delivery::Settled(self.finish(key, Err(rejection)))
             }
-            Ok(result) => self.finish(key, result),
         }
     }
 
@@ -521,7 +605,7 @@ mod tests {
 
     #[test]
     fn a_send_asked_for_again_waits_on_the_first_instead_of_sending_twice() {
-        let deliveries = Deliveries::in_memory().unwrap();
+        let deliveries = Arc::new(Deliveries::in_memory().unwrap());
         let chat = TerminalId::new();
         let key = DeliveryKey::new_v4();
         let (acknowledge, admit) = admitted();
@@ -554,8 +638,54 @@ mod tests {
     }
 
     #[test]
+    fn a_message_given_aside_holds_its_key_until_the_provider_answers() {
+        const LONG: Duration = Duration::from_secs(60);
+        let deliveries = Arc::new(Deliveries::in_memory().unwrap());
+        let chat = TerminalId::new();
+        let begin = |key, admit: Box<dyn FnOnce() -> Result<Reply, Rejection>>| {
+            let (hear, heard) = crossbeam_channel::bounded(1);
+            let delivery = deliveries.begin(chat, key, LONG, unknown, true, || {
+                (admit(), move |taken: bool| hear.send(taken).unwrap())
+            });
+            (delivery, heard)
+        };
+        let twice = || -> Result<Reply, Rejection> { panic!("sent twice") };
+
+        for answer in [Ok(()), Err(Rejection::Refused("the turn ended".into()))] {
+            let key = DeliveryKey::new_v4();
+            let (acknowledge, admit) = admitted();
+            let (delivery, heard) = begin(key, Box::new(admit));
+            let Delivery::Unanswered(unanswered) = delivery else {
+                panic!("it returned before the provider answered");
+            };
+            // Sent again meanwhile, it is not confirmed, and is given once.
+            let (again, _) = begin(key, Box::new(twice));
+            assert!(matches!(again, Delivery::Settled(Err(error)) if error == unknown()));
+            assert!(heard.is_empty(), "the work is still under way");
+            acknowledge.send(answer.clone()).unwrap();
+            assert_eq!(unanswered.settle(), answer);
+            assert_eq!(heard.try_recv(), Ok(answer.is_ok()));
+            assert!(deliveries.pending.lock().unwrap().is_empty());
+        }
+
+        // Nobody waits for this answer: the next to ask has it, without
+        // being kept waiting for it either.
+        let key = DeliveryKey::new_v4();
+        let (acknowledge, admit) = admitted();
+        let (delivery, heard) = begin(key, Box::new(admit));
+        drop(delivery);
+        assert_eq!(heard.try_recv(), Ok(true), "it may have been taken");
+        let (again, _) = begin(key, Box::new(twice));
+        assert!(matches!(again, Delivery::Unanswered(_)));
+        acknowledge.send(Ok(())).unwrap();
+        assert_eq!(again.settle(), Ok(()));
+        let (again, _) = begin(key, Box::new(twice));
+        assert!(matches!(again, Delivery::Settled(Ok(()))));
+    }
+
+    #[test]
     fn a_refused_send_is_sent_again_when_asked_for_again() {
-        let deliveries = Deliveries::in_memory().unwrap();
+        let deliveries = Arc::new(Deliveries::in_memory().unwrap());
         let chat = TerminalId::new();
         let key = DeliveryKey::new_v4();
         let (acknowledge, admit) = admitted();
@@ -583,7 +713,7 @@ mod tests {
 
     #[test]
     fn an_outcome_that_can_no_longer_be_learned_is_never_sent_again() {
-        let deliveries = Deliveries::in_memory().unwrap();
+        let deliveries = Arc::new(Deliveries::in_memory().unwrap());
         let chat = TerminalId::new();
         let key = DeliveryKey::new_v4();
         let (acknowledge, admit) = admitted();
@@ -615,7 +745,7 @@ mod tests {
 
     #[test]
     fn only_recent_keys_are_remembered() {
-        let deliveries = Deliveries::in_memory().unwrap();
+        let deliveries = Arc::new(Deliveries::in_memory().unwrap());
         let chat = TerminalId::new();
         let first = DeliveryKey::new_v4();
         let (acknowledge, admit) = admitted();
@@ -653,7 +783,7 @@ mod tests {
 
     #[test]
     fn a_full_ledger_preserves_unsettled_sends_and_collects_late_replies() {
-        let deliveries = Deliveries::in_memory().unwrap();
+        let deliveries = Arc::new(Deliveries::in_memory().unwrap());
         let chat = TerminalId::new();
         let mut acknowledgements = Vec::new();
         for _ in 0..KEPT_PER_CHAT {
@@ -678,7 +808,7 @@ mod tests {
 
     #[test]
     fn a_write_failure_keeps_the_acknowledgement_for_the_next_request() {
-        let deliveries = Deliveries::in_memory().unwrap();
+        let deliveries = Arc::new(Deliveries::in_memory().unwrap());
         let chat = TerminalId::new();
         let key = DeliveryKey::new_v4();
         deliveries
@@ -718,7 +848,7 @@ mod tests {
 
     #[test]
     fn a_failed_reservation_refuses_work_and_leaves_the_key_retryable() {
-        let deliveries = Deliveries::in_memory().unwrap();
+        let deliveries = Arc::new(Deliveries::in_memory().unwrap());
         let chat = TerminalId::new();
         let key = DeliveryKey::new_v4();
         deliveries
@@ -752,7 +882,7 @@ mod tests {
     fn restoration_preserves_disk_history_and_deliveries_made_in_memory() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("deliveries.sqlite3");
-        let disk = Deliveries::at(&path).unwrap();
+        let disk = Arc::new(Deliveries::at(&path).unwrap());
         let chat = TerminalId::new();
         let on_disk = DeliveryKey::new_v4();
         let in_memory = DeliveryKey::new_v4();
@@ -761,7 +891,7 @@ mod tests {
         acknowledge.send(Ok(())).unwrap();
         assert_eq!(disk.deliver(chat, on_disk, WAIT, unknown, admit), Ok(()));
 
-        let fallback = Deliveries::in_memory().unwrap();
+        let fallback = Arc::new(Deliveries::in_memory().unwrap());
         assert!(
             fallback.restore_at(&path).is_err(),
             "the disk ledger is busy"
@@ -791,7 +921,7 @@ mod tests {
         );
         drop(fallback);
 
-        let reopened = Deliveries::at(&path).unwrap();
+        let reopened = Arc::new(Deliveries::at(&path).unwrap());
         for key in [on_disk, in_memory, in_flight] {
             assert_eq!(
                 reopened.deliver(chat, key, WAIT, unknown, do_not_send),
@@ -804,7 +934,7 @@ mod tests {
     fn a_late_fallback_refusal_cannot_erase_an_earlier_disk_receipt() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("deliveries.sqlite3");
-        let disk = Deliveries::at(&path).unwrap();
+        let disk = Arc::new(Deliveries::at(&path).unwrap());
         let chat = TerminalId::new();
         let key = DeliveryKey::new_v4();
         let (acknowledge, admit) = admitted();
@@ -812,7 +942,7 @@ mod tests {
         assert_eq!(disk.deliver(chat, key, WAIT, unknown, admit), Ok(()));
         drop(disk);
 
-        let fallback = Deliveries::in_memory().unwrap();
+        let fallback = Arc::new(Deliveries::in_memory().unwrap());
         let (late, admit) = admitted();
         assert_eq!(
             fallback.deliver(chat, key, Duration::ZERO, unknown, admit),
@@ -830,7 +960,7 @@ mod tests {
     fn disk_ledger_uses_versioned_schema_and_wal_with_normal_sync() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("deliveries.sqlite3");
-        let deliveries = Deliveries::at(&path).unwrap();
+        let deliveries = Arc::new(Deliveries::at(&path).unwrap());
         {
             let ledger = deliveries.ledger.lock().unwrap();
             let db = &ledger.db;
@@ -865,7 +995,7 @@ mod tests {
         let pending = DeliveryKey::new_v4();
         let refused = DeliveryKey::new_v4();
         {
-            let deliveries = Deliveries::at(&path).unwrap();
+            let deliveries = Arc::new(Deliveries::at(&path).unwrap());
             assert!(
                 Deliveries::at(&path).is_err(),
                 "only the owner may settle reservations"
@@ -887,7 +1017,7 @@ mod tests {
                 Err(Rejection::Refused("busy".into()))
             );
         }
-        let deliveries = Deliveries::at(&path).unwrap();
+        let deliveries = Arc::new(Deliveries::at(&path).unwrap());
         let do_not_send = || panic!("an earlier send may have reached the provider");
         assert_eq!(
             deliveries.deliver(chat, accepted, WAIT, unknown, do_not_send),

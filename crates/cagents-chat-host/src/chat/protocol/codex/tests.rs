@@ -2651,6 +2651,63 @@ fn native_queue_rejection_and_stale_pages_never_publish_false_previews() {
 }
 
 #[test]
+fn codex_answers_each_steered_and_queued_message_by_its_own_request() {
+    let mut adapter = adapter();
+    adapter.observe_scalar_busy(true);
+    adapter.history_turn = Some("active".into());
+    adapter.turn_boundary.confirm_start("active");
+    let send = |adapter: &mut Codex, text: &str, mode| {
+        let step = adapter
+            .command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode,
+            })
+            .unwrap();
+        let request = step.writes[0]["id"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            step.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Pending(pending)) if pending == request
+        ));
+        request
+    };
+    for mode in [PromptMode::Steer, PromptMode::Queue] {
+        let refused = send(&mut adapter, "refused", mode);
+        let taken = send(&mut adapter, "taken", mode);
+        // Codex may answer them in either order, each by name.
+        let step = adapter.receive(json!({"id":taken,"result":{}})).unwrap();
+        assert!(matches!(
+            step.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Settled { request, result: Ok(()) }) if request == taken
+        ));
+        let step = adapter
+            .receive(json!({"id":refused,"error":{"code":-32600,"message":"not now"}}))
+            .unwrap();
+        let error = "Codex RPC error: not now";
+        assert!(matches!(
+            step.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Settled { request, result: Err(reason) })
+                if request == refused && reason == error
+        ));
+        // The conversation says the same of it, as of a message refused
+        // before it is sent.
+        assert!(step.events.iter().any(|event| matches!(
+            event,
+            Event::Error { message, fatal: false } if message == error
+        )));
+    }
+    // Starting a message the queue holds is no message of its own.
+    let started = adapter
+        .command(Command::StartQueued { id: "q1".into() })
+        .unwrap();
+    assert!(started.prompt_acknowledgement.is_none());
+    let refused = adapter
+        .receive(json!({"id":started.writes[0]["id"],"error":{"code":-32600,"message":"gone"}}))
+        .unwrap();
+    assert!(refused.prompt_acknowledgement.is_none());
+}
+
+#[test]
 fn fast_mode_acknowledgements_preserve_model_and_effort_and_reject_false_state() {
     let mut adapter = adapter();
     adapter.fast_models.insert("model".into());

@@ -250,6 +250,7 @@ impl Adapter for Codex {
                     pending,
                     Pending::Turn { .. }
                         | Pending::QueueAdd
+                        | Pending::QueueStart
                         | Pending::QueueList
                         | Pending::LoginRecovery { .. }
                 )
@@ -276,13 +277,7 @@ impl Adapter for Codex {
             return Err("A correlated Codex run requires one idle direct prompt".into());
         }
         let mut step = self.command(command)?;
-        let request = step
-            .writes
-            .iter()
-            .find(|frame| frame["method"] == "turn/start")
-            .and_then(|frame| frame["id"].as_str())
-            .ok_or("Codex did not create the prompt request")?
-            .to_owned();
+        let request = sent_request(&step, "turn/start")?;
         self.execution = Some(Execution {
             run,
             request: request.clone(),
@@ -349,10 +344,12 @@ impl Adapter for Codex {
                     }
                     PromptMode::Steer => {
                         let turn = self.turn().ok_or("There is no known active Codex turn to steer")?;
-                        self.call(&mut step, "turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"input":input}), Pending::Other)?;
+                        self.call(&mut step, "turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"input":input}), Pending::Steer)?;
+                        step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(sent_request(&step, "turn/steer")?));
                     }
                     PromptMode::Queue => {
                         self.call(&mut step, "thread/queue/add", json!({"threadId":self.thread,"clientUserMessageId":uuid::Uuid::new_v4().to_string(),"input":input}), Pending::QueueAdd)?;
+                        step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(sent_request(&step, "thread/queue/add")?));
                         step.events.push(Event::Status { busy: self.activity.is_busy(), detail: "Submitting to Codex's native queue".into() });
                     }
                 }
@@ -390,7 +387,7 @@ impl Adapter for Codex {
                 if !self.queue_available || !self.direct_input { return Err("Codex queue controls are unavailable".into()); }
                 let (method, id, pending) = match operation {
                     Command::RemoveQueued { id } => ("thread/queue/delete", id.clone(), Pending::QueueDelete(id)),
-                    Command::StartQueued { id } => ("thread/queue/start", id, Pending::QueueAdd),
+                    Command::StartQueued { id } => ("thread/queue/start", id, Pending::QueueStart),
                     _ => unreachable!(),
                 };
                 self.call(&mut step, method, json!({"threadId":self.thread,"queuedSubmissionId":id}), pending)?;
