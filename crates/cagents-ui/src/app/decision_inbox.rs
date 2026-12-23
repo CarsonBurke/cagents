@@ -327,8 +327,9 @@ pub(super) struct DecisionEntry {
 pub(super) struct DecisionQueue {
     pub entries: Vec<DecisionEntry>,
     /// Panes of the other agents waiting for the user: ones in a terminal,
-    /// and chats whose agent asked to schedule work. They are answered in
-    /// their own way, so no triage follows them.
+    /// chats whose agent asked to schedule work, and chats out of sight that
+    /// say only that they wait, as one with a form to fill in does. They are
+    /// answered in their own way, so no triage follows them.
     pub asking: Vec<CardId>,
     /// A pane of each conversation whose last run went wrong and was not
     /// dealt with since.
@@ -622,9 +623,8 @@ fn runtime_is_connected(runtime: &Runtime) -> bool {
 }
 
 /// Live pending decision state captured before clearing `agent_activity` on
-/// disconnect. Preserves structured `RequestKind::Consent` (whose `.wait()` is
-/// `ActivityState::Waiting`) when hydrated requests were present, and preserves
-/// hidden `Approval | Plan | Question` activity otherwise.
+/// disconnect: the request on screen, and otherwise whatever the chat said it
+/// waits for. A form to fill in says only [`ActivityState::Waiting`].
 pub(super) fn pending_activity_before_disconnect(
     runtime: &Runtime,
     card_activity: Option<crate::agent::Activity>,
@@ -636,7 +636,7 @@ pub(super) fn pending_activity_before_disconnect(
     }
     card_activity
         .map(|activity| activity.state)
-        .filter(|state| is_structured_decision_state(*state))
+        .filter(|state| state.waits_on_user())
 }
 
 /// Answers "Next decision" while nothing waits, and the way through the
@@ -934,7 +934,7 @@ impl Cagents {
                     .sidebar_state
                     .card_activity(card)
                     .map(|entry| entry.state)
-                    .filter(|state| is_structured_decision_state(*state))
+                    .filter(|state| state.waits_on_user())
                 {
                     let replace = disconnected_requests.is_none_or(|(existing, _)| {
                         decision_activity_rank(activity) > decision_activity_rank(existing)
@@ -2118,6 +2118,49 @@ mod tests {
         report_activity(&mut app, chat, ActivityState::Working);
         assert_eq!(counted(&app), (0, 0));
         assert!(!app.decision_inbox_outdated_by(chat, session));
+    }
+
+    /// A form to fill in counts and is reached on screen, out of sight, and
+    /// once the chat's connection drops, as an approval is.
+    #[test]
+    fn a_form_out_of_sight_stays_counted_when_its_chat_disconnects() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (asking, target, session) = add_live_chat(&mut app, "asking");
+        let (elsewhere, _, _) = add_live_chat(&mut app, "elsewhere");
+        show_chat(&mut app, asking, true);
+        let form = sample_request(RequestKind::Consent, "form", "Fill in", "Which region?");
+        publish_requests(&mut app, asking, vec![form]);
+        assert_eq!(app.sidebar_state.decisions().pending, 1);
+
+        show_chat(&mut app, asking, false);
+        report_activity(&mut app, asking, ActivityState::Waiting);
+        assert_eq!(app.sidebar_state.decisions().pending, 1);
+        assert_eq!(app.agents_to_look_at().stop_count(), 1);
+        drop(app.focus_workspace_card(elsewhere));
+        drop(app.open_next_decision());
+        assert_eq!(app.workspace.focused(), Some(asking));
+
+        drop(app.focus_workspace_card(elsewhere));
+        show_chat(&mut app, asking, false);
+        let handle = app.chat_runtime(target).unwrap().handle().cloned().unwrap();
+        handle.disconnect_for_test();
+        let pending = pending_activity_before_disconnect(
+            app.chat_runtime(target).unwrap(),
+            app.sidebar_state.card_activity(asking),
+        );
+        assert_eq!(pending, Some(ActivityState::Waiting));
+        app.decision_inbox
+            .note_disconnected(asking, session, pending);
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .set_disconnected_for_test(true);
+        app.observe_agent_activity_for_card(asking, None);
+        app.sync_decision_inbox_summary();
+        let decisions = app.sidebar_state.decisions();
+        assert_eq!((decisions.pending, decisions.needs_refresh), (0, 1));
+        assert_eq!(app.agents_to_look_at().stop_count(), 1);
+        drop(app.open_next_decision());
+        assert_eq!(app.workspace.focused(), Some(asking));
     }
 
     /// A chat on screen says it waits before its request arrives, and leaves
