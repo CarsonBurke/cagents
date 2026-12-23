@@ -1,6 +1,6 @@
 ---
 name: cagents
-description: Use when working through the cagents CLI, for separate agent sessions, messaging other sessions, finding which session has a pull request, or Linear tickets.
+description: Use when working through the cagents CLI, for separate agent sessions, messaging other sessions, finding which session has a pull request, or Linear tickets. In any chat, end work the user asked for by saying in a sentence or two what is different now, with before and after pictures of a visible change (`![Before](/absolute/path.png)`), and what you didn't check.
 ---
 
 - `cagents <command> --help` is the reference. Use `--json` when you will parse the output; on `ls`, `whoami`, `transcript`, `work` and `agent list`, `--fields id,state` returns only the fields you name, as JSON.
@@ -14,7 +14,7 @@ description: Use when working through the cagents CLI, for separate agent sessio
 - `cagents pane order [--pane PANE] --before PANE|--after PANE|--first|--last` moves a pane within its channel's strip, and `cagents pane width WIDTH [--pane PANE]` sizes it (`0.5`, `50%` or `1/2` of the strip, at least a third); leave `--pane` out for your own. `cagents channel order [--channel CHANNEL] --before|--after CHANNEL|--first|--last` moves a channel within its project's sidebar list, such as grouping the channels you made for one task. You arrange what you could rename; with full approvals, `cagents project order PATH --before|--after PROJECT|--first|--last` moves projects too. Arrange only to make room for or group your own work: the user's later drag always wins, so don't undo it.
 - `cagents work` lists this project's worktrees and branches in progress, with their pull requests and sessions. `cagents work show 123` (or a pull request's URL, or a branch) says which session holds it (the last to open, push to or edit it), what that session is doing now, and who else worked on it. Look there instead of asking around.
 - `cagents ls --channel` lists the sessions in your channel, including those whose provider has exited, such as from a usage limit. `cagents transcript SESSION` reads one's conversation, newest last; follow its `--before` hint for earlier messages. When a session has exited, or you need what it already did, read its transcript; `cagents resume SESSION` reopens an exited agent you started.
-- A spawned agent knows only its prompt.
+- A spawned agent knows only its prompt, and the user reads your chat, not its. For a visible change, ask it for pictures by absolute path; look at them, then put the result, the pictures and what it didn't check in your own answer.
 - A timeout does not mean a submission failed, and submitting again runs the work twice. If you must retry, reuse the reported `--idempotency-key`.
 - Judge a run by its state, not by how idle it looks. `Waiting` means it asked something; see `cagents agent requests`.
 - Don't approve for an agent what the user would have had to approve for you, or loosen its permissions so it can run unattended.
@@ -41,7 +41,13 @@ description: Use when working through the cagents CLI, for separate agent sessio
 - Downloads are saved in the person's Downloads folder under `cagents/`, renamed `name (1).ext` rather than replacing a file. Pass `eventsEnabled: true` to `Browser.setDownloadBehavior` to get `Browser.downloadProgress`, whose completed event names the saved file in `filePath`; `behavior: "allow"` with a `downloadPath` saves into a directory of your choosing instead, under the page's own name, which may replace a file there.
 - When the user takes a pane over, your sessions on it are detached, and commands sent on them answer "the person took over this page". Leave it to them: check `cagents browser list` and wait until it is yours again, rather than opening another pane for the same page. While it is theirs, or after you end, the list leaves out its address and title. Your panes share your own browser profile, so a person in one you hand over is signed in to your browser profile, with whatever accounts you signed in to there.
 
+## The end of the work
+
+- When what the user asked for is done, your last answer shows it: in a sentence or two what is different for them now, then what you didn't check. Claim only what you saw work, and leave out how you got there.
+- If something visible changed, put `![Before](/absolute/before.png)` and `![After](/absolute/after.png)` in that answer, each on a line of its own and of the same state. Only a picture written this way shows in the chat; a path or a tool's output doesn't. Without a Before, show the After and don't stage one.
+- Save pictures where they outlast the work, such as `~/.local/share/cagents/pictures/`, under names of their own: a temporary folder is emptied and a worktree removed. Picture only what changed, with nothing private in view, and don't upload pictures to show them here.
+
 ## Pages in the conversation
 
-- When a result is about numbers or comparisons, such as a report, a benchmark, a chart or a before/after, make it a self-contained HTML page and run `cagents artifact show report.html --title "…"`. The user sees it as a card in this conversation and opens it in a browser. Prose, lists, short code and small tables read better as Markdown in your reply, so keep those there.
+- When a result is about numbers or comparisons, such as a report, a benchmark or a chart, make it a self-contained HTML page and run `cagents artifact show report.html --title "…"`. The user sees it as a card in this conversation and opens it in a browser. Prose, lists, short code and small tables read better as Markdown in your reply, so keep those there.
 - Keep the page under 1 MiB with its styles, scripts and data inline: it may be opened without a network. cagents keeps a copy, so show it again after you change it.
