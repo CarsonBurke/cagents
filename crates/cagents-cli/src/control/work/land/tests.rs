@@ -212,8 +212,8 @@ fn a_commit_is_given_with_where_it_goes() {
     use clap::Parser;
 
     let parses = |arguments: &[&str]| {
-        let program = ["cagents", "work"].iter();
-        Cli::try_parse_from(program.chain(arguments)).is_ok()
+        let program = ["cagents", "work"].into_iter();
+        Cli::try_parse_from(program.chain(arguments.iter().copied())).is_ok()
     };
     for verb in ["land", "open-pr"] {
         assert!(parses(&[verb, "fix/login"]));
