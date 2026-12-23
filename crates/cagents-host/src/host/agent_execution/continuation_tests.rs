@@ -2827,7 +2827,7 @@ fn an_agent_in_a_terminal_goes_on_under_an_account_with_room() {
         return;
     }
     let (agent, console) = LimitedAgent::in_a_terminal(|_, _| {});
-    agent.chat.choose_mode(agent.chat.chat.id, "plan");
+    agent.chat.choose_mode_unadmitted("plan");
     let run = agent.stopped_and_undecided();
     let original = agent.chat.handle(agent.chat.chat.id);
     agent.chat.hold(false);
@@ -2895,12 +2895,27 @@ fn an_agent_in_a_terminal_cut_off_by_a_reboot_goes_on() {
     let (mut agent, console) = LimitedAgent::in_a_terminal(|_, _| {});
     let accounts = &agent.chat.accounts;
     accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
-    agent.chat.choose_mode(agent.chat.chat.id, "plan");
+    agent.chat.choose_mode_unadmitted("plan");
     let run = agent.submit("HOLD_UNTIL_INTERRUPT");
     eventually("the turn beginning", || {
         agent.chat.root.join("turn-open").exists()
     });
+    eventually("the turn being recorded", || {
+        let state = agent.registry(|registry| registry.agent_run(run).unwrap().state);
+        state == RunState::Running
+    });
+    // A retained provider's record names its conversation. The pane can't.
+    with_registry(&agent.chat.host, |registry| {
+        let bound = registry.agent(agent.agent)?.session;
+        let named = HostedSession::Chat(agent.chat.chat.clone());
+        registry
+            .bind_agent(agent.agent, bound.as_ref(), named)
+            .map(drop)
+    })
+    .unwrap();
     agent.chat.keep_history(&[]);
+    // The next daemon learns the mode it is at work with.
+    keep_modes(&agent.chat.host);
     // The next look must not find it before the daemon is gone.
     agent.chat.courier = None;
     cut_off_at_exit(&agent.chat.host);
@@ -2934,8 +2949,15 @@ fn an_agent_in_a_terminal_whose_move_fails_has_a_console_again() {
     agent.chat.settled();
     assert!(console.worker.is_completed());
     assert!(matches!(agent.shown(), crate::model::CardKind::Chat(_)));
-    let next = agent.submit("and then this");
-    agent.assert_succeeded(next);
+    let (next, start) = super::super::prompt(
+        &agent.chat.host,
+        &Authority::default(),
+        follow_up(agent.agent, "and then this"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(start, Start::Sent { resumed: true });
+    agent.assert_succeeded(next.run.id);
     assert_ne!(agent.console().session, console.session);
 }
 
