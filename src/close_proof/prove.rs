@@ -45,6 +45,8 @@ pub fn unadopted_refusal(pid: i32) -> String {
 
 /// How Close says that a pane's agent still runs without its console. A window
 /// knows by it that ending the agent, once the person agrees, closes the pane.
+/// A device's daemon sends only this sentence, so it is part of what the two
+/// sides agree on: a window must know it from an older or a newer daemon.
 const HELD_AGENT: &str = "This pane's agent may still be working, but its console couldn't reconnect, so the pane was kept.";
 
 /// Only a person's own shell may close an agent, and only one a person started.
