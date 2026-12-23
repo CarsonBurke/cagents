@@ -2228,21 +2228,29 @@ fn restore_actor_for_start(
         replacing.map_or(CloseAuthority::Source, CloseAuthority::Attachment),
     );
     if let Err(error) = &result {
-        let console = publish_snapshot
-            && Handle::inspect_remote(&owner, proof.clone()).is_ok_and(|inspection| {
-                inspection.state.owns_work
-                    && !inspection.state.completed
-                    && !inspection.state.close.closing
-                    && !inspection.state.close.exited
-                    && inspection
-                        .execution_console
-                        .as_ref()
-                        .and_then(crate::agent_execution::console_agent)
-                        .is_some()
-            });
+        let inspection = publish_snapshot
+            .then(|| Handle::inspect_remote(&owner, proof.clone()).ok())
+            .flatten();
+        let console = inspection.as_ref().is_some_and(|inspection| {
+            inspection.state.owns_work
+                && !inspection.state.completed
+                && !inspection.state.close.closing
+                && !inspection.state.close.exited
+                && inspection
+                    .execution_console
+                    .as_ref()
+                    .and_then(crate::agent_execution::console_agent)
+                    .is_some()
+        });
         let pending = pending_console_relaunch(host, client, requested.id);
         if publish_snapshot && (console || pending) {
-            host.lock().unwrap_or_else(|p| p.into_inner()).retain_startup_recovery(format!("The retained agent's console could not reconnect; its provider and accepted work remain owned: {error}"));
+            let (mut sources, runs) = inspection.map_or_else(Default::default, |inspection| {
+                let mut sources = inspection.previous_sources;
+                sources.push(inspection.source);
+                (sources, Some(inspection.state.retained_runs))
+            });
+            sources.push(requested.clone());
+            super::console_relaunch::hold(host, requested.id, sources, runs, &error.to_string());
         }
     }
     result
@@ -2664,7 +2672,12 @@ fn restore_actor_inner(
             .insert(id, identity.instance);
         state.chat_presentation.set_has_deferred_native(true);
     }
-    state.native_adoption_failures.clear(id);
+    if publish_snapshot {
+        state.settle_native_adoption(id);
+    } else {
+        // An attachment made to close it settles nothing until it has closed.
+        state.native_adoption_failures.clear(id);
+    }
     state.inventory_changed();
     drop(state);
     drop(retired);
@@ -3034,7 +3047,15 @@ fn close_with_target_inner(
                     ));
                 }
                 Some(owner) if !chat::native_holder::retire_abandoned(owner)? => {}
-                _ => return super::settle_lost_execution(host, requested, &proof),
+                _ => {
+                    let console = settle_lost_actor(host, requested, &proof, || {
+                        super::console_relaunch::close_orphaned(host, requested, &proof)
+                    })?;
+                    if let Some(console) = console {
+                        console.retire(host);
+                    }
+                    return Ok(());
+                }
             }
         }
         if let Some(exited) = exited {
@@ -3183,31 +3204,22 @@ fn close_with_target_inner(
                     let holds = super::Holds::Running;
                     return Err(super::lost_execution_refusal(&source, holds));
                 }
-                // The actor's roster cannot see a paired console, which runs
-                // outside it. That console's own worker still answers an
-                // exact close, and its receipt proves the console ended; the
-                // roster proves the rest.
-                let actor = Session {
-                    terminal: None,
-                    ..source.clone()
-                };
-                // Everything that can still refuse comes before the console
-                // is closed, so a refused Close keeps the pane as it was.
-                super::refuse_scheduled_agent(host, &actor)?;
-                if let Some(holds) = super::what_holds(host, &actor, &proof)? {
-                    return Err(super::lost_execution_refusal(&source, holds));
-                }
-                if let Some((terminal, worker)) = &paired {
+                let console = settle_lost_actor(host, &source, &proof, || {
+                    let Some((terminal, worker)) = &paired else {
+                        return super::console_relaunch::close_attached(host, source.id, &proof);
+                    };
                     target
                         .require_current(host)
                         .map_err(|error| error.message)?;
                     close_paired_worker(host, terminal, worker, &proof)?;
-                }
-                super::settle_lost_execution(host, &actor, &proof)?;
+                    Ok(None)
+                })?;
                 let paired = paired.as_ref();
-                return remove_closed_resident(
-                    host, &proof, &source, &target, paired, ending, authority,
-                );
+                remove_closed_resident(host, &proof, &source, &target, paired, ending, authority)?;
+                if let Some(console) = console {
+                    console.retire(host);
+                }
+                return Ok(());
             }
         };
     verify_close_ownership(
@@ -3275,8 +3287,12 @@ fn close_with_target_inner(
         handle.close()?;
     }
     authority.require_current(host, &target)?;
+    let mut unpaired = None;
     if let Some((terminal, worker)) = &paired {
         close_paired_worker(host, terminal, worker, &proof)?;
+    } else if ending == Ending::Closed {
+        // A console its helper was never paired with has no other owner.
+        unpaired = super::console_relaunch::close_attached(host, source.id, &proof)?;
     }
     authority.require_current(host, &target)?;
     if let Some(verified) = retired {
@@ -3297,7 +3313,37 @@ fn close_with_target_inner(
         paired.as_ref(),
         ending,
         authority,
-    )
+    )?;
+    if let Some(console) = unpaired {
+        console.retire(host);
+    }
+    Ok(())
+}
+
+/// Settles an actor that died without its retirement, once nothing of it can
+/// still run.
+///
+/// The actor's roster cannot see a paired console, which runs outside it. The
+/// console's own evidence proves that it ended; the roster proves the rest.
+/// Everything that can still refuse comes before `close_console`, so a refused
+/// Close keeps the pane as it was.
+fn settle_lost_actor<T>(
+    host: &SharedHost,
+    source: &Session,
+    proof: &HostSessionProof,
+    close_console: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let actor = Session {
+        terminal: None,
+        ..source.clone()
+    };
+    super::refuse_scheduled_agent(host, &actor)?;
+    if let Some(holds) = super::what_holds(host, &actor, proof)? {
+        return Err(super::lost_execution_refusal(source, holds));
+    }
+    let console = close_console()?;
+    super::settle_lost_execution(host, &actor, proof)?;
+    Ok(console)
 }
 
 /// Closes a retained actor's paired console through its own worker, unless
@@ -3406,7 +3452,7 @@ fn remove_closed_resident(
         {
             state.native_actor_startups.remove(&source.id);
         }
-        state.native_adoption_failures.clear(source.id);
+        state.settle_native_adoption(source.id);
         if let Some(notifications) = state.services.notifications() {
             match ending {
                 Ending::Closed => notifications.retire(source.id),
@@ -3640,7 +3686,7 @@ fn close_verified_unattached(
         if pair.is_some() {
             state.retire_terminal(requested.id);
         }
-        state.native_adoption_failures.clear(requested.id);
+        state.settle_native_adoption(requested.id);
         if let Some(notifications) = state.services.notifications() {
             match ending {
                 Ending::Closed => notifications.retire(requested.id),

@@ -64,6 +64,162 @@ fn detached(proof: &HostSessionProof) -> TerminalContinuity {
     }
 }
 
+/// Holds the agent of the conversation `id` by itself after its console could
+/// not reconnect. A console failure cannot turn retained provider work into an
+/// unproven run, so the startup sweep keeps leaving what its helper owns alone.
+pub(super) fn hold(
+    host: &SharedHost,
+    id: TerminalId,
+    sources: Vec<Session>,
+    runs: Option<Vec<crate::model::RunId>>,
+    reason: &str,
+) {
+    let agent = super::super::agent_execution::registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agent_for_session(id)
+        })
+        .ok()
+        .flatten()
+        .map(|agent| agent.id);
+    tracing::warn!(session = %id, %reason, "an agent's console could not reconnect; only that agent is held");
+    host.lock().unwrap_or_else(|p| p.into_inner()).hold_agent(
+        id,
+        super::super::state::HeldAgent {
+            agent,
+            reason: reason.to_owned(),
+            sources,
+            runs,
+        },
+    );
+}
+
+/// A closed console whose record stays until its conversation is settled, so a
+/// Close that fails in between finds it again.
+#[must_use]
+pub(super) struct ClosedConsole {
+    id: TerminalId,
+    worker: crate::terminal::TerminalHandle,
+}
+
+impl ClosedConsole {
+    pub(super) fn retire(self, host: &SharedHost) {
+        let retired = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retire_terminal_if_current(self.id, &self.worker);
+        drop(retired);
+    }
+}
+
+/// Closes the agent console this daemon has at the pane `id`, if any. It is
+/// the original, or the replacement of a reconnection that failed before
+/// pairing it with its helper.
+///
+/// Its holder's receipt proves that it ended, and so does a holder that died
+/// with it: that one can never write a receipt.
+pub(super) fn close_attached(
+    host: &SharedHost,
+    id: TerminalId,
+    proof: &HostSessionProof,
+) -> Result<Option<ClosedConsole>, String> {
+    use crate::{terminal::TerminalRetirement, terminal_ipc::TerminalCloseResult};
+    let console = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .terminals
+        .get(&id)
+        .filter(|record| crate::agent_execution::console_agent(&record.session.launch).is_some())
+        .map(|record| (record.handle.clone(), record.session.clone()));
+    let Some((worker, issued)) = console else {
+        return Ok(None);
+    };
+    match worker.close_checked(true) {
+        TerminalCloseResult::Closed => {}
+        other => return Err(format!("The console's close is unconfirmed: {other:?}")),
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    match worker.completed_retirement_until(&issued, proof, deadline) {
+        TerminalRetirement::Released => Ok(Some(ClosedConsole { id, worker })),
+        TerminalRetirement::Retained(error) => Err(error),
+        TerminalRetirement::Pending | TerminalRetirement::WaitingForHolder(_) => {
+            Err("The console's holder is still exiting. Close it again in a moment.".into())
+        }
+    }
+}
+
+/// Ends the console of `source`, whose helper died with no resident here to
+/// name that console's worker, or refuses while nothing proves it ended.
+///
+/// Of a console with no worker here, only the relaunch record can tell: it is
+/// written once the original has proved its release, and names a replacement.
+pub(super) fn close_orphaned(
+    host: &SharedHost,
+    source: &Session,
+    proof: &HostSessionProof,
+) -> Result<Option<ClosedConsole>, String> {
+    if let Some(closed) = close_attached(host, source.id, proof)? {
+        return Ok(Some(closed));
+    }
+    let Some(terminal) = source.terminal.as_deref() else {
+        return Ok(None);
+    };
+    let unproved = || Err(lost_execution_refusal(source, Holds::Unproved));
+    // A changed kernel boot ended it with everything else.
+    if source
+        .proof
+        .as_ref()
+        .is_some_and(|issued| issued.boot_id != proof.boot_id)
+    {
+        return Ok(None);
+    }
+    let Some(agent) = crate::agent_execution::console_agent(&terminal.launch) else {
+        return unproved();
+    };
+    let relaunch = {
+        let registry = super::super::agent_execution::registry(host)?;
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let latest = registry
+            .native_actor_owners_of(source.id)?
+            .pop()
+            .map(|(owner, _)| owner);
+        // An earlier actor's record says nothing of a later one's console.
+        registry.agent_console_relaunch(agent)?.filter(|relaunch| {
+            relaunch.source.id == source.id && Some(&relaunch.owner) == latest.as_ref()
+        })
+    };
+    let Some(relaunch) = relaunch else {
+        return unproved();
+    };
+    // A replacement publishes its holder before the record can name it.
+    let socket = holder::socket(&holder::directory()?, terminal.id);
+    if crate::daemon::holder_registry::recovery_candidate(
+        &socket,
+        crate::daemon::holder_registry::Kind::Terminal,
+    )?
+    .is_some()
+    {
+        return unproved();
+    }
+    if let Some(owner) = &relaunch.replacement_holder {
+        let original = relaunch
+            .target
+            .continuity
+            .live_proof()
+            .ok_or("The issued replacement lacks its startup owner")?;
+        let role =
+            crate::daemon::holder_registry::OriginalRole::authenticated(owner, &original, proof)?;
+        if !holder::cleanup::confirmed_owner_with_role(owner, proof, role.as_ref())?
+            && !holder::cleanup::dead_holder_missing_receipt_settled(owner, proof)?
+        {
+            return unproved();
+        }
+    }
+    Ok(None)
+}
+
 /// Only the helper's exact execution-console pairing and a durable agent
 /// binding authorize this operation. Merely recognizing console argv does not.
 pub(super) fn prepare(
@@ -91,7 +247,7 @@ pub(super) fn prepare(
     {
         return Ok(None);
     }
-    let result = (|| {
+    let result = (|| -> Result<Option<Prepared>, String> {
         let mut sources = previous.to_vec();
         sources.extend([source.clone(), requested.clone()]);
         let mut intent = if let Some(intent) = pending {
@@ -421,9 +577,17 @@ pub(super) fn prepare(
         }))
     })();
     if let Err(error) = &result {
-        // A console failure cannot turn retained provider work into an
-        // unproven run. Stop startup before its blanket interruption sweep.
-        host.lock().unwrap_or_else(|p| p.into_inner()).retain_startup_recovery(format!("The console view could not reconnect; its provider and accepted work remain retained: {error}"));
+        // This handle's own evidence still names the runs, where a second
+        // inspection by the caller might not be answered.
+        let mut sources = previous.to_vec();
+        sources.extend([source.clone(), requested.clone()]);
+        hold(
+            host,
+            requested.id,
+            sources,
+            Some(handle.retained_runs()),
+            error,
+        );
     }
     result
 }

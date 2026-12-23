@@ -1103,6 +1103,7 @@ pub(super) fn process_inner(
             if let Some(response) = upgrade_resolution::attach(host, client, &session)? {
                 return Ok(response);
             }
+            native_recovery::reconnect_held_agent(host, session.id)?;
             validate_proof(session.proof.as_ref(), host.proof())?;
             if host.chat_presentation().is_close_only(session.id) {
                 retained_actor::recover_cleanup_attachment_for_start(host, &session)

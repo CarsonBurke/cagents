@@ -186,13 +186,40 @@ impl Registry {
         &self,
         actor: Uuid,
     ) -> Result<Option<ConsoleRelaunch>, String> {
+        let intent = self.stored_console_relaunch(
+            "SELECT record FROM console_relaunches WHERE actor=?1",
+            &actor.to_string(),
+        )?;
+        if intent.as_ref().is_some_and(|intent| intent.actor != actor) {
+            return Err("Console replacement key changed its actor".into());
+        }
+        Ok(intent)
+    }
+
+    /// The replacement still pending for `agent`'s console, of which it has at
+    /// most one, whichever actor began it.
+    pub(in crate::host) fn agent_console_relaunch(
+        &self,
+        agent: AgentId,
+    ) -> Result<Option<ConsoleRelaunch>, String> {
+        let intent = self.stored_console_relaunch(
+            "SELECT record FROM console_relaunches WHERE agent=?1",
+            &agent.to_string(),
+        )?;
+        if intent.as_ref().is_some_and(|intent| intent.agent != agent) {
+            return Err("Console replacement key changed its agent".into());
+        }
+        Ok(intent)
+    }
+
+    fn stored_console_relaunch(
+        &self,
+        query: &str,
+        key: &str,
+    ) -> Result<Option<ConsoleRelaunch>, String> {
         let raw: Option<String> = self
             .db
-            .query_row(
-                "SELECT record FROM console_relaunches WHERE actor=?1",
-                [actor.to_string()],
-                |r| r.get(0),
-            )
+            .query_row(query, [key], |r| r.get(0))
             .optional()
             .map_err(|e| e.to_string())?;
         raw.map(|raw| {
@@ -201,9 +228,6 @@ impl Registry {
             }
             let intent: ConsoleRelaunch = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
             intent.validate()?;
-            if intent.actor != actor {
-                return Err("Console replacement key changed its actor".into());
-            }
             Ok(intent)
         })
         .transpose()
