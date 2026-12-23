@@ -205,6 +205,12 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun aSessionSaysWhatItLeftRunning() {
+        val session = event<Event.Sessions>("event sessions with a command left running").sessions.single()
+        assertEquals("Waiting for a background command: cargo build", session.background)
+    }
+
+    @Test
     fun savedConversationsSayWhereEachIsOpenOrWhyItCantGoOn() {
         val saved = assertNotNull(assertIs<ServerLine.Ok>(server("ok saved conversations")).saved)
         assertTrue(saved.more && saved.reading)
@@ -214,6 +220,8 @@ class RecordedMessagesTest {
         assertEquals("fix/totals", open.worktree)
         assertEquals("…the invoice rounding differs by a cent", open.passage)
         assertNull(open.unavailable)
+        assertEquals("Opus 5.6", open.model)
+        assertNull(gone.model)
         assertNull(gone.session)
         assertEquals("Its folder no longer exists. Restore the folder to resume it.", gone.unavailable)
         val failed = assertIs<ServerLine.Error>(server("error history.resume start failed"))

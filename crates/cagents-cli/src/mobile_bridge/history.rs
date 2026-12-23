@@ -383,6 +383,7 @@ fn conversation(hit: Hit, checkout: &Checkout, open: Option<&Open>) -> api::Save
         branch: hit.branch,
         updated_at: u64::try_from(hit.updated_at_unix_ms).unwrap_or_default(),
         messages: hit.messages,
+        model: hit.model.as_deref().map(cagents::usage::model_name),
         last_prompt: hit.last_prompt,
         last_reply: hit.last_reply,
         passage: hit.passage,

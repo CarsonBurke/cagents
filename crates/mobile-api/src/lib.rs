@@ -1453,6 +1453,9 @@ pub struct SavedConversation {
     pub updated_at: u64,
     /// Messages the person wrote and replies the provider gave.
     pub messages: u32,
+    /// The model it last ran on, as people call it, such as `Opus 5.6`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// The start of the last message of each.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_prompt: Option<String>,

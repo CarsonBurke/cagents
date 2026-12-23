@@ -1223,6 +1223,7 @@ Each conversation has:
 | `title` | What it was named, or its first message; it can be empty. |
 | `project`, `project_id`, `worktree`, `branch` | Where it ran: the project's name and `id`, its worktree unless it was the main checkout, and the Git branch it was last on. |
 | `updated_at`, `messages` | When it last changed, in Unix milliseconds, and how many messages it holds. |
+| `model` | The model it last ran on, as people call it, such as `Opus 5.6`. Computers from before it leave it out. |
 | `last_prompt`, `last_reply` | The start of the person's last message and of the agent's last reply. |
 | `passage` | What was said around a word of `query`, when the title and place don't have it. |
 | `session` | The session it is open in on the computer. |
