@@ -2469,6 +2469,13 @@ fn choice_chip(account: &AccountState, now: Millis, mode: AccountUsageDisplay) -
     );
     if summary.usage_fraction.is_some()
         && let Some(window) = account.headline(now)
+        // An account that is out waits for all of its limits.
+        && (window.kind == account::WindowKind::Scoped
+            || !account
+                .usage()
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| is_out(snapshot, Some(window), now)))
     {
         summary.text = format!("{}: {}", window.label, summary.text);
     }
@@ -2631,7 +2638,10 @@ fn chip_with_window(
                 .resets_at
                 .filter(|reset| *reset > now_seconds)
                 .map(|reset| {
-                    format!("resets in {}", account::format_remaining(reset - now_seconds))
+                    format!(
+                        "resets in {}",
+                        account::format_remaining(reset - now_seconds)
+                    )
                 });
             let as_of = stale
                 .then(|| crate::ui_controls::recorded_ms(snapshot.window_observed_at(window)))

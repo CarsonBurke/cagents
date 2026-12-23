@@ -1859,47 +1859,37 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         "{chosen:?}"
     );
 
-    // The status bar's switcher checks the account new work starts on.
-    // While cagents chooses there is no default, and its checked row
-    // says so to a screen reader, as its tag does to the eye.
-    fn switcher<'a>(app: &'a Cagents, shown: &AccountId) -> Element<'a, Message> {
-        app.account_switcher(Provider::Claude, shown, app.account_ui.now_ms)
-    }
-    let checked = rendered_texts(switcher(&app, &system), 360.0);
-    assert!(
-        !checked.contains(&"Used for new chats".to_owned()),
-        "{checked:?}"
-    );
-    assert!(checked.contains(&"Automatic".to_owned()), "{checked:?}");
-    let spoken = accessible(switcher(&app, &system), iced::Size::new(360.0, 600.0))
-        .into_iter()
-        .map(|(label, _, _)| label)
-        .collect::<Vec<_>>();
+    // The status bar's list tags the account new work starts on, the same as
+    // the pane says it.
+    let list = rendered_texts(app.account_popover_content(), 360.0);
+    assert!(list.contains(&"Automatic".to_owned()), "{list:?}");
+    assert!(!list.contains(&"Default".to_owned()), "{list:?}");
+    // A managed account is what the list is of, and the CLI's own login is
+    // named for what it is, so neither row says where it lives on a line of
+    // its own.
+    assert!(!list.contains(&"Managed account".to_owned()), "{list:?}");
     let system_name = name(&app, &system);
-    assert!(
-        spoken.contains(&format!("{system_name}, chosen automatically")),
-        "{spoken:?}"
-    );
-    assert!(
-        !spoken.contains(&format!("Use {system_name} by default")),
-        "{spoken:?}"
-    );
-    let inspected = rendered_texts(switcher(&app, &first), 360.0);
-    assert!(inspected.contains(&"Automatic".to_owned()), "{inspected:?}");
-    // A managed account is what the switcher lists, and the CLI's own
-    // login is named for what it is, so neither row says where it lives
-    // on a line of its own.
-    assert!(
-        !inspected.contains(&"Managed account".to_owned()),
-        "{inspected:?}"
-    );
     assert_eq!(
-        inspected
-            .iter()
-            .filter(|text| **text == system_name)
-            .count(),
+        list.iter().filter(|text| **text == system_name).count(),
         1,
-        "{inspected:?}"
+        "{list:?}"
+    );
+    // An account's details offer to start new chats on it.
+    fn details<'a>(app: &'a Cagents, id: &AccountId) -> Element<'a, Message> {
+        widget::column::with_children(
+            app.account_popover_details(app.account_ui.account(id).unwrap()),
+        )
+        .into()
+    }
+    let use_it = format!("Use for new {} chats", Provider::Claude.label());
+    let pressed = press(
+        details(&app, &first),
+        iced::Size::new(360.0, 900.0),
+        &use_it,
+    );
+    assert!(
+        matches!(pressed.as_slice(), [Message::AccountUi(Action::SetDefault(id))] if *id == first),
+        "{pressed:?}"
     );
     // The composer's picker chooses this conversation's account and
     // checks it, so its rows do not name the one new chats use.
@@ -1946,21 +1936,13 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         ),
         (false, None)
     );
-    let first_name = name(&app, &first);
-    let spoken = accessible(switcher(&app, &first), iced::Size::new(360.0, 600.0))
-        .into_iter()
-        .map(|(label, _, _)| label)
-        .collect::<Vec<_>>();
+    let list = rendered_texts(app.account_popover_content(), 360.0);
+    assert!(list.contains(&"Default".to_owned()), "{list:?}");
+    assert!(!list.contains(&"Automatic".to_owned()), "{list:?}");
+    let chosen = accessible(details(&app, &first), iced::Size::new(360.0, 900.0));
     assert!(
-        spoken.contains(&format!("Use {first_name} by default")),
-        "{spoken:?}"
-    );
-    let checked = rendered_texts(switcher(&app, &first), 360.0);
-    assert!(
-        !checked
-            .iter()
-            .any(|text| text == "Default" || text == "Automatic"),
-        "{checked:?}"
+        !chosen.iter().any(|(label, _, _)| *label == use_it),
+        "it already is: {chosen:?}"
     );
     let (_, layout) = table_layout(&app.account_ui, 1_200.0);
     let automatic = press(
@@ -1981,7 +1963,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
 }
 
 /// While the reader's default is out, new chats start on another account.
-/// The default stays their choice, and the pane and the status bar's switcher
+/// The default stays their choice, and the pane and the status bar's list
 /// both show where new chats start meanwhile.
 #[test]
 fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
@@ -2002,28 +1984,20 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
         [&default, &other].map(|id| choice_of(&starts, app.account_ui.account(id).unwrap()))
     };
     let tags = |app: &Cagents| {
-        let shown = app.chip_lead(provider).unwrap().0.id.clone();
-        let texts = rendered_texts(
-            app.account_switcher(provider, &shown, app.account_ui.now_ms),
-            360.0,
-        );
-        let tags = ["Default", "Used for new chats", "Automatic"]
+        let texts = rendered_texts(app.account_popover_content(), 360.0);
+        ["Default", "Used for new chats", "Automatic"]
             .into_iter()
             .filter(|tag| texts.iter().any(|text| text == tag))
-            .collect::<Vec<_>>();
-        (shown, tags)
+            .collect::<Vec<_>>()
     };
     // It is used until it is out, however little is left.
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), (default.clone(), Vec::new()));
+    assert_eq!(tags(&app), ["Default"]);
 
     app.account_ui
         .set_session_usage_fixture(&default, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::InUse]);
-    assert_eq!(
-        tags(&app),
-        (other.clone(), vec!["Default", "Used for new chats"])
-    );
+    assert_eq!(tags(&app), ["Default", "Used for new chats"]);
     // New chats already start on the other account, so nothing is suggested.
     let mut forecasts = forecast::Forecasts::default();
     forecasts.next_up.insert(
@@ -2038,7 +2012,7 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
     app.account_ui.forecasts = Arc::new(forecasts);
     assert!(suggestion(&app, provider).is_none());
 
-    // It can be made the default in turn, from either place.
+    // It can be made the default in turn.
     let name = |id: &AccountId| {
         app.account_ui
             .display_name(app.account_ui.account(id).unwrap())
@@ -2055,23 +2029,10 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
         matches!(pressed.as_slice(), [Message::AccountUi(Action::SetDefault(id))] if *id == other),
         "{pressed:?}"
     );
-    let spoken = accessible(
-        app.account_switcher(provider, &other, app.account_ui.now_ms),
-        iced::Size::new(360.0, 600.0),
-    )
-    .into_iter()
-    .map(|(label, _, _)| label)
-    .collect::<Vec<_>>();
-    assert!(
-        spoken.contains(&format!("{}, chosen automatically", name(&other)))
-            && spoken.contains(&format!("Use {} by default", name(&default))),
-        "{spoken:?}"
-    );
-
     // With no other account to take it, new chats wait for the default.
     app.account_ui.set_session_usage_fixture(&other, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), (default.clone(), Vec::new()));
+    assert_eq!(tags(&app), ["Default"]);
 }
 
 /// A new chat's composer says why it starts on another account than the

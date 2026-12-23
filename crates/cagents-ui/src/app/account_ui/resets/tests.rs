@@ -2752,7 +2752,7 @@ fn a_complete_read_keeps_explicit_permission_when_a_newer_partial_window_omits_i
                         mode
                     )
                     .text,
-                    "Limited",
+                    "Out of usage",
                     "an account denial must not advertise 100% available overall"
                 );
             }

@@ -647,58 +647,6 @@ fn new_work_leaves_an_account_that_is_signed_out_for_a_fresh_signed_in_plan() {
     assert_eq!(app.default_account(Provider::Codex), system);
 }
 
-/// The status bar reports the account new conversations use: the default,
-/// or while it is signed out, the signed-in plan they start on instead.
-#[test]
-fn the_status_bar_reports_the_account_new_work_uses() {
-    let mut app = context_inspector_test_app(false);
-    let system = Account::system(Provider::Codex);
-    let managed = app.account_ui.add_managed_fixture(Provider::Codex, 102);
-    app.account_ui
-        .account_mut(&system.id())
-        .unwrap()
-        .usage_for_test()
-        .present = true;
-    let now = now_ms();
-    let lead = |app: &Cagents| {
-        let (lead, others) = app.chip_lead(Provider::Codex).unwrap();
-        (lead.id.clone(), others)
-    };
-    // Neither has reported yet: the default leads as itself.
-    assert_eq!(lead(&app), (system.id(), 1));
-    app.account_ui
-        .account_mut(&system.id())
-        .unwrap()
-        .usage_for_test()
-        .snapshot = Some(UsageSnapshot::state(
-        UsageStatus::NeedsLogin,
-        "signed out",
-        now,
-    ));
-    assert_eq!(lead(&app), (system.id(), 1));
-    app.account_ui
-        .account_mut(&managed)
-        .unwrap()
-        .usage_for_test()
-        .snapshot = Some(account::codex::parse_rate_limits(
-        &serde_json::json!({"ordinaryUsageAllowed": true}),
-        now,
-    ));
-    assert_eq!(lead(&app), (managed.clone(), 1));
-    app.account_ui.registry.set_default(&system);
-    assert_eq!(lead(&app), (managed.clone(), 1));
-    // Signed in again, the default leads again.
-    app.account_ui
-        .account_mut(&system.id())
-        .unwrap()
-        .usage_for_test()
-        .snapshot = Some(account::codex::parse_rate_limits(
-        &serde_json::json!({"ordinaryUsageAllowed": true}),
-        now,
-    ));
-    assert_eq!(lead(&app), (system.id(), 1));
-}
-
 #[test]
 fn device_system_home_is_preserved_in_defaults_and_resuming() {
     let mut app = context_inspector_test_app(false);
@@ -934,7 +882,7 @@ fn usage_preview_selection_does_not_hide_sign_in_or_unavailable_states() {
             AccountUsageDisplay::Left
         )[0]
         .text,
-        "Sign in"
+        "Signed out"
     );
     let state = state_with(Some(UsageSnapshot::state(
         UsageStatus::Unavailable,
@@ -998,7 +946,15 @@ fn account_rings_match_both_usage_modes_without_changing_tones() {
             (AccountUsageDisplay::Used, used_percent, "used"),
         ] {
             let summary = chip(&state, "Claude", NOW, mode);
-            assert_eq!(summary.text, format!("{percent}% {suffix}"));
+            // An account with nothing left says so rather than counting it.
+            assert_eq!(
+                summary.text,
+                if used >= 1.0 {
+                    "Out of usage".to_owned()
+                } else {
+                    format!("{percent}% {suffix}")
+                }
+            );
             assert_eq!(summary.usage_fraction, Some(percent as f32 / 100.0));
             assert_eq!(summary.tone, tone);
             assert!(
@@ -1018,7 +974,7 @@ fn account_rings_match_both_usage_modes_without_changing_tones() {
                 mode,
             );
             assert_eq!(previews[0].usage_fraction, summary.usage_fraction);
-            assert_eq!(previews[0].text, format!("Session: {percent}% {suffix}"));
+            assert_eq!(previews[0].text, format!("Session: {}", summary.text));
         }
     }
 }
@@ -1158,7 +1114,7 @@ fn a_current_chip_states_what_is_left_and_when_it_resets() {
         NOW,
         AccountUsageDisplay::Left,
     );
-    assert_eq!(chip.text, "62% left · 2h 14m");
+    assert_eq!(chip.words(), "62% left · resets in 2h 14m");
     assert_eq!(chip.usage_fraction, Some(0.62));
     assert_eq!(chip.tone, ChipTone::Current);
     assert!(chip.tooltip.plain().contains("Session: 62% left"));
@@ -1406,11 +1362,14 @@ fn every_summary_of_an_account_leads_with_its_least_left_window() {
         assert_eq!(ring.fraction, left as f32 / 100.0);
 
         let bar = chip(account, "Codex", NOW, AccountUsageDisplay::Left);
-        assert_eq!(bar.text, format!("{left}% left · {reset}"));
+        assert_eq!(bar.words(), format!("{left}% left · resets in {reset}"));
         assert_eq!(bar.usage_fraction, fraction);
 
         let row = choice_chip(account, NOW, AccountUsageDisplay::Left);
-        assert_eq!(row.text, format!("{lead}: {left}% left · {reset}"));
+        assert_eq!(
+            row.words(),
+            format!("{lead}: {left}% left · resets in {reset}")
+        );
         assert_eq!(row.usage_fraction, fraction);
 
         let accounts = app.chat_accounts(Provider::Codex, &recipe).unwrap();
@@ -1495,7 +1454,7 @@ fn every_summary_passes_over_refilled_windows() {
     let limited = state_with(Some(limited));
     assert_eq!(
         chip(&limited, "Claude", NOW, AccountUsageDisplay::Left).text,
-        "Limited"
+        "Out of usage"
     );
     assert_eq!(
         account_gauge(&limited, NOW, AccountUsageDisplay::Left)
@@ -1527,7 +1486,13 @@ fn an_expired_limiting_window_stops_coloring_current_usage_as_exhausted() {
     let account = app.account_ui.account(&id).unwrap();
     let mode = AccountUsageDisplay::Left;
     let before = NOW - 1;
-    assert_eq!(chip(account, "Codex", before, mode).text, "Limited");
+    assert_eq!(
+        chip(account, "Codex", before, mode).text,
+        format!(
+            "Out of usage until {}",
+            account::format_local_moment(now, unix_seconds(before))
+        )
+    );
     assert_eq!(
         account_gauge(account, before, mode).unwrap().tone,
         ChipTone::Exhausted
@@ -1597,8 +1562,16 @@ fn only_an_exhausted_account_window_refilling_can_clear_an_explicit_denial() {
         let account = app.account_ui.account(&id).unwrap();
         let mode = AccountUsageDisplay::Left;
         assert!(!account.refilled(NOW));
-        assert_eq!(chip(account, "Codex", NOW, mode).text, "Limited");
-        assert_eq!(choice_chip(account, NOW, mode).text, "Limited");
+        assert!(
+            chip(account, "Codex", NOW, mode)
+                .text
+                .starts_with("Out of usage")
+        );
+        assert!(
+            choice_chip(account, NOW, mode)
+                .text
+                .starts_with("Out of usage")
+        );
         let gauge = account_gauge(account, NOW, mode).unwrap();
         assert!(gauge.label.starts_with("Limited"), "{}", gauge.label);
         assert_eq!(gauge.tone, ChipTone::Exhausted);
@@ -1613,7 +1586,7 @@ fn only_an_exhausted_account_window_refilling_can_clear_an_explicit_denial() {
             .iter()
             .find(|choice| choice.id == id)
             .unwrap();
-        assert!(choice.detail.contains("Limited"), "{}", choice.detail);
+        assert!(choice.detail.contains("Out of usage"), "{}", choice.detail);
         assert_eq!(choice.usage_fraction, None);
     }
 }
@@ -1662,7 +1635,7 @@ fn a_chip_takes_the_warning_or_error_tone_as_its_account_runs_out() {
     assert_eq!(tone(0.5, UsageStatus::Warning).tone, ChipTone::Low);
     let exhausted = tone(1.0, UsageStatus::Limited);
     assert_eq!(exhausted.tone, ChipTone::Exhausted);
-    assert!(exhausted.essential, "a narrow bar still says 0% left");
+    assert_eq!(exhausted.text, "Out of usage");
     assert_eq!(tone(0.95, UsageStatus::Ok).tone, ChipTone::Exhausted);
     assert!(ChipTone::Current.color().is_none());
     assert!(ChipTone::Exhausted.color().is_some());
@@ -1697,7 +1670,7 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
         NOW,
         AccountUsageDisplay::Left,
     );
-    assert_eq!(summary.text, "Limited");
+    assert_eq!(summary.text, "Out of usage");
     assert_eq!(summary.tone, ChipTone::Attention);
     assert_eq!(
         summary.tooltip.plain(),
@@ -1742,7 +1715,11 @@ fn old_figures_and_figures_from_before_a_reset_are_shown_as_of_when_they_were_re
         AccountUsageDisplay::Left,
     );
     assert_eq!(old.tone, ChipTone::Stale);
-    assert!(old.text.starts_with("50% left · updated "), "{}", old.text);
+    assert!(
+        old.words().starts_with("50% left · updated "),
+        "{}",
+        old.words()
+    );
 
     let reset = unix_seconds(NOW) - 60;
     let before_reset = snapshot(vec![window(0.9, Some(reset))], NOW - 5 * 60_000);
@@ -1793,9 +1770,9 @@ fn a_signed_out_account_asks_for_a_sign_in_and_an_unanswered_one_says_so() {
         NOW,
         AccountUsageDisplay::Left,
     );
-    assert_eq!(chip_for_login.text, "Sign in");
+    assert_eq!(chip_for_login.text, "Signed out");
     assert_eq!(chip_for_login.tone, ChipTone::Attention);
-    assert!(chip_for_login.essential);
+    assert!(chip_for_login.known);
 
     assert_eq!(
         chip(&state_with(None), "Claude", NOW, AccountUsageDisplay::Left).text,

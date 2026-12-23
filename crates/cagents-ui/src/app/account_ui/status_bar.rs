@@ -139,7 +139,9 @@ impl Segment {
     }
 }
 
-fn one_line<'a>(text: impl Into<Cow<'a, str>> + 'a) -> cosmic::iced::widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
+fn one_line<'a>(
+    text: impl Into<Cow<'a, str>> + 'a,
+) -> cosmic::iced::widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
     design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::None)
 }
 
@@ -206,12 +208,12 @@ impl Cagents {
 
     /// The accounts the bar's popup lists: those of every agent turned on.
     pub(super) fn popup_accounts(&self) -> impl Iterator<Item = &AccountState> {
-        let state = &self.account_ui;
+        let state: &State = &self.account_ui;
         Account::REPORTED
             .into_iter()
-            .filter(|provider| state.uses(*provider))
-            .flat_map(|provider| state.of(provider))
-            .filter(|account| state.shown_in_switcher(account))
+            .filter(move |provider| state.uses(*provider))
+            .flat_map(move |provider| state.of(provider))
+            .filter(move |account| state.shown_in_switcher(account))
     }
 
     /// Notes the agent in front, once an update has settled which that is.
@@ -256,11 +258,7 @@ impl Cagents {
         self.launched_account(provider, recipe)
     }
 
-    fn launched_account(
-        &self,
-        provider: Provider,
-        recipe: &LaunchRecipe,
-    ) -> Option<&AccountState> {
+    fn launched_account(&self, provider: Provider, recipe: &LaunchRecipe) -> Option<&AccountState> {
         self.account_ui
             .uses(provider)
             .then(|| self.running_account(provider, recipe))
@@ -280,9 +278,11 @@ impl Cagents {
                     .copied()
                     .filter(|card| self.workspace.visibility(*card).is_some()),
             )
-            .chain(self.workspace.shown().filter(|card| {
-                self.workspace.visibility(*card) == Some(VisibilityClass::Visible)
-            }))
+            .chain(
+                self.workspace.shown().filter(|card| {
+                    self.workspace.visibility(*card) == Some(VisibilityClass::Visible)
+                }),
+            )
             .find(|card| self.agent_launch(*card).is_some())
     }
 
@@ -310,9 +310,7 @@ impl Cagents {
             .filter(|card| card.existence.is_open())
             .filter_map(|card| Some(&self.agent_account(card.id)?.id))
             .collect();
-        low.retain(|(_, account)| {
-            running.contains(&account.id) || self.starts_chats_on(account)
-        });
+        low.retain(|(_, account)| running.contains(&account.id) || self.starts_chats_on(account));
         low.sort_by(|(one, _), (other, _)| one.0.cmp(&other.0).then(one.1.total_cmp(&other.1)));
         let mut accounts: Vec<&AccountState> = Vec::with_capacity(low.len());
         for (_, account) in low {
@@ -347,9 +345,8 @@ impl Cagents {
     pub(in crate::app) fn bar_account_warns(&self) -> bool {
         let BarAccounts { current, low } = self.bar_accounts();
         !low.is_empty()
-            || current.is_some_and(|account| {
-                self.lead_chip(account, self.account_ui.now_ms).tone.warns()
-            })
+            || current
+                .is_some_and(|account| self.lead_chip(account, self.account_ui.now_ms).tone.warns())
     }
 
     /// `account` by its tightest limit.
@@ -439,13 +436,17 @@ impl Cagents {
         let words;
         if segments.is_empty() {
             // With no agent in front and nothing running low, the bar says
-            // just that, provided some account's figures say so.
-            let any_left = self.popup_accounts().any(|account| {
-                let chip = self.lead_chip(account, now);
-                chip.known && chip.tone == ChipTone::Current
-            });
+            // just that, provided the accounts' figures bear it out.
+            let tones: Vec<ChipTone> = self
+                .popup_accounts()
+                .map(|account| self.lead_chip(account, now))
+                .filter(|chip| chip.known)
+                .map(|chip| chip.tone)
+                .collect();
+            let any_left =
+                tones.contains(&ChipTone::Current) && !tones.iter().any(|tone| tone.warns());
             let all_well = "No account is running low";
-            words = if any_left { all_well } else { "Accounts" }.to_owned();
+            words = any_left.then(|| all_well.to_owned());
             let quiet = |text: &'static str| -> Element<'_, Message> {
                 one_line(text)
                     .class(cosmic::theme::Text::Custom(design::muted_text))
@@ -481,12 +482,14 @@ impl Cagents {
                         .into(),
                 );
             }
-            words = segments
-                .iter()
-                .map(Segment::words)
-                .chain((more > 0).then(|| format!("{more} more running low")))
-                .collect::<Vec<_>>()
-                .join(", ");
+            words = Some(
+                segments
+                    .iter()
+                    .map(Segment::words)
+                    .chain((more > 0).then(|| format!("{more} more running low")))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
             tip = match current {
                 Some(account) => self.account_tip(account, now),
                 None => RichTip::new("Running low"),
@@ -510,7 +513,10 @@ impl Cagents {
             widget::icon(Icon::ChevronUp.handle()).size(CHIP_ICON_SIZE),
             space::XS,
         ))
-        .name(format!("Accounts: {words}"))
+        .name(match words {
+            Some(words) => format!("Accounts: {words}"),
+            None => "Accounts".to_owned(),
+        })
         .description(tip.plain())
         .id(widget::Id::new(BAR_CONTROL_ID))
         .selected(open)
@@ -538,13 +544,7 @@ impl Cagents {
         let title = self.agent_and_name(account);
         match account_gauge(account, now, self.settings.account_usage_display) {
             Some(gauge) => gauge.detail(RichTip::new(title)),
-            None => chip(
-                account,
-                &title,
-                now,
-                self.settings.account_usage_display,
-            )
-            .tooltip,
+            None => chip(account, &title, now, self.settings.account_usage_display).tooltip,
         }
     }
 
@@ -557,7 +557,7 @@ impl Cagents {
         self.account_popover_body(sections)
     }
 
-    fn account_popover_body<'a>(
+    pub(super) fn account_popover_body<'a>(
         &self,
         sections: Vec<Element<'a, Message>>,
     ) -> Element<'a, Message> {
@@ -581,7 +581,7 @@ impl Cagents {
         .into()
     }
 
-    fn account_popover_details<'a>(
+    pub(super) fn account_popover_details<'a>(
         &'a self,
         account: &'a AccountState,
     ) -> Vec<Element<'a, Message>> {
@@ -648,7 +648,7 @@ impl Cagents {
 
     /// Every account: those in use that are nearly out first, then the rest
     /// under their agents.
-    fn account_popover_list(&self) -> Vec<Element<'_, Message>> {
+    pub(super) fn account_popover_list(&self) -> Vec<Element<'_, Message>> {
         let current = self
             .agent_in_front()
             .and_then(|card| self.agent_account(card))
@@ -692,6 +692,7 @@ impl Cagents {
             ));
             rows.extend(
                 low.iter()
+                    .copied()
                     .map(|account| self.account_row(account, true, current)),
             );
         }
@@ -793,7 +794,10 @@ impl Cagents {
                 .into(),
         ];
         // An account named for where it lives is not told so twice.
-        if let Some(origin) = state.account_origin(account).filter(|origin| *origin != name) {
+        if let Some(origin) = state
+            .account_origin(account)
+            .filter(|origin| *origin != name)
+        {
             under.push(one_line(origin).into());
         }
         let columns = |items: Vec<Element<'a, Message>>| {
@@ -822,9 +826,10 @@ impl Cagents {
 fn saved_launch(kind: &CardKind) -> Option<(Provider, &LaunchRecipe)> {
     match kind {
         CardKind::Chat(session) => Some((session.launch.provider, &session.launch.recipe)),
-        CardKind::Terminal(session) => {
-            Some((Provider::recognize_launch(&session.launch)?, &session.launch))
-        }
+        CardKind::Terminal(session) => Some((
+            Provider::recognize_launch(&session.launch)?,
+            &session.launch,
+        )),
         _ => None,
     }
 }
@@ -844,7 +849,7 @@ fn same_login(one: &AccountState, other: &AccountState) -> bool {
 /// Names the rows beneath it in the popup's list, with the agent's icon in
 /// the rows' icon column.
 fn list_heading<'a>(provider: Option<Provider>, label: &'static str) -> Element<'a, Message> {
-    let icon = provider.map(|provider| {
+    let icon: Option<Element<'a, Message>> = provider.map(|provider| {
         widget::icon(crate::ui_controls::provider_icon(provider))
             .size(CHIP_ICON_SIZE)
             .into()
@@ -866,3 +871,6 @@ fn list_heading<'a>(provider: Option<Provider>, label: &'static str) -> Element<
     })
     .into()
 }
+
+#[cfg(test)]
+mod tests;

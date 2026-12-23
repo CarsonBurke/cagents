@@ -85,7 +85,11 @@ fn entry_row_id(name: &str) -> widget::Id {
 /// How a device is named to the person: this computer is just that, a saved
 /// one goes by its own name.
 pub(super) fn device_label(name: &str) -> &str {
-    if name == "local" { "This computer" } else { name }
+    if name == "local" {
+        "This computer"
+    } else {
+        name
+    }
 }
 
 pub(super) fn file_editor_id() -> widget::Id {

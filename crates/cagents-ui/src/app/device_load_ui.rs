@@ -1357,9 +1357,7 @@ mod tests {
             let mut shell = Shell::new(&mut messages);
             element.as_widget_mut().update(
                 tree,
-                &Event::Window(window::Event::RedrawRequested(
-                    t0 + Duration::from_secs(3),
-                )),
+                &Event::Window(window::Event::RedrawRequested(t0 + Duration::from_secs(3))),
                 Layout::new(&initial_node),
                 mouse::Cursor::Unavailable,
                 &renderer,
@@ -1415,8 +1413,8 @@ mod tests {
 
     #[test]
     fn a_narrow_bar_shows_only_the_figures_that_are_high() {
-        use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
         use cosmic::iced::Size;
+        use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
 
         let shared = SharedDeviceLoad::new(reading(9, 40, 25));
         let mut element: Element<'_, Message> = Element::new(DeviceLoadStatus {
