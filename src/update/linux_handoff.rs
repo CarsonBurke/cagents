@@ -155,9 +155,7 @@ impl Handoff {
             entries: work,
         })?;
         if saved.get().len() as u64 >= JOB_STATE_LIMIT {
-            return Err(invalid(
-                "The update conversation report exceeds its size limit",
-            ));
+            return Err(invalid("The update chat report exceeds its size limit"));
         }
         write_state_file(state, &work_artifact(&self.job), &saved)?;
         Ok(work_digest(saved.get().as_bytes()))
@@ -171,13 +169,11 @@ impl Handoff {
         let bytes = read_private(&state.join(work_artifact(&self.job)), JOB_STATE_LIMIT)?;
         let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
         if work_digest(bytes) != expected {
-            return Err(invalid("The original worker's conversation report changed"));
+            return Err(invalid("The original worker's chat report changed"));
         }
         let saved: ConversationWork<Vec<RecordedWork>> = serde_json::from_slice(bytes)?;
         if saved.handoff_digest != self.work_scope()? {
-            return Err(invalid(
-                "The conversation report belongs to a different handoff",
-            ));
+            return Err(invalid("The chat report belongs to a different handoff"));
         }
         Ok(saved.entries)
     }
@@ -330,7 +326,7 @@ fn start_finisher(
     // channel. The worker and launch fences must settle independently of it.
     unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
     let work_digest = approved.save_work(state, work).map_err(|error| {
-        eprintln!("Could not save the update conversation report: {error}");
+        eprintln!("Could not save the update chat report: {error}");
     });
     let mut child = command.spawn()?;
     drop(command);
@@ -389,7 +385,9 @@ pub fn accept(serving: &HostSessionProof) -> Result<Option<String>, UpdateError>
     }
     handoff.verify_target(&layout, &state)?;
     if fs::metadata("/proc/self/exe").map(|m| (m.dev(), m.ino()))? != handoff.build.daemon_inode() {
-        return Err(invalid("The successor is not the approved daemon image"));
+        return Err(invalid(
+            "The successor is not the approved background service image",
+        ));
     }
     handoff.census(&state)?;
     recovery::checkpoint_status()?
@@ -506,7 +504,7 @@ pub fn run_finisher() -> Result<(), UpdateError> {
         approved.original_work(&state, expected)
     })()
     .unwrap_or_else(|error| {
-        eprintln!("Could not read the update conversation report: {error}");
+        eprintln!("Could not read the update chat report: {error}");
         Vec::new()
     });
     drop(channel);

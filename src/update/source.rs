@@ -147,7 +147,7 @@ fn prepare_retrying_busy(
 /// What an inventory fence still refused as busy when its patience ended says.
 /// The fence only issues an expiring capability, so the check changed nothing;
 /// each caller says what was kept and what to retry.
-pub(crate) const STILL_BUSY_TO_CHECK: &str = "The daemon was busy finishing other operations, so the inventory check could not finish in time; the check itself changed nothing";
+pub(crate) const STILL_BUSY_TO_CHECK: &str = "The background service was busy finishing other operations, so the inventory check could not finish in time; the check itself changed nothing";
 /// What a service stop's preflight or confirmation still refused as busy when
 /// its patience ended says. Neither changed anything.
 pub(crate) const STILL_BUSY_TO_STOP: &str = "The background service was busy finishing other operations and refused the stop, so nothing was stopped. Retry the update once it finishes.";
@@ -180,9 +180,9 @@ fn prepare_reply(reply: Result<(u64, u64), ControlError>) -> Result<(u64, u64), 
             PrepareError::Busy(invalid(match error.reason() {
                 // A carried terminal's input, which the daemon names.
                 reason if reason != crate::terminal_ipc::DAEMON_BUSY => format!(
-                    "{reason}, so the source daemon did not checkpoint and stopped nothing. Update again once that input has been read."
+                    "{reason}, so the background service did not checkpoint and stopped nothing. Update again once that input has been read."
                 ),
-                _ => "The source daemon stayed busy finishing another operation, so it did not checkpoint and the update was not installed. Retry the update.".to_owned(),
+                _ => "The background service stayed busy finishing another operation, so it did not checkpoint and the update was not installed. Retry the update.".to_owned(),
             }))
         } else if matches!(error, ControlError::Remote { .. }) {
             PrepareError::Refused(invalid(error.to_string()))
@@ -225,7 +225,9 @@ impl Peer {
     pub(super) fn observe(stream: &UnixStream, socket: &Path) -> Result<Self, UpdateError> {
         let credentials = peer_credentials(stream)?;
         if credentials.uid != crate::daemon::current_uid() || credentials.pid <= 1 {
-            return Err(invalid("The upgrade source is not an owned local daemon"));
+            return Err(invalid(
+                "The upgrade source is not a background service of yours on this computer",
+            ));
         }
         let process = PinnedProcess::open(credentials.pid).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -251,7 +253,7 @@ impl Peer {
             })?;
         if owner != self.pid {
             return Err(invalid(
-                "The upgrade socket does not belong to its exact daemon lease",
+                "The upgrade socket does not belong to its exact background service lease",
             ));
         }
         self.alive()
@@ -284,7 +286,7 @@ impl Client {
     pub fn connect(socket: &Path) -> Result<Self, ControlError> {
         if crate::device::is_remote() {
             return Err(ControlError::Configure(io::Error::other(
-                "Cross-version application upgrades require the local source daemon",
+                "Cross-version application upgrades require the background service on this computer",
             )));
         }
         Self::connect_until(socket, Instant::now() + Duration::from_secs(5))
@@ -620,7 +622,9 @@ impl Client {
             self.asked_while_busy(ControlClient::shutdown_preflight, STILL_BUSY_TO_CHECK)?;
         self.peer.verify(self.client.proof())?;
         if preflight.capability.proof != *self.client.proof() {
-            return Err(invalid("The inventory fence belongs to another daemon"));
+            return Err(invalid(
+                "The inventory fence belongs to another background service",
+            ));
         }
         Ok(preflight.capability.inventory_generation)
     }
@@ -1507,7 +1511,7 @@ pub(super) fn unsupported_source(protocol: u16) -> UpdateError {
         "`sh /path/to/install.sh` without --restart-daemon"
     };
     invalid(format!(
-        "The running cagents service uses protocol {protocol}; live updates support only {released} and protocol {}. This source check did not request preparation or shutdown, or create an update checkpoint.{release} To cold-install safely: save your work, finish or close every hosted session, and quit every cagents window. Using the running build's matching CLI, run `cagents --no-start daemon stop --require-empty` (it refuses while sessions remain), then verify `cagents --no-start daemon status` reports stopped. Run the downloaded release's {install}, then reopen cagents.",
+        "The running cagents service uses protocol {protocol}; live updates support only {released} and protocol {}. This source check did not request preparation or shutdown, or create an update checkpoint.{release} To cold-install safely: save your work, finish or close every chat and terminal, and quit every cagents window. Using the running build's matching CLI, run `cagents --no-start daemon stop --require-empty` (it refuses while any remain), then verify `cagents --no-start daemon status` reports stopped. Run the downloaded release's {install}, then reopen cagents.",
         crate::terminal_ipc::PROTOCOL_VERSION,
     ))
 }
@@ -1517,7 +1521,7 @@ pub(super) fn unsupported_source(protocol: u16) -> UpdateError {
 pub(super) fn inspect_installed_identity() -> Result<InstalledIdentity, UpdateError> {
     if crate::device::is_remote() {
         return Err(invalid(
-            "Cross-version application upgrades require the local source daemon",
+            "Cross-version application upgrades require the background service on this computer",
         ));
     }
     let socket = crate::terminal_ipc::daemon_socket_path()?;
@@ -1564,7 +1568,9 @@ pub(crate) fn inspect_identity(
     match Client::connect(&socket) {
         Ok(client) => {
             if expected.is_some_and(|proof| proof != client.proof()) {
-                return Err(invalid("The source daemon changed before pane inspection"));
+                return Err(invalid(
+                    "The background service changed before pane inspection",
+                ));
             }
             Ok((client.protocol(), Some(client.proof().clone())))
         }
@@ -1814,7 +1820,7 @@ mod prepare_receipt_tests {
         };
         assert_eq!(
             error.to_string(),
-            "Build cannot be checkpointed: input it was sent is still pending, unread by the program in it, so the source daemon did not checkpoint and stopped nothing. Update again once that input has been read."
+            "Build cannot be checkpointed: input it was sent is still pending, unread by the program in it, so the background service did not checkpoint and stopped nothing. Update again once that input has been read."
         );
         let Err(PrepareError::Busy(error)) = busy(crate::terminal_ipc::DAEMON_BUSY) else {
             panic!("busy stays busy");

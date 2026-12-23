@@ -210,7 +210,7 @@ pub(super) fn idle_wait_progress(
         let mut started = String::new();
         if !turns.is_empty() {
             started.push_str(&format!(
-                "The update installs once these conversations finish their current turn:\n  {}\nNew messages to them wait and are sent after the update.",
+                "The update installs once these chats finish their current turn:\n  {}\nNew messages to them wait and are sent after the update.",
                 names(&turns)
             ));
         }

@@ -2037,7 +2037,7 @@ fn identity_evidence_that_cannot_fit_says_how_many_chats_to_close() {
             )
             .unwrap_err();
         assert!(
-            error.starts_with("This daemon has 120 open chats"),
+            error.starts_with("This background service has 120 open chats"),
             "{error}"
         );
         let close: usize = error

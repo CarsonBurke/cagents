@@ -77,7 +77,7 @@ pub fn record_deferred(stage: Option<(&Path, &Path)>) -> io::Result<()> {
 /// written before `current` changes, while the caller still holds the guard.
 fn write_receipt() -> io::Result<()> {
     let fd = std::env::var(RESULT_FD_ENV).ok().and_then(|value| value.parse::<i32>().ok())
-        .filter(|fd| *fd >= 3).ok_or_else(|| io::Error::other("this update requires an external installer coordinator to defer daemon replacement"))?;
+        .filter(|fd| *fd >= 3).ok_or_else(|| io::Error::other("this update requires an external installer coordinator to defer background service replacement"))?;
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags == -1 || flags & libc::O_ACCMODE != libc::O_WRONLY {
         return Err(io::Error::other("installer result pipe is unavailable"));
@@ -570,7 +570,7 @@ fn stage_owner<T>(
     let expected = owner.as_ref().map(|bin| bin.join("cagents"));
     if supplied != expected {
         return Err(io::Error::other(
-            "daemon ownership changed while staging; installation was not changed",
+            "background service ownership changed while staging; installation was not changed",
         ));
     }
     let pinned = pinned(owner.as_deref())?;
@@ -580,7 +580,7 @@ fn stage_owner<T>(
         .transpose()?;
     if after != owner {
         return Err(io::Error::other(
-            "daemon ownership changed during compatibility verification; installation was not changed",
+            "background service ownership changed during compatibility verification; installation was not changed",
         ));
     }
     let windows = crate::instance::verified_staged_windows()?;
@@ -591,7 +591,7 @@ fn stage_owner<T>(
         .is_some_and(|(daemon, ui)| daemon != ui)
     {
         return Err(io::Error::other(
-            "daemon does not match the live window while staging",
+            "background service does not match the live window while staging",
         ));
     }
     let after_windows = crate::daemon::running_executable()
@@ -600,7 +600,7 @@ fn stage_owner<T>(
         .transpose()?;
     if after_windows != owner {
         return Err(io::Error::other(
-            "daemon ownership changed while verifying live windows",
+            "background service ownership changed while verifying live windows",
         ));
     }
     Ok((owner.or(window_owner), pinned))
@@ -611,7 +611,7 @@ fn owner_version(bin: &Path) -> io::Result<&str> {
     bin.parent()
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
-        .ok_or_else(|| io::Error::other("daemon version path is not UTF-8"))
+        .ok_or_else(|| io::Error::other("background service version path is not UTF-8"))
 }
 
 fn record_staged_owner(prefix: &Path, version_root: &Path) -> io::Result<()> {
@@ -733,7 +733,7 @@ pub fn select_staged(
         // live windows, where staging today would have routed to their owner.
         if marker.daemon_compatible && !daemon_running {
             return Err(io::Error::other(format!(
-                "{name} was staged to share the {running} daemon, which is no longer running; start the original version's daemon before re-selecting {name}; installation was not changed",
+                "{name} was staged to share the {running} background service, which is no longer running; start the original version's background service before re-selecting {name}; installation was not changed",
             )));
         }
     }
@@ -1035,7 +1035,9 @@ pub fn staged_owner_bin(
             .as_ref()
             .is_some_and(|exe| exe != &layout.version_root.join("bin/cagentsd"))
         {
-            return Err(io::Error::other("daemon does not match the live window"));
+            return Err(io::Error::other(
+                "background service does not match the live window",
+            ));
         }
         return Ok(None);
     }
@@ -1065,7 +1067,7 @@ pub fn staged_owner_bin(
         }
         if bin != expected {
             return Err(io::Error::other(
-                "daemon does not match the deferred runtime owner",
+                "background service does not match the deferred runtime owner",
             ));
         }
     }
@@ -1086,7 +1088,7 @@ pub fn staged_owner_bin(
             .any(|window| !window.still_owns_lease().unwrap_or(false))
     {
         return Err(io::Error::other(
-            "window or daemon ownership changed during recovery",
+            "window or background service ownership changed during recovery",
         ));
     }
     Ok(Some(expected))
@@ -1208,7 +1210,9 @@ fn read_staged_owner(version_root: &Path) -> io::Result<Option<StagedOwner>> {
                 (Some(std::path::Component::Normal(_)), None)
             )
     }) {
-        return Err(io::Error::other("invalid staged daemon version"));
+        return Err(io::Error::other(
+            "invalid staged background service version",
+        ));
     }
     Ok(Some(owner))
 }
@@ -1302,7 +1306,7 @@ pub(crate) fn wait_daemon_start_with_progress(
     let budget_error = || {
         io::Error::new(
             io::ErrorKind::TimedOut,
-            "The matched terminal service exceeded its startup budget; its original command was retained until its actual wait completed. Check cagents daemon status before retrying",
+            "The matched background service exceeded its startup budget; its original command was retained until its actual wait completed. Check cagents daemon status before retrying",
         )
     };
     loop {
@@ -1318,7 +1322,7 @@ pub(crate) fn wait_daemon_start_with_progress(
                 } else {
                     Err(DaemonStartError {
                         error: io::Error::other(format!(
-                            "The matched daemon startup command failed ({status})"
+                            "The matched background service startup command failed ({status})"
                         )),
                         spawned: true,
                     })
@@ -1345,7 +1349,7 @@ pub(crate) fn wait_daemon_start_with_progress(
         };
         tracing::warn!(
             pid = child.id(),
-            "Daemon startup result was not confirmed within its budget; retaining the original wait owner"
+            "Background service startup result was not confirmed within its budget; retaining the original wait owner"
         );
         // A failed diagnostic (including an unwinding reporter) must not drop
         // the original child or return through the caller's held fences.
@@ -1378,7 +1382,7 @@ pub(crate) fn wait_daemon_start_with_progress(
                     tracing::debug!(
                         pid = child.id(),
                         success = status.success(),
-                        "Original daemon startup command was naturally waited"
+                        "Original background service startup command was naturally waited"
                     );
                     if let Err(payload) = progress_result {
                         // An arbitrary panic payload may itself panic on Drop.
@@ -1400,12 +1404,12 @@ pub(crate) fn wait_daemon_start_with_progress(
 fn running_owner_bin(prefix: &Path, executable: &Path) -> io::Result<std::path::PathBuf> {
     let prefix = prefix.canonicalize()?;
     let executable = executable.canonicalize()?;
-    let bin = executable
-        .parent()
-        .ok_or_else(|| io::Error::other("running daemon has no installation directory"))?;
+    let bin = executable.parent().ok_or_else(|| {
+        io::Error::other("running background service has no installation directory")
+    })?;
     let version = bin
         .parent()
-        .ok_or_else(|| io::Error::other("running daemon has no version directory"))?;
+        .ok_or_else(|| io::Error::other("running background service has no version directory"))?;
     if executable.file_name().is_none_or(|name| name != "cagentsd")
         || bin.file_name().is_none_or(|name| name != "bin")
         || version.parent() != Some(prefix.join("versions").as_path())
@@ -1413,7 +1417,7 @@ fn running_owner_bin(prefix: &Path, executable: &Path) -> io::Result<std::path::
         || !bin.join("cagents-ui").is_file()
     {
         return Err(io::Error::other(
-            "the running daemon belongs to another installation; update from its own installation",
+            "the running background service belongs to another installation; update from its own installation",
         ));
     }
     Ok(bin.to_owned())
@@ -1758,7 +1762,7 @@ IFS= read -r released <&3
         assert_eq!(error.error.kind(), io::ErrorKind::Other);
         assert_eq!(
             error.error.to_string(),
-            "The matched daemon startup command failed (exit status: 1)"
+            "The matched background service startup command failed (exit status: 1)"
         );
         let root = tempfile::tempdir().unwrap();
         let error = wait_daemon_start(

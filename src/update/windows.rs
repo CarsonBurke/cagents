@@ -577,7 +577,7 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
         || retained.is_some_and(|proof| census.source.as_ref() != Some(proof))
     {
         return Err(invalid(
-            "The saved windows and daemon inventory belong to different updates",
+            "The saved windows and background service inventory belong to different updates",
         ));
     }
     let confirm_owner = || installed::confirm_window_retry_daemon_ready(&daemon, retained, timeout);
