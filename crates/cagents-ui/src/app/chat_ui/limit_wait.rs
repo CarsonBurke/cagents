@@ -20,6 +20,24 @@ pub(super) struct Waits {
     changing: bool,
     /// Why the daemon refused what they pressed.
     refused: Option<String>,
+    /// Whether `view` is the daemon's answer, also where that is none.
+    read: bool,
+}
+
+impl Waits {
+    /// Whether the daemon said that the conversation waits for nothing, and
+    /// so doesn't have it go on by itself.
+    pub(super) fn left_alone(&self) -> bool {
+        self.read && self.view.is_none() && self.asked.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_for_test(&mut self) {
+        *self = Self {
+            read: true,
+            ..Self::default()
+        };
+    }
 }
 
 /// What the notice says of `view`, and what can be pressed about it, the main
@@ -261,6 +279,7 @@ impl Cagents {
                 // None from a daemon that has nothing go on by itself.
                 let view = reply.and_then(|mut reply| reply.waits.pop());
                 waits.view.clone_from(&view);
+                waits.read = true;
                 let chat = runtime.session.id;
                 self.limit_wait_told(chat, view);
                 Task::none()
@@ -273,6 +292,7 @@ impl Cagents {
             Err(error) => {
                 tracing::warn!(%error, "couldn't read what a limited chat waits for");
                 waits.view = None;
+                waits.read = false;
                 Task::none()
             }
         }

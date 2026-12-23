@@ -977,9 +977,9 @@ impl Runtime {
     /// those the provider holds, where it can take them early, and not on
     /// their way back to the composer. Messages this app still holds, such
     /// as follow-ups for a provider without a queue, cannot go early, unless
-    /// the turn was stopped and they wait for the reader.
+    /// no turn runs and they wait for the reader, or for usage.
     pub(in crate::app::chat_ui) fn send_now_count(&self) -> usize {
-        let held = if self.followups_wait_for_reader() {
+        let held = if self.followups_wait_for_reader() || self.send_now_skips_usage() {
             self.followups
                 .iter()
                 .filter(|followup| !self.followup_sending(followup.id))
@@ -1002,11 +1002,22 @@ impl Runtime {
             .count()
     }
 
+    /// Whether all that is queued is held here until the conversation's
+    /// account has usage, which Send now doesn't wait for.
+    pub(in crate::app::chat_ui) fn send_now_skips_usage(&self) -> bool {
+        !self.update_holds
+            && !self.followups_wait_for_reader()
+            && self.snapshot.queued_messages.is_empty()
+            && self.reported_account_limit()
+            && self.followups_wait_for_usage(&self.snapshot)
+    }
+
     /// Whether what is queued waits for the reader, as a stop or a refusal
     /// leaves it: no turn is running to send it when it ends.
     pub(in crate::app::chat_ui) fn queue_held(&self) -> bool {
         (self.snapshot.capabilities.queue_holds || self.followups_wait_for_reader())
             && !self.snapshot.busy
+            && !self.send_now_skips_usage()
             && self.send_now_count() > 0
     }
 
@@ -1016,7 +1027,9 @@ impl Runtime {
     /// has.
     pub(in crate::app::chat_ui) fn can_send_now(&self) -> bool {
         self.send_now_offered()
-            && (self.snapshot.send_now_askable() || self.followups_wait_for_reader())
+            && (self.snapshot.send_now_askable()
+                || self.followups_wait_for_reader()
+                || self.send_now_skips_usage())
     }
 
     /// Whether the conversation can take what is queued at all: it is
@@ -1186,6 +1199,12 @@ impl Runtime {
         // a working turn.
         let tooltip: Cow<'_, str> = if transitioning {
             "Wait for the chat to finish changing before sending queued messages.".into()
+        } else if self.send_now_skips_usage() {
+            format!(
+                "Send {it} now instead of waiting for usage, on another account if this chat \
+                 can use one."
+            )
+            .into()
         } else if held {
             let these = if one { "this one goes" } else { "these go" };
             format!(
