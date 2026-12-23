@@ -1634,6 +1634,10 @@ impl Codex {
                     self.output_windows.insert(item.id.clone(), window);
                 }
                 self.active_items.insert(item.id.clone(), item.clone());
+                self.unknown_kinds
+                    .retain(|id, _| self.active_items.contains_key(id));
+                self.unknown_kinds
+                    .insert(item.id.clone(), unknown_kinds(value));
             }
         } else {
             self.active_items.remove(&item.id);
@@ -2110,6 +2114,45 @@ impl Codex {
             }
         });
     }
+    /// What the item a file change approval names would change. The request
+    /// itself says only which item it asks about, and Codex starts the item
+    /// before it asks. A child's items are its own, and while its history
+    /// loads they wait beside it. Beside them are the places of those whose
+    /// kind this version doesn't know, with the kind as Codex gave it.
+    fn asked_changes(&self, params: &Value) -> Option<(Vec<FileChange>, Vec<(usize, String)>)> {
+        let turn = params["turnId"].as_str()?;
+        let item = params["itemId"].as_str()?;
+        let thread = params["threadId"].as_str()?;
+        let owner = self.children.get(thread).map_or(self, |child| child);
+        let key = item_key(turn, item);
+        let (changes, kinds) = match owner.active_items.get(&key) {
+            Some(Item {
+                content: ItemContent::Changes { changes, .. },
+                ..
+            }) => (
+                changes.clone(),
+                owner.unknown_kinds.get(&key).cloned().unwrap_or_default(),
+            ),
+            _ => self
+                .child_buffer
+                .get(thread)?
+                .frames
+                .iter()
+                .rev()
+                .map(|frame| (&frame["method"], &frame["params"]))
+                .find(|(method, params)| {
+                    **method == "item/started"
+                        && params["turnId"] == turn
+                        && params["item"]["id"] == item
+                        && params["item"]["type"] == "fileChange"
+                })
+                .and_then(|(_, params)| {
+                    let item = &params["item"];
+                    Some((file_changes(item).ok()?, unknown_kinds(item)))
+                })?,
+        };
+        (!changes.is_empty()).then_some((changes, kinds))
+    }
     pub(super) fn request(&mut self, frame: Value, step: &mut Step) -> Result<(), String> {
         let id = rpc_id(&frame["id"])?;
         let method = string(&frame, "method")?;
@@ -2149,6 +2192,15 @@ impl Codex {
         let mut actions = BTreeMap::new();
         let mut fields = Vec::new();
         let mut description = params["reason"].as_str().unwrap_or("").to_owned();
+        let agent = if child { "A Codex subagent" } else { "Codex" };
+        let mut subject = chat::Subject {
+            reason: description.trim().to_owned(),
+            ..chat::Subject::default()
+        };
+        let mut asked = match method {
+            "item/tool/requestUserInput" | "mcpServer/elicitation/request" => terms::Asked::Form,
+            _ => terms::Asked::Other,
+        };
         let (title, kind) = match method {
             "item/commandExecution/requestApproval" => {
                 description = format!(
@@ -2162,6 +2214,31 @@ impl Codex {
                 // Everything else the request carries is shown after where
                 // the command would run.
                 let details = command_approval_details(params);
+                let network = details.contains_key("networkApprovalContext");
+                let runs = !details.contains_key("kind") || details["kind"] == "humanCommand";
+                if runs && !network {
+                    asked = terms::Asked::Command;
+                }
+                subject.heading = if network {
+                    format!("{agent} wants to use the network")
+                } else if runs {
+                    format!("{agent} wants to run a command")
+                } else if details["kind"] == "writeStdin" {
+                    format!("{agent} wants to continue a command")
+                } else {
+                    // A kind of request a later Codex adds is not known to
+                    // be about what its command says.
+                    subject.unshown =
+                        "This version of cagents doesn\u{2019}t know this kind of request.".into();
+                    format!("{agent} asks to continue")
+                };
+                subject.literal = params["command"].as_str().unwrap_or_default().to_owned();
+                if subject.literal.trim().is_empty() && !network {
+                    subject.unshown =
+                        "Codex didn\u{2019}t say which command it wants to run.".into();
+                }
+                subject.detail("Folder", params["cwd"].as_str().unwrap_or("Not stated"));
+                terms::subject_details(details.clone(), &mut subject);
                 if !details.is_empty() {
                     description.push('\n');
                     description.push_str(&terms::approval_details(details));
@@ -2178,10 +2255,69 @@ impl Codex {
                 ("Command approval", RequestKind::Decision)
             }
             "item/fileChange/requestApproval" => {
-                description.push_str(&format!(
-                    "\nRequested root: {}",
-                    params["grantRoot"].as_str().unwrap_or("(not supplied)")
-                ));
+                let root = params["grantRoot"].as_str();
+                let (mut changes, kinds) = self.asked_changes(params).unwrap_or_default();
+                asked = if params["grantRoot"].is_null() {
+                    terms::Asked::Files(changes.len())
+                } else {
+                    terms::Asked::Folder
+                };
+                subject.heading = match changes.len() {
+                    1 if !kinds.is_empty() => format!("{agent} wants to change a file"),
+                    _ => chat::Subject::wants_changes(agent, &changes),
+                };
+                // What the card can't state in parts, a sentence each. The
+                // description says the same, for the surfaces that show it.
+                let mut unshown: Vec<String> = Vec::new();
+                if changes.is_empty() {
+                    unshown.push("Codex didn\u{2019}t say what it wants to change.".into());
+                }
+                let mut beyond_parts = String::new();
+                if !kinds.is_empty() {
+                    unshown.push(
+                        "This version of cagents doesn\u{2019}t know what Codex would do to a \
+                         file here."
+                            .into(),
+                    );
+                    let (named, patches) = take_unknown(&mut changes, &kinds);
+                    beyond_parts = format!("\nUnknown kind of change:\n{named}\n{patches}");
+                    subject.detail("Unknown kind", named);
+                    subject.literal = patches;
+                }
+                if root.is_none() && !params["grantRoot"].is_null() {
+                    unshown.push(
+                        "Codex also asks for a folder in a form this version of cagents \
+                         can\u{2019}t read."
+                            .into(),
+                    );
+                    let folder = crate::chat::readable::value(&params["grantRoot"]);
+                    beyond_parts.push_str(&format!("\nRequested root:\n{folder}"));
+                    subject.detail("Asks to write in", folder);
+                }
+                subject.unshown = unshown.join(" ");
+                for said in unshown.iter().chain([&beyond_parts]) {
+                    if !said.trim().is_empty() {
+                        description = format!("{}\n{}", description.trim_end(), said.trim());
+                    }
+                }
+                if let Some(root) = root {
+                    let beyond = "Codex also asks to write anywhere in the folder it names, \
+                                  until this chat closes.";
+                    description = format!("{description}\n{beyond}");
+                    subject.notes.push(beyond.into());
+                    subject.detail("Asks to write in", root);
+                }
+                if let Some(note) = may_replace(&changes) {
+                    description = format!("{description}\n{note}");
+                    subject.notes.push(note.into());
+                }
+                let details = details_beyond(&FILE_APPROVAL_CONVEYED, params);
+                terms::subject_details(details.clone(), &mut subject);
+                if !details.is_empty() {
+                    description = format!("{description}\n{}", terms::approval_details(details));
+                }
+                description = file_change_description(&description, root, &changes);
+                subject.changes = changes;
                 for decision in ["accept", "acceptForSession", "decline", "cancel"] {
                     actions.insert(decision.into(), json!(decision));
                 }
@@ -2192,6 +2328,16 @@ impl Codex {
                     "\nRequested permissions:\n{}",
                     terms::permissions_in_words(&params["permissions"])
                 ));
+                subject.heading = format!("{agent} wants more access");
+                subject.detail(
+                    "Access",
+                    terms::permissions_in_words(&params["permissions"]),
+                );
+                let details = details_beyond(&ACCESS_APPROVAL_CONVEYED, params);
+                terms::subject_details(details.clone(), &mut subject);
+                if !details.is_empty() {
+                    description = format!("{description}\n{}", terms::approval_details(details));
+                }
                 actions.insert(
                     "grant-turn".into(),
                     json!({"permissions":params["permissions"],"scope":"turn"}),
@@ -2275,7 +2421,13 @@ impl Codex {
                 return Ok(());
             }
         };
-        let choices = terms::choices(&actions);
+        let choices = terms::choices(asked, &actions);
+        (subject.allows, subject.refuses) = terms::plain_answers(&actions);
+        if asked == terms::Asked::Folder {
+            // Accepting may cover more than these changes, so it is no main
+            // answer; see its terms.
+            subject.allows = None;
+        }
         step.events.push(Event::Request(Request {
             kind: match &kind {
                 RequestKind::Decision | RequestKind::Permissions => chat::RequestKind::Approval,
@@ -2291,6 +2443,8 @@ impl Codex {
             description,
             fields,
             actions: choices,
+            subject: matches!(kind, RequestKind::Decision | RequestKind::Permissions)
+                .then(|| Box::new(subject)),
         }));
         self.requests.insert(
             id,

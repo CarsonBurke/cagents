@@ -339,6 +339,7 @@ impl Adapter for Omp {
             Command::Seek { .. } => return Err("History positions are served by the transcript cache".into()),
             Command::LoadEarlier => return Err("OMP history is loaded completely during connection.".into()),
             Command::SideQuestion(_) => return Err(crate::chat::SideQuestion::unavailable(crate::agent::Provider::Omp)),
+            Command::RevisePlan { .. } => return Err(crate::chat::NO_PLAN.into()),
             Command::StopScheduled(_)
             | Command::RunMissed(_)
             | Command::ShowSchedule(_)

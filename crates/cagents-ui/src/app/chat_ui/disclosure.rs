@@ -159,6 +159,8 @@ pub(super) enum Status {
     /// Under way, where another row carries the transcript's one activity
     /// indicator: a still mark rather than a second spinner.
     Working,
+    /// Held until the person answers what it asks, in this state's words.
+    Waiting(crate::sidebar::AttentionState),
 }
 
 impl From<chat::ToolStatus> for Status {
@@ -220,6 +222,7 @@ impl Mark {
         Some(match status {
             Status::Tool(chat::ToolStatus::Running) => Self::Spinning,
             Status::Working => Self::Working,
+            Status::Waiting(state) => Self::Waiting(state),
             Status::Tool(chat::ToolStatus::Succeeded) => Self::Finished,
             Status::Tool(chat::ToolStatus::Stopped | chat::ToolStatus::Ended) => Self::Stopped,
             Status::Tool(chat::ToolStatus::Waiting) => Self::WaitingOnBackgroundWork,
@@ -728,7 +731,10 @@ pub(super) fn row(
     toggle: Option<Action>,
 ) -> Element<'static, Message> {
     let trailing = Trailing {
-        detail: None,
+        detail: match status {
+            Some(Status::Waiting(state)) => Some(state.look().label.to_owned()),
+            _ => None,
+        },
         mark: status.and_then(Mark::of),
         elapsed,
     };

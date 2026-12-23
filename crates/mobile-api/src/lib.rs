@@ -1790,6 +1790,51 @@ pub struct PendingRequest {
     /// given only by choosing one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Choice>,
+    /// What an approval asks, taken apart. `description` still says all of it
+    /// in one text, and is the one with the command or the patch. A server
+    /// from before this leaves it out, and so does a request that authorizes
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<RequestParts>,
+}
+
+/// What an approval asks, in parts to lay out, so that none of it has to be
+/// read back out of a text. Every string is plain text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestParts {
+    /// Why, in the agent's own words; empty when it gave no reason.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// The path of each file it would change, in the patch's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// What else would happen that the command or the patch doesn't show, a
+    /// sentence each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Facts with a name, such as where a command runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<RequestDetail>,
+    /// What of the request can't be shown, as a sentence to show with it;
+    /// empty when the rest is all of it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unshown: String,
+    /// The `actions` entry that allows the least, and the only one to draw as
+    /// the main answer. Absent when none is known to be that, or when
+    /// something is `unshown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<String>,
+    /// The `actions` entry that refuses this request and nothing more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refuses: Option<String>,
+}
+
+/// A fact about a request, with the name that sets it apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestDetail {
+    pub label: String,
+    /// One value to a line.
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

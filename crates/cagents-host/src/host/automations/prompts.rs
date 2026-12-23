@@ -1587,6 +1587,7 @@ mod tests {
             description: String::new(),
             fields: Vec::new(),
             actions: Vec::new(),
+            subject: None,
         };
         let mut answerer = Answerer {
             id: Uuid::new_v4(),
