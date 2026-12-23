@@ -254,6 +254,16 @@ impl Cagents {
             .next()
             .map(|channel| channel.id)
         else {
+            // The strip can lose the pane before its channel shows it: a
+            // channel new to this window fills once the registry has settled
+            // its view.
+            if self.workspace.focused() != Some(card)
+                && self
+                    .card_state(card)
+                    .is_some_and(|state| state.existence.is_open())
+            {
+                self.channel_ui.strip_left = Some(strip);
+            }
             return Task::none();
         };
         if !self.may_follow() || self.channel_directory(channel).is_none() {

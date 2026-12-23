@@ -7660,6 +7660,23 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
             .iter()
             .any(|(label, _)| label == "Project nested")
     );
+    // The window asks which channel takes the pane, before a nested Folder
+    // can claim its directory. This daemon names none, so it makes one.
+    app.channel_ui.strip_adoption_pending = true;
+    app.adopt_strip_cards();
+    let asked = drain(&published)
+        .into_iter()
+        .find_map(|edit| match edit {
+            ModelEdit::CreateChannel { id, .. } => Some(id),
+            _ => None,
+        })
+        .expect("the window asks for the pane's channel");
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::StripChannelAnswered {
+            request: asked,
+            channel: None,
+        },
+    ))));
     reopen(&mut app, &nested, 4);
     let nested_key = app
         .sidebar_model

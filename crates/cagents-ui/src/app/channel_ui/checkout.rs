@@ -14,8 +14,11 @@ enum StripAsk {
     Refused,
     /// The channel it chose, once this window has it.
     Named(ChannelId),
-    /// It can't be asked, or its answer is of no use: this window makes one.
+    /// Its answer is of no use: this window makes one.
     MakeOne,
+    /// It can't be asked now. This window makes one for panes no view lists,
+    /// and leaves the listed ones for when it can be.
+    Unasked,
 }
 
 impl super::State {
@@ -451,8 +454,11 @@ impl Cagents {
                         destination = existing.or(Some(id));
                         self.channel_ui.strip_panes_settled.extend(listed);
                     }
-                    StripAsk::MakeOne => {
-                        takes_listed = true;
+                    StripAsk::Unasked if listed.len() == cards.len() => {
+                        self.channel_ui.strip_adoption_pending = true;
+                    }
+                    ask @ (StripAsk::MakeOne | StripAsk::Unasked) => {
+                        takes_listed = matches!(ask, StripAsk::MakeOne);
                         destination = existing.or_else(|| {
                             self.create_channel(
                                 project_id,
@@ -461,9 +467,9 @@ impl Cagents {
                                 checkout,
                             )
                         });
-                        if destination.is_some() {
+                        if destination.is_some() && takes_listed {
                             self.channel_ui.strip_panes_settled.extend(listed);
-                        } else {
+                        } else if destination.is_none() || !listed.is_empty() {
                             self.channel_ui.strip_adoption_pending = true;
                         }
                     }
@@ -525,7 +531,7 @@ impl Cagents {
         }
         let request = ChannelId::new();
         if !self.publish_strip_channel(request, checkout.0, checkout.1.clone(), title.to_owned()) {
-            return StripAsk::MakeOne;
+            return StripAsk::Unasked;
         }
         self.channel_ui.strip_channels.insert(
             checkout,
@@ -1971,6 +1977,28 @@ mod tests {
         ));
     }
 
+    /// Commits every seed the window asked for, until it asks for none, and
+    /// returns its other requests. A channel new to the window shows what the
+    /// registry lists in it only after that.
+    fn commit_seeds(
+        app: &mut Cagents,
+        model: &mut crate::workspace_model::WorkspaceModel,
+        requests: &async_channel::Receiver<crate::app::workspace_model_sync::ModelRequest>,
+    ) -> Vec<crate::app::workspace_model_sync::ModelRequest> {
+        let mut others = Vec::new();
+        while let Ok(request) = requests.try_recv() {
+            if matches!(
+                request.edit,
+                crate::workspace_model::ModelEdit::SeedView { .. }
+            ) {
+                commit_seed(app, model, request);
+            } else {
+                others.push(request);
+            }
+        }
+        others
+    }
+
     /// Connecting seeds the strip's panes before the daemon says which channel
     /// they go to. The daemon moves them there itself, and the window follows;
     /// with an older daemon, which names none, the window moves them.
@@ -2008,7 +2036,7 @@ mod tests {
                     .collect()
             };
             let mut asked = Vec::new();
-            for request in std::iter::from_fn(|| requests.try_recv().ok()) {
+            while let Ok(request) = requests.try_recv() {
                 if request.strip_channel {
                     let ModelEdit::CreateChannel { id, .. } = request.edit else {
                         panic!("the question carries the channel it may make");
@@ -2052,11 +2080,12 @@ mod tests {
                         channel: chosen,
                     }),
             );
+            let sent = commit_seeds(&mut fixture.app, &mut model, &requests);
 
             let [channel] = &fixture.app.durable.channels[..] else {
                 panic!("one channel");
             };
-            assert_eq!(channel.cards, ids);
+            assert_eq!(channel.cards, ids, "named: {named}");
             let channel = channel.id;
             if let Some(chosen) = chosen {
                 assert_eq!(channel, chosen);
@@ -2066,7 +2095,7 @@ mod tests {
             }
             assert!(!fixture.app.legacy_strip_holds_panes(fixture.linked.path()));
             let mut moved = Vec::new();
-            for request in std::iter::from_fn(|| requests.try_recv().ok()) {
+            for request in sent {
                 assert!(!request.strip_channel, "it asked once");
                 if let ModelEdit::ChangeView {
                     scope: Scope::Worktree { .. },
@@ -2108,14 +2137,12 @@ mod tests {
                 .apply_workspace_model_update(test_server::connected(model.clone())),
         );
         let mut asked = None;
-        for request in std::iter::from_fn(|| requests.try_recv().ok()) {
+        for request in commit_seeds(&mut fixture.app, &mut model, &requests) {
             if request.strip_channel {
                 let ModelEdit::CreateChannel { id, .. } = request.edit else {
                     panic!("the question carries the channel it may make");
                 };
                 asked = Some(id);
-            } else if matches!(request.edit, ModelEdit::SeedView { .. }) {
-                commit_seed(&mut fixture.app, &mut model, request);
             }
         }
         let request = asked.expect("the window asks for the strip's channel");
@@ -2136,7 +2163,7 @@ mod tests {
             drop(
                 fixture
                     .app
-                    .apply_workspace_model_update(ModelUpdate::Read(model)),
+                    .apply_workspace_model_update(ModelUpdate::Read(model.clone())),
             );
         }
         drop(
@@ -2147,6 +2174,7 @@ mod tests {
                     channel: chosen,
                 }),
         );
+        drop(commit_seeds(&mut fixture.app, &mut model, &requests));
         let channel = fixture
             .app
             .durable

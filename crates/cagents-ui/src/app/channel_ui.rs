@@ -871,8 +871,9 @@ pub struct State {
     /// window last moved its strip-only panes into channels.
     pub(in crate::app) strip_adoption_pending: bool,
     /// The strip this window still shows although the pane it was on moved
-    /// into a channel, because a dialog or a save kept the window from going
-    /// there. Tried again as the workspace changes.
+    /// into a channel, because that channel doesn't list it yet, or a dialog
+    /// or a save kept the window from going there. Tried again as the
+    /// workspace changes.
     pub(in crate::app) strip_left: Option<super::pane_follow::ShownStrip>,
     /// The channels asked of the daemon for panes in no channel, by checkout.
     pub(super) strip_channels: HashMap<(ProjectId, Option<PathBuf>), StripChannel>,
