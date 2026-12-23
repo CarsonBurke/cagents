@@ -8,10 +8,10 @@ import kotlinx.coroutines.flow.asStateFlow
 /**
  * The saved [Computers]. Change them through [dev.cagents.mobile.android.FollowedComputers],
  * so what the app runs for each follows. [trusted] is the host key trusted at an address, by type, from before computers kept theirs. */
-class SettingsStore(context: Context, private val trusted: (hostKeyId: String) -> Pair<String, String>?) {
+class SettingsStore(context: Context, private val trusted: (hostKeyId: String) -> Pair<String, String>?) : SavedComputers {
     private val prefs = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
     private val _computers = MutableStateFlow(read())
-    val computers: StateFlow<Computers> = _computers.asStateFlow()
+    override val computers: StateFlow<Computers> = _computers.asStateFlow()
 
     private fun read(): Computers {
         val stored = prefs.getString(COMPUTERS, null) ?: return migrated()
@@ -37,7 +37,7 @@ class SettingsStore(context: Context, private val trusted: (hostKeyId: String) -
     )
 
     @Synchronized
-    fun update(change: (Computers) -> Computers) {
+    override fun update(change: (Computers) -> Computers) {
         val next = change(_computers.value)
         if (next == _computers.value) return
         prefs.edit().putString(COMPUTERS, next.stored()).apply()

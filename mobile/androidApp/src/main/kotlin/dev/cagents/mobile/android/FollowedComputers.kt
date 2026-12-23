@@ -2,7 +2,7 @@ package dev.cagents.mobile.android
 
 import dev.cagents.mobile.android.data.Computers
 import dev.cagents.mobile.android.data.ConnectionSettings
-import dev.cagents.mobile.android.data.SettingsStore
+import dev.cagents.mobile.android.data.SavedComputers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,7 +23,7 @@ interface Followed {
  * no longer saved, or turns out to be another, [end] takes what it ran.
  */
 class FollowedComputers<T : Followed>(
-    private val store: SettingsStore,
+    private val store: SavedComputers,
     private val make: (ConnectionSettings) -> T,
     private val end: (T) -> Unit,
 ) {

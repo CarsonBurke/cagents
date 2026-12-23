@@ -139,7 +139,7 @@ class DraftKeeperTest {
     }
 
     @Test
-    fun aScreenStillOpenForTheLastComputerWritesNothingBack() = runTest {
+    fun aScreenStillOpenForARemovedComputerWritesNothingBack() = runTest {
         val drafts = drafts()
         val screen = screen(drafts)
         screen.restore()
@@ -147,7 +147,7 @@ class DraftKeeperTest {
         advanceUntilIdle()
 
         computer = LAPTOP
-        drafts.clear()
+        drafts.forgetAll(DESK)
         screen.edited(Draft("for the desk, more"))
         screen.keep(Draft("for the desk, still more"))
         advanceUntilIdle()

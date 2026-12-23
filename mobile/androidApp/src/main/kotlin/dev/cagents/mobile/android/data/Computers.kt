@@ -1,5 +1,6 @@
 package dev.cagents.mobile.android.data
 
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -158,6 +159,13 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
             return Computers(listOf(one.copy(key = one.reach, hostKeys = keys, ownPins = false)))
         }
     }
+}
+
+/** The computers as they are saved. */
+interface SavedComputers {
+    val computers: StateFlow<Computers>
+
+    fun update(change: (Computers) -> Computers)
 }
 
 /** These settings without what typing leaves around them. */
