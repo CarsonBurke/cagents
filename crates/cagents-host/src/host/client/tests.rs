@@ -5989,6 +5989,88 @@ fn named_project_reopen_checks_the_registry_close_at_publication() {
     daemon.join().unwrap();
 }
 
+/// Windows that hold the same panes outside any channel ask at once, each with
+/// an identity of its own, and all get the one channel.
+#[test]
+fn windows_asking_for_a_checkouts_channel_get_the_same_one() {
+    use crate::{
+        control::ControlClient,
+        model::{ChannelId, ChannelTitleSource},
+        terminal_ipc::named::CheckoutChannel,
+        workspace_model::ModelEdit,
+    };
+
+    let (_, host) = panic_test_host("named-checkout-channel");
+    let directory = crate::fixture_tempdir().unwrap();
+    host.lock().unwrap().install_model(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    );
+    let repository = directory.path().canonicalize().unwrap().join("project");
+    let mut daemons = Vec::new();
+    let mut connect = |id| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        daemons.push(thread::spawn(move || serve_fixture_user(peer, id, host)));
+        ControlClient::from_stream(stream).unwrap()
+    };
+    let mut first = connect(1);
+    let mut second = connect(2);
+    first
+        .apply_workspace_edit(ModelEdit::OpenProject {
+            repository: repository.clone(),
+            name: "Project".into(),
+            kind: crate::model::ProjectKind::Folder,
+        })
+        .unwrap();
+    // A conversation the person named is no place for the panes.
+    let conversation = ChannelId::new();
+    first
+        .apply_workspace_edit(ModelEdit::CreateChannel {
+            id: conversation,
+            repository: repository.clone(),
+            title: "Conversation".into(),
+            title_source: ChannelTitleSource::Manual,
+            checkout: None,
+        })
+        .unwrap();
+    let ask = |client: &mut ControlClient| {
+        let id = ChannelId::new();
+        let reply = client
+            .checkout_channel(CheckoutChannel {
+                id,
+                repository: repository.clone(),
+                checkout: None,
+                title: String::new(),
+            })
+            .unwrap()
+            .expect("this daemon answers it");
+        (id, reply)
+    };
+
+    let (made, answer) = ask(&mut first);
+    assert_eq!((answer.channel, answer.created), (made, true));
+    let (_, answer) = ask(&mut second);
+    assert_eq!((answer.channel, answer.created), (made, false));
+    let (_, again) = ask(&mut first);
+    assert_eq!((again.channel, again.created), (made, false));
+
+    let mut channels: Vec<_> = second
+        .read_workspace_model()
+        .unwrap()
+        .channels
+        .iter()
+        .map(|channel| channel.id)
+        .collect();
+    channels.sort();
+    let mut expected = vec![conversation, made];
+    expected.sort();
+    assert_eq!(channels, expected);
+    drop((first, second));
+    for daemon in daemons {
+        daemon.join().unwrap();
+    }
+}
+
 #[test]
 fn checked_terminal_attach_refuses_before_subscribing_to_another_worker() {
     use crate::terminal_ipc::{

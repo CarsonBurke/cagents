@@ -6,6 +6,16 @@
 use super::*;
 use crate::model::WorkspaceDestination;
 
+/// What comes of asking the daemon for a checkout's channel.
+enum StripAsk {
+    /// It will answer, and the panes are placed then.
+    Waiting,
+    /// The checkout takes no channel now, so the panes are tried again later.
+    Refused,
+    /// It can't be asked, or its answer is of no use: this window makes one.
+    MakeOne,
+}
+
 impl super::State {
     pub(in crate::app) fn with_saved_worktrees(worktrees: &[crate::model::WorktreeState]) -> Self {
         let mut state = Self::default();
@@ -351,8 +361,10 @@ impl Cagents {
     /// started. A pane only this window had, never published, is still in
     /// its strip here; left there, it would keep the strip alive and the
     /// daemon refuses it. It joins the channel the daemon would have chosen:
-    /// a worktree's oldest channel, or else a new one named after its branch;
-    /// for the main checkout, its oldest unnamed channel, or else a new one.
+    /// a worktree's oldest channel, or for the main checkout its oldest
+    /// unnamed one. With none here the daemon is asked, since every window
+    /// that reopens holds the same panes, and it makes one for all of them,
+    /// named after a worktree's branch.
     pub(in crate::app) fn adopt_strip_cards(&mut self) {
         if self.workspace_write_held()
             || self.channel_ui.pending_worktree_owners.is_some()
@@ -406,10 +418,25 @@ impl Cagents {
                 Some(checkout) => self.channel_for_checkout(project_id, Some(checkout)),
                 None => self.unnamed_main_checkout_channel(project_id),
             };
-            let title = self.new_checkout_channel_title(project_id, &root, checkout.as_deref());
-            let id = match existing {
-                Some(id) => id,
+            let asked = (project_id, checkout.clone());
+            let id = match existing.or_else(|| self.answered_strip_channel(&asked)) {
+                Some(id) => {
+                    self.channel_ui.strip_channels.remove(&asked);
+                    id
+                }
                 None => {
+                    let title =
+                        self.new_checkout_channel_title(project_id, &root, checkout.as_deref());
+                    // The other windows hold these panes too and ask as well.
+                    // The daemon gives every one of them the same channel.
+                    match self.ask_strip_channel(asked, &title) {
+                        StripAsk::Waiting => continue,
+                        StripAsk::Refused => {
+                            self.channel_ui.strip_adoption_pending = true;
+                            continue;
+                        }
+                        StripAsk::MakeOne => {}
+                    }
                     match self.create_channel(
                         project_id,
                         title,
@@ -441,18 +468,123 @@ impl Cagents {
         }
     }
 
+    /// Asks the daemon for the channel that takes a checkout's strip panes,
+    /// unless that was asked already.
+    fn ask_strip_channel(
+        &mut self,
+        checkout: (ProjectId, Option<PathBuf>),
+        title: &str,
+    ) -> StripAsk {
+        let registry = self.workspace_model.identity;
+        match self.channel_ui.strip_channels.get(&checkout) {
+            Some(asked) if asked.registry == registry => {
+                if asked.answer.is_none() {
+                    return StripAsk::Waiting;
+                }
+                // It named none, or one that has gone again since.
+                self.channel_ui.strip_channels.remove(&checkout);
+                return StripAsk::MakeOne;
+            }
+            _ => {}
+        }
+        if self
+            .protect_channel_creation(checkout.0, checkout.1.as_deref())
+            .is_none()
+        {
+            return StripAsk::Refused;
+        }
+        let request = ChannelId::new();
+        if !self.publish_strip_channel(request, checkout.0, checkout.1.clone(), title.to_owned()) {
+            return StripAsk::MakeOne;
+        }
+        self.channel_ui.strip_channels.insert(
+            checkout,
+            super::StripChannel {
+                registry,
+                request,
+                answer: None,
+            },
+        );
+        StripAsk::Waiting
+    }
+
+    /// The channel the daemon named for a checkout's strip panes, while it is
+    /// here. A conversation may have named the main checkout's since, so it
+    /// is taken by its identity.
+    fn answered_strip_channel(&self, checkout: &(ProjectId, Option<PathBuf>)) -> Option<ChannelId> {
+        let asked = self.channel_ui.strip_channels.get(checkout)?;
+        let id = asked.answer.flatten()?;
+        (asked.registry == self.workspace_model.identity
+            && self
+                .durable
+                .channels
+                .iter()
+                .any(|channel| channel.id == id && channel.project_id == checkout.0)
+            && !self.channel_ui.is_deleting(id)
+            && !self.channel_retiring(id))
+        .then_some(id)
+    }
+
+    /// Takes the daemon's answer to [`Self::ask_strip_channel`]. Placing the
+    /// panes follows every update of the model.
+    pub(in crate::app) fn note_strip_channel_answer(
+        &mut self,
+        request: ChannelId,
+        channel: Option<ChannelId>,
+    ) {
+        if let Some(asked) = self
+            .channel_ui
+            .strip_channels
+            .values_mut()
+            .find(|asked| asked.request == request)
+        {
+            asked.answer = Some(channel);
+            self.channel_ui.strip_adoption_pending = true;
+        }
+    }
+
+    /// The oldest channel of a linked worktree other than `leaving`.
+    pub(super) fn channel_for_checkout_besides(
+        &self,
+        leaving: ChannelId,
+        project_id: ProjectId,
+        checkout: &Path,
+    ) -> Option<ChannelId> {
+        self.durable
+            .channels
+            .iter()
+            .filter(|channel| {
+                channel.id != leaving
+                    && channel.project_id == project_id
+                    && channel.checkout.as_deref() == Some(checkout)
+                    && !self.channel_ui.is_deleting(channel.id)
+                    && !self.channel_retiring(channel.id)
+            })
+            .min_by_key(|channel| (channel.ordinal, channel.id))
+            .map(|channel| channel.id)
+    }
+
     /// The channel the daemon's startup repair moved the main checkout's
     /// strip into: the oldest channel of no checkout that nothing has named
     /// yet, as the daemon chooses (`checkout_channel` in the registry). Panes
     /// this window alone kept join it rather than a second new channel.
     fn unnamed_main_checkout_channel(&self, project_id: ProjectId) -> Option<ChannelId> {
+        self.unnamed_main_checkout_channel_besides(None, project_id)
+    }
+
+    pub(super) fn unnamed_main_checkout_channel_besides(
+        &self,
+        leaving: Option<ChannelId>,
+        project_id: ProjectId,
+    ) -> Option<ChannelId> {
         // An automation's own channel is no place for the person's panes.
         let internal = self.internal_channels();
         self.durable
             .channels
             .iter()
             .filter(|channel| {
-                channel.project_id == project_id
+                Some(channel.id) != leaving
+                    && channel.project_id == project_id
                     && channel.checkout.is_none()
                     && channel.title.is_empty()
                     && !internal.contains(&channel.id)
@@ -1629,6 +1761,179 @@ mod tests {
             .expect("a channel of the person's own");
         assert_eq!((joined.title.as_str(), &joined.checkout), ("", &None));
         assert_eq!(joined.cards, vec![pane.id]);
+    }
+
+    /// Every window that reopens holds the same strip panes, so a window asks
+    /// the daemon for their channel, once, and waits. It puts them in the one
+    /// the daemon names, whichever window that was made for.
+    #[test]
+    fn strip_panes_go_to_the_channel_the_daemon_names() {
+        use crate::app::workspace_model_sync::{ModelUpdate, model_channel};
+        use crate::workspace_model::{ModelChannel, ModelEdit, ModelProject};
+        for named in [true, false] {
+            let mut fixture = fixture();
+            let linked = fixture.linked.path().canonicalize().unwrap();
+            let pane = strip_pane(fixture.linked.path());
+            Arc::make_mut(&mut fixture.app.durable).cards = vec![pane.clone()].into();
+            let (publisher, requests) = model_channel();
+            fixture.app.workspace_model_tx = publisher;
+            fixture.connect();
+
+            fixture.app.adopt_strip_cards();
+            fixture.app.channel_ui.strip_adoption_pending = true;
+            fixture.app.adopt_strip_cards();
+
+            assert!(fixture.app.durable.channels.is_empty(), "it waits");
+            let asked: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok())
+                .filter(|request| request.strip_channel)
+                .collect();
+            let [asked] = &asked[..] else {
+                panic!("one question, not {}", asked.len());
+            };
+            let ModelEdit::CreateChannel {
+                id: request,
+                repository,
+                title,
+                checkout,
+                ..
+            } = asked.edit.clone()
+            else {
+                panic!("the question carries the channel it may make");
+            };
+            assert_eq!(title, "feature");
+            assert_eq!(
+                checkout.as_deref().map(|path| path.canonicalize().unwrap()),
+                Some(linked)
+            );
+
+            let chosen = named.then(ChannelId::new);
+            if let Some(chosen) = chosen {
+                let mut model = fixture.app.workspace_model.clone();
+                model.sequence += 1;
+                model.projects.push(ModelProject {
+                    repository: repository.clone(),
+                    name: "repo".into(),
+                    kind: Default::default(),
+                    ordinal: 1,
+                });
+                model.channels.push(ModelChannel {
+                    id: chosen,
+                    repository,
+                    title,
+                    title_source: Default::default(),
+                    ordinal: 1,
+                    checkout,
+                    internal: false,
+                    agent_title: None,
+                });
+                drop(
+                    fixture
+                        .app
+                        .apply_workspace_model_update(ModelUpdate::Read(model)),
+                );
+            }
+            drop(
+                fixture
+                    .app
+                    .apply_workspace_model_update(ModelUpdate::StripChannelAnswered {
+                        request,
+                        channel: chosen,
+                    }),
+            );
+
+            let [channel] = &fixture.app.durable.channels[..] else {
+                panic!("one channel");
+            };
+            if let Some(chosen) = chosen {
+                assert_eq!(channel.id, chosen);
+            }
+            assert_eq!(channel.cards, vec![pane.id]);
+            assert!(fixture.app.channel_ui.strip_channels.is_empty());
+        }
+    }
+
+    /// The channel that goes when two were made for the same panes takes none
+    /// of them with it: they show in the one that stayed, on screen.
+    #[test]
+    fn a_retired_duplicates_panes_show_in_the_channel_that_stayed() {
+        let mut fixture = fixture();
+        let main = fixture.main.path().to_path_buf();
+        let published = strip_pane(&main);
+        let unpublished = strip_pane(&main);
+        Arc::make_mut(&mut fixture.app.durable).cards =
+            vec![published.clone(), unpublished.clone()].into();
+        let stayed = fixture.channel(1, None);
+        let duplicate = fixture.channel(2, None);
+        let durable = Arc::make_mut(&mut fixture.app.durable);
+        for channel in &mut durable.channels {
+            channel.title.clear();
+            if channel.id == duplicate {
+                channel.cards = vec![published.id, unpublished.id];
+            }
+        }
+        durable.active_channel = Some(duplicate);
+        fixture.connect();
+        fixture
+            .app
+            .workspace_model
+            .views
+            .push(crate::workspace_model::views::View {
+                scope: crate::workspace_model::views::Scope::Channel(stayed),
+                revision: 1,
+                panes: vec![
+                    crate::workspace_model::views::Pane::from_card(&published, None).unwrap(),
+                ],
+                retired: vec![],
+                chat_pane_successions: Vec::new(),
+            });
+
+        drop(
+            fixture
+                .app
+                .retire_registry_removed_channel(duplicate, Removal::Unused),
+        );
+
+        assert!(
+            fixture
+                .app
+                .durable
+                .channels
+                .iter()
+                .all(|channel| channel.id != duplicate)
+        );
+        for pane in [published.id, unpublished.id] {
+            assert!(fixture.cards(stayed).contains(&pane));
+            assert!(fixture.app.card_state(pane).unwrap().existence.is_open());
+        }
+        assert_eq!(fixture.app.durable.active_channel, Some(stayed));
+    }
+
+    /// Only a channel the person deleted closes its panes in their name.
+    #[test]
+    fn a_closed_pane_says_what_removed_its_channel() {
+        for (removal, reason) in [
+            (Removal::Elsewhere, "channel deleted by user"),
+            (Removal::Missing, "channel no longer in the workspace"),
+        ] {
+            let mut fixture = fixture();
+            let pane = strip_pane(fixture.main.path());
+            Arc::make_mut(&mut fixture.app.durable).cards = vec![pane.clone()].into();
+            let channel = fixture.channel(1, None);
+            Arc::make_mut(&mut fixture.app.durable).channels[0].cards = vec![pane.id];
+            fixture.connect();
+
+            drop(
+                fixture
+                    .app
+                    .retire_registry_removed_channel(channel, removal),
+            );
+
+            let state = fixture.app.card_state(pane.id).unwrap();
+            let Existence::Closed { tombstone } = &state.existence else {
+                panic!("the channel took its pane with it");
+            };
+            assert_eq!(tombstone.reason.as_deref(), Some(reason));
+        }
     }
 
     /// Before the window holds the daemon's model it cannot tell its own

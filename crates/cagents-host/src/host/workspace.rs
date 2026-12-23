@@ -308,6 +308,52 @@ pub(super) fn reopen_observed_project(
     Ok(applied.receipt)
 }
 
+/// The channel that takes the panes windows hold outside any channel, in the
+/// checkout `edit` creates one for. Applies `edit` only when there is none, so
+/// however many windows ask at once, they all get the same one: the writer
+/// is held from the look to the commit.
+pub(super) fn checkout_channel(
+    host: &SharedHost,
+    origin: ClientId,
+    edit: ModelEdit,
+) -> Result<crate::terminal_ipc::named::CheckoutChannelReply, ProtocolError> {
+    use crate::terminal_ipc::named::CheckoutChannelReply;
+    let edit = edit
+        .canonicalized()
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    let edit = super::agent_execution::terminals::attribute_names(host, origin, edit);
+    let creator = super::agent_execution::terminals::acting_for(host, origin);
+    let ModelEdit::CreateChannel {
+        id,
+        repository,
+        checkout,
+        ..
+    } = &edit
+    else {
+        unreachable!("only a channel's creation is asked for");
+    };
+    let writer = writer(host)?;
+    let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(channel) = registry
+        .checkout_channel(repository, checkout.as_deref())
+        .map_err(unavailable)?
+    {
+        return Ok(CheckoutChannelReply {
+            channel,
+            created: false,
+        });
+    }
+    let serving = host.proof().clone();
+    let applied = apply_delta_guarded(&mut registry, &edit, Some(&serving), creator, |_, _| {
+        Ok(((), None))
+    })?;
+    announce_applied_edit(host, origin, &edit, &applied);
+    Ok(CheckoutChannelReply {
+        channel: *id,
+        created: applied.changed,
+    })
+}
+
 /// Commit and publish an edit, then run `then` before the writer is released,
 /// so it sees this edit and no later one.
 fn edit_then<T>(

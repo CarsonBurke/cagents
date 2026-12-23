@@ -1277,6 +1277,10 @@ impl Cagents {
                 self.reject_move_back_channel(channel, error);
                 Task::none()
             }
+            ModelUpdate::StripChannelAnswered { request, channel } => {
+                self.note_strip_channel_answer(request, channel);
+                Task::none()
+            }
             ModelUpdate::SavedCheckoutRefused {
                 channel,
                 attempt,
@@ -2037,7 +2041,14 @@ impl Cagents {
             }
         }
         Task::batch([
-            self.retire_registry_removed_channel(id),
+            self.retire_registry_removed_channel(
+                id,
+                match edit {
+                    ModelEdit::RetireEmptyChannel { .. }
+                    | ModelEdit::RetireUnnamedChannel { .. } => Removal::Unused,
+                    _ => Removal::Elsewhere,
+                },
+            ),
             self.finish_channel_reopen(id),
         ])
     }
@@ -2362,7 +2373,8 @@ impl Cagents {
                 // them.
                 let withdrawn = self.withdrawn_channel_automation_panes(id, &model);
                 self.detach_withdrawn_channel_automation_panes(id, &withdrawn);
-                tasks.push(self.retire_peer_channel(id));
+                let outliving = self.panes_outliving_channel(id, &model, Removal::Missing);
+                tasks.push(self.retire_peer_channel(id, outliving, Removal::Missing));
                 changed = true;
             } else {
                 republished.push(id);
@@ -3445,24 +3457,9 @@ impl Cagents {
         id: ChannelId,
         project_id: ProjectId,
     ) {
-        let Some(project) = self.sidebar_model.project(project_id) else {
+        let Some(repository) = self.publish_channel_project(project_id) else {
             return;
         };
-        let repository = project.repository.clone();
-        // Open the project before its first channel, including if the
-        // registry was replaced while these edits waited in the queue.
-        // Use its known name when the window still shows a fallback.
-        let name = self
-            .workspace_model
-            .project(&repository)
-            .and_then(|known| learned_project_name(project, known))
-            .unwrap_or(&project.name)
-            .to_owned();
-        self.publish_model_edit(ModelEdit::OpenProject {
-            kind: project.kind,
-            repository: repository.clone(),
-            name,
-        });
         // A new channel's title is empty; a revived one keeps the name it had.
         let (title, title_source, checkout) = self
             .durable
@@ -3484,6 +3481,60 @@ impl Cagents {
             title_source,
             checkout,
         });
+    }
+
+    /// Asks the daemon which channel takes the panes this window holds in
+    /// `checkout` outside any channel. `request` names the question in its
+    /// answer, and the channel itself if the daemon has to make one. False
+    /// when it could not be asked.
+    pub(in crate::app) fn publish_strip_channel(
+        &mut self,
+        request: ChannelId,
+        project_id: ProjectId,
+        checkout: Option<PathBuf>,
+        title: String,
+    ) -> bool {
+        let Some(repository) = self.publish_channel_project(project_id) else {
+            return false;
+        };
+        let Some(admission) = self.workspace_write_admission() else {
+            return false;
+        };
+        let edit = ModelEdit::CreateChannel {
+            id: request,
+            repository,
+            title,
+            title_source: crate::model::ChannelTitleSource::Manual,
+            checkout,
+        };
+        self.publish_model_request(
+            &admission,
+            ModelRequest {
+                strip_channel: true,
+                ..edit.into()
+            },
+        )
+    }
+
+    /// Opens a project ahead of a channel of its own, and says where it is.
+    fn publish_channel_project(&mut self, project_id: ProjectId) -> Option<PathBuf> {
+        let project = self.sidebar_model.project(project_id)?;
+        let repository = project.repository.clone();
+        // Open the project before its first channel, including if the
+        // registry was replaced while these edits waited in the queue.
+        // Use its known name when the window still shows a fallback.
+        let name = self
+            .workspace_model
+            .project(&repository)
+            .and_then(|known| learned_project_name(project, known))
+            .unwrap_or(&project.name)
+            .to_owned();
+        self.publish_model_edit(ModelEdit::OpenProject {
+            kind: project.kind,
+            repository: repository.clone(),
+            name,
+        });
+        Some(repository)
     }
 
     /// Publishes a channel this window holds and the registry has never heard

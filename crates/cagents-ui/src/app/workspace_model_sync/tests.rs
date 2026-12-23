@@ -12137,3 +12137,80 @@ fn cancel_racing_the_answer_reports_the_connection_it_ended() {
         server.join().unwrap();
     }
 }
+
+/// A window that asks for the channel of panes in none hears of the one the
+/// daemon chose, after the model that holds it. A daemon that predates the
+/// question answers at once, and the window makes the channel itself.
+#[test]
+fn asking_for_a_strips_channel_reports_the_one_the_daemon_chose() {
+    use crate::terminal::ipc::named::{CheckoutChannel, CheckoutChannelReply};
+
+    let request = ChannelId::new();
+    let chosen = ChannelId::new();
+    let model = WorkspaceModel {
+        identity: uuid::Uuid::new_v4(),
+        sequence: 3,
+        ..WorkspaceModel::default()
+    };
+    let publication = ModelRequest {
+        strip_channel: true,
+        ..ModelEdit::CreateChannel {
+            id: request,
+            repository: "/repo/.git".into(),
+            title: "feature".into(),
+            title_source: crate::model::ChannelTitleSource::Manual,
+            checkout: Some("/feature".into()),
+        }
+        .into()
+    };
+
+    let (mut client, server) = test_server::checkout_channel_publisher(
+        CheckoutChannel {
+            id: request,
+            repository: "/repo/.git".into(),
+            checkout: Some("/feature".into()),
+            title: "feature".into(),
+        },
+        CheckoutChannelReply {
+            channel: chosen,
+            created: false,
+        },
+        model.clone(),
+    );
+    let (send_updates, updates) = async_channel::unbounded();
+    send_with_mirror(
+        &mut client,
+        &publication,
+        &send_updates,
+        &mut Mirror::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        updates.try_recv().unwrap(),
+        ModelUpdate::Read(read) if read == model
+    ));
+    assert!(matches!(
+        updates.try_recv().unwrap(),
+        ModelUpdate::StripChannelAnswered { request: asked, channel: Some(channel) }
+            if asked == request && channel == chosen
+    ));
+    assert!(updates.try_recv().is_err());
+    drop(client);
+    server.join().unwrap();
+
+    let (mut older, server) = test_server::publisher_connection(|_, _| {});
+    send_with_mirror(
+        &mut older,
+        &publication,
+        &send_updates,
+        &mut Mirror::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        updates.try_recv().unwrap(),
+        ModelUpdate::StripChannelAnswered { request: asked, channel: None } if asked == request
+    ));
+    assert!(updates.try_recv().is_err());
+    drop(older);
+    server.join().unwrap();
+}

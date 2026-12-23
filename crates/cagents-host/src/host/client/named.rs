@@ -10,8 +10,8 @@ use crate::terminal_ipc::named::{
     ChatAutomations, ChatChildren, ChatFind, ChatFindReply, ChatLatest, ChatLatestReply,
     ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply,
     ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle,
-    ChatUnfinished, ChatUnfinishedReply, LimitWaits, MobileSession, MobileSessions,
-    MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    ChatUnfinished, ChatUnfinishedReply, CheckoutChannel, LimitWaits, MobileSession,
+    MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
     PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal, RemoveAgentName,
     ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
     SessionListing, SessionListingV2, StartAgent, StartAgentReply, TerminalHookActivity,
@@ -180,6 +180,9 @@ fn dispatch(
         Some(RoutingUsage::CAPABILITY) => accounts::routing_usage(host, client_id, frame, proof),
         Some(crate::workspace_model::arrange::Arrangement::CAPABILITY) => {
             workspace::arrange(host, client_id, frame, proof)
+        }
+        Some(CheckoutChannel::CAPABILITY) => {
+            workspace::checkout_channel(host, client_id, frame, proof)
         }
         Some(RemoveAgentName::CAPABILITY) => agents::remove_name(host, client_id, frame, proof),
         Some(ChatUnfinished::CAPABILITY) => chats::unfinished(host, client_id, frame, proof),

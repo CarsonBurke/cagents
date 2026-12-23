@@ -91,3 +91,30 @@ pub(super) fn reopen_project(
     })?;
     reply::<ReopenObservedProject>(frame, proof, opened, Vec::new())
 }
+
+pub(super) fn checkout_channel(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let request = payload::<CheckoutChannel>(frame)?;
+    let edit = crate::workspace_model::ModelEdit::CreateChannel {
+        id: request.id,
+        repository: request.repository,
+        title: request.title,
+        title_source: crate::model::ChannelTitleSource::Manual,
+        checkout: request.checkout,
+    };
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as making the channel is, which it may come to.
+    let ordinary = ClientRequest::ApplyWorkspaceEdit { edit };
+    admit_shared_request(host, client_id, &ordinary)?;
+    let ClientRequest::ApplyWorkspaceEdit { edit } = ordinary else {
+        unreachable!("the request was built above");
+    };
+    let chosen = crate::host::workspace::checkout_channel(host, client_id, edit)?;
+    crate::daemon::wake();
+    reply::<CheckoutChannel>(frame, proof, chosen, Vec::new())
+}
