@@ -294,6 +294,7 @@ pub struct WorkspaceManifest {
     pub chat_draft_models: HashMap<CardId, crate::model::ChatDraftModel>,
     pub chat_waiting_messages: HashMap<CardId, crate::model::SavedQueue>,
     pub chat_update_held: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
+    pub chat_unconfirmed: HashMap<CardId, Vec<crate::model::UnconfirmedPrompt>>,
     pub recovered_chat_prompts: Vec<crate::model::RecoveredChatPrompts>,
     pub kept_chat_drafts: HashMap<CardId, crate::model::KeptChatDraft>,
     pub stopping_chats: Vec<crate::model::StoppingChat>,
@@ -2623,6 +2624,7 @@ impl StateStore {
             chat_draft_models: manifest.chat_draft_models,
             chat_waiting_messages: manifest.chat_waiting_messages,
             chat_update_held: manifest.chat_update_held,
+            chat_unconfirmed: manifest.chat_unconfirmed,
             recovered_chat_prompts: manifest.recovered_chat_prompts,
             kept_chat_drafts: manifest.kept_chat_drafts,
             returned_chat_queues,
@@ -2664,6 +2666,9 @@ impl StateStore {
         state
             .chat_update_held
             .retain(|id, held| open_chats.contains_key(id) && !held.is_empty());
+        state
+            .chat_unconfirmed
+            .retain(|id, prompts| open_chats.contains_key(id) && !prompts.is_empty());
         state.chat_waiting_messages.retain(|id, queue| {
             let Some(source) = open_chats.get(id) else {
                 return false;

@@ -1091,23 +1091,30 @@ impl Cagents {
         self.chat_ui.resuming_on_attach.remove(&card);
         // Update-held prompts belong to the replaced conversation. The new
         // runtime must receive them as draft text, never as a send queue.
+        // A message the replaced one never confirmed can't arrive here.
         let resume = self.chat_ui.held_for_start.remove(&card);
         let held = self
             .chat_ui
             .held_for_update
             .remove(&card)
             .unwrap_or_default();
-        if resume.is_some() || !held.is_empty() {
+        let unconfirmed = self.chat_ui.unconfirmed.remove(&card).unwrap_or_default();
+        if resume.is_some() || !held.is_empty() || !unconfirmed.is_empty() {
             let draft = self.chat_ui.drafts.entry(card).or_default();
             *draft = resume
                 .iter()
                 .map(|resume| resume.text.as_str())
+                .chain(unconfirmed.iter().map(|prompt| prompt.text.as_str()))
                 .chain(held.iter().map(|prompt| prompt.text.as_str()))
                 .chain(std::iter::once(draft.as_str()))
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
-            for attachment in held.into_iter().flat_map(|prompt| prompt.attachments) {
+            let files = unconfirmed
+                .into_iter()
+                .flat_map(|prompt| prompt.attachments)
+                .chain(held.into_iter().flat_map(|prompt| prompt.attachments));
+            for attachment in files {
                 let attachments = self.chat_ui.draft_attachments.entry(card).or_default();
                 if !attachments.contains(&attachment) {
                     attachments.push(attachment);

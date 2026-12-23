@@ -135,9 +135,19 @@ impl Cagents {
             kept.append(&mut attachments);
             attachments = kept;
         }
+        let unconfirmed = match runtime {
+            Some(runtime) => runtime.commands.unconfirmed_prompts(),
+            None => self
+                .chat_ui
+                .unconfirmed
+                .get(&card)
+                .cloned()
+                .unwrap_or_default(),
+        };
         KeptChatDraft {
             text,
             attachments,
+            unconfirmed,
             waiting: queue.messages,
             confirmed_waiting: confirmed,
             restored_queue: queue.restored,
@@ -200,6 +210,7 @@ impl Cagents {
         self.forget_saved_chat_draft(card);
         self.chat_ui.held_for_start.remove(&card);
         self.chat_ui.held_for_update.remove(&card);
+        self.chat_ui.unconfirmed.remove(&card);
         self.chat_ui.waiting.remove(&card);
         self.chat_ui.restored_queues.remove(&card);
         self.chat_ui.restored_draft_queues.remove(&card);
@@ -659,13 +670,13 @@ impl Cagents {
         }
         draft.sending = false;
         draft.sent_after = SentAfter::default();
-        if !draft.waiting.is_empty()
+        let waiting = !draft.waiting.is_empty()
             && !draft
                 .confirmed_waiting
                 .as_ref()
                 .and_then(|proof| proof.receipt_key())
-                .is_some_and(|key| self.returned_chat_queue(card, key))
-        {
+                .is_some_and(|key| self.returned_chat_queue(card, key));
+        if waiting || !draft.unconfirmed.is_empty() {
             let origin = CardId::new();
             if self.save_closed_draft_origin(card, origin, source, "chat pane reused") {
                 Arc::make_mut(&mut self.durable)
@@ -739,6 +750,9 @@ impl Cagents {
                 .draft_attachments
                 .insert(closed, draft.attachments);
         }
+        if !draft.unconfirmed.is_empty() {
+            self.chat_ui.unconfirmed.insert(closed, draft.unconfirmed);
+        }
         if let Some(receipt) = draft.restored_queue {
             self.chat_ui.restored_queues.insert(closed, receipt);
         }
@@ -795,6 +809,7 @@ impl Cagents {
         self.chat_ui.drafts.contains_key(&closed)
             || self.chat_ui.draft_attachments.contains_key(&closed)
             || self.chat_ui.waiting.contains_key(&closed)
+            || self.chat_ui.unconfirmed.contains_key(&closed)
             || self.chat_ui.restored_queues.contains_key(&closed)
             || self.chat_ui.sending_on_close.contains_key(&closed)
     }
@@ -822,6 +837,13 @@ impl Cagents {
                 .entry(card)
                 .or_default()
                 .extend(held);
+        }
+        if let Some(prompts) = self.chat_ui.unconfirmed.remove(&source) {
+            self.chat_ui
+                .unconfirmed
+                .entry(card)
+                .or_default()
+                .extend(prompts);
         }
         if let Some(draft) = self.chat_ui.drafts.remove(&source) {
             self.chat_ui.draft_deliveries.remove(&card);

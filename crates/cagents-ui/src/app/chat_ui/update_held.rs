@@ -243,9 +243,6 @@ impl Runtime {
         if in_view == InView::Shows(Delivery::Sent) {
             return self.finish_restored_prompts(Delivery::Sent);
         }
-        // A device window asks the device, whose history it is; one that
-        // couldn't say waits for the conversation to show them instead.
-        let remote = crate::device::is_remote();
         if !matches!(self.restored_wait, Some(RestoredWait::Publication { .. }))
             && let Some(batch) = self.restored_history_batch()
         {
@@ -261,31 +258,14 @@ impl Runtime {
                 batch: batch.clone(),
             }));
             let session = self.session.clone();
+            let delivery = saved_delivery(
+                session,
+                batch.anchors.clone(),
+                batch.text.clone(),
+                batch.attachments,
+            );
             return Settled::Waiting(cosmic::task::future(async move {
-                let delivery = tokio::task::spawn_blocking(move || {
-                    if remote {
-                        cagents_conversation_history::remote::held_prompt_delivery(
-                            session,
-                            batch.anchors.clone(),
-                            batch.text.clone(),
-                            batch.attachments,
-                        )
-                        .inspect_err(|error| {
-                            tracing::warn!(%error, "the device couldn't say whether held messages were sent");
-                        })
-                        .unwrap_or(Delivery::Unknown)
-                    } else {
-                        held_prompt_history::delivery(
-                            &session,
-                            &batch.anchors,
-                            &batch.text,
-                            batch.attachments,
-                        )
-                    }
-                })
-                .await
-                .unwrap_or(Delivery::Unknown);
-                Message::ChatUi(Action::RestoredPromptHistory(target, id, delivery))
+                Message::ChatUi(Action::RestoredPromptHistory(target, id, delivery.await))
             }));
         }
         if in_view == InView::NotYet {
@@ -508,6 +488,34 @@ impl Runtime {
         }
         InView::Shows(evidence.delivery(anchored))
     }
+}
+
+/// Whether the provider's saved history for `session` has `text`, sent after
+/// each of `anchors`. A device window asks the device, whose history it is.
+pub(super) async fn saved_delivery(
+    session: chat::Session,
+    anchors: Vec<HeldPromptAnchor>,
+    text: String,
+    attachments: bool,
+) -> Delivery {
+    let remote = crate::device::is_remote();
+    tokio::task::spawn_blocking(move || {
+        if !remote {
+            return held_prompt_history::delivery(&session, &anchors, &text, attachments);
+        }
+        cagents_conversation_history::remote::held_prompt_delivery(
+            session,
+            anchors,
+            text,
+            attachments,
+        )
+        .inspect_err(|error| {
+            tracing::warn!(%error, "the device couldn't say whether messages were sent");
+        })
+        .unwrap_or(Delivery::Unknown)
+    })
+    .await
+    .unwrap_or(Delivery::Unknown)
 }
 
 #[cfg(test)]

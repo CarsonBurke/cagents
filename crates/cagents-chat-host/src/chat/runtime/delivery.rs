@@ -341,7 +341,8 @@ impl Ledger {
             ));
         }
         // WAL with NORMAL survives a daemon crash without forcing a disk
-        // sync for every send. Clients keep delivery keys only in memory.
+        // sync for every send. A client asks about a key again only while
+        // the daemon it gave it to still runs.
         db.pragma_update(None, "synchronous", "NORMAL")
             .map_err(|error| error.to_string())?;
         if version < SCHEMA_VERSION {

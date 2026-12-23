@@ -38666,6 +38666,245 @@ fn held_history_check(dispatch: Task<Message>) -> Option<Message> {
         })
 }
 
+/// Loses the connection `card` was sending over, with a message on its way,
+/// and connects it again to the daemon `daemon`.
+fn reconnect_after_losing_a_send(app: &mut Cagents, card: CardId, daemon: &str) {
+    let target = chat_runtime(app, card).target;
+    drop(app.handle_chat_ui(Action::Wake(
+        target,
+        Wake::Disconnected("the daemon stopped".into()),
+    )));
+    settle(
+        app,
+        card,
+        Err(chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()),
+    );
+    let runtime = chat_runtime(app, card);
+    assert_eq!(runtime.commands.unconfirmed().len(), 1);
+    assert!(!runtime.can_retry(&runtime.commands.unconfirmed()[0]));
+    let mut session = runtime.session.clone();
+    let mut snapshot = (*runtime.snapshot).clone();
+    snapshot.busy = false;
+    session.proof = Some(daemon_proof(daemon));
+    if app.chat_ui.attempt(card).is_none() {
+        drop(app.handle_chat_ui(Action::Reconnect(target)));
+    }
+    let attempt = app.chat_ui.attempt(card).unwrap().target;
+    answer_start(
+        app,
+        attempt,
+        Ok(Arc::new(ClientHandle::fixture(session, snapshot))),
+    );
+    assert!(!chat_runtime(app, card).disconnected);
+}
+
+/// A chat whose Codex history, under `home`, holds `said` in order.
+fn codex_chat_with_history(home: &Path, said: &[(&str, &str)]) -> (Cagents, CardId) {
+    use std::io::Write as _;
+
+    const THREAD: &str = "a8ef1f75-77de-4ac2-bc8f-55ba7845b028";
+    let day = home.join("sessions/2026/01/01");
+    std::fs::create_dir_all(&day).unwrap();
+    let mut rollout =
+        std::fs::File::create(day.join(format!("rollout-fixture-{THREAD}.jsonl"))).unwrap();
+    writeln!(
+        rollout,
+        "{}",
+        serde_json::json!({"type":"session_meta","payload":{"id":THREAD}})
+    )
+    .unwrap();
+    for (id, text) in said {
+        writeln!(
+            rollout,
+            "{}",
+            serde_json::json!({
+                "type":"event_msg",
+                "payload":{
+                    "type":"item_completed","thread_id":THREAD,"turn_id":HISTORY_TURN,
+                    "item":{"id":id,"type":"UserMessage","content":[{"type":"text","text":text}]},
+                },
+            })
+        )
+        .unwrap();
+    }
+    let (mut app, card, target) = live_app_for(Provider::Codex, Some(THREAD));
+    let environment = &mut app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .session
+        .launch
+        .recipe
+        .environment;
+    let home = home.to_str().unwrap();
+    environment.insert("HOME".into(), home.into());
+    environment.insert("CODEX_HOME".into(), home.into());
+    (app, card)
+}
+
+const HISTORY_TURN: &str = "a8ef1f75-77de-4ac2-bc8f-55ba7845b029";
+
+fn history_input(id: &str) -> String {
+    format!("{HISTORY_TURN}/{id}/input/0")
+}
+
+fn send_text(app: &mut Cagents, card: CardId, text: &str) {
+    let target = chat_runtime(app, card).target;
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text(text));
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(chat_runtime(app, card).commands.in_flight().is_some());
+}
+
+/// The daemon a message went to outlives a lost connection, and knows what
+/// became of it: it is offered to send again, under the key it went under.
+#[test]
+fn a_message_lost_with_its_connection_can_go_again_to_the_same_daemon() {
+    let (mut app, card, _) = live_app_for(Provider::Codex, Some(KNOWN_THREAD));
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    send_text(&mut app, card, "Only once");
+    let host = chat_runtime(&app, card).session.proof.clone();
+    assert_eq!(host, Some(daemon_proof("fixture")));
+    reconnect_after_losing_a_send(&mut app, card, "fixture");
+
+    let runtime = chat_runtime(&app, card);
+    let [unconfirmed] = runtime.commands.unconfirmed() else {
+        panic!("still not confirmed");
+    };
+    assert!(runtime.can_retry(unconfirmed));
+    assert!(runtime.composer.text().trim().is_empty());
+    let (key, target) = (unconfirmed.outgoing.delivery, runtime.target);
+    drop(app.update(Message::ChatUi(Action::RetryUnconfirmed(target, key))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.unconfirmed().is_empty());
+    assert_eq!(
+        runtime
+            .commands
+            .in_flight()
+            .unwrap()
+            .outgoing
+            .as_ref()
+            .unwrap()
+            .delivery,
+        key
+    );
+}
+
+/// Another daemon can't say what became of a message, so it is never sent
+/// again from here. The provider's saved history settles it: gone where the
+/// message is there, back in the composer where it is not, and left as it
+/// was where the history can't be read.
+#[test]
+fn a_message_lost_with_its_daemon_is_settled_by_saved_history() {
+    for (said, readable, expected) in [
+        (vec![("first", "Start")], true, Delivery::NotSent),
+        (
+            vec![("first", "Start"), ("second", "Only once")],
+            true,
+            Delivery::Sent,
+        ),
+        (vec![("first", "Start")], false, Delivery::Unknown),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let (mut app, card) = codex_chat_with_history(home.path(), &said);
+        let start = history_input("first");
+        show_said(&mut app, card, &[(&start, "Start")], |_| {});
+        send_text(&mut app, card, "Only once");
+        if !readable {
+            std::fs::remove_dir_all(home.path().join("sessions")).unwrap();
+        }
+        reconnect_after_losing_a_send(&mut app, card, "restarted");
+
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.can_retry(&runtime.commands.unconfirmed()[0]));
+        let target = runtime.target;
+        assert_eq!(app.persistent_workspace().chat_unconfirmed[&card].len(), 1);
+        // Attaching asked already; ask again to read the answer here.
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .commands
+            .unconfirmed_mut()[0]
+            .looked_for = false;
+        let answer = held_history_check(app.dispatch_queued(target)).expect("history is asked");
+        assert!(matches!(
+            &answer,
+            Message::ChatUi(Action::UnconfirmedHistory(_, _, _, delivery)) if *delivery == expected
+        ));
+        drop(app.update(answer));
+
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.in_flight().is_none(), "{expected:?}");
+        assert_eq!(
+            runtime.commands.unconfirmed().len(),
+            usize::from(expected == Delivery::Unknown),
+            "{expected:?}"
+        );
+        let back = expected == Delivery::NotSent;
+        assert_eq!(
+            runtime.composer.text().trim(),
+            if back { "Only once" } else { "" }
+        );
+        assert_eq!(
+            runtime.restored_waiting.map(|notice| notice.delivery),
+            back.then_some(RecoveredDelivery::NeverArrived)
+        );
+        assert_eq!(
+            app.persistent_workspace()
+                .chat_unconfirmed
+                .contains_key(&card),
+            expected == Delivery::Unknown
+        );
+    }
+}
+
+/// A message never confirmed is saved with the window and with a closed
+/// chat, and comes back as it was: under its key, not as a draft, and not
+/// taken for an earlier message that reads the same.
+#[test]
+fn an_unconfirmed_message_outlives_its_window() {
+    let (mut app, card, target) = live_app_for(Provider::Codex, Some(KNOWN_THREAD));
+    let said = [("u-1", "Continue"), ("u-2", "Something else")];
+    show_said(&mut app, card, &said, |_| {});
+    send_text(&mut app, card, "Continue");
+    settle(
+        &mut app,
+        card,
+        Err(chat::failure::delivery::UNACKNOWLEDGED_INPUT.into()),
+    );
+    let key = chat_runtime(&app, card).commands.unconfirmed()[0]
+        .outgoing
+        .delivery;
+    let saved = app.persistent_workspace();
+    let prompts = saved.chat_unconfirmed[&card].clone();
+    assert_eq!(prompts[0].delivery, key);
+    assert!(!saved.chat_drafts.contains_key(&card));
+    assert_eq!(app.draft_to_keep(card, None).unconfirmed, prompts);
+
+    let reopened = State::for_workspace(&saved);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.commands.forget_unconfirmed();
+    runtime.restore_unconfirmed(reopened.unconfirmed[&card].clone());
+    let [unconfirmed] = runtime.commands.unconfirmed() else {
+        panic!("the earlier message that reads the same is not this one");
+    };
+    assert_eq!(unconfirmed.outgoing.delivery, key);
+    assert!(runtime.can_retry(unconfirmed), "its daemon still runs");
+
+    // What it was sent after is no longer in view, so nothing in view can
+    // be told to be this message.
+    show_said(&mut app, card, &[("u-9", "Continue")], |snapshot| {
+        snapshot.has_earlier = true;
+    });
+    assert_eq!(chat_runtime(&app, card).commands.unconfirmed().len(), 1);
+    show_said(
+        &mut app,
+        card,
+        &[("u-2", "Something else"), ("u-3", "Continue")],
+        |_| {},
+    );
+    assert!(chat_runtime(&app, card).commands.unconfirmed().is_empty());
+}
+
 #[test]
 fn held_prompts_with_inconclusive_saved_history_wait_for_provider_publication() {
     const THREAD: &str = "a8ef1f75-77de-4ac2-bc8f-55ba7845b028";
@@ -39128,14 +39367,14 @@ fn held_prompts_are_saved_with_the_latest_place_only_this_window_can_vouch_for()
     );
     app.chat_ui.held_for_update.insert(card, held);
     drop(app.dispatch_queued(target));
-    let places = |app: &Cagents| {
+    let places = |app: &mut Cagents| {
         app.persistent_workspace().chat_update_held[&card]
             .iter()
             .map(|held| held.anchor.as_ref()?.last_user.clone())
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        places(&app),
+        places(&mut app),
         [Some("u-1".to_owned()), None],
         "an earlier window may have sent them"
     );
@@ -39148,7 +39387,7 @@ fn held_prompts_are_saved_with_the_latest_place_only_this_window_can_vouch_for()
     look_for_held(&mut app, target);
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
     assert_eq!(
-        places(&app),
+        places(&mut app),
         [Some("u-2".to_owned()), Some("u-2".to_owned())],
         "not sent before now"
     );
@@ -40250,8 +40489,8 @@ fn queued_followups_waiting_commands_and_unconfirmed_retries_off_primary_do_not_
                 attachments: vec![image.clone()],
                 mode: PromptMode::Send,
             },
-            true,
             Some(&handle),
+            &runtime.session,
         );
         crate::app::device_keys::place_card_on(&mut app, card, studio);
 

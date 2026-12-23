@@ -490,6 +490,13 @@ pub(super) fn load_workspace_manifest_connection(
         .map(|value| from_json("workspace prompts held for an update", &value))
         .transpose()?
         .unwrap_or_default(),
+        chat_unconfirmed: metadata(
+            connection,
+            &format!("workspace:{id}:navigation:chat_unconfirmed"),
+        )?
+        .map(|value| from_json("workspace unconfirmed chat messages", &value))
+        .transpose()?
+        .unwrap_or_default(),
         recovered_chat_prompts: metadata(
             connection,
             &format!("workspace:{id}:navigation:recovered_chat_prompts"),

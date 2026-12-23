@@ -160,6 +160,7 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         chat_draft_models: HashMap::new(),
         chat_waiting_messages: HashMap::new(),
         chat_update_held: HashMap::new(),
+        chat_unconfirmed: HashMap::new(),
         recovered_chat_prompts: Vec::new(),
         kept_chat_drafts: HashMap::new(),
         returned_chat_queues: Default::default(),
@@ -2106,6 +2107,15 @@ fn kept_chat_drafts_survive_a_restart() {
         restored_queue: None,
         sending: true,
         sent_after: SentAfter::Same("user-1".into()),
+        unconfirmed: vec![crate::model::UnconfirmedPrompt {
+            text: "never confirmed".into(),
+            attachments: Vec::new(),
+            mode: crate::chat::PromptMode::Send,
+            delivery: crate::chat::DeliveryKey::new(),
+            asked: None,
+            anchor: None,
+            held: vec!["queued-1".into()],
+        }],
         closed_at_unix_ms: at,
         returned_terminal: None,
     };

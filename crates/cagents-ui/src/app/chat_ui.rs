@@ -220,6 +220,7 @@ mod text_copy;
 mod thumbnails;
 mod tool_text;
 mod turn;
+mod unconfirmed;
 mod update_held;
 mod update_recovery;
 mod view;
@@ -1199,6 +1200,9 @@ pub(super) struct State {
     /// Prompts a confirmed update held, saved by an earlier window, for each
     /// chat to send once it can: see [`crate::model::UpdateHeldPrompt`].
     held_for_update: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
+    /// Messages never confirmed, for each chat to show once it has a
+    /// runtime: see [`crate::model::UnconfirmedPrompt`].
+    unconfirmed: HashMap<CardId, Vec<crate::model::UnconfirmedPrompt>>,
     /// Cards given a message to resume stopped work that are on their way
     /// to taking it, with how many more of their pane's ways back they may
     /// still take for it. Once attached, one whose provider is still stopped
@@ -1284,6 +1288,7 @@ impl Default for State {
             deferred_pane_resumes: HashMap::new(),
             held_for_start: HashMap::new(),
             held_for_update: HashMap::new(),
+            unconfirmed: HashMap::new(),
             resuming_on_attach: HashMap::new(),
             update_recovery: update_recovery::Watch::default(),
             reattach: reattach::Reattach::default(),
@@ -1310,6 +1315,7 @@ impl State {
         state
             .held_for_update
             .clone_from(&workspace.chat_update_held);
+        state.unconfirmed.clone_from(&workspace.chat_unconfirmed);
         state
             .draft_deliveries
             .clone_from(&workspace.chat_draft_deliveries);
@@ -1344,6 +1350,7 @@ impl State {
             draft_models,
             held_for_start,
             held_for_update,
+            unconfirmed,
             resuming_on_attach,
             waiting,
             restored_queues,
@@ -1415,6 +1422,7 @@ impl State {
         draft_models.remove(&card);
         held_for_start.remove(&card);
         held_for_update.remove(&card);
+        unconfirmed.remove(&card);
         resuming_on_attach.remove(&card);
         waiting.remove(&card);
         restored_queues.remove(&card);
@@ -3801,6 +3809,8 @@ enum RecoveredDelivery {
     /// Held for an update by a window that may have sent it before closing.
     HeldForUpdate,
     Undelivered,
+    /// Sent, and absent from the conversation once it ran again.
+    NeverArrived,
 }
 
 impl RecoveredDelivery {
@@ -3885,6 +3895,10 @@ impl RestoredWaiting {
                 "Back in your draft: a message held for the update. cagents couldn’t tell whether it was already sent, so check the conversation before you send it.".to_owned(),
             (RecoveredDelivery::HeldForUpdate, count) =>
                 format!("Back in your draft: {count} messages held for the update. cagents couldn’t tell whether they were already sent, so check the conversation before you send them."),
+            (RecoveredDelivery::NeverArrived, 1) =>
+                "Back in your draft: a message the agent never received before the connection was lost.".to_owned(),
+            (RecoveredDelivery::NeverArrived, count) =>
+                format!("Back in your draft: {count} messages the agent never received before the connection was lost."),
             (RecoveredDelivery::Uncertain, 1) =>
                 "Back in your draft: a message that was still queued when this conversation stopped. It has not been resent; the agent may already have received it.".to_owned(),
             (RecoveredDelivery::Uncertain, count) =>

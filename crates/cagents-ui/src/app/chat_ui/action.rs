@@ -109,6 +109,14 @@ pub enum Action {
         uuid::Uuid,
         crate::update::held_prompt_history::Delivery,
     ),
+    /// Whether saved history, read while the conversation was at this turn,
+    /// has the message sent under this key.
+    UnconfirmedHistory(
+        Target,
+        chat::DeliveryKey,
+        u64,
+        crate::update::held_prompt_history::Delivery,
+    ),
     /// Takes back a draft's first message before its conversation has it,
     /// so the draft can be edited or moved again.
     CancelQueued(Target),
@@ -810,6 +818,7 @@ impl Action {
             Self::AccountPicker(..) => "AccountPicker",
             Self::DispatchQueued(..) => "DispatchQueued",
             Self::RestoredPromptHistory(..) => "RestoredPromptHistory",
+            Self::UnconfirmedHistory(..) => "UnconfirmedHistory",
             Self::CancelQueued(..) => "CancelQueued",
             Self::RetryRefusedView(..) => "RetryRefusedView",
             Self::Switch(..) => "Switch",
@@ -1158,6 +1167,7 @@ impl Action {
                 | Self::RetryChatCloseAcknowledgements(..)
                 | Self::DispatchQueued(..)
                 | Self::RestoredPromptHistory(..)
+                | Self::UnconfirmedHistory(..)
                 | Self::ClearCopied(..)
                 | Self::DisarmInterrupt(..)
                 | Self::Files(..)

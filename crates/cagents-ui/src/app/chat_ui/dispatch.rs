@@ -821,6 +821,9 @@ impl Cagents {
                 }
                 return self.dispatch_queued(target);
             }
+            Action::UnconfirmedHistory(target, key, turn, delivery) => {
+                return self.unconfirmed_history(target, key, turn, delivery);
+            }
             Action::CancelQueued(target) => return self.cancel_queued(target),
             Action::RetryRefusedView(target) => return self.retry_refused_view_send(target),
             Action::Switch(card) => return self.handle_chat_switch(card),
@@ -2759,12 +2762,12 @@ impl Cagents {
                                 std::mem::take(&mut pending.sent_attachments),
                             );
                         }
-                        let connection = runtime.handle().cloned();
+                        let connection = runtime.handle().filter(|_| outcome.notice).cloned();
                         runtime.commands.hold_unconfirmed(
                             outgoing,
                             command,
-                            outcome.notice,
                             connection.as_ref(),
+                            &runtime.session,
                         );
                         runtime.prepare_local_prompt();
                         // An outcome about the conversation is its state too.
@@ -2772,6 +2775,8 @@ impl Cagents {
                             runtime.note(error.clone());
                             runtime.error = Some(error);
                         }
+                        // It is nowhere else until the conversation shows it.
+                        self.persist();
                         None
                     }
                     // Asked for back or removed and not let go of: that
@@ -2978,6 +2983,7 @@ impl Cagents {
                     && runtime.commands.take_unconfirmed(key).is_some()
                 {
                     runtime.prepare_local_prompt();
+                    self.persist();
                 }
             }
             Action::CommandsDue(target) => {

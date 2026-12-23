@@ -637,6 +637,9 @@ pub struct KeptChatDraft {
     pub attachments: Vec<crate::chat::Attachment>,
     #[serde(default)]
     pub waiting: Vec<crate::chat::QueuedMessage>,
+    /// Messages the chat had sent and never heard back about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed: Vec<UnconfirmedPrompt>,
     /// Scope proved when recording an actor's final `waiting` queue. An
     /// ordinary saved queue can only follow its original closed pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -706,7 +709,10 @@ impl KeptChatDraft {
     pub const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.attachments.is_empty() && self.waiting.is_empty()
+        self.text.is_empty()
+            && self.attachments.is_empty()
+            && self.waiting.is_empty()
+            && self.unconfirmed.is_empty()
     }
 
     pub fn has_saved_data(&self) -> bool {
@@ -781,6 +787,52 @@ impl HeldPromptAnchor {
 
     pub fn matches_session(&self, session: &crate::chat::Session) -> bool {
         self.conversation.matches_session(session)
+    }
+}
+
+/// A message given to a conversation's provider, whose answer never came. It
+/// may still arrive or never have been taken, so a reopened window shows it
+/// as it stood rather than as unsent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnconfirmedPrompt {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::chat::Attachment>,
+    pub mode: crate::chat::PromptMode,
+    /// The key it was sent under.
+    pub delivery: crate::chat::DeliveryKey,
+    /// The daemon it can be sent to again under that key, and as which chat.
+    /// None where nothing would come of asking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<DeliveryHost>,
+    /// The reader's last message in the conversation as it went, or none
+    /// where that was out of view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<HeldPromptAnchor>,
+    /// What the provider already held for later as it went, by ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
+}
+
+/// The running daemon that knows what became of a message sent under a key,
+/// and the chat it knows it by. Another daemon, or the same conversation
+/// started under another ID, has no such record to rely on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryHost {
+    pub chat: TerminalId,
+    pub daemon: HostSessionProof,
+}
+
+impl DeliveryHost {
+    pub fn of(session: &crate::chat::Session) -> Option<Self> {
+        let daemon = session
+            .proof
+            .clone()
+            .filter(HostSessionProof::is_complete)?;
+        Some(Self {
+            chat: session.id,
+            daemon,
+        })
     }
 }
 
@@ -2502,6 +2554,10 @@ pub struct WorkspaceState {
     /// keyed by the chat's card: see [`UpdateHeldPrompt`].
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub chat_update_held: HashMap<CardId, Vec<UpdateHeldPrompt>>,
+    /// Messages whose delivery was never confirmed, in the order they were
+    /// sent, keyed by the chat's card: see [`UnconfirmedPrompt`].
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub chat_unconfirmed: HashMap<CardId, Vec<UnconfirmedPrompt>>,
     /// Provider-declined prompts outlive a runtime and its pane allocation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovered_chat_prompts: Vec<RecoveredChatPrompts>,
@@ -2645,6 +2701,7 @@ impl Default for WorkspaceState {
             chat_draft_models: HashMap::new(),
             chat_waiting_messages: HashMap::new(),
             chat_update_held: HashMap::new(),
+            chat_unconfirmed: HashMap::new(),
             recovered_chat_prompts: Vec::new(),
             kept_chat_drafts: HashMap::new(),
             returned_chat_queues: BTreeMap::new(),

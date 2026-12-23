@@ -645,6 +645,13 @@ impl Cagents {
             .filter(|(card, _)| open_cards.contains(card))
             .map(|(card, held)| (*card, held.clone()))
             .collect::<HashMap<_, _>>();
+        let mut chat_unconfirmed = self
+            .chat_ui
+            .unconfirmed
+            .iter()
+            .filter(|(card, _)| open_cards.contains(card))
+            .map(|(card, prompts)| (*card, prompts.clone()))
+            .collect::<HashMap<_, _>>();
         let open_chat_runtimes = self
             .cards
             .iter()
@@ -668,6 +675,13 @@ impl Cagents {
             let held = runtime.update_held_prompts(holds);
             if !held.is_empty() {
                 chat_update_held.entry(*card).or_default().extend(held);
+            }
+            let unconfirmed = runtime.commands.unconfirmed_prompts();
+            if !unconfirmed.is_empty() {
+                chat_unconfirmed
+                    .entry(*card)
+                    .or_default()
+                    .extend(unconfirmed);
             }
             let (draft, attachments) = runtime.persistent_draft_without_update_held(holds);
             if let Some(delivery) = runtime.pending_draft_delivery(&draft, &attachments) {
@@ -762,6 +776,9 @@ impl Cagents {
         }
         if chat_update_held != self.durable.chat_update_held {
             Arc::make_mut(&mut self.durable).chat_update_held = chat_update_held;
+        }
+        if chat_unconfirmed != self.durable.chat_unconfirmed {
+            Arc::make_mut(&mut self.durable).chat_unconfirmed = chat_unconfirmed;
         }
         if repository_navigation != self.durable.repository_navigation {
             let durable = Arc::make_mut(&mut self.durable);
@@ -1782,6 +1799,9 @@ impl Cagents {
         if let Some(notice) = self.chat_ui.restored_draft_queues.remove(&card) {
             runtime.restored_waiting = Some(notice);
         }
+        if let Some(prompts) = self.chat_ui.unconfirmed.remove(&card) {
+            runtime.restore_unconfirmed(prompts);
+        }
         if self.chat_ui.started_elsewhere.remove(&card) {
             runtime.await_draft_echo(DraftEcho::First);
         } else if sending_on_close == Some(SentAfter::Different) {
@@ -1918,6 +1938,17 @@ impl Cagents {
                 .or_default()
                 .extend(held);
         }
+        if let Some(prompts) = self.chat_ui.unconfirmed.remove(&from) {
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&to) {
+                runtime.restore_unconfirmed(prompts);
+            } else {
+                self.chat_ui
+                    .unconfirmed
+                    .entry(to)
+                    .or_default()
+                    .extend(prompts);
+            }
+        }
         let delivery = self.chat_ui.draft_deliveries.remove(&from);
         let text = self.chat_ui.drafts.remove(&from);
         let attachments = self.chat_ui.draft_attachments.remove(&from);
@@ -2048,6 +2079,12 @@ impl Cagents {
                 self.chat_ui.restored_draft_queues.insert(card, notice);
             } else {
                 self.chat_ui.restored_draft_queues.remove(&card);
+            }
+            let unconfirmed = runtime.commands.unconfirmed_prompts();
+            if unconfirmed.is_empty() {
+                self.chat_ui.unconfirmed.remove(&card);
+            } else {
+                self.chat_ui.unconfirmed.insert(card, unconfirmed);
             }
             // A peer's start can still return to its draft. Keep the saved
             // choice until that draft can check its identity again.

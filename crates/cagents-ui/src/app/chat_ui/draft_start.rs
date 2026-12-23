@@ -1803,6 +1803,20 @@ impl Cagents {
     pub(super) fn dispatch_queued(&mut self, target: Target) -> Task<Message> {
         let held = self.chat_ui.held_for_start.remove(&target.card);
         let prompts = self.chat_ui.held_for_update.remove(&target.card);
+        let unconfirmed = self.look_for_unconfirmed(target);
+        let held = self.dispatch_held(target, held, prompts);
+        match unconfirmed {
+            Some(search) => Task::batch([search, held]),
+            None => held,
+        }
+    }
+
+    fn dispatch_held(
+        &mut self,
+        target: Target,
+        held: Option<HeldUpdateResume>,
+        prompts: Option<Vec<crate::model::UpdateHeldPrompt>>,
+    ) -> Task<Message> {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             if let Some(held) = held {
                 self.chat_ui.held_for_start.insert(target.card, held);
@@ -2213,7 +2227,7 @@ impl Cagents {
                     runtime.next_written += 1;
                     runtime
                         .commands
-                        .hold_unconfirmed(outgoing, command, false, None);
+                        .hold_unconfirmed(outgoing, command, None, &runtime.session);
                     runtime.prepare_local_prompt();
                 }
             } else {

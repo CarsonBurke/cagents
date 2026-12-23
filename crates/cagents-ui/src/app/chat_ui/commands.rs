@@ -16,7 +16,8 @@
 //! it does not go back to the composer, where sending it again would deliver
 //! it twice. It stays where it was going, as not confirmed, until the
 //! conversation shows it, and the reader may send it again under the same
-//! key, which delivers it at most once, take it back, or let it go.
+//! key, which delivers it at most once, or let it go. It is saved with the
+//! window, and `unconfirmed` settles it once the conversation runs again.
 //!
 //! A message sent starts a turn, but only once the provider says so. What
 //! acts on that turn - steering it, queueing behind it, stopping it - waits
@@ -24,6 +25,7 @@
 //! started yet refuses. Should the turn end or never begin meanwhile, a
 //! message waiting for it is sent as a message of its own.
 use super::*;
+use crate::model::{DeliveryHost, HeldPromptAnchor, UnconfirmedPrompt};
 use std::collections::VecDeque;
 
 /// How long a model or permission mode the provider took reads as chosen
@@ -328,13 +330,27 @@ pub(super) struct Outgoing {
     /// back to, not to the composer, if it is withdrawn or abandoned before
     /// the provider answers: its first sending may still arrive.
     again: Option<Again>,
+    /// Whether the window has connected to the conversation again since this
+    /// went. What it shows now may name its messages otherwise, so only one
+    /// after a place it still shows is this one.
+    pub(super) reattached: bool,
 }
 
-/// What a message sent again had been, not confirmed: whether it could be
-/// sent again, and over which connection.
+/// What a message sent again had been, not confirmed: who can be asked for
+/// it again, and where the conversation stood as it first went.
 struct Again {
-    retry: bool,
+    asked: Asked,
+    anchor: Option<HeldPromptAnchor>,
+}
+
+/// Who remembers the key an unconfirmed message went under. Nobody, where
+/// its outcome describes the conversation, such as its process stopping.
+#[derive(Clone, Default)]
+struct Asked {
+    /// The connection it went over.
     connection: std::sync::Weak<ClientHandle>,
+    /// The daemon at the other end, which a later connection may reach too.
+    host: Option<DeliveryHost>,
 }
 
 impl Outgoing {
@@ -359,6 +375,7 @@ impl Outgoing {
             stopped: false,
             delivery: chat::DeliveryKey::new_v4(),
             again: None,
+            reattached: false,
         };
         outgoing.leaves_after(snapshot);
         outgoing
@@ -442,17 +459,24 @@ impl Outgoing {
             .queued_messages
             .iter()
             .any(|message| !self.held.contains(&message.id) && message.text.trim() == text);
-        held || (items
-            && snapshot
+        if held || !items {
+            return held;
+        }
+        let since = match self.newest_user.as_deref().and_then(|last| {
+            snapshot
                 .items
                 .iter()
-                .rev()
-                .take_while(|item| Some(item.id.as_str()) != self.newest_user.as_deref())
-                .any(|item| {
-                    item.role == chat::Role::User
-                        && matches!(&item.content, ItemContent::Text { text: shown, .. }
-                            if shown.trim() == text)
-                }))
+                .rposition(|item| item.id.as_str() == last)
+        }) {
+            Some(last) => last + 1,
+            None if self.reattached => return false,
+            None => 0,
+        };
+        snapshot.items[since..].iter().any(|item| {
+            item.role == chat::Role::User
+                && matches!(&item.content, ItemContent::Text { text: shown, .. }
+                    if shown.trim() == text)
+        })
     }
 
     /// Whether `snapshot` shows this very message, where it is going.
@@ -500,7 +524,7 @@ fn newest_user_message(snapshot: &Snapshot) -> Option<(&str, &str)> {
 /// What a command the provider accepted changed, shown until the
 /// conversation shows it too.
 enum Effect {
-    Outgoing(Outgoing),
+    Outgoing(Box<Outgoing>),
     Choice(Choice),
 }
 
@@ -553,13 +577,14 @@ pub(super) struct Commands {
 pub(super) struct Unconfirmed {
     pub(super) outgoing: Outgoing,
     command: Command,
-    /// Whether the conversation can still be asked again: an outcome that
-    /// describes the conversation, such as its process stopping, leaves
-    /// nothing to ask.
-    pub(super) retry: bool,
-    /// The connection it went over. Only the daemon that sent it remembers
-    /// its key, so it is sent again over that connection alone.
-    connection: std::sync::Weak<ClientHandle>,
+    /// Who can say what became of it when it is sent again. Another daemon
+    /// may have lost its key, and would send it as new.
+    asked: Asked,
+    /// Where the conversation stood as it went, to look for it after.
+    pub(super) anchor: Option<HeldPromptAnchor>,
+    /// Whether the provider's saved history has been asked for it since the
+    /// window last connected.
+    pub(super) looked_for: bool,
 }
 
 /// What withdrawing blocked waiting prompts returned or left in place.
@@ -899,12 +924,17 @@ impl Commands {
     /// Puts `outgoing`, sent again by `command`, back among the messages
     /// not confirmed, as it was before it was sent again.
     pub(super) fn return_unconfirmed(&mut self, mut outgoing: Outgoing, command: Command) {
-        let again = outgoing.again.take();
+        let (asked, anchor) = outgoing
+            .again
+            .take()
+            .map(|again| (again.asked, again.anchor))
+            .unwrap_or_default();
         self.unconfirmed.push(Unconfirmed {
             outgoing,
             command,
-            retry: again.as_ref().is_some_and(|again| again.retry),
-            connection: again.map(|again| again.connection).unwrap_or_default(),
+            asked,
+            anchor,
+            looked_for: false,
         });
     }
 
@@ -913,8 +943,7 @@ impl Commands {
     ///
     /// A message never confirmed stays as it is: returned to the composer,
     /// it could be sent twice, and forgotten, one that never arrived would
-    /// be lost. The conversation lets go of it once it shows it, and it can
-    /// no longer be sent again over another connection.
+    /// be lost. The conversation lets go of it once it shows it.
     pub(super) fn abandon(&mut self) -> Vec<Outgoing> {
         self.settling.clear();
         let pending = self
@@ -942,6 +971,10 @@ impl Commands {
                 _ => unsent.push(outgoing),
             }
         }
+        for unconfirmed in &mut self.unconfirmed {
+            unconfirmed.outgoing.reattached = true;
+            unconfirmed.looked_for = false;
+        }
         unsent
     }
 
@@ -960,7 +993,8 @@ impl Commands {
             None => pending.carried.take(),
         };
         if let Some(outgoing) = message {
-            self.settling.push(settling(Effect::Outgoing(outgoing)));
+            self.settling
+                .push(settling(Effect::Outgoing(Box::new(outgoing))));
         }
         if let Some(choice) = pending.choice.clone() {
             self.settling.push(settling(Effect::Choice(choice)));
@@ -988,7 +1022,7 @@ impl Commands {
                     let quiet = outgoing.quiet_in(snapshot, waited);
                     if outgoing.settled_by(snapshot, items) || (quiet && !outgoing.stopped) {
                     } else if outgoing.failed_in(snapshot, waited) || quiet {
-                        settled.failed.push(outgoing);
+                        settled.failed.push(*outgoing);
                     } else {
                         outgoing.busy_seen |= snapshot.busy;
                         self.settling.push(Settling {
@@ -1016,22 +1050,103 @@ impl Commands {
         settled
     }
 
-    /// Keeps `outgoing`, sent by `command`, shown as not confirmed until the
-    /// conversation shows it, as [`Self::unconfirmed`] says.
+    /// Keeps `outgoing`, sent to `session` by `command`, shown as not
+    /// confirmed until the conversation shows it, as [`Self::unconfirmed`]
+    /// says. It can be asked for again over the connection it went over, or
+    /// another to the same daemon, where `connection` is given.
     pub(super) fn hold_unconfirmed(
         &mut self,
         mut outgoing: Outgoing,
         command: Command,
-        retry: bool,
         connection: Option<&Arc<ClientHandle>>,
+        session: &chat::Session,
     ) {
-        outgoing.again = None;
+        // Sent again, it may still be its first sending that arrives.
+        let anchor = match outgoing.again.take() {
+            Some(again) => again.anchor,
+            None => outgoing
+                .newest_user
+                .clone()
+                .and_then(|last| HeldPromptAnchor::new(session, Some(last))),
+        };
         self.unconfirmed.push(Unconfirmed {
             outgoing,
             command,
-            retry: retry && connection.is_some(),
-            connection: connection.map(Arc::downgrade).unwrap_or_default(),
+            asked: connection
+                .map(|connection| Asked {
+                    connection: Arc::downgrade(connection),
+                    host: DeliveryHost::of(session),
+                })
+                .unwrap_or_default(),
+            anchor,
+            looked_for: false,
         });
+    }
+
+    /// The messages never confirmed, as they are saved with the window. A
+    /// command that is not a message can't be asked for again as one.
+    pub(super) fn unconfirmed_prompts(&self) -> Vec<UnconfirmedPrompt> {
+        self.unconfirmed
+            .iter()
+            .map(|unconfirmed| {
+                let outgoing = &unconfirmed.outgoing;
+                let (text, mode, asked) = match &unconfirmed.command {
+                    Command::Prompt { text, mode, .. } => {
+                        (text.as_str(), *mode, unconfirmed.asked.host.clone())
+                    }
+                    _ => (outgoing.prompt.text(), outgoing.mode, None),
+                };
+                UnconfirmedPrompt {
+                    text: text.to_owned(),
+                    attachments: outgoing.prompt.attachments.clone(),
+                    mode,
+                    delivery: outgoing.delivery,
+                    asked,
+                    anchor: unconfirmed.anchor.clone(),
+                    held: outgoing.held.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Shows messages an earlier window never heard back about, ahead of any
+    /// from this one.
+    pub(super) fn restore_unconfirmed(
+        &mut self,
+        prompts: Vec<UnconfirmedPrompt>,
+        snapshot: &Snapshot,
+    ) {
+        let restored = prompts
+            .into_iter()
+            .filter(|prompt| self.find_unconfirmed(prompt.delivery).is_none())
+            .map(|prompt| {
+                let command = Command::Prompt {
+                    text: prompt.text.clone(),
+                    attachments: prompt.attachments.clone(),
+                    mode: prompt.mode,
+                };
+                let mut outgoing =
+                    Outgoing::new(prompt.text, prompt.attachments, prompt.mode, snapshot);
+                outgoing.delivery = prompt.delivery;
+                outgoing.newest_user = prompt
+                    .anchor
+                    .as_ref()
+                    .and_then(|anchor| anchor.last_user.clone());
+                outgoing.held = prompt.held;
+                outgoing.reattached = true;
+                Unconfirmed {
+                    outgoing,
+                    command,
+                    asked: Asked {
+                        connection: std::sync::Weak::new(),
+                        host: prompt.asked,
+                    },
+                    anchor: prompt.anchor,
+                    looked_for: false,
+                }
+            })
+            .collect::<Vec<_>>();
+        self.unconfirmed.splice(..0, restored);
     }
 
     /// Forgets the messages never confirmed, as when the conversation they
@@ -1071,10 +1186,11 @@ impl Commands {
         let Unconfirmed {
             mut outgoing,
             command,
-            retry,
-            connection,
+            asked,
+            anchor,
+            looked_for: _,
         } = self.unconfirmed.remove(index);
-        outgoing.again = Some(Again { retry, connection });
+        outgoing.again = Some(Again { asked, anchor });
         Some((outgoing, command))
     }
 
@@ -1084,7 +1200,7 @@ impl Commands {
         self.settling
             .iter()
             .filter_map(|settling| match &settling.effect {
-                Effect::Outgoing(outgoing) => Some(outgoing),
+                Effect::Outgoing(outgoing) => Some(outgoing.as_ref()),
                 Effect::Choice(_) => None,
             })
     }
@@ -1099,7 +1215,7 @@ impl Commands {
         self.settling
             .iter_mut()
             .filter_map(|settling| match &mut settling.effect {
-                Effect::Outgoing(outgoing) => Some(outgoing),
+                Effect::Outgoing(outgoing) => Some(outgoing.as_mut()),
                 Effect::Choice(_) => None,
             })
             .chain(
@@ -1192,17 +1308,23 @@ impl Runtime {
 
     /// Whether `unconfirmed` can be sent again now: its outcome leaves the
     /// conversation able to take it, the conversation still takes messages,
-    /// and it is connected to the daemon that sent it, which alone
-    /// remembers its key.
+    /// and it is connected to the daemon that sent it, which alone is sure
+    /// to remember its key.
     pub(super) fn can_retry(&self, unconfirmed: &Unconfirmed) -> bool {
-        unconfirmed.retry
-            && !self.disconnected
+        !self.disconnected
             && self.queued.is_none()
             && !self.provider_stopped()
             && self.snapshot.read_only_reason.is_none()
-            && self.handle().is_some_and(|handle| {
-                std::ptr::eq(Arc::as_ptr(handle), unconfirmed.connection.as_ptr())
-            })
+            && self.remembers_delivery(unconfirmed)
+    }
+
+    /// Whether the daemon this is connected to is the one that was given
+    /// `unconfirmed`, and could say what became of it.
+    pub(super) fn remembers_delivery(&self, unconfirmed: &Unconfirmed) -> bool {
+        let asked = &unconfirmed.asked;
+        self.handle()
+            .is_some_and(|handle| std::ptr::eq(Arc::as_ptr(handle), asked.connection.as_ptr()))
+            || asked.host.is_some() && asked.host == DeliveryHost::of(&self.session)
     }
 
     /// Whether the conversation runs a turn that a message could steer or
@@ -1394,6 +1516,12 @@ mod tests {
         permission_key, settle, visible_text,
     };
     use super::*;
+
+    fn fixture_session() -> chat::Session {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        chat_runtime(&app, card).session.clone()
+    }
 
     /// A shown conversation, given room to lay out, sending `text`.
     fn sending(app: &mut Cagents, card: CardId, text: &str) -> Target {
@@ -2166,8 +2294,7 @@ mod tests {
 
     /// A message never confirmed outlives the connection it went over, as
     /// it may still arrive or never have: it is neither returned to the
-    /// composer nor lost, and it cannot go again over another connection.
-    /// It is forgotten with the conversation.
+    /// composer nor lost. It is forgotten with the conversation.
     #[test]
     fn an_unconfirmed_message_outlives_its_connection() {
         let mut commands = Commands::default();
@@ -2178,15 +2305,9 @@ mod tests {
             attachments: Vec::new(),
             mode: PromptMode::Send,
         };
-        commands.hold_unconfirmed(outgoing, command, true, None);
+        commands.hold_unconfirmed(outgoing, command, None, &fixture_session());
         assert!(commands.abandon().is_empty());
-        let [unconfirmed] = commands.unconfirmed() else {
-            panic!("the unconfirmed message is kept");
-        };
-        assert!(
-            !unconfirmed.retry,
-            "no connection it went over to ask again"
-        );
+        assert_eq!(commands.unconfirmed().len(), 1);
         commands.forget_unconfirmed();
         assert!(commands.unconfirmed().is_empty());
     }
@@ -2213,7 +2334,7 @@ mod tests {
         let unconfirmed = |commands: &mut Commands| {
             let first = outgoing("Only once");
             let key = first.delivery;
-            commands.hold_unconfirmed(first, prompt("Only once"), false, None);
+            commands.hold_unconfirmed(first, prompt("Only once"), None, &fixture_session());
             commands.take_unconfirmed(key).unwrap()
         };
 
@@ -2266,7 +2387,7 @@ mod tests {
                 &back.command,
                 Command::Prompt { text, .. } if text == "Only once"
             ));
-            assert!(!back.retry);
+            assert!(back.asked.host.is_none());
         }
     }
 
