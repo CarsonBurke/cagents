@@ -8106,6 +8106,55 @@ fn a_search_asked_before_the_daemon_hears_the_chat_is_shown_goes_out_behind_that
     peer.join().unwrap();
 }
 
+/// A search that waits for the chat to be shown ends when the chat is hidden
+/// instead, or nobody waits for it, and is never sent.
+#[test]
+fn a_search_that_waits_ends_with_the_chat_hidden_or_nobody_waiting() {
+    let (client, peer) = attached_for_find(true, |server, codec| {
+        while let Ok(Some(frame)) =
+            codec.read_decoding(server, ipc::named::Frame::<ClientEnvelope>::decode)
+        {
+            assert!(
+                matches!(frame, ipc::named::Frame::Baseline(_)),
+                "no search is sent"
+            );
+        }
+    });
+    let waiting = || client.inner.wire.lock().unwrap().waiting_finds.len();
+    let show = |visible: bool| {
+        transmit(
+            &client.inner.wire,
+            &client.inner.proof,
+            client.inner.next.fetch_add(1, Ordering::Relaxed),
+            ClientRequest::ChatVisibility {
+                chat_id: client.inner.id,
+                visible,
+            },
+        )
+        .unwrap();
+    };
+    client.inner.visible.store(true, Ordering::Release);
+    let request = find_request(&client);
+
+    let asked = client.ask_find(&request).unwrap().unwrap();
+    assert_eq!(waiting(), 1);
+    show(false);
+    assert_eq!(waiting(), 0);
+    let ended = asked.answer.try_recv().expect("it ends at once");
+    assert!(ended.is_err());
+    drop(asked);
+
+    let asked = client.ask_find(&request).unwrap().unwrap();
+    assert_eq!(waiting(), 1);
+    drop(asked);
+    assert_eq!(waiting(), 0);
+    assert!(client.inner.find_pending.lock().unwrap().is_empty());
+    show(true);
+
+    drop(client);
+    peer.join().unwrap();
+}
+
 #[test]
 fn an_older_daemon_is_not_asked_to_find() {
     let (stop, stopped) = crossbeam_channel::bounded::<()>(1);

@@ -431,8 +431,13 @@ struct Wire {
     /// having moved since the read was sent.
     hidings: u64,
     /// Searches asked for between the chat being shown here and the daemon
-    /// being told of it. They go out right behind the visible frame.
-    waiting_finds: Vec<ipc::named::NamedEnvelope>,
+    /// being told of it. They go out right behind the visible frame, or end
+    /// with the hidden one when the chat was hidden again before that.
+    waiting_finds: Vec<WaitingFind>,
+}
+struct WaitingFind {
+    frame: ipc::named::NamedEnvelope,
+    reply: FindReply,
 }
 struct PendingCommand {
     prompt: bool,
@@ -455,9 +460,12 @@ impl PendingCommand {
 
 const FIND_DISCONNECTED: &str = "Chat is disconnected; its earlier messages can't be searched";
 
-/// A search on the wire. Dropping it forgets the answer.
+/// A search on the wire, or waiting to go out on it. Dropping it forgets the
+/// answer, and takes back a search that is still waiting.
 struct AskedFind<'a> {
     pending: &'a FindPending,
+    /// Where it waits, when it wasn't sent at once.
+    waits_on: Option<&'a Mutex<Wire>>,
     id: u64,
     answer: crossbeam_channel::Receiver<Result<Option<super::find::Found>, String>>,
 }
@@ -476,15 +484,20 @@ impl Drop for AskedFind<'_> {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&self.id);
+        if let Some(wire) = self.waits_on {
+            wire.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .waiting_finds
+                .retain(|find| find.frame.request_id != self.id);
+        }
     }
 }
 
 type Pending = Arc<Mutex<BTreeMap<u64, PendingCommand>>>;
 type FilePending =
     Arc<Mutex<BTreeMap<u64, crossbeam_channel::Sender<Result<super::FileChangeReply, String>>>>>;
-type FindPending = Arc<
-    Mutex<BTreeMap<u64, crossbeam_channel::Sender<Result<Option<super::find::Found>, String>>>>,
->;
+type FindReply = crossbeam_channel::Sender<Result<Option<super::find::Found>, String>>;
+type FindPending = Arc<Mutex<BTreeMap<u64, FindReply>>>;
 type TextCopyPending =
     Arc<Mutex<BTreeMap<u64, crossbeam_channel::Sender<Result<super::TextCopyPage, String>>>>>;
 const TEXT_COPY_TIMEOUT: Duration = Duration::from_secs(40);
@@ -908,8 +921,14 @@ fn write_request(
         if visible {
             for find in waiting_finds.drain(..) {
                 codec
-                    .write(stream, &find.wire())
+                    .write(stream, &find.frame.wire())
                     .map_err(|e| e.to_string())?;
+            }
+        } else {
+            for find in waiting_finds.drain(..) {
+                let _ = find
+                    .reply
+                    .try_send(Err(super::failure::cache_read::HIDDEN.into()));
             }
         }
     }
@@ -3343,10 +3362,11 @@ impl ClientHandle {
             if pending.len() >= 64 {
                 return Err("Search request capacity reached".into());
             }
-            pending.insert(id, reply);
+            pending.insert(id, reply.clone());
         }
-        let asked = AskedFind {
+        let mut asked = AskedFind {
             pending: &self.inner.find_pending,
+            waits_on: None,
             id,
             answer,
         };
@@ -3362,7 +3382,8 @@ impl ClientHandle {
         // The daemon refuses a search of a chat it takes to be hidden, and
         // the visibility worker may not have told it otherwise yet.
         if !wire.announced && self.inner.visible.load(Ordering::Acquire) {
-            wire.waiting_finds.push(frame);
+            wire.waiting_finds.push(WaitingFind { frame, reply });
+            asked.waits_on = Some(&self.inner.wire);
             return Ok(Some(asked));
         }
         let Wire { stream, codec, .. } = &mut *wire;
