@@ -741,6 +741,26 @@ fn with_requested_settings(mut output: CommandOutput) -> CommandOutput {
     output
 }
 
+/// Says, to the person who handed a new chat agent its task, that problems with
+/// its pull request go back to it, where that is `on`.
+fn with_problems_sent_back(mut output: CommandOutput, on: bool) -> CommandOutput {
+    use cagents::agent_execution::Origin;
+    let agent = &output.data["agent"];
+    let is_theirs = serde_json::from_value::<Origin>(agent["origin"].clone())
+        .is_ok_and(|origin| origin == Origin::User);
+    let surface = serde_json::from_value::<Surface>(agent["spec"]["surface"].clone());
+    if !on || !is_theirs || !matches!(surface, Ok(Surface::Chat)) {
+        return output;
+    }
+    const LINE: &str =
+        "If its pull request conflicts or a check fails, the agent is told and carries on.";
+    output.human = match output.human.split_once('\n') {
+        Some((head, tail)) => format!("{head}\n{LINE}\n{tail}"),
+        None => format!("{}\n{LINE}", output.human),
+    };
+    output
+}
+
 fn with_warnings(mut output: CommandOutput, warnings: &[String]) -> CommandOutput {
     if warnings.is_empty() {
         return output;
@@ -1268,10 +1288,13 @@ pub(super) fn execute_with_context(
                 .chain(replaced)
                 .collect();
             let placed = placed_in(&mut session, &output, caller_view.as_ref());
-            Ok(with_requested_settings(with_placed_in(
-                with_warnings(output, &warnings),
-                placed,
-            )))
+            Ok(with_problems_sent_back(
+                with_requested_settings(with_placed_in(with_warnings(output, &warnings), placed)),
+                cagents::device::selected().is_none()
+                    && cagents::instance::settings_path().is_some_and(|path| {
+                        cagents::settings::send_problems_back(&path).unwrap_or_default()
+                    }),
+            ))
         }
         AgentCommand::Set { agent, settings } => {
             let Some(settings) = settings.settings() else {

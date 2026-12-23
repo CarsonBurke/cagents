@@ -4202,6 +4202,29 @@ pub(super) fn update_agent_run_in(
     advance_agent_run_in(tx, id, revision, update, now_ms, Settler::Provider)
 }
 
+/// Ends `run` as cancelled, for the reason `why`, if it still waits in its
+/// agent's queue, proved unsent. Returns whether it did.
+pub(super) fn withdraw_unsent_in(
+    tx: &Transaction<'_>,
+    run: RunId,
+    why: &str,
+    now_ms: u64,
+) -> Result<bool, String> {
+    if !run_is_unsent(tx, run)? {
+        return Ok(false);
+    }
+    let revision = read_agent_run(tx, run)?.revision;
+    let cancelled = Update::Finished {
+        state: State::Cancelled,
+        result: ResultSummary {
+            diagnostic: Some(why.into()),
+            ..Default::default()
+        },
+    };
+    advance_agent_run_in(tx, run, revision, cancelled, now_ms, Settler::Daemon)?;
+    Ok(true)
+}
+
 fn advance_agent_run_in(
     tx: &Transaction<'_>,
     id: RunId,

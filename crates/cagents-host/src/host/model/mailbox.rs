@@ -117,6 +117,13 @@ fn prepare_delivery_claim(db: &Connection) -> rusqlite::Result<rusqlite::CachedS
     ))
 }
 
+/// What [`Registry::withdraw_cagents_messages`] withdrew.
+pub(crate) struct Withdrawn {
+    pub(crate) messages: usize,
+    /// The runs that waited to be sent.
+    pub(crate) runs: usize,
+}
+
 /// The messages actually claimed by one conversation hand-over.
 pub(crate) struct ConversationClaim {
     pub(crate) ids: Vec<MessageId>,
@@ -1228,6 +1235,61 @@ impl Registry {
         Ok(MessageHandoff::Accepted(Box::new(accepted)))
     }
 
+    /// Withdraws what cagents itself wrote to `recipient` that was not said:
+    /// the messages count as read, and the runs still waiting to be sent that
+    /// were made of them end, for the reason `why`. One already on its way
+    /// comes back to no queue if it never arrives.
+    pub(crate) fn withdraw_cagents_messages(
+        &mut self,
+        recipient: Lineage,
+        why: &str,
+        now: u64,
+    ) -> Result<Withdrawn, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let recipient = recipient.0.to_string();
+        let cagents = Party::cagents().title;
+        let messages = tx
+            .execute(
+                "UPDATE messages SET state = 'read', delivery_claim = NULL,
+                     settled_ms = coalesce(settled_ms, ?3)
+                 WHERE recipient_lineage = ?1 AND state IN ('pending', 'delivered')
+                   AND sender_lineage IS NULL AND sender_session IS NULL AND sender_title = ?2",
+                params![recipient, cagents, now as i64],
+            )
+            .map_err(|error| error.to_string())?;
+        // The prefix condition lets SQLite use the partial index, as in
+        // `RETURNED`.
+        let runs = tx
+            .prepare_cached(
+                "SELECT r.id FROM messages m JOIN agent_runs r
+                     ON r.idempotency_key GLOB 'cagents-message:*'
+                    AND r.idempotency_key = 'cagents-message:' || m.id
+                 WHERE m.recipient_lineage = ?1 AND m.sender_lineage IS NULL
+                   AND m.sender_session IS NULL AND m.sender_title = ?2 AND r.state = 'accepted'",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![recipient, cagents], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| error.to_string())?;
+        let mut ended = 0;
+        for run in runs {
+            let run = run
+                .parse::<crate::model::RunId>()
+                .map_err(|_| "A stored run ID is invalid")?;
+            ended += usize::from(super::execution::withdraw_unsent_in(&tx, run, why, now)?);
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(Withdrawn {
+            messages,
+            runs: ended,
+        })
+    }
+
     /// Returns bodies without changing delivery state. A reply that cannot
     /// reach its client therefore leaves the messages available to retry.
     #[cfg(test)]
@@ -1560,6 +1622,36 @@ mod tests {
             state: State::Pending,
             created_ms,
         }
+    }
+
+    #[test]
+    fn withdrawing_what_cagents_wrote_leaves_every_other_message() {
+        let (mut store, _directory) = registry();
+        let recipient = Lineage(TerminalId::new());
+        let other = Lineage(TerminalId::new());
+        let waiting = message(Party::cagents(), party(recipient), 1);
+        let given = message(Party::cagents(), party(recipient), 2);
+        let theirs = message(Party::user(), party(recipient), 3);
+        let elsewhere = message(Party::cagents(), party(other), 4);
+        for message in [&waiting, &given, &theirs, &elsewhere] {
+            store.keep_relayed_message(message).unwrap();
+        }
+        assert!(store.deliver_message(given.id, recipient.0, 5).unwrap());
+
+        let withdrawn = store
+            .withdraw_cagents_messages(recipient, "Stopped", 6)
+            .unwrap();
+        assert_eq!((withdrawn.messages, withdrawn.runs), (2, 0));
+        let states = [&waiting, &given, &theirs, &elsewhere]
+            .map(|message| store.message(message.id).unwrap().unwrap().state);
+        assert_eq!(
+            states,
+            [State::Read, State::Read, State::Pending, State::Pending]
+        );
+        let again = store
+            .withdraw_cagents_messages(recipient, "Stopped", 7)
+            .unwrap();
+        assert_eq!((again.messages, again.runs), (0, 0));
     }
 
     #[test]
