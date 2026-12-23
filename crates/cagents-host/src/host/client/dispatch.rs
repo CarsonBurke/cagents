@@ -294,14 +294,18 @@ pub(super) fn process_admitted_request(
             terminal_id,
             after_generation,
             after_event_sequence,
-        } => attach_terminal_for_replay(
-            host,
-            client_id,
-            terminal_id,
-            after_generation,
-            after_event_sequence,
-            None,
-        ),
+        } => {
+            // A held agent has no console to attach until it reconnects.
+            super::super::chat::reconnect_held_agent(host, terminal_id)?;
+            attach_terminal_for_replay(
+                host,
+                client_id,
+                terminal_id,
+                after_generation,
+                after_event_sequence,
+                None,
+            )
+        }
         ClientRequest::Detach { terminal_id } => terminals::detach(host, client_id, terminal_id),
         ClientRequest::Input { terminal_id, bytes } => {
             terminals::input(host, client_id, terminal_id, bytes)
