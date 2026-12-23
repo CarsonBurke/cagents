@@ -2,9 +2,11 @@ package dev.cagents.mobile.android.ui
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -43,6 +45,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.AgentState
+import dev.cagents.mobile.client.FoundAgents
 import dev.cagents.mobile.client.HistoryQuery
 import dev.cagents.mobile.client.HistoryResults
 import dev.cagents.mobile.client.HistorySearch
@@ -173,6 +176,48 @@ internal fun LookForSaved(search: HistorySearch, words: String?, live: Boolean) 
     }
 }
 
+/** How many rows a search shows; a project found by its name alone is one. */
+private val FoundAgents.rows: Int
+    get() = projects.sumOf { project ->
+        (project.channels.sumOf { it.tabs.size.coerceAtLeast(1) } + project.loose.sumOf { 1 + it.agents.size }).coerceAtLeast(1)
+    } + elsewhere.sumOf { 1 + it.agents.size }
+
+/**
+ * How much a search for [words] found, for TalkBack: of what is open, and of
+ * the saved chats in [results], [saved] of them not listed among those open.
+ * [results] is null where they aren't searched. Null until all of it was
+ * heard of. Reading on through a long list of them says nothing new.
+ */
+internal fun foundSpoken(open: FoundAgents, words: String, results: HistoryResults?, saved: Int): String? {
+    val failed = results?.failure != null && !results.failedMore
+    val ofSaved = when {
+        results == null || failed -> null
+        results.searching || results.reading || results.answers == null || results.answersAnother(HistoryQuery(words)) -> return null
+        saved == 0 && !results.more -> null
+        results.more || saved > SAVED_COUNTED -> "many saved chats"
+        else -> count(saved.toLong(), "saved chat")
+    }
+    val ofOpen = open.rows.takeIf { it > 0 }?.let { "$it open" }
+    return listOfNotNull(ofOpen, ofSaved).joinToString(" and ").ifEmpty { null }?.let { "Found $it" }
+        ?: if (results == null || failed) "Nothing open found" else "Nothing found"
+}
+
+/** Fewer than one answer of the computer's holds, so that the count doesn't depend on how far the list was read. */
+private const val SAVED_COUNTED = 20
+
+/** Reads [spoken] out as it changes, and shows nothing. While it is null, what was said last stands. */
+@Composable
+internal fun SayFound(spoken: String?) {
+    var said by remember { mutableStateOf("") }
+    LaunchedEffect(spoken) { spoken?.let { said = it } }
+    Box(
+        Modifier.size(1.dp).semantics {
+            liveRegion = LiveRegionMode.Polite
+            if (said.isNotEmpty()) contentDescription = said
+        },
+    )
+}
+
 /** Whether a search for [words] has said all it will, and it is nothing. */
 internal fun HistoryResults.foundNone(words: String): Boolean =
     answers != null && !answersAnother(HistoryQuery(words)) && conversations.isEmpty() && !searching && !reading && failure == null
@@ -210,14 +255,15 @@ internal fun LazyListScope.savedConversations(
                     results.conversations.isEmpty() -> "No saved chats match."
                     else -> "No others match."
                 },
+                spoken = false,
             )
         }
     }
 }
 
-/** What a section of the results says in place of rows. */
+/** What a section of the results says in place of rows, read out unless [SayFound] does. */
 @Composable
-internal fun FindNote(text: String) {
+internal fun FindNote(text: String, spoken: Boolean = true) {
     Text(
         text,
         style = MaterialTheme.typography.bodyMedium,
@@ -226,6 +272,6 @@ internal fun FindNote(text: String) {
             .fillMaxWidth()
             .clearOfSides()
             .padding(horizontal = 16.dp, vertical = 12.dp)
-            .semantics { liveRegion = LiveRegionMode.Polite },
+            .semantics { if (spoken) liveRegion = LiveRegionMode.Polite },
     )
 }

@@ -202,7 +202,10 @@ fun ProjectsScreen(
         // Below the bars rather than scrolling under them, so a project's
         // header stays in sight while its rows scroll beneath it.
         Column(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()).consumeWindowInsets(padding).imePadding()) {
-            FindField(finding.query, { finding.look(it, finding.state, list) }, searchAsked, onSearching)
+            Box {
+                FindField(finding.query, { finding.look(it, finding.state, list) }, searchAsked, onSearching)
+                SayFound(if (finding.active) foundSpoken(found, words, results.takeIf { seeking && link.live }, saved.size) else "")
+            }
             LazyColumn(
                 state = list,
                 contentPadding = PaddingValues(bottom = padding.calculateBottomPadding() + if (link.canStartChat && words.isEmpty()) NewChatRoom else 16.dp),
@@ -269,7 +272,7 @@ fun ProjectsScreen(
                         NothingFound(words, state, computer, withSaved = seeking) { finding.look("", null, list) }
                     }
                 } else if (seeking) {
-                    if (found.isEmpty) item(key = "none-open", contentType = "note") { FindNote("Nothing open matches “$words”.") }
+                    if (found.isEmpty) item(key = "none-open", contentType = "note") { FindNote("Nothing open matches “$words”.", spoken = false) }
                     stickyHeader(key = "saved", contentType = PROJECT) {
                         Column {
                             ProjectHeader("Saved chats", open = null, RowMark.None, list, "saved", onToggle = null)
