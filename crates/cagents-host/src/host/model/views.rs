@@ -1655,12 +1655,11 @@ pub(super) fn rebind_agent_pane(
     let Some(scope) = owner(db, id)? else {
         return Ok(false);
     };
-    let mut view = read(db, &scope)?;
-    let before = view.clone();
+    let view = read(db, &scope)?;
     if view.retired.contains(&id) {
         return Ok(false);
     }
-    let Some(pane) = view.panes.iter_mut().find(|pane| pane.id == id) else {
+    let Some(pane) = view.panes.iter().find(|pane| pane.id == id) else {
         return Ok(false);
     };
     if handoff
@@ -1691,24 +1690,61 @@ pub(super) fn rebind_agent_pane(
             Ok(false)
         };
     }
-    let rebound = crate::workspace_model::views::Pane {
-        kind: match successor {
-            HostedSession::Chat(next) => CardKind::Chat(next.clone()),
-            HostedSession::Terminal(next) => CardKind::Terminal(next.clone()),
-        },
-        ..pane.clone()
+    let kind = match successor {
+        HostedSession::Chat(next) => CardKind::Chat(next.clone()),
+        HostedSession::Terminal(next) => CardKind::Terminal(next.clone()),
     };
-    if store::resource_holder(db, &rebound)?.is_some() {
+    if !show_in_pane(db, view, id, kind, handoff)? {
         return if handoff {
             Err("The replacement is already displayed in another pane".into())
         } else {
             Ok(false)
         };
     }
-    update_terminal_source(db, id, &pane.kind, Some(&pane.kind), Some(&rebound.kind))?;
-    *pane = rebound;
+    Ok(true)
+}
+
+/// Has the pane of `agent` show `kind` where `shows` holds for what it shows
+/// now, which its agent's record changes with in the same transaction. The
+/// pane keeps its place, size and name. False where nothing changed.
+pub(super) fn switch_agent_pane(
+    db: &Connection,
+    agent: crate::model::AgentId,
+    shows: impl FnOnce(&crate::model::CardKind) -> bool,
+    kind: crate::model::CardKind,
+) -> Result<bool, String> {
+    let id = crate::model::CardId::from_uuid(agent.as_uuid());
+    let Some(scope) = owner(db, id)? else {
+        return Ok(false);
+    };
+    let view = read(db, &scope)?;
+    let shown = view.panes.iter().find(|pane| pane.id == id);
+    if view.retired.contains(&id) || !shown.is_some_and(|pane| shows(&pane.kind)) {
+        return Ok(false);
+    }
+    show_in_pane(db, view, id, kind, true)
+}
+
+/// Has the pane `id` of `view` show `kind`. False where another pane does.
+/// `pins` has the terminals the view's panes keep follow the change.
+fn show_in_pane(
+    db: &Connection,
+    mut view: View,
+    id: crate::model::CardId,
+    kind: crate::model::CardKind,
+    pins: bool,
+) -> Result<bool, String> {
+    let before = view.clone();
+    let Some(pane) = view.panes.iter_mut().find(|pane| pane.id == id) else {
+        return Ok(false);
+    };
+    let previous = std::mem::replace(&mut pane.kind, kind);
+    if store::resource_holder(db, pane)?.is_some() {
+        return Ok(false);
+    }
+    update_terminal_source(db, id, &previous, Some(&previous), Some(&pane.kind))?;
     view.revision = store::next_revision(db)?;
-    if handoff {
+    if pins {
         terminal_retention::sync_view_pins(db, &view.panes)?;
     }
     store::store(db, &view)?;

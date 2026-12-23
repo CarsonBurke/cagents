@@ -4,7 +4,10 @@ use super::{
         account_selection::tests::Accounts,
         mailbox::Courier,
         process,
-        tests::{fixture, fixture_after_a_reboot, isolated, settled as run_ended},
+        tests::{
+            fixture, fixture_after_a_reboot, install_console, isolated, isolated_with_console_cli,
+            settled as run_ended,
+        },
     },
     *,
 };
@@ -2730,6 +2733,210 @@ fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
     assert!(prompts[2].contains(chat::CONTINUE_AFTER_CUT), "{prompts:?}");
     let opened = agent.chat.handle(session(host, agent.agent));
     assert_eq!(opened.permission_mode().as_deref(), Some("plan"));
+}
+
+/// The console of an agent, which its pane shows.
+struct Console {
+    session: crate::model::TerminalSession,
+    worker: crate::terminal::TerminalHandle,
+}
+
+impl LimitedAgent {
+    /// As [`Self::new`], for an agent that was asked for in a terminal.
+    fn in_a_terminal(prepare: impl FnOnce(&Accounts, &mut Submit)) -> (Self, Console) {
+        use crate::workspace_model::{ModelEdit, views::Pane};
+        let agent = Self::new(|accounts, request| {
+            let root = std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap();
+            install_console(Path::new(&root));
+            let Destination::New(spec) = &mut request.destination else {
+                unreachable!()
+            };
+            spec.surface = crate::agent_execution::Surface::Terminal;
+            prepare(accounts, request);
+        });
+        with_registry(&agent.chat.host, |registry| {
+            let bound = registry.agent(agent.agent)?;
+            registry
+                .apply(&ModelEdit::SeedView {
+                    scope: bound.placement,
+                    closed: Vec::new(),
+                    panes: vec![Pane {
+                        id: crate::model::CardId::from_uuid(agent.agent.as_uuid()),
+                        title: "Agent".into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 1.0,
+                        kind: crate::model::CardKind::Terminal(bound.console.unwrap()),
+                        scope: None,
+                    }],
+                })
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+        let console = agent.console();
+        (agent, console)
+    }
+
+    /// The one console there is. It runs, belongs to the agent and to the
+    /// process that has its conversation, and is what its pane shows.
+    fn console(&self) -> Console {
+        let bound = self.registry(|registry| registry.agent(self.agent).unwrap());
+        let session = bound.console.expect("the agent has a console");
+        assert_eq!(session.id, bound.session.unwrap().id());
+        assert_eq!(
+            self.shown(),
+            crate::model::CardKind::Terminal(session.clone())
+        );
+        let state = self.chat.host.lock().unwrap();
+        assert_eq!(state.terminals.len(), 1);
+        let worker = state.terminals[&session.id].handle.clone();
+        assert!(!worker.is_completed());
+        assert!(state.chats[&session.id].owns_execution_console());
+        Console { session, worker }
+    }
+
+    /// What the agent's pane shows.
+    fn shown(&self) -> crate::model::CardKind {
+        let id = crate::model::CardId::from_uuid(self.agent.as_uuid());
+        self.registry(|registry| {
+            let mut panes = registry.pane_view(id).unwrap().unwrap().panes;
+            panes.retain(|pane| pane.id == id);
+            panes.remove(0).kind
+        })
+    }
+
+    fn assert_succeeded(&self, run: RunId) {
+        let ended = run_ended(&self.chat.host, run);
+        assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    }
+
+    /// The computer restarts, which ends `console` with everything else.
+    fn reboot(&mut self, console: &Console) {
+        console.worker.shutdown().unwrap();
+        self.chat.reboot();
+    }
+}
+
+/// Its console ends with the process it was paired with, and the next process
+/// has another where that one was.
+#[test]
+fn an_agent_in_a_terminal_goes_on_under_an_account_with_room() {
+    if isolated_with_console_cli("host::agent_execution::continuation::tests::an_agent_in_a_terminal_goes_on_under_an_account_with_room").is_some() {
+        return;
+    }
+    let (agent, console) = LimitedAgent::in_a_terminal(|_, _| {});
+    agent.chat.choose_mode(agent.chat.chat.id, "plan");
+    let run = agent.stopped_and_undecided();
+    let original = agent.chat.handle(agent.chat.chat.id);
+    agent.chat.hold(false);
+    let successor = agent.chat.assert_moved();
+    agent.assert_succeeded(run);
+    assert_eq!(agent.chat.prompts().len(), 3, "it is asked to go on once");
+    assert!(original.is_completed());
+    assert!(console.worker.is_completed());
+    assert_eq!(agent.console().session.id, successor);
+    let mode = agent.chat.handle(successor).permission_mode();
+    assert_eq!(mode.as_deref(), Some("plan"));
+}
+
+/// It keeps its console where it goes on under the account it has.
+#[test]
+fn an_agent_in_a_terminal_waits_while_every_account_is_out() {
+    if isolated_with_console_cli("host::agent_execution::continuation::tests::an_agent_in_a_terminal_waits_while_every_account_is_out").is_some() {
+        return;
+    }
+    let (agent, console) = LimitedAgent::in_a_terminal(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let run = agent.waiting_run();
+    assert_eq!(agent.console().session, console.session);
+    agent.chat.account_is_back();
+    agent.chat.scan();
+    agent.assert_succeeded(run);
+    agent.chat.settled();
+    agent.chat.assert_stays(3);
+    let kept = agent.console();
+    assert_eq!(kept.session, console.session);
+    assert!(kept.worker.same_worker(&console.worker));
+}
+
+/// The console it had is gone with the computer, so it opens with another.
+#[test]
+fn an_agent_in_a_terminal_that_waits_outlives_a_reboot() {
+    if isolated_with_console_cli("host::agent_execution::continuation::tests::an_agent_in_a_terminal_that_waits_outlives_a_reboot").is_some() {
+        return;
+    }
+    let (mut agent, console) = LimitedAgent::in_a_terminal(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let run = agent.waiting_run();
+    agent.reboot(&console);
+    agent.chat.scan();
+    assert!(agent.is_held(run));
+    assert!(agent.chat.running().is_empty());
+    let accounts = &agent.chat.accounts;
+    accounts.keep(&accounts.other, UsageStatus::Ok, 0.0);
+    agent.chat.look_now();
+    agent.chat.scan();
+    agent.assert_succeeded(run);
+    assert_eq!(agent.chat.prompts().len(), 3, "it is asked to go on once");
+    assert_eq!(agent.chat.running().len(), 1);
+    assert_ne!(agent.console().session, console.session);
+}
+
+/// As an agent in a chat does.
+#[test]
+fn an_agent_in_a_terminal_cut_off_by_a_reboot_goes_on() {
+    if isolated_with_console_cli("host::agent_execution::continuation::tests::an_agent_in_a_terminal_cut_off_by_a_reboot_goes_on").is_some() {
+        return;
+    }
+    let (mut agent, console) = LimitedAgent::in_a_terminal(|_, _| {});
+    let accounts = &agent.chat.accounts;
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    agent.chat.choose_mode(agent.chat.chat.id, "plan");
+    let run = agent.submit("HOLD_UNTIL_INTERRUPT");
+    eventually("the turn beginning", || {
+        agent.chat.root.join("turn-open").exists()
+    });
+    agent.chat.keep_history(&[]);
+    // The next look must not find it before the daemon is gone.
+    agent.chat.courier = None;
+    cut_off_at_exit(&agent.chat.host);
+    agent.reboot(&console);
+
+    agent.assert_succeeded(run);
+    let prompts = agent.chat.prompts();
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[2].contains(chat::CONTINUE_AFTER_CUT), "{prompts:?}");
+    assert_eq!(agent.chat.running().len(), 1);
+    let opened = agent.console();
+    assert_ne!(opened.session, console.session);
+    let mode = agent.chat.handle(opened.session.id).permission_mode();
+    assert_eq!(mode.as_deref(), Some("plan"));
+}
+
+/// The account it went to can't run it. Until its next prompt reopens it where
+/// it was, its pane shows its conversation.
+#[test]
+fn an_agent_in_a_terminal_whose_move_fails_has_a_console_again() {
+    if isolated_with_console_cli("host::agent_execution::continuation::tests::an_agent_in_a_terminal_whose_move_fails_has_a_console_again").is_some() {
+        return;
+    }
+    let (agent, console) = LimitedAgent::in_a_terminal(|accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("refuse-start"), "").unwrap();
+    });
+    let run = agent.stopped_and_undecided();
+    agent.chat.hold(false);
+    agent.assert_failed_at_the_limit(run);
+    agent.chat.settled();
+    assert!(console.worker.is_completed());
+    assert!(matches!(agent.shown(), crate::model::CardKind::Chat(_)));
+    let next = agent.submit("and then this");
+    agent.assert_succeeded(next);
+    assert_ne!(agent.console().session, console.session);
 }
 
 /// Its owner waits for one run, and that run is what goes on and ends. What

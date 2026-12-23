@@ -1474,7 +1474,7 @@ fn console_pane_fixture() -> (
         },
     };
     registry
-        .bind_agent_console(accepted.agent.id, &retained, console.clone())
+        .bind_agent_console(accepted.agent.id, &retained, console.clone(), false)
         .unwrap();
     pane.kind = crate::model::CardKind::Terminal(console);
     (registry, directory, accepted, pane)

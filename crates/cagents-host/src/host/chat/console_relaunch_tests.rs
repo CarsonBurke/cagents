@@ -727,7 +727,12 @@ while True:
     registry
         .lock()
         .unwrap()
-        .bind_agent_console(accepted.agent.id, &agent_source, descriptor.session.clone())
+        .bind_agent_console(
+            accepted.agent.id,
+            &agent_source,
+            descriptor.session.clone(),
+            false,
+        )
         .unwrap();
     let scope = Scope::Channel(accepted.agent.channel().unwrap());
     let pane = Pane {

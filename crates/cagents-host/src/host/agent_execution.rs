@@ -27,6 +27,7 @@ pub(super) mod candidates;
 pub(super) mod usage;
 pub(super) use account_selection::selected_account;
 mod commands;
+mod consoles;
 pub(super) mod continuation;
 pub(super) use commands::{command_recipient_mode, submit_command};
 mod directory;
@@ -2141,12 +2142,8 @@ fn dispatch(
         ));
     }
     if accepted.agent.spec.surface == Surface::Terminal && accepted.agent.console.is_none() {
-        let preserve_output = matches!(accepted.agent.origin, Origin::Automation { .. })
-            && registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .automation_records_console(accepted.run.id)
-                .map_err(before)?;
+        let preserve_output =
+            consoles::keeps_output(&registry, &accepted.agent, accepted.run.id).map_err(before)?;
         create_console(
             host,
             &registry,
@@ -4259,59 +4256,20 @@ fn create_console(
             .agent(agent)?
             .session
             .ok_or("Provider binding disappeared")?;
-        registry.bind_agent_console(agent, &expected, descriptor.session.clone())?;
+        let in_pane = host.execution().pane_lacks_console(agent);
+        registry.bind_agent_console(agent, &expected, descriptor.session.clone(), in_pane)?;
+        host.execution().set_pane_lacks_console(agent, false);
         Ok::<_, String>(())
     })();
     if let Err(error) = publish {
-        // The holder must retain its exact pair until terminal teardown is
-        // proved. Clearing the pair first loses the cleanup owner if the daemon
-        // crashes between that acknowledgment and terminal shutdown.
-        let (terminal_source, proof) = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let terminal = state.terminals.get(&session.id).filter(|record| {
-                record.handle.same_worker(&console_handle)
-                    && super::chat::matches_paired_terminal(&record.session, &descriptor.session, state.proof())
-            }).ok_or_else(|| ConsoleError::Uncertain(format!(
-                "{error}; the exact console is no longer registered; its pairing was retained"
-            )))?;
-            (terminal.session.clone(), state.proof().clone())
-        };
-        let cleanup = if console_handle.holder_identity().is_some() {
-            console_handle.close_with_receipt(&descriptor.session, &proof)
-        } else {
-            console_handle.shutdown().map_err(|error| error.to_string())
-        };
-        if let Err(close) = cleanup {
-            return Err(ConsoleError::Uncertain(format!(
-                "{error}; console teardown is unconfirmed: {close}. Its exact pairing was retained."
-            )));
-        }
-        if let Err(rollback) = handle.update_native_source(retained_before.clone(), None, None) {
-            return Err(ConsoleError::Uncertain(format!(
-                "{error}; console ownership rollback is unconfirmed: {rollback}. Its cleanup proof and pair were retained."
-            )));
-        }
-        {
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(record) = state
-                .chats
-                .get_mut(&session.id)
-                .filter(|record| record.handle().same_actor(handle))
-            {
-                record.set_terminal(None);
-                record.console_recipe = None;
-                record.paired_terminal = None;
-            }
-            if state.terminals.get(&session.id).is_some_and(|record| {
-                super::chat::matches_paired_terminal(
-                    &record.session,
-                    &terminal_source,
-                    state.proof(),
-                ) && record.handle.same_worker(&console_handle)
-            }) {
-                state.retire_terminal(session.id);
-            }
-        }
+        consoles::end(
+            host,
+            handle,
+            retained_before,
+            &descriptor.session,
+            &console_handle,
+        )
+        .map_err(|end| ConsoleError::Uncertain(format!("{error}; {end}")))?;
         return Err(ConsoleError::Known(error));
     }
     announce(host, registry);
