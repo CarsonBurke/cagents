@@ -3482,6 +3482,7 @@ fn provider_drops(
             snapshot.queue_removals.push(chat::QueueRemoval {
                 id: id.into(),
                 removed,
+                unsupported: false,
             });
         }
     });
@@ -40605,7 +40606,7 @@ fn removing_a_message_that_has_left_the_queue_says_so() {
     drop(app.handle_chat_ui(Action::RemoveQueued(target, QueueEntry::Local(7))));
     assert_eq!(
         chat_runtime(&app, card).composer_note(),
-        Some("That message has already been sent, so it can't be removed.")
+        Some("That message has left the queue, so it can't be removed.")
     );
 }
 
@@ -40626,7 +40627,7 @@ fn a_picker_shortcut_the_pane_cannot_answer_says_why() {
         ),
         (
             GlobalShortcut::ChatAccount,
-            "This chat's account can't be changed from here.",
+            "To use another, start a new chat on it.",
         ),
     ] {
         drop(app.open_chat_control(shortcut));

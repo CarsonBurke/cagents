@@ -38,6 +38,9 @@ struct State {
     /// it: the same judgment that marks its tab and sidebar row.
     limited: bool,
     busy: bool,
+    /// Whether the turn was told to stop, by the provider's account or by a
+    /// Stop of the reader's it has yet to act on.
+    stopping: bool,
     activity: &'static str,
     finished: Option<view::TurnOutcome>,
     draft: bool,
@@ -207,6 +210,15 @@ impl Runtime {
             .clone()
     }
 
+    /// Whether the turn under way was told to stop. Not every provider says
+    /// so itself, and none does before the Stop reaches it.
+    pub(super) fn stopping_turn(&self) -> bool {
+        self.snapshot.busy
+            && (self.snapshot.stopping()
+                || self.commands.stopping()
+                || self.stopped_turn == Some(self.snapshot.turn_generation))
+    }
+
     pub(super) fn status_is_working(&self) -> bool {
         self.snapshot.busy || {
             let children = self.status_children();
@@ -295,6 +307,7 @@ impl Runtime {
             wait,
             limited: self.usage_limit.is_some(),
             busy: snapshot.busy,
+            stopping: self.stopping_turn(),
             activity: view::activity_label(snapshot),
             finished: snapshot.finished_at.map(|at| {
                 self.finished_stamp
@@ -414,7 +427,7 @@ impl State {
                 .filter(|state| state.waits_on_user())
                 .unwrap_or(crate::sidebar::AttentionState::Waiting);
             (state.glyph(), state.look().label)
-        } else if self.busy && text.detail == chat::TURN_STOPPING {
+        } else if self.busy && self.stopping {
             (Some(Icon::AgentWorking), chat::TURN_STOPPING)
         } else if self.busy && text.detail == chat::WAITING_ON_BACKGROUND_WORK {
             (

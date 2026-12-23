@@ -217,6 +217,7 @@ mod pull_request_card;
 pub(super) use pull_request_links::Board as PullRequestBoard;
 mod plan_text;
 mod reattach;
+mod refused;
 mod request_card;
 mod request_keys;
 pub(super) use closed_draft::closed_draft_source_matches;
@@ -3883,6 +3884,17 @@ impl Recall {
             None => format!("{label} couldn't {asked}, so it will still be sent."),
         }
     }
+
+    /// What the composer says when this version of the provider can't let go
+    /// of any waiting message, which asking again wouldn't change.
+    fn unsupported(&self, label: &str) -> String {
+        let asked = if self.returns {
+            "give queued messages back"
+        } else {
+            "remove queued messages"
+        };
+        format!("This version of {label} can't {asked}, so that one will still be sent.")
+    }
 }
 
 /// Which step of sending a queued first message a command is.
@@ -4337,6 +4349,9 @@ pub(super) struct Runtime {
     /// the wakeup: its row says it is stopping while it is still scheduled
     /// and the turn that is to stop it has yet to end.
     schedule_stops: Vec<view::ScheduleStop>,
+    /// The turn a Stop pressed here was for, by its generation: it reads as
+    /// stopping until it ends, whatever its provider still says of it.
+    stopped_turn: Option<u64>,
     /// The scheduled run whose details the inspector shows beneath its row.
     schedule_shown: Option<view::ScheduleStop>,
     changes: changes::State,

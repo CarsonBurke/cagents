@@ -738,6 +738,7 @@ fn create_inner(
             history_loading: false,
             history_refresh: false,
             queue_available: true,
+            queue_delete_unsupported: false,
             queue_stale: false,
             queue_listing: Vec::new(),
             queue_cursors: std::collections::BTreeSet::new(),
@@ -1276,6 +1277,8 @@ struct Codex {
     history_loading: bool,
     history_refresh: bool,
     queue_available: bool,
+    /// The app-server has a queue but no way to take a message out of it.
+    queue_delete_unsupported: bool,
     queue_stale: bool,
     queue_listing: Vec<chat::QueuedMessage>,
     queue_cursors: std::collections::BTreeSet<String>,

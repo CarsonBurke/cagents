@@ -1234,6 +1234,84 @@ fn a_pointer_tip_takes_the_place_of_an_open_focus_tip() {
     assert_eq!(tips.shown(), [false, false], "focus's tip stays away");
 }
 
+/// A row's own tip gives way to the tip of a mark or a button inside the row,
+/// to the pointer and to the keyboard, and comes back on the row's title
+/// (#6572).
+#[test]
+fn a_tip_inside_another_takes_its_place() {
+    use cosmic::iced::keyboard::key::Named;
+    let button = |name: &'static str, content: Element<'static, u8>| {
+        cosmic::widget::button::custom(content)
+            .id(Id::new(name))
+            .on_press(1u8)
+            .height(Length::Fixed(40.0))
+    };
+    let title = || widget::text("Channel").width(Length::Fixed(200.0));
+    let row = tooltip(
+        widget::row::with_children(vec![
+            button("open", title().into()).into(),
+            tooltip(
+                button("status", widget::text("2 working").into()),
+                "2 working",
+            ),
+        ]),
+        "Channel\nOpen it",
+    );
+    let mut tips = Tips::new(row);
+    let bounds = |tips: &Tips<'_>, child: usize| tips.node.children()[child].bounds().center();
+    let (on_title, on_status) = (bounds(&tips, 0), bounds(&tips, 1));
+    tips.point(on_title);
+    tips.frame(2 * TOOLTIP_DELAY);
+    assert_eq!(tips.shown(), [true, false], "the row's, on its title");
+    tips.point(on_status);
+    assert_eq!(tips.shown(), [false, false], "the row's goes at once");
+    tips.frame(4 * TOOLTIP_DELAY);
+    assert_eq!(tips.shown(), [false, true], "the status's alone");
+    tips.point(on_title);
+    tips.frame(6 * TOOLTIP_DELAY);
+    assert_eq!(tips.shown(), [true, false], "the row's again");
+    tips.point(Point::new(590.0, 190.0));
+
+    let reached = |tips: &mut Tips<'_>, id: &'static str, from: Duration| {
+        tips.key(Named::Tab);
+        tips.focus(id);
+        tips.frame(from);
+        tips.frame(from + 2 * FOCUS_TIP_DELAY);
+        tips.shown()
+    };
+    let from = 10 * TOOLTIP_DELAY;
+    assert_eq!(reached(&mut tips, "status", from), [false, true]);
+    let from = from + 4 * FOCUS_TIP_DELAY;
+    assert_eq!(reached(&mut tips, "open", from), [true, false]);
+}
+
+/// A row whose mark has nothing to say, or whose button is unavailable, says
+/// its own words there too.
+#[test]
+fn a_control_inside_without_a_tip_to_show_leaves_the_rows_open() {
+    let row = |inner: Element<'static, u8>| {
+        tooltip(
+            widget::container(inner).padding([0.0, 0.0, 0.0, 100.0]),
+            "Channel",
+        )
+    };
+    let button = |press: Option<u8>| {
+        cosmic::widget::button::text("Status")
+            .on_press_maybe(press)
+            .width(Length::Fixed(100.0))
+    };
+    for inner in [
+        tipless_tooltip(button(Some(1))),
+        tooltip(button(None), "Open the status"),
+    ] {
+        let mut tips = Tips::new(row(inner));
+        let at = tips.node.children()[0].bounds().center();
+        tips.point(at);
+        tips.frame(2 * TOOLTIP_DELAY);
+        assert_eq!(tips.shown(), [true, false]);
+    }
+}
+
 /// A focused control that a rebuilt view disables keeps focus, and puts
 /// its tip away: it offers what the control can't do now (#5845).
 #[test]

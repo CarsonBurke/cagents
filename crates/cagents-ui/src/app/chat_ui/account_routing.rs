@@ -154,10 +154,11 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return Task::none();
         };
+        let target = runtime.target;
         if runtime.awaiting_admission() {
+            self.say_chat_takes_nothing(card, &Action::ModelPicker(target, true));
             return Task::none();
         }
-        let target = runtime.target;
         // A shortcut for a picker the pane can't open says why there, as a
         // press on it would.
         if let Some(note) = self.chat_settings_unavailable(card) {
@@ -187,14 +188,17 @@ impl Cagents {
                         }
                         format!("This is your only {provider} account. Accounts adds another.")
                     }
-                    None => "This chat's account can't be changed from here.".into(),
+                    None => refused::ACCOUNT_STAYS.into(),
                 };
                 self.say_in_chat(card, note);
                 return Task::none();
             }
             GlobalShortcut::ChatModel => {
-                let note = if runtime.snapshot.capabilities.model_selection {
-                    format!("{provider} hasn't listed its models yet.")
+                let note = if !runtime.snapshot.ready && runtime.connected() {
+                    // What it can choose from comes with its start.
+                    format!("{provider} was still starting. Choose the model once it's ready.")
+                } else if runtime.snapshot.capabilities.model_selection {
+                    format!("{provider} hasn't listed its models yet. Try again in a moment.")
                 } else {
                     format!("{provider} can't change this chat's model.")
                 };
@@ -392,6 +396,11 @@ impl Cagents {
 
     pub(in crate::app) fn open_chat_find(&mut self) -> Option<Task<Message>> {
         let card = self.workspace.focused()?;
+        if self.chat_awaiting_admission(card) {
+            // Nothing of the chat is shown yet, so there is nothing to find.
+            self.say_chat_not_searched(card);
+            return Some(Task::none());
+        }
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return None;
         };
@@ -694,7 +703,7 @@ impl Cagents {
             return Task::none();
         };
         let refusal = if !runtime.is_draft() {
-            Some("This chat's account can't be changed from here.".into())
+            Some(refused::ACCOUNT_STAYS.into())
         } else if account
             .as_ref()
             .is_none_or(|account| account.provider != runtime.session.launch.provider)
