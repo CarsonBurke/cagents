@@ -192,18 +192,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Adds [shared] to what is being written to [session] on [computer], and shows it there. */
     fun addShared(shared: Shared, computer: String, session: String) {
+        graph.sharedIn.opens(null)
         graph.sharedIn.give(shared, computer, session)
         graph.conversationLinks.request(computer, session)
     }
 
-    /** A new chat on [computer] whose first message has the words of [shared]; null when it is no longer on the phone. */
-    internal fun startWithShared(shared: Shared, computer: String): NewWorkTarget? {
+    /**
+     * A new chat on [computer] whose first message has the words of [shared];
+     * null when the last one's message is still on its way there, or the
+     * computer is no longer on the phone.
+     */
+    internal suspend fun startWithShared(shared: Shared, computer: String): NewWorkTarget? {
         val vm = byId(computer) ?: return null
         val target = NewWorkTarget.of(vm.projectToStartIn(), computer = computer)
-        val run = vm.newWork(target)
-        viewModelScope.launch {
-            if (run.take(shared.text)) graph.sharedIn.settled(shared) else _messages.send(ShortMessage("The last new chat is still starting. Share this again once it has."))
-        }
+        if (!vm.newWork(target).take(shared.text)) return null
+        graph.sharedIn.opens(target.sheet)
+        graph.sharedIn.settled(shared)
         return target
     }
 

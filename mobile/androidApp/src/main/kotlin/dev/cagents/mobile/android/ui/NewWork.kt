@@ -621,6 +621,9 @@ internal fun NewWorkSheet(
         }
     }
 
+    // What another app shared goes to a sheet or chat of its own. This one's message stays, as when a notification opens another.
+    LaunchedEffect(target.sheet) { vm.sharedOpened.collect { if (it != target.sheet) latestDismiss() } }
+
     val busy = progress.busy
     val latestBusy by rememberUpdatedState(busy || started != null)
     // Once something may have been made, leaving forgets the IDs that would find it again.
