@@ -3043,21 +3043,7 @@ impl Cagents {
         // scope rebuild keeps it in the strip it was opened in.
         let session = fresh_terminal_session(launch);
         let terminal = session.id;
-        let task = self.insert_terminal_card(session, None);
-        let card = self
-            .durable
-            .cards
-            .iter()
-            .find(
-                |card| matches!(&card.kind, CardKind::Terminal(session) if session.id == terminal),
-            )
-            .map(|card| card.id);
-        if let Some(card) = card
-            && let Some(state) = self.card_state_mut(card)
-        {
-            state.title = title.clone();
-            let _ = self.workspace.rename_card(card, title);
-        }
+        let task = self.insert_filed_terminal_card(session, None, None, Some(title));
         (task, terminal)
     }
 

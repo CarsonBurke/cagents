@@ -177,6 +177,12 @@ impl Cagents {
             if let Some(state) = self.account_ui.account_mut(&id) {
                 state.sign_in_terminal = Some(terminal);
                 state.reading_sign_in = Some(now);
+                state.probe.sign_in_finished();
+                // A reading under way may have looked before the sign-in
+                // worked, so another follows it.
+                if state.schedule().in_flight(now) {
+                    state.queued = Some(Trigger::Manual);
+                }
             }
             self.refresh_login_watch(&id, now);
             tasks.extend(self.probe_account(&id, Trigger::Manual, now));

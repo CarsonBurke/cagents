@@ -357,6 +357,7 @@ fn a_finished_sign_in_goes_back_to_the_chat_it_was_started_from() {
         app.workspace.card(sign_in).unwrap().accessible_name,
         "Sign in to Claude"
     );
+    assert_eq!(app.card_chrome[&sign_in].title, "Sign in to Claude");
 
     end_sign_in(&mut app, sign_in, 0);
     assert_eq!(app.workspace.focused(), Some(card));
@@ -471,6 +472,33 @@ fn a_chat_says_it_is_checking_until_the_new_sign_in_is_read() {
     read(&mut app, &id, UsageStatus::NeedsLogin);
     let said = visible_text(&app, card).join("\n");
     assert!(said.contains("Claude sign-in expired"), "{said}");
+}
+
+/// A second sign-in soon after the first, as when that one was for the wrong
+/// account, is read as soon as it works too.
+#[test]
+fn a_second_sign_in_is_read_at_once() {
+    let (mut app, _, target, _, id) = expired();
+    for _ in 0..2 {
+        let sign_in = open_sign_in(&mut app, target, &id);
+        assert!(
+            !app.account_ui
+                .account(&id)
+                .unwrap()
+                .schedule()
+                .in_flight(now_ms())
+        );
+        end_sign_in(&mut app, sign_in, 0);
+        assert!(
+            app.account_ui
+                .account(&id)
+                .unwrap()
+                .schedule()
+                .in_flight(now_ms())
+        );
+        released(&mut app, sign_in, Ok(()));
+        read(&mut app, &id, UsageStatus::NeedsLogin);
+    }
 }
 
 /// A reader who moves on while the account is read keeps their place.
