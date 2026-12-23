@@ -495,29 +495,32 @@ fn the_arrows_walk_the_rows_and_enter_opens_the_one_they_are_on() {
 #[test]
 fn tab_reaches_a_rows_button_after_the_row() {
     let state = showing(vec![ready("a", "atlas", 1)], Holders::default());
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
-    let health = crate::daemon_health::State::Responsive;
-    let names = crate::ui_controls::accessibility_probe::control_bounds(
-        state.view(false, &shortcuts, &health),
-        1200.0,
-    )
-    .into_iter()
-    .map(|(name, _)| name)
-    .collect::<Vec<_>>();
-    let at = |start: &str| {
-        names
-            .iter()
-            .position(|name| name.starts_with(start))
-            .unwrap_or_else(|| panic!("{start}: {names:?}"))
-    };
-    assert_eq!(
-        at("Open Pull request 1, #1, ready to merge, Approved, checks passed") + 1,
-        at("Merge: Pull request 1, #1")
+    let card = row(&state, 1).card.clone();
+    let pressed = keyed_after(&state, &card, 1, iced::keyboard::key::Named::Enter);
+    assert!(
+        matches!(
+            &pressed[..],
+            [Work::Rendered(_, action)] if matches!(
+                action.as_ref(),
+                Work::Next(Action::Press(on, Press::Merge { .. })) if *on == card
+            )
+        ),
+        "{pressed:?}"
     );
 }
 
 /// What `key` does while `card`'s row has focus.
 fn keyed(state: &State, card: &CardRef, key: iced::keyboard::key::Named) -> Vec<Work> {
+    keyed_after(state, card, 0, key)
+}
+
+/// What `key` does once Tab, pressed `tabs` times, has left `card`'s row.
+fn keyed_after(
+    state: &State,
+    card: &CardRef,
+    tabs: usize,
+    key: iced::keyboard::key::Named,
+) -> Vec<Work> {
     use cosmic::iced::advanced::{Shell, clipboard, widget::operation};
     let size = iced::Size::new(1200.0, 700.0);
     let mut actions = Vec::new();
@@ -528,6 +531,18 @@ fn keyed(state: &State, card: &CardRef, key: iced::keyboard::key::Named) -> Vec<
             renderer,
             &mut operation::focusable::focus::<()>(row_id(card)),
         );
+        for _ in 0..tabs {
+            let mut next: Option<Box<dyn operation::Operation<()>>> =
+                Some(Box::new(operation::focusable::focus_next::<()>()));
+            while let Some(mut operation) = next.take() {
+                element
+                    .as_widget_mut()
+                    .operate(tree, layout, renderer, operation.as_mut());
+                if let operation::Outcome::Chain(chained) = operation.finish() {
+                    next = Some(chained);
+                }
+            }
+        }
         let key = iced::keyboard::Key::Named(key);
         element.as_widget_mut().update(
             tree,
