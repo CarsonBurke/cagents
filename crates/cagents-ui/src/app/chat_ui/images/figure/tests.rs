@@ -1127,6 +1127,19 @@ fn a_pull_requests_picture_is_read_from_the_chats_repository_and_nowhere_else() 
             stamp: None,
         }
     ));
+    let undecodable = |contents: &[u8]| {
+        std::fs::write(root.join("after.png"), contents).unwrap();
+        git(&["commit", "--quiet", "--all", "--message", "broken"]);
+        match read(&address(&git(&["rev-parse", "HEAD"]))) {
+            Outcome::Failed { reason, .. } => reason,
+            _ => panic!("it should not decode"),
+        }
+    };
+    assert_eq!(undecodable(b"not an image"), Reason::NotImage);
+    assert_eq!(
+        undecodable(&vec![0; chat::MAX_INLINE_IMAGE_BYTES + 1]),
+        Reason::TooLarge
+    );
     let elsewhere = address("0123456789abcdef0123456789abcdef01234567");
     let absent = read(&elsewhere);
     assert!(matches!(absent, Outcome::Failed { .. }));
@@ -1141,10 +1154,6 @@ fn a_pull_requests_picture_is_read_from_the_chats_repository_and_nowhere_else() 
         url: uri(&elsewhere),
         child: false,
     });
-    assert!(
-        figures.begin(id, false, true).is_none(),
-        "a device's repository isn't read here"
-    );
     let request = figures.begin(id, false, false).unwrap();
     assert!(matches!(
         figures.complete(id, request.attempt, absent),
@@ -1157,7 +1166,7 @@ fn a_pull_requests_picture_is_read_from_the_chats_repository_and_nowhere_else() 
 }
 
 #[test]
-fn a_linked_picture_that_cannot_be_looked_for_adds_nothing_and_a_missing_one_says_so() {
+fn a_mentioned_picture_that_is_missing_adds_nothing_and_is_not_looked_for_on_a_timer() {
     let figures = Figures::default();
     let shared = figures.shared(false);
     let target = Target {
@@ -1165,61 +1174,86 @@ fn a_linked_picture_that_cannot_be_looked_for_adds_nothing_and_a_missing_one_say
         generation: 3,
     };
     let commit = "0123456789abcdef0123456789abcdef01234567";
-    let committed = uri(&format!("https://github.com/o/r/blob/{commit}/x.png"));
-    assert!(shared.withheld(&committed), "until the repository is asked");
-    let mut element = shared.place(target, &committed);
-    let mut tree = Tree::new(element.as_widget());
-    let renderer = crate::app::tests::headless_renderer();
-    let size = Size::new(600.0, 800.0);
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(Size::ZERO, size),
-    );
-    let messages = redraw(&mut element, &mut tree, &node, Rectangle::with_size(size));
-    assert!(asks(&messages, target), "its place still asks for it");
-    let id = figures.store().id(Key {
-        url: committed.clone(),
-        child: false,
-    });
-    let request = figures.begin(id, false, false).unwrap();
-    let Outcome::Ready { handle, stamp, .. } = ready("/x.png") else {
-        unreachable!()
+    let committed = format!("https://github.com/o/r/blob/{commit}/x.png");
+    let failed = |reason| Outcome::Failed {
+        reason,
+        detail: String::new(),
+        stamp: None,
     };
-    figures.complete(
-        id,
-        request.attempt,
-        Outcome::Ready {
-            handle,
-            path: None,
-            stamp,
-        },
-    );
-    assert!(!shared.withheld(&committed));
-
-    for (url, reason, withheld) in [
-        ("/gone.png", Reason::Missing, false),
-        ("/other.png", Reason::Elsewhere, true),
-        ("rel.png", Reason::Unavailable, true),
+    for (url, reason) in [
+        (committed.as_str(), Reason::Unavailable),
+        ("/gone.png", Reason::Missing),
+        ("/notes.png", Reason::NotImage),
+        ("rel.png", Reason::Unavailable),
     ] {
         let url = uri(url);
-        assert!(!shared.withheld(&url), "{url} is looked for");
-        let id = figures.store().id(Key {
+        assert_eq!(shared.look(&url), Look::Coming, "{url}");
+        let mut element = shared.place(target, &url);
+        let mut tree = Tree::new(element.as_widget());
+        let renderer = crate::app::tests::headless_renderer();
+        let size = Size::new(600.0, 800.0);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let messages = redraw(&mut element, &mut tree, &node, Rectangle::with_size(size));
+        assert!(asks(&messages, target), "its place asks for {url}");
+        let id = figures.store().ids[&Key {
             url: url.clone(),
             child: false,
-        });
+        }];
+        let version = figures.version();
         let request = figures.begin(id, false, false).unwrap();
-        figures.complete(
-            id,
-            request.attempt,
-            Outcome::Failed {
-                reason,
-                detail: String::new(),
-                stamp: None,
-            },
-        );
-        assert_eq!(shared.withheld(&url), withheld, "{url}");
+        assert!(matches!(
+            figures.complete(id, request.attempt, failed(reason)),
+            Next::Nothing
+        ));
+        assert_eq!(shared.look(&url), Look::Absent, "{url}");
+        assert_eq!(figures.version(), version, "{url} redraws nothing");
     }
+
+    // Shown as an image too, it is looked for afresh and says it is missing.
+    let gone = uri("/gone.png");
+    shared.written(&gone);
+    assert_eq!(shared.look(&gone), Look::Coming);
+    let id = figures.store().ids[&Key {
+        url: gone.clone(),
+        child: false,
+    }];
+    let request = figures.begin(id, false, false).unwrap();
+    assert!(matches!(
+        figures.complete(id, request.attempt, failed(Reason::Missing)),
+        Next::Recheck
+    ));
+
+    shared.show_for_test("/there.png", (3, 2));
+    assert_eq!(shared.look(&uri("/there.png")), Look::Picture(Some((3, 2))));
+}
+
+#[test]
+fn a_committed_picture_the_repository_cannot_show_says_why() {
+    let figures = Figures::default();
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let url = uri(&format!("https://github.com/o/r/blob/{commit}/x.png"));
+    let id = figures.store().id(Key {
+        url: url.clone(),
+        child: false,
+    });
+    assert_eq!(figures.shared(false).look(&url), Look::Coming);
+    assert!(
+        figures.begin(id, false, true).is_none(),
+        "a device's repository isn't read here"
+    );
+    assert_eq!(
+        figures.shared(false).look(&url),
+        Look::Absent,
+        "so it isn't shown as loading"
+    );
+    assert_eq!(Reason::TooLarge.label(), "Too large to preview");
+
+    let gallery = Gallery::committed(None, &url, origin(Path::new("/work")), handle(1, 1));
+    assert_eq!(gallery.entries[0].label, "x.png");
 }
 
 #[test]

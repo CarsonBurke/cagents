@@ -180,8 +180,10 @@ impl Metadata {
             .iter()
             .enumerate()
             .map(|(index, item)| {
+                let image = |index: usize| items.get(index).is_some_and(markdown::Item::is_image);
+                let together = index.checked_sub(1).is_some_and(image) || image(index + 1);
                 path.push(index as u32);
-                let metadata = Self::item(item, path, outline);
+                let metadata = Self::item(item, together, path, outline);
                 path.pop();
                 stats.vertical(metadata.stats);
                 metadata
@@ -222,7 +224,14 @@ impl Metadata {
             columns: Box::default(),
         }
     }
-    fn item(item: &markdown::Item, path: &mut Vec<u32>, outline: &mut Vec<Leaf>) -> Self {
+    /// `item`'s metadata, `together` with other images if it follows or
+    /// precedes one.
+    fn item(
+        item: &markdown::Item,
+        together: bool,
+        path: &mut Vec<u32>,
+        outline: &mut Vec<Leaf>,
+    ) -> Self {
         use markdown::Item;
         let start = outline.len();
         match item {
@@ -356,25 +365,18 @@ impl Metadata {
             Item::Image {
                 url,
                 title,
-                title_text,
                 alt,
-                linked,
+                place,
+                ..
             } => {
-                // The alternative text is drawn as no text of its own: it
-                // names the preview or its link. The title is a caption.
                 let mut children = vec![Self::default()];
                 let mut stats = Stats::default();
                 path.push(1);
-                let caption = if title.is_empty() {
-                    Self::default()
-                } else {
-                    Self::text(
-                        title_text.len(),
-                        text_fingerprint(0u8, title_text),
-                        path,
-                        outline,
-                    )
-                };
+                let caption = item
+                    .caption(together)
+                    .map_or_else(Self::default, |caption| {
+                        Self::text(caption.len(), text_fingerprint(0u8, caption), path, outline)
+                    });
                 path.pop();
                 stats.vertical(caption.stats);
                 if image_preview::previewed(url) {
@@ -384,7 +386,7 @@ impl Metadata {
                 }
                 stats.nodes = stats.nodes.saturating_add(1);
                 let mut hasher = cagents_ui_kit::fingerprint::hasher();
-                (7u8, url, title, linked, caption.fingerprint).hash(&mut hasher);
+                (7u8, url, title, place, caption.fingerprint).hash(&mut hasher);
                 alt.fingerprint(&mut hasher);
                 children.push(caption);
                 Self {
@@ -491,7 +493,12 @@ impl Builder {
     }
 
     fn publish(&mut self, items: &Vector<Arc<markdown::Item>>, unchanged: usize) -> Data {
-        let unchanged = unchanged.min(items.len()).min(self.blocks.len());
+        let image = |index: usize| items.get(index).is_some_and(|item| item.is_image());
+        let mut unchanged = unchanged.min(items.len()).min(self.blocks.len());
+        // An image's caption depends on whether another one follows it.
+        if unchanged.checked_sub(1).is_some_and(image) {
+            unchanged -= 1;
+        }
         self.blocks.truncate(unchanged);
         let (mut prefix_stats, mut prefix_fingerprint) = self.blocks.back().map_or_else(
             || (Stats::default(), sequence(0, &[])),
@@ -500,8 +507,13 @@ impl Builder {
         let mut changed_items = items.focus();
         for index in unchanged..items.len() {
             let mut outline = Vec::new();
-            let metadata =
-                Metadata::item(changed_items.index(index), &mut Vec::new(), &mut outline);
+            let together = index.checked_sub(1).is_some_and(image) || image(index + 1);
+            let metadata = Metadata::item(
+                changed_items.index(index),
+                together,
+                &mut Vec::new(),
+                &mut outline,
+            );
             let bound = self
                 .binding
                 .as_ref()
@@ -1115,6 +1127,33 @@ mod tests {
         assert_eq!(incremental.bindings(), 1);
         assert!(incremental.data().bound.borrow().is_empty());
         assert!(incremental.data().flat_items.get().is_none());
+    }
+
+    #[test]
+    fn an_image_is_named_once_another_follows_it() {
+        let id: Arc<str> = Arc::from("item:1");
+        let mut content = markdown::Content::parse("Done.\n\n![Before](/b.png)\n\n");
+        let mut builder = Builder::default();
+        let unchanged = content.take_unchanged_prefix();
+        let alone = Document::new(builder.snapshot(&content, unchanged, &id, &[0]), drop);
+        assert_eq!(
+            alone.logical_ranges(&id, &[0], &[1], false).iter().count(),
+            0
+        );
+        content.push_str("![After](/a.png)\n\n");
+        let unchanged = content.take_unchanged_prefix();
+        let pair = Document::new(builder.snapshot(&content, unchanged, &id, &[0]), drop);
+        for (path, bytes) in [(1, 6), (2, 5)] {
+            let named: Vec<_> = pair
+                .logical_ranges(&id, &[0], &[path], false)
+                .iter()
+                .map(|logical| (logical.identity, logical.bytes.end))
+                .collect();
+            assert_eq!(
+                named,
+                [(virtualized::logical_identity(&id, &[0, path, 1]), bytes)]
+            );
+        }
     }
 
     #[test]

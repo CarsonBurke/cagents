@@ -1553,10 +1553,13 @@ impl Gallery {
         let mut gallery = Self::file(PathBuf::new(), None, handle);
         let entry = &mut gallery.entries[0];
         entry.path = url.to_owned();
-        entry.label = url.to_owned();
+        let picture = crate::chat_pictures::committed(url);
+        entry.label = picture
+            .as_ref()
+            .map_or(url, |picture| picture.name())
+            .to_owned();
         gallery.transcript = transcript;
-        gallery.reload = crate::chat_pictures::committed(url)
-            .map(|picture| ViewerSource::Committed(picture, origin));
+        gallery.reload = picture.map(|picture| ViewerSource::Committed(picture, origin));
         gallery
     }
 
