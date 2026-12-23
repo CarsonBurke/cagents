@@ -634,13 +634,16 @@ impl Span {
 /// Whether `item` is a succeeded file edit rendered directly as its canonical
 /// edit diff card (`TurnPart::Edits` in the main transcript, or an inline edit
 /// card in a subagent transcript) rather than duplicated inside a tool group.
+///
+/// Claude's draft of a plan is an ordinary step instead: the plan it proposes
+/// shows the same text, formatted, right below. The step still opens to the edit.
 pub(super) fn is_carded_edit(item: &Item) -> bool {
     matches!(
         &item.content,
         ItemContent::Changes {
             changes,
             status: ToolStatus::Succeeded,
-        } if !changes.is_empty()
+        } if !changes.iter().all(|change| chat::plan::is_draft(&change.path))
     )
 }
 

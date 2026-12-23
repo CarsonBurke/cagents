@@ -47,19 +47,9 @@ pub(super) fn retry_draft(denial: &chat::PermissionDenial) -> Option<String> {
     ))
 }
 
+/// What the agent was blocked from, for the footer. A permission it asks for
+/// is not: its request stands above the composer.
 pub(super) fn notice(snapshot: &Snapshot) -> Option<String> {
-    let approvals = snapshot
-        .requests
-        .iter()
-        .filter(|request| request.kind == chat::RequestKind::Approval)
-        .count();
-    if approvals > 0 {
-        return Some(if approvals == 1 {
-            "Approval needed".into()
-        } else {
-            format!("{approvals} approvals needed")
-        });
-    }
     match snapshot.permission_denials.as_slice() {
         [] => None,
         [denial] => Some(format!(
@@ -661,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn footer_keeps_blocks_visible_while_idle_or_busy_and_prioritizes_pending_approvals() {
+    fn the_footer_tells_blocks_and_leaves_what_is_asked_to_its_request() {
         let mut snapshot = Snapshot {
             permission_denials: vec![denial()],
             ..Snapshot::default()
@@ -678,16 +668,10 @@ mod tests {
             actions: vec![],
             subject: None,
         });
-        assert_eq!(notice(&snapshot).as_deref(), Some("Approval needed"));
-        assert_eq!(notice(&Snapshot::default()), None);
+        assert_eq!(notice(&snapshot).as_deref(), Some("Bash blocked"));
         snapshot.permission_denials.clear();
         for kind in [chat::RequestKind::Question, chat::RequestKind::Consent] {
             snapshot.requests[0].kind = kind;
-            assert_eq!(
-                notice(&snapshot),
-                None,
-                "fieldless human prompts are not tool approvals"
-            );
             assert!(!super::super::permissions_available(&snapshot));
         }
         snapshot.requests[0].kind = chat::RequestKind::Approval;
@@ -701,7 +685,7 @@ mod tests {
             initial: String::new(),
             choices_only: false,
         });
-        assert_eq!(notice(&snapshot).as_deref(), Some("Approval needed"));
+        assert_eq!(notice(&snapshot), None, "its card says it");
         assert!(super::super::permissions_available(&snapshot));
     }
 

@@ -7,6 +7,10 @@
 //! show the plan as answered. Its first line is the outcome; when the person
 //! kept the agent planning, what they asked to change follows it.
 
+use std::path::Path;
+
+use crate::{account, agent::Provider};
+
 /// What became of an answered plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome<'a> {
@@ -30,6 +34,25 @@ pub fn mode_label(mode: &str) -> Option<&'static str> {
         "bypassPermissions" => "bypass permissions",
         "auto" => "auto mode",
         _ => return None,
+    })
+}
+
+/// Whether `path` is a file Claude drafts a plan in: a Markdown file directly
+/// in the `plans` folder of its configuration folder, which is `.claude` or an
+/// account's own. The plan it proposes is the same text, so an edit there says
+/// nothing the plan doesn't. A project's own `plans` folder is not one, and
+/// neither is a configuration folder of another name, which can't be told
+/// from a project's.
+pub fn is_draft(path: &str) -> bool {
+    let path = Path::new(path);
+    if path.extension().is_none_or(|extension| extension != "md") {
+        return false;
+    }
+    let Some(plans) = path.parent().filter(|folder| folder.ends_with("plans")) else {
+        return false;
+    };
+    plans.parent().is_some_and(|home| {
+        home.ends_with(".claude") || account::is_account_namespace(Provider::Claude, home)
     })
 }
 
@@ -110,5 +133,27 @@ mod tests {
         assert_eq!(Outcome::read("User has approved your plan."), None);
         assert_eq!(Outcome::read("Approved Plan"), None);
         assert_eq!(Outcome::read(""), None);
+    }
+
+    #[test]
+    fn a_plan_is_drafted_only_in_claudes_own_plans_folder() {
+        let account = "/data/accounts/claude/5ea55a3f-ddb7-4bf2-af08-12ef4aa5a475";
+        assert!(is_draft("/home/someone/.claude/plans/quiet-river.md"));
+        assert!(is_draft(&format!("{account}/plans/quiet-river.md")));
+
+        for other in [
+            "plans/quiet-river.md",
+            "/project/plans/quiet-river.md",
+            "/project/docs.claude/plans/quiet-river.md",
+            "/home/someone/.claude/plans/old/quiet-river.md",
+            "/home/someone/.claude/plans/build.rs",
+            "/home/someone/.claude/plans",
+            "/home/someone/.claude/CLAUDE.md",
+            "/data/accounts/codex/5ea55a3f-ddb7-4bf2-af08-12ef4aa5a475/plans/quiet-river.md",
+            "/data/accounts/claude/work/plans/quiet-river.md",
+            "",
+        ] {
+            assert!(!is_draft(other), "{other}");
+        }
     }
 }

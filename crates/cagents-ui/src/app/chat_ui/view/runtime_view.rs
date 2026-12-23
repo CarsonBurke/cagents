@@ -549,6 +549,42 @@ impl Runtime {
         }
     }
 
+    /// What the agent waits on the person for, where the newest row is the
+    /// call that asks for it. That row says so, in place of its spinner, and
+    /// the closing line leaves it to it: with the request itself above the
+    /// composer, the conversation says once that it waits. A plan's own row
+    /// says it already; no other coordination card does.
+    pub(super) fn wait_on_newest_row(&self) -> Option<crate::sidebar::AttentionState> {
+        let snapshot = &self.snapshot;
+        if snapshot.requests.is_empty() || snapshot.has_later {
+            return None;
+        }
+        let newest = snapshot
+            .items
+            .last()
+            .filter(|item| item.content.status() == Some(chat::ToolStatus::Running))?;
+        let state = self
+            .lead_status(false)
+            .0
+            .and_then(crate::sidebar::AttentionState::of_glyph)
+            .filter(|state| state.waits_on_user())?;
+        let says = match self
+            .cache
+            .get(&newest.id)
+            .and_then(|cached| cached.coordination.as_deref())
+            .filter(|coordinated| coordinated.is_card())
+        {
+            None => true,
+            Some(card) => {
+                state == crate::sidebar::AttentionState::Plan
+                    && card.only().is_some_and(|step| {
+                        matches!(step.reading.kind, chat::coordination::Kind::Plan(_))
+                    })
+            }
+        };
+        says.then_some(state)
+    }
+
     /// Whether `item` shows, with a spinner of its own, work still under
     /// way: a running step, or a thought still streaming while its agent
     /// works. Callers pass the newest item, the only one whose thought can be
@@ -662,7 +698,8 @@ impl Runtime {
     /// lead is idle, the group with the newest running step, such as a
     /// background command, carries it unless the closing line already
     /// spins. A strip that does not is marked as working by a still dot,
-    /// beside its counting time.
+    /// beside its counting time. The strip whose newest step waits on the
+    /// person says that instead.
     pub(in crate::app::chat_ui) fn strip_status(
         &self,
         turn: &turn::Turn,
@@ -672,6 +709,14 @@ impl Runtime {
             return status;
         }
         let snapshot = &self.snapshot;
+        if turn
+            .steps
+            .last()
+            .is_some_and(|step| step.index + 1 == snapshot.items.len())
+            && let Some(wait) = self.wait_on_newest_row()
+        {
+            return Some(disclosure::Status::Waiting(wait));
+        }
         let carries = if snapshot.busy && !snapshot.has_later {
             // A thought listed last among the steps spins on its own row
             // where the strip is open, and on the strip where it is not.
@@ -699,7 +744,8 @@ impl Runtime {
     /// failure — returns `None` so no phantom blank row or awkward gap
     /// appears above the composer. When distinct state remains, it keeps a
     /// calm working dot in the 14px leading slot so it aligns with every
-    /// other turn-state row.
+    /// other turn-state row. The same holds for a row that says the agent waits
+    /// on the person; see [`Self::wait_on_newest_row`].
     pub(super) fn closing_line(
         &self,
         glyph: Icon,
@@ -707,6 +753,31 @@ impl Runtime {
         failure: bool,
         selected: Option<&chat::Subagent>,
     ) -> Option<(TurnStateGlyph, String)> {
+        // What `label` says beyond `said`, where it opens with that.
+        let beyond = |said: &str| -> Option<&str> {
+            let rest = label.strip_prefix(said)?;
+            if rest.is_empty() {
+                Some(rest)
+            } else {
+                rest.strip_prefix(" · ")
+            }
+        };
+        if selected.is_none()
+            && let Some(rest) = self
+                .wait_on_newest_row()
+                .filter(|wait| wait.glyph() == Some(glyph))
+                .and_then(|wait| beyond(wait.look().label))
+        {
+            if rest.is_empty() && !failure {
+                return None;
+            }
+            let lead = if self.status_children().waiting > 0 {
+                TurnStateGlyph::Icon(Icon::AgentWaiting)
+            } else {
+                TurnStateGlyph::WorkingDot
+            };
+            return Some((lead, rest.to_owned()));
+        }
         if glyph != Icon::AgentWorking || !self.work_shown(selected) {
             let lead = if glyph == Icon::AgentWorking {
                 TurnStateGlyph::Spinner
@@ -737,17 +808,8 @@ impl Runtime {
             }
             _ => None,
         };
-        let strip = |prefix: &str| -> Option<&str> {
-            if label == prefix {
-                Some("")
-            } else {
-                label
-                    .strip_prefix(prefix)
-                    .and_then(|rest| rest.strip_prefix(" · "))
-            }
-        };
-        let rest = strip(plain)
-            .or_else(|| generic_detail.and_then(strip))
+        let rest = beyond(plain)
+            .or_else(|| generic_detail.and_then(beyond))
             .unwrap_or(&label);
         if rest.is_empty() && !failure {
             return None;
@@ -3578,10 +3640,6 @@ impl Runtime {
             status.extend(context);
             engine = controls;
         }
-        let approval_pending = snapshot
-            .requests
-            .iter()
-            .any(|request| request.kind == chat::RequestKind::Approval);
         let notice = permissions::notice(snapshot).map(|notice| {
             // A narrow footer shows the mark alone, so the tooltip says what
             // it is waiting on.
@@ -3594,16 +3652,10 @@ impl Runtime {
             };
             let control = widget::button::custom(
                 widget::row::with_children(
-                    // A pending approval is the permission wait every other
-                    // surface marks; a blocked tool stays a caution.
-                    std::iter::once(if approval_pending {
-                        crate::sidebar::attention_mark(
-                            crate::sidebar::AttentionState::Approval,
-                            design::COMPACT_ICON_SIZE,
-                        )
-                    } else {
-                        crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE)
-                    })
+                    std::iter::once(crate::ui_controls::passive_icon(
+                        Icon::Warning,
+                        design::COMPACT_ICON_SIZE,
+                    ))
                     .chain((fit == FooterFit::Wide).then(|| {
                         design::caption(notice)
                             .class(cosmic::theme::Text::Custom(design::warning_text))

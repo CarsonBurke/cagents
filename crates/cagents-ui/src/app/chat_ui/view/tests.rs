@@ -12622,6 +12622,139 @@ fn a_plan_that_does_not_say_what_approving_does_recommends_nothing() {
     assert_eq!(submit_answer(&plan), None, "Enter never answers a plan");
 }
 
+/// While a request stands above the composer, the conversation says once that
+/// it waits: on the row of the call that asks, in place of its spinner, or on
+/// the closing line where no row can say it.
+#[test]
+fn a_conversation_that_waits_on_the_person_says_so_once() {
+    use crate::sidebar::AttentionState;
+    let call = |id: &str, name: &str, input: serde_json::Value, status| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Tool {
+            name: name.into(),
+            input: input.to_string(),
+            output: String::new(),
+            status,
+        },
+        started_at: Some(1_000),
+        at: None,
+    };
+    let fetch = |status| {
+        call(
+            "fetch",
+            "WebFetch",
+            serde_json::json!({ "url": "https://example.com" }),
+            status,
+        )
+    };
+    let waiting = |item: chat::Item, kind| {
+        let prompt = chat::Item {
+            id: "prompt".into(),
+            role: chat::Role::User,
+            content: ItemContent::Text {
+                text: "Read the page".into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            started_at: Some(1_000),
+            at: Some(1_000),
+        };
+        let (mut runtime, handle) = frame_cost::live_runtime(&[prompt, item]);
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.busy = true;
+        snapshot.requests = vec![chat::Request {
+            kind,
+            id: "asked".into(),
+            title: "Allow it?".into(),
+            description: String::new(),
+            fields: vec![],
+            actions: vec![choice("allow"), choice("deny")],
+            subject: None,
+        }];
+        runtime.turns = turn::group(
+            &runtime.snapshot.items,
+            &runtime.asked_after,
+            crate::app::chat_ui::Presentations(&runtime.cache),
+        )
+        .into();
+        (runtime, handle)
+    };
+    let closing = |runtime: &Runtime| {
+        let (glyph, label) = runtime
+            .timeline_activity(false, None)
+            .expect("the agent waits");
+        runtime.closing_line(glyph, label, false, None)
+    };
+
+    // The call it asks for says what it waits on, and nothing repeats it.
+    let (mut runtime, _handle) = waiting(
+        fetch(chat::ToolStatus::Running),
+        chat::RequestKind::Approval,
+    );
+    assert_eq!(
+        runtime.strip_status(&runtime.turns[0]),
+        Some(disclosure::Status::Waiting(AttentionState::Approval))
+    );
+    assert_eq!(closing(&runtime), None);
+    // What subagents do meanwhile is said nowhere else.
+    Arc::make_mut(&mut runtime.snapshot).subagents = vec![native_child_fixture()];
+    assert_eq!(
+        closing(&runtime),
+        Some((TurnStateGlyph::WorkingDot, "1 subagent working".to_owned()))
+    );
+    // Answered, the call runs.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.subagents.clear();
+    snapshot.requests.clear();
+    assert_eq!(
+        runtime.strip_status(&runtime.turns[0]),
+        Some(chat::ToolStatus::Running.into())
+    );
+
+    // No row runs, so the closing line is the one to say it.
+    let (runtime, _handle) = waiting(
+        fetch(chat::ToolStatus::Succeeded),
+        chat::RequestKind::Approval,
+    );
+    let said = |state: AttentionState| {
+        Some((
+            TurnStateGlyph::Icon(state.glyph().expect("a glyph")),
+            state.look().label.to_owned(),
+        ))
+    };
+    assert_eq!(closing(&runtime), said(AttentionState::Approval));
+
+    // A plan's own row says it waits to be read. A row for an agent at work
+    // says only that, so what that agent asks for is said below it.
+    let plan = || {
+        call(
+            "plan",
+            "ExitPlanMode",
+            serde_json::json!({ "plan": "# Read the page" }),
+            chat::ToolStatus::Running,
+        )
+    };
+    let (runtime, _handle) = waiting(plan(), chat::RequestKind::Plan);
+    assert_eq!(closing(&runtime), None);
+    let (runtime, _handle) = waiting(plan(), chat::RequestKind::Approval);
+    assert_eq!(closing(&runtime), said(AttentionState::Approval));
+    let (runtime, _handle) = waiting(
+        call(
+            "agent",
+            "Agent",
+            serde_json::json!({
+                "subagent_type": "reviewer",
+                "description": "Read the page",
+                "prompt": "Read the page"
+            }),
+            chat::ToolStatus::Running,
+        ),
+        chat::RequestKind::Approval,
+    );
+    assert_eq!(closing(&runtime), said(AttentionState::Approval));
+}
+
 /// What is decided takes a share of the pane, so a tall pane shows more of it
 /// and a short one keeps the answers in reach, and the conversation says it
 /// waits on a plan rather than a permission.
