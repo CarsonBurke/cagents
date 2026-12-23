@@ -3474,7 +3474,12 @@ impl Cagents {
                 // rather than vanishing with the question nobody saw. A stale
                 // answer, for a mutation the panel has moved on from, is
                 // neither.
-                let askable = !self.modal_is_open() && self.source_control_is_active(&key);
+                // Nor is it asked long after the click, when a push or fetch
+                // held the stage back: the dialog would take the keyboard
+                // from whatever the person went on to.
+                let askable = !self.modal_is_open()
+                    && self.source_control_is_active(&key)
+                    && !self.waited_on_remote(&key);
                 if askable {
                     let settled =
                         handled!(self.index_mutation_settled(key.clone(), operation, None, false));
@@ -3487,12 +3492,17 @@ impl Cagents {
                     ));
                     Task::batch([settled, ask])
                 } else {
+                    let again = index_changes::markers_remain(&paths);
                     let report = mutation_report(
                         MutationOperation::Stage,
                         Ok(MutationOutcome::NotApplied {
                             failure: crate::repository::MutationFailure::ConflictMarkers { paths },
                         }),
-                    );
+                    )
+                    .map(|mut report| {
+                        report.cause = again;
+                        report
+                    });
                     handled!(self.index_mutation_settled(key, operation, report, false))
                 }
             }
