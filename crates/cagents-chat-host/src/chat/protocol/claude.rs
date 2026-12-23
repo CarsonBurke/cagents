@@ -6,6 +6,7 @@ use super::saved_plan::SavedPlan;
 use super::{Adapter, EmbeddedFrame, ProcessSpec, QueuedInput, Step};
 use crate::account::{self, LiveReport};
 use crate::agent::Provider;
+use crate::agent::background::{Task, Tasks};
 use crate::agent::claude::attribution::{launch_attribution_argument, managed_attribution};
 use crate::agent::claude::{element, model_only_note, stop_record, without_preface};
 use crate::chat;
@@ -1544,6 +1545,16 @@ struct Claude {
     /// The tasks in that level that are activity, unlike a watcher: what an
     /// agent can be waiting on.
     level_activity: HashSet<String>,
+    /// Those that are not agents, whose rows already say how they go, with
+    /// what Claude Code calls each.
+    level_tasks: Vec<(String, Task)>,
+    /// Whether [`Self::level_tasks`] or the calls they came from may have
+    /// changed since they were last published.
+    level_tasks_due: bool,
+    published_tasks: Tasks,
+    /// Every command among them, by what it does, as last published: what
+    /// an exit would lose.
+    published_commands: Vec<String>,
     /// The task that started each task Claude Code reported, oldest first, at
     /// any depth, so work started by a waiting agent's helper still counts as
     /// that agent's.
@@ -1558,11 +1569,6 @@ struct Claude {
     /// The live background task count last published; see
     /// [`Self::background_tasks`].
     published_background_tasks: usize,
-    /// The commands in the background level that are not watchers, by what
-    /// each does, oldest first.
-    background_commands: Vec<String>,
-    /// Those last published.
-    published_background_commands: Vec<String>,
     /// What Claude Code will run in this conversation by itself.
     schedule: schedule::Tracker,
     restore_durable_schedule: bool,

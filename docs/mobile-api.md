@@ -346,7 +346,7 @@ Detail requests return one page in the request's `ok` reply.
 | `notifications.register` | `phone`, `endpoint`, `p256dh`, `auth`, `signature` | Wakes this phone through its push service. See [Push wake](#push-wake). |
 | `notifications.unregister` | `phone`, `signature` | Stops waking this phone. |
 | `request.answer` | `session`, `token`, `action`, `answers`, `note` | Answers a waiting session's `request` by its `token`, without watching. |
-| `work.options` | `project`, `worktree` | Answers with `start`: what a new agent in the project, or in that worktree of it, can start on, and the project's worktrees. See [Starting work](#starting-work). |
+| `work.options` | `project`, `worktree`, `fresh` | Answers with `start`: what a new agent in the project, or in that worktree of it, can start on, and the project's worktrees. See [Starting work](#starting-work). |
 | `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
 | `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
 | `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `account`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
@@ -525,6 +525,13 @@ state. On a listed terminal agent, `terminal_watchable: true` advertises
 `terminal.watch`. The existing `watchable` field describes
 `conversation.watch`.
 
+An agent that does nothing itself while a command or other task it left
+running goes on has `background`, which says so for a person: `Waiting for a
+background command: cargo build`. Its `activity` is `working` while its own
+work waits for that, and `idle` once it finished otherwise. A conversation's
+`state` has the same field. Computers from before it leave it out, and so does
+an agent with nothing running.
+
 On a computer with the `sidebar` feature, a session also says where it is: `project_id`, the project it works in;
 `channel`, the channel it is shown in; and `worktree`, the linked worktree
 it works in, by branch, or by directory name when no branch is checked out
@@ -590,8 +597,10 @@ the conversation to answer it.
 
 The bridge offers the feature when the computer's cagents daemon takes
 answers through `chat.answer_pending.v1` and provides their tokens through
-`mobile.sessions.v1` or `chat.pending_requests.v1`. The combined session read
-returns the request summaries and their tokens with the session list.
+`mobile.sessions.v2`, `mobile.sessions.v1` or `chat.pending_requests.v1`.
+A `mobile.sessions` read returns the request summaries and their tokens with
+the session list; its second revision also says what each session left
+running or has scheduled.
 
 `request.answer` sends an answer, a `quick` one or one the person composed,
 with the `token` instead of the request's `id`, and needs no watch. It is
@@ -1046,6 +1055,16 @@ account the agent would run on: the one chosen for the project, or, when the
 computer picks the account as the agent starts, those that every account it
 could pick allows. Ask for it each time the person starts something, since
 what is installed, turned off or allowed can change.
+
+The models are those the computer last read from each account. With
+`fresh: true`, the computer first reads again, for every account the answer
+offers, those that are more than five minutes old or came from a provider CLI
+replaced since, which starts that CLI but sends it no message and asks nothing
+about usage. That can take from a second to most of a minute, so ask without
+`fresh`, show the answer, and ask again with it. Two such requests run at a
+time, apart from the others; one more is refused as `unavailable`. An account
+whose models can't be read then keeps those last read. A computer whose
+cagents predates `fresh` ignores it.
 
 `worktree.create` makes a worktree on a new `branch`, as the desktop's New
 worktree does, in the project's managed worktree folder (`.worktrees` in its

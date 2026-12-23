@@ -160,6 +160,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::FocusFirstSearchResult
         | A::ScrollProjects(_)
         | A::ToggleProjects
+        | A::SetProjectsCollapsed(_)
         | A::SelectRows { .. }
         | A::ClearRowSelection
         | A::DragWindow

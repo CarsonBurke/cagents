@@ -500,14 +500,9 @@ pub fn changes_summary<'a, M: Clone + 'a>(
     digest: &ChangesDigest,
     actions: SummaryActions<'a, M>,
 ) -> Element<'a, M> {
-    let mut first: Vec<Element<'a, M>> = Vec::with_capacity(3);
-    first.push(
-        design::body(digest.headline())
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-            .into(),
-    );
+    let mut counts: Vec<Element<'a, M>> = Vec::with_capacity(2);
     if digest.added > 0 {
-        first.push(
+        counts.push(
             design::caption(format!("+{}", grouped_count(digest.added)))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(theme::Text::Custom(design::added_text))
@@ -515,19 +510,27 @@ pub fn changes_summary<'a, M: Clone + 'a>(
         );
     }
     if digest.removed > 0 {
-        first.push(
+        counts.push(
             design::caption(format!("−{}", grouped_count(digest.removed)))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(theme::Text::Custom(design::removed_text))
                 .into(),
         );
     }
-    let mut lines: Vec<Element<'a, M>> = vec![
-        widget::row::with_children(first)
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
-            .into(),
-    ];
+    // The line counts stay whole where the row is short, and the words give
+    // way after the number of files that leads them.
+    let headline = crate::ui_controls::fade_text(digest.headline());
+    let mut lines: Vec<Element<'a, M>> = vec![if counts.is_empty() {
+        headline.into()
+    } else {
+        crate::ui_controls::trailing(
+            headline,
+            widget::row::with_children(counts)
+                .spacing(space::XS)
+                .align_y(Alignment::Center),
+            space::XS,
+        )
+    }];
     let mut details = Vec::with_capacity(3);
     if digest.files > 0 {
         if let Some(provenance) = digest.provenance() {

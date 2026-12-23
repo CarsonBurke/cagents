@@ -200,6 +200,9 @@ To refresh an existing login, choose **Sign in again** in its account menu.
 Local Codex accounts also offer **Sign in again with a code**, which keeps
 the same home and works without an available local browser callback port.
 Finish or close an account's current sign-in terminal before starting another.
+When it finishes, its tab closes and the pane you started it from comes back; if
+you have gone elsewhere meanwhile, the tab stays and says that you're signed in.
+If it doesn't finish, the tab offers to try again.
 Re-login stays watched while its terminal runs, even during a long browser
 handoff; after it finishes, cagents verifies the account before accepting its
 new identity. This explicit re-login intent belongs to the window that started
@@ -214,7 +217,10 @@ exhaust it before its reset. Among safe accounts, it chooses the one whose
 allowance would otherwise expire unused; when every account is at risk, it
 chooses the one where running out stalls the least work. Unknown, stale,
 conflicting and archived accounts are excluded, and the account the draft shows
-stays the choice wherever evidence for another is lacking. Choosing an account
+stays the choice wherever evidence for another is lacking. Where some of these
+accounts' own model lists have the model asked for, the ones whose lists leave
+it out are passed over; an account that hasn't listed its models lately is
+still considered. Choosing an account
 reserves it for that conversation until the daemon hosts it, so chats sent
 together spread across accounts instead of all starting on the one that looked
 emptiest. A chat sent in a device window, or to a daemon that predates this
@@ -228,6 +234,12 @@ expected each one to spend before its window resets. Once a window has reset,
 `cagents account forecasts` shows how often accounts that were expected to run
 out actually did, how the spending that followed compared with the forecast,
 and the rates learned for each account. Use `--json` for the full report.
+
+A model chosen for a draft stays chosen when the draft moves to an account that
+doesn't list it, and the composer says so; a model only remembered from an
+earlier chat gives way to that account's default. When the conversation's
+account is out and every account with usage left lacks the model, the message
+isn't sent, and the composer says to choose another model.
 
 A started conversation keeps its account until the provider reports that its
 allowance is exhausted or its login needs attention; see below. Shell

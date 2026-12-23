@@ -200,3 +200,50 @@ fn only_mark_as_done_settles_what_a_row_shows() {
     done(&mut window, checkout);
     assert_eq!(window.outside(), [None, None]);
 }
+
+/// A chat's row says which command its resting agent left running, wherever
+/// the row is, until the command ends or the agent is at work again.
+#[test]
+fn a_chats_row_says_what_its_agent_left_running() {
+    use crate::agent::{
+        Activity, ActivityState,
+        background::{Background, Task, Tasks},
+    };
+    let mut window = Window::new();
+    let left = Background {
+        tasks: Tasks::new([Task::new(None, "cargo build", true)]),
+        ..Default::default()
+    };
+    let observe = |window: &mut Window, state, background| {
+        let activity = Activity::new(Provider::Codex, state);
+        let card = window.card;
+        window
+            .app
+            .observe_agent_status_for_card(card, Some(activity), background);
+        window.app.refresh_sidebar_channels();
+    };
+    let says = |window: &Window| {
+        let channels = &window.app.sidebar_model.projects[0].channels;
+        let row = |row| {
+            let state = &window.app.sidebar_state;
+            state.row_background(row).map(str::to_owned)
+        };
+        (
+            channels.first().and_then(|row| row.background.clone()),
+            row(ChatRow::Worktree(window.project, window.checkout)),
+            row(ChatRow::Project(window.project)),
+        )
+    };
+    let waits = || Some("Waiting for a background command: cargo build".to_owned());
+    observe(&mut window, ActivityState::Background, Some(left.clone()));
+    assert_eq!(says(&window), (waits(), None, waits()));
+    observe(&mut window, ActivityState::Working, None);
+    assert_eq!(says(&window), (None, None, None));
+
+    Arc::make_mut(&mut window.app.durable).channels.clear();
+    observe(&mut window, ActivityState::LeftRunning, Some(left));
+    let runs = || Some("A background command is still running: cargo build".to_owned());
+    assert_eq!(says(&window), (None, runs(), runs()));
+    observe(&mut window, ActivityState::Idle, None);
+    assert_eq!(says(&window), (None, None, None));
+}

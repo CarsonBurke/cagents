@@ -3407,6 +3407,76 @@ fn inspector_width_round_trips_only_within_rendered_bounds() {
 }
 
 #[test]
+fn inspector_fit_round_trips_and_an_unusable_one_is_refused() {
+    let fit = InspectorFit {
+        narrow_width: Some(210.0),
+        medium_width: None,
+        wide_width: Some(300.0),
+        floating_width: Some(260.0),
+    };
+    let settings = AppSettings {
+        inspector_fit: fit,
+        ..AppSettings::default()
+    }
+    .validate()
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    save(&path, &settings).unwrap();
+    assert_eq!(load(&path).unwrap().inspector_fit, fit);
+
+    for fit in [
+        InspectorFit {
+            medium_width: Some(f32::NAN),
+            ..fit
+        },
+        InspectorFit {
+            narrow_width: Some(layout_metrics::INSPECTOR_MIN_WIDTH - 1.0),
+            ..fit
+        },
+        InspectorFit {
+            floating_width: Some(layout_metrics::INSPECTOR_MAX_WIDTH + 1.0),
+            ..fit
+        },
+    ] {
+        assert!(
+            AppSettings {
+                inspector_fit: fit,
+                ..AppSettings::default()
+            }
+            .validate()
+            .is_err(),
+            "{fit:?}"
+        );
+    }
+}
+
+/// Widths saved before the panes could be dragged narrower mean what they
+/// did.
+#[test]
+fn a_file_without_an_inspector_fit_keeps_its_widths() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let settings = AppSettings {
+        sidebar_width: 220.0,
+        inspector_width: 320.0,
+        ..AppSettings::default()
+    };
+    save(&path, &settings).unwrap();
+    let saved: String = fs::read_to_string(&path)
+        .unwrap()
+        .split("[inspector_fit]")
+        .next()
+        .unwrap()
+        .to_owned();
+    fs::write(&path, saved).unwrap();
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.sidebar_width, 220.0);
+    assert_eq!(loaded.inspector_width, 320.0);
+    assert_eq!(loaded.inspector_fit, InspectorFit::default());
+}
+
+#[test]
 fn legacy_json_is_migrated_only_when_toml_is_absent() {
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);

@@ -792,6 +792,9 @@ fn a_single_held_terminal_refuses_only_what_reaches_it() {
     let proof = host.lock().unwrap().proof().clone();
     for request in [
         input(held),
+        ClientRequest::ChatAttach {
+            session: handed_off(held),
+        },
         // Moving it to a chat would drop its record with the hold unresolved.
         ClientRequest::ChatPreview {
             session: handed_off(held),

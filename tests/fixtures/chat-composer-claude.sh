@@ -29,6 +29,11 @@ fi
 if [ "${1:-}" = auth ] && [ "${2:-}" = login ]; then
     printf '%s\n' 'Opening the browser to sign in…'
     sleep "$(cat "$config/fixture-login-seconds" 2>/dev/null || echo 2)"
+    # While this file is there, signing in fails and changes nothing.
+    if [ -e "$config/fixture-login-fails" ]; then
+        printf '%s\n' 'Login failed: the sign-in was not completed.' >&2
+        exit 1
+    fi
     rm -f "$refused_login"
     printf '%s\n' 'Login successful.'
     exit 0

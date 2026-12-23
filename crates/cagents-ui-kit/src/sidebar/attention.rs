@@ -6,6 +6,9 @@ use crate::{agent::ActivityState, ui_controls::Icon};
 /// An agent's state as the shell shows it, least to most urgent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum State {
+    /// Doing nothing itself while a command or other task it left running,
+    /// or a subagent's, goes on; what that is, the row's own line says.
+    Background,
     Unread,
     Working,
     /// Unread news of a run that ended without its provider saying how:
@@ -26,8 +29,8 @@ pub enum State {
     Approval,
 }
 
-/// What stands for a state: a glyph, or for the two states that are not
-/// asking anything of the user, a spinner or a dot.
+/// What stands for a state: a glyph, or for work and news, a spinner or a
+/// dot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
     Glyph(Icon),
@@ -66,7 +69,8 @@ pub struct Look {
 }
 
 impl State {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
+        Self::Background,
         Self::Unread,
         Self::Working,
         Self::Unconfirmed,
@@ -117,6 +121,11 @@ impl State {
             ),
             Self::Working => (Mark::Spinner, Tone::Activity, "Working"),
             Self::Unread => (Mark::Dot, Tone::News, "Unread update"),
+            Self::Background => (
+                Mark::Glyph(Icon::AgentBackground),
+                Tone::Activity,
+                "Running something in the background",
+            ),
         };
         Look { mark, tone, label }
     }
@@ -163,7 +172,9 @@ impl State {
         }
     }
 
-    /// The state an agent's reported activity alone gives it, if any.
+    /// The state an agent's reported activity alone gives it, if any. One
+    /// that only has a turn scheduled is idle until then, and shows its
+    /// clock.
     pub const fn of_activity(activity: ActivityState) -> Option<Self> {
         match activity {
             ActivityState::Working => Some(Self::Working),
@@ -171,7 +182,8 @@ impl State {
             ActivityState::Question => Some(Self::Question),
             ActivityState::Plan => Some(Self::Plan),
             ActivityState::Approval => Some(Self::Approval),
-            ActivityState::Idle | ActivityState::Unknown => None,
+            ActivityState::Background | ActivityState::LeftRunning => Some(Self::Background),
+            ActivityState::Idle | ActivityState::Scheduled | ActivityState::Unknown => None,
         }
     }
 }
@@ -199,6 +211,9 @@ pub struct Summary {
     pub plan: usize,
     pub question: usize,
     pub limited: usize,
+    /// Agents that do nothing themselves while something they left running
+    /// goes on; see [`State::Background`].
+    pub background: usize,
 }
 
 impl Summary {
@@ -220,6 +235,7 @@ impl Summary {
             plan: usize::from(activity == Some(ActivityState::Plan)),
             question: usize::from(activity == Some(ActivityState::Question)),
             limited: 0,
+            background: usize::from(activity.is_some_and(ActivityState::runs_in_background)),
         }
     }
 
@@ -231,6 +247,7 @@ impl Summary {
     pub fn limited(mut self, limited: bool) -> Self {
         if limited {
             self.working = 0;
+            self.background = 0;
             self.failed = 0;
             self.limited = 1;
         }
@@ -268,6 +285,8 @@ impl Summary {
             Some(State::Working)
         } else if self.unread != 0 {
             Some(State::Unread)
+        } else if self.background != 0 {
+            Some(State::Background)
         } else {
             None
         }
@@ -306,15 +325,21 @@ impl Summary {
     }
 
     /// The part of the summary that needs the user, without work in
-    /// progress. Where a row is listed for what needs the user, a spinner
-    /// would claim the row is listed for its work instead.
+    /// progress, the agents' own or their background's. Where a row is
+    /// listed for what needs the user, a spinner would claim the row is
+    /// listed for its work instead.
     pub fn without_work(self) -> Self {
-        Self { working: 0, ..self }
+        Self {
+            working: 0,
+            background: 0,
+            ..self
+        }
     }
 
-    /// Agents working, and nothing the user has to act on.
-    pub fn only_working(self) -> bool {
-        self.working != 0 && !self.needs_attention()
+    /// Agents working or with something running in their background, and
+    /// nothing the user has to act on.
+    pub fn only_in_progress(self) -> bool {
+        (self.working != 0 || self.background != 0) && !self.needs_attention()
     }
 
     pub fn activity(self) -> Option<ActivityState> {
@@ -328,6 +353,8 @@ impl Summary {
             Some(ActivityState::Waiting)
         } else if self.working != 0 {
             Some(ActivityState::Working)
+        } else if self.background != 0 {
+            Some(ActivityState::Background)
         } else {
             None
         }
@@ -348,6 +375,7 @@ impl Summary {
             .max(other.question)
             .min(self.waiting - self.approval - self.plan);
         self.limited = self.limited.max(other.limited);
+        self.background = self.background.max(other.background);
     }
 
     pub fn add(&mut self, other: Self) {
@@ -360,6 +388,7 @@ impl Summary {
         self.plan += other.plan;
         self.question += other.question;
         self.limited += other.limited;
+        self.background += other.background;
     }
 
     /// What `self` counts beyond `other`: the news of a total that rows
@@ -383,6 +412,7 @@ impl Summary {
                 .saturating_sub(other.question)
                 .min(waiting - approval - plan),
             limited: self.limited.saturating_sub(other.limited),
+            background: self.background.saturating_sub(other.background),
         }
     }
 
@@ -396,6 +426,7 @@ impl Summary {
         self.plan -= other.plan;
         self.question -= other.question;
         self.limited -= other.limited;
+        self.background -= other.background;
     }
 
     /// The summary in words, each count with its noun, so it reads on its
@@ -452,6 +483,9 @@ impl Summary {
         if self.unread != 0 {
             let plural = if self.unread == 1 { "" } else { "s" };
             parts.push(format!("{} unread conversation{plural}", self.unread));
+        }
+        if self.background != 0 {
+            parts.push(agents(self.background, State::Background));
         }
         parts.join(", ")
     }
@@ -605,6 +639,11 @@ mod tests {
     #[test]
     fn each_state_has_its_own_mark_and_only_what_needs_the_user_is_toned_as_such() {
         let expected = [
+            (
+                State::Background,
+                Mark::Glyph(Icon::AgentBackground),
+                Tone::Activity,
+            ),
             (State::Unread, Mark::Dot, Tone::News),
             (State::Working, Mark::Spinner, Tone::Activity),
             (
@@ -788,6 +827,46 @@ mod tests {
                 ..Summary::default()
             },
             State::Working,
+        );
+        one(
+            Summary {
+                background: 1,
+                ..Summary::default()
+            },
+            State::Background,
+        );
+    }
+
+    /// An agent that left something running is not one the user has to look
+    /// at, so news, work and every mark of a problem stand before it; and
+    /// its mark says what the state's own words say everywhere else.
+    #[test]
+    fn background_work_is_shown_last_and_asks_for_nothing() {
+        let background = Summary::card(Some(ActivityState::Background), false, None);
+        assert_eq!(background.state(), Some(State::Background));
+        assert_eq!(background.activity(), Some(ActivityState::Background));
+        assert!(!background.needs_attention() && background.only_in_progress());
+        assert_eq!(background.without_work(), Summary::default());
+        assert_eq!(
+            Summary::card(Some(ActivityState::LeftRunning), false, None),
+            background
+        );
+        let unread = Summary::card(Some(ActivityState::Background), true, None);
+        assert_eq!(unread.state(), Some(State::Unread));
+        let mut channel = background;
+        channel.add(Summary::card(Some(ActivityState::Working), false, None));
+        assert_eq!(channel.state(), Some(State::Working));
+        assert_eq!(
+            channel.description(),
+            "1 agent working, 1 agent running something in the background"
+        );
+        assert_eq!(
+            Some(State::Background.look().label),
+            ActivityState::Background.words()
+        );
+        assert_eq!(
+            Summary::card(Some(ActivityState::Scheduled), false, None).state(),
+            None
         );
     }
 }

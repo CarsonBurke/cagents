@@ -264,6 +264,7 @@ pub(super) fn view_inner<'a>(
         .push(
             widget::container(utilities(
                 compact,
+                width,
                 modal_open,
                 state.automation_attention,
                 shortcuts,
@@ -346,14 +347,12 @@ pub(super) fn view_inner<'a>(
                 .height(Length::Fill)
                 .into(),
             // The pane's fill sets it apart from the content, as the
-            // inspector's does, so its edge draws no rule at rest. The compact
-            // rail has one width, so its edge has no handle either: a drag
-            // there would silently retune a width the rail does not render.
-            widget::container(if compact {
-                Element::from(cosmic::iced::widget::Space::new())
-            } else {
-                resize_handle(width, modal_open).into()
-            })
+            // inspector's does, so its edge draws no rule at rest.
+            widget::container(resize_handle(
+                clamp_expanded_width(persisted_width),
+                compact,
+                modal_open,
+            ))
             .align_x(Alignment::End)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -594,9 +593,10 @@ pub(super) fn header<'a>(
     }
 
     let mut children: Vec<Element<'a, SidebarAction>> = Vec::with_capacity(7);
-    children.push(design::heading("Projects").into());
+    // The controls keep their places in a narrow pane, and the title, whose
+    // rows say as much, gives way to them.
     children.push(
-        cosmic::iced::widget::Space::new()
+        widget::container(crate::ui_controls::FadeText::heading("Projects").least(44.0))
             .width(Length::Fill)
             .into(),
     );
@@ -801,9 +801,11 @@ pub fn publish_branch_focus_id_for(scope: PanelScope, key: &ActiveWorktreeKey) -
 
 /// The pane's first row, which on macOS shares the window's top-left corner
 /// with the traffic lights: the expanded row starts after them, and the
-/// rail, too narrow for them, starts below them.
+/// rail, too narrow for them, starts below them. A pane `width` wide with no
+/// room for the row beside them keeps only the pane's toggle there.
 pub(super) fn utilities<'a>(
     compact: bool,
+    width: f32,
     modal_open: bool,
     automation_attention: usize,
     shortcuts: &crate::settings::KeyboardShortcuts,
@@ -843,33 +845,42 @@ pub(super) fn utilities<'a>(
             None => rail.into(),
         };
     }
+    let row = |children: Vec<Element<'a, SidebarAction>>| {
+        widget::row::with_children(children)
+            .align_y(Alignment::Center)
+            .spacing(space::XXS)
+            .padding([0.0, space::XS])
+            .height(Length::Fixed(HEADER_HEIGHT))
+            .width(Length::Fill)
+    };
+    let fill = || -> Element<'a, SidebarAction> {
+        cosmic::iced::widget::Space::new()
+            .width(Length::Fill)
+            .into()
+    };
+    // Four controls and the gaps about them, past the window's own.
+    let beside = 4.0 * design::PRIMARY_CONTROL_SIZE + 5.0 * space::XXS + 2.0 * space::XS;
+    if let Some(controls) = controls
+        && width < controls.width + beside
+    {
+        return window_gestures(
+            widget::column::with_children(vec![
+                row(vec![fill(), toggle]).into(),
+                row(vec![settings, automations, work]).into(),
+            ])
+            .width(Length::Fill),
+        );
+    }
     // The row's spacing also follows the space kept for the controls.
     let leading = controls.map(|controls| {
         cosmic::iced::widget::Space::new()
             .width(inset(controls.width, 2.0 * space::XS + space::XXS))
             .into()
     });
-    window_gestures(
-        widget::row::with_children(
-            leading
-                .into_iter()
-                .chain([
-                    settings,
-                    automations,
-                    work,
-                    cosmic::iced::widget::Space::new()
-                        .width(Length::Fill)
-                        .into(),
-                    toggle,
-                ])
-                .collect::<Vec<_>>(),
-        )
-        .align_y(Alignment::Center)
-        .spacing(space::XXS)
-        .padding([0.0, space::XS])
-        .height(Length::Fixed(HEADER_HEIGHT))
-        .width(Length::Fill),
-    )
+    window_gestures(row(leading
+        .into_iter()
+        .chain([settings, automations, work, fill(), toggle])
+        .collect()))
 }
 
 fn utility_controls<'a>(
@@ -1573,6 +1584,8 @@ pub(super) struct ProjectIdentityDetails<'a> {
     /// name says its own.
     attention: AttentionSummary,
     unfinished: Option<&'a Unfinished>,
+    /// What the chats it speaks for left running.
+    background: Option<&'a str>,
 }
 
 /// A project header's identity row: its icon and its name, across the whole
@@ -1616,6 +1629,10 @@ pub(super) fn project_identity_row(
         name.push_str(", ");
         name.push_str(&left.described);
     }
+    if let Some(background) = details.background {
+        name.push_str(", ");
+        name.push_str(background);
+    }
     if let Some(scheduled) = details.scheduled {
         name.push_str(", ");
         name.push_str(&scheduled_line(scheduled));
@@ -1635,9 +1652,14 @@ pub(super) fn project_identity_row(
     } else {
         project.folder().display().to_string()
     };
-    if let Some(left) = details.unfinished {
+    for line in details
+        .unfinished
+        .map(|left| &*left.described)
+        .into_iter()
+        .chain(details.background)
+    {
         tip.push('\n');
-        tip.push_str(&left.described);
+        tip.push_str(line);
     }
     grid.mount(crate::interaction::tooltip(control, tip))
 }
@@ -2150,6 +2172,7 @@ pub(super) fn worktree_group_row(
     // Folded, the row speaks for the linked worktrees' rows, loop marks too.
     let folded = (!expanded).then_some(ChatRow::Worktrees(project.id));
     let unfinished = folded.and_then(|row| nav.row_unfinished(row));
+    let background = folded.and_then(|row| nav.row_background(row));
     let scheduled = folded.and_then(|row| nav.row_schedule(row));
     let mut name = format!(
         "{} Worktrees ({count}){}",
@@ -2163,6 +2186,10 @@ pub(super) fn worktree_group_row(
     if let Some(left) = unfinished {
         name.push_str(", ");
         name.push_str(&left.described);
+    }
+    if let Some(background) = background {
+        name.push_str(", ");
+        name.push_str(background);
     }
     if let Some(scheduled) = scheduled {
         name.push_str(", ");
@@ -2412,6 +2439,7 @@ pub(super) fn project_view<'a>(
         None
     };
     let unfinished = speaks_for.and_then(|row| nav.row_unfinished(row));
+    let background = speaks_for.and_then(|row| nav.row_background(row));
     let scheduled = speaks_for
         .and_then(|row| nav.row_schedule(row))
         .filter(|_| header_attention.state().is_none());
@@ -2438,6 +2466,7 @@ pub(super) fn project_view<'a>(
             scheduled,
             attention: header_attention,
             unfinished,
+            background,
         },
     );
 
@@ -2679,9 +2708,11 @@ pub(super) fn compact_project_identity(
     modal_open: bool,
     nav: &NavigationListState,
     badge: Option<AttentionSummary>,
-    unfinished: Option<&Unfinished>,
-    scheduled: Option<&str>,
+    speaks_for: Option<ChatRow>,
 ) -> Element<'static, SidebarAction> {
+    let unfinished = speaks_for.and_then(|row| nav.row_unfinished(row));
+    let background = speaks_for.and_then(|row| nav.row_background(row));
+    let scheduled = speaks_for.and_then(|row| nav.row_schedule(row));
     let (initials, color) = project_identity(&project.name);
     let chip = rail::project_chip(project.avatar.as_ref(), initials, color, false);
     let news = nav.project_attention(project.id).description();
@@ -2730,6 +2761,7 @@ pub(super) fn compact_project_identity(
     for line in unfinished
         .map(|left| left.described.to_string())
         .into_iter()
+        .chain(background.map(str::to_owned))
         .chain(scheduled.map(scheduled_line))
     {
         description.push('\n');
@@ -2888,15 +2920,7 @@ fn compact_project<'a>(
         None
     };
     let header = context_controls_with_display(
-        compact_project_identity(
-            entity,
-            selected,
-            modal_open,
-            nav,
-            badge,
-            speaks_for.and_then(|row| nav.row_unfinished(row)),
-            speaks_for.and_then(|row| nav.row_schedule(row)),
-        ),
+        compact_project_identity(entity, selected, modal_open, nav, badge, speaks_for),
         entity.id,
         None,
         modal_open,
@@ -3017,7 +3041,8 @@ impl Listing {
 }
 
 /// A row outside the channels that speaks for chats: that its idle ones will
-/// run again by themselves, and what its stopped ones left unfinished. See
+/// run again by themselves, what its resting ones left running, and what its
+/// stopped ones left unfinished. See
 /// [`SidebarState::chat_rows`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ChatRow {
@@ -3042,6 +3067,8 @@ pub(super) struct WorktreeRowState {
     pub(super) scheduled: Option<Arc<str>>,
     /// What its stopped chats left unfinished.
     pub(super) unfinished: Option<Unfinished>,
+    /// What its chats left running while they do nothing themselves.
+    pub(super) background: Option<Arc<str>>,
 }
 
 impl WorktreeRowState {
@@ -3783,11 +3810,13 @@ fn with_unfinished(
 }
 
 /// The news a row draws beside `words`, which say how the run ended where
-/// its news only says that is unknown.
+/// its news only says that is unknown, and which matter more than what
+/// another agent left running.
 fn beside_unfinished(attention: AttentionSummary, words: Option<&str>) -> AttentionSummary {
     match words {
         Some(_) => AttentionSummary {
             unconfirmed: 0,
+            background: 0,
             ..attention
         },
         None => attention,
@@ -3813,6 +3842,7 @@ pub(super) fn card_view(
     let shown = nav.shown_attention(card.attention);
     let scheduled = nav.row_schedule(ChatRow::Card(card.id));
     let unfinished = nav.row_unfinished(ChatRow::Card(card.id));
+    let background = nav.row_background(ChatRow::Card(card.id));
     let content = if compact {
         grid.rail(
             glyph,
@@ -3842,8 +3872,9 @@ pub(super) fn card_view(
         format!(", {}", scheduled_line(scheduled))
     });
     let left = unfinished.map_or_else(String::new, |left| format!(", {}", left.described));
+    let running = background.map_or_else(String::new, |background| format!(", {background}"));
     let name = format!(
-        "Open pane {}{place}{news}{left}{schedule}{}",
+        "Open pane {}{place}{news}{left}{running}{schedule}{}",
         card.title,
         listing.accessible_suffix()
     );
@@ -3859,6 +3890,10 @@ pub(super) fn card_view(
     if let Some(left) = unfinished {
         tip.push('\n');
         tip.push_str(&left.described);
+    }
+    if let Some(background) = background {
+        tip.push('\n');
+        tip.push_str(background);
     }
     if let Some(scheduled) = scheduled {
         tip.push('\n');
@@ -4431,6 +4466,7 @@ pub(super) fn worktree_accessible_name(
         has_panes,
         scheduled,
         unfinished,
+        background,
         ..
     }: &WorktreeRowState,
 ) -> Cow<'static, str> {
@@ -4450,6 +4486,10 @@ pub(super) fn worktree_accessible_name(
     if let Some(left) = unfinished {
         name.push_str(", ");
         name.push_str(&left.described);
+    }
+    if let Some(background) = background {
+        name.push_str(", ");
+        name.push_str(background);
     }
     if let Some(scheduled) = scheduled {
         name.push_str(", ");
@@ -4669,6 +4709,7 @@ pub(super) fn worktree_view(
             .as_ref()
             .map(|left| left.described.to_string())
             .into_iter()
+            .chain(row_state.background.as_deref().map(str::to_owned))
             .chain(scheduled.map(scheduled_line))
         {
             let tooltip = tooltip.to_mut();

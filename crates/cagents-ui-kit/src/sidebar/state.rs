@@ -527,8 +527,9 @@ impl SidebarState {
                 state.agent_activity.remove(&card);
             });
         }
+        self.card_backgrounds.remove(&card);
         if self.card_schedules.remove(&card).is_some() {
-            self.schedules_revision += 1;
+            self.resting_revision += 1;
         }
     }
 
@@ -768,22 +769,80 @@ impl SidebarState {
             self.card_schedules.insert(card, schedule);
             true
         };
-        self.schedules_revision += u64::from(changed);
+        self.resting_revision += u64::from(changed);
         changed
     }
 
-    /// Changes each time any pane's schedule does.
-    pub fn schedules_revision(&self) -> u64 {
-        self.schedules_revision
+    /// Replaces what `card`'s agent left going while it does nothing itself.
+    /// It comes with the pane's activity and is set just before it, so a row
+    /// that reads [`Self::card_background`] sees both or neither.
+    pub fn set_card_background(
+        &mut self,
+        card: CardId,
+        background: Option<crate::agent::background::Background>,
+    ) {
+        if self.card_backgrounds.get(&card) == background.as_ref() {
+            return;
+        }
+        match background {
+            Some(background) => self.card_backgrounds.insert(card, background),
+            None => self.card_backgrounds.remove(&card),
+        };
+        self.resting_revision += 1;
     }
 
-    /// What `card`'s idle agent will run by itself, if anything: an agent at
+    /// What `card`'s agent left running, and its state, if that is all that
+    /// goes on: an agent at work or waiting on the user shows that instead.
+    pub fn card_background(
+        &self,
+        card: CardId,
+    ) -> Option<(
+        crate::agent::ActivityState,
+        &crate::agent::background::Background,
+    )> {
+        let state = self.agent_activity.get(&card)?.activity.state;
+        state
+            .runs_in_background()
+            .then(|| self.card_backgrounds.get(&card))
+            .flatten()
+            .map(|background| (state, background))
+    }
+
+    /// What the resting chats each row outside the channels speaks for left
+    /// running; see [`Self::chat_rows`].
+    pub fn background_rows(
+        &self,
+        durable: &crate::model::WorkspaceState,
+        projects: &[SidebarProject],
+    ) -> BTreeMap<
+        ChatRow,
+        Vec<(
+            crate::agent::ActivityState,
+            &crate::agent::background::Background,
+        )>,
+    > {
+        self.chat_rows(
+            durable,
+            projects,
+            self.card_backgrounds
+                .keys()
+                .filter_map(|&card| Some((card, self.card_background(card)?))),
+        )
+    }
+
+    /// Changes each time any pane's schedule, or what its agent left
+    /// running, does.
+    pub fn resting_revision(&self) -> u64 {
+        self.resting_revision
+    }
+
+    /// What `card`'s resting agent will run by itself, if anything: an agent at
     /// work or waiting on the user shows that instead, and one whose
     /// provider has gone runs nothing.
     pub fn card_schedule(&self, card: CardId) -> Option<&crate::chat::Schedule> {
         self.agent_activity
             .get(&card)
-            .is_some_and(|entry| entry.activity.state == crate::agent::ActivityState::Idle)
+            .is_some_and(|entry| entry.activity.state.at_rest())
             .then(|| self.card_schedules.get(&card))
             .flatten()
     }
@@ -934,6 +993,20 @@ impl SidebarState {
         if self.nav.row_unfinished != unfinished {
             self.nav.row_unfinished = unfinished;
         }
+    }
+
+    /// Replaces what each row outside the channels says its resting chats
+    /// left running, worded from [`Self::background_rows`].
+    pub fn set_row_backgrounds(&mut self, backgrounds: BTreeMap<ChatRow, Arc<str>>) {
+        if self.nav.row_backgrounds != backgrounds {
+            self.nav.row_backgrounds = backgrounds;
+        }
+    }
+
+    /// What `row`'s resting chats left running, if anything, as its tooltip
+    /// says it.
+    pub fn row_background(&self, row: ChatRow) -> Option<&str> {
+        self.nav.row_background(row)
     }
 
     /// What `row`'s stopped chats left unfinished, if anything.
@@ -2477,6 +2550,7 @@ impl SidebarState {
             | SidebarAction::FocusFirstSearchResult
             | SidebarAction::ScrollProjects(_)
             | SidebarAction::ToggleProjects
+            | SidebarAction::SetProjectsCollapsed(_)
             | SidebarAction::RenameChannel(_)
             | SidebarAction::MarkChannelRead(_)
             | SidebarAction::MarkDone(_)

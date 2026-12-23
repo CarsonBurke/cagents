@@ -321,6 +321,8 @@ class Running(unittest.TestCase):
                 return 0
 
             with mock.patch.dict(os.environ, {"RUST_CI_OUT": str(out)}), mock.patch.object(ci, "run", run), \
+                    mock.patch.object(ci, "run_in_two", lambda command, out, environment, longest: run(
+                        command, out / "test.log", environment)), \
                     mock.patch.object(ci, "lane_environment", lambda lane: {}), \
                     contextlib.redirect_stderr(io.StringIO()) as error:
                 self.assertEqual([ci.main([step, "host"]) for step in ("build", "test")], [0, 0])
@@ -332,6 +334,57 @@ class Running(unittest.TestCase):
                 (out / "host-helper").write_text("")
                 self.assertEqual((ci.main(["test", "host"]), len(runs)), (2, 3))
                 self.assertIn("no daemon for the tests to start", error.getvalue())
+
+    def test_the_longest_program_runs_beside_the_others_and_each_runs_once(self):
+        # A Cargo that starts three programs through its runner, one after another, and ends as the last failure.
+        cargo = f"""#!{sys.executable}
+import os, shlex, subprocess, sys
+ended = 0
+for name in ("first-0a1b", "long_one-0a1b", "long_one_more-0a1b"):
+    print("Running", name, flush=True)
+    here = os.path.dirname(os.path.abspath(__file__))
+    ended = subprocess.run([*shlex.split(os.environ[{ci.RUNNER!r}]), here + "/" + name, "--show-output"],
+                           cwd=here + "/in", env={{**os.environ, "CARGO_BIN_EXE_my-tool": "x"}}).returncode or ended
+sys.exit(ended)
+"""
+        # Not a shell script: dash, which is `sh` on Ubuntu, drops a variable with a hyphen in its name.
+        tells = f"""#!{sys.executable}
+import os, sys
+for name in ("CARGO_BIN_EXE_my-tool", {ci.RUNNER!r}):
+    if name in os.environ:
+        print(name + "=" + os.environ[name])
+open(sys.argv[0] + ".ran", "a").write(sys.argv[1] + " ran\\n")
+print("said by", os.path.basename(sys.argv[0]))
+"""
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as home, \
+                mock.patch.object(sys, "stdout", mock.Mock(buffer=io.BytesIO())) as shown:
+            home = Path(home)
+            (home / "in").mkdir()
+            waits = "for _ in $(seq 100); do [ -e ../%s ] && break; sleep 0.1; done; [ -e ../%s ] || exit 9; "
+            # The longest and the first each end only once the other has started.
+            for name, does in (("cargo", cargo), ("long_one_more-0a1b", tells), ("first-0a1b", ": > ../first; " + waits % (("long",) * 2)),
+                               ("long_one-0a1b", ": > ../long; " + waits % (("first",) * 2))):
+                (home / name).write_text(does if does.startswith("#!") else f'#!/bin/sh\n{does}echo "$1 ran" >> "$0.ran"; echo "said by ${{0##*/}}"\n')
+                (home / name).chmod(0o755)
+            self.assertEqual(ci.run_in_two([str(home / "cargo")], home, dict(os.environ), "long_one"), 0)
+            for name in ("first", "long_one", "long_one_more"):
+                self.assertEqual((home / f"{name}-0a1b.ran").read_text(), "--show-output ran\n")
+            elsewhere = "rust-ci: runs in the other part of this lane\n"
+            longest = f"Running first-0a1b\n{elsewhere}Running long_one-0a1b\nsaid by long_one-0a1b\nRunning long_one_more-0a1b\n{elsewhere}"
+            others = (f"Running first-0a1b\nsaid by first-0a1b\nRunning long_one-0a1b\n{elsewhere}Running long_one_more-0a1b\n"
+                      "CARGO_BIN_EXE_my-tool=x\nsaid by long_one_more-0a1b\n")
+            self.assertEqual([(home / f"{part}.log").read_text() for part in ("test", "test-others")], [longest, others])
+            self.assertEqual(shown.buffer.getvalue().decode(), longest + others)
+            # A failure in either part is the step's.
+            for name in ("first", "long_one"):
+                was = (home / f"{name}-0a1b").read_text()
+                (home / f"{name}-0a1b").write_text(was + "exit 101\n")
+                self.assertEqual(ci.run_in_two([str(home / "cargo")], home, dict(os.environ), "long_one"), 101)
+                (home / f"{name}-0a1b").write_text(was)
+
+    def test_the_longest_program_is_one_the_lane_has(self):
+        for lane, longest in ci.LONGEST.items():
+            self.assertIn(longest.replace("_", "-"), ci.lane_command(ROOT, lane))
 
     def test_a_command_that_answers_adds_the_rest_to_the_log(self):
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, mock.patch.object(sys, "stdout", mock.Mock()):
@@ -479,6 +532,29 @@ class Verdicts(unittest.TestCase):
                          [("-p cagents --lib", "a::one"), ("-p cagents-cli --test cli_contracts", "contract"),
                           ("-p cagents-cli --test cli_contracts", "other::contract - should panic")])
 
+    def test_a_lane_tested_in_two_parts_is_judged_by_both(self):
+        def judged(longest, others, *logs):
+            self.verdict(0, longest)
+            for part, log in zip(("test", "test-others"), logs):
+                (self.out / f"{part}.log").write_text(log)
+            (self.out / "test-others.exit").unlink(missing_ok=True)
+            if others is not None:
+                (self.out / "test-others.exit").write_text(f"{others}\n")
+            return ci.verdict(SHA, "host", self.out)
+
+        for longest, others, result in ((0, 0, "passed"), (101, 0, "failed"), (0, 101, "failed"), (0, None, "none"),
+                                        (None, 101, "none"), (0, 137, "none"), (101, 2, "none")):
+            with self.subTest(longest=longest, others=others):
+                self.assertEqual(judged(longest, others)["result"], result)
+        self.assertEqual(judged(1, 1, CLOSING, CLOSING)["step"], "lint")
+        # Each log's results pair with its own closing list, whatever the other holds.
+        own = FAILED.replace("`-p cagents --lib`", "`-p cagents-host --lib`").replace("a::one", "h::one")
+        for logs in ((own, FAILED), (FAILED, own)):
+            found = judged(101, 101, *logs)
+            self.assertIn({"target": "-p cagents-host --lib", "test": "h::one"}, found["failed_tests"])
+            self.assertIn({"target": "-p cagents --lib", "test": "a::one"}, found["failed_tests"])
+            self.assertEqual(len(found["failed_targets"]), 4)
+
     def test_a_crashed_harness_is_named_and_leaves_the_others_unpaired(self):
         for log in (CRASHED, MISLEADING):
             found = self.verdict(0, 101, "", log)
@@ -499,7 +575,17 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(found["skipped_tests"], [
             {"test": "a::skipped", "says": "skipped: keyring is not installed"},
             {"test": "b::scope", "says": "scope isolation unqualified: no user scope"}])
-        self.assertIn("- skipped `a::skipped`, which still needs the build host: skipped: keyring", ci.summary(found))
+        self.assertIn("- skipped `a::skipped`, which nothing else runs, so main's run fails: skipped: keyring", ci.summary(found))
+
+    def test_a_push_fails_on_a_skipped_check_and_a_dispatch_only_says_so(self):
+        skipped = {"result": "passed", "skipped_tests": [{"test": "a::b", "says": "skipped: no keyring"}]}
+        for event, found, status in (("push", skipped, 1), ("workflow_dispatch", skipped, 0),
+                                     ("push", skipped | {"skipped_tests": []}, 0)):
+            with self.subTest(event=event, found=found), mock.patch.object(ci, "verdict", return_value=found), \
+                    mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out), GITHUB_EVENT_NAME=event), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                self.assertEqual(ci.main(["verdict", "cli"]), status)
 
     def test_a_failed_lane_says_which_script_it_lacked(self):
         def missed(tests, line):
@@ -546,6 +632,14 @@ class Workflow(unittest.TestCase):
         for action in re.findall(r"uses: (\S+)", WORKFLOW):
             self.assertRegex(action, r"@[0-9a-f]{40}$")
 
+    def test_a_step_runs_out_of_time_before_its_job_does(self):
+        # GitHub ends a job at its limit as cancelled, which main's issue ignores.
+        [job] = re.findall(r"^    timeout-minutes: (\d+)$", WORKFLOW, re.MULTILINE)
+        limits = {name: int(found[1]) for name, step in steps().items()
+                  if (found := re.search(r"^        timeout-minutes: (\d+)$", step, re.MULTILINE))}
+        self.assertEqual(set(limits), {"Build and lint", "Test"})
+        self.assertLessEqual(sum(limits.values()) + 5, int(job))
+
     def test_every_job_tests_the_events_own_commit(self):
         self.assertIsNone(re.search(r"^\s*ref:", WORKFLOW, re.MULTILINE))
 
@@ -571,6 +665,12 @@ class Workflow(unittest.TestCase):
         self.assertEqual(set(re.findall(r"\d+\.\d+\.\d+", script)), {pinned})
         self.assertRegex(script, r'"[0-9a-f]{64}  \$RUNNER_TEMP/zig\.tar\.xz" \| sha256sum --check --strict\n')
 
+    def test_a_download_the_server_refuses_for_a_moment_is_tried_again(self):
+        downloads = [line for line in WORKFLOW.splitlines() if line.strip().startswith("curl ")]
+        self.assertEqual(len(downloads), 3)
+        for line in downloads:
+            self.assertIn(" --retry 3 ", line)
+
     def test_a_missing_font_fails_the_ui_lane_by_name(self):
         check = "fc-cache -f\n" + step_script("Install the fonts the UI's tests lay text out in").split("fc-cache -f\n")[1]
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
@@ -595,7 +695,8 @@ class Workflow(unittest.TestCase):
 
     def test_a_failed_step_fails_its_lane(self):
         for step, command in (("Build and lint", "build"), ("Test", "test")):
-            self.assertEqual(steps()[step], "        if: steps.plan.outputs.needed == 'true'\n"
+            text = re.sub(r"^        timeout-minutes: \d+\n", "", steps()[step], flags=re.MULTILINE)
+            self.assertEqual(text, "        if: steps.plan.outputs.needed == 'true'\n"
                              f"        run: python3 -I -B scripts/rust-ci {command} ${{{{ matrix.lane }}}}\n\n")
         # Only the upload of the logs may fail without failing the lane.
         self.assertEqual(WORKFLOW.count("continue-on-error"), 1)
