@@ -109,12 +109,14 @@ fn a_signed_in_antigravity_login_shows_its_model_pools_or_why_it_cannot() {
         ],
     );
     let quota = shown(&app);
+    assert_eq!(quota.text, "Claude and GPT models · 5-hour: 14% left");
     assert!(
         quota
-            .text
-            .starts_with("Claude and GPT models · 5-hour: 14% left · "),
-        "{}",
-        quota.text
+            .when
+            .as_deref()
+            .is_some_and(|when| when.starts_with("resets in ")),
+        "{:?}",
+        quota.when
     );
     assert_eq!(quota.tone, ChipTone::Low);
     // Every pool's windows are behind it, with what is left of each.

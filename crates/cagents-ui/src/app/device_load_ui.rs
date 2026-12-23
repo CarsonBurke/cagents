@@ -1372,7 +1372,7 @@ mod tests {
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
         assert!(high_node.size().width > initial_node.size().width);
-        shared.set(reading(12, 91, 25));
+        shared.set(reading(97, 91, 25));
         assert!(!relayout(&mut element, &mut tree));
 
         // Back in quiet figures, and with none at all, the widget is as wide

@@ -228,6 +228,8 @@ fn with_no_agent_in_front_the_bar_says_only_whether_an_account_is_low() {
     app.account_ui.set_session_usage_fixture(&id, None);
     assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"),);
     // New chats start on it, so it matters though none is open.
+    let default = app.account_ui.account(&id).unwrap().account.clone();
+    app.choose_accounts_for_test(|registry| registry.set_default(&default));
     app.account_ui.set_session_usage_fixture(&id, Some(0.9));
     assert_eq!(named(&app), (None, vec![id]));
 }
