@@ -110,7 +110,7 @@ CARGO_GATE = ("scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/ca
 SENTINEL = ("mise.toml", "scripts/main-build-sentinel", "scripts/cargo_warnings.py", "scripts/lane_manifest.py",
             "scripts/script_loader.py")
 LANDING = ("scripts/land-pr", "scripts/landing_checks.py", "scripts/script_reads.py", "scripts/check-older-clients",
-           "scripts/gh-pr-status", "scripts/cargo_artifacts.py", *SENTINEL)
+           "scripts/check-protocol-contract", "scripts/gh-pr-status", "scripts/cargo_artifacts.py", *SENTINEL)
 # The tool rows' Codex peer, which other fixtures build on:
 CODEX_PEER = ("tests/fixtures/codex-tool-rows.py", "tests/fixtures/terminal-escape-codex.py", "scripts/fixture_home.py")
 # Every Cargo manifest, which `cargo metadata` and the lane manifest read:
@@ -397,8 +397,10 @@ JOBS = (
         Suite("GitHub request coordination", "tests/gh-coordinate.py", sources=("scripts/gh-coordinate.py",)),
         Suite("pull request landing", "tests/land_pr.py",
               sources=(*LANDING, "scripts/rust-ci", ".github/workflows/rust.yml", "scripts/script-contracts",
-                       "scripts/script-contracts-durations.json"),
-              reads=(".github/workflows/*.yml",)),
+                       "scripts/script-contracts-durations.json", "scripts/protocol_contract_source.py"),
+              reads=(".github/workflows/*.yml", "src/agent.rs", "src/agent_execution.rs", "src/terminal/ipc.rs",
+                     "src/terminal/ipc/named.rs", "crates/cagents-host/src/host/client/older_clients.rs",
+                     "tests/fixtures/protocol-contract/*", "tests/fixtures/wire-formats/**")),
         Suite("Rust lanes in CI", "tests/rust_ci.py",
               sources=(*LANDING, "scripts/rust-ci", ".github/workflows/rust.yml", "scripts/cargo-lane")),
         Suite("merge train", "tests/merge_train.py",
