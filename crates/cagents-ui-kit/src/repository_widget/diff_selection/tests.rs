@@ -390,5 +390,8 @@ fn a_key_opens_the_menu_for_the_selection() {
         keyboard::Modifiers::empty(),
     );
     // The open menu has the keyboard now, so this asks the pane itself.
-    assert_eq!(pane.runtime.selected_text().as_deref(), Some("fn main() {"));
+    assert_eq!(
+        Document::selected_text(&pane.runtime).as_deref(),
+        Some("fn main() {")
+    );
 }
