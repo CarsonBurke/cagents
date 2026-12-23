@@ -11,7 +11,6 @@ import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.SshBridgeTransport
 import dev.cagents.mobile.client.ControllerConfig
 import dev.cagents.mobile.client.RemoteController
-import dev.cagents.mobile.client.computerName
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -34,6 +34,8 @@ class ComputerLink(
     hostKeys: HostKeyStore,
     val pushStore: PushStore,
     private val notifications: AgentNotifications,
+    /** Calls it by a name it gave itself. */
+    private val onNamed: (String) -> Unit,
 ) : Followed {
     private val scope = CoroutineScope(SupervisorJob(appScope.coroutineContext.job) + Dispatchers.Default)
     private val _settings = MutableStateFlow(first)
@@ -56,7 +58,7 @@ class ComputerLink(
     val push = PushRegistrar(app, scope, pushStore, notifications, settings, controller)
 
     /** What to call it. */
-    val name: String get() = settings.value.let { computerName(it.name, controller.state.value.welcome?.host, it.host) }
+    val name: String get() = settings.value.label
 
     override fun changed(now: ConnectionSettings) {
         val before = _settings.value
@@ -68,6 +70,12 @@ class ComputerLink(
 
     fun start() {
         push.start()
+        // One set up by hand goes by what it calls itself, from its first answer on.
+        scope.launch {
+            controller.state.mapNotNull { it.welcome?.host?.ifBlank { null } }.distinctUntilChanged().collect {
+                if (settings.value.name.isBlank()) onNamed(it)
+            }
+        }
         // While the app shows the computer live, what no longer needs the person comes down.
         scope.launch {
             controller.state

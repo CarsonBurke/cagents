@@ -40,13 +40,34 @@ fun destinationIcon(destination: Destination, selected: Boolean): ImageVector = 
 @Serializable
 data object ProjectsRoute : NavKey
 
+/**
+ * A screen of one [computer], by its ID: a session, project or branch of the
+ * same ID on another computer is another one. Empty in a route saved before
+ * routes said so, which is let go.
+ */
+sealed interface ComputerKey : NavKey {
+    val computer: String
+}
+
 /** The conversations the computer's providers keep, opened from Projects. */
 @Serializable
-data object HistoryRoute : NavKey
+data class HistoryRoute(override val computer: String = "") : ComputerKey
 
 /** What the computer's accounts have left, over whichever screen asked. */
 @Serializable
-data object UsageRoute : NavKey
+data class UsageRoute(override val computer: String = "") : ComputerKey
+
+/** What this phone keeps of one computer, opened from Settings. */
+@Serializable
+data class ComputerRoute(override val computer: String) : ComputerKey
+
+/** How the phone reaches one computer. */
+@Serializable
+data class ConnectionRoute(override val computer: String) : ComputerKey
+
+/** Setting a computer up by hand, rather than by its pairing code. */
+@Serializable
+data object HandSetupRoute : NavKey
 
 @Serializable
 data object AttentionRoute : NavKey
@@ -63,7 +84,11 @@ data object SettingsRoute : NavKey
  * open from two places.
  */
 @Serializable
-data class ConversationRoute(val session: String, val from: Destination = Destination.Projects) : NavKey
+data class ConversationRoute(
+    override val computer: String = "",
+    val session: String,
+    val from: Destination = Destination.Projects,
+) : ComputerKey
 
 /**
  * A channel, or a session outside every channel, with its sessions as tabs,
@@ -78,12 +103,13 @@ data class ConversationRoute(val session: String, val from: Destination = Destin
  */
 @Serializable
 data class ChannelRoute(
+    override val computer: String = "",
     val place: String,
     val tab: String? = null,
     val from: Destination = Destination.Projects,
     val ask: Int = 0,
     val shown: String? = null,
-) : NavKey {
+) : ComputerKey {
     /** The session whose row the list beside it marks. */
     val marked: String? get() = shown ?: tab
 }
@@ -94,11 +120,15 @@ data class ChannelRoute(
  * from a conversation shown beside it.
  */
 @Serializable
-data class WorkItemRoute(val item: String, val from: Destination = Destination.Work) : NavKey
+data class WorkItemRoute(
+    override val computer: String = "",
+    val item: String,
+    val from: Destination = Destination.Work,
+) : ComputerKey
 
 /**
  * Pairing with a computer: scanning its code, or confirming one another app
- * opened, [offer] in [MainViewModel.takePairingLink]. The code itself isn't
+ * opened, [offer] in [AppViewModel.takePairingLink]. The code itself isn't
  * part of the route, which is saved.
  */
 @Serializable
@@ -133,52 +163,63 @@ class Navigator(
         current.value = destination
     }
 
+    /** Shows [destination] as it was left. */
+    fun show(destination: Destination) {
+        current.value = destination
+    }
+
+    /** Opens [place], where an agent was just started on [computer], from Projects, which is about to show that computer. */
+    fun openStarted(computer: String, place: String) {
+        removeAll { it is ComputerKey && it !is ComputerRoute && it.computer != computer && it in stacks.getValue(Destination.Projects) }
+        openChannel(computer, place)
+    }
+
     fun push(key: NavKey) {
         stacks.getValue(destination).add(key)
     }
 
-    /** Opens [session] beside the showing list, in place of a conversation already open there. */
-    fun openConversation(session: String) {
+    /** Opens [session] on [computer] beside the showing list, in place of a conversation already open there. */
+    fun openConversation(computer: String, session: String) {
         val stack = stacks.getValue(destination)
-        val route = ConversationRoute(session, destination)
+        val route = ConversationRoute(computer, session, destination)
         if (stack.last() == route) return
         if (stack.last() is ConversationRoute) stack.removeAt(stack.lastIndex)
         stack.add(route)
     }
 
     /**
-     * Opens [place] beside the showing list, on [tab] if given, in place of
+     * Opens [place] on [computer] beside the showing list, on [tab] if given, in place of
      * whatever is open there. Already open, it moves to [tab], or stays on
      * the tab showing when none is asked for.
      */
-    fun openChannel(place: String, tab: String? = null) {
+    fun openChannel(computer: String, place: String, tab: String? = null) {
         val stack = stacks.getValue(destination)
         val top = stack.last()
         when {
-            top is ChannelRoute && top.place == place && top.from == destination -> {
+            top is ChannelRoute && top.computer == computer && top.place == place && top.from == destination -> {
                 if (tab != null) stack[stack.lastIndex] = top.copy(tab = tab, ask = top.ask + 1, shown = null)
             }
-            top is ChannelRoute || top is ConversationRoute -> stack[stack.lastIndex] = ChannelRoute(place, tab, destination)
+            top is ChannelRoute || top is ConversationRoute -> stack[stack.lastIndex] = ChannelRoute(computer, place, tab, destination)
             else -> {
                 // From a work item's page, the conversation it was opened from is gone back to.
-                val already = stack.indexOfFirst { it is ChannelRoute && it.place == place && it.from == destination }
+                val already = stack.indexOfFirst { it is ChannelRoute && it.computer == computer && it.place == place && it.from == destination }
                 if (already < 0) {
-                    stack.add(ChannelRoute(place, tab, destination))
+                    stack.add(ChannelRoute(computer, place, tab, destination))
                 } else {
                     while (stack.lastIndex > already) stack.removeAt(stack.lastIndex)
-                    openChannel(place, tab)
+                    openChannel(computer, place, tab)
                 }
             }
         }
     }
 
     /**
-     * Opens the work [item]: from the list, in place of another item; from a
+     * Opens the work [item] on [computer]: from the list, in place of another item; from a
      * conversation that made it, over it, so Back returns to the conversation.
      */
-    fun openWork(item: String) {
+    fun openWork(computer: String, item: String) {
         val stack = stacks.getValue(destination)
-        val route = WorkItemRoute(item, destination)
+        val route = WorkItemRoute(computer, item, destination)
         if (stack.last() == route) return
         // Opened again from the conversation it leads to, it is gone back to.
         val already = stack.indexOf(route)
@@ -190,12 +231,12 @@ class Navigator(
     }
 
     /**
-     * Opens [session] on its own tab of [place], the place that shows it;
+     * Opens [session] of [computer] on its own tab of [place], the place that shows it;
      * unlisted there, as before the computer has sent its list, the
      * conversation alone.
      */
-    fun openSession(session: String, place: String?) {
-        if (place != null) openChannel(place, session) else openConversation(session)
+    fun openSession(computer: String, session: String, place: String?) {
+        if (place != null) openChannel(computer, place, session) else openConversation(computer, session)
     }
 
     /**
@@ -203,9 +244,9 @@ class Navigator(
      * tab, so the list beside it selects that row and Back returns to it.
      * Not an ask: the screen is already there.
      */
-    fun showTab(from: Destination, place: String, session: String) {
+    fun showTab(from: Destination, computer: String, place: String, session: String) {
         val stack = stacks.getValue(from)
-        val index = stack.indexOfLast { it is ChannelRoute && it.place == place }
+        val index = stack.indexOfLast { it is ChannelRoute && it.computer == computer && it.place == place }
         val route = stack.getOrNull(index) as? ChannelRoute ?: return
         if (route.shown != session) stack[index] = route.copy(shown = session)
     }
@@ -257,10 +298,11 @@ class Navigator(
         return true
     }
 
-    /** Session [from] goes on as [to]: wherever it is open, [to] is now. */
-    fun follow(from: String, to: String) {
+    /** Session [from] on [computer] goes on as [to]: wherever it is open, [to] is now. */
+    fun follow(computer: String, from: String, to: String) {
         for (stack in stacks.values) {
             stack.forEachIndexed { index, key ->
+                if ((key as? ComputerKey)?.computer != computer) return@forEachIndexed
                 val now = when (key) {
                     is ConversationRoute -> if (key.session == from) key.copy(session = to) else key
                     is ChannelRoute -> {
@@ -275,6 +317,21 @@ class Navigator(
                 }
                 if (now != key) stack[index] = now
             }
+        }
+    }
+
+    /**
+     * Projects and Work show [current] now, of the computers in [all]: what
+     * was open beside them of another goes, but for the list of saved
+     * conversations, which becomes [current]'s. Attention keeps what is open
+     * from any of them, and nothing is left of a computer no longer there.
+     */
+    fun keepTo(current: String?, all: Set<String>) {
+        removeAll { it is ComputerKey && it.computer !in all && it !is HistoryRoute }
+        for (from in listOf(Destination.Projects, Destination.Work)) {
+            val stack = stacks.getValue(from)
+            stack.forEachIndexed { index, key -> if (key is HistoryRoute && current != null) stack[index] = HistoryRoute(current) }
+            stack.removeAll { it is ComputerKey && it.computer != current }
         }
     }
 

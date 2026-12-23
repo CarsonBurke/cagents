@@ -420,7 +420,7 @@ internal class NewWorkRuns(
      */
     fun open(target: NewWorkTarget, computer: String): NewWorkRun {
         val sheet = target.sheet
-        val draft = "$computer ${target.draft}"
+        val draft = StartsUnderWay.draftKey(computer, target.draft)
         // One that went through waits for its own sheet to come back and open it.
         val shown = held.firstOrNull { sheet in it.sheets }
             ?: held.firstOrNull { it.draft == draft && it.run.progress.value.started == null }?.also {

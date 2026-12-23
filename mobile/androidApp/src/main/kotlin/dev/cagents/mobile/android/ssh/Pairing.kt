@@ -80,6 +80,7 @@ class Pairing(
             user = code.user,
             name = code.name,
             hostKeys = mapOf(HostKeyStore.ED25519 to code.hostKey),
+            paired = true,
         )
         // One the phone has is brought up to date; any other is added beside the rest.
         computers.saving(paired, computers.all.firstOrNull(code::names)).also {

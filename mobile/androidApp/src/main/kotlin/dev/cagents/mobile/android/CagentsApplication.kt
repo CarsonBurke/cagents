@@ -18,6 +18,7 @@ import dev.cagents.mobile.android.data.PreferencesSetStore
 import dev.cagents.mobile.android.data.PreferencesStartStore
 import dev.cagents.mobile.android.data.SendsUnderWay
 import dev.cagents.mobile.android.data.SettingsStore
+import dev.cagents.mobile.android.data.StartsUnderWay
 import dev.cagents.mobile.android.lock.AppLock
 import dev.cagents.mobile.android.lock.StoredLockPreferences
 import dev.cagents.mobile.android.lock.hasScreenLock
@@ -83,6 +84,9 @@ class AppGraph(private val app: Application) {
     /** The messages on their way, to any computer. */
     val sends = SendsUnderWay(PreferencesStartStore(app.getSharedPreferences("sends", Context.MODE_PRIVATE)), scope)
 
+    /** What the New chat sheets' starts hold, on any computer. */
+    val starts = StartsUnderWay(PreferencesStartStore(app.getSharedPreferences("starts", Context.MODE_PRIVATE)))
+
     /** Conversations the app's own notifications ask to open. */
     val conversationLinks = ConversationLinks { computers.byId(it) != null }
     val attentionPrefs = PreferencesSetStore(app.getSharedPreferences("attention", Context.MODE_PRIVATE))
@@ -104,13 +108,18 @@ class AppGraph(private val app: Application) {
 
     private fun follow(settings: ConnectionSettings): ComputerLink {
         val store = PushStore(app, settings.pushFile)
-        return ComputerLink(app, scope, settings, hostKeys, store, agentNotifications)
+        return ComputerLink(app, scope, settings, hostKeys, store, agentNotifications) { name ->
+            computers.update { it.naming(settings.key, name) }
+        }
     }
 
     /** Starts what a computer added while the app runs needs. */
     private fun started(link: ComputerLink) {
         link.start()
-        if (inForeground) link.controller.setForeground(true)
+        if (!inForeground) return
+        link.controller.setForeground(true)
+        // Left meanwhile, the app told only the links there were.
+        if (!inForeground) link.controller.setForeground(false)
     }
 
     /** Forgets everything the phone keeps for a computer that is no longer saved. */
@@ -119,7 +128,17 @@ class AppGraph(private val app: Application) {
         drafts.forgetAll(gone.computer)
         sends.forgetAll(gone.computer)
         hostKeys.forget(gone.hostKeyIds)
-        scope.launch { link.end() }
+        scope.launch {
+            link.end()
+            // By now nothing that ran for it can write any of it again.
+            starts.forgetAll(gone.computerId)
+            for (file in listOf("attention", "agents", "settled", "started-in")) {
+                val prefs = app.getSharedPreferences(file, Context.MODE_PRIVATE)
+                val edit = prefs.edit()
+                prefs.all.keys.filter { it.substringAfterLast('/') == gone.computerId }.forEach(edit::remove)
+                edit.apply()
+            }
+        }
     }
 
     /** Whether the phone is set up with any computer. */
@@ -204,9 +223,14 @@ class AppGraph(private val app: Application) {
 
         agentNotifications.createChannels()
         scope.launch {
-            var running = emptySet<ComputerLink>()
+            var running: Set<ComputerLink>? = null
             computers.all.collect { links ->
-                links.filter { it !in running }.forEach(::started)
+                val before = running
+                links.filter { before == null || it !in before }.forEach { link ->
+                    // Another computer notifies as those before it do.
+                    if (before.orEmpty().any { it.pushStore.enabled.value }) link.pushStore.setEnabled(true)
+                    started(link)
+                }
                 running = links.toSet()
             }
         }

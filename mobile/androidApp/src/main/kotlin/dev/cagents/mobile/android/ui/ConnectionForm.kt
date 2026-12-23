@@ -33,8 +33,9 @@ internal data class ConnectionForm(
                 port = port.toIntOrNull() ?: 0,
                 user = user.trim(),
                 command = command,
-                // The paired computer's name goes with its addresses.
-                name = if (hosts == from.hosts) from.name else "",
+                name = from.name,
+                // At other addresses, the person is asked to trust its key again.
+                paired = from.paired && hosts == from.hosts,
             )
         }
 
@@ -53,13 +54,13 @@ internal data class ConnectionForm(
         )
 
         /** [saved] without its host keys, which aren't typed and may be learned while the fields are open. */
-        private fun fieldsOf(saved: ConnectionSettings) = saved.copy(hostKeys = emptyMap(), ownPins = false)
+        private fun fieldsOf(saved: ConnectionSettings) = saved.copy(name = "", hostKeys = emptyMap(), ownPins = false)
 
         val Saver = listSaver<ConnectionForm, Any>(
             save = {
                 listOf(
-                    it.from.hosts.joinToString("\n"), it.from.port, it.from.user, it.from.command, it.from.name, it.from.key,
-                    it.host, it.port, it.user, it.command, it.advanced,
+                    it.from.hosts.joinToString("\n"), it.from.port, it.from.user, it.from.command, it.from.paired,
+                    it.host, it.port, it.user, it.command, it.advanced, it.from.key,
                 )
             },
             restore = {
@@ -69,14 +70,14 @@ internal data class ConnectionForm(
                         port = it[1] as Int,
                         user = it[2] as String,
                         command = it[3] as String,
-                        name = it[4] as String,
-                        key = it[5] as String,
+                        paired = it[4] as Boolean,
+                        key = it.getOrNull(10) as? String ?: "",
                     ),
-                    host = it[6] as String,
-                    port = it[7] as String,
-                    user = it[8] as String,
-                    command = it[9] as String,
-                    advanced = it[10] as Boolean,
+                    host = it[5] as String,
+                    port = it[6] as String,
+                    user = it[7] as String,
+                    command = it[8] as String,
+                    advanced = it[9] as Boolean,
                 )
             },
         )
