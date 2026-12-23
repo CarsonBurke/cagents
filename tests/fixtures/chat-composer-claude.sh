@@ -19,6 +19,13 @@ config=$fixture_home_resolved
 # words: every prompt, usage request and account check says so, until
 # `auth login` signs in again.
 refused_login=$config/fixture-login-refused
+# A terminal's launch carries cagents' message hooks ahead of its own
+# arguments, and Claude Code takes such an option before a subcommand.
+if [ "${2:-}" = auth ]; then
+    case $1 in
+        --plugin-dir=*) shift ;;
+    esac
+fi
 if [ "${1:-}" = auth ] && [ "${2:-}" = login ]; then
     printf '%s\n' 'Opening the browser to sign in…'
     sleep "$(cat "$config/fixture-login-seconds" 2>/dev/null || echo 2)"
