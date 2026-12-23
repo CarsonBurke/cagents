@@ -632,6 +632,14 @@ class Workflow(unittest.TestCase):
         for action in re.findall(r"uses: (\S+)", WORKFLOW):
             self.assertRegex(action, r"@[0-9a-f]{40}$")
 
+    def test_a_step_runs_out_of_time_before_its_job_does(self):
+        # GitHub ends a job at its limit as cancelled, which main's issue ignores.
+        [job] = re.findall(r"^    timeout-minutes: (\d+)$", WORKFLOW, re.MULTILINE)
+        limits = {name: int(found[1]) for name, step in steps().items()
+                  if (found := re.search(r"^        timeout-minutes: (\d+)$", step, re.MULTILINE))}
+        self.assertEqual(set(limits), {"Build and lint", "Test"})
+        self.assertLessEqual(sum(limits.values()) + 5, int(job))
+
     def test_every_job_tests_the_events_own_commit(self):
         self.assertIsNone(re.search(r"^\s*ref:", WORKFLOW, re.MULTILINE))
 
@@ -687,7 +695,8 @@ class Workflow(unittest.TestCase):
 
     def test_a_failed_step_fails_its_lane(self):
         for step, command in (("Build and lint", "build"), ("Test", "test")):
-            self.assertEqual(steps()[step], "        if: steps.plan.outputs.needed == 'true'\n"
+            text = re.sub(r"^        timeout-minutes: \d+\n", "", steps()[step], flags=re.MULTILINE)
+            self.assertEqual(text, "        if: steps.plan.outputs.needed == 'true'\n"
                              f"        run: python3 -I -B scripts/rust-ci {command} ${{{{ matrix.lane }}}}\n\n")
         # Only the upload of the logs may fail without failing the lane.
         self.assertEqual(WORKFLOW.count("continue-on-error"), 1)

@@ -7,7 +7,8 @@ asks for the newest finished runs, at most once an INTERVAL, and keeps in
   number, attempt  the newest run that passed or failed
   passed           the newest commit it is known to have passed at
   opening, detail  what to say of the last failed run; `detail` is null once it passed
-  lanes            the Rust lanes whose code that run found failing
+  lanes            the Rust lanes whose code that run, or one before it, found
+                   failing and that have not passed since
   recovery         what to say of the run that passed
 
 A cancelled run, or one GitHub replaced with a newer one, says nothing. Every
@@ -33,6 +34,8 @@ WORKFLOWS = {
 }
 TITLES = {path: f"Main GitHub sentinel: {name} failed" for path, name in WORKFLOWS.items()}
 RUST = ".github/workflows/rust.yml"
+# The steps of its jobs that fail for the code, when no log says why.
+CODE_STEPS = {"Build and lint", "Test"}
 # How many of its runs are remembered.
 RUST_KEPT = 200
 FAILED = ("failure", "timed_out", "startup_failure")
@@ -172,30 +175,38 @@ def failure_lines(log):
     return [line[:LINE_CHARACTERS] for line in found]
 
 
-def failed_jobs(repository, run):
+def failed_jobs(repository, run, red):
     """What failed in RUN: each job, the step it failed in, and what that said;
-    and the Rust lanes whose code failed, not those stopped by something else."""
-    jobs = [job for job in fetch(f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
-            if job["conclusion"] in FAILED]
+    and the Rust lanes whose code failed, not those stopped by something else.
+    A lane of RED, which failed before, stays among them until it passes."""
+    every = fetch(f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
+    jobs = [job for job in every if job["conclusion"] in FAILED]
+    passed = {job["name"] for job in every if job["conclusion"] == "success"}
+    lanes = [lane for lane in red if f"Rust {lane}" not in passed]
     if not jobs:
-        return ["No job failed: GitHub could not start the run."], []
-    said_of, lanes = [], []
+        return ["No job failed: GitHub could not start the run."], lanes
+    said_of = []
     for job in jobs[:JOBS_SHOWN]:
         steps = [step["name"] for step in job.get("steps") or [] if step["conclusion"] in FAILED]
         said_of.append(f"{job['name']}: {'timed out' if job['conclusion'] == 'timed_out' else 'failed'}"
                        + (f" in {', '.join(steps)}" if steps else ""))
+        lane = None
         try:
             status, _, log = ask(f"repos/{repository}/actions/jobs/{job['id']}/logs")
             lines = failure_lines(log) if status == 200 else [f"its log could not be read: HTTP {status}"]
             verdict = rust_verdict(log) if status == 200 else None
             # Passed, where a test skipped what it is for or changed the source.
-            if verdict and verdict.get("result") in ("failed", "passed") and verdict.get("lane"):
-                lanes.append(verdict["lane"])
+            if verdict and verdict.get("result") in ("failed", "passed"):
+                lane = verdict.get("lane")
+            elif status != 200 and run["path"] == RUST and CODE_STEPS & set(steps):
+                lane = job["name"].removeprefix("Rust ")
         except Refused as error:
             if error.retry_at:
                 raise
             lines = [f"its log could not be read: {error}"]
         said_of += [f"  {line}" for line in lines]
+        if lane and lane not in lanes:
+            lanes.append(lane)
     if len(jobs) > JOBS_SHOWN:
         said_of.append("Also failed: " + ", ".join(job["name"] for job in jobs[JOBS_SHOWN:]))
     return said_of, lanes
@@ -215,9 +226,9 @@ def commits_since(checkout, passed, failed):
             *(f"  {commit[:LINE_CHARACTERS]}" for commit in commits[:COMMITS_SHOWN]), *more]
 
 
-def judge(checkout, repository, name, run, passed):
+def judge(checkout, repository, name, run, passed, red):
     """What to keep of RUN, the newest that passed or failed, where PASSED is
-    the last commit known to have passed."""
+    the last commit known to have passed and RED the lanes failing since."""
     sha, url = run["head_sha"], run["html_url"]
     entry = {"number": run["run_number"], "attempt": run["run_attempt"], "passed": passed}
     link = f"[{name} run {run['run_number']}]({url})"
@@ -225,7 +236,7 @@ def judge(checkout, repository, name, run, passed):
         return entry | {"passed": sha, "detail": None,
                         "recovery": f"GitHub's {link} passed at `{sha}`."}
     compare = f" [Changes since it last passed](https://github.com/{repository}/compare/{passed}...{sha})." if passed else ""
-    failed, lanes = failed_jobs(repository, run)
+    failed, lanes = failed_jobs(repository, run, red)
     detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}", "", *failed, "",
               *commits_since(checkout, passed, sha)]
     return entry | {"opening": f"GitHub's {link} of main failed at `{sha}`.{compare} This closes once a later run passes.",
@@ -276,7 +287,8 @@ def update(checkout, repository, runs, known, keep):
                   and before.get("number", 0) < run["run_number"] < newest["run_number"]]
         passed = max(passes, key=lambda run: run["run_number"])["head_sha"] if passes else before.get("passed")
         # A pass keeps the failure's opening, for a report that has yet to be made.
-        known[path] = {"opening": before.get("opening", "")} | judge(checkout, repository, name, newest, passed)
+        known[path] = {"opening": before.get("opening", "")} | judge(
+            checkout, repository, name, newest, passed, before.get("lanes", []) if before.get("detail") and not passes else [])
         keep()
 
 

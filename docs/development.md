@@ -1206,8 +1206,9 @@ log. When GitHub limits requests, it waits as long as the answer says. What it
 last read is in `github-runs.json` in the state directory. See
 `scripts/github_runs.py`. The Rust workflow's issue lists each lane whose code
 failed, and `scripts/land-pr` [holds landings into those](#landing-a-pull-request).
-A lane stopped by something else, such as a runner that ran out of time or disk,
-is named only in what the run said, and holds none.
+A lane stopped by something else, such as a full disk or a step that ran out of
+time, is named only in what the run said. It holds no landing unless its code had
+failed before: a lane that failed holds them until it passes.
 
 An error that stops the watcher itself opens a separate issue, **Main Rust
 build sentinel: watcher error**. The next completed tick comments and closes it.
@@ -1223,7 +1224,7 @@ pass of another commit is running, it builds at most one tip each half hour.
 It keeps the executables under `builds/` for the six newest built commits,
 about 0.6 GiB each. This build joins the ordinary queue and uses the shared
 jobserver. If the executables don't compile, the commit no longer counts as
-compiled: it is not tested or bundled. The sentinel
+compiled: it is not tested, and no new bundle is started from it. The sentinel
 allows up to three build attempts for the current revision, including
 retries after interruption or publication failure. Native evidence copies a
 cached build when available and builds the requested commit when needed.

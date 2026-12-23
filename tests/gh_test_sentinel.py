@@ -56,9 +56,10 @@ class ParseTests(unittest.TestCase):
                 parse(body)
 
     def test_discovery_takes_the_newest_issue_with_exactly_the_title(self):
-        items = [{"number": 10, "title": sentinel.TEST_TITLE},
-                 {"number": 99, "title": sentinel.TEST_TITLE + " (old)"},
-                 {"number": 3839, "title": sentinel.TEST_TITLE}]
+        items = [{"number": 10, "title": sentinel.TEST_TITLE, "author_association": "OWNER"},
+                 {"number": 4000, "title": sentinel.TEST_TITLE, "author_association": "NONE"},
+                 {"number": 99, "author_association": "OWNER", "title": sentinel.TEST_TITLE + " (old)"},
+                 {"number": 3839, "title": sentinel.TEST_TITLE, "author_association": "OWNER"}]
         self.assertEqual(reader.found()({"items": items}), {"number": 3839})
         self.assertEqual(reader.found()({"items": []}), {"number": None})
 
@@ -103,7 +104,7 @@ class ReadTests(unittest.TestCase):
 
     def test_finds_the_issue_once_and_then_reads_only_it(self):
         self.answers = {
-            "test-sentinel-search-v1": {"body": {"items": [{"number": 3839, "title": sentinel.TEST_TITLE}]}},
+            "test-sentinel-search-v1": {"body": {"items": [{"number": 3839, "title": sentinel.TEST_TITLE, "author_association": "OWNER"}]}},
             "test-sentinel-v1": {"body": {"number": 3839, "title": sentinel.TEST_TITLE, "state": "closed",
                                           "body": ""}}}
         first = reader.read("O", "R", "github.com")
@@ -126,7 +127,7 @@ class ReadTests(unittest.TestCase):
 
     def test_a_missing_issue_is_searched_for_again(self):
         self.answers = {
-            "test-sentinel-search-v1": {"body": {"items": [{"number": 3839, "title": sentinel.TEST_TITLE}]}},
+            "test-sentinel-search-v1": {"body": {"items": [{"number": 3839, "title": sentinel.TEST_TITLE, "author_association": "OWNER"}]}},
             "test-sentinel-v1": {"error": "gh: Not Found (HTTP 404)"}}
         self.assertEqual(reader.read("o", "r", "github.com")["error"], "gh: Not Found (HTTP 404)")
         reader.read("o", "r", "github.com")
@@ -136,7 +137,7 @@ class ReadTests(unittest.TestCase):
     def test_prints_one_json_report(self):
         self.answers = {
             "test-sentinel-search-v1": {"body": {"items": []}},
-            "github-rust-sentinel-search-v1": {"body": {"items": [{"number": 9098, "title": reader.GITHUB_TITLE}]}},
+            "github-rust-sentinel-search-v1": {"body": {"items": [{"number": 9098, "title": reader.GITHUB_TITLE, "author_association": "OWNER"}]}},
             "github-rust-sentinel-v1": {"body": {"number": 9098, "title": reader.GITHUB_TITLE, "state": "open",
                                                  "body": "- host: failed\n"}}}
         with patch("builtins.print") as printed:

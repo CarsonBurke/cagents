@@ -42,13 +42,16 @@ status = module("gh_pr_status", "gh-pr-status")
 sentinel = module("main_build_sentinel", "main-build-sentinel")
 TITLE = sentinel.TEST_TITLE
 GITHUB_TITLE = sentinel.github_runs.TITLES[sentinel.github_runs.RUST]
+MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
 LANE = re.compile(r"^- ([\w-]+): (?:exit (\d+) in |failed$)", re.MULTILINE)
 TESTED_AT = re.compile(r"(?:Main's tests (?:fail|pass)|of main failed) at `([0-9a-f]{7,64})`")
 
 
 def found(title=TITLE):
     def parse(body):
-        numbers = [item["number"] for item in body.get("items", []) if item.get("title") == title]
+        # Anyone can open an issue with the title; only a maintainer's holds landings.
+        numbers = [item["number"] for item in body.get("items", [])
+                   if item.get("title") == title and item.get("author_association") in MAINTAINERS]
         # The sentinel reuses the newest issue with its title.
         return {"number": max(numbers, default=None)}
     return parse

@@ -156,9 +156,29 @@ class Reading(unittest.TestCase):
         self.run_at(1, "failure")
         self.job(1)
         self.assertEqual(self.read()[0][RUST]["lanes"], ["cli"])
-        # One stopped by its runner holds nobody's landing.
+        # One stopped by its runner holds nobody's landing, and clears no other.
+        stopped = stamped(json.dumps({"sha": "abc", "lane": "ui", "result": "none", "step": "setup"}))
         self.run_at(2, "failure")
-        self.job(2, log=stamped(json.dumps({"sha": "abc", "lane": "ui", "result": "none", "step": "setup"})))
+        self.job(2, name="Rust ui", log=stopped)
+        self.assertEqual(self.read()[0][RUST]["lanes"], ["cli"])
+        # A log that is gone leaves the step to say it.
+        self.run_at(3, "failure")
+        self.job(3, name="Rust host", status=410, log="")
+        self.assertEqual(self.read()[0][RUST]["lanes"], ["cli", "host"])
+        # The lane that passes while another fails is green again.
+        self.run_at(4, "failure")
+        self.job(4, name="Rust ui", log=stopped)
+        [jobs] = [answer for answer in self.answers if "runs/104/jobs" in answer[0]]
+        jobs[3] = jobs[3].replace('"name": "Another"', '"name": "Rust host"')
+        self.assertEqual(self.read()[0][RUST]["lanes"], ["cli"])
+
+    def test_a_pass_between_two_failures_clears_the_lanes(self):
+        self.run_at(1, "failure")
+        self.job(1)
+        self.read()
+        self.run_at(2, "success")
+        self.run_at(3, "failure")
+        self.job(3, name="Rust ui", log=stamped(json.dumps({"sha": "abc", "lane": "ui", "result": "none", "step": "setup"})))
         self.assertEqual(self.read()[0][RUST]["lanes"], [])
 
     def test_the_rust_runs_are_kept_by_commit_as_they_go_on(self):
