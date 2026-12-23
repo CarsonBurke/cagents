@@ -319,13 +319,14 @@ impl Limited {
     /// The person sends a message on an account with room, which moves the
     /// conversation there first.
     fn switch(&self) -> Result<TerminalId, ProtocolError> {
-        let source = self.session(self.chat.id);
-        let generation = self.handle(self.chat.id).snapshot(None).unwrap().generation;
+        self.switch_to(self.chat.id, &self.accounts.other)
+    }
+
+    fn switch_to(&self, chat: TerminalId, account: &Account) -> Result<TerminalId, ProtocolError> {
+        let source = self.session(chat);
+        let generation = self.handle(chat).snapshot(None).unwrap().generation;
         let mut replacement = source.account_successor();
-        self.accounts
-            .other
-            .bind_launch(&mut replacement.launch.recipe)
-            .unwrap();
+        account.bind_launch(&mut replacement.launch.recipe).unwrap();
         let request = ClientRequest::ChatRecoverAccount {
             source,
             replacement,
@@ -730,6 +731,31 @@ fn a_close_that_waits_for_no_move_also_finds_where_the_conversation_went() {
     assert_eq!(chat.running(), []);
 }
 
+/// The person can move it on themselves after that. A close that still names
+/// its first process ends the one it has now.
+#[test]
+fn a_close_follows_a_conversation_the_person_moved_on() {
+    if isolated("host::agent_execution::continuation::tests::a_close_follows_a_conversation_the_person_moved_on").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.run_out();
+    let arrived = chat.assert_moved();
+    let handle = chat.handle(arrived);
+    eventually("the conversation resting where it went", || {
+        chat.prompts().len() == 2 && handle.takes_courier()
+    });
+    chat.show(arrived);
+    let moved_on = chat.switch_to(arrived, &chat.accounts.default).unwrap();
+    let running: Vec<_> = chat.running().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(running, [moved_on]);
+    let request = ClientRequest::ChatClose {
+        chat_id: chat.chat.id,
+    };
+    process_request(&chat.host, WINDOW, request).unwrap();
+    assert_eq!(chat.running(), []);
+}
+
 /// Closing a worktree's sessions leaves none of its conversations running
 /// under another account.
 #[test]
@@ -809,14 +835,18 @@ fn a_close_that_does_not_wait_for_the_move_leaves_nothing_running() {
         original.is_completed()
     });
     assert!(chat.continuations().continuations().moving());
-    // Whether it still finds the original is a race it can lose.
-    let _ = process_request(
-        &chat.host,
-        WINDOW,
-        ClientRequest::ChatClose {
-            chat_id: chat.chat.id,
-        },
-    );
+    let close = || {
+        process_request(
+            &chat.host,
+            WINDOW,
+            ClientRequest::ChatClose {
+                chat_id: chat.chat.id,
+            },
+        )
+    };
+    // It isn't closed while a process of it is on its way.
+    let error = close().unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::DaemonBusy, "{error:?}");
     std::fs::write(chat.root.join("initialize-release"), "").unwrap();
     chat.settled();
     eventually("the next process ending", || chat.running().is_empty());

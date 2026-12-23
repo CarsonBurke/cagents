@@ -1780,24 +1780,22 @@ pub(super) fn process_inner(
             // Also where its process has already ended on the way to another
             // account. The move then asks nothing of the next one, and
             // closes it. One that has just arrived is closed there first.
-            let moved =
-                super::super::agent_execution::continuation::closed_wherever(host, chat_id)?;
-            let closed = match close_attached(host, client, chat_id) {
-                Err(_)
-                    if moved
-                        && host
-                            .chat_presentation()
-                            .handle(chat_id)
-                            .is_none_or(|handle| handle.is_completed()) =>
-                {
-                    // It ran nowhere but there.
-                    ServerResponse::ChatClosed {
+            use super::super::agent_execution::continuation::{self, Elsewhere};
+            let elsewhere = continuation::closed_wherever(host, chat_id)?;
+            let closed =
+                close_attached(host, client, chat_id).or_else(|error| match elsewhere {
+                    Elsewhere::No => Err(error),
+                    // It still runs, until the move ends.
+                    Elsewhere::ClosesThere => Err(ProtocolError::new(
+                        ProtocolErrorCode::DaemonBusy,
+                        "This conversation is changing accounts, and closes once it has.",
+                        true,
+                    )),
+                    Elsewhere::Closed => Ok(ServerResponse::ChatClosed {
                         chat_id,
                         snapshot: Default::default(),
-                    }
-                }
-                closed => closed?,
-            };
+                    }),
+                })?;
             // What the reader closes for good takes its schedule with it.
             super::super::schedules::closed(host, chat_id);
             Ok(closed)

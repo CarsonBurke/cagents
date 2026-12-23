@@ -399,6 +399,7 @@ pub(in crate::host) fn recover_account(
     let Some(mut switch) = automatic else {
         require_recoverable(host, &source, &replacement, false)?;
         check_launch_account(&replacement.launch)?;
+        let successor = replacement.id;
         let response = start_successor(
             host,
             client,
@@ -407,6 +408,7 @@ pub(in crate::host) fn recover_account(
             &mut None,
             execution_environment,
         )?;
+        super::super::agent_execution::continuation::switched(host, source.id, successor);
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state
             .direct_chat_resumes
@@ -432,14 +434,17 @@ pub(in crate::host) fn recover_account(
     moving.close(host, &source, switch.generation, history)?;
     #[cfg(test)]
     reached(Reached::Closed);
-    start_successor(
+    let successor = replacement.id;
+    let response = start_successor(
         host,
         client,
         &source,
         replacement,
         &mut switch.shared,
         execution_environment,
-    )
+    )?;
+    super::super::agent_execution::continuation::switched(host, source.id, successor);
+    Ok(response)
 }
 
 /// Starts `replacement` in place of `source`, which no longer runs, and waits

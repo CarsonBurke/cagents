@@ -193,7 +193,8 @@ pub(in crate::app) fn close_followed(
 }
 
 /// Closes the process the conversation of `session` went to when it changed
-/// accounts by itself. None where it did not, so nothing was closed.
+/// accounts by itself, or goes to now. None where it did not, so nothing was
+/// closed here.
 ///
 /// `live` only tells whether to ask. A process of the same conversation can
 /// also be one the reader opened elsewhere, or the original of a switch that
@@ -206,12 +207,17 @@ fn close_where_it_moved(
     crate::chat::Session,
     Result<(), crate::control::ControlError>,
 )> {
-    if live.iter().any(|live| live.id == session.id) {
-        return None;
-    }
     let next = crate::chat::runs_elsewhere(session, live)?.clone();
     match client.close_moved_chat(session.id) {
-        Err(error) if is_already_gone_close_error(&error.reason()) => None,
+        // It runs where it did, or nowhere.
+        Err(crate::control::ControlError::Remote {
+            code, ref message, ..
+        }) if code != crate::terminal::ipc::ProtocolErrorCode::DaemonBusy
+            && (live.iter().any(|live| live.id == session.id)
+                || is_already_gone_close_error(message)) =>
+        {
+            None
+        }
         closed => Some((next, closed)),
     }
 }

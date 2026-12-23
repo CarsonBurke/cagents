@@ -107,6 +107,16 @@ struct State {
 }
 
 impl State {
+    /// `chat`, where an earlier move may have taken a conversation, went on
+    /// as `successor`.
+    fn went_on(&mut self, chat: TerminalId, successor: TerminalId) {
+        for arrived in self.arrived.values_mut() {
+            if *arrived == chat {
+                *arrived = successor;
+            }
+        }
+    }
+
     fn wrote_since(&self, chat: TerminalId, stop: &Stop) -> bool {
         self.written
             .get(&chat)
@@ -743,11 +753,7 @@ impl Continuations {
         if let Some(successor) = &outcome.successor
             && successor.id != chat
         {
-            for earlier in state.arrived.values_mut() {
-                if *earlier == chat {
-                    *earlier = successor.id;
-                }
-            }
+            state.went_on(chat, successor.id);
             state.arrived.insert(chat, successor.id);
         }
         let closes = state.moving.take().is_some_and(|moving| moving.ends);
@@ -1431,20 +1437,39 @@ fn close(host: &SharedHost, chat: TerminalId, how: Ending) -> Option<Whereabouts
     })
 }
 
+/// What a close that waits for no move did about the conversation elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::host) enum Elsewhere {
+    /// No move took it anywhere.
+    No,
+    /// It is closed where a move took it.
+    Closed,
+    /// It is on its way, and the move closes the process it arrives in.
+    ClosesThere,
+}
+
 /// The person closes `chat` and doesn't wait for a move it is on, which then
-/// closes the process it arrives in. One that has arrived is closed there.
-/// Returns whether either was so. The caller is admitted.
+/// closes the process it arrives in. One that has arrived is closed there. The
+/// caller is admitted.
 pub(in crate::host) fn closed_wherever(
     host: &SharedHost,
     chat: TerminalId,
-) -> Result<bool, ProtocolError> {
+) -> Result<Elsewhere, ProtocolError> {
     match close(host, chat, Ending::CloseThere) {
-        None => Ok(false),
+        None => Ok(Elsewhere::No),
         Some(Whereabouts {
             arrived: Some(session),
             moving: None,
-        }) => close_there(host, &session).map(|()| true),
-        Some(_) => Ok(true),
+        }) => close_there(host, &session).map(|()| Elsewhere::Closed),
+        Some(_) => Ok(Elsewhere::ClosesThere),
+    }
+}
+
+/// The person moved `chat` to an account themselves, so what closes one of its
+/// earlier processes closes `successor`.
+pub(in crate::host) fn switched(host: &SharedHost, chat: TerminalId, successor: TerminalId) {
+    if let Some(courier) = host.services().mailbox() {
+        courier.continuations().state().went_on(chat, successor);
     }
 }
 

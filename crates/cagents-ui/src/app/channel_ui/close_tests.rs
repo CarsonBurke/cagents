@@ -230,10 +230,11 @@ fn answer_with(
 }
 
 /// A conversation that changes accounts by itself after its channel's or
-/// worktree's conversations were listed is closed in the process it has now.
+/// worktree's conversations were listed is closed in the process it goes to.
+/// Until the move ends, the daemon can't say that it is closed.
 #[test]
 fn a_close_follows_a_conversation_that_changed_accounts() {
-    use crate::terminal::ipc::{ClientRequest, ServerResponse};
+    use crate::terminal::ipc::{ClientRequest, ProtocolError, ServerMessage, ServerResponse};
     let source = captured_source();
     let next = crate::chat::Session {
         id: TerminalId::new(),
@@ -259,21 +260,28 @@ fn a_close_follows_a_conversation_that_changed_accounts() {
             ),
         ],
     );
-    let (live, left) = (next, source.id);
+    let left = source.clone();
     let fresh = std::thread::spawn(move || {
         let (peer, _) = listener.accept().unwrap();
-        answer_steps(
+        let answer = |response| ServerMessage::Response { response };
+        let close = ClientRequest::ChatClose { chat_id: left.id };
+        let closed = ServerResponse::ChatClosed {
+            chat_id: left.id,
+            snapshot: Default::default(),
+        };
+        answer_with(
             peer,
-            &live,
+            &next,
             vec![
-                (ClientRequest::ChatList, listed(vec![live.clone()])),
                 (
-                    ClientRequest::ChatClose { chat_id: left },
-                    ServerResponse::ChatClosed {
-                        chat_id: left,
-                        snapshot: Default::default(),
-                    },
+                    ClientRequest::ChatList,
+                    answer(listed(vec![left.clone(), next.clone()])),
                 ),
+                (
+                    close.clone(),
+                    ServerMessage::Error(ProtocolError::daemon_busy()),
+                ),
+                (close, answer(closed)),
             ],
         );
     });
