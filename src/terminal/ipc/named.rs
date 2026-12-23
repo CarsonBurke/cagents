@@ -1413,7 +1413,7 @@ mod tests {
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The reply is JSON, so a
         // command can gain fields without changing how these frames read.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/wire-formats/capabilities/chat.running-commands.v1.json");
+            .join("tests/fixtures/wire-formats/capabilities/chat.running_commands.v1.json");
         let proof = HostSessionProof {
             host_session_id: "session".into(),
             boot_id: "boot".into(),

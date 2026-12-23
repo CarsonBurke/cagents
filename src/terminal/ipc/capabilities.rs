@@ -177,7 +177,7 @@ impl Capability {
             Self::ChatLatest => "chat.latest.v1",
             Self::DeviceAccountModels => "device.accounts.models.v1",
             Self::UsageReport => "usage.report.v1",
-            Self::ChatRunningCommands => "chat.running-commands.v1",
+            Self::ChatRunningCommands => "chat.running_commands.v1",
             Self::WorkHolders => "work.holders.v1",
             Self::WorkShow => "work.show.v1",
         }
