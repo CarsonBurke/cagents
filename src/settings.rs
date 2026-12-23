@@ -212,6 +212,38 @@ impl PullRequestCopyFormat {
     }
 }
 
+/// How the Projects sidebar draws a channel's title that is longer than its
+/// row: over a second line, or on one line that fades at its end.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarTitles {
+    #[default]
+    TwoLines,
+    OneLine,
+}
+
+impl SidebarTitles {
+    pub const ALL: [Self; 2] = [Self::TwoLines, Self::OneLine];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::TwoLines => "two_lines",
+            Self::OneLine => "one_line",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TwoLines => "Two lines",
+            Self::OneLine => "One line",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|titles| titles.key() == key)
+    }
+}
+
 const fn default_ui_scale() -> f32 {
     1.0
 }
@@ -1144,6 +1176,9 @@ pub struct AppSettings {
     /// source-control data and agent activity indicators intact.
     #[serde(default = "default_show_worktree_changes_icons")]
     pub show_worktree_changes_icons: bool,
+    /// How many lines a long channel title takes in the Projects sidebar.
+    #[serde(default)]
+    pub sidebar_titles: SidebarTitles,
     /// Whether the inspector lists the pull requests a channel only
     /// mentioned, below those it worked on. Off, because a mention says
     /// little about what the channel did.
@@ -1499,6 +1534,7 @@ impl Default for AppSettings {
             composer_status_bar: ComposerStatusBar::default(),
             usage_preview_rows: HashMap::new(),
             show_worktree_changes_icons: default_show_worktree_changes_icons(),
+            sidebar_titles: SidebarTitles::default(),
             show_mentioned_pull_requests: false,
             pull_request_copy_format: PullRequestCopyFormat::default(),
             inspector_open_by_default: default_inspector_open_by_default(),

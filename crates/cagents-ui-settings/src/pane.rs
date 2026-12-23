@@ -1249,6 +1249,18 @@ vec![settings_group("", "", fields),            settings_group(
                         draft.show_worktree_changes_icons,
                     )
                     .keywords("show worktree change badges changes icons show_worktree_changes_icons"),
+                    settings_choice(
+                        "",
+                        SettingsField::SidebarTitles,
+                        settings::SidebarTitles::ALL.map(|titles| {
+                            (
+                                titles.label(),
+                                titles.key(),
+                                draft.sidebar_titles == titles,
+                            )
+                        }),
+                    )
+                    .keywords("sidebar titles names wrap long two lines one line row height sidebar_titles"),
                 ],
             ),
             settings_group(
@@ -3623,6 +3635,19 @@ mod keyboard_table_tests {
                     .any(|control| control.name.contains(field.label())),
                 "{earlier:?} no longer finds {:?}",
                 field.label()
+            );
+        }
+    }
+
+    #[test]
+    fn long_sidebar_titles_are_found_by_what_they_do() {
+        for query in ["Long titles", "sidebar titles", "wrap", "one line"] {
+            let found = announced(SettingsCategory::About, query, DictationSettings::default());
+            assert!(
+                found
+                    .iter()
+                    .any(|control| control.name.contains("Long titles in the sidebar")),
+                "{query:?} finds {found:#?}"
             );
         }
     }

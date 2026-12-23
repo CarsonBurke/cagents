@@ -136,6 +136,7 @@ pub enum SettingsField {
     AccountUsageDisplay,
     ContextUsageDisplay,
     ShowWorktreeChangesIcons,
+    SidebarTitles,
     ShowMentionedPullRequests,
     PullRequestCopyFormat,
     InspectorOpenByDefault,
@@ -424,6 +425,7 @@ impl SettingsField {
             Self::AccountUsageDisplay => "Usage limits show",
             Self::ContextUsageDisplay => "The context meter shows",
             Self::ShowWorktreeChangesIcons => "Mark worktrees with uncommitted changes",
+            Self::SidebarTitles => "Long titles in the sidebar",
             Self::ShowMentionedPullRequests => "Mentioned pull requests",
             Self::PullRequestCopyFormat => "Copy pull requests as",
             Self::InspectorOpenByDefault => "Show it with each pane",
@@ -482,6 +484,7 @@ impl SettingsField {
             | Self::UiScale
             | Self::ShowStatusBar
             | Self::ShowWorktreeChangesIcons
+            | Self::SidebarTitles
             | Self::DefaultColumnFraction
             | Self::PanesSideBySide
             | Self::FocusFollowsMouse
@@ -802,6 +805,7 @@ pub struct SettingsDraft {
     pub(crate) account_usage_display: settings::AccountUsageDisplay,
     pub(crate) context_usage_display: settings::AccountUsageDisplay,
     pub(crate) show_worktree_changes_icons: bool,
+    pub(crate) sidebar_titles: settings::SidebarTitles,
     pub(crate) show_mentioned_pull_requests: bool,
     pub(crate) pull_request_copy_format: settings::PullRequestCopyFormat,
     pub(crate) inspector_open_by_default: bool,
@@ -957,6 +961,7 @@ impl SettingsDraft {
             account_usage_display: settings.account_usage_display,
             context_usage_display: settings.context_usage_display,
             show_worktree_changes_icons: settings.show_worktree_changes_icons,
+            sidebar_titles: settings.sidebar_titles,
             show_mentioned_pull_requests: settings.show_mentioned_pull_requests,
             pull_request_copy_format: settings.pull_request_copy_format,
             inspector_open_by_default: settings.inspector_open_by_default,
@@ -1056,6 +1061,11 @@ impl SettingsDraft {
             }
             SettingsField::ShowWorktreeChangesIcons => {
                 self.show_worktree_changes_icons = value == "true"
+            }
+            SettingsField::SidebarTitles => {
+                if let Some(titles) = settings::SidebarTitles::from_key(&value) {
+                    self.sidebar_titles = titles;
+                }
             }
             SettingsField::ShowMentionedPullRequests => {
                 self.show_mentioned_pull_requests = value == "true"
@@ -1503,6 +1513,9 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.show_worktree_changes_icons = enabled)
             .map_err(|_| "Choose whether worktree changes icons are shown.".to_owned()),
+        SettingsField::SidebarTitles => settings::SidebarTitles::from_key(value)
+            .map(|titles| next.sidebar_titles = titles)
+            .ok_or_else(|| "Choose two lines or one line.".to_owned()),
         SettingsField::ShowMentionedPullRequests => value
             .parse::<bool>()
             .map(|enabled| next.show_mentioned_pull_requests = enabled)

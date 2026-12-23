@@ -574,8 +574,7 @@ fn channel_uses_first_prompt_and_preserves_saved_names() {
         chat_pane_successions: Vec::new(),
     });
     let prompt = format!("Explain the parser {}", "with detailed context ".repeat(12));
-    let expected =
-        crate::workspace_model::channel_title_from_prompt(&prompt).expect("prompt has a title");
+    let expected = crate::workspace_model::request_title(&prompt).expect("prompt has a title");
     app.name_channel_from_prompt(target, &prompt, false);
     assert_eq!(app.durable.channels[0].title, expected);
     assert_eq!(app.sidebar_model.projects[0].channels[0].title, expected);
