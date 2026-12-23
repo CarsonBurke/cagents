@@ -6,14 +6,17 @@
 //! number or a branch to a pull request is the forge poller's job.
 
 use crate::chat::shell::{self, OutputLink, Simple, Stdin};
-use crate::github_identity::{GitHubRepoKey, PullRequestKey};
+use crate::github_identity::{GitHubRepoKey, PullRequestKey, repository_selector};
 use serde::{Deserialize, Serialize};
 
 pub mod scope;
 #[cfg(test)]
 mod tests;
 
-pub use crate::work::Relation;
+pub use crate::{
+    github_identity::{issue_urls, pull_request_urls},
+    work::Relation,
+};
 
 /// A pull request as precisely as the transcript names it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -60,6 +63,9 @@ pub enum Reference {
 pub struct Signal {
     pub reference: Reference,
     pub relation: Relation,
+    /// Where the command went first, by `cd` or `git -C`, for a branch or
+    /// number that names no repository: it is in the one there.
+    pub directory: Option<String>,
 }
 
 /// [`GitHubRepoKey`] ordered by its fields, so references sort and dedupe.
@@ -123,6 +129,34 @@ fn signal(reference: Reference, relation: Relation) -> Signal {
     Signal {
         reference,
         relation,
+        directory: None,
+    }
+}
+
+/// What a command that went to `directory` points at.
+fn signal_in(directory: &Option<String>, reference: Reference, relation: Relation) -> Signal {
+    let unnamed = matches!(
+        reference,
+        Reference::Number(_)
+            | Reference::Branch {
+                repository: None,
+                ..
+            }
+    );
+    Signal {
+        directory: directory.clone().filter(|_| unnamed),
+        ..signal(reference, relation)
+    }
+}
+
+/// Where a command that goes to `next` from `directory` ends up.
+fn entered(directory: Option<String>, next: &str) -> String {
+    match directory {
+        Some(directory) if !next.starts_with('~') => {
+            let entered = std::path::Path::new(&directory).join(next);
+            entered.to_string_lossy().into_owned()
+        }
+        _ => next.to_owned(),
     }
 }
 
@@ -133,14 +167,37 @@ fn key_reference(key: &PullRequestKey) -> Reference {
 /// A shell command a provider ran, with what it printed. `succeeded` is
 /// `None` while it runs or when the provider does not say.
 pub fn command(command: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
+    let mut signals = ran(command, Some(output), succeeded);
+    // A commit points at no pull request.
+    signals.retain(|signal| signal.relation != Relation::Edited);
+    dedupe(signals)
+}
+
+/// What [`command`] reads, and the branches the command committed to, as
+/// edited.
+pub fn work(command: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
+    dedupe(ran(command, Some(output), succeeded))
+}
+
+/// What [`work`] reads of a command that is only known to have ended: what
+/// it printed went elsewhere, as a background command's does.
+pub fn unseen_work(command: &str, succeeded: Option<bool>) -> Vec<Signal> {
+    dedupe(ran(command, None, succeeded))
+}
+
+fn ran(command: &str, output: Option<&str>, succeeded: Option<bool>) -> Vec<Signal> {
     let mut signals = Vec::new();
     script(
         command,
         output,
         succeeded,
+        None,
         0,
-        true,
-        names_gh_once(command),
+        Shares {
+            owns_result: true,
+            only_gh: names_gh_once(command),
+            alone: true,
+        },
         &mut signals,
     );
     // Any pull request URL in the command itself, such as `curl` or
@@ -148,42 +205,83 @@ pub fn command(command: &str, output: &str, succeeded: Option<bool>) -> Vec<Sign
     for key in pull_request_urls(command) {
         signals.push(signal(key_reference(&key), Relation::Mentioned));
     }
-    dedupe(signals)
+    signals
 }
 
+/// Whose a script's exit status and output are.
+#[derive(Clone, Copy)]
+struct Shares {
+    /// Its last command's are its own.
+    owns_result: bool,
+    /// No other `gh` could have printed any of the output.
+    only_gh: bool,
+    /// Nothing beside it could have printed what looks like Git's report.
+    alone: bool,
+}
+
+/// `output` is `None` when nobody saw it.
 fn script(
     command: &str,
-    output: &str,
+    output: Option<&str>,
     succeeded: Option<bool>,
+    mut directory: Option<String>,
     depth: usize,
-    owns_result: bool,
-    only_gh: bool,
+    shares: Shares,
     signals: &mut Vec<Signal>,
 ) {
     let Some((commands, result)) = shell::simple_commands(command, depth) else {
-        if owns_result {
+        if shares.owns_result {
+            let output = output.unwrap_or_default();
             for key in pull_request_urls(output_before_metadata(output).0) {
                 signals.push(signal(key_reference(&key), Relation::Mentioned));
             }
         }
         return;
     };
+    let status_known = result.is_some();
     let result = result
-        .filter(|_| owns_result)
+        .filter(|_| shares.owns_result)
         .map(|index| result_source(&commands, index));
-    let mut directory = None;
-    for (index, simple) in commands.into_iter().enumerate() {
+    let mut relays = commands
+        .iter()
+        .enumerate()
+        .filter(|(_, command)| !speaks_for_itself(command))
+        .map(|(index, _)| index);
+    let relays = (relays.next(), relays.next());
+    for (index, simple) in commands.iter().enumerate() {
         let words = command_words(&simple.argv);
         let Some((program, rest)) = words.split_first() else {
             continue;
         };
         let owns_result = result == Some(index);
+        // A status speaks only for the commands that had to work for it.
+        let succeeded =
+            succeeded.filter(|worked| !worked || needed(&commands, index, output, status_known));
         // After `||` it may not have run.
-        let only_gh = only_gh && !simple.guarded;
+        let only_gh = shares.only_gh && !simple.guarded;
+        let alone = shares.alone
+            && !simple.runs_hidden
+            && match relays {
+                (None, _) => true,
+                (Some(only), None) => only == index,
+                _ => false,
+            };
         match program_name(program) {
-            "cd" => directory = rest.first().cloned(),
-            "git" => git(rest, output, succeeded, &directory, signals),
+            "cd" => {
+                if let Some(next) = rest.first() {
+                    directory = Some(entered(directory, next));
+                }
+            }
+            "git" => {
+                let report = Report {
+                    output: output.unwrap_or_default(),
+                    alone,
+                    ran: surely_ran(&commands, index),
+                };
+                git(rest, report, succeeded, &directory, signals);
+            }
             "gh" => {
+                let output = output.unwrap_or_default();
                 let printed = if owns_result {
                     Printed::Last(output)
                 } else if only_gh {
@@ -195,20 +293,140 @@ fn script(
             }
             _ if depth < 2 => {
                 if let Some(inner) = shell::script(words) {
-                    // A directory change in the wrapper cannot change ours.
+                    // It starts where we are, and going elsewhere in it
+                    // doesn't move us.
+                    let directory = directory.clone();
                     script(
                         inner,
                         output,
                         succeeded,
+                        directory,
                         depth + 1,
-                        owns_result,
-                        only_gh,
+                        Shares {
+                            owns_result,
+                            only_gh,
+                            alone,
+                        },
                         signals,
                     );
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// Whether the line could only succeed if command `index` ran and did. What
+/// it printed is in `output`, unless nobody saw it; `status_known` says
+/// whether the line's status is known to be its last command's.
+fn needed(commands: &[Simple], index: usize, output: Option<&str>, status_known: bool) -> bool {
+    let piped = |index: usize| {
+        commands
+            .get(index + 1)
+            .is_some_and(|next| next.stdin == Stdin::Pipe)
+    };
+    if commands[index].guarded
+        || (commands[index].grouped && !status_known)
+        || (piped(index) && !passed_on(commands, index, output))
+    {
+        return false;
+    }
+    // Each pipeline from its own to the last has to work for the next.
+    let mut at = index;
+    loop {
+        while piped(at) {
+            at += 1;
+            // A subshell's pipe covers all of it.
+            if commands[index].grouped {
+                return false;
+            }
+        }
+        if at + 1 == commands.len() {
+            return !commands[at].background;
+        }
+        if !commands[at].required {
+            return false;
+        }
+        at += 1;
+    }
+}
+
+/// Whether what command `index` said of a failure would be in `output`,
+/// although it is piped through others, which can succeed when it fails:
+/// they pass on what they are given, and there was nothing.
+fn passed_on(commands: &[Simple], index: usize, output: Option<&str>) -> bool {
+    output.is_some_and(|output| output_before_metadata(output).0.trim().is_empty())
+        && commands[index + 1..]
+            .iter()
+            .take_while(|command| command.stdin == Stdin::Pipe)
+            .all(|filter| {
+                !filter.hides_output
+                    && !filter.writes
+                    && command_words(&filter.argv)
+                        .first()
+                        .is_some_and(|word| matches!(program_name(word), "cat" | "tail" | "head"))
+            })
+}
+
+/// Whether command `index` ran whatever the commands before it printed: it
+/// waits for none but those that prepare a commit or push.
+fn surely_ran(commands: &[Simple], index: usize) -> bool {
+    !commands[index].guarded
+        && commands[..index]
+            .iter()
+            .rev()
+            .take_while(|command| command.required)
+            .all(|command| {
+                !command.guarded
+                    && command_words(&command.argv)
+                        .first()
+                        .is_some_and(|word| matches!(program_name(word), "cd" | "git"))
+            })
+}
+
+/// Whether nothing `command` prints could be text from elsewhere that reads
+/// as Git's report of a commit or push, as a file, a log or a comment can.
+/// A filter passes on only what it is given.
+fn speaks_for_itself(command: &Simple) -> bool {
+    if command.runs_hidden {
+        return false;
+    }
+    let words = command_words(&command.argv);
+    let Some((program, rest)) = words.split_first() else {
+        return true;
+    };
+    // Written to a file, as a pull request's text often is, it prints nothing.
+    let to_file = command.hides_output && command.writes;
+    let operands = || rest.iter().filter(|word| !word.starts_with('-'));
+    match program_name(program) {
+        "cd" | "pwd" | "true" | "false" | ":" | "test" | "[" | "sleep" | "wait" | "exit"
+        | "set" | "mkdir" | "touch" | "rm" | "mv" | "cp" => true,
+        "echo" | "printf" => !rest.iter().any(|word| shell::substitutes(word)),
+        "cat" if to_file => true,
+        "cat" | "tail" | "head" => {
+            command.stdin == Stdin::Pipe
+                && operands().all(|word| word.bytes().all(|byte| byte.is_ascii_digit()))
+        }
+        "grep" | "sed" => command.stdin == Stdin::Pipe && operands().count() <= 1,
+        "git" => match subcommand(rest) {
+            Some((subcommand, args)) => match subcommand.as_str() {
+                "add" | "branch" | "checkout" | "commit" | "config" | "fetch" | "merge" | "mv"
+                | "pull" | "rebase" | "remote" | "reset" | "restore" | "rev-parse" | "rm"
+                | "status" | "switch" | "worktree" => true,
+                // Its report reads as that of a push that happened.
+                "push" => !only_tries(args),
+                _ => false,
+            },
+            None => true,
+        },
+        "gh" => matches!(
+            rest,
+            [pr, subcommand, ..] if pr == "pr" && matches!(
+                subcommand.as_str(),
+                "create" | "new" | "edit" | "ready" | "merge" | "close" | "reopen" | "comment"
+            )
+        ),
+        _ => false,
     }
 }
 
@@ -304,7 +522,14 @@ pub fn call(content: &crate::chat::ItemContent) -> Option<Vec<Signal>> {
             input,
             output,
             status,
-        } => (!status.is_live()).then(|| tool(name, input, output)),
+        } => (!status.is_live()).then(|| {
+            let succeeded = match status {
+                ToolStatus::Succeeded => Some(true),
+                ToolStatus::Failed => Some(false),
+                _ => None,
+            };
+            tool(name, input, output, succeeded)
+        }),
         _ => None,
     }
 }
@@ -323,23 +548,26 @@ pub fn shell_quote(word: &str) -> String {
 }
 
 /// A tool call other than a shell command, such as a forge MCP server's.
-pub fn tool(name: &str, input: &str, output: &str) -> Vec<Signal> {
+/// `succeeded` is as for [`command`].
+pub fn tool(name: &str, input: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
     let lower = name.to_ascii_lowercase();
     let mut signals = Vec::new();
     let forge = lower.contains("pull_request") || lower.contains("pullrequest");
     if forge {
-        let relation = if lower.contains("create") {
+        // `create_pull_request_review` creates no pull request.
+        let relation = if succeeded == Some(false) {
+            Relation::Mentioned
+        } else if lower.contains("review") || lower.contains("comment") {
+            Relation::Reviewed
+        } else if lower.contains("create") {
             Relation::Created
         } else if lower.contains("merge") || lower.contains("update") {
             Relation::Updated
-        } else if lower.contains("review") || lower.contains("comment") {
-            Relation::Reviewed
         } else {
             Relation::Mentioned
         };
         if relation == Relation::Created {
-            // The new pull request is the one the output links to.
-            for key in pull_request_urls(output) {
+            if let Some(key) = created_pull_request(input, output) {
                 signals.push(signal(key_reference(&key), Relation::Created));
             }
         } else if let Some(key) = json_pull_request(input) {
@@ -406,13 +634,17 @@ pub fn prose(text: &str) -> Vec<Signal> {
     dedupe(signals)
 }
 
+/// Each reference once in each directory, with its strongest relation there.
 fn dedupe(mut signals: Vec<Signal>) -> Vec<Signal> {
     signals.sort_by(|a, b| {
         a.reference
             .cmp(&b.reference)
+            .then_with(|| a.directory.cmp(&b.directory))
             .then(a.relation.cmp(&b.relation))
     });
-    signals.dedup_by(|later, earlier| later.reference == earlier.reference);
+    signals.dedup_by(|later, earlier| {
+        later.reference == earlier.reference && later.directory == earlier.directory
+    });
     signals
 }
 
@@ -437,36 +669,65 @@ fn command_words(mut words: &[String]) -> &[String] {
     words
 }
 
-fn git(
-    args: &[String],
-    output: &str,
-    succeeded: Option<bool>,
-    directory: &Option<String>,
-    signals: &mut Vec<Signal>,
-) {
-    let mut directory = directory.clone();
+/// What is known of the report a `git` command printed.
+#[derive(Clone, Copy)]
+struct Report<'a> {
+    /// What the whole line printed.
+    output: &'a str,
+    /// What looks like Git's report in it is this command's or another's
+    /// that did the same. Otherwise it may come from a file or a comment,
+    /// and shows only what the command's own words bear out.
+    alone: bool,
+    /// See [`surely_ran`].
+    ran: bool,
+}
+
+/// A `git` command's subcommand and its arguments, past the options before
+/// it.
+fn subcommand(args: &[String]) -> Option<(&String, &[String])> {
     let mut index = 0;
-    // Global options before the subcommand.
     while let Some(arg) = args.get(index) {
         match arg.as_str() {
-            "-C" => {
-                directory = args.get(index + 1).cloned();
-                index += 2;
-            }
-            "-c" | "--git-dir" | "--work-tree" | "--namespace" => index += 2,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => index += 2,
             arg if arg.starts_with('-') => index += 1,
             _ => break,
         }
     }
-    let Some(subcommand) = args.get(index) else {
+    Some((args.get(index)?, &args[index + 1..]))
+}
+
+fn git(
+    args: &[String],
+    report: Report,
+    succeeded: Option<bool>,
+    directory: &Option<String>,
+    signals: &mut Vec<Signal>,
+) {
+    let Some((subcommand, rest)) = subcommand(args) else {
         return;
     };
-    let rest = &args[index + 1..];
+    let mut directory = directory.clone();
+    let mut options = args[..args.len() - rest.len() - 1].iter();
+    while let Some(option) = options.next() {
+        match option.as_str() {
+            "-C" => {
+                if let Some(next) = options.next() {
+                    directory = Some(entered(directory, next));
+                }
+            }
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
+                options.next();
+            }
+            _ => {}
+        }
+    }
     match subcommand.as_str() {
-        "push" => push(rest, output, succeeded, directory, signals),
+        "push" => push(rest, report, succeeded, directory, signals),
+        "commit" => commit(rest, report, succeeded, directory, signals),
         "checkout" | "switch" => {
             if let Some(branch) = checkout_branch(rest) {
-                signals.push(signal(
+                signals.push(signal_in(
+                    &directory,
                     Reference::Branch {
                         repository: None,
                         name: branch,
@@ -477,7 +738,8 @@ fn git(
         }
         "worktree" if rest.first().map(String::as_str) == Some("add") => {
             if let Some(branch) = worktree_branch(&rest[1..]) {
-                signals.push(signal(
+                signals.push(signal_in(
+                    &directory,
                     Reference::Branch {
                         repository: None,
                         name: branch,
@@ -554,17 +816,164 @@ fn strip_remote_prefix(branch: &str) -> String {
     branch.to_owned()
 }
 
-fn push(
+/// A commit is an edit of the branch it was made on, which it prints.
+fn commit(
     args: &[String],
-    output: &str,
+    report: Report,
     succeeded: Option<bool>,
     directory: Option<String>,
     signals: &mut Vec<Signal>,
 ) {
+    let Report { output, alone, .. } = report;
+    let mut committed = output
+        .lines()
+        .filter_map(committed_branch)
+        .filter(|(_, subject)| alone || subjects(args).any(|own| own == *subject))
+        .map(|(branch, _)| branch)
+        .peekable();
+    if committed.peek().is_some() {
+        signals.extend(committed.map(|name| {
+            let branch = Reference::Branch {
+                repository: None,
+                name: name.to_owned(),
+            };
+            signal_in(&directory, branch, Relation::Edited)
+        }));
+        return;
+    }
+    // Quiet or filtered output: only a commit that is known to have worked
+    // says that there was one.
+    if succeeded == Some(true)
+        && !output.contains("nothing to commit")
+        && !output.contains("added to commit")
+        && !reports_failure(output)
+        && !args.iter().any(|arg| arg == "--dry-run")
+    {
+        signals.push(signal(
+            Reference::CurrentBranch { directory },
+            Relation::Edited,
+        ));
+    }
+}
+
+/// The first line of each message `git commit` is given in its arguments.
+fn subjects(args: &[String]) -> impl Iterator<Item = &str> {
+    args.iter().enumerate().filter_map(|(index, arg)| {
+        let message = if let Some(message) = arg.strip_prefix("--message=") {
+            message
+        } else if arg == "--message" {
+            args.get(index + 1)?.as_str()
+        } else {
+            // Alone or after switches: `-m Fix`, `-am Fix`, `-mFix`.
+            let flags = arg
+                .strip_prefix('-')
+                .filter(|flags| !flags.starts_with('-'))?;
+            let (switches, message) = flags.split_once('m')?;
+            if !switches.bytes().all(|flag| b"aqsnve".contains(&flag)) {
+                return None;
+            }
+            if message.is_empty() {
+                args.get(index + 1)?.as_str()
+            } else {
+                message
+            }
+        };
+        let subject = message.lines().next()?.trim();
+        (!subject.is_empty()).then_some(subject)
+    })
+}
+
+/// The branch and subject in `[fix/login 1a2b3c4] Fix the login page`. A
+/// detached head's commit is on none.
+fn committed_branch(line: &str) -> Option<(&str, &str)> {
+    let (summary, subject) = line.trim_start().strip_prefix('[')?.split_once(']')?;
+    let (branch, commit) = summary.split_once(' ')?;
+    let commit = commit.strip_prefix("(root-commit) ").unwrap_or(commit);
+    let abbreviated = commit.len() >= 4 && commit.bytes().all(|byte| byte.is_ascii_hexdigit());
+    (abbreviated && plausible_branch(branch)).then_some((branch, subject.trim()))
+}
+
+/// Whether a push only says what it would do.
+fn only_tries(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--dry-run" || has_switch(arg, 'n'))
+}
+
+/// The short options in one argument of a push, which may be given together,
+/// as in `-fn`. What follows an `o` among them is its value, which is the next
+/// argument where nothing does: that is what the second part says.
+fn short_options(arg: &str) -> Option<(&str, bool)> {
+    let flags = arg
+        .strip_prefix('-')
+        .filter(|rest| !rest.starts_with('-'))?;
+    Some(match flags.split_once('o') {
+        Some((flags, value)) => (flags, value.is_empty()),
+        None => (flags, false),
+    })
+}
+
+fn has_switch(arg: &str, option: char) -> bool {
+    short_options(arg).is_some_and(|(flags, _)| flags.contains(option))
+}
+
+/// The branches a push's arguments name, `None` being the current one.
+/// Empty if it pushes no branch, or not one that they name.
+fn push_destinations(args: &[String]) -> Vec<Option<String>> {
+    let mut positionals = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--delete" | "--tags" | "--mirror" | "--all" => return Vec::new(),
+            arg if has_switch(arg, 'd') => return Vec::new(),
+            "--repo" | "--push-option" | "--receive-pack" | "--exec" => {
+                iter.next();
+            }
+            arg if short_options(arg).is_some_and(|(_, value_follows)| value_follows) => {
+                iter.next();
+            }
+            arg if arg.starts_with('-') => {}
+            arg => positionals.push(arg),
+        }
+    }
+    let Some(refspecs) = positionals.get(1..).filter(|refspecs| !refspecs.is_empty()) else {
+        return vec![None];
+    };
+    refspecs
+        .iter()
+        .map(|refspec| refspec.trim_start_matches('+'))
+        // Nothing pushed to a branch deletes it.
+        .filter(|refspec| refspec.len() <= 1 || !refspec.starts_with(':'))
+        .filter_map(|refspec| {
+            let destination = refspec.rsplit_once(':').map_or(refspec, |(_, to)| to);
+            let destination = destination
+                .strip_prefix("refs/heads/")
+                .unwrap_or(destination);
+            if matches!(destination, "HEAD" | "") {
+                Some(None)
+            } else {
+                (plausible_branch(destination) && !destination.starts_with("refs/"))
+                    .then(|| Some(destination.to_owned()))
+            }
+        })
+        .collect()
+}
+
+fn push(
+    args: &[String],
+    report: Report,
+    succeeded: Option<bool>,
+    directory: Option<String>,
+    signals: &mut Vec<Signal>,
+) {
+    if only_tries(args) {
+        return;
+    }
+    let output = report.output;
     let reported = pushed_branches(output);
-    if !reported.is_empty() {
+    if report.alone && !reported.is_empty() {
         for (repository, name) in reported {
-            signals.push(signal(
+            signals.push(signal_in(
+                &directory,
                 Reference::Branch {
                     repository: repository.as_ref().map(Into::into),
                     name,
@@ -574,64 +983,69 @@ fn push(
         }
         return;
     }
-    // Quiet or filtered output: only a push that is known to have worked
-    // says what it pushed through its arguments.
-    if succeeded != Some(true) || output_says_nothing_pushed(output) {
-        return;
-    }
-    let mut positionals = Vec::new();
-    let mut deleting = false;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--delete" | "-d" | "--tags" | "--mirror" | "--all" | "--dry-run" | "-n" => {
-                deleting = true
-            }
-            "--repo" | "--push-option" | "-o" | "--receive-pack" | "--exec" => {
-                iter.next();
-            }
-            arg if arg.starts_with('-') => {}
-            arg => positionals.push(arg.to_owned()),
+    // Otherwise its arguments say what it pushed, once it is known to have
+    // worked: by its status, by a report of just that branch, or, when it
+    // sets the upstream, by saying so last, which is what is left of a
+    // report cut to its end.
+    let nothing_pushed = output_says_nothing_pushed(output);
+    let worked = succeeded == Some(true) && !nothing_pushed;
+    let tracks = args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-u" | "--set-upstream"));
+    let tracked = |name: Option<&str>| {
+        tracks
+            && !nothing_pushed
+            && output.lines().any(|line| {
+                line.trim()
+                    .strip_prefix("branch '")
+                    .and_then(|line| line.split_once("' set up to track "))
+                    .is_some_and(|(branch, _)| report.alone || name == Some(branch))
+            })
+    };
+    for destination in push_destinations(args) {
+        let shown = match &destination {
+            Some(name) => reported.iter().any(|(_, reported)| reported == name),
+            // Whose report it is can't be told, but not that this pushed
+            // something else.
+            None => report.ran && !reported.is_empty() && !nothing_pushed,
+        };
+        if !(worked || shown || tracked(destination.as_deref())) {
+            continue;
         }
-    }
-    if deleting {
-        return;
-    }
-    let refspecs = positionals.iter().skip(1).collect::<Vec<_>>();
-    if refspecs.is_empty() {
-        signals.push(signal(
-            Reference::CurrentBranch { directory },
-            Relation::Pushed,
-        ));
-        return;
-    }
-    for refspec in refspecs {
-        let refspec = refspec.trim_start_matches('+');
-        let destination = refspec.rsplit_once(':').map_or(refspec, |(_, to)| to);
-        let destination = destination
-            .strip_prefix("refs/heads/")
-            .unwrap_or(destination);
-        if destination == "HEAD" || destination.is_empty() {
-            signals.push(signal(
+        signals.push(match destination {
+            Some(name) => signal_in(
+                &directory,
+                Reference::Branch {
+                    repository: None,
+                    name,
+                },
+                Relation::Pushed,
+            ),
+            None => signal(
                 Reference::CurrentBranch {
                     directory: directory.clone(),
                 },
                 Relation::Pushed,
-            ));
-        } else if plausible_branch(destination) && !destination.starts_with("refs/") {
-            signals.push(signal(
-                Reference::Branch {
-                    repository: None,
-                    name: destination.to_owned(),
-                },
-                Relation::Pushed,
-            ));
-        }
+            ),
+        });
     }
 }
 
 fn output_says_nothing_pushed(output: &str) -> bool {
-    output.contains("Everything up-to-date") || output.contains("[rejected]")
+    ["Everything up-to-date", "[rejected]", "[remote rejected]"]
+        .iter()
+        .any(|text| output.contains(text))
+        || reports_failure(output)
+}
+
+/// Whether Git said in `output` that it gave up, as it does on a line of its
+/// own even when it is quiet.
+fn reports_failure(output: &str) -> bool {
+    output.lines().map(str::trim_start).any(|line| {
+        line.starts_with("fatal: ")
+            || line.starts_with("error: ")
+            || line.contains("failed to push some refs")
+    })
 }
 
 /// Branches `git push` reports updating, with the repository each `To` line
@@ -821,7 +1235,7 @@ fn gh(
             directory: directory.clone(),
         },
     };
-    signals.push(signal(reference, relation));
+    signals.push(signal_in(directory, reference, relation));
 }
 
 /// The pull request `gh pr create` printed. It prints the address on a line
@@ -867,7 +1281,7 @@ fn created(printed: Printed, succeeded: Option<bool>) -> Option<Signal> {
     };
     let key = PullRequestKey::from_url(url.trim()).ok()?;
     let relation = if reports_existing(before) {
-        Relation::Pushed
+        Relation::CheckedOut
     } else {
         Relation::Created
     };
@@ -927,9 +1341,7 @@ fn output_before_metadata(mut output: &str) -> (&str, bool) {
             output = body;
             continue;
         }
-        let Some((body, line)) = output.rsplit_once('\n') else {
-            break;
-        };
+        let (body, line) = output.rsplit_once('\n').unwrap_or(("", output));
         let line = line.trim();
         if let Some(code) = line
             .strip_prefix("Process exited with code ")
@@ -961,22 +1373,6 @@ fn output_counter(line: &str) -> bool {
         .is_some_and(|count| count.parse::<u64>().is_ok())
 }
 
-/// `gh -R` accepts `OWNER/REPO` or `HOST/OWNER/REPO`.
-fn repository_selector(value: &str) -> Option<GitHubRepoKey> {
-    let parts = value.split('/').collect::<Vec<_>>();
-    match parts.as_slice() {
-        [owner, name] => GitHubRepoKey::new("github.com", None, *owner, *name).ok(),
-        [host, owner, name] => {
-            let (host, port) = match host.rsplit_once(':') {
-                Some((host, port)) => (host, port.parse().ok()),
-                None => (*host, None),
-            };
-            GitHubRepoKey::new(host, port, *owner, *name).ok()
-        }
-        _ => None,
-    }
-}
-
 /// A `gh pr` selector: a number, a URL or a branch.
 fn selector_reference(selector: &str, repository: Option<&GitHubRepoKey>) -> Option<Reference> {
     if let Some(key) = pull_request_urls(selector).into_iter().next() {
@@ -1001,56 +1397,6 @@ fn selector_reference(selector: &str, repository: Option<&GitHubRepoKey>) -> Opt
         repository: None,
         name: branch.to_owned(),
     })
-}
-
-/// Pull request URLs in free text: `https://HOST/OWNER/REPO/pull/N`, with or
-/// without a trailing `/files`, query or fragment, and wrapped in Markdown,
-/// quotes or punctuation.
-pub fn pull_request_urls(text: &str) -> Vec<PullRequestKey> {
-    numbered_urls(text, "/pull/", PullRequestKey::from_url)
-}
-
-/// Issue URLs in free text, `https://HOST/OWNER/REPO/issues/N`, read as
-/// [`pull_request_urls`] reads a pull request's.
-pub fn issue_urls(text: &str) -> Vec<PullRequestKey> {
-    numbered_urls(text, "/issues/", PullRequestKey::from_issue_url)
-}
-
-/// The addresses in `text` whose path has `segment` before a number, as
-/// `parse` reads one.
-fn numbered_urls(
-    text: &str,
-    segment: &str,
-    parse: fn(&str) -> Result<PullRequestKey, String>,
-) -> Vec<PullRequestKey> {
-    let mut keys = Vec::new();
-    if !text.contains(segment) {
-        return keys;
-    }
-    let mut rest = text;
-    while let Some(start) = rest.find("https://") {
-        let candidate = &rest[start..];
-        let end = candidate
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | ')' | ']' | '|')
-            })
-            .unwrap_or(candidate.len());
-        let url = &candidate[..end];
-        rest = &candidate[end..];
-        let url = url.split(['?', '#']).next().unwrap_or(url);
-        let url = url.trim_end_matches(['.', ',', ';', ':', '!', '*']);
-        // An owner or a repository may itself be called `pull` or `issues`.
-        let key = url
-            .match_indices(segment.trim_end_matches('/'))
-            .find_map(|(index, kind)| {
-                let tail = url[index + kind.len()..].strip_prefix('/')?;
-                let number_len = tail.find('/').unwrap_or(tail.len());
-                let end = url.len() - tail.len() + number_len;
-                parse(&url[..end]).ok()
-            });
-        keys.extend(key);
-    }
-    keys
 }
 
 /// `owner/repo#N` and `#N` in one line of prose, read as the chat reads a
@@ -1111,6 +1457,28 @@ fn outside_code(text: &str) -> Vec<String> {
         lines.push(kept);
     }
     lines
+}
+
+/// The pull request a forge's tool says it created. Its `output` may repeat
+/// the description, whose links are to others: the new one is the address the
+/// output has for itself, or else the only one that `input` did not name.
+fn created_pull_request(input: &str, output: &str) -> Option<PullRequestKey> {
+    let own = |value: &serde_json::Value| {
+        ["html_url", "url"]
+            .iter()
+            .find_map(|field| PullRequestKey::from_url(value.get(*field)?.as_str()?).ok())
+    };
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(output)
+        && let Some(key) = own(&value).or_else(|| own(value.get("pull_request")?))
+    {
+        return Some(key);
+    }
+    let named = pull_request_urls(input);
+    let mut new = pull_request_urls(output)
+        .into_iter()
+        .filter(|key| !named.contains(key));
+    let key = new.next()?;
+    new.all(|other| other == key).then_some(key)
 }
 
 /// `{"owner": .., "repo": .., "pull_number"|"pullNumber"|"number": ..}`, the

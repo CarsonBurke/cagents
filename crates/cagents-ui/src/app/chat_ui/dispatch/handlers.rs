@@ -394,8 +394,8 @@ impl Cagents {
                 let activity = runtime.observed_activity(state);
                 runtime.follow_snapshot(activity.state);
                 let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
-                let reported_limit =
-                    previous != runtime.usage_limit && runtime.usage_limit.is_some();
+                let limit_changed = previous != runtime.usage_limit;
+                let reported_limit = limit_changed && runtime.usage_limit.is_some();
                 runtime.set_agent_addresses(handle.agent_addresses());
                 let limited = runtime.usage_limit.is_some();
                 let session = runtime.session.clone();
@@ -418,6 +418,9 @@ impl Cagents {
                 self.observe_agent_status_for_card(target.card, Some(activity), background);
                 self.sync_decision_inbox_summary();
                 self.sidebar_state.set_card_limited(target.card, limited);
+                if limit_changed {
+                    self.refresh_candidate_halts();
+                }
                 self.sidebar_state
                     .set_card_schedule(target.card, handle.schedule());
                 self.commit_chat_session(target.card, session);
@@ -468,8 +471,13 @@ impl Cagents {
             Wake::Limit => {
                 let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
                 let limited = runtime.usage_limit.is_some();
-                let reported_limit = limited && previous != runtime.usage_limit;
+                let limit_changed = previous != runtime.usage_limit;
+                let reported_limit = limited && limit_changed;
+                runtime.release_refused_send();
                 self.sidebar_state.set_card_limited(target.card, limited);
+                if limit_changed {
+                    self.refresh_candidate_halts();
+                }
                 if reported_limit {
                     self.refresh_alternates_for_limit(target)
                 } else {
@@ -507,8 +515,7 @@ impl Cagents {
                 // The reader can accept the first message before its
                 // command callback reaches the UI. Preserve that
                 // execution across EOF, as the command-error path does.
-                let awaiting_first_receipt = runtime.session.launch.provider == Provider::Omp
-                    && runtime.commands.first_prompt_awaits_receipt();
+                let awaiting_first_receipt = runtime.commands.first_prompt_awaits_receipt();
                 if runtime.queued.is_some()
                     && !handle.has_accepted_user_input()
                     && !awaiting_first_receipt
@@ -715,6 +722,7 @@ impl Cagents {
                 runtime.release_followups(runtime.snapshot.turn_generation);
             }
             runtime.error = None;
+            runtime.note_written();
             let _ = runtime.present();
             let busy = runtime.turn_under_way();
             let continued = self.update_resume_continued(target.card);

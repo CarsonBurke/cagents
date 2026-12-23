@@ -533,7 +533,7 @@ pub(super) fn file_commands(
 ) -> impl Iterator<Item = (String, Icon, FileCommand)> {
     let reveal = match menus.device {
         Some(device) => format!("Browse folder on {device}"),
-        None => "Reveal in file manager".to_owned(),
+        None => "Show in file manager".to_owned(),
     };
     [
         ("Rename…".to_owned(), Icon::Rename, FileCommand::Rename),

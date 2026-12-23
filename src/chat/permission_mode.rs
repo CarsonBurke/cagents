@@ -109,6 +109,14 @@ fn generic_label(mode: &str) -> &str {
     }
 }
 
+/// Whether an agent in `mode` runs every action without asking.
+pub fn skips_approvals(mode: &str) -> bool {
+    matches!(
+        mode,
+        "bypassPermissions" | "yolo" | "never/danger-full-access"
+    )
+}
+
 /// What permission mode `mode` of `provider` lets the agent do, in a line.
 pub fn description(provider: Provider, mode: &str) -> &str {
     if provider == Provider::Codex

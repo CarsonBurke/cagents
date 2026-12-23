@@ -205,6 +205,11 @@ mod tests {
                 "fatal: unable to access 'https://[redacted]@example.invalid/a.git/'",
             ]
         );
+        assert_eq!(
+            super::super::last_readable_line(b"loading\n  \x1b[31mout of memory\x1b[0m\n}\n\n"),
+            Some("out of memory".into())
+        );
+        assert_eq!(super::super::last_readable_line(b"\n}\n"), None);
     }
 
     #[test]

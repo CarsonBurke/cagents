@@ -53,6 +53,8 @@ fn accounts_reply(capability: Option<bool>) -> ServerMessage {
         supports_antigravity_resume_policy: capability.unwrap_or(false),
         new_agents: None,
         signed_out: Default::default(),
+        turned_off: Default::default(),
+        proven: Default::default(),
     })
     .unwrap();
     if capability.is_none() {

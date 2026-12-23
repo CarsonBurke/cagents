@@ -275,7 +275,7 @@ pub(in crate::host) fn post(
 /// Runs `work` holding the shared side of the upgrade checkpoint's barrier,
 /// which must see every prompt its readiness check admitted. `None`, without
 /// running it, once the daemon no longer takes work.
-pub(super) fn with_control<T>(host: &SharedHost, work: impl FnOnce() -> T) -> Option<T> {
+pub(in crate::host) fn with_control<T>(host: &SharedHost, work: impl FnOnce() -> T) -> Option<T> {
     with_open_control(host, || (!defers_for_update(host)).then(work)).flatten()
 }
 
@@ -514,6 +514,102 @@ impl AgentDelivery {
     }
 }
 
+/// The person interrupted `chat`: whatever cagents itself wrote to it that no
+/// provider has is never said.
+pub(super) fn interrupted(host: &SharedHost, chat: TerminalId) {
+    let Some(registry) = host.services().execution_registry() else {
+        return;
+    };
+    let recipient = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .session_lineage(chat);
+    let withdrawn = recipient
+        .and_then(|lineage| withdraw_own(host, &registry, lineage.unwrap_or(Lineage(chat))));
+    // Each hand-over looks again.
+    if let Err(error) = withdrawn {
+        tracing::warn!(%error, session = %chat, "what cagents wrote to a stopped conversation is still to be withdrawn");
+    }
+}
+
+/// Withdraws what cagents itself wrote to `recipient` that no provider has.
+/// It counts as read, so nothing gives it again.
+fn withdraw_own(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    recipient: Lineage,
+) -> Result<(), String> {
+    let withdrawn = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .withdraw_cagents_messages(recipient, super::WITHDRAWN, super::now())?;
+    if withdrawn.runs > 0 {
+        super::announce(host, registry);
+    }
+    if withdrawn.messages > 0 {
+        // Something may have waited behind them.
+        wake(host);
+    }
+    Ok(())
+}
+
+/// Whether `message`, about to be handed to `session` of `recipient`, is
+/// cagents' own and stays unsaid, since the person stopped that conversation.
+/// Any other message may set it to work again, and what cagents wrote does not
+/// follow it there. Where nothing tells who was stopped, cagents says nothing.
+fn stays_unsaid(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    message: &Message,
+    recipient: Lineage,
+    session: TerminalId,
+) -> Result<bool, String> {
+    let halted = crate::host::unfinished::is_halted(
+        host,
+        &registry.lock().unwrap_or_else(|p| p.into_inner()),
+        session,
+    );
+    let withdrawn = match halted {
+        Ok(Some(false)) => return Ok(false),
+        Ok(_) => withdraw_own(host, registry, recipient),
+        Err(error) => Err(error),
+    };
+    match withdrawn {
+        Ok(()) => Ok(message.from.is_cagents()),
+        Err(error) if message.from.is_cagents() => Err(error),
+        Err(error) => {
+            tracing::warn!(%error, %session, "what cagents wrote to a conversation could not be looked at");
+            Ok(false)
+        }
+    }
+}
+
+/// Whether the run `request` asks for, about to reach the provider of
+/// `session`, is of a message of cagents' own that stays unsaid: the person
+/// can stop the conversation after the run was claimed.
+pub(super) fn run_stays_unsaid(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    request: &crate::agent_execution::Submit,
+    session: TerminalId,
+) -> Result<bool, String> {
+    let Some(message) = request
+        .idempotency_key
+        .strip_prefix(crate::agent_execution::MESSAGE_RUN_KEY)
+        .and_then(|id| id.parse::<MessageId>().ok())
+    else {
+        return Ok(false);
+    };
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if !registry
+        .message(message)?
+        .is_some_and(|message| message.from.is_cagents())
+    {
+        return Ok(false);
+    }
+    Ok(crate::host::unfinished::is_halted(host, &registry, session)? != Some(false))
+}
+
 /// Has an agent cagents hosts take this message as its next run. Only an
 /// agent a session or the user's CLI owns qualifies, and only until a
 /// person takes it over.
@@ -527,11 +623,20 @@ fn to_agent(
     let Some(lineage) = message.to.lineage else {
         return Ok(AgentDelivery::Conversation(None));
     };
-    let (agent, request, ahead) = {
+    let Some(agent) = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .lineage_agent(lineage)?
+    else {
+        return Ok(AgentDelivery::Conversation(None));
+    };
+    if let Some(session) = &agent.session
+        && stays_unsaid(host, registry, message, lineage, session.id())?
+    {
+        return Ok(AgentDelivery::Managed(None));
+    }
+    let (request, ahead) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(agent) = store.lineage_agent(lineage)? else {
-            return Ok(AgentDelivery::Conversation(None));
-        };
         // The same judgement that orders a follow-up behind this message.
         if !store.takes_messages_as_runs(&agent)? {
             return Ok(AgentDelivery::Conversation(None));
@@ -554,7 +659,7 @@ fn to_agent(
             .unfinished_agent_runs(agent.id)?
             .first()
             .map(|run| run.id);
-        (agent, request, ahead)
+        (request, ahead)
     };
     let Some(crate::agent_execution::HostedSession::Chat(session)) = &agent.session else {
         return Ok(AgentDelivery::Conversation(None));
@@ -650,9 +755,18 @@ pub(super) fn hand_earlier(
         };
         let why = match to_agent(host, registry, &seal, &message, limited)?.into_receipt() {
             Some(Handoff::Run { .. } | Handoff::Ended { .. } | Handoff::Unknown { .. }) => continue,
-            // Settled meanwhile, or not the agent's to take as a run, which
-            // the follow-up's own acceptance then decides.
-            None => return Ok(()),
+            None => {
+                let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+                let settled = store
+                    .message(message.id)?
+                    .is_none_or(|message| message.state != State::Pending);
+                if settled {
+                    continue;
+                }
+                // Not the agent's to take as a run, which the follow-up's own
+                // acceptance then decides.
+                return Ok(());
+            }
             Some(Handoff::NoSlot { .. }) => "every agent slot is taken".to_owned(),
             Some(Handoff::Waiting { .. }) => "the agent's queue of waiting prompts is full".into(),
             Some(Handoff::Behind { .. }) => "an earlier one waits".into(),
@@ -1454,6 +1568,8 @@ struct Inner {
     /// When the courier first found each conversation idle while a window
     /// held the person's follow-ups for it, in milliseconds since the epoch.
     yielding: Mutex<BTreeMap<TerminalId, u64>>,
+    /// The limited conversations that go on under another account.
+    continuations: super::continuation::Continuations,
     #[cfg(test)]
     scanned_generation: Mutex<Option<u64>>,
     #[cfg(test)]
@@ -1479,6 +1595,10 @@ impl Handle {
         let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         state.generation = state.generation.wrapping_add(1);
         self.0.wait.wake();
+    }
+
+    pub(super) fn continuations(&self) -> &super::continuation::Continuations {
+        &self.0.continuations
     }
 
     /// Keep unclaimed inputs durable during an update. Follow the
@@ -1611,6 +1731,7 @@ impl Courier {
             devices: devices::Relays::default(),
             limits: Mutex::new(BTreeMap::new()),
             yielding: Mutex::new(BTreeMap::new()),
+            continuations: Default::default(),
             #[cfg(test)]
             scanned_generation: Mutex::new(None),
             #[cfg(test)]
@@ -1875,6 +1996,7 @@ impl Handle {
         }
         let (queued_failed, deferred) = self.start_queued(host);
         let compaction_due = self.deliver_compactions(host, &limits);
+        let continuation_due = self.0.continuations.step(self, host, &limits, super::now());
         let delivery = self.deliver_messages(host, &limits);
         self.0.devices.kick_with_room(&self.0.registry);
         self.poll_late_answers();
@@ -1899,6 +2021,7 @@ impl Handle {
             retry,
             deferred,
             compaction_due,
+            continuation_due,
             self.deferred_deadline(super::now()),
         ]
         .into_iter()
@@ -2444,6 +2567,13 @@ impl Handle {
             // held one; that turn is theirs to start, after which the
             // messages go.
             .filter(|(chat, entry)| !(chat.held && *entry == chat::runtime::CourierEntry::Steer))
+            // What cagents itself says waits for the turn to end, and for a
+            // conversation that shows it as cagents' and not the person's.
+            .filter(|(chat, entry)| {
+                !message.from.is_cagents()
+                    || (*entry != chat::runtime::CourierEntry::Steer
+                        && chat.handle.accepts_cagents_frames())
+            })
             .min_by_key(|(_, entry)| *entry == chat::runtime::CourierEntry::Steer)
         else {
             return Ok(Delivered::Elsewhere);
@@ -2455,6 +2585,11 @@ impl Handle {
             tracing::debug!(message = %message.id, session = %chat.id, "messages wait for the person's follow-ups");
             return Ok(Delivered::Yields(until));
         }
+        if let Some(host) = self.0.host.upgrade()
+            && stays_unsaid(&host, &self.0.registry, message, recipient, chat.id)?
+        {
+            return Ok(Delivered::Taken);
+        }
         let together;
         let messages = if exact.is_some() {
             std::slice::from_ref(message)
@@ -2464,6 +2599,7 @@ impl Handle {
                 recipient,
                 now,
                 chat.handle.accepts_mailbox_evidence(),
+                entry != chat::runtime::CourierEntry::Steer && chat.handle.accepts_cagents_frames(),
             )?;
             &together
         };
@@ -2502,7 +2638,7 @@ impl Handle {
     /// window holds the person's follow-ups for it, still waits for that
     /// window to send them; `None` once it has waited [`PERSON_FIRST`], so a
     /// window that cannot send them holds no message back for longer.
-    fn yields(&self, session: TerminalId, now: u64) -> Option<u64> {
+    pub(super) fn yields(&self, session: TerminalId, now: u64) -> Option<u64> {
         let mut yielding = self.0.yielding.lock().unwrap_or_else(|p| p.into_inner());
         let until = yielding
             .entry(session)
@@ -2511,16 +2647,25 @@ impl Handle {
         (now < until).then_some(until)
     }
 
+    /// As if `session` had already waited [`PERSON_FIRST`] for its window.
+    #[cfg(test)]
+    pub(super) fn yielded_long_ago(&self, session: TerminalId) {
+        let mut yielding = self.0.yielding.lock().unwrap();
+        *yielding.get_mut(&session).expect("it yields") -= PERSON_FIRST.as_millis() as u64;
+    }
+
     /// The messages the prompt that gives `message` to its conversation
     /// carries: every one deliverable to its recipient, oldest first, up to
     /// the size of one prompt. An agent cagents hosts takes messages as runs,
     /// one each, so one that takes this one as a message takes it alone.
+    /// Those cagents itself sent wait unless `takes_cagents`.
     fn together(
         &self,
         message: &Message,
         recipient: crate::agent_execution::Lineage,
         now: u64,
         accepts_evidence: bool,
+        takes_cagents: bool,
     ) -> Result<Vec<Message>, String> {
         let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
         let takes_runs = match registry.lineage_agent(recipient)? {
@@ -2532,6 +2677,7 @@ impl Handle {
         }
         let mut waiting = registry.deliverable_to(recipient, now)?;
         drop(registry);
+        waiting.retain(|waiting| takes_cagents || !waiting.from.is_cagents());
         if !waiting.iter().any(|waiting| waiting.id == message.id) {
             waiting.insert(0, message.clone());
         }

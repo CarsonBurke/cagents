@@ -163,6 +163,36 @@ class NativeSlots(unittest.TestCase):
             older.wait(timeout=HANG_GUARD)
             self.assertEqual(self.outcome(newer), "slot 0")
 
+    def test_checkouts_with_three_and_five_slots_share_one_line(self) -> None:
+        # The first three fill the slots both know, whichever they are from.
+        # One at a time: a newer one that met another in line would take slot 3.
+        shared = []
+        for index, slots in enumerate((3, 5, 3)):
+            shared.append(self.take(slots))
+            self.assertEqual(self.outcome(shared[-1]), f"slot {index}")
+        # An older checkout at the head doesn't hide the newer slots.
+        older = self.take(3)
+        self.queued(1)
+        newer = [self.take(5), self.take(5)]
+        self.assertEqual({self.outcome(taker) for taker in newer}, {"slot 3", "slot 4"})
+        self.assertTrue(self.pending(older))
+        # With all five held, a newer slot goes to a waiter that knows it, and
+        # a shared one to the head.
+        behind = self.take(5)
+        self.queued(2)
+        self.release(newer[0])
+        self.assertIn(self.outcome(behind), {"slot 3", "slot 4"})
+        self.assertTrue(self.pending(older))
+        last = self.take(5)
+        self.queued(2)
+        self.release(shared[0])
+        self.assertIn(self.outcome(older), {"slot 0", "slot 1", "slot 2"})
+        self.assertTrue(self.pending(last))
+        self.assertEqual(self.outcome(self.take(5, wait="0")), "status 69")
+        self.release(shared[1])
+        self.assertIn(self.outcome(last), {"slot 0", "slot 1", "slot 2"})
+        self.assertFalse(held(Path(f"{self.lock}.queue")))
+
     def test_a_wait_that_runs_out_leaves_no_slot_or_queue_held(self) -> None:
         holder = self.take(2)
         other = self.take(2)
@@ -213,8 +243,47 @@ class NativeSlots(unittest.TestCase):
             os.close(queue)
             os.close(slot)
 
+    def tool(self, *arguments: str, slots: int = 1, **options) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), *arguments], capture_output=True, text=True,
+                              env={**os.environ, "CAGENTS_EVIDENCE_NATIVE_SLOTS": str(slots)}, timeout=HANG_GUARD, **options)
+
+    def test_a_command_keeps_one_slot_until_everything_it_started_ends(self) -> None:
+        first = self.take(2)
+        self.assertEqual(self.outcome(first), "slot 0")
+        # What the command leaves behind has the descriptor, so the slot too.
+        script = (f"{sys.executable} -I {SCRIPT} owns {self.lock} $CAGENTS_EVIDENCE_SLOT_FD; "
+                  "sleep 600 >/dev/null 2>&1 & echo $!")
+        done = self.tool("run", str(self.lock), "--", "sh", "-c", script, slots=2)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        index, child = done.stdout.split()
+        self.assertEqual(index, "1")
+        self.assertTrue(held(self.slot(1)))
+        os.kill(int(child), signal.SIGKILL)
+        deadline = time.monotonic() + HANG_GUARD
+        while held(self.slot(1)):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+
+    def test_a_commands_pipelines_end_as_they_would_without_it(self) -> None:
+        done = self.tool("run", str(self.lock), "--", "sh", "-c", "yes | head -1")
+        self.assertEqual((done.stdout, done.stderr), ("y\n", ""))
+
+    def test_a_command_that_gets_no_slot_never_runs(self) -> None:
+        self.assertEqual(self.outcome(self.take(1)), "slot 0")
+        done = self.tool("run", "--wait", "0", str(self.lock), "--", "echo", "ran")
+        self.assertEqual((done.returncode, done.stdout), (69, ""))
+        self.assertIn("stayed busy", done.stderr)
+
+    def test_only_the_open_file_that_holds_a_slot_owns_it(self) -> None:
+        self.assertEqual(self.outcome(self.take(1)), "slot 0")
+        with self.slot(0).open("a") as other, (self.lock.parent / "unrelated").open("a") as unrelated:
+            for descriptor in (other.fileno(), unrelated.fileno()):
+                done = self.tool("owns", str(self.lock), str(descriptor), pass_fds=(descriptor,))
+                self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertEqual(self.tool("owns", str(self.lock), "77").returncode, 1)
+
     def test_the_slot_count_is_bounded(self) -> None:
-        for value, status in (("", 0), ("1", 0), ("8", 0), ("0", 2), ("9", 2), ("03", 2), ("x", 2)):
+        for value, status in (("", 0), ("5", 0), ("1", 0), ("8", 0), ("0", 2), ("9", 2), ("03", 2), ("x", 2)):
             result = subprocess.run([sys.executable, "-I", str(SCRIPT), "count"], capture_output=True, text=True,
                                     env={**os.environ, "CAGENTS_EVIDENCE_NATIVE_SLOTS": value})
             self.assertEqual(result.returncode, status, value)

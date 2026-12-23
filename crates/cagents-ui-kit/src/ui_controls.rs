@@ -8,7 +8,7 @@ pub mod button;
 mod checkbox;
 pub use checkbox::{CheckState, Checkbox};
 mod choice_radio;
-pub use choice_radio::{CHOICE_RADIO_WIDTH, Choice, choice_radio};
+pub use choice_radio::{CHOICE_RADIO_WIDTH, Choice, choice_radio, radio_mark};
 mod culled_column;
 mod decorative;
 pub use culled_column::{CulledColumn, culled_column, keep_in_place};
@@ -61,9 +61,8 @@ pub use trailing::{trailing, trailing_keeping};
 mod usage_chart;
 pub use usage_chart::{UsageChartData, usage_chart};
 mod yielding;
+pub use crate::moment::{Calendar, Recent, recorded_ms, timestamp_ms};
 pub use yielding::yielding;
-mod moment;
-pub use moment::{Calendar, Recent, recorded_ms, timestamp_ms};
 
 pub use display::{
     COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,

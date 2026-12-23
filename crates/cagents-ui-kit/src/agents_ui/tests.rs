@@ -678,7 +678,13 @@ fn a_limit_is_told_in_words_that_stay_true_after_it_resets() {
         says(stopped(None, Some("6pm")), NOW),
         "Ran out of usage. Claude Code said it resets 6pm."
     );
-    assert_eq!(says(stopped(None, None), NOW), "Ran out of usage");
+    assert_eq!(says(stopped(None, None), NOW), "Out of usage");
+    // Helpers still at work make its chat look busy, not able to go on.
+    for state in [ActivityState::Working, ActivityState::Background] {
+        let mut busy = stopped(None, None);
+        busy.session.state = state;
+        assert_eq!(says(busy, NOW), "Out of usage");
+    }
 }
 
 /// The listing says a chat failed or ran out until its next turn, so what the

@@ -65,12 +65,11 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UpdateSuspension,
+    AgentRunUpdateRisk, EARLIER_MESSAGES, HeldRun, UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
 pub(super) mod automation_prompts;
-pub(in crate::host) mod automation_steward;
 mod native_actor;
 mod native_actor_collection;
 mod native_actor_retirement;
@@ -90,6 +89,7 @@ mod navigation;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;
+mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
 mod terminal_owners;
@@ -102,7 +102,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 65;
+const SCHEMA_VERSION: u32 = 67;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -135,6 +135,8 @@ const CHANNEL_CREATOR_SCHEMA: u32 = 64;
 /// Automations can steward queued candidates, keeping compact receipts after
 /// history pruning and per-firing verified checkout overrides.
 const AUTOMATION_STEWARD_SCHEMA: u32 = 65;
+/// Nothing stewards queued candidates any more.
+const STEWARD_QUEUE_RETIRED_SCHEMA: u32 = 67;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -2244,8 +2246,16 @@ fn migrate_through(
         schema::migration_checkpoint(CHANNEL_CREATOR_SCHEMA)?;
     }
     if version < AUTOMATION_STEWARD_SCHEMA && target >= AUTOMATION_STEWARD_SCHEMA {
-        automation_steward::migrate(tx)?;
+        retired_automation_steward::migrate(tx)?;
         schema::migration_checkpoint(AUTOMATION_STEWARD_SCHEMA)?;
+    }
+    if version < 66 && target >= 66 {
+        execution::limits::migrate(tx)?;
+        schema::migration_checkpoint(66)?;
+    }
+    if version < STEWARD_QUEUE_RETIRED_SCHEMA && target >= STEWARD_QUEUE_RETIRED_SCHEMA {
+        retired_automation_steward::remove(tx)?;
+        schema::migration_checkpoint(STEWARD_QUEUE_RETIRED_SCHEMA)?;
     }
     Ok(())
 }

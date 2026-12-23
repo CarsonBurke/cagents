@@ -256,6 +256,7 @@ fn a_large_state_lists_in_a_bounded_page() {
                  `cagents ls --project NAME` lists one project's;\n      \
                  `cagents transcript SESSION` reads one; \
                  `cagents send SESSION MESSAGE` messages one;\n      \
+                 `cagents work show 123` says who holds pull request 123;\n      \
                  `cagents account list` shows what is left of every account"
         ),
         "{human}"
@@ -1225,7 +1226,8 @@ fn a_listing_says_how_many_prompt_answering_sessions_it_left_out() {
     assert_eq!(
         hint(human("cagents", Scope::All, 1, WIDE)),
         "hint: `cagents transcript SESSION` reads one; `cagents send SESSION MESSAGE` \
-             messages one; `cagents ls --all` also lists 1 permission-answering session"
+             messages one; `cagents work show 123` says who holds pull request 123; \
+             `cagents ls --all` also lists 1 permission-answering session"
     );
     // The daemon serves a directory's listing as its project's, and the
     // count is that project's, not every project's.
@@ -1382,6 +1384,7 @@ fn listings_end_with_the_commands_that_follow_from_them() {
         listed.ends_with(
             "\nhint: `cagents transcript SESSION` reads one; \
                  `cagents send SESSION MESSAGE` messages one; \
+                 `cagents work show 123` says who holds pull request 123; \
                  `cagents ls --all` lists every project"
         ),
         "{listed}"
@@ -1396,6 +1399,7 @@ fn listings_end_with_the_commands_that_follow_from_them() {
         who.ends_with(
             "\nhint: `cagents --device fw16 transcript SESSION` reads one; \
                  `cagents --device fw16 send SESSION MESSAGE` messages one; \
+                 `cagents --device fw16 work show 123` says who holds pull request 123; \
                  `cagents --device fw16 ls --channel` lists your channel, including ended sessions"
         ),
         "{who}"

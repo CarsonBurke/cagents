@@ -24,6 +24,8 @@ pub(in crate::host) use account_recovery::{
     AutomaticSwitch, DirectResume, can_resume_parked_direct, can_resume_stopped_login,
     recover_account, reopened_unnamed_login, resume_direct,
 };
+#[cfg(test)]
+pub(in crate::host) use account_recovery::{REACHED, Reached};
 mod lost_execution;
 pub(in crate::host) use lost_execution::lost_processes;
 use lost_execution::*;
@@ -822,8 +824,17 @@ fn changed_for_instance(
             }
             return;
         }
+        if matches!(update, Update::QueueEnded) {
+            let original = stream.session.clone();
+            let current = stream.current_session();
+            let execution = stream.execution_instance;
+            let handle = stream.handle.clone();
+            drop(stream);
+            save_ended_queue(&host, &original, current, execution, &handle);
+            return;
+        }
         if let Update::TurnStarted { generation } = &update {
-            super::unfinished::turn_started(&host, id, *generation);
+            super::unfinished::turn_started(&host, id, *generation, &predecessors);
             if let Some(notifications) = host.services().notifications() {
                 notifications.session_started_turn(id, predecessors);
             }
@@ -867,14 +878,15 @@ fn changed_for_instance(
         }
         if let Some(notifications) = host.services().notifications()
             && stream.handle.actor_identity().is_none()
-            && !host.services().sandbox_approvals().has_pending(id)
             && matches!(
                 &update,
                 Update::Activity { state, .. }
                     if state.at_rest() || *state == crate::agent::ActivityState::Working
             )
         {
-            notifications.clear_session_waiting(id);
+            host.services()
+                .sandbox_approvals()
+                .settle_provider_waiting(&stream.session, &notifications);
         }
         if let Update::Attention(evidence) | Update::AttentionContext { evidence, .. } = &update {
             if evidence.kind == crate::notifications::Kind::Failed {
@@ -893,6 +905,7 @@ fn changed_for_instance(
                 notifications.record(event);
             }
             if evidence.kind == crate::notifications::Kind::Waiting {
+                host.services().sandbox_approvals().provider_waiting(id);
                 host.watchers().mobile_sessions_changed();
             }
             return;

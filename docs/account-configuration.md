@@ -265,6 +265,41 @@ conversation is a chat too, and naming an account at its launch chooses it. A
 chat saved before cagents recorded that choice may move if Automatic chose its
 account or it is on the provider's default.
 
+When the account runs out during a turn, the chat does not wait for that
+message. It moves to an account with usage left and is asked once to finish the
+turn. One line in the chat says what happened, such as "Continued on Work.
+Personal is out until Tuesday." The move first waits for the chat's subagents,
+open questions and queued messages, and for up to three minutes for commands it
+left running in the background. What cagents scheduled for the chat goes with
+it; a chat whose own provider keeps a wakeup or job stays where it is, since
+the move would cancel it.
+
+Sending a message or closing the chat keeps it from being asked to finish, and
+once it works again Stop stops it as usual. The message goes to an account with
+usage left, and takes the chat there. With none left it stays in the composer,
+and the chat waits for you to send it. A message you lined up before the
+account ran out follows the finished turn. If the chat's process has already ended
+by then, the chat still arrives under the other account and waits for you
+there, or is closed there; a message sent in that moment is refused and stays
+in the composer. The chat does not return to an account before that account's usage
+does. All of this happens within ten minutes of the chat coming to rest, with
+its turn and its subagents finished and its questions answered: one that still
+waits then, or has found no account with usage left, is left to you.
+
+An agent's run goes on the same way and stays the same run, so whoever waits
+for it gets its real result. It also goes on where it is, if its own account
+has usage again first. Where the agent must keep its account, or no other has
+usage left once the agent's subagents and commands have finished, the run fails
+with the limit that stopped it instead of waiting for a reset. So does one that
+limits have stopped five times, each within ten minutes of the last, and one
+whose conversation you move or reopen yourself, or that the daemon has to
+reopen, before the run goes on: it would start again by itself, perhaps with
+other permissions than it had.
+
+Codex can refuse a turn at the limit before it begins. An agent's run is then
+sent again whole, since the conversation never had its prompt. Your own chat
+waits for you to send the message again.
+
 The daemon fences the exact idle actor, transfers only that conversation's
 transcript to the alternate home, and requires the provider to confirm the same
 conversation before saving the change and sending the untouched message. Busy
