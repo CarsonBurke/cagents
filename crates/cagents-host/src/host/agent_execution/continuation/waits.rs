@@ -25,7 +25,7 @@ use super::{
 use crate::{
     account::AccountId,
     agent::Provider,
-    agent_execution::{HostedSession, directory::UsageLimit},
+    agent_execution::{HostedSession, directory::UsageLimit, same_chat_process},
     chat::{Launch, Session, Snapshot},
     host::{
         chat::Availability,
@@ -826,6 +826,15 @@ impl Attempt<'_> {
                 };
                 let Some(HostedSession::Chat(source)) = &agent.session else {
                     return Err("its agent has no conversation".into());
+                };
+                // The agent's record can lack the ID its provider confirmed,
+                // as a Claude agent's does, and no pane may show it.
+                let source = if source.launch.session_id.is_none()
+                    && same_chat_process(source, &self.wait.session)
+                {
+                    &self.wait.session
+                } else {
+                    source
                 };
                 Some(resume(host, &registry, &agent, source)?.id)
             } else {
