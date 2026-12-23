@@ -3537,6 +3537,17 @@ fn close_with_target_inner(
     authority.require_current(host, &target)?;
     // Keep the closed record retryable until durable process retirement succeeds.
     ending.end(host, &source)?;
+    if ending == Ending::Closed {
+        // An agent held since the last daemon is still bound to the descriptor
+        // that one issued, which the lineage above covers.
+        for retained in &sources {
+            if let crate::agent_execution::HostedSession::Chat(current) = retained
+                && !crate::agent_execution::same_chat_process(current, &source)
+            {
+                ending.end(host, current)?;
+            }
+        }
+    }
     remove_closed_resident(
         host,
         &proof,
