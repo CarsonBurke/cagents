@@ -58,6 +58,8 @@ struct QuestionIds {
     submit: widget::Id,
     /// Review / Finish review, which opens the review popover.
     review: widget::Id,
+    /// Merge, which asks whether to.
+    merge: widget::Id,
     /// The existing-checkout offer's answers, asked beneath the summary
     /// while the review popover may ask its own, and Check out pull
     /// request, which asks it.
@@ -75,6 +77,7 @@ impl Default for QuestionIds {
             discard_in_composer: widget::Id::unique(),
             submit: widget::Id::unique(),
             review: widget::Id::unique(),
+            merge: widget::Id::unique(),
             offer_dismiss: widget::Id::unique(),
             offer_confirm: widget::Id::unique(),
             checkout: widget::Id::unique(),
@@ -390,7 +393,9 @@ impl Action {
                 | Self::CacheSaved { .. }
                 | Self::ViewedApplied { .. }
                 | Self::ViewedBatchSummary { .. }
-                | Self::Merging(merging::Action::Answered { .. })
+                | Self::Merging(
+                    merging::Action::Answered { .. } | merging::Action::Proposed { .. }
+                )
                 | Self::Discussion(
                     discussion_ui::Action::Loaded { .. }
                         | discussion_ui::Action::Finished { .. }
@@ -5061,8 +5066,17 @@ pub struct ScriptedApi {
     pub searches: std::sync::Mutex<Vec<(String, Option<String>)>>,
     /// What a refresh says of a pull request beyond its context and files.
     pub refreshed: std::sync::Mutex<Option<(PullRequest, crate::github::Mergeability)>>,
-    /// The commit and method of each merge asked for.
-    pub merges: std::sync::Mutex<Vec<(String, crate::github::MergeMethod)>>,
+    /// The commit, method and message of each merge asked for.
+    #[allow(clippy::type_complexity)]
+    pub merges: std::sync::Mutex<
+        Vec<(
+            String,
+            crate::github::MergeMethod,
+            Option<crate::github::MergeMessage>,
+        )>,
+    >,
+    /// What GitHub would have a merge's commit say, or why it can't tell.
+    pub merge_message: std::sync::Mutex<Result<Option<crate::github::MergeMessage>, String>>,
     pub merge_outcome: std::sync::Mutex<ReviewMutationOutcome<()>>,
 }
 
@@ -5086,6 +5100,7 @@ impl ScriptedApi {
             searches: Default::default(),
             refreshed: Default::default(),
             merges: Default::default(),
+            merge_message: std::sync::Mutex::new(Ok(None)),
             merge_outcome: std::sync::Mutex::new(ReviewMutationOutcome::Applied(())),
         }
     }
@@ -5108,15 +5123,33 @@ impl GitHubReviewApi for ScriptedApi {
         })
     }
 
+    fn proposed_merge_message(
+        &self,
+        _repository: &GitHubRepoKey,
+        _pull_request_id: &str,
+        _method: crate::github::MergeMethod,
+        _cancellation: &CancellationToken,
+    ) -> Result<Option<crate::github::MergeMessage>, crate::github::GitHubError> {
+        self.merge_message
+            .lock()
+            .unwrap()
+            .clone()
+            .map_err(crate::github::GitHubError::Inspection)
+    }
+
     fn merge_pull_request(
         &self,
         _repository: &GitHubRepoKey,
         _pull_request_id: &str,
         head: &str,
         method: crate::github::MergeMethod,
+        message: Option<&crate::github::MergeMessage>,
         _cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<()>, crate::github::GitHubError> {
-        self.merges.lock().unwrap().push((head.to_owned(), method));
+        self.merges
+            .lock()
+            .unwrap()
+            .push((head.to_owned(), method, message.cloned()));
         Ok(self.merge_outcome.lock().unwrap().clone())
     }
 

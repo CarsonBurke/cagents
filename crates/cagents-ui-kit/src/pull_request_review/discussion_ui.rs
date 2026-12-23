@@ -1385,12 +1385,13 @@ impl State {
         )
     }
 
-    /// What Escape does to the open review popover, as its surface answers
-    /// it: see [`Self::review_close`].
+    /// What Escape does to the open popover of the summary's controls, as its
+    /// surface answers it: see [`Self::review_close`].
     pub fn review_escape(&self) -> Option<super::Action> {
         self.discussion
             .review_open
             .then(|| self.review_action(self.review_close().dismiss()))
+            .or_else(|| self.merge_escape())
     }
 
     /// The control that opens the review popover, where Escape returns.

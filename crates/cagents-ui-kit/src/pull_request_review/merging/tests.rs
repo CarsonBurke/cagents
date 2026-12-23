@@ -41,13 +41,54 @@ fn reviewing(merge: Mergeability) -> (State, Arc<ScriptedApi>) {
     (state, api)
 }
 
-fn press(state: &mut State) {
-    let pressed = press_named(|| state.summary(false), "Merge").expect("Merge is there");
-    assert!(!pressed.is_empty(), "Merge can be pressed");
+fn act(state: &mut State, pressed: Option<Vec<super::super::Action>>, name: &str) {
+    let pressed = pressed.unwrap_or_else(|| panic!("{name} is there"));
+    assert!(!pressed.is_empty(), "{name} can be pressed");
     for action in pressed {
         let task = state.update_inner(action);
         settle(state, task);
     }
+}
+
+fn ask(state: &mut State) {
+    let pressed = press_named(|| state.summary(false), "Merge");
+    act(state, pressed, "Merge");
+}
+
+/// Presses the control named `name` in the question.
+fn answer(state: &mut State, name: &str) {
+    let pressed = press_named(|| state.merge_question().expect("it asks"), name);
+    act(state, pressed, name);
+}
+
+/// Merges, by the question it asks first.
+fn press(state: &mut State) {
+    ask(state);
+    answer(state, "Squash and merge");
+}
+
+/// Sends the merge that was asked for and gives its answer, still to come.
+fn send(state: &mut State) -> ActionTask {
+    ask(state);
+    let head = state.asked_message().expect("it asks").head.clone();
+    state.update_merging(Action::Confirm { head })
+}
+
+fn says(title: &str, body: &str) -> Option<MergeMessage> {
+    Some(MergeMessage {
+        title: title.into(),
+        body: body.into(),
+    })
+}
+
+fn asked(state: &State) -> Vec<String> {
+    element_texts(state.merge_question().expect("it asks"))
+}
+
+fn typed(text: &str) -> Action {
+    Action::Body(text_editor::Action::Edit(text_editor::Edit::Paste(
+        Arc::new(text.to_owned()),
+    )))
 }
 
 /// Whether the control named `name` is there and does something.
@@ -66,7 +107,7 @@ fn a_press_merges_the_commit_that_is_shown() {
     press(&mut state);
     assert_eq!(
         *api.merges.lock().unwrap(),
-        [("a".repeat(40), MergeMethod::Squash)]
+        [("a".repeat(40), MergeMethod::Squash, None)]
     );
     assert_eq!(
         state.target().unwrap().pull_request.state.0,
@@ -77,14 +118,136 @@ fn a_press_merges_the_commit_that_is_shown() {
     assert!(state.merge_control(false).is_none());
 }
 
+/// What the person is shown is what is sent: GitHub's message without the
+/// lines that credit an AI, which they can put back, and with their changes.
+#[test]
+fn the_question_shows_the_message_that_is_sent() {
+    let credit = "Co-authored-by: Claude <claude@example.com>";
+    let proposed = format!("* Turn them\n\nCo-authored-by: Ann <ann@example.com>\n{credit}");
+    let kept = "* Turn them\n\nCo-authored-by: Ann <ann@example.com>";
+    let title = "Keep labels upright (#1)";
+    let asking = || {
+        let (mut state, api) = reviewing(READY);
+        *api.merge_message.lock().unwrap() = Ok(says(title, &proposed));
+        ask(&mut state);
+        assert!(api.merges.lock().unwrap().is_empty(), "it asks first");
+        (state, api)
+    };
+    let sent = |api: &ScriptedApi| api.merges.lock().unwrap()[0].2.clone();
+
+    let (mut state, api) = asking();
+    assert!(asked(&state).contains(&"Left out 1 line crediting an AI.".to_owned()));
+    answer(&mut state, "Squash and merge");
+    assert_eq!(sent(&api), says(title, kept));
+    assert!(state.merge_question().is_none());
+
+    let (mut state, api) = asking();
+    answer(&mut state, "Put back");
+    assert!(press_named(|| state.merge_question().unwrap(), "Put back").is_none());
+    answer(&mut state, "Squash and merge");
+    assert_eq!(sent(&api), says(title, &proposed));
+
+    let (mut state, api) = asking();
+    drop(state.update_merging(Action::Title("  Upright labels ".into())));
+    drop(state.update_merging(Action::Body(text_editor::Action::SelectAll)));
+    drop(state.update_merging(typed("Mine")));
+    answer(&mut state, "Squash and merge");
+    assert_eq!(sent(&api), says("Upright labels", "Mine"));
+
+    let (mut state, api) = asking();
+    drop(state.update_merging(Action::Title(" ".into())));
+    let head = "a".repeat(40);
+    drop(state.update_merging(Action::Confirm { head }));
+    assert!(api.merges.lock().unwrap().is_empty(), "it needs a title");
+}
+
+/// A message the person changed is there again after another pull request, and
+/// one they didn't is read anew.
+#[test]
+fn a_changed_message_waits_until_its_pull_request_is_merged() {
+    let (mut state, api) = reviewing(READY);
+    *api.merge_message.lock().unwrap() = Ok(says("One (#1)", ""));
+    ask(&mut state);
+    drop(state.update_merging(Action::Close));
+    assert!(state.merge_question().is_none());
+    assert!(state.merging.messages.is_empty());
+
+    ask(&mut state);
+    drop(state.update_merging(typed("Why")));
+    drop(state.update(super::super::Action::Open(target(2))));
+    assert!(state.merge_question().is_none(), "it isn't asked of #2");
+    drop(state.update_merging(typed("Lost?")));
+    drop(state.update(super::super::Action::Open(target(1))));
+    finish_load(
+        &mut state,
+        Loaded {
+            merge: Some(READY),
+            ..loaded(Vec::new(), Vec::new())
+        },
+    );
+    assert!(state.merge_question().is_none(), "nor again by itself");
+    press(&mut state);
+    assert_eq!(api.merges.lock().unwrap()[0].2, says("One (#1)", "Why"));
+    assert!(state.merging.messages.is_empty());
+}
+
+#[test]
+fn a_message_that_could_not_be_read_can_be_asked_for_again() {
+    let (mut state, api) = reviewing(READY);
+    *api.merge_message.lock().unwrap() = Err("offline".into());
+    ask(&mut state);
+    assert!(asked(&state).iter().any(|text| text.contains("offline")));
+    let head = "a".repeat(40);
+    drop(state.update_merging(Action::Confirm { head }));
+    assert!(api.merges.lock().unwrap().is_empty());
+
+    *api.merge_message.lock().unwrap() = Ok(says("One (#1)", ""));
+    answer(&mut state, "Try again");
+    answer(&mut state, "Squash and merge");
+    assert_eq!(api.merges.lock().unwrap()[0].2, says("One (#1)", ""));
+}
+
+/// The question names a commit, and merges no other.
+#[test]
+fn commits_that_arrive_while_it_asks_are_not_merged() {
+    let (mut state, api) = reviewing(READY);
+    ask(&mut state);
+    state.context.as_mut().unwrap().head_oid = "d".repeat(40);
+    assert!(
+        asked(&state)
+            .iter()
+            .any(|text| text.contains("new commits"))
+    );
+    for head in ["a", "d"] {
+        let head = head.repeat(40);
+        drop(state.update_merging(Action::Confirm { head }));
+    }
+    assert!(api.merges.lock().unwrap().is_empty());
+}
+
+#[test]
+fn escape_and_cancel_put_the_question_away() {
+    let (mut state, _) = reviewing(READY);
+    assert!(state.review_escape().is_none());
+    ask(&mut state);
+    let escape = state.review_escape().expect("Escape answers it");
+    drop(state.update(escape));
+    assert!(state.merge_question().is_none());
+    assert!(state.review_escape().is_none());
+    ask(&mut state);
+    answer(&mut state, "Cancel");
+    assert!(state.merge_question().is_none());
+}
+
 #[test]
 fn a_second_press_sends_nothing_while_the_first_is_under_way() {
     let (mut state, api) = reviewing(READY);
-    let first = state.update_merging(Action::Merge);
+    let first = send(&mut state);
     assert!(element_texts(state.summary(false)).contains(&"Merging…".to_owned()));
     assert!(!can_press(&state, "Merging…"));
-    let second = state.update_merging(Action::Merge);
+    let second = state.update_merging(Action::Ask);
     settle(&mut state, second);
+    assert!(state.merge_question().is_none());
     assert!(api.merges.lock().unwrap().is_empty());
     settle(&mut state, first);
     assert_eq!(api.merges.lock().unwrap().len(), 1);
@@ -176,7 +339,7 @@ fn a_merge_goes_on_and_is_answered_for_after_the_person_moves_on() {
     ] {
         let (mut state, api) = reviewing(READY);
         *api.merge_outcome.lock().unwrap() = outcome;
-        let merging = state.update_merging(Action::Merge);
+        let merging = send(&mut state);
         drop(state.update(super::super::Action::Open(target(2))));
         settle(&mut state, merging);
         assert_eq!(
@@ -265,8 +428,9 @@ fn a_pull_request_that_is_not_ready_says_why() {
         "{texts:?}"
     );
     assert!(!can_press(&state, "Merge"));
-    let sent = state.update_merging(Action::Merge);
-    settle(&mut state, sent);
+    let asked = state.update_merging(Action::Ask);
+    settle(&mut state, asked);
+    assert!(state.merge_question().is_none());
     assert!(api.merges.lock().unwrap().is_empty());
 }
 
