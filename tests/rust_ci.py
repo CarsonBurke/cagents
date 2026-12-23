@@ -321,6 +321,8 @@ class Running(unittest.TestCase):
                 return 0
 
             with mock.patch.dict(os.environ, {"RUST_CI_OUT": str(out)}), mock.patch.object(ci, "run", run), \
+                    mock.patch.object(ci, "run_in_two", lambda command, out, environment, longest: run(
+                        command, out / "test.log", environment)), \
                     mock.patch.object(ci, "lane_environment", lambda lane: {}), \
                     contextlib.redirect_stderr(io.StringIO()) as error:
                 self.assertEqual([ci.main([step, "host"]) for step in ("build", "test")], [0, 0])
@@ -332,6 +334,49 @@ class Running(unittest.TestCase):
                 (out / "host-helper").write_text("")
                 self.assertEqual((ci.main(["test", "host"]), len(runs)), (2, 3))
                 self.assertIn("no daemon for the tests to start", error.getvalue())
+
+    def test_the_longest_program_runs_beside_the_others_and_each_runs_once(self):
+        # A Cargo that starts three programs through its runner, one after another, and ends as the last failure.
+        cargo = f"""#!{sys.executable}
+import os, shlex, subprocess, sys
+ended = 0
+for name in ("first-0a1b", "long_one-0a1b", "long_one_more-0a1b"):
+    print("Running", name, flush=True)
+    here = os.path.dirname(os.path.abspath(__file__))
+    ended = subprocess.run([*shlex.split(os.environ[{ci.RUNNER!r}]), here + "/" + name, "--show-output"],
+                           cwd=here + "/in", env={{**os.environ, "CARGO_BIN_EXE_my-tool": "x"}}).returncode or ended
+sys.exit(ended)
+"""
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as home, \
+                mock.patch.object(sys, "stdout", mock.Mock(buffer=io.BytesIO())) as shown:
+            home = Path(home)
+            (home / "in").mkdir()
+            waits = "for _ in $(seq 100); do [ -e ../%s ] && break; sleep 0.1; done; [ -e ../%s ] || exit 9; "
+            # The longest and the first each end only once the other has started.
+            for name, does in (("cargo", None), ("first-0a1b", ": > ../first; " + waits % (("long",) * 2)),
+                               ("long_one-0a1b", ": > ../long; " + waits % (("first",) * 2)),
+                               ("long_one_more-0a1b", f"env | grep -e ^CARGO_BIN -e ^{ci.RUNNER}; ")):
+                (home / name).write_text(cargo if does is None else f'#!/bin/sh\n{does}echo "$1 ran" >> "$0.ran"; echo "said by ${{0##*/}}"\n')
+                (home / name).chmod(0o755)
+            self.assertEqual(ci.run_in_two([str(home / "cargo")], home, dict(os.environ), "long_one"), 0)
+            for name in ("first", "long_one", "long_one_more"):
+                self.assertEqual((home / f"{name}-0a1b.ran").read_text(), "--show-output ran\n")
+            elsewhere = "rust-ci: runs in the other part of this lane\n"
+            longest = f"Running first-0a1b\n{elsewhere}Running long_one-0a1b\nsaid by long_one-0a1b\nRunning long_one_more-0a1b\n{elsewhere}"
+            others = (f"Running first-0a1b\nsaid by first-0a1b\nRunning long_one-0a1b\n{elsewhere}Running long_one_more-0a1b\n"
+                      "CARGO_BIN_EXE_my-tool=x\nsaid by long_one_more-0a1b\n")
+            self.assertEqual([(home / f"{part}.log").read_text() for part in ("test", "test-others")], [longest, others])
+            self.assertEqual(shown.buffer.getvalue().decode(), longest + others)
+            # A failure in either part is the step's.
+            for name in ("first", "long_one"):
+                was = (home / f"{name}-0a1b").read_text()
+                (home / f"{name}-0a1b").write_text(was + "exit 101\n")
+                self.assertEqual(ci.run_in_two([str(home / "cargo")], home, dict(os.environ), "long_one"), 101)
+                (home / f"{name}-0a1b").write_text(was)
+
+    def test_the_longest_program_is_one_the_lane_has(self):
+        for lane, longest in ci.LONGEST.items():
+            self.assertIn(longest.replace("_", "-"), ci.lane_command(ROOT, lane))
 
     def test_a_command_that_answers_adds_the_rest_to_the_log(self):
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, mock.patch.object(sys, "stdout", mock.Mock()):
@@ -478,6 +523,29 @@ class Verdicts(unittest.TestCase):
         self.assertEqual([(entry["target"], entry["test"]) for entry in found["failed_tests"]],
                          [("-p cagents --lib", "a::one"), ("-p cagents-cli --test cli_contracts", "contract"),
                           ("-p cagents-cli --test cli_contracts", "other::contract - should panic")])
+
+    def test_a_lane_tested_in_two_parts_is_judged_by_both(self):
+        def judged(longest, others, *logs):
+            self.verdict(0, longest)
+            for part, log in zip(("test", "test-others"), logs):
+                (self.out / f"{part}.log").write_text(log)
+            (self.out / "test-others.exit").unlink(missing_ok=True)
+            if others is not None:
+                (self.out / "test-others.exit").write_text(f"{others}\n")
+            return ci.verdict(SHA, "host", self.out)
+
+        for longest, others, result in ((0, 0, "passed"), (101, 0, "failed"), (0, 101, "failed"), (0, None, "none"),
+                                        (None, 101, "none"), (0, 137, "none"), (101, 2, "none")):
+            with self.subTest(longest=longest, others=others):
+                self.assertEqual(judged(longest, others)["result"], result)
+        self.assertEqual(judged(1, 1, CLOSING, CLOSING)["step"], "lint")
+        # Each log's results pair with its own closing list, whatever the other holds.
+        own = FAILED.replace("`-p cagents --lib`", "`-p cagents-host --lib`").replace("a::one", "h::one")
+        for logs in ((own, FAILED), (FAILED, own)):
+            found = judged(101, 101, *logs)
+            self.assertIn({"target": "-p cagents-host --lib", "test": "h::one"}, found["failed_tests"])
+            self.assertIn({"target": "-p cagents --lib", "test": "a::one"}, found["failed_tests"])
+            self.assertEqual(len(found["failed_targets"]), 4)
 
     def test_a_crashed_harness_is_named_and_leaves_the_others_unpaired(self):
         for log in (CRASHED, MISLEADING):
