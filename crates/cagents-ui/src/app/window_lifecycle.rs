@@ -699,11 +699,16 @@ impl Cagents {
         action: InspectorAction,
     ) -> Task<Message> {
         match action {
-            InspectorAction::Resize { width } => {
-                self.settings.inspector_width = inspector_width(width);
+            InspectorAction::Resize { card, width } => {
+                self.resize_pane_inspector(card, width);
                 Task::none()
             }
+            InspectorAction::SetOpen { card, open: false } => self.close_pane_inspector(card),
+            InspectorAction::SetOpen { card, open: true } => {
+                self.set_pane_inspector_open(card, true)
+            }
             InspectorAction::ResizeFinished => {
+                self.pane_inspectors.finish_drag();
                 // Settings, if open, steps from the dragged width.
                 self.settings_ui.draft.set(
                     SettingsField::InspectorWidth,
@@ -1137,15 +1142,21 @@ impl Cagents {
         }
     }
 
+    /// What the person wrote that only this window has, which would go with
+    /// it however it goes: closed, or restarted by an update.
+    pub(super) fn draft_blocker(&self) -> Option<&'static str> {
+        self.automation_ui
+            .draft_close_blocker()
+            .or_else(|| self.commands.pane.draft_close_blocker())
+            .or_else(|| self.feedback_close_blocker())
+    }
+
     pub(super) fn window_close_transient_blocker(&self) -> Option<&'static str> {
         if self.operation_recovery_pending() {
             return Some("Finish or resolve the retained file operations.");
         }
 
-        if let Some(blocker) = self.automation_ui.draft_close_blocker() {
-            return Some(blocker);
-        }
-        if let Some(blocker) = self.commands.pane.draft_close_blocker() {
+        if let Some(blocker) = self.draft_blocker() {
             return Some(blocker);
         }
         if self.device_ui.dirty() {

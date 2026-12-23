@@ -1307,6 +1307,48 @@ pub struct AppSettings {
     /// conversation changes what they start with.
     #[serde(default)]
     pub new_agents: NewAgents,
+    /// The widths chosen for inspectors where [`Self::inspector_width`] is
+    /// not what decides.
+    #[serde(default)]
+    pub inspector_fit: InspectorFit,
+}
+
+/// How wide the person dragged an inspector in panes with less room than
+/// [`AppSettings::inspector_width`] is for, by about how wide the pane is.
+/// Absent, an inspector takes a part of its pane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InspectorFit {
+    /// In the narrowest panes that dock one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub narrow_width: Option<f32>,
+    /// In a pane about 1000 pixels wide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub medium_width: Option<f32>,
+    /// In a pane about 1270 pixels wide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wide_width: Option<f32>,
+    /// Floating over a pane too narrow to dock it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floating_width: Option<f32>,
+}
+
+impl InspectorFit {
+    /// Whether every width is one an inspector can have.
+    pub fn is_valid(&self) -> bool {
+        [
+            self.narrow_width,
+            self.medium_width,
+            self.wide_width,
+            self.floating_width,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|width| {
+            (layout_metrics::INSPECTOR_MIN_WIDTH..=layout_metrics::INSPECTOR_MAX_WIDTH)
+                .contains(&width)
+        })
+    }
 }
 
 /// What new agents start with, beyond each provider's own model, effort and
@@ -1367,6 +1409,7 @@ impl Default for AppSettings {
             chat_permission_modes: BTreeMap::new(),
             chat_model_preferences: BTreeMap::new(),
             new_agents: NewAgents::default(),
+            inspector_fit: InspectorFit::default(),
             schema_version: SETTINGS_SCHEMA_VERSION,
             palette_recents: Vec::new(),
             max_hot_cards: 6,
@@ -2686,7 +2729,12 @@ impl AppSettings {
             .contains(&self.inspector_width)
         {
             return Err(SettingsError::Invalid(
-                "inspector_width must be between 320 and 480",
+                "inspector_width must be between 200 and 480",
+            ));
+        }
+        if !self.inspector_fit.is_valid() {
+            return Err(SettingsError::Invalid(
+                "inspector_fit widths must be between 200 and 480",
             ));
         }
         if !(0.25..=1.0).contains(&self.chat_content_fraction) {

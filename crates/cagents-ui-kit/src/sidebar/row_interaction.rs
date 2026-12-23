@@ -1,5 +1,5 @@
 use super::{HEADER_ACTION_WIDTH, PROJECT_HEADER_HEIGHT, ProjectId, SidebarAction, SidebarFilter};
-use crate::interaction::PinnedHeaders;
+use crate::interaction::{PinnedHeaders, RowMark};
 use cosmic::iced::advanced::Renderer as _;
 #[cfg(target_os = "linux")]
 use cosmic::iced::event::{PlatformSpecific, wayland};
@@ -117,12 +117,7 @@ fn record_rectangle(pass: HeaderPass, rectangle: Rectangle, layout: Layout<'_>) 
     });
 }
 
-/// Widget-operation context is scoped to members of this actual group.
-/// Header targets themselves do not inherit their own sticky obstruction.
-pub(super) enum RevealInset {
-    Enter(f32),
-    Exit,
-}
+pub(super) use crate::sticky_tree::RevealInset;
 
 fn sticky_header_bounds(group: Rectangle, height: f32, top: f32) -> Rectangle {
     Rectangle {
@@ -176,6 +171,21 @@ enum Kind {
     Actions {
         reserve: f32,
     },
+    /// One control of a list whose rows keep the keyboard as others come and
+    /// go.
+    Listed {
+        mark: RowMark,
+        keys: Option<Box<RowKeys>>,
+    },
+}
+
+/// What Space and Delete do on a control. A key with nothing to do is left
+/// alone.
+pub(super) struct RowKeys {
+    pub(super) space: Option<SidebarAction>,
+    pub(super) delete: Option<SidebarAction>,
+    /// Says so to a screen reader, where the control doesn't already.
+    pub(super) described: Option<&'static str>,
 }
 
 /// How near a drag must come to the list's top or bottom to scroll it.
@@ -391,6 +401,22 @@ impl<'a> RowInteraction<'a> {
         })
     }
 
+    /// `control`, whose only focusable is the one `mark` names, answers
+    /// `keys` while it has the keyboard.
+    pub(super) fn listed(
+        control: Element<'a, SidebarAction>,
+        mark: RowMark,
+        keys: Option<RowKeys>,
+    ) -> Element<'a, SidebarAction> {
+        Element::new(Self {
+            children: vec![control],
+            kind: Kind::Listed {
+                mark,
+                keys: keys.map(Box::new),
+            },
+        })
+    }
+
     fn capture_viewport_origin(&self, layout: Layout<'_>) {
         if let Kind::FilteredScroll { viewport, .. } = &self.kind {
             // The scrollable is this wrapper's direct child. Its viewport
@@ -407,6 +433,7 @@ impl<'a> RowInteraction<'a> {
             Kind::Selectable { .. }
                 | Kind::WorktreeDisclosure { .. }
                 | Kind::Actions { .. }
+                | Kind::Listed { .. }
                 | Kind::Search { .. }
         )
     }
@@ -422,7 +449,7 @@ impl<'a> RowInteraction<'a> {
             Kind::WorktreeDisclosure { project, .. } => {
                 focus.1 = Some(super::worktree_group_focus_id(project))
             }
-            Kind::Actions { .. } => {}
+            Kind::Actions { .. } | Kind::Listed { .. } => {}
             Kind::Search { .. } => focus.1 = Some(super::search_focus_id()),
             _ => return,
         }
@@ -681,6 +708,9 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                 header.bounds() - header.virtual_offset(),
             );
         }
+        if let Kind::Listed { mut mark, .. } = self.kind {
+            operation.custom(None, layout.bounds(), &mut mark);
+        }
         operation.container(None, layout.bounds());
         operation.traverse(&mut |operation| {
             let header_height = matches!(self.kind, Kind::Group { .. }).then(|| {
@@ -840,6 +870,33 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             shell.publish(SidebarAction::ToggleWorktrees(project));
             shell.capture_event();
             return;
+        }
+        if let Kind::Listed {
+            keys: Some(keys), ..
+        } = &self.kind
+            && state.focused
+            && let Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat: false,
+                ..
+            }) = event
+            && modifiers.is_empty()
+        {
+            // A held key acts once: the keyboard goes to the next file as one
+            // leaves the list, so a repeat would run on through them.
+            let action = match key {
+                keyboard::Key::Character(key) if key.as_str() == " " => &keys.space,
+                keyboard::Key::Named(
+                    keyboard::key::Named::Delete | keyboard::key::Named::Backspace,
+                ) => &keys.delete,
+                _ => &None,
+            };
+            if let Some(action) = action {
+                shell.publish(action.clone());
+                shell.capture_event();
+                return;
+            }
         }
         if let Kind::Selectable {
             row,
@@ -1448,18 +1505,29 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                 ))
                 .map(|((child, tree), layout)| child.as_widget().a11y_nodes(layout, tree, cursor)),
         );
-        // Membership adds to the button's own selected state, which marks
-        // the active row, rather than replacing it.
-        if let Kind::Selectable { selected: true, .. } = self.kind {
+        let mut on_button = |set: &dyn Fn(&mut iced_accessibility::accesskit::Node)| {
             let mut applied = false;
-            let mut select = |node: &mut iced_accessibility::A11yNode| {
+            let mut apply = |node: &mut iced_accessibility::A11yNode| {
                 if !applied && node.node().role() == iced_accessibility::accesskit::Role::Button {
-                    node.node_mut().set_selected(true);
+                    set(node.node_mut());
                     applied = true;
                 }
             };
-            accessible.root_mut().iter_mut().for_each(&mut select);
-            accessible.children_mut().iter_mut().for_each(select);
+            accessible.root_mut().iter_mut().for_each(&mut apply);
+            accessible.children_mut().iter_mut().for_each(apply);
+        };
+        match &self.kind {
+            // Membership adds to the button's own selected state, which marks
+            // the active row, rather than replacing it.
+            Kind::Selectable { selected: true, .. } => on_button(&|node| node.set_selected(true)),
+            Kind::Listed {
+                keys: Some(keys), ..
+            } => {
+                if let Some(described) = keys.described {
+                    on_button(&|node| node.set_description(described));
+                }
+            }
+            _ => {}
         }
         // Descendants received zero ancestor offset above, so their bounds
         // are still in list coordinates even when a button normally applies

@@ -750,8 +750,16 @@ fn palette_row_style(selected: bool) -> cosmic::theme::Button {
 
 impl Cagents {
     pub(super) fn update_palette(&mut self, action: Action) -> Task<Message> {
-        // Every palette action is user input; none is a lifecycle completion.
-        if self.window_exit.update_prepared || self.window_exit.exit.is_some() {
+        // Every palette action is user input but the answers a command's run
+        // waits for, which must still settle it: the update may be called
+        // off.
+        let settles = matches!(
+            action,
+            Action::SavedCommand(
+                command_run::Action::Finished { .. } | command_run::Action::Reread { .. }
+            )
+        );
+        if !settles && (self.window_exit.update_prepared || self.window_exit.exit.is_some()) {
             return Task::none();
         }
         match action {

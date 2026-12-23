@@ -306,12 +306,21 @@ or **Alt+I**, shows or hides it. Each header counts what its section holds, so
 a collapsed one still reads at a glance, and every header keeps its chevron.
 Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
-remembers the order and which sections are expanded.
+remembers the order and which sections are expanded. A header short of room in a
+narrow inspector has no grip; widen the inspector to move its section.
+
+An inspector takes about 30% of its pane, and less of a wide one. In a pane
+too narrow to show both, it floats over the side instead. Drag its edge to
+change its width: panes of about that size keep what you chose. Drag it well
+past its narrowest to close it, and back out in the same movement to bring it
+back; double-click the edge for the default width. While the edge has focus, the
+left and right arrow keys move it. The sidebar's edge works the same way, and
+closes to its rail.
 
 - **Environment** always heads the inspector. Its header names the device the
-  pane works on and ends with the pane's controls: a new terminal in its
-  folder, open in your editor, show in the file manager, and the inspector
-  toggle. Expand it for the project, its folder and the branch with its
+  pane works on, or shows only its icon in a narrow inspector, and ends with
+  the pane's controls: a new terminal in its folder, open in your editor, show
+  in the file manager, and the inspector toggle. Expand it for the project, its folder and the branch with its
   upstream.
 - **Source control** and **Files** share one section, titled for the view shown,
   behind a switch in its header. In a chat it shows a worktree of the chat's work
@@ -349,8 +358,8 @@ The Source control and Files views:
 - **Files** browses the selected worktree and can list untracked, nonignored
   file names. Files with uncommitted changes carry their Git status, and a
   folder has a dot when something in it changed; hover either to read it.
-- **Source control** provides diffs, staging, commits, push/publish, and history. Its
-  views are **Uncommitted** (staged, unstaged, and untracked files), **Branch**
+- **Source control** provides diffs, staging, commits, push/publish, fetch/pull, and
+  history. Its views are **Uncommitted** (staged, unstaged, and untracked files), **Branch**
   (everything changed since the merge base with the default branch), and
   **History** (commits, their changed files, and diffs against the first
   parent, or the empty tree for an initial commit). Uncommitted and Branch show
@@ -361,11 +370,33 @@ The Source control and Files views:
   **Amend** fills an empty message with the last commit's. If the last commit
   changes after you edit that message, untick **Amend** and tick it again to
   amend the new one.
+  Beside push is **Fetch**, which asks the remote for new commits, or **Pull**
+  once there are some. If the branch has commits of its own too, Pull asks
+  whether to rebase or merge. When a push is refused because the remote has
+  commits you don't, the same choice appears under the error. Files both sides
+  changed show as conflicts, with **Continue** and **Abort**. Pulling never
+  stashes: Git won't rebase until your changes are committed, and won't merge
+  over a file you have changed. Pull also stops before replacing a file Git
+  ignores here with one the remote has started tracking. If you amended or
+  rebased commits that were already pushed, pulling would bring the old ones
+  back, so it isn't offered.
   A running Git command keeps its progress and blocks another command in that
   worktree until it finishes, including after leaving and returning. Files you
-  stage or unstage during a push, or while others are being staged, wait their
-  turn instead.
+  stage or unstage during a push or fetch, or while others are being staged,
+  wait their turn instead. **Cancel** stops a commit, push or fetch, though not
+  yet in a worktree on another device. Cancelling a pull stops its fetch; once
+  the commits have arrived, Git has ten seconds to finish joining them. After
+  that it is stopped, and a rebase or merge left half done is undone, unless
+  tracked files changed during a rebase, which undoing would reset. If only a
+  hook that runs after a merge was left, the commits stay.
   `Ctrl+Enter` commits when either field is focused and staged changes are ready.
+  With a changed file focused, `Space` stages or unstages it and `Delete` asks
+  whether to discard its changes. The focus stays on that file while others come
+  and go, and moves to the next one when it leaves the list, from **Unstaged** on
+  to **Untracked**. At the end it moves to the one before, and once no file is
+  left to a heading. After a discard, **Undo** in the panel puts the files back,
+  except any changed since. It stays until you use it, dismiss it or close the
+  window.
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for
@@ -1023,9 +1054,10 @@ left behind, go with a worktree, as they do when Git removes one.
 ### Restore what a removal kept
 
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. Restore
-one with `git stash apply --index REF` in any worktree of the project. The
-plan is bound to the content it judged. `--dry-run --json` returns its token,
-and `--token` makes the removal refuse if anything changed since that plan.
+one with `git stash apply --index REF` in any worktree of the project, on the
+device it was taken on. The plan is bound to the content it judged.
+`--dry-run --json` returns its token, and `--token` makes the removal refuse if
+anything changed since that plan.
 
 While a removal runs, no session can start inside the worktree. It is refused
 when a terminal, chat or agent works there, an automation run is in progress
@@ -1841,8 +1873,8 @@ an arbitrary external directory cannot safely be inferred to be a managed login.
 For Claude, the removed variables are `ANTHROPIC_API_KEY`,
 `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`,
 `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_OAUTH_SCOPES`,
-`CLAUDE_CODE_USE_ANTHROPIC_AWS`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_MANTLE`,
-`CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_PROFILE`,
+`CLAUDE_CODE_USE_ANTHROPIC_AWS`, `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`,
+`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_MANTLE`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_PROFILE`,
 `ANTHROPIC_FEDERATION_RULE_ID`, and `ANTHROPIC_ORGANIZATION_ID`. These select
 credentials ahead of a stored `/login` according to Claude's
 [authentication precedence](https://code.claude.com/docs/en/iam#authentication-precedence)

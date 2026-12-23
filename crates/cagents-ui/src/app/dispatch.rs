@@ -1626,6 +1626,30 @@ impl Cagents {
                 self.dialogs.transient_work_close = None;
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }
+            Message::ReturnToFeedbackBeforeClose => {
+                if self.dialogs.transient_work_close.is_none()
+                    || self.feedback_close_blocker().is_none()
+                {
+                    return Task::none();
+                }
+                self.dialogs.transient_work_close = None;
+                self.return_to_feedback()
+            }
+            Message::DiscardFeedbackAndClose(generation) => {
+                if generation != self.dialogs.automation_close_generation {
+                    return Task::none();
+                }
+                let Some(window) = self.dialogs.transient_work_close else {
+                    return Task::none();
+                };
+                if self.feedback_close_blocker().is_none()
+                    || !self.candidates_ui.discard_draft_before_close()
+                {
+                    return Task::none();
+                }
+                self.dialogs.transient_work_close = None;
+                cosmic::task::message(Message::WindowCloseRequested(window))
+            }
             Message::ReturnToDeviceBeforeClose => {
                 if self.dialogs.transient_work_close.is_none() || !self.device_ui.dirty() {
                     return Task::none();
@@ -2703,18 +2727,23 @@ impl Cagents {
             Message::ContextSection(_) if self.modal_is_open() => Task::none(),
             Message::ContextSection(action) => self.handle_context_section(action),
             Message::InspectorToolbar(action) => self.handle_inspector_toolbar(action),
-            Message::ContextInspector(_) if self.modal_is_open() => Task::none(),
-            Message::ContextInspector(action) => {
-                // A splitter drag reports every pointer move, most of which
-                // round to the width the inspector already has.
-                if matches!(action, InspectorAction::Resize { width }
-                    if inspector_width(width) == self.settings.inspector_width)
+            // A dialog that opens during a drag still lets it end.
+            Message::ContextInspector(action)
+                if self.modal_is_open() && action != InspectorAction::ResizeFinished =>
+            {
+                Task::none()
+            }
+            // A splitter drag reports every pointer move, most of which
+            // round to the width the inspector already has.
+            Message::ContextInspector(InspectorAction::Resize { card, width }) => {
+                if !self.resize_pane_inspector(card, width)
                     && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
                 }
-                self.handle_context_inspector_action(action)
+                Task::none()
             }
+            Message::ContextInspector(action) => self.handle_context_inspector_action(action),
             Message::SelectSettingsCategory(category) => {
                 self.palette.clear_pressed_key_filter();
                 self.settings_ui.search.clear();

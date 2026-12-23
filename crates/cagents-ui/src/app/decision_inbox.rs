@@ -1530,7 +1530,8 @@ mod tests {
             runtime.refresh();
         }
         app.sync_decision_inbox_summary();
-        assert_eq!(app.sidebar_state.decisions().pending, 3);
+        // The three chats and the terminal that waits among them.
+        assert_eq!(app.sidebar_state.decisions().pending, 4);
         assert_eq!(app.sidebar_state.decisions().needs_refresh, 0);
 
         let queue = app.decision_queue();
@@ -1544,12 +1545,16 @@ mod tests {
 
         for (focused, next) in [
             (None, approval_session),
-            (Some(approval_card), question_session),
+            (Some(term_card), question_session),
             (Some(question_card), plan_session),
             (Some(plan_card), approval_session),
         ] {
             assert_eq!(next_chat(&app, focused), Some(next));
         }
+        assert_eq!(
+            queue.next_waiting(&app.cards_in_sidebar_order(), Some(approval_card)),
+            Some(Step::Agent(&term_card))
+        );
         // From a pane that waits for nothing, the next is the one below it,
         // not the first of all.
         let idle = |title: &str| {
@@ -1564,7 +1569,6 @@ mod tests {
             next_chat(&app, Some(idle("idle-before-3"))),
             Some(approval_session)
         );
-        assert_eq!(next_chat(&app, Some(term_card)), Some(question_session));
         assert_eq!(
             next_chat(&app, Some(idle("idle-after-0"))),
             Some(approval_session)

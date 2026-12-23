@@ -22,7 +22,7 @@ use cagents::{
     control::{ControlClient, ControlError},
     device_service::{Operation, Reply as DeviceReply},
     digest::hex,
-    github::PullRequest,
+    github::{PullRequest, is_connection_failure},
     github_identity::PullRequestKey,
     repository::{
         ChangeArea, ChangeKind, ChangedPath, DiffBasis, DiffContent, DiffRequest, DiffSide,
@@ -126,9 +126,24 @@ fn problem(project: &Project) -> Option<String> {
         | Forge::Synced {
             error: Some(reason),
             ..
-        } => Some(format!("Couldn't read its pull requests: {reason}")),
+        } => Some(
+            unreachable_github(reason)
+                .unwrap_or_else(|| format!("Couldn't read its pull requests: {reason}")),
+        ),
         Forge::Pending | Forge::NotGitHub | Forge::Synced { error: None, .. } => None,
     }
+}
+
+/// What to say when `reason` is that this computer can't connect to GitHub.
+/// The phone reached the computer, so it names which of the two is cut off.
+fn unreachable_github(reason: &str) -> Option<String> {
+    is_connection_failure(reason).then(|| {
+        let computer = cagents::mobile::host_name();
+        format!(
+            "{} can't reach GitHub.",
+            computer.as_deref().unwrap_or("The computer")
+        )
+    })
 }
 
 fn work_item(item: &Item) -> api::WorkItem {
@@ -493,7 +508,10 @@ impl<R: Repository> Reader<'_, R> {
             .ask(request)?
             .into_review()
             .map_err(unexpected)?
-            .map_err(|failure| unavailable(&failure.into_repository().to_string()))
+            .map_err(|failure| {
+                let reason = failure.into_repository().to_string();
+                unavailable(&unreachable_github(&reason).unwrap_or(reason))
+            })
     }
 
     fn pull_request(&mut self) -> Result<Box<PullRequest>, api::Error> {

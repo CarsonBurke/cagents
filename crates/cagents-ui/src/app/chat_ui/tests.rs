@@ -30713,13 +30713,13 @@ fn failed_resume_retains_history_and_refusal_when_a_stale_connected_handle_canno
         let labels = recovery_labels(runtime.failure_view(incident));
         if recovery == chat::Recovery::Blocked {
             // A start that can't be repeated blocks the pane: its card
-            // offers its details at once.
+            // offers its details, and copying them once they are open.
             assert!(
                 labels.iter().any(|label| label.contains("Details")),
                 "{labels:?}"
             );
             assert!(
-                labels.iter().any(|label| label.contains("Copy")),
+                !labels.iter().any(|label| label.contains("Copy")),
                 "{labels:?}"
             );
         } else {

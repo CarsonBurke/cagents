@@ -278,6 +278,7 @@ pub(super) fn view_inner<'a>(
         .push(
             widget::container(utilities(
                 compact,
+                width,
                 modal_open,
                 state.automation_attention,
                 shortcuts,
@@ -356,14 +357,12 @@ pub(super) fn view_inner<'a>(
                 .height(Length::Fill)
                 .into(),
             // The pane's fill sets it apart from the content, as the
-            // inspector's does, so its edge draws no rule at rest. The compact
-            // rail has one width, so its edge has no handle either: a drag
-            // there would silently retune a width the rail does not render.
-            widget::container(if compact {
-                Element::from(cosmic::iced::widget::Space::new())
-            } else {
-                resize_handle(width, modal_open).into()
-            })
+            // inspector's does, so its edge draws no rule at rest.
+            widget::container(resize_handle(
+                clamp_expanded_width(persisted_width),
+                compact,
+                modal_open,
+            ))
             .align_x(Alignment::End)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -706,9 +705,10 @@ pub(super) fn header<'a>(
     }
 
     let mut children: Vec<Element<'a, SidebarAction>> = Vec::with_capacity(7);
-    children.push(design::heading("Projects").into());
+    // The controls keep their places in a narrow pane, and the title, whose
+    // rows say as much, gives way to them.
     children.push(
-        cosmic::iced::widget::Space::new()
+        widget::container(crate::ui_controls::FadeText::heading("Projects").least(44.0))
             .width(Length::Fill)
             .into(),
     );
@@ -883,15 +883,41 @@ pub fn publish_branch_focus_id(key: &ActiveWorktreeKey) -> Id {
     publish_branch_focus_id_for(PanelScope::Standalone, key)
 }
 
+/// The header's Pull or Fetch.
+pub fn pull_focus_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
+    scope.entity("panel.pull", key.worktree_id)
+}
+
+/// The control that takes the keyboard when the panel asks how to pull:
+/// Rebase, or Merge while uncommitted changes rule rebasing out.
+pub fn pull_choice_focus_id(scope: PanelScope, source: &SourceControlModel) -> Id {
+    let how = if source.has_tracked_changes() {
+        PullHow::Merge
+    } else {
+        PullHow::Rebase
+    };
+    pull_how_focus_id(scope, &source.key, how)
+}
+
+pub(super) fn pull_how_focus_id(scope: PanelScope, key: &ActiveWorktreeKey, how: PullHow) -> Id {
+    let name = match how {
+        PullHow::Merge => "panel.pull.merge",
+        PullHow::Rebase | PullHow::FastForward => "panel.pull.rebase",
+    };
+    scope.entity(name, key.worktree_id)
+}
+
 pub fn publish_branch_focus_id_for(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
     scope.entity("panel.publish.branch", key.worktree_id)
 }
 
 /// The pane's first row, which on macOS shares the window's top-left corner
 /// with the traffic lights: the expanded row starts after them, and the
-/// rail, too narrow for them, starts below them.
+/// rail, too narrow for them, starts below them. A pane `width` wide with no
+/// room for the row beside them keeps only the pane's toggle there.
 pub(super) fn utilities<'a>(
     compact: bool,
+    width: f32,
     modal_open: bool,
     automation_attention: usize,
     shortcuts: &crate::settings::KeyboardShortcuts,
@@ -931,33 +957,42 @@ pub(super) fn utilities<'a>(
             None => rail.into(),
         };
     }
+    let row = |children: Vec<Element<'a, SidebarAction>>| {
+        widget::row::with_children(children)
+            .align_y(Alignment::Center)
+            .spacing(space::XXS)
+            .padding([0.0, space::XS])
+            .height(Length::Fixed(HEADER_HEIGHT))
+            .width(Length::Fill)
+    };
+    let fill = || -> Element<'a, SidebarAction> {
+        cosmic::iced::widget::Space::new()
+            .width(Length::Fill)
+            .into()
+    };
+    // Four controls and the gaps about them, past the window's own.
+    let beside = 4.0 * design::PRIMARY_CONTROL_SIZE + 5.0 * space::XXS + 2.0 * space::XS;
+    if let Some(controls) = controls
+        && width < controls.width + beside
+    {
+        return window_gestures(
+            widget::column::with_children(vec![
+                row(vec![fill(), toggle]).into(),
+                row(vec![settings, automations, work]).into(),
+            ])
+            .width(Length::Fill),
+        );
+    }
     // The row's spacing also follows the space kept for the controls.
     let leading = controls.map(|controls| {
         cosmic::iced::widget::Space::new()
             .width(inset(controls.width, 2.0 * space::XS + space::XXS))
             .into()
     });
-    window_gestures(
-        widget::row::with_children(
-            leading
-                .into_iter()
-                .chain([
-                    settings,
-                    automations,
-                    work,
-                    cosmic::iced::widget::Space::new()
-                        .width(Length::Fill)
-                        .into(),
-                    toggle,
-                ])
-                .collect::<Vec<_>>(),
-        )
-        .align_y(Alignment::Center)
-        .spacing(space::XXS)
-        .padding([0.0, space::XS])
-        .height(Length::Fixed(HEADER_HEIGHT))
-        .width(Length::Fill),
-    )
+    window_gestures(row(leading
+        .into_iter()
+        .chain([settings, automations, work, fill(), toggle])
+        .collect()))
 }
 
 fn utility_controls<'a>(

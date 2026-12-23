@@ -208,3 +208,21 @@ fn a_push_keeps_stage_clicks_and_a_commit_refuses_them() {
     click(&mut app, &key, "a", true);
     assert!(waiting(&app, &key).is_empty());
 }
+
+/// Files staged during a push run after it, under the same hold on the
+/// worktree, which must not make the push's outcome theirs.
+#[test]
+fn a_push_with_files_staged_behind_it_still_clears_its_earlier_refusal() {
+    let (mut app, key) = panel();
+    let notice = NoticeKey::GitPush(key.clone());
+    let refusal = MutationReport::worker_failed(MutationOperation::Push, "fixture refusal");
+    for report in [Some(refusal), None] {
+        let refused = report.is_some();
+        app.begin_mutation(&key, MutationKind::Push, None).unwrap();
+        click(&mut app, &key, "a", true);
+        settle(&mut app, &key, report);
+        settle(&mut app, &key, None);
+        assert!(app.source_control_mutations.is_empty());
+        assert_eq!(app.notices.has(notice.clone()), refused);
+    }
+}
