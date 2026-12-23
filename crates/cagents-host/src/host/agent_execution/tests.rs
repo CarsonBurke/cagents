@@ -6071,6 +6071,167 @@ fn an_owner_stops_the_subagents_a_finished_run_left_running() {
     assert!(error.contains("no active run"), "{error}");
 }
 
+/// A conversation whose turn may be under way and whose background subagent
+/// waits for a decision. It records what it was told to stop.
+struct Delegating {
+    turn: bool,
+    separately: bool,
+    stopped: Arc<Mutex<Vec<String>>>,
+}
+impl chat::protocol::Adapter for Delegating {
+    fn initialize(&mut self) -> Result<chat::protocol::Step, String> {
+        let mut events = vec![
+            chat::Event::Ready(true),
+            chat::Event::Capabilities(chat::Capabilities {
+                stop_subagent: self.separately,
+                ..Default::default()
+            }),
+        ];
+        if self.turn {
+            events.push(chat::Event::TurnStarted);
+        }
+        events.extend([
+            chat::Event::Status {
+                busy: true,
+                detail: "Working".into(),
+            },
+            chat::Event::Subagent {
+                id: "child".into(),
+                kind: "Explore".into(),
+                description: "Look around".into(),
+                status: Some(chat::ToolStatus::Running),
+                background: Some(true),
+                model: None,
+                waiting: None,
+                detail: None,
+            },
+            chat::Event::Request(chat::Request {
+                kind: chat::RequestKind::Approval,
+                id: "asked".into(),
+                title: "Run it?".into(),
+                description: String::new(),
+                fields: Vec::new(),
+                actions: Vec::new(),
+                subject: None,
+            }),
+        ]);
+        Ok(chat::protocol::Step {
+            events,
+            ..Default::default()
+        })
+    }
+    fn command(&mut self, command: Command) -> Result<chat::protocol::Step, String> {
+        if let Command::StopSubagent { id } = command {
+            self.stopped.lock().unwrap().push(id);
+        }
+        Ok(Default::default())
+    }
+    fn receive(&mut self, _: serde_json::Value) -> Result<chat::protocol::Step, String> {
+        Ok(Default::default())
+    }
+}
+fn delegating(
+    directory: &Path,
+    turn: bool,
+    separately: bool,
+) -> (chat::runtime::Handle, Arc<Mutex<Vec<String>>>) {
+    let mut recipe = crate::model::LaunchRecipe::shell(directory.into()).unwrap();
+    // The adapter runs in this process, over a harmless local `cat`.
+    recipe.program = "/bin/cat".into();
+    recipe.arguments.clear();
+    let spec = chat::protocol::ProcessSpec::from(&recipe);
+    let stopped = Arc::new(Mutex::new(Vec::new()));
+    let mut adapter = Delegating {
+        turn,
+        separately,
+        stopped: stopped.clone(),
+    };
+    let mut initial = chat::protocol::Adapter::initialize(&mut adapter).unwrap();
+    let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
+    let handle =
+        chat::runtime::Handle::start(spec, Box::new(adapter), initial, store, None, |_| {})
+            .unwrap();
+    eventually(
+        || handle.background_stops().subagents == ["child"] && !handle.requests().is_empty(),
+        "the subagent never asked",
+    );
+    (handle, stopped)
+}
+
+/// An interrupt that includes subagents stops them where the provider can,
+/// and otherwise says that they go on.
+#[test]
+fn an_interrupt_stops_the_subagents_it_includes_or_says_they_go_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let (codex, stopped) = delegating(directory.path(), true, true);
+    stop_included_subagents(Provider::Codex, &codex).unwrap();
+    assert_eq!(*stopped.lock().unwrap(), ["child"]);
+    codex.close().unwrap();
+
+    let (omp, stopped) = delegating(directory.path(), true, false);
+    let error = stop_included_subagents(Provider::Omp, &omp).unwrap_err();
+    assert!(
+        error.starts_with("The turn was interrupted, but") && error.contains("still running"),
+        "{error}"
+    );
+    assert!(stopped.lock().unwrap().is_empty());
+    omp.close().unwrap();
+}
+
+/// Where the interrupt only withdrew a prompt, no interrupt takes the
+/// subagents with it, whatever the provider's would do, and the refusal claims
+/// no interrupted turn.
+#[test]
+fn a_withdrawn_prompt_leaves_no_included_subagent_running_unsaid() {
+    let directory = tempfile::tempdir().unwrap();
+    for provider in [Provider::Codex, Provider::Claude] {
+        for turn in [false, true] {
+            let (handle, stopped) = delegating(directory.path(), turn, true);
+            stop_remaining_subagents(provider, &handle, PROMPT_WITHDRAWN).unwrap();
+            assert_eq!(*stopped.lock().unwrap(), ["child"]);
+            handle.close().unwrap();
+        }
+    }
+
+    let (omp, stopped) = delegating(directory.path(), false, false);
+    let error = stop_remaining_subagents(Provider::Omp, &omp, PROMPT_WITHDRAWN).unwrap_err();
+    assert!(
+        error.starts_with("The prompt was withdrawn unsent, but")
+            && error.contains("can't stop its background subagents"),
+        "{error}"
+    );
+    assert!(!error.contains("interrupted"), "{error}");
+    assert!(stopped.lock().unwrap().is_empty());
+    omp.close().unwrap();
+}
+
+#[test]
+fn a_failed_interrupt_names_the_withdrawn_prompts_after_one_full_stop() {
+    for error in ["The subagents are still running.", "The provider is gone"] {
+        assert_eq!(noting_withdrawn(error.into(), 0), error);
+        assert_eq!(
+            noting_withdrawn(error.into(), 2),
+            format!(
+                "{}. The 2 prompt(s) waiting behind it were withdrawn unsent",
+                error.trim_end_matches('.')
+            )
+        );
+    }
+}
+
+/// A subagent's question leaves nothing else to interrupt only while the
+/// conversation has no turn of its own under way.
+#[test]
+fn a_subagents_question_does_not_hide_a_turn_under_way() {
+    let directory = tempfile::tempdir().unwrap();
+    for (turn, left) in [(false, vec!["child".to_owned()]), (true, Vec::new())] {
+        let (handle, _) = delegating(directory.path(), turn, true);
+        assert_eq!(handle.parent_turn_active(), Some(turn));
+        assert_eq!(subagents_left_running(&handle), left);
+        handle.close().unwrap();
+    }
+}
+
 #[test]
 fn a_late_between_turn_interrupt_ack_cannot_cancel_the_next_owned_run() {
     if isolated("a_late_between_turn_interrupt_ack_cannot_cancel_the_next_owned_run").is_some() {
