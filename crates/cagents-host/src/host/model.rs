@@ -60,12 +60,14 @@ pub(super) mod floor;
 pub(super) use execution::{
     AuthorityError, ExecutionError, ResidentRelease, Retained, same_authenticated_terminal,
 };
+mod limit_waits;
 mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
     AgentRunUpdateRisk, EARLIER_MESSAGES, HeldRun, UNVERIFIED_BEHIND, UpdateSuspension,
 };
+pub(super) use limit_waits::{KeptSettings, LimitWait, WaitPhase, WaitsFor};
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
 pub(super) mod automation_prompts;
@@ -100,7 +102,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 66;
+const SCHEMA_VERSION: u32 = 67;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -2228,6 +2230,10 @@ fn migrate_through(
     if version < 66 && target >= 66 {
         execution::limits::migrate(tx)?;
         schema::migration_checkpoint(66)?;
+    }
+    if version < 67 && target >= 67 {
+        limit_waits::migrate(tx)?;
+        schema::migration_checkpoint(67)?;
     }
     Ok(())
 }

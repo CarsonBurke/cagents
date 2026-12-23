@@ -248,6 +248,8 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            // An older daemon carries on no conversation a limit stopped.
+            67 => super::limit_waits::downgrade(&tx)?,
             // An older daemon would carry on a run a usage limit holds as
             // though an update had stopped it.
             66 => super::execution::limits::downgrade(&tx)?,
@@ -595,6 +597,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static SIXTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static SIXTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static SIXTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static SIXTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -651,6 +654,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         64 => &SIXTY_FOUR,
         65 => &SIXTY_FIVE,
         66 => &SIXTY_SIX,
+        67 => &SIXTY_SEVEN,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
