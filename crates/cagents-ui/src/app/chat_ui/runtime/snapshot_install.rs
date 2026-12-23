@@ -613,6 +613,7 @@ impl Runtime {
         {
             let provider = self.session.launch.provider;
             self.signed_in_turn = Some(snapshot.turn_generation);
+            self.signed_in_at = chat::now_ms();
             self.failures.retain(|note| {
                 !failure::same_prompt(provider, note.message.as_deref(), current_anchor)
                     || !chat::requires_sign_in(provider, &note.text)

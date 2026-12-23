@@ -1,7 +1,7 @@
 //! An expired Claude sign-in, from the failure to the message sent again.
 use super::super::blocked_recovery_tests::buttons;
 use super::super::tests::{
-    chat_runtime, history_app_for, item, presentation_text, publish, text, visible_text,
+    chat_runtime, history_app_for, item, presentation_text, publish, republish, text, visible_text,
 };
 use super::*;
 use crate::account::UsageStatus;
@@ -556,4 +556,67 @@ fn a_press_in_the_chat_after_signing_in_keeps_the_keyboard() {
     publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
     assert!(offers_to_send_again(&app, card));
     assert_eq!(app.settle_sign_in_return().units(), 0);
+}
+
+/// A sign-in made in another terminal is first found by the conversation. Its
+/// message goes out on the account just signed in to, though that was last
+/// read as signed out and another account has room.
+#[test]
+fn a_chat_that_works_again_keeps_its_account_before_that_is_read() {
+    let (mut app, card, target, handle, id) = expired();
+    let other = app.account_ui.add_managed_fixture(Provider::Claude, 105);
+    read(&mut app, &other, UsageStatus::Ok);
+    account::routing::Hold::Preferred
+        .record(&mut app.chat_runtime_mut(target).unwrap().session.launch.recipe);
+    republish(&handle, |snapshot| snapshot.error = None);
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+    assert!(
+        app.account_ui.is_reading_for_test(&id),
+        "the account is read again"
+    );
+
+    drop(app.handle_chat_ui(Action::SendUnanswered(target)));
+    let runtime = chat_runtime(&app, card);
+    let sent: Vec<_> = runtime
+        .commands
+        .outgoing()
+        .map(|outgoing| outgoing.prompt.text().to_owned())
+        .collect();
+    assert_eq!(sent, ["Tidy the notes"], "{:?}", runtime.composer_note());
+    assert!(!app.chat_start_pending(card), "it stays where it is");
+}
+
+/// Only a reading made since a sign-in worked, and that found something,
+/// answers for it: the chat asks its provider once, and then.
+#[test]
+fn a_reading_that_says_nothing_of_a_new_sign_in_does_not_use_up_its_check() {
+    let failed = |app: &mut Cagents, id: &account::AccountId| {
+        let reading = app.account_ui.begin_probe_for_test(
+            id,
+            account::schedule::Trigger::Manual,
+            chat::now_ms().unwrap(),
+        );
+        account_ui::Action::ProbeFinished(reading.answered(
+            account::probe::Outcome::Failed("It took too long".into()),
+            false,
+        ))
+    };
+    for earlier in [false, true] {
+        let (mut app, card, target, _, id) = expired();
+        read(&mut app, &id, UsageStatus::Ok);
+        check_answered(&mut app, card, target, Ok(()));
+        let sign_in = open_sign_in(&mut app, target, &id);
+        let reading = if earlier {
+            let reading = app.account_ui.reading_for_test(&id, UsageStatus::Ok);
+            end_sign_in(&mut app, sign_in, 0);
+            reading
+        } else {
+            end_sign_in(&mut app, sign_in, 0);
+            failed(&mut app, &id)
+        };
+        drop(app.update(Message::AccountUi(reading)));
+        assert!(!checking(&app, card), "earlier: {earlier}");
+        read(&mut app, &id, UsageStatus::Ok);
+        assert!(checking(&app, card), "earlier: {earlier}");
+    }
 }

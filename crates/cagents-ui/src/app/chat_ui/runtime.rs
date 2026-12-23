@@ -1794,6 +1794,7 @@ impl Runtime {
             visible_limit_episode: None,
             sign_in_check: None,
             signed_in_turn: None,
+            signed_in_at: None,
             agent_addresses: Default::default(),
             agents_beside: std::cell::Cell::new(false),
             helper_rows: std::cell::RefCell::new(None),
@@ -2049,6 +2050,7 @@ impl Runtime {
         self.limit_refresh_pending = false;
         self.sign_in_check = None;
         self.signed_in_turn = None;
+        self.signed_in_at = None;
         self.agents_hold = None;
         self.finished_agents_shown = false;
         self.agents_limit = agents::PAGE;

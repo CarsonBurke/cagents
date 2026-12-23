@@ -2608,8 +2608,12 @@ impl Cagents {
         if state.queued.is_none() {
             state.reading_sign_in = None;
         }
-        if state.login_confirmed() {
-            let signed_in = std::mem::take(&mut state.sign_in_unread) || !was_confirmed;
+        // A failed read leaves the last answer standing, which confirms
+        // nothing about a sign-in since; nor does one begun before that
+        // sign-in worked.
+        if state.login_confirmed() && state.usage().failure.is_none() {
+            let answers = state.queued.is_none() && std::mem::take(&mut state.sign_in_unread);
+            let signed_in = answers || !was_confirmed;
             state.confirmed.readings += 1;
             state.confirmed.sign_ins += u64::from(signed_in);
         }
@@ -4326,6 +4330,42 @@ impl Cagents {
 
     pub(in crate::app) fn routing_account_blocked(&self, current: &Account) -> bool {
         self.account_ui.routing_blocked(current, now_ms())
+    }
+
+    /// [`Self::routing_account_blocked`] for a conversation that found its
+    /// sign-in to work at `signed_in`, which is newer than a reading from
+    /// before it that says signed out.
+    pub(in crate::app) fn routing_account_blocked_since(
+        &self,
+        current: &Account,
+        signed_in: Option<Millis>,
+    ) -> bool {
+        let superseded = || {
+            let now = now_ms();
+            self.account_ui.account(&current.id()).is_some_and(|state| {
+                self.account_ui.signed_out(state, now)
+                    && state
+                        .probe
+                        .snapshot()
+                        .zip(signed_in)
+                        .is_some_and(|(snapshot, at)| snapshot.observed_at <= at)
+            })
+        };
+        self.routing_account_blocked(current) && !superseded()
+    }
+
+    /// Reads the account `id` again where it was last read as signed out.
+    pub(in crate::app) fn reread_signed_out_account(&mut self, id: &AccountId) -> Task<Message> {
+        let now = now_ms();
+        if !self
+            .account_ui
+            .account(id)
+            .is_some_and(|state| self.account_ui.signed_out(state, now))
+        {
+            return Task::none();
+        }
+        self.probe_account(id, Trigger::Fallback, now)
+            .unwrap_or_else(Task::none)
     }
 
     /// The account a conversation on `model` moves to from `current`, `only`
