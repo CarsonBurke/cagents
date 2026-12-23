@@ -114,6 +114,39 @@ impl ControlClient {
         )
     }
 
+    /// Starts a new agent on what the person chose for new chats wherever
+    /// `request` leaves it out, and says what stood in for a choice that is
+    /// gone; see [`crate::terminal_ipc::named::StartAgent`]. A daemon that
+    /// predates it starts one on the provider's own defaults, as it always
+    /// has.
+    pub fn start_agent(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        request: crate::agent_execution::Submit,
+    ) -> Result<crate::terminal_ipc::named::StartAgentReply, ControlError> {
+        use crate::agent_execution::{Operation as Baseline, Reply};
+        use crate::terminal_ipc::named::{StartAgent, StartAgentReply};
+        let unexpected = ControlError::UnexpectedResponse {
+            expected: "a started agent",
+            actual: "another agent reply",
+        };
+        if self.supports(StartAgent::CAPABILITY) {
+            let authority = self.device_authority(authority)?;
+            let started = self.request_named_until(
+                StartAgent { authority, request },
+                Instant::now() + super::AGENT_SUBMIT_TIMEOUT,
+            )?;
+            return started.ok_or(unexpected);
+        }
+        match self.agent(authority, Baseline::Submit(request))? {
+            Reply::Accepted(accepted) => Ok(StartAgentReply {
+                accepted,
+                replaced: Vec::new(),
+            }),
+            _ => Err(unexpected),
+        }
+    }
+
     /// The agents the conversation of session or lineage `chat` started
     /// through cagents, open or closed, newest first: at most `limit`, up to
     /// [`crate::agent_execution::children::MAX_LISTED`]. `Ok(None)` from a

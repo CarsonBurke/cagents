@@ -10,6 +10,7 @@ use crate::{
         cache::{Cache, RoutingEntry},
         capacity, forecasts,
         home::Homes,
+        observations::CatalogObservation,
         probe,
         registry::{Registry, Store},
         routing::{self, AdmissionBlock, Hold, Proposal},
@@ -574,6 +575,19 @@ impl AccountSelection {
                 .map(|cache| cache.load_for_routing(self.now))
                 .unwrap_or_default()
         })
+    }
+
+    /// The models `account` last listed, or its provider's latest where it
+    /// has listed none.
+    pub(in crate::host) fn catalog(&self, account: &Account) -> Option<CatalogObservation> {
+        let cache = self.cache.as_ref()?;
+        let own = account
+            .cache_key()
+            .and_then(|key| cache.account_catalogs(self.now).remove(&key));
+        let latest = cache
+            .catalog_observations(self.now)
+            .remove(&account.provider);
+        CatalogObservation::for_account(own.as_ref(), latest.as_ref()).cloned()
     }
 
     /// What each account's history says about how fast its work draws on

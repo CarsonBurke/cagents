@@ -210,6 +210,18 @@ pub struct Harness {
     pub replaced: Option<(Provider, Unavailable)>,
 }
 
+impl Harness {
+    /// What the harness stands in for, to be said.
+    pub fn stand_in(&self) -> Option<Replaced> {
+        let (chosen, why) = self.replaced?;
+        Some(Replaced::Harness {
+            chosen,
+            why,
+            used: self.provider?,
+        })
+    }
+}
+
 /// The model and effort a new agent of one harness starts with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Model<'a> {

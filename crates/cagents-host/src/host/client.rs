@@ -2190,21 +2190,28 @@ pub(in crate::host) fn process_wire_request(
     } = &request
         && let crate::agent_execution::Destination::New(spec) = &submit.destination
     {
-        let accepted = super::agent_execution::spawn(host, authority, submit, spec, |refresh| {
-            // Account probes hold their own account-home lock and launch
-            // admission. Let shutdown and updates take the control gate while
-            // a provider answers, then admit the original request again.
-            drop(shared.take());
-            refresh.run(host)?;
-            shared = Some(gate.shared());
-            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
-                return Err(WireFailure::Abandoned);
-            }
-            admit_shared_request(host, client_id, &request)?;
-            Ok(())
-        })?;
+        let started = super::agent_execution::spawn(
+            host,
+            authority,
+            submit,
+            spec,
+            super::agent_execution::Unnamed::Provider,
+            |refresh| {
+                // Account probes hold their own account-home lock and launch
+                // admission. Let shutdown and updates take the control gate while
+                // a provider answers, then admit the original request again.
+                drop(shared.take());
+                refresh.run(host)?;
+                shared = Some(gate.shared());
+                if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+                    return Err(WireFailure::Abandoned);
+                }
+                admit_shared_request(host, client_id, &request)?;
+                Ok(())
+            },
+        )?;
         return Ok((
-            ServerResponse::Agent(crate::agent_execution::Reply::Accepted(accepted)).into(),
+            ServerResponse::Agent(crate::agent_execution::Reply::Accepted(started.accepted)).into(),
             Vec::new(),
             false,
         ));

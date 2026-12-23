@@ -363,6 +363,34 @@ impl Operation for AgentSettings {
     type Reply = crate::agent_execution::AppliedSettings;
 }
 
+/// Starts a new agent as `Submit` does, on what the person chose for new
+/// chats ([`crate::new_agents`]) wherever `request` names no model, reasoning
+/// effort or permission mode, and says what stood in for a choice that is
+/// gone. To `Submit`, a missing model is the provider's own default, which a
+/// phone offers as a choice. An agent's own request is served as `Submit` is.
+///
+/// JSON both ways, so either side may be the older one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartAgent {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub request: crate::agent_execution::Submit,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartAgentReply {
+    #[serde(with = "automation_reply_json")]
+    pub accepted: crate::agent_execution::Accepted,
+    /// What the agent started with in place of a choice, as sentences for
+    /// the person. Empty where a repeated request found its agent.
+    pub replaced: Vec<String>,
+}
+
+impl Operation for StartAgent {
+    const CAPABILITY: Capability = Capability::StartAgent;
+    type Reply = StartAgentReply;
+}
+
 /// A session listing, as `ls` or `ls --channel` reads it, that says how many
 /// sessions of automations that answer permission prompts it left out, and
 /// lists them too when `answerers` asks. Only `answerers` decides: a read of

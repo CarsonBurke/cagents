@@ -4,7 +4,7 @@ use super::{SharedHost, caller, registry};
 use crate::host::chat::Availability;
 use crate::host::model::Registry;
 use crate::{
-    account::{AccountId, probe},
+    account::AccountId,
     agent::{ActivityState, Provider},
     agent_execution::{
         Accepted, Authority, Destination, Lineage, Origin, Placement, Spec, State, Submit, Surface,
@@ -15,6 +15,7 @@ use crate::{
         Activity, Author, AuthorIdentity, Candidate, FeedbackDelivery, ListRow, SessionStatus,
     },
     model::{ChannelId, MessageId, TerminalId},
+    new_agents::Defaults,
 };
 use std::{collections::HashMap, hash::Hash, path::PathBuf};
 use uuid::Uuid;
@@ -399,26 +400,33 @@ pub(in crate::host) fn deliver_new(
     provider: Option<Provider>,
     account: Option<AccountId>,
 ) -> Result<FeedbackDelivery, String> {
+    let spec = Spec {
+        provider: choose_provider(host, candidate, provider, account.as_ref())?,
+        account: account.clone(),
+        target: Target {
+            repository: candidate.project.clone(),
+            directory: candidate.worktree.clone(),
+            placement: Some(Placement::Channel(channel)),
+        },
+        surface: Surface::Chat,
+        model: None,
+        permission_mode: None,
+        reasoning_effort: None,
+    };
     let request = Submit {
         name: None,
-        destination: Destination::New(Spec {
-            provider: choose_provider(host, candidate, provider, account.as_ref())?,
-            account: account.clone(),
-            target: Target {
-                repository: candidate.project.clone(),
-                directory: candidate.worktree.clone(),
-                placement: Some(Placement::Channel(channel)),
-            },
-            surface: Surface::Chat,
-            model: None,
-            permission_mode: None,
-            reasoning_effort: None,
-        }),
+        destination: Destination::New(spec.clone()),
         prompt: text,
         idempotency_key: feedback_key(candidate, feedback_id),
     };
-    match super::submit(host, &Authority::default(), request.clone()) {
-        Ok(accepted) => Ok(delivery(accepted)),
+    match super::start_new(
+        host,
+        &Authority::default(),
+        &request,
+        &spec,
+        super::Unnamed::Chosen,
+    ) {
+        Ok(started) => Ok(delivery(started.accepted)),
         // Durable acceptance can precede a dispatch error. Keep its receipt
         // so a retry never starts a second session for the same feedback.
         Err(error) => previous_new_feedback(
@@ -493,25 +501,12 @@ fn choose_provider(
                     .map(|activity| activity.provider)
             })
     });
-    let settings = crate::instance::settings_path()
-        .and_then(|path| crate::settings::load(path).ok())
-        .unwrap_or_default();
-    let installed = probe::provider_installations(probe::current_search_path().as_deref());
-    // Match the order in the automation provider picker when the author
-    // does not suggest an installed provider.
-    let providers = [
-        Provider::Claude,
-        Provider::Codex,
-        Provider::Antigravity,
-        Provider::Muse,
-        Provider::Omp,
-    ];
-    author_provider
-        .into_iter()
-        .chain(providers)
-        .find(|provider| {
-            provider.has_native_chat() && settings.uses_provider(*provider) && installed[provider]
-        })
+    let settings = super::starting::settings()?;
+    let computer = crate::device_service::computer(&settings);
+    // As a new chat beside the author's starts.
+    Defaults::of(&settings)
+        .harness(author_provider, |provider| computer.standing(provider))
+        .provider
         .ok_or_else(|| {
             "No enabled native provider is installed. Choose a provider for the feedback session."
                 .into()

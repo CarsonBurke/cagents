@@ -12,7 +12,7 @@ use crate::terminal_ipc::named::{
     NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
     PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
     ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
-    TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
+    StartAgent, StartAgentReply, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -424,6 +424,62 @@ fn dispatch(
             let applied =
                 super::super::agent_execution::settings::change(host, &authority, agent, settings)?;
             reply::<AgentSettings>(frame, proof, applied, Vec::new())
+        }
+        Some(StartAgent::CAPABILITY) => {
+            use super::super::agent_execution::{Unnamed, spawn};
+            let StartAgent {
+                mut authority,
+                request,
+            } = payload::<StartAgent>(frame)?;
+            // Tells the person typing in a shell from the agent whose
+            // terminal it is, whose own mode bounds what it starts.
+            if authority.presenter().is_none()
+                && let Some(presenter) = host.client_standing().presenter(client_id)
+            {
+                authority.presented_by(presenter);
+            }
+            let crate::agent_execution::Destination::New(spec) = &request.destination else {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "Only a new agent can be started this way",
+                    false,
+                ));
+            };
+            // Admitted as `Submit` is, and again after a usage read.
+            let baseline = ClientRequest::Agent {
+                authority: authority.clone(),
+                operation: crate::agent_execution::Operation::Submit(request.clone()),
+            };
+            let gate = control_gate(host);
+            let mut shared = Some(gate.shared());
+            admit_shared_request(host, client_id, &baseline)?;
+            let started = spawn(
+                host,
+                &authority,
+                &request,
+                spec,
+                Unnamed::Chosen,
+                |refresh| {
+                    drop(shared.take());
+                    refresh.run(host)?;
+                    shared = Some(gate.shared());
+                    if request_abandoned(stream, false) {
+                        return Err(WireFailure::Abandoned);
+                    }
+                    admit_shared_request(host, client_id, &baseline)?;
+                    Ok(())
+                },
+            )
+            .map_err(WireFailure::reply)?;
+            reply::<StartAgent>(
+                frame,
+                proof,
+                StartAgentReply {
+                    accepted: started.accepted,
+                    replaced: started.replaced,
+                },
+                Vec::new(),
+            )
         }
         Some(ChatAutomations::CAPABILITY) => {
             let request = payload::<ChatAutomations>(frame)?;
