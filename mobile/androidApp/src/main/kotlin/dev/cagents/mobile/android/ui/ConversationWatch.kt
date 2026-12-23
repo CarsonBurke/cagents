@@ -15,6 +15,7 @@ import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftFile
 import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.android.data.FileNotKept
+import dev.cagents.mobile.android.data.SentMessage
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.MAX_STAGED_BYTES
 import dev.cagents.mobile.protocol.MAX_UPLOAD_FILES
@@ -51,6 +52,9 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     val filesSent: Float? get() = vm.outgoing.filesSent(session)
 
     private val draft: Draft get() = Draft(text, images, files = files)
+
+    /** Whether [message] is what the person has here to send, unchanged since. */
+    fun holds(message: SentMessage): Boolean = message.isOf(draft)
 
     /** Whether the draft kept before has been read back. Until then the field waits, so nothing typed is lost to it. */
     var restored by mutableStateOf(false)
@@ -244,16 +248,14 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
             vm.outgoing.ended(session, delivered)
             done(delivered)
         }
-        if (draft.files.isEmpty()) {
-            vm.send(session, draft.text.trim(), mode, draft.images, sent)
-        } else {
-            val progress = { filesSent: Float? -> vm.outgoing.progress(session, filesSent) }
-            vm.outgoing.stoppedBy(session, vm.sendFiles(session, draft.text.trim(), mode, draft.images, draft.files, progress, sent))
-        }
+        // Written before it goes, to send again from should the app end meanwhile.
+        keep()
+        val progress = { filesSent: Float? -> vm.outgoing.progress(session, filesSent) }
+        vm.outgoing.stoppedBy(session, vm.send(session, draft, mode, progress, sent))
     }
 
     /** Stops sending while the files are still on their way, before the message goes; the draft stays. */
-    fun cancelSending() = vm.outgoing.cancel(session)
+    fun cancelSending() = vm.stopSending(session)
 
     /** Takes [sent], which the computer has, off the draft. What was written or added since stays for the next message. */
     private fun takeOff(sent: Draft) {

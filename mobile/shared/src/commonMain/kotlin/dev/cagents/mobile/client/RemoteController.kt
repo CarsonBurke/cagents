@@ -16,6 +16,7 @@ import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.RequestSummary
 import dev.cagents.mobile.protocol.LimitWait
 import dev.cagents.mobile.protocol.LimitWaitChange
+import dev.cagents.mobile.protocol.MessageOutcome
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
@@ -515,8 +516,19 @@ class RemoteController(
      * need [Feature.MultipleImages]. Without it they are refused here, sending
      * nothing: a computer from before it may close the connection on a line
      * of several photos rather than answer [ErrorCode.UnknownOp].
+     *
+     * With a [key], a fresh UUID, [messageOutcome] can later say what became
+     * of it. [goes] runs right before the message does, with what it goes to,
+     * which that needs, or null when the computer can't say.
      */
-    suspend fun send(session: String, text: String, mode: SendMode, images: List<ImageAttachment> = emptyList()): Unit {
+    suspend fun send(
+        session: String,
+        text: String,
+        mode: SendMode,
+        images: List<ImageAttachment> = emptyList(),
+        key: String? = null,
+        goes: suspend (service: String?) -> Unit = {},
+    ) {
         if (images.size > 1) {
             if (current == null || _state.value.welcome == null) {
                 throw ConnectionLost("Not connected to the computer.", unsent = true)
@@ -528,14 +540,22 @@ class RemoteController(
         if (images.size > MAX_UPLOAD_IMAGES) {
             throw RequestFailed(RemoteError(ErrorCode.BadRequest, "Up to $MAX_UPLOAD_IMAGES photos go with one message."))
         }
-        call(
-            when (images.size) {
-                0 -> Call.Send(session, text, mode)
-                1 -> Call.SendImage(session, text, mode, images.single())
-                else -> Call.SendImages(session, text, mode, images)
-            },
-        )
+        val bridge = current ?: throw ConnectionLost("Not connected to the computer.", unsent = true)
+        val named = key.takeIf { bridge.service != null }
+        val message = when (images.size) {
+            0 -> Call.Send(session, text, mode, named)
+            1 -> Call.SendImage(session, text, mode, images.single(), named)
+            else -> Call.SendImages(session, text, mode, images, named)
+        }
+        holding(session) {
+            goes(bridge.service)
+            bridge.call(message)
+        }
     }
+
+    /** What became of the message sent under [key] to [service], as [send] told it. Needs [Feature.MessageKeys]. */
+    suspend fun messageOutcome(key: String, service: String): MessageOutcome =
+        answer(Call.MessageOutcome(key, service)).message ?: MessageOutcome.Unknown
 
     /**
      * Sends [text] with [files], and [images], in one message. The files go
@@ -544,7 +564,7 @@ class RemoteController(
      * the computer. When the connection drops while they go, they carry on
      * over the next one from where they were, if the computer serves
      * [Feature.ResumeUploads]. The message itself goes once: when its answer
-     * is lost, it isn't tried again here.
+     * is lost, it isn't tried again here. [key] and [goes] are as in [send].
      */
     @OptIn(ExperimentalUuidApi::class)
     suspend fun sendFiles(
@@ -554,6 +574,8 @@ class RemoteController(
         images: List<ImageAttachment>,
         files: List<OutgoingFile>,
         progress: (Float?) -> Unit,
+        key: String? = null,
+        goes: suspend (service: String?) -> Unit = {},
     ) {
         val first = current
         if (first == null || _state.value.welcome == null) {
@@ -584,7 +606,8 @@ class RemoteController(
                     }
                 }
                 progress(null)
-                bridge.call(Call.SendFiles(session, text, mode, images, uploads))
+                goes(bridge.service)
+                bridge.call(Call.SendFiles(session, text, mode, images, uploads, key.takeIf { bridge.service != null }))
             } catch (e: Exception) {
                 val last = bridge
                 // Those the message took are no longer the computer's to drop,
