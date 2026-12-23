@@ -13,6 +13,11 @@ use std::sync::atomic::AtomicU64;
 static NEXT_READ: AtomicU64 = AtomicU64::new(1);
 /// The focus identity of the control that leaves the comparison.
 const LEAVE_ID: &str = "device-dialog.comparison.leave";
+
+/// Where the keyboard starts in an open comparison.
+pub(in crate::app) fn comparison_focus() -> widget::Id {
+    widget::Id::new(LEAVE_ID)
+}
 /// About how wide a character of a button's label is, generously, and the
 /// padding around it, for whether the comparison's actions fit in a row.
 const BUTTON_ADVANCE: f32 = 8.0;
@@ -66,8 +71,7 @@ impl Cagents {
             opened_dialog,
         });
         // The control the keyboard was on went with the banner.
-        let focused =
-            iced::widget::operation::focus(widget::Id::new(LEAVE_ID)).map(cosmic::Action::App);
+        let focused = iced::widget::operation::focus(comparison_focus()).map(cosmic::Action::App);
         Task::batch([self.refresh_device_copy_comparison(id), focused])
     }
 

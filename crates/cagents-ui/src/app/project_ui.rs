@@ -2870,14 +2870,8 @@ impl Cagents {
 
     /// Hands focus back to whatever the dialog covered.
     fn project_dialog_closed(&mut self) -> Task<Message> {
-        let focus = self.nested_modal_focus_target().unwrap_or_else(|| {
-            self.workspace
-                .focused()
-                .map(|card| self.card_keyboard_focus(card))
-                .unwrap_or_else(|| widget::Id::new(TOOLBAR_FOCUS_ID))
-        });
         Task::batch([
-            iced::widget::operation::focus(focus).map(cosmic::Action::App),
+            self.focus_after_dialog(),
             self.lifecycle_sweep(),
             self.sync_chrome(),
         ])

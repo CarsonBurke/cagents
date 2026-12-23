@@ -347,6 +347,11 @@ fn confirm_id() -> widget::Id {
     widget::Id::new("update.confirm")
 }
 
+/// Where the keyboard starts in the update's review.
+pub(super) fn confirmation_focus() -> widget::Id {
+    dialog_ui::Question::InstallUpdate.initial_focus(cancel_id(), confirm_id())
+}
+
 /// Opens a release's notes in the system browser.
 fn release_notes_button<'a>(url: &str) -> Element<'a, Message> {
     crate::ui_controls::button::quiet("Release notes")
@@ -1909,7 +1914,8 @@ impl Cagents {
     /// Applies `action`. When it brings the update's review up, the keyboard
     /// moves into it, onto the answer [`dialog_ui::Question::InstallUpdate`]
     /// opens on; a review already up keeps the focus the person gave it as
-    /// later polls refresh it.
+    /// later polls refresh it. A review that goes, answered or overtaken,
+    /// gives the keyboard back.
     pub(super) fn update_update_ui(&mut self, action: Action) -> Task<Message> {
         let asked = self.update_ui.confirmation.is_some();
         let held = self.update_holds_any_turns();
@@ -1932,13 +1938,15 @@ impl Cagents {
                 (label, width)
             });
         }
-        if asked || self.update_ui.confirmation.is_none() {
-            return task;
+        match (asked, self.update_ui.confirmation.is_some()) {
+            // Before `task`, which may show the session a review named.
+            (true, false) => Task::batch([self.focus_after_dialog(), task]),
+            (false, true) => Task::batch([
+                task,
+                iced::widget::operation::focus(confirmation_focus()).map(cosmic::Action::App),
+            ]),
+            _ => task,
         }
-        Task::batch([
-            task,
-            dialog_ui::Question::InstallUpdate.focus(cancel_id(), confirm_id()),
-        ])
     }
 
     pub(super) fn resume_deferred_update_review(&mut self, task: Task<Message>) -> Task<Message> {

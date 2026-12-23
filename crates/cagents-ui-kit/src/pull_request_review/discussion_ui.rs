@@ -715,6 +715,11 @@ impl State {
                 self.discussion.discard_confirmation = None;
                 self.discussion.discard_from_composer = false;
                 self.discussion.submit_error = None;
+                if self.discussion.review_open {
+                    return crate::ui_controls::enter_popover(
+                        self.question_ids.review_popup.clone(),
+                    );
+                }
             }
             Action::CloseReview if !self.discussion.submitting || !self.discussion.busy => {
                 self.discussion.review_open = false;
@@ -1419,6 +1424,7 @@ impl State {
             None => rows.into(),
         };
         widget::container(rows)
+            .id(self.question_ids.review_popup.clone())
             .padding(space::S)
             .width(Length::Fixed(REVIEW_POPUP_WIDTH))
             .into()

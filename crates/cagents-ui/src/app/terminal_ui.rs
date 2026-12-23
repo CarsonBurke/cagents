@@ -39,6 +39,14 @@ pub enum Action {
     Refresh(CardId, u64),
 }
 
+/// Where the keyboard starts in the question about a paste of several lines.
+pub(super) fn paste_focus() -> widget::Id {
+    dialog_ui::Question::PasteMultipleLines.initial_focus(
+        widget::Id::from(PASTE_CANCEL),
+        widget::Id::from(PASTE_CONFIRM),
+    )
+}
+
 pub(super) fn copy_selection(card: CardId, selection: crate::terminal::SearchMatch) -> Message {
     // Order the copy at the gesture. A native field can write its contents
     // within the same event batch, while app messages are still queued.
@@ -1175,10 +1183,7 @@ impl Cagents {
             }
             self.terminal_ui.paste = Some((card, text));
             self.terminal_ui.paste_input = input.cloned();
-            return dialog_ui::Question::PasteMultipleLines.focus(
-                widget::Id::from(PASTE_CANCEL),
-                widget::Id::from(PASTE_CONFIRM),
-            );
+            return iced::widget::operation::focus(paste_focus()).map(cosmic::Action::App);
         }
         let result = match input {
             Some(input) => input.paste(text, crate::terminal::PasteOrigin::Clipboard),

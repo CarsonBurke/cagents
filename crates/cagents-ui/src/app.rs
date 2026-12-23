@@ -1355,6 +1355,11 @@ impl Application for Cagents {
         Some(Message::WindowCloseRequested(id))
     }
 
+    /// Tab brings the control it reaches into view, whichever list holds it.
+    fn on_focus_step(&mut self) -> Task<Message> {
+        crate::interaction::reveal_focused()
+    }
+
     /// The shell's own theme changed under us.
     ///
     /// An open document page has the tone it was rendered with baked into its

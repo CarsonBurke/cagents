@@ -707,6 +707,13 @@ impl Cagents {
             runtime
                 .followups
                 .push(Followup::new(id, text, attachments, anchor));
+            // Written since any stop, it goes, and what waited for the
+            // reader goes with it.
+            if runtime.snapshot.busy && !runtime.snapshot.stopping() {
+                runtime.followups_stopped = false;
+            } else {
+                runtime.release_followups(runtime.snapshot.turn_generation);
+            }
             runtime.error = None;
             let _ = runtime.present();
             let busy = runtime.turn_under_way();

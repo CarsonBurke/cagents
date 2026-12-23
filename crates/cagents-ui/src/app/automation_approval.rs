@@ -1130,6 +1130,15 @@ impl Cagents {
         self.update_automation_approval(action)
     }
 
+    /// The control the open approval last gave the keyboard.
+    pub(super) fn automation_approval_focus(&self) -> Option<widget::Id> {
+        let state = &self.automation_approval;
+        state
+            .proposal
+            .is_some()
+            .then(|| approval_control_at(state.generation, state.focus))
+    }
+
     pub(super) fn automation_approval_open(&self) -> bool {
         self.automation_approval.proposal.is_some()
     }
@@ -1645,15 +1654,18 @@ fn approval_control_id(generation: u64, role: &str) -> widget::Id {
 }
 
 fn approval_focus(generation: u64, index: usize) -> Task<Message> {
-    iced::widget::operation::focus(approval_control_id(
+    iced::widget::operation::focus(approval_control_at(generation, index)).map(cosmic::Action::App)
+}
+
+fn approval_control_at(generation: u64, index: usize) -> widget::Id {
+    approval_control_id(
         generation,
         match index {
             0 => "dismiss",
             1 => "decline",
             _ => "approve",
         },
-    ))
-    .map(cosmic::Action::App)
+    )
 }
 
 #[cfg(test)]

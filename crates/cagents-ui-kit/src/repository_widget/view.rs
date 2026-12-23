@@ -83,6 +83,11 @@ pub fn focus_restore_id(card: CardId) -> widget::Id {
 pub fn toolbar_overflow_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.more"))
 }
+
+/// What that control opens, where the keyboard goes with it.
+pub fn toolbar_overflow_content_id(card: CardId) -> widget::Id {
+    widget::Id::new(format!("repository.{card}.more.content"))
+}
 fn branch_comparison_icon() -> widget::icon::Handle {
     static ICON: LazyLock<widget::icon::Handle> = LazyLock::new(|| {
         widget::icon::from_svg_bytes(&br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="5" r="2"/><path d="M6 7v10M18 7c0 7-12 3-12 10"/></g></svg>"#[..]).symbolic(true)
@@ -617,6 +622,7 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
                     widget::column::with_children(overflow)
                         .spacing(crate::design::TOOLBAR_GROUP_SPACING),
                 )
+                .id(toolbar_overflow_content_id(card))
                 .padding(crate::design::TOOLBAR_INSET)
                 .into()
             }),

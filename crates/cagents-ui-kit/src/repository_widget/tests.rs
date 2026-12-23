@@ -14549,6 +14549,35 @@ fn dismissing_the_toolbar_overflow_returns_to_its_control() {
     assert!(!focuses(task, &more));
 }
 
+/// More opens with the keyboard on its first command, and a command that
+/// closes it gives the keyboard back to More.
+#[test]
+fn the_toolbar_overflow_takes_the_keyboard_and_gives_it_back() {
+    use crate::ui_controls::{accessibility_probe::keyboard_enters, focuses};
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "notes.txt");
+    let task = runtime.update(RepositoryAction::ToggleToolbarOverflow { card });
+    let toolbar = selected_file_toolbar(card, &runtime).expect("a selected file has a toolbar");
+    assert!(keyboard_enters(
+        toolbar,
+        task,
+        &toolbar_overflow_content_id(card)
+    ));
+
+    // The comparison it shows is read on a worker.
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
+    let more = toolbar_overflow_id(card);
+    let diff = RepositoryAction::ApplySourceSurface { card, diff: true };
+    let task = runtime.update(diff.clone());
+    assert!(!runtime.toolbar_overflow_open);
+    assert!(focuses(task, &more));
+    // With nothing open, the same command from the toolbar moves nothing.
+    assert!(!focuses(runtime.update(diff), &more));
+}
+
 /// #3430: the preview's fences are drawn in the editor's syntax theme, which
 /// a change of that theme recolours without waiting for an edit.
 #[test]

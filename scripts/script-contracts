@@ -199,8 +199,9 @@ JOBS = (
         Suite("lane isolation", "tests/check_lane_isolation.py",
               sources=("scripts/check-lane-isolation", "scripts/lane_manifest.py", "mise.toml")),
         Suite("lane manifest", "tests/lane_manifest.py",
-              sources=(*SENTINEL, "scripts/check-lane-isolation", "scripts/test-lib", "scripts/rust_modules.py"),
-              reads=MANIFESTS),
+              sources=(*SENTINEL, "scripts/check-lane-isolation", "scripts/test-lib", "scripts/rust_modules.py",
+                       "scripts/rust-ci", "scripts/script_reads.py"),
+              reads=(*MANIFESTS, ".github/workflows/rust.yml")),
         # Reads every script and Python test as text.
         Suite("script loader", "tests/script_loader.py", sources=LANDING, scans=("scripts/**", "tests/**")),
         Suite("HOST test helper", "tests/cargo_host_test_helper.py", sources=(*CARGO_GATE, "scripts/script_loader.py")),

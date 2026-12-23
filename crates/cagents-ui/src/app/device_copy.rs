@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod dialog;
 mod patch;
-pub(super) use dialog::{Comparison, banner_choice_id};
+pub(super) use dialog::{Comparison, banner_choice_id, comparison_focus};
 
 /// How long a copy must go without a change before what it holds counts as
 /// saved: an editor saves in several steps, by writing in place, by

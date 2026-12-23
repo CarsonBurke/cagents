@@ -720,11 +720,7 @@ impl Cagents {
                     let _ = self.dismiss_worktree_operation(replaced);
                 }
                 let start = self.start_worktree_operation(project_id, request, Some(draft));
-                let focus = match self.nested_modal_focus_target() {
-                    Some(target) => iced::widget::operation::focus(target).map(cosmic::Action::App),
-                    None => Task::none(),
-                };
-                Task::batch([start, focus])
+                Task::batch([self.focus_after_dialog(), start])
             }
             Err(error) => dialog.show_error(error),
         }
