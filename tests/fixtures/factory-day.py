@@ -569,8 +569,8 @@ class Day:
                             mergeStateStatus="UNSTABLE")
         change_pull_request(self.root, "main-red", statusCheckRollup=check("FAILURE", "lint"),
                             mergeStateStatus="UNSTABLE")
-        change_pull_request(self.root, "refused", reviewDecision="CHANGES_REQUESTED",
-                            mergeStateStatus="BLOCKED")
+        self.review("refused", 1, "CHANGES_REQUESTED", "reader", "Titles of only spaces.",
+                    reviewDecision="CHANGES_REQUESTED", mergeStateStatus="BLOCKED")
         self.comment_no("noted")
         self.cagents("work", "list", "--fresh", check=False)
         time.sleep(5)
@@ -578,14 +578,23 @@ class Day:
     def comment_no(self, branch):
         """An agent's "no", which GitHub keeps as a comment, as every agent shares the
         author's account."""
-        head = next(row["headRefOid"] for row in seeds(self.root) if row["headRefName"] == branch)
+        head = self.pull_request(branch)["headRefOid"]
+        self.review(branch, 2, "COMMENTED", "fixture",
+                    f"**Review of `{head}`: changes needed**\n\nBy reader.\n\nTried:\n\n"
+                    "- Titles of only spaces\n\nFound:\n\n- They leave an empty row")
+
+    def pull_request(self, branch):
+        return next(row for row in seeds(self.root) if row["headRefName"] == branch)
+
+    def review(self, branch, number, state, login, body, **fields):
+        """A review of the pull request as it is, and what else GitHub then says of it."""
+        pull_request = self.pull_request(branch)
         change_pull_request(self.root, branch, fixtureReviews=[{
-            "id": f"review-{branch}", "state": "COMMENTED", "author": {"login": "fixture"},
-            "authorAssociation": "OWNER", "commit": {"oid": head},
-            "url": f"https://github.com/{SLUG}/pull/1#pullrequestreview-1",
+            "id": f"review-{branch}", "state": state, "author": {"login": login},
+            "authorAssociation": "OWNER", "commit": {"oid": pull_request["headRefOid"]},
+            "url": f"{pull_request['url']}#pullrequestreview-{number}",
             "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "body": f"**Review of `{head}`: changes needed**\n\nBy reader.\n\nTried:\n\n"
-                    "- Titles of only spaces\n\nFound:\n\n- They leave an empty row"}])
+            "body": body}], **fields)
 
     def restart(self):
         self.before = self.told(self.look())

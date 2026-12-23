@@ -34,7 +34,7 @@ person.
 | The Agents view with an agent in every group, one with helpers still at work, then with many finished chats | [`tests/fixtures/agents-view-scene.sh`](../tests/fixtures/agents-view-scene.sh); its header lists its commands |
 | Answered Claude exchanges folding under their Worked for line, with a background helper that is still working, Find inside a fold, or a long conversation going on below a reader who has scrolled back: the helper finishing, and messages arriving after a turn they steered, with what moved on screen printed | [`tests/fixtures/worked-fold-scene.sh`](../tests/fixtures/worked-fold-scene.sh)` [reading]`; in a remote `pair`, a steps file containing `CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/worked-fold-scene.sh" reading`. Its header lists its shots |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
-| A chat whose account runs out in the middle of a turn | [`tests/fixtures/account-continue-scene.sh`](../tests/fixtures/account-continue-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
+| A chat whose account runs out in the middle of a turn, then every account, so that it waits | [`tests/fixtures/account-continue-scene.sh`](../tests/fixtures/account-continue-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | New Codex chats choosing between two accounts, or leaving a default whose allowance is spent (`SPENT_DEFAULT=1`) | [`tests/fixtures/account-route-scene.sh`](../tests/fixtures/account-route-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | Real Codex app-server ownership, saved-history loading or socket behaviour | [An isolated real executable](#a-real-codex-in-the-fixture), selected by `native-evidence start SIDE --codex-executable /absolute/path/to/codex` |
 | The status bar's phone popover: paired phones, a connected phone, Tailscale up or down, no SSH server | [The phone host marker](#phone-connection-states), `home/.cagents-fixture-mobile-host`, and the fixture HOME's own `.ssh/authorized_keys` |
@@ -538,13 +538,19 @@ that amount in each direction, in order. For example, `150` adds at least
 300 ms to a round trip. The relay bounds its queues, so a slow receiver still
 applies backpressure. The delay and bandwidth settings can be used together.
 
-The status bar shows the build host's real processor, memory and disk load
-unless `$CAGENTS_EVIDENCE_FIXTURE/device-stats` names fixed figures, such as
-`cpu=18,memory=42,disk=57` (each a whole percent, every part once); the
-website scene writes that file. The session passes it to the daemon, and to the fixture
-device's daemon, as `CAGENTS_DEVELOPMENT_DEVICE_STATS`, which only development
-builds read; a daemon given a malformed value refuses to start and says why in
-its log.
+The status bar shows a fixed processor, memory and disk load, so a machine's
+own doesn't make the two sides' pictures differ: `cpu=18,memory=42,disk=57`,
+or what `$CAGENTS_EVIDENCE_FIXTURE/device-stats` holds in that form (each a
+whole percent, every part once). The session passes it to the daemon, and to
+the fixture device's daemon, as `CAGENTS_DEVELOPMENT_DEVICE_STATS`, which only
+development builds read; a daemon given a malformed value refuses to start and
+says why in its log.
+
+The app calls the computer `workstation`, not by the build host's name, which
+pull requests must not show. `tests/fixtures/neutral-host-name.c`, compiled and
+preloaded by the session, answers `gethostname` for the app, its command and
+its daemon. Programs those start, such as a shell in a terminal, still get the
+real name, so a scene must not show a prompt or command that prints it.
 
 To lose the device, create `devices/fixture-device/unreachable`: from the next
 connection on, `ssh` refuses it as it would a computer gone off the network,

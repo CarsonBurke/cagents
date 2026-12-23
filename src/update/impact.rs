@@ -2413,9 +2413,24 @@ impl Preview {
         })
     }
 
-    /// `session`'s review, naming the background tasks it stops.
+    /// `session`'s review, naming the background tasks and commands it stops.
     pub fn session_review(&self, session: &SessionImpact) -> SessionReview {
-        session.review_naming(self.labels.subagents.get(&session.id))
+        let mut review = session.review_naming(self.labels.subagents.get(&session.id));
+        if session.disposition != Disposition::Blocked
+            && let Some(commands) = self.stopped_commands(session)
+        {
+            review.reason.push_str(&format!(" {commands}."));
+        }
+        review
+    }
+
+    /// The commands stopping `session`'s provider ends, in words. A blocked
+    /// one stops only once the person says so, which names them then.
+    pub fn stopped_commands(&self, session: &SessionImpact) -> Option<String> {
+        if session.disposition == Disposition::Continues {
+            return None;
+        }
+        crate::chat::running_commands::will_stop(self.labels.running_commands.get(&session.id)?)
     }
 
     /// What an idle wait still waits for, each named as the review names
@@ -2544,11 +2559,16 @@ impl Preview {
         // Editor census entries describe independent companions; their protocol
         // preflight remains separate from consent to this update's consequences.
         settled.editors.clone_from(&observed.editors);
-        // Names only label the tasks the daemon comparison bound by ID.
+        // Names only label the tasks the daemon comparison bound by ID, and
+        // commands start and end while an update waits.
         settled
             .labels
             .subagents
             .clone_from(&observed.labels.subagents);
+        settled
+            .labels
+            .running_commands
+            .clone_from(&observed.labels.running_commands);
         if let (Some(previous), Some(current)) = (&mut settled.daemon, &observed.daemon) {
             for session in &mut previous.sessions {
                 let Some(now) = current

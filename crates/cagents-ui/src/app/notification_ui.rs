@@ -1,6 +1,7 @@
 //! Windows mirror attention and report focus; only the daemon delivers alerts.
 use super::automation_ui::transport;
 use super::request_failure::{Activity, Failure};
+use super::update_resume::out_of_usage;
 use super::*;
 use crate::{
     automation_ui::RunRead,
@@ -19,6 +20,8 @@ pub enum Action {
     Snapshot(Snapshot),
     /// What stopped chats left unfinished changed.
     Unfinished(Vec<crate::chat::unfinished::Chat>),
+    /// What waits for usage changed.
+    LimitWaits(Vec<crate::terminal_ipc::named::LimitWaitView>),
     Activated(Target),
     /// The pending automation requests of this project changed, or of any
     /// project while the window was not watching.
@@ -447,6 +450,7 @@ fn observe(
     presence: &Mutex<Presence>,
     bound: &mut bool,
     unfinished: &mut Vec<crate::chat::unfinished::Chat>,
+    waits: &mut Vec<crate::terminal_ipc::named::LimitWaitView>,
 ) -> Result<(), String> {
     let mut client = connect()?;
     let proof = client.proof().clone();
@@ -462,6 +466,7 @@ fn observe(
         .send_blocking(Action::Snapshot(snapshot))
         .map_err(|error| error.to_string())?;
     unfinished::observe(&mut client, sender, unfinished)?;
+    out_of_usage::observe(&mut client, sender, waits)?;
     // Changes made before watching were not pushed to this window.
     // AutomationRequestsChanged(None) reads both automation and command proposals.
     for action in [
@@ -483,6 +488,7 @@ fn observe(
                     .read_notifications()
                     .map_err(|error| error.to_string())?;
                 unfinished::observe(&mut client, sender, unfinished)?;
+                out_of_usage::observe(&mut client, sender, waits)?;
                 Action::Snapshot(snapshot)
             }
             Update::Activated(session) => Action::Activated(session),
@@ -671,9 +677,16 @@ impl Cagents {
             .spawn(move || {
                 // Outlives a lost connection, as what the window shows does.
                 let mut unfinished = Vec::new();
+                let mut waits = Vec::new();
                 while !observer.is_closed() {
                     let mut bound = false;
-                    if let Err(error) = observe(&observer, &presence, &mut bound, &mut unfinished) {
+                    if let Err(error) = observe(
+                        &observer,
+                        &presence,
+                        &mut bound,
+                        &mut unfinished,
+                        &mut waits,
+                    ) {
                         tracing::debug!(%error, "notification observation disconnected");
                         if bound {
                             let _ = observer.send_blocking(Action::HostDisconnected);
@@ -1256,6 +1269,10 @@ impl Cagents {
             Action::CommandRequestsChanged => self.command_requests_changed(),
             Action::Unfinished(chats) => {
                 self.unfinished_changed(chats);
+                Task::none()
+            }
+            Action::LimitWaits(waits) => {
+                self.limit_waits_told(waits);
                 Task::none()
             }
             Action::Snapshot(snapshot) => {

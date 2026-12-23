@@ -3772,17 +3772,51 @@ fn a_channels_member_count_is_a_badge_on_its_mark() {
     }
 }
 
-/// What a row says of a stopped chat that `words` say was left unfinished.
-fn left_words(words: &str, detail: Option<&str>) -> Option<Unfinished> {
-    let fact = crate::chat::unfinished::Fact {
+fn left_fact(words: &str, detail: Option<&str>) -> crate::chat::unfinished::Fact {
+    crate::chat::unfinished::Fact {
         kind: String::new(),
         words: words.into(),
         unfinished: true,
         at_ms: None,
         detail: detail.map(str::to_owned),
         pull_request: None,
+    }
+}
+
+/// What a row says of a stopped chat that `words` say was left unfinished.
+fn left_words(words: &str, detail: Option<&str>) -> Option<Unfinished> {
+    Unfinished::of([&left_fact(words, detail)])
+}
+
+/// An agent out of usage goes on by itself or waits for the person, so its
+/// row says until when, counts it once and offers nothing to settle.
+#[test]
+fn a_row_says_until_when_its_agent_is_out_of_usage() {
+    let limit = crate::agent_execution::directory::UsageLimit {
+        summary: "Claude weekly limit reached".into(),
+        reset: None,
+        resets_at: Some(1_800_003_600),
     };
-    Unfinished::of([&fact])
+    let now = 1_800_000_000_000;
+    let provider = crate::agent::Provider::Claude;
+    let fact = crate::agents_ui::limit_fact(&limit, provider, now).unwrap();
+    assert_eq!(
+        Some(&fact.words),
+        crate::agents_ui::out_of_usage(&limit, provider, now).as_ref()
+    );
+    let left = Unfinished::of([&fact]).unwrap();
+    let attention = AttentionSummary::card(Some(crate::agent::ActivityState::Working), false, None)
+        .limited(true);
+    assert_eq!(
+        Unfinished::shown(Some(&left), attention),
+        Some(fact.words.as_str())
+    );
+    assert_eq!(Unfinished::news(Some(&left), attention), "");
+    assert!(!left.settles);
+    let both = [fact, left_fact("cut off", None)];
+    let both = Unfinished::of(&both).unwrap();
+    assert!(both.settles);
+    assert_eq!(Unfinished::shown(Some(&both), attention), None);
 }
 
 /// `channel` with a stopped chat that `words` say was left unfinished.

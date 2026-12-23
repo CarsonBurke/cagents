@@ -405,16 +405,21 @@ impl Cagents {
                     runtime.close_account_picker();
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;
+                        runtime.forget_limit_wait();
                     }
                     runtime.complete_exit_queue = false;
                     let previous_session = std::mem::replace(&mut runtime.session, session.clone());
                     runtime.set_disconnected(false);
                     let cleared_previous = previous_session.id;
                     let cleared_current = session.id;
-                    // Whatever the old handle was still sending may
-                    // or may not have arrived. It comes back to the
-                    // composer, which lets go of it if the
-                    // conversation shows it did.
+                    // Whatever the old handle was still sending may or
+                    // may not have arrived, so it is shown as not
+                    // confirmed, and the daemon is asked. What still
+                    // waited behind it comes back to the composer.
+                    if let Some(mut pending) = runtime.commands.doubt_in_flight() {
+                        runtime.let_go_as_unconfirmed(&mut pending);
+                    }
+                    runtime.commands.ask_all_unconfirmed_again();
                     let after = runtime.commands.reconnecting_draft_position();
                     let unsent = runtime.commands.abandon();
                     if !unsent.is_empty() {
@@ -615,13 +620,18 @@ impl Cagents {
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card)
                     && let Some(handle) = runtime.handle().cloned()
                 {
-                    runtime.usage_limit = handle.limit();
+                    let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
+                    let limit_changed = previous != runtime.usage_limit;
                     runtime.set_agent_addresses(handle.agent_addresses());
                     let limited = runtime.usage_limit.is_some();
                     self.sidebar_state.set_card_limited(target.card, limited);
                     self.sidebar_state
                         .set_card_schedule(target.card, handle.schedule());
-                    self.refresh_candidate_halts();
+                    if limit_changed {
+                        self.refresh_limit_rows();
+                    } else {
+                        self.refresh_candidate_halts();
+                    }
                 }
                 // A new request can reject before its first Changed
                 // wake reaches this window. Historical reopen alone
@@ -754,8 +764,16 @@ impl Cagents {
                     restored_queue,
                     queue_cleanup,
                     self.list_chat_models(target.card),
+                    self.ask_unconfirmed(target),
                     self.dispatch_queued(target),
                     self.show_refusal_on_reopen(target.card),
+                    // A conversation can wait for usage in a process started
+                    // since, which no limit was reported to.
+                    if attempt.intent == chat::Intent::Start {
+                        Task::none()
+                    } else {
+                        self.ask_limit_wait(target)
+                    },
                 ])
             }
             Err(failure)

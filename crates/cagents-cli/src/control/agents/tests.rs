@@ -967,6 +967,32 @@ fn live_activity_preserves_the_stored_result_and_status_headline() {
 }
 
 #[test]
+fn a_crashed_providers_run_says_how_it_ended() {
+    use cagents::agent_execution::ProviderExit;
+    let (_, reply) = running();
+    let mut status = status_reply(reply).unwrap();
+    let reason = ProviderExit::Status(3).diagnostic();
+    status.run.state = State::Failed;
+    status.state = State::Failed;
+    status.run.result.diagnostic = Some(reason.clone());
+    status.run.result.text = "Partial answer".into();
+    let show = ShowArgs {
+        full: false,
+        tail: 20,
+    };
+    let human = status.lines(false, show, Handles::default(), false);
+    let mut lines = human.lines();
+    assert!(lines.next().unwrap().ends_with(" Failed (exit 3)"));
+    assert_eq!(lines.next(), Some(reason.as_str()));
+    let read = read_run(&human).unwrap();
+    assert_eq!(read.state, Some(State::Failed));
+    assert_eq!(read.result, "Partial answer");
+    let data = status.data();
+    assert_eq!(data["run"]["state"], "Failed");
+    assert_eq!(data["run"]["result"]["diagnostic"], reason);
+}
+
+#[test]
 fn wait_on_agent_rechecks_a_live_turn_after_its_standing_run_settled() {
     let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
     let (_, reply) = running();
@@ -2006,6 +2032,19 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         assert_eq!(run.state, Some(cagents::agent_execution::State::Failed));
         assert_eq!(run.result, "Actual result");
     }
+    let mut held = found.unwrap().clone();
+    held.session.delegation.as_mut().unwrap().run_state =
+        Some(cagents::agent_execution::State::Accepted);
+    let waiting = with_standing(
+        "agent 1234 (claude) run 5678 Accepted".into(),
+        Some(&held),
+        super::super::sessions::now_ms(),
+    );
+    assert!(
+        waiting
+            .contains("resets 3pm\nThe run goes on by itself once there is usage again\nAccount "),
+        "{waiting}"
+    );
     assert_eq!(
         with_standing(status.into(), None, super::super::sessions::now_ms()),
         status
@@ -2270,13 +2309,13 @@ fn handles_are_lengthened_until_they_are_unique() {
 
 #[test]
 fn unknown_placement_is_visible_in_human_and_json_without_polluting_run_output() {
-    let output = with_placement_warning(
+    let output = with_warnings(
         CommandOutput {
             command: "agent.spawn",
             data: json!({}),
             human: "agent 1234 (claude) run 5678 Succeeded\n\nActual result".into(),
         },
-        Some("No unambiguous shared view"),
+        &["No unambiguous shared view".into()],
     );
     assert_eq!(
         output.data["warnings"],
@@ -2298,7 +2337,7 @@ fn a_new_agent_s_permission_mode_follows_the_receipt() {
         data: json!({"agent": {"spec": {"provider": provider, "permission_mode": mode}}}),
         human: "Accepted agent 1a2b3c4d run 5e6f7a8b\nNext: wait".into(),
     };
-    let human = |provider, mode| with_permission_mode(accepted(provider, mode)).human;
+    let human = |provider, mode| with_requested_settings(accepted(provider, mode)).human;
     let provider = |provider: cagents::agent::Provider| {
         serde_json::to_value(provider)
             .unwrap()
@@ -2321,6 +2360,83 @@ fn a_new_agent_s_permission_mode_follows_the_receipt() {
     );
     let run = read_run(&human(&codex, Some("never/danger-full-access"))).unwrap();
     assert_eq!(run.agent, "1a2b3c4d");
+
+    let mut chosen = accepted(&codex, Some("never/danger-full-access"));
+    chosen.data["agent"]["spec"]["model"] = json!("gpt-5.5");
+    assert!(
+        with_requested_settings(chosen)
+            .human
+            .contains("\nModel requested: gpt-5.5\nPermission mode requested: never")
+    );
+}
+
+#[test]
+fn a_shell_s_agent_starts_on_the_default_set_for_new_chats() {
+    use cagents::agent::Provider;
+    let snapshot = |standing: serde_json::Value| {
+        let mut snapshot = json!({
+            "new_agents": {"start_with": "fixed", "harness": "claude"},
+            "installed": {},
+        });
+        snapshot
+            .as_object_mut()
+            .unwrap()
+            .extend(standing.as_object().unwrap().clone());
+        snapshot
+    };
+    assert_eq!(
+        chosen_harness(&snapshot(json!({}))).unwrap(),
+        (Provider::Claude, None)
+    );
+    let claude = serde_json::to_value(Provider::Claude).unwrap();
+    let (provider, said) = chosen_harness(&snapshot(json!({"signed_out": [claude]}))).unwrap();
+    assert_eq!(provider, Provider::Codex);
+    assert_eq!(
+        said.as_deref(),
+        Some("Claude Code is signed out, so this chat starts on Codex.")
+    );
+    // What was used last is no default the person set for their commands, and
+    // an older daemon doesn't say, so the provider has to be named.
+    let mut last_used = snapshot(json!({}));
+    last_used["new_agents"]["start_with"] = json!("last_used");
+    assert_eq!(
+        chosen_harness(&last_used).unwrap_err().message,
+        CHOOSE_PROVIDER
+    );
+    assert_eq!(
+        chosen_harness(&json!({"installed": {}}))
+            .unwrap_err()
+            .message,
+        CHOOSE_PROVIDER
+    );
+}
+
+#[test]
+fn a_person_is_told_that_problems_go_back_to_the_agent_they_handed_work() {
+    use cagents::agent_execution::Origin;
+    let human = |origin: Origin, surface: Surface, on| {
+        let output = CommandOutput {
+            command: "agent.spawn",
+            data: json!({"agent": {"origin": origin, "spec": {"surface": surface}}}),
+            human: "Accepted agent 1a2b3c4d run 5e6f7a8b\nNext: wait".into(),
+        };
+        with_problems_sent_back(output, on).human
+    };
+    let plain = "Accepted agent 1a2b3c4d run 5e6f7a8b\nNext: wait";
+    let told = human(Origin::User, Surface::Chat, true);
+    assert_eq!(
+        told,
+        "Accepted agent 1a2b3c4d run 5e6f7a8b\nIf its pull request conflicts or a check fails, the agent is told and carries on.\nNext: wait"
+    );
+    assert_eq!(read_run(&told).unwrap().agent, "1a2b3c4d");
+    let parent = cagents::agent_execution::Lineage(cagents::model::TerminalId::new());
+    for (origin, surface, on) in [
+        (Origin::User, Surface::Chat, false),
+        (Origin::User, Surface::Terminal, true),
+        (Origin::Child { parent }, Surface::Chat, true),
+    ] {
+        assert_eq!(human(origin, surface, on), plain);
+    }
 }
 
 #[test]
@@ -2336,9 +2452,9 @@ fn an_agent_placed_elsewhere_names_its_channel_after_the_receipt() {
         title: Some("casmi \"review\"".into()),
     };
     let output = with_placed_in(
-        with_placement_warning(
+        with_warnings(
             accepted("Accepted agent 1a2b3c4d run 5e6f7a8b"),
-            Some("The caller's view belongs to another project"),
+            &["The caller's view belongs to another project".into()],
         ),
         Some(placed.clone()),
     );

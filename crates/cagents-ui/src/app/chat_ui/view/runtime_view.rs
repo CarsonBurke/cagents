@@ -1977,6 +1977,7 @@ impl Runtime {
             accounts,
             offers,
             None,
+            None,
             fresh_available,
             None,
             false,
@@ -1985,6 +1986,7 @@ impl Runtime {
             true,
             None,
             Vec::new(),
+            None,
             1.0,
         )
     }
@@ -2004,6 +2006,7 @@ impl Runtime {
         accepting_drops: bool,
         accounts: Option<ChatAccounts<'a>>,
         offers: Vec<Offer<'a>>,
+        default_footer: Option<DefaultFooter>,
         reset_controls: Option<crate::app::account_ui::resets::Controls>,
         fresh_available: bool,
         provider_note: Option<String>,
@@ -2016,6 +2019,8 @@ impl Runtime {
         // provider's prompts, such as for scheduled work, drawn by the
         // application beside the provider's own.
         app_requests: Vec<Element<'a, Message>>,
+        // What the conversation waits for since a usage limit stopped it.
+        limit_wait: Option<Element<'a, Message>>,
         surface_scale: f32,
     ) -> Element<'a, Message> {
         let transition = transition.into();
@@ -3006,6 +3011,9 @@ impl Runtime {
                 .into()
             })
         };
+        if self.parent_transcript_selected() {
+            content.extend(limit_wait);
+        }
         if let Some(panel) = completion_panel {
             content.push(
                 widget::container(panel)
@@ -3634,10 +3642,21 @@ impl Runtime {
                 crate::interaction::tooltip_above(cell, format!("Branch: {branch}"))
             });
         }
+        let (model_footer, permission_footer) = match default_footer {
+            Some(footer) if footer.part == DefaultPart::Model => (Some(footer), None),
+            footer => (None, footer),
+        };
         let mut engine = Vec::new();
         if !self.closed_elsewhere {
-            let (context, controls) =
-                self.session_controls(transitioning, accounts, offers, shortcuts, fit, status_bar);
+            let (context, controls) = self.session_controls(
+                transitioning,
+                accounts,
+                offers,
+                model_footer,
+                shortcuts,
+                fit,
+                status_bar,
+            );
             status.extend(context);
             engine = controls;
         }
@@ -3842,7 +3861,12 @@ impl Runtime {
         let footer = crate::ui_controls::scrolling_popover(
             footer_row,
             self.permission_picker.then(|| {
-                self.permissions_view(available, content_width - 32.0, prompt_answering.clone())
+                self.permissions_view(
+                    available,
+                    content_width - 32.0,
+                    prompt_answering.clone(),
+                    permission_footer,
+                )
             }),
             widget::popover::Position::Top,
             // The footer only places the picker above itself: a press on it,

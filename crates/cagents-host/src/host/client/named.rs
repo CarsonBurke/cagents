@@ -8,13 +8,15 @@ use crate::terminal_ipc::named::{
     AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
     CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
     ChatAutomations, ChatChildren, ChatLatest, ChatLatestReply, ChatOpenHistory,
-    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, ChatUnfinished,
-    ChatUnfinishedReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation,
+    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, ChatRunningCommands,
+    ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatUnfinished, ChatUnfinishedReply,
+    LimitWaits, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation,
     PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, Recorded,
     RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
-    ResolveExistingChat, RoutingUsage, SessionListing, SessionListingV2, TerminalHookActivity,
-    UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders, WorkHoldersReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    ResolveExistingChat, RoutingUsage, SessionListing, SessionListingV2, StartAgent,
+    StartAgentReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply,
+    WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply,
+    WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 mod accounts;
@@ -181,15 +183,21 @@ fn dispatch(
         Some(RemoveAgentName::CAPABILITY) => agents::remove_name(host, client_id, frame, proof),
         Some(ChatUnfinished::CAPABILITY) => chats::unfinished(host, client_id, frame, proof),
         Some(ChatLatest::CAPABILITY) => chats::latest(host, client_id, frame, proof),
+        Some(ChatRunningCommands::CAPABILITY) => {
+            chats::running_commands(host, client_id, frame, proof)
+        }
+        Some(ChatSent::CAPABILITY) => chats::sent(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)
         }
+        Some(LimitWaits::CAPABILITY) => chats::limit_waits(host, client_id, frame, proof),
         Some(ChatChildren::CAPABILITY) => agents::chat_children(host, client_id, frame, proof),
         Some(crate::device_trust::Relay::CAPABILITY) => {
             device::relay(host, client_id, frame, proof)
         }
         Some(AgentSchedule::CAPABILITY) => agents::schedule(host, client_id, frame, proof),
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
+        Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),
         Some(ChatAutomations::CAPABILITY) => automations::for_chat(host, client_id, frame, proof),
         Some(SessionListing::CAPABILITY) => agents::list_sessions(host, client_id, frame, proof),
         Some(SessionListingV2::CAPABILITY) => {
@@ -200,6 +208,7 @@ fn dispatch(
         Some(CandidateList::CAPABILITY) => candidates::list(host, client_id, frame, proof),
         Some(CandidateItems::CAPABILITY) => candidates::items(host, client_id, frame, proof),
         Some(WorkHolders::CAPABILITY) => work::holders(host, client_id, frame, proof),
+        Some(WorkSentBack::CAPABILITY) => work::sent_back(host, client_id, frame, proof),
         Some(WorkShow::CAPABILITY) => work::show(host, client_id, frame, proof),
         Some(TerminalHookActivity::CAPABILITY) => {
             agents::hook_activity(host, client_id, frame, proof)

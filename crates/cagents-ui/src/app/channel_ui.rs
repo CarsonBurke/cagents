@@ -32,6 +32,15 @@ pub(super) fn close_sessions_retiring_agents(
     close_sessions_with(endpoint, sessions, OpenAgents::Retire)
 }
 
+/// [`close_sessions_retiring_agents`] for conversations whose own close has
+/// already confirmed they stopped: only an agent still open as one is left.
+pub(super) fn retire_agents_of_stopped(
+    endpoint: crate::device::DeviceEndpoint,
+    sessions: Vec<CardKind>,
+) -> Result<(), String> {
+    close_sessions_with(endpoint, sessions, OpenAgents::RetireStopped)
+}
+
 /// [`close_sessions`] for a failed start a card gives up on its own, which
 /// must leave an open agent that runs as the conversation alone, even where
 /// the conversation's retained owner would otherwise be closed: that close
@@ -79,6 +88,10 @@ pub(super) fn connect_for_chat_close(
     }
     Ok(client)
 }
+
+/// Why nothing closes while no daemon can say whether a provider that
+/// outlives it stopped.
+const STOP_UNCONFIRMED: &str = "Its agent may still be running, and only Cagents' background service can tell. Try again once it answers";
 
 /// Why no connection was made to stop a conversation over.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,9 +149,7 @@ fn no_daemon_captured_close_result(source: &crate::chat::Session) -> Result<(), 
         || source.owned_codex_listener.is_some()
         || source.native_continuity.retains_provider()
     {
-        return Err(
-            "Its agent may still be running, and only Cagents' background service can tell. Try again once it answers".into(),
-        );
+        return Err(STOP_UNCONFIRMED.into());
     }
     Ok(())
 }
@@ -209,7 +220,15 @@ fn captured_chat_changed() -> String {
 enum OpenAgents {
     Keep,
     Retire,
+    /// [`Self::Retire`], after a close that confirmed its provider stopped.
+    RetireStopped,
     Spare,
+}
+
+impl OpenAgents {
+    fn retires(self) -> bool {
+        matches!(self, Self::Retire | Self::RetireStopped)
+    }
 }
 
 fn close_sessions_with(
@@ -225,7 +244,7 @@ fn close_sessions_with(
     }
     let socket = endpoint.socket_path().map_err(|error| error.to_string())?;
     let Some(client) = connect(&socket)? else {
-        return no_daemon_close_result(&sessions);
+        return no_daemon_close_result(&sessions, open_agents);
     };
     close_sessions_through(client, &socket, &sessions, open_agents)
 }
@@ -412,7 +431,7 @@ fn close_sessions_through(
                 continue;
             };
             let live = &closing.session;
-            if closed.is_ok() && open_agents == OpenAgents::Retire {
+            if closed.is_ok() && open_agents.retires() {
                 // A reopened conversation that was given no work yet leaves
                 // its agent stopped when it closes, for a later reopening to
                 // take over. Closing it for good retires that agent too, read
@@ -443,7 +462,7 @@ fn close_sessions_through(
                     return if may_have_retained_owner(live) {
                         Err(error.reason())
                     } else {
-                        no_daemon_close_result(sessions)
+                        no_daemon_close_result(sessions, open_agents)
                     };
                 };
                 client = fresh;
@@ -486,7 +505,7 @@ fn close_sessions_through(
             });
         if let Err(error) = result {
             let Some(fresh) = connect(socket)? else {
-                return no_daemon_close_result(sessions);
+                return no_daemon_close_result(sessions, open_agents);
             };
             client = fresh;
             let still_running = client
@@ -546,7 +565,7 @@ fn retained_close_already_gone(
     {
         return Ok(false);
     }
-    if open_agents == OpenAgents::Retire {
+    if open_agents.retires() {
         *agents = None;
         if bound_to_open_agent(session, read_open_agents(agents, client)?) {
             return Ok(false);
@@ -559,30 +578,37 @@ fn retained_close_already_gone(
 /// A retained owner may still hold it, and closing for good also retires an
 /// open agent that runs as it. That close always retires such an agent, so a
 /// give-up that spares agents leaves the conversation to the agent.
+///
+/// A retained Claude conversation's helper is asked about only when the
+/// conversation is closed for good. Giving up a start or an account switch
+/// says nothing of its agent, which the same request would end.
 fn closes_unhosted(
     session: &crate::chat::Session,
     open_agents: OpenAgents,
     agents: &mut Option<Vec<crate::agent_execution::Agent>>,
     client: &mut crate::control::ControlClient,
 ) -> Result<bool, String> {
-    let retained = may_have_retained_owner(session);
+    let retained = match open_agents {
+        OpenAgents::Retire => may_have_retained_owner(session),
+        OpenAgents::Keep | OpenAgents::RetireStopped | OpenAgents::Spare => {
+            may_have_retained_owner(session) && !session.native_continuity.is_retained_actor()
+        }
+    };
     Ok(match open_agents {
         OpenAgents::Keep => retained,
         OpenAgents::Spare => {
             retained && !bound_to_open_agent(session, read_open_agents(agents, client)?)
         }
-        OpenAgents::Retire => {
+        OpenAgents::Retire | OpenAgents::RetireStopped => {
             retained || bound_to_open_agent(session, read_open_agents(agents, client)?)
         }
     })
 }
 
+/// Whether a process that outlives the daemon may still run `session`, so
+/// that its absence from the daemon's inventory doesn't show it stopped.
 fn may_have_retained_owner(session: &crate::chat::Session) -> bool {
-    session.owned_codex_listener.is_some()
-        || matches!(
-            session.native_continuity,
-            crate::chat::NativeContinuity::Durable { .. }
-        )
+    session.owned_codex_listener.is_some() || session.native_continuity.retains_provider()
 }
 
 /// The registry's open agents, read on first use.
@@ -619,12 +645,17 @@ fn bound_to_open_agent(
     })
 }
 
-fn no_daemon_close_result(sessions: &[CardKind]) -> Result<(), String> {
+fn no_daemon_close_result(sessions: &[CardKind], open_agents: OpenAgents) -> Result<(), String> {
+    let unconfirmed = |session: &crate::chat::Session| {
+        may_have_retained_owner(session)
+            && !(open_agents == OpenAgents::RetireStopped
+                && session.native_continuity.is_retained_actor())
+    };
     if sessions
         .iter()
-        .any(|kind| matches!(kind, CardKind::Chat(session) if may_have_retained_owner(session)))
+        .any(|kind| matches!(kind, CardKind::Chat(session) if unconfirmed(session)))
     {
-        Err("Its agent may still be running, and only Cagents' background service can tell. Try again once it answers".into())
+        Err(STOP_UNCONFIRMED.into())
     } else {
         Ok(())
     }
@@ -3860,6 +3891,7 @@ impl Cagents {
             .set_channel_selected(self.durable.active_channel.is_some());
         self.sync_failures();
         self.refresh_attention_projection();
+        let limited_cards = self.limited_cards();
         let registry = self.workspace_model.identity;
         let durable = &self.durable;
         let mut cards = HashMap::new();
@@ -4011,6 +4043,7 @@ impl Cagents {
                         chats += 1;
                     }
                     unfinished.extend(self.notification_ui.unfinished.fact(card));
+                    unfinished.extend(limited_cards.get(&card.id));
                     backgrounds.extend(state.card_background(*id));
                     let attention = state.card_attention(*id);
                     // Only a chat's connection reports a schedule, so one
@@ -4216,9 +4249,9 @@ impl Cagents {
 
 impl Cagents {
     /// What the rows outside the channels say of the scheduled chats they
-    /// show, of what resting ones left running and of what stopped ones left
-    /// unfinished, as a channel's row
-    /// says of its own: a worktree's or checkout's, a pane's, and a folded
+    /// show, of what resting ones left running, of what stopped ones left
+    /// unfinished and of those out of usage, as a channel's row says of its
+    /// own: a worktree's or checkout's, a pane's, and a folded
     /// header's. Where a chat shows depends on the pane checkouts and
     /// attention owners the worktree pass derives after the channels', so
     /// both passes end here.
@@ -4242,12 +4275,14 @@ impl Cagents {
         }
         self.sidebar_state.set_row_schedules(row_schedules);
         self.channel_ui.row_schedule_changes_at = changes_at;
+        let limited_cards = self.limited_cards();
         let unfinished = self
             .sidebar_state
             .chat_rows(
                 &self.durable,
                 &self.sidebar_model.projects,
-                self.unfinished_cards(),
+                self.unfinished_cards()
+                    .chain(limited_cards.iter().map(|(card, fact)| (*card, fact))),
             )
             .into_iter()
             .filter_map(|(row, facts)| Some((row, sidebar::Unfinished::of(facts)?)))

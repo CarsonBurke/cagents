@@ -19,6 +19,9 @@ use super::{ControlClient, ControlError, Signer, message_name, reply_error, sign
 /// about the ones that did list their models arrives.
 const ACCOUNT_MODELS_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The daemon answers this from what it already knows.
+const SENT_BACK_TIMEOUT: Duration = Duration::from_secs(15);
+
 struct RequestBudget {
     max_write_time: Option<Duration>,
     reply: Instant,
@@ -115,6 +118,30 @@ impl ControlClient {
             .and_then(|reply| reply.0))
     }
 
+    /// The commands agents run in the background, which stopping the daemon
+    /// would end; see [`crate::chat::running_commands`]. Empty from a daemon
+    /// that predates it.
+    pub fn chat_running_commands(
+        &mut self,
+    ) -> Result<Vec<crate::chat::running_commands::Running>, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::ChatRunningCommands)?
+            .map(|reply| reply.0)
+            .unwrap_or_default())
+    }
+
+    /// What became of a message whose answer was lost, instead of sending it
+    /// again; see [`crate::chat::sent`]. A daemon that predates the question
+    /// cannot say.
+    pub fn chat_sent(
+        &mut self,
+        question: crate::chat::sent::Question,
+    ) -> Result<crate::chat::sent::Became, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::ChatSent(question))?
+            .map_or(crate::chat::sent::Became::Unknown, |reply| reply.0))
+    }
+
     /// Arranges a pane, channel or project in every window; see
     /// [`crate::workspace_model::arrange`]. `Ok(None)` from a daemon that
     /// predates it.
@@ -123,6 +150,16 @@ impl ControlClient {
         arrangement: crate::workspace_model::arrange::Arrangement,
     ) -> Result<Option<crate::workspace_model::arrange::Arranged>, ControlError> {
         self.request_named(arrangement)
+    }
+
+    /// Asks what conversations a usage limit stopped wait for, and may change
+    /// that; see [`crate::terminal_ipc::named::LimitWaits`]. `Ok(None)` from a
+    /// daemon that has none go on by itself.
+    pub fn limit_waits(
+        &mut self,
+        request: crate::terminal_ipc::named::LimitWaits,
+    ) -> Result<Option<crate::terminal_ipc::named::LimitWaitsReply>, ControlError> {
+        self.request_named(request)
     }
 
     /// Asks the daemon to choose and reserve the account a native chat about
@@ -166,6 +203,39 @@ impl ControlClient {
             },
             Instant::now() + super::AGENT_RESUME_TIMEOUT,
         )
+    }
+
+    /// Starts a new agent on the defaults the person set for new chats
+    /// wherever `request` leaves something out, and says what stood in for
+    /// one that is gone; see [`crate::terminal_ipc::named::StartAgent`]. A daemon that
+    /// predates it starts one on the provider's own defaults, as it always
+    /// has.
+    pub fn start_agent(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        request: crate::agent_execution::Submit,
+    ) -> Result<crate::terminal_ipc::named::StartAgentReply, ControlError> {
+        use crate::agent_execution::{Operation as Baseline, Reply};
+        use crate::terminal_ipc::named::{StartAgent, StartAgentReply};
+        let unexpected = ControlError::UnexpectedResponse {
+            expected: "a started agent",
+            actual: "another agent reply",
+        };
+        if self.supports(StartAgent::CAPABILITY) {
+            let authority = self.device_authority(authority)?;
+            let started = self.request_named_until(
+                StartAgent { authority, request },
+                Instant::now() + super::AGENT_SUBMIT_TIMEOUT,
+            )?;
+            return started.ok_or(unexpected);
+        }
+        match self.agent(authority, Baseline::Submit(request))? {
+            Reply::Accepted(accepted) => Ok(StartAgentReply {
+                accepted,
+                replaced: Vec::new(),
+            }),
+            _ => Err(unexpected),
+        }
     }
 
     /// The agents the conversation of session or lineage `chat` started
@@ -243,6 +313,20 @@ impl ControlClient {
         scope: crate::work::Scope,
     ) -> Result<Option<crate::work::holders::Holders>, ControlError> {
         let reply = self.request_named(crate::terminal_ipc::named::WorkHolders { scope })?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
+    /// What became of the problems of the pull requests in `scope`; see
+    /// [`crate::work::holders::SentBack`]. `Ok(None)` from a daemon that
+    /// predates this read, which is sent nothing.
+    pub fn work_sent_back(
+        &mut self,
+        scope: crate::work::Scope,
+    ) -> Result<Option<Vec<crate::work::holders::SentBack>>, ControlError> {
+        let reply = self.request_named_until(
+            crate::terminal_ipc::named::WorkSentBack { scope },
+            Instant::now() + SENT_BACK_TIMEOUT,
+        )?;
         Ok(reply.map(|reply| reply.0))
     }
 

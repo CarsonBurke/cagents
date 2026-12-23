@@ -149,8 +149,6 @@ fn check_paused_writer(old: bool, finishes_during_open: bool) {
     let mut reader = create_history_for_start(&fixture.launch).unwrap().1;
     if finishes_during_open {
         fixture.finish();
-        // Deliver the change before initialize installs the title watch.
-        wait_for_transcript_change(reader.as_ref(), 1);
     }
     let mut resident = HistoryHarness::default();
     resident.apply_step(reader.initialize().unwrap());
@@ -165,7 +163,7 @@ fn check_paused_writer(old: bool, finishes_during_open: bool) {
     if !finishes_during_open {
         fixture.finish();
     }
-    wait_for_transcript_change(reader.as_ref(), 1);
+    assert_tail_is_checked_again(reader.as_ref());
     resident.apply_step(reader.refresh_metadata().unwrap());
 
     let mut reopened = HistoryHarness::default();
@@ -177,18 +175,10 @@ fn check_paused_writer(old: bool, finishes_during_open: bool) {
     assert!(reader.refresh_metadata().is_none());
 }
 
-fn wait_for_transcript_change(reader: &dyn Adapter, watch: usize) {
-    use std::os::fd::AsRawFd as _;
-
-    let watch = reader.metadata_wake().unwrap().watches[watch]
-        .expect("the reader must watch its transcript");
-    let mut poll = libc::pollfd {
-        fd: watch.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: poll borrows the live watch for this call.
-    assert_eq!(unsafe { libc::poll(&mut poll, 1, 1000) }, 1);
+/// An open reader looks at an incomplete record again by itself.
+fn assert_tail_is_checked_again(reader: &dyn Adapter) {
+    let wake = reader.metadata_wake().expect("a check is due");
+    assert!(wake.at <= Instant::now() + TRANSCRIPT_WRITE_GRACE);
 }
 
 struct PausedTranscript {
@@ -321,7 +311,7 @@ fn assert_completed_tail(items: &[Item]) {
 }
 
 #[test]
-fn an_unfinished_tail_on_a_distinct_inode_waits_for_either_watch_without_a_timer() {
+fn an_unfinished_tail_is_followed_after_another_file_takes_its_path() {
     let mut fixture = PausedTranscript::new(true);
     let mut reader = create_history_for_start(&fixture.launch).unwrap().1;
     let mut resident = HistoryHarness::default();
@@ -338,21 +328,20 @@ fn an_unfinished_tail_on_a_distinct_inode_waits_for_either_watch_without_a_timer
     writeln!(titles, "{}", title("Replacement")).unwrap();
     std::fs::rename(replacement, &fixture.path).unwrap();
     resident.apply_step(reader.refresh_metadata().unwrap());
-    let wake = reader.metadata_wake().unwrap();
-    assert!(wake.watches.iter().all(Option::is_some));
-    assert!(wake.retry_at.is_none());
+    // The old file is still being written, and the title is read from the
+    // file now at the path.
+    assert_tail_is_checked_again(reader.as_ref());
 
     writeln!(titles, "{}", title("New title")).unwrap();
-    wait_for_transcript_change(reader.as_ref(), 0);
     let step = reader.refresh_metadata().unwrap();
     assert!(step.events.iter().any(|event| matches!(event,
         Event::Session { title: Some(title), .. } if title == "New title"
     )));
     assert!(step.history_append.is_none());
-    assert!(reader.metadata_wake().unwrap().retry_at.is_none());
+    assert_tail_is_checked_again(reader.as_ref());
 
     fixture.finish();
-    wait_for_transcript_change(reader.as_ref(), 1);
+    assert_tail_is_checked_again(reader.as_ref());
     resident.apply_step(reader.refresh_metadata().unwrap());
     assert_completed_tail(&resident.items());
 }
@@ -483,10 +472,7 @@ fn a_saved_tail_returns_to_its_position_after_the_busy_turn() {
         let mut reader = fixture.indexed_reader();
         let mut resident = HistoryHarness::default();
         resident.apply_step(reader.initialize().unwrap());
-        assert!(
-            reader.metadata_wake().unwrap().retry_at.is_some(),
-            "{delivery:?}"
-        );
+        assert!(reader.metadata_wake().is_some(), "{delivery:?}");
         let prompt = reader
             .command(Command::Prompt {
                 text: "Next prompt".into(),
@@ -528,10 +514,7 @@ fn a_saved_tail_returns_to_its_position_after_the_busy_turn() {
             .receive(json!({"type":"result","subtype":"success"}))
             .unwrap();
         resident.apply_step(result);
-        assert!(
-            reader.metadata_wake().unwrap().retry_at.is_some(),
-            "{delivery:?}"
-        );
+        assert!(reader.metadata_wake().is_some(), "{delivery:?}");
         resident.apply_step(reader.refresh_metadata().unwrap());
         let items = resident.items();
         assert_eq!(items.len(), 4, "{delivery:?}");

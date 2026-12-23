@@ -296,7 +296,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
 
 #[cfg(target_os = "linux")] // Beneath a private subreaper, which only Linux has.
 #[test]
-fn serving_actor_reaps_adopted_orphans_as_they_exit_and_sleeps_while_idle() {
+fn serving_actor_reaps_adopted_orphans_as_they_exit_and_idles_without_a_file_watch() {
     if crate::retained_fixture::run_isolated() {
         return;
     }
@@ -373,6 +373,24 @@ fn serving_actor_reaps_adopted_orphans_as_they_exit_and_sleeps_while_idle() {
         .find_map(|argument| argument.strip_prefix("--session-id="))
         .unwrap()
         .to_owned();
+    // A saved conversation, whose title the actor follows after its turn.
+    // Claude names a project after its directory.
+    let project = cwd
+        .canonicalize()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .replace(|character: char| !character.is_ascii_alphanumeric(), "-");
+    let history = home.join("projects").join(project);
+    std::fs::create_dir_all(&history).unwrap();
+    std::fs::write(
+        history.join(format!("{session_id}.jsonl")),
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"custom-title","sessionId":session_id,"cwd":cwd.canonicalize().unwrap(),"customTitle":"Saved"})
+        ),
+    )
+    .unwrap();
     // After initializing, the provider's tools orphan 600 grandchildren in
     // bursts that exit together after their parents, so their SIGCHLDs
     // coalesce. One more orphaned daemon shares the provider's stdin, so
@@ -388,6 +406,7 @@ id=${frame#*\"request_id\":\"}
 id=${id%%\"*}
 printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"current_permission_mode":"default"}}}\n' "$id"
 printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$1"
+printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}\n' "$1"
 exec 3<&0
 for burst in 1 2 3 4 5 6; do
   i=0
@@ -413,6 +432,7 @@ while IFS= read -r frame; do :; done
     };
     let server = Server::start(startup, &control, || Ok(()), || {}).unwrap();
     let provider = server.identity.record.root.clone();
+    let actor = server.actor.clone();
     let mut parent = Some(parent);
     let (serving, serving_thread) = std::sync::mpsc::channel();
     let worker = thread::spawn(move || {
@@ -453,8 +473,13 @@ while IFS= read -r frame; do :; done
     }
     assert!(provider.is_current(), "the provider must keep running");
     assert!(!worker.is_finished(), "the actor must keep serving");
-    // Idle, the actor sleeps until a child exits or a client calls: its
-    // serve loop and chat worker arm no timer.
+    // Idle, the actor sleeps until a child exits or a client calls. Its only
+    // timer checks for a new title, each time after twice as long.
+    let titled = Instant::now() + Duration::from_secs(5);
+    while actor.title().as_deref() != Some("Saved") {
+        assert!(Instant::now() < titled, "the actor never read its title");
+        thread::sleep(Duration::from_millis(20));
+    }
     let switches = || {
         let mut total = 0;
         for task in std::fs::read_dir("/proc/self/task").unwrap() {
@@ -486,8 +511,17 @@ while IFS= read -r frame; do :; done
     let before = switches();
     thread::sleep(Duration::from_secs(2));
     let woken = switches() - before;
-    // A 250 ms sweep timer alone woke the serve loop eight times here.
-    assert!(woken <= 1, "an idle actor woke {woken} times in 2 s");
+    // A 250 ms sweep timer alone woke the serve loop eight times here. Title
+    // checks wake the worker at most twice, within 1 s and 3 s of the turn.
+    assert!(woken <= 3, "an idle actor woke {woken} times in 2 s");
+    // A user has few inotify instances for all their apps, and every chat is
+    // a process: 128 of them once held 256.
+    let watches = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter(|target| target.as_os_str() == "anon_inode:inotify")
+        .count();
+    assert_eq!(watches, 0, "an idle chat holds an inotify instance");
     // The live adopted daemon is still this actor's unsignalled child.
     assert_eq!(state(live), Some('S'));
     assert!(

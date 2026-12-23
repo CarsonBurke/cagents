@@ -494,8 +494,10 @@ fn reading_only_work_misses_none_of_it() {
             "result": {"content": [{"type": "text", "text": "https://github.com/o/r/pull/9"}]}}}}),
     ];
     // Commits point at no pull request, so only a reader of work has them.
+    // The quiet one of #41 isn't among them: its line goes on whether or not
+    // it worked, and only the push beside it says that it did.
     for (format, lines, expected, commits) in [
-        (Format::Claude, conversation_work(), 12, 3),
+        (Format::Claude, conversation_work(), 12, 2),
         (Format::Codex, codex.to_vec(), 7, 0),
     ] {
         let work = |found: Vec<(Reference, Relation, bool)>| {

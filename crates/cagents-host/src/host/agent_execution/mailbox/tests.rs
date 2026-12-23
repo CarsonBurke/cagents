@@ -278,6 +278,7 @@ fn courier_requeues_a_claim_if_a_request_arrives_after_its_idle_scan() {
         wait: wait::Wait::new(),
         devices: Default::default(),
         limits: Mutex::default(),
+        replanned: Mutex::default(),
         yielding: Mutex::default(),
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
@@ -446,6 +447,7 @@ fn courier_keeps_delivery_after_actor_step_fails_with_queued_input() {
         wait: wait::Wait::new(),
         devices: Default::default(),
         limits: Mutex::default(),
+        replanned: Mutex::default(),
         yielding: Mutex::default(),
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
@@ -539,6 +541,7 @@ fn retained_idle_uncertainty_keeps_the_courier_claim_and_explicit_refusal_requeu
             wait: wait::Wait::new(),
             devices: Default::default(),
             limits: Mutex::default(),
+            replanned: Mutex::default(),
             yielding: Mutex::default(),
             continuations: Default::default(),
             scanned_generation: Mutex::new(None),
@@ -737,6 +740,7 @@ fn courier_survives_prune_and_delivery_panics_and_stops() {
         wait: wait::Wait::new(),
         devices: Default::default(),
         limits: Mutex::default(),
+        replanned: Mutex::default(),
         yielding: Mutex::default(),
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
@@ -846,6 +850,7 @@ fn atomic_account_cache_replacement_wakes_the_courier() {
         wait: wait::Wait::new(),
         devices: Default::default(),
         limits: Mutex::default(),
+        replanned: Mutex::default(),
         yielding: Mutex::default(),
         continuations: Default::default(),
         update_runtime: None,
@@ -929,6 +934,7 @@ fn empty_courier_waits_for_an_event_instead_of_the_fallback_tick() {
         wait: wait::Wait::new(),
         devices: Default::default(),
         limits: Mutex::default(),
+        replanned: Mutex::default(),
         yielding: Mutex::default(),
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
@@ -1224,6 +1230,7 @@ impl Delivering {
             wait: wait::Wait::new(),
             devices: Default::default(),
             limits: Mutex::default(),
+            replanned: Mutex::default(),
             yielding: Mutex::default(),
             continuations: Default::default(),
             scanned_generation: Mutex::new(None),
@@ -1241,8 +1248,17 @@ impl Delivering {
         }
     }
 
-    /// One courier pass; when it must look again.
-    /// One of the courier's passes over the messages, as `deliver` makes.
+    /// Has the daemon keep its record of its chats, which is written until
+    /// the returned value is dropped.
+    fn records_chats(&self) -> crate::host::unfinished::Writer {
+        let path = self._directory.path().join("chats.sqlite3");
+        let (chats, writer) = crate::host::unfinished::Handle::at(&path).unwrap();
+        self.host.services().set_unfinished(Some(chats));
+        writer
+    }
+
+    /// One of the courier's passes over the messages, as `deliver` makes;
+    /// when it must look again.
     fn pass(&self) -> Option<u64> {
         self.courier.forget_yields(&self.host);
         self.courier
@@ -1437,6 +1453,103 @@ fn a_running_turn_its_agent_takes_messages_into_has_them_steered_in() {
     fixture.pass();
     await_answers(&fixture);
     assert_eq!(fixture.actor.steered_texts().len(), 1, "nothing twice");
+    fixture.actor.close();
+}
+
+/// What cagents itself says is never put into a running turn, alone or with
+/// a message that is.
+#[test]
+fn a_message_from_cagents_waits_for_the_turn_to_end() {
+    let mut fixture = Delivering::new(&["First"]);
+    let _chats = fixture.records_chats();
+    let told = Message {
+        id: MessageId::new(),
+        from: Party::cagents(),
+        body: "Pull request #7 conflicts with main".into(),
+        created_ms: fixture.messages[0].created_ms + 1,
+        ..fixture.messages[0].clone()
+    };
+    let registry = fixture.registry.clone();
+    // Kept once, however often it is posted again after a restart.
+    for _ in 0..2 {
+        registry
+            .lock()
+            .unwrap()
+            .keep_relayed_message(&told)
+            .unwrap();
+    }
+    let state = || {
+        registry
+            .lock()
+            .unwrap()
+            .message(told.id)
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    fixture.actor.set_state("busy");
+    fixture.actor.set_state("steerable");
+    fixture.pass();
+    await_answers(&fixture);
+    assert_eq!(
+        fixture.actor.steered_texts(),
+        [FramedPrompt::batch(&fixture.messages, 0).text]
+    );
+    assert_eq!(state(), State::Pending);
+    fixture.pass();
+    await_answers(&fixture);
+    assert_eq!(fixture.actor.steered_texts().len(), 1);
+
+    fixture.actor.settle();
+    fixture.pass();
+    assert_eq!(
+        fixture.actor.prompt_texts(),
+        [FramedPrompt::batch([&told], 0).text]
+    );
+    assert_eq!(state(), State::Delivered);
+    fixture.actor.close();
+}
+
+/// The person stopped the conversation: what cagents itself wrote to it stays
+/// unsaid, whether it waited then or came later, and another's message that
+/// sets it to work again takes nothing of cagents' along.
+#[test]
+fn a_stopped_conversation_hears_nothing_from_cagents() {
+    let mut fixture = Delivering::new(&["First"]);
+    let _chats = fixture.records_chats();
+    {
+        let state = fixture.host.lock().unwrap();
+        state
+            .services
+            .set_execution_registry(Some(fixture.registry.clone()));
+    }
+    let says = |after: u64| {
+        let message = Message {
+            id: MessageId::new(),
+            from: Party::cagents(),
+            body: "Pull request #7 conflicts with main".into(),
+            created_ms: fixture.messages[0].created_ms + after,
+            ..fixture.messages[0].clone()
+        };
+        let mut registry = fixture.registry.lock().unwrap();
+        registry.keep_relayed_message(&message).unwrap();
+        message.id
+    };
+    let state = |id| {
+        let registry = fixture.registry.lock().unwrap();
+        registry.message(id).unwrap().unwrap().state
+    };
+    let before = says(1);
+    super::super::continuation::interrupted(&fixture.host, fixture.session);
+    assert_eq!(state(before), State::Read);
+    assert_eq!(fixture.states(), fixture.all(State::Pending));
+
+    let after = says(2);
+    fixture.pass();
+    assert_eq!(state(after), State::Read);
+    fixture.assert_batch();
+    fixture.pass();
+    assert_eq!(fixture.actor.prompt_count(), 1);
     fixture.actor.close();
 }
 

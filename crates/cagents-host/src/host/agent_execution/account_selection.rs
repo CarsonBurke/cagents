@@ -10,6 +10,7 @@ use crate::{
         cache::{Cache, RoutingEntry},
         capacity, forecasts,
         home::Homes,
+        observations::CatalogObservation,
         probe,
         registry::{Registry, Store},
         routing::{self, AdmissionBlock, Hold, Proposal},
@@ -601,6 +602,19 @@ impl AccountSelection {
         })
     }
 
+    /// The models `account` last listed, or its provider's latest where it
+    /// has listed none.
+    pub(in crate::host) fn catalog(&self, account: &Account) -> Option<CatalogObservation> {
+        let cache = self.cache.as_ref()?;
+        let own = account
+            .cache_key()
+            .and_then(|key| cache.account_catalogs(self.now).remove(&key));
+        let latest = cache
+            .catalog_observations(self.now)
+            .remove(&account.provider);
+        CatalogObservation::for_account(own.as_ref(), latest.as_ref()).cloned()
+    }
+
     /// What each account's history says about how fast its work draws on
     /// its windows, read only once routing compares accounts.
     fn evidence(&self, key: &str) -> Option<&capacity::learning::AccountEvidence> {
@@ -728,6 +742,81 @@ impl AccountSelection {
         )
     }
 
+    /// `provider`'s accounts, as the reader has them.
+    fn of(&self, provider: Provider) -> impl Iterator<Item = Account> {
+        self.registry
+            .accounts(self.homes.as_ref())
+            .into_iter()
+            .filter(move |account| account.provider == provider)
+    }
+
+    pub(in crate::host) fn account(&self, provider: Provider, id: &AccountId) -> Option<Account> {
+        self.of(provider).find(|account| account.id() == *id)
+    }
+
+    /// The account whose home `launch` opens its provider in, also while no
+    /// process runs it.
+    pub(in crate::host) fn bound(&self, launch: &crate::chat::Launch) -> Option<Account> {
+        let recipe = &launch.recipe;
+        self.of(launch.provider).find(|account| {
+            let mut bound = recipe.clone();
+            account.bind_home(&mut bound).is_ok() && bound == *recipe
+        })
+    }
+
+    /// The name the reader gave the account `id`, if any.
+    pub(in crate::host) fn label_of(&self, provider: Provider, id: &AccountId) -> Option<&str> {
+        self.registry.label(&self.account(provider, id)?)
+    }
+
+    /// Whether `account` was read since `since_ms` and takes this work now.
+    pub(in crate::host) fn has_room(
+        &self,
+        account: &Account,
+        since_ms: u64,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> bool {
+        self.reading(account).is_some_and(|reading| {
+            let snapshot = reading.snapshot();
+            snapshot.observed_at > since_ms && routing::fresh(snapshot, self.now)
+        }) && !self.refuses(account, model, reasoning_effort)
+    }
+
+    /// `provider`'s accounts but `current`.
+    pub(in crate::host) fn others(&self, provider: Provider, current: &AccountId) -> Vec<Account> {
+        self.of(provider)
+            .filter(|account| account.id() != *current)
+            .collect()
+    }
+
+    /// When `account`, which is out, takes this work again, in Unix
+    /// milliseconds, where its usage says so.
+    pub(in crate::host) fn back(
+        &self,
+        account: &Account,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Option<u64> {
+        let reading = self.reading(account)?;
+        routing::refusal_ends(account, reading, self.now, model, reasoning_effort)
+    }
+
+    /// Provider reads that could show `account` itself to have room again.
+    pub(in crate::host) fn prepare_refresh_of(
+        &self,
+        host: &SharedHost,
+        account: &Account,
+    ) -> Option<RoutingRefresh> {
+        let own = account.cache_key();
+        let others = self
+            .of(account.provider)
+            .filter_map(|account| account.cache_key())
+            .filter(|key| Some(key) != own.as_ref())
+            .collect();
+        self.refresh_of(host, account.provider, others)
+    }
+
     /// The name the reader gave `account`, if any.
     pub(in crate::host) fn label(&self, account: &Account) -> Option<&str> {
         self.registry.label(account)
@@ -761,7 +850,7 @@ impl AccountSelection {
 
     /// Whether `account` is known to refuse this work: it [is out](Self::is_out),
     /// or its allowance for `model` is spent.
-    fn refuses(
+    pub(in crate::host) fn refuses(
         &self,
         account: &Account,
         model: Option<&str>,

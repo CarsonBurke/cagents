@@ -1,7 +1,7 @@
 //! Lock-independent handles for daemon background services and runtime
 //! subsystems (`work`, `candidates`, `unfinished`, `schedules`, `automations`,
 //! `prompt_answering`, `merge_automations`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
-//! `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
+//! `owed_modes`, `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
 //! `channel_titles`, `workspace_registry`, `execution_registry`, `mailbox`,
 //! `mailbox_seal`, and `notifications`).
 //!
@@ -32,6 +32,7 @@ struct Inner {
     browser_cdp: Option<Arc<super::super::browser_cdp::Bridge>>,
     mobile_relay: Option<super::super::notifications::mobile_relay::Handle>,
     prompt_cache: Arc<super::super::agent_execution::prompt_cache::Calibration>,
+    owed_modes: Arc<super::super::agent_execution::owed_modes::OwedModes>,
     chat_deliveries: Option<Arc<crate::chat::runtime::Deliveries>>,
     background_chat_closes: Option<Arc<super::super::chat::background_close::Journal>>,
     delivered_frames: Option<Arc<super::super::model::DeliveredFrames>>,
@@ -63,6 +64,7 @@ impl Default for Inner {
             prompt_cache: Arc::new(
                 super::super::agent_execution::prompt_cache::Calibration::in_memory(),
             ),
+            owed_modes: Default::default(),
             chat_deliveries: None,
             background_chat_closes: None,
             delivered_frames: None,
@@ -467,6 +469,18 @@ impl ServiceHandles {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .workspace_registry = registry;
+    }
+
+    pub(in crate::host) fn owed_modes(
+        &self,
+    ) -> Arc<super::super::agent_execution::owed_modes::OwedModes> {
+        Arc::clone(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .owed_modes,
+        )
     }
 
     pub(in crate::host) fn mailbox(

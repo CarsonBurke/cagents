@@ -205,6 +205,17 @@ fn embedded_protocol_frame(line: &[u8]) -> EmbeddedFrame {
     })
 }
 
+/// Tells this process's requests from those of one before it in the same
+/// conversation, which were numbered from the start too. A finish is named by
+/// its request, and one named as an earlier one was is not announced.
+struct ProcessTag(String);
+
+impl Default for ProcessTag {
+    fn default() -> Self {
+        Self(uuid::Uuid::new_v4().simple().to_string())
+    }
+}
+
 #[derive(Default)]
 struct Omp {
     /// The approval mode the command line names, which Oh My Pi holds for
@@ -212,6 +223,7 @@ struct Omp {
     /// reads when it needs the mode.
     approval_mode: Option<&'static str>,
     sequence: u64,
+    process_tag: ProcessTag,
     /// What each message the reader queued for after the turn said, as sent,
     /// until OMP takes it in: OMP gives no other way to tell it from a
     /// steer when it reports the reader's message in the same run.
@@ -1208,6 +1220,8 @@ impl Omp {
 
     fn previous_session_request(&self, id: &str) -> bool {
         id.strip_prefix("cagents-")
+            .and_then(|id| id.strip_prefix(self.process_tag.0.as_str()))
+            .and_then(|id| id.strip_prefix('-'))
             .and_then(|sequence| sequence.parse::<u64>().ok())
             .is_some_and(|sequence| sequence <= self.previous_session_sequence)
     }
@@ -1301,7 +1315,7 @@ impl Omp {
 
     fn request(&mut self, kind: &str) -> Value {
         self.sequence = self.sequence.wrapping_add(1);
-        let id = format!("cagents-{}", self.sequence);
+        let id = format!("cagents-{}-{}", self.process_tag.0, self.sequence);
         if kind == "get_state" {
             if let Some(retry) = &mut self.history_retry {
                 retry.probe_at = None;
