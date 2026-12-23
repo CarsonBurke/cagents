@@ -756,7 +756,7 @@ impl Cagents {
         if self.chat_start_pending(card) {
             return (Task::none(), Projection::Unchanged);
         }
-        let (proof, worker, collected, clear) = {
+        let (proof, worker, collected, clear, resumed) = {
             let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
                 return (Task::none(), Projection::Unchanged);
             };
@@ -766,6 +766,7 @@ impl Cagents {
                 handle.execution_instance(),
                 events.try_iter().collect::<Vec<_>>(),
                 handle.take_scrollback_clear_updates(),
+                handle.take_input_resumed(),
             )
         };
         if clear.accepted {
@@ -1008,6 +1009,10 @@ impl Cagents {
                 metadata_changed = true;
                 self.observe_agent_activity_for_card(card, activity);
             }
+        }
+        // After the events, which may tell of the refusal it followed.
+        if resumed {
+            self.terminal_took_request(card);
         }
         // Attention follows semantic agent transitions, not ordinary terminal output.
         // A save now carries any reported title with it.

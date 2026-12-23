@@ -340,11 +340,15 @@ inspector_width = 380.0
 narrow_width = 220.0    # panes up to 800 pixels wide
 medium_width = 260.0    # about 1000 pixels
 wide_width = 320.0      # about 1270 pixels
+wider_width = 350.0     # about 1600 pixels
 floating_width = 280.0  # floating over a pane too narrow to dock it
 ```
 
-A pane between two of these sizes gets a width between theirs. Double-clicking
-the edge removes what was chosen for panes of that size.
+A pane between two of these sizes gets a width between theirs, and one 1900
+pixels or wider gets `inspector_width`. Double-clicking the edge removes what
+was chosen for panes of that size. Choosing a width in Settings also narrows the
+inspectors dragged wider than it, while a later drag can go past it in a
+narrower pane.
 
 ## Terminal themes
 

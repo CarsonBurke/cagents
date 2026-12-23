@@ -4235,20 +4235,24 @@ fn commit_changes_section<'a>(
                 ));
             }
             if entries.len() > changes.visible_files {
-                column = column.push(
-                    button::custom(design::caption(format!(
-                        "Show more files ({} remaining)",
-                        entries.len() - changes.visible_files
-                    )))
-                    .class(sidebar_button_style(false))
-                    .on_press_maybe(gated(
-                        SidebarAction::ShowMoreCommitFiles {
-                            key: key.clone(),
-                            oid: commit.oid.clone(),
-                        },
-                        modal_open,
-                    )),
-                );
+                let more = button::custom(design::caption(format!(
+                    "Show more files ({} remaining)",
+                    entries.len() - changes.visible_files
+                )))
+                .class(sidebar_button_style(false))
+                .on_press_maybe(gated(
+                    SidebarAction::ShowMoreCommitFiles {
+                        key: key.clone(),
+                        oid: commit.oid.clone(),
+                    },
+                    modal_open,
+                ));
+                // Where the keyboard returns to from a file not listed yet.
+                column = column.push(RowInteraction::listed(
+                    more.into(),
+                    review_row_mark(key, &scope, RowKind::Heading, ()),
+                    None,
+                ));
             }
         }
     }

@@ -275,11 +275,21 @@ fn correlated_input_queue_full_keeps_attachment_and_never_replays_input() {
     }
     mock.handle.input(b"next accepted input".to_vec()).unwrap();
     let next = mock.request();
+    assert!(!mock.handle.take_input_resumed(), "nothing was taken yet");
     assert!(next.request_id > previous);
     assert!(
         matches!(next.request, ClientRequest::Input { terminal_id, bytes } if terminal_id == mock.session.id && bytes == b"next accepted input")
     );
     mock.response(next.request_id, ServerResponse::Accepted);
+    // What was refused no longer needs saying, and that is told once.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !mock.handle.take_input_resumed() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    mock.handle.input(b"another".to_vec()).unwrap();
+    let another = mock.request();
+    mock.response(another.request_id, ServerResponse::Accepted);
     mock.event(
         1,
         WireTerminalEvent::TitleChanged {
@@ -293,6 +303,7 @@ fn correlated_input_queue_full_keeps_attachment_and_never_replays_input() {
             .unwrap(),
         TerminalEvent::TitleChanged("same live owner".into())
     );
+    assert!(!mock.handle.take_input_resumed());
     mock.no_reconnect();
     mock.stop();
 }
