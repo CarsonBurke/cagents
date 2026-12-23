@@ -2622,8 +2622,7 @@ async fn run(
             if settle_attention_at_shutdown(&shared, journal, &mut pending) {
                 return;
             }
-            let (mut event, receipt) =
-                pending.next_event().expect("checked that an event remains");
+            let (mut event, receipt) = pending.next_event().expect("checked that an event remains");
             name_conversation(&host, &mut event);
             let focused = presence.values().any(|window| {
                 event
