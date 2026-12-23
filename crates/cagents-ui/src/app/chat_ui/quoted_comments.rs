@@ -296,6 +296,51 @@ mod tests {
         }
     }
 
+    /// Going to earlier history, or back to the end as sending does, shows
+    /// another newest message. That isn't this one arriving, so a turn that
+    /// then fails to begin gives nothing and returns the message.
+    #[test]
+    fn moving_through_history_delivers_no_quotes() {
+        let user = |id: &str| {
+            super::super::tests::item(
+                id,
+                chat::Role::User,
+                super::super::tests::text(&format!("Message {id}")),
+            )
+        };
+        let project = tempfile::tempdir().unwrap();
+        for from_history in [true, false] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = super::super::tests::live_chat_in(
+                &mut app,
+                Provider::Codex,
+                project.path(),
+                Some("asked"),
+            );
+            show(&mut app, card);
+            let earlier = |snapshot: &mut Snapshot, earlier: bool| {
+                snapshot.items = vec![user(if earlier { "old" } else { "recent" })];
+                snapshot.has_later = earlier;
+            };
+            publish(&mut app, card, |snapshot| earlier(snapshot, from_history));
+            let text = quoted::draft(&work());
+            chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text(&text));
+            submit(&mut app, card);
+            answer(&mut app, card, Ok(()));
+            publish(&mut app, card, |snapshot| earlier(snapshot, !from_history));
+            assert!(
+                delivered(&mut app).is_empty(),
+                "from_history: {from_history}"
+            );
+            publish(&mut app, card, |snapshot| {
+                snapshot.error = Some("Overloaded".into());
+            });
+            assert!(delivered(&mut app).is_empty());
+            let composer = chat_runtime(&app, card).composer.text();
+            assert_eq!(composer.trim_end(), text.trim_end());
+        }
+    }
+
     /// A message the provider holds for later was read by nobody yet. It
     /// counts once it leaves the queue for the conversation, and not when it
     /// is removed or comes back because the conversation ended.
