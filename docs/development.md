@@ -4226,7 +4226,7 @@ six seconds of the window being focused. Each round focuses every window in
 turn, and the popovers are opened only after the job has settled, by which
 time those six seconds have been spent. Add `--empty-window` to open a third window holding nothing:
 reopened, it reports ready at once, so its first read of the status races
-OLD's worker still verifying NEW. Add `--restart-after-update` to then close
+OLD's worker still verifying NEW. Add `--restart-after-update`, on either path, to then close
 every window, stop NEW's daemon and reopen the windows, as after a reboot. It
 runs once the update has passed, and requires new window processes and a new
 daemon. The windows must still show no failure
@@ -4340,6 +4340,28 @@ two things:
   interrupted, and the same run is still running after the update.
 
 All three options record what they found in `records/after/carried.json`.
+
+`--unsent-text` types a sentence into the seeded Claude chat in the main window
+and another into the seeded Codex chat in the second one, and sends neither.
+After the update each must still be in its composer, and must not have been
+sent. With `--restart-after-update` they are checked again after the restart,
+and with `--go-back` after OLD runs again.
+
+`--held-approval` also opens a Claude and a Codex chat whose turns ask to run a
+command and wait for the person. After the update, a request that still waits
+is answered with `agent answer`, and its run must then succeed. One that no
+longer waits must have ended its run; a run that still reads as waiting, with
+nothing left to answer, fails the rehearsal. The report's Notes say which
+happened to each.
+
+`--go-back` returns to OLD once the update has been checked. `--go-back
+converted` follows [Daemon](daemon.md#failure-and-rollback): it closes the
+windows, stops NEW's daemon, runs NEW's `daemon downgrade-store` with the
+schema OLD's store had, and selects OLD, which must then serve every seeded
+agent and channel. `--go-back unconverted` leaves the conversion out. It
+records what OLD's windows show, selects NEW again and requires everything to
+be back. All three options record what
+they found in `unfinished.json`.
 
 `--permission-reviewer` rehearses the Permission reviewer becoming a built-in
 automation (#7964). Use it with a source that still has the reviewer's own

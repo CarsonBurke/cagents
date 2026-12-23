@@ -256,6 +256,8 @@ def answering_peer(review):
             if method is None and identifier is not None:
                 if self.approval is not None and identifier == self.approval[0]:
                     return self._answered(identifier, frame)
+            elif method == "turn/interrupt":
+                return review.Scenario._request(self, frame, codex_home)
             elif method == "turn/start":
                 text = review.prompt_text(frame.get("params") or {})
                 if review.ANSWERING in text or PERMISSION_PROMPT in text:

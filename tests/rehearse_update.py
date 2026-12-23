@@ -4271,6 +4271,65 @@ time.sleep(float(hold))
             self.assertFalse(records.WindowCloseMonitor.diagnostics_unlocked(lock))
 
 
+class UnfinishedWork(unittest.TestCase):
+    """Unsent text, held approvals and going back a release."""
+
+    def setUp(self):
+        import rehearse_update_unfinished as unfinished
+        self.unfinished = unfinished
+        temporary = tempfile.TemporaryDirectory(prefix="ru-unfinished-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def rehearsal(self, replies):
+        """A rehearsal whose CLI answers each command with its next reply, then its last."""
+        asked = []
+
+        def cli(*args, **_):
+            asked.append(args)
+            rows = replies[args[:2]]
+            return rows.pop(0) if len(rows) > 1 else rows[0]
+
+        return SimpleNamespace(root=self.root, cli=cli, errors=[]), asked
+
+    def hold(self):
+        self.unfinished.write(self.root, {"held": [{"name": "claude-approval", "agent": "a"}]})
+
+    def test_a_held_approval_must_take_its_answer_and_carry_on(self):
+        self.hold()
+        request = {"id": "r", "actions": [{"id": "deny"}, {"id": "allow"}]}
+        replies = {("agent", "requests"): [(0, {"data": {"requests": [request]}})],
+                   ("agent", "status"): [(0, {"data": {"run": {"state": "Waiting"}}}),
+                                         (0, {"data": {"run": {"state": "Succeeded"}}})],
+                   ("agent", "answer"): [(0, {"ok": True})]}
+        rehearsal, asked = self.rehearsal(replies)
+        evidence, errors = self.unfinished.verify_approvals(rehearsal, timeout=0)
+        self.assertEqual(errors, [])
+        self.assertIn(("agent", "answer", "a", "r", "allow"), asked)
+        self.assertEqual(evidence[0]["after"]["state"], "succeeded")
+        replies[("agent", "answer")] = [(1, {"ok": False})]
+        replies[("agent", "status")] = [(0, {"data": {"run": {"state": "Waiting"}}})]
+        _, errors = self.unfinished.verify_approvals(rehearsal, timeout=0)
+        self.assertIn("its answer was refused", errors[0])
+
+    def test_a_run_waiting_on_nothing_is_a_loss_and_an_ended_one_is_not(self):
+        self.hold()
+        replies = {("agent", "requests"): [(0, {"data": {"requests": []}})],
+                   ("agent", "status"): [(0, {"data": {"run": {"state": "Waiting"}}})]}
+        rehearsal, _ = self.rehearsal(replies)
+        _, errors = self.unfinished.verify_approvals(rehearsal, timeout=0)
+        self.assertIn("waits on nothing a person can answer", errors[0])
+        replies[("agent", "status")] = [(0, {"data": {"run": {"state": "Cancelled"}}})]
+        _, errors = self.unfinished.verify_approvals(rehearsal, timeout=0)
+        self.assertEqual(errors, [])
+
+    def test_what_going_back_lost_is_named(self):
+        before = {"channels": ["One", "Two"], "agents": ["chat-alpha"]}
+        self.assertEqual(self.unfinished.missing(before, before), [])
+        self.assertEqual(self.unfinished.missing(before, {"channels": ["One"], "agents": []}),
+                         ["channels missing: Two", "agents missing: chat-alpha"])
+
+
 class CarriedWork(unittest.TestCase):
     """What an update carries on from busy work."""
 

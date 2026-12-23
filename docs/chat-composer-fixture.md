@@ -434,7 +434,9 @@ both from the inspector while a turn runs.
 
 A `control_request` the frames send, such as a `can_use_tool` approval or
 question, stays open until the app answers it or the turn settles. To hold
-the replay while the request is open, follow it with `_sleep` or `_await`.
+the replay while the request is open, follow it with `_sleep` or `_await`,
+or with `{"_answered": true}` to wait for the answer itself, however long it
+takes.
 A Stop withdraws each request still waiting in the active turn with a
 `control_cancel_request` before answering the interrupt, as Claude Code
 2.1.296 does. Send now with a queued message also withdraws waiting

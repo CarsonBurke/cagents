@@ -622,11 +622,15 @@ serving. A replacement without the commands predates every store downgrade a
 release ships, so the installer neither records the schema nor converts
 anything back.
 
-Installing an older release on purpose is not a rollback: its daemon cannot
+Returning to an older release on purpose is not a rollback: its daemon cannot
 open a store a newer release converted, and runs without the shared model
-until the newer release is back. To keep it, stop the daemon and run the
-newer release's `cagents daemon downgrade-store SCHEMA` first, with the
-schema the older release reads (22 for releases before the conversion). If the schema cannot be read, the installation is not changed; if the
+until the newer release is back. To keep the store, close the windows, stop
+the daemon with `cagents daemon stop`, and run the newer release's `cagents
+--no-start daemon downgrade-store SCHEMA` with the schema the older release
+reads (22 for releases before the conversion). Then serve the older release:
+if it is still installed, as the version before the last update is, run the
+newer release's installer with `--select VERSION --stage-only`; otherwise
+install it. If the schema cannot be read, the installation is not changed; if the
 conversion fails, the installer keeps the new installation, which reads the
 store, rather than restore a daemon that cannot.
 
