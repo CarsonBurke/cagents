@@ -155,6 +155,8 @@ fn closing_other_panes_says_once_how_many_carry_on() {
     let working = working_chat(&mut app, "working");
     let done = live_chat(&mut app, Some("done"));
     in_channels(&mut app, &[kept, working, done], &[]);
+    // Seen, so nothing keeps it.
+    drop(app.focus_workspace_card(done));
     drop(app.focus_workspace_card(kept));
 
     drop(app.update(Message::ChromeUi(chrome_ui::Action::CloseOthers(kept))));

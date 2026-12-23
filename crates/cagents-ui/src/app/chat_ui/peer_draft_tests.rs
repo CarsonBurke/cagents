@@ -1075,7 +1075,7 @@ fn closing_a_working_chat_asks_and_keeping_it_changes_nothing() {
     let mut peer = peer();
     working_chat(&mut peer);
 
-    drop(peer.app.update(Message::CloseCard(peer.card)));
+    drop(peer.app.update(Message::EndCard(peer.card)));
     assert!(peer.app.chat_close_dialog_visible());
     assert!(card_open(&peer));
 
@@ -1088,7 +1088,7 @@ fn closing_a_working_chat_asks_and_keeping_it_changes_nothing() {
 fn stopping_a_working_chat_closes_it_once_confirmed() {
     let mut peer = peer();
     working_chat(&mut peer);
-    drop(peer.app.update(Message::CloseCard(peer.card)));
+    drop(peer.app.update(Message::EndCard(peer.card)));
     assert!(peer.app.chat_close_dialog_visible());
 
     drop(peer.app.update(Message::ConfirmChatClose));
@@ -1104,7 +1104,7 @@ fn closing_a_chat_this_window_is_attaching_to_asks() {
     let mut peer = peer();
     attach_started(&mut peer);
 
-    drop(peer.app.update(Message::CloseCard(peer.card)));
+    drop(peer.app.update(Message::EndCard(peer.card)));
 
     assert!(peer.app.chat_close_dialog_visible());
     assert!(card_open(&peer));
@@ -1113,12 +1113,12 @@ fn closing_a_chat_this_window_is_attaching_to_asks() {
 #[test]
 fn a_close_with_nothing_working_does_not_ask() {
     let mut draft = peer();
-    drop(draft.app.update(Message::CloseCard(draft.card)));
+    drop(draft.app.update(Message::EndCard(draft.card)));
     assert!(!draft.app.chat_close_dialog_visible());
 
     let mut idle = peer();
     attached_with_update_pending(&mut idle);
-    drop(idle.app.update(Message::CloseCard(idle.card)));
+    drop(idle.app.update(Message::EndCard(idle.card)));
     assert!(!idle.app.chat_close_dialog_visible());
 }
 
@@ -1141,7 +1141,7 @@ fn closing_a_chat_with_a_running_background_agent_asks() {
         });
     });
 
-    drop(peer.app.update(Message::CloseCard(peer.card)));
+    drop(peer.app.update(Message::EndCard(peer.card)));
 
     assert!(peer.app.chat_close_dialog_visible());
 }
@@ -1157,7 +1157,7 @@ fn a_chat_that_finished_while_hidden_closes_without_asking() {
     };
     Arc::make_mut(&mut runtime.snapshot).busy = true;
 
-    drop(peer.app.update(Message::CloseCard(peer.card)));
+    drop(peer.app.update(Message::EndCard(peer.card)));
 
     assert!(!peer.app.chat_close_dialog_visible());
 }
@@ -1174,7 +1174,7 @@ fn closing_at_any_step_of_this_windows_first_send_asks_and_keeps_the_message() {
     super::tests::submit(&mut app, card);
     assert!(app.chat_start_pending(card), "the provider is starting");
     let asks_and_keeps = |app: &mut Cagents| {
-        drop(app.update(Message::CloseCard(card)));
+        drop(app.update(Message::EndCard(card)));
         assert!(app.chat_close_dialog_visible());
         drop(app.update(Message::CancelChatClose));
         assert!(!app.chat_close_dialog_visible());
@@ -1207,7 +1207,7 @@ fn closing_a_conversation_still_coming_up_elsewhere_asks_without_claiming_it_wor
     publish_activity(&peer, |snapshot| snapshot.ready = false);
 
     assert!(!peer.app.chat_working_session(peer.card).unwrap().1);
-    drop(peer.app.update(Message::CloseCard(peer.card)));
+    drop(peer.app.update(Message::EndCard(peer.card)));
     assert!(peer.app.chat_close_dialog_visible());
 
     drop(peer.app.update(Message::CancelChatClose));
@@ -1224,7 +1224,7 @@ fn closes_waiting_on_a_question_go_on_when_it_ends_elsewhere() {
     drop(project(&mut peer.app, peer.channel, peer.card, kind));
     peer.app
         .acknowledge_view_edit(Scope::Channel(peer.channel), Some(operation));
-    drop(peer.app.update(Message::CloseCard(peer.card)));
+    drop(peer.app.update(Message::EndCard(peer.card)));
 
     let waiting = CardId::new();
     drop(peer.app.begin_card_close(waiting));
@@ -1253,7 +1253,7 @@ fn an_answer_to_a_question_that_ended_does_not_answer_the_next() {
     let asked = working("asked-thread");
     let next = working("next-thread");
 
-    drop(app.update(Message::CloseCard(asked)));
+    drop(app.update(Message::EndCard(asked)));
     assert!(app.chat_close_asked(asked));
     drop(app.begin_card_close(next));
     assert_eq!(app.terminal_close_state.queued.len(), 1);
@@ -1326,7 +1326,7 @@ fn answering_restores_the_keyboard_state_a_popup_handed_over() {
     let mut peer = peer();
     working_chat(&mut peer);
     peer.app.core.set_keyboard_nav(false);
-    drop(peer.app.update(Message::CloseCard(peer.card)));
+    drop(peer.app.update(Message::EndCard(peer.card)));
 
     assert!(peer.app.adopt_chat_close_keyboard_nav(true));
     drop(peer.app.update(Message::CancelChatClose));
@@ -1344,7 +1344,7 @@ fn the_question_ends_when_the_other_window_replaces_the_conversation() {
     drop(project(&mut peer.app, peer.channel, peer.card, kind));
     peer.app
         .acknowledge_view_edit(Scope::Channel(peer.channel), Some(operation));
-    drop(peer.app.update(Message::CloseCard(peer.card)));
+    drop(peer.app.update(Message::EndCard(peer.card)));
     assert!(peer.app.chat_close_dialog_visible());
 
     let replacement = draft_session(peer._directory.path());
@@ -1385,12 +1385,12 @@ fn a_working_chat_asks_only_after_the_close_ahead_of_it() {
     let idle = chat("idle-thread", false);
     app.chrome_ui.closing_group.push(ahead);
 
-    drop(app.update(Message::CloseCard(working)));
+    drop(app.update(Message::EndCard(working)));
     assert!(!app.chat_close_dialog_visible());
     assert!(app.pane_close_owned(working));
     assert_eq!(app.terminal_close_state.queued.len(), 1);
 
-    drop(app.update(Message::CloseCard(idle)));
+    drop(app.update(Message::EndCard(idle)));
     assert_eq!(app.terminal_close_state.queued.len(), 1);
     assert!(!app.chat_close_asked(idle));
 
@@ -1451,7 +1451,7 @@ fn escape_on_the_question_lets_the_next_close_ask() {
         };
         let asked = working("asked-thread");
         let next = working("next-thread");
-        drop(app.update(Message::CloseCard(asked)));
+        drop(app.update(Message::EndCard(asked)));
         drop(app.begin_card_close(next));
         assert!(app.chat_close_asked(asked));
 
@@ -1812,7 +1812,7 @@ fn a_working_chat_close_answers_enter_and_escape_and_can_stop_asking() {
 
     // Closing stops the chat but keeps its conversation, so the question
     // opens on its answer and Enter gives it.
-    let opening = app.update(Message::CloseCard(card));
+    let opening = app.update(Message::EndCard(card));
     assert!(app.chat_close_dialog_visible());
     assert_eq!(
         crate::app::tests::focused_element(app.chat_close_dialog(), opening),
@@ -1836,7 +1836,7 @@ fn a_working_chat_close_answers_enter_and_escape_and_can_stop_asking() {
     );
     assert!(app.settings.asks(StopWorkingChat));
 
-    drop(app.update(Message::CloseCard(card)));
+    drop(app.update(Message::EndCard(card)));
     assert!(app.chat_close_dialog_visible());
     assert!(
         !app.dialogs.dont_ask_again.contains(&StopWorkingChat),
@@ -1851,7 +1851,7 @@ fn a_working_chat_close_answers_enter_and_escape_and_can_stop_asking() {
     // Skipped, the next working chat closes without a question: at once, or
     // in its turn behind the close still under way.
     let skipped = working(&mut app, "skipped-thread");
-    drop(app.update(Message::CloseCard(skipped)));
+    drop(app.update(Message::EndCard(skipped)));
     assert!(!app.chat_close_asked(skipped));
     assert!(!app.chat_close_dialog_visible());
     assert!(
@@ -1870,7 +1870,7 @@ fn a_working_chat_close_answers_enter_and_escape_and_can_stop_asking() {
     crate::app::tests::settle_settings_task(&mut app, enable);
     assert!(crate::settings::load(&path).unwrap().asks(StopWorkingChat));
     let asked = working(&mut app, "asked-thread");
-    drop(app.update(Message::CloseCard(asked)));
+    drop(app.update(Message::EndCard(asked)));
     assert!(app.chat_close_asked(asked));
     assert!(app.chat_close_dialog_visible());
 }
