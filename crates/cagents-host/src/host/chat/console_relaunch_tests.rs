@@ -798,12 +798,14 @@ while True:
         assert_eq!(view != pair, crash == "spawn");
         match (found, console) {
             (Console::Killed, Some(console)) => {
+                console.use_product_shutdown_budget_for_test();
+                // The worker reaps its holder only once the root has exited too.
                 for process in [&view.holder, &view.root] {
                     super::retained_resolution_tests::stop_fixture_process(process);
-                    wait(|| !process.is_current(), "the killed console stayed alive");
+                    wait(|| process.exited(), "the killed console stayed alive");
                 }
                 wait(
-                    || console.is_completed(),
+                    || console.is_completed() || console.awaiting_natural_cleanup(),
                     "the console's worker never noticed that it was killed",
                 );
             }
@@ -843,7 +845,7 @@ while True:
             return;
         }
         closed.unwrap();
-        assert!(!view.root.is_current(), "its console is still running");
+        assert!(view.root.exited(), "its console is still running");
         assert!(!successor.lock().unwrap().terminals.contains_key(&id));
         assert!(successor.lock().unwrap().held_agent(id).is_none());
         assert!(!successor.lifecycle().holds_originals());

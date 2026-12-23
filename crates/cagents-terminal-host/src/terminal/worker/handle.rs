@@ -835,14 +835,16 @@ impl TerminalHandle {
         self.completed_retirement_observing(source, proof, PinnedProcess::exited)
     }
 
-    /// An explicit Close can wait for the exact holder to finish publishing
-    /// its receipt within the request's existing deadline.
+    /// An explicit Close can wait for its own release to settle, and for the
+    /// exact holder to finish publishing its receipt, within the request's
+    /// existing deadline.
     pub fn completed_retirement_until(
         &self,
         source: &TerminalSession,
         proof: &crate::model::HostSessionProof,
         deadline: Instant,
     ) -> TerminalRetirement {
+        self.inner.worker.wait_retirement_ready(deadline);
         self.completed_retirement_observing(source, proof, |original| {
             original.wait_for_exit_until(deadline)
         })
