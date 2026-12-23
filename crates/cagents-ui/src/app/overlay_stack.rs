@@ -874,7 +874,7 @@ impl Cagents {
         }
         let save_message = runtime
             .can_save()
-            .then_some(if runtime.has_save_conflict() {
+            .then_some(if runtime.save_replaces_disk() {
                 Message::OverwriteAndCloseRepository(card)
             } else {
                 Message::SaveAndCloseRepository(card)
@@ -895,10 +895,7 @@ impl Cagents {
         }
         controls.push(
             crate::ui_controls::button::primary("Save and close")
-                .instead(
-                    "Overwrite and close",
-                    runtime.has_save_conflict() && !runtime.deleted_on_disk(),
-                )
+                .instead("Overwrite and close", runtime.save_replaces_disk())
                 .instead("Retry save and close", runtime.has_durability_warning())
                 .id(dirty_close_control_id(card, DirtyCloseControl::Save))
                 .on_press_maybe(save_message)

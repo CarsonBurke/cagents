@@ -932,6 +932,15 @@ pub enum RepositoryAction {
     DiscardEdits {
         card: CardId,
     },
+    /// Reads a file that couldn't be read again, keeping its buffer.
+    ReadAgain {
+        card: CardId,
+    },
+    /// Drops a buffer whose file is no longer its text, for what is there
+    /// now.
+    OpenInstead {
+        card: CardId,
+    },
     /// Reverts the newest step of the open buffer's edit history.
     Undo {
         card: CardId,
@@ -1215,6 +1224,8 @@ impl RepositoryAction {
             | Self::CompareWithDisk { card }
             | Self::DiskComparisonViewport { card, .. }
             | Self::DiscardEdits { card }
+            | Self::ReadAgain { card }
+            | Self::OpenInstead { card }
             | Self::Undo { card }
             | Self::Redo { card }
             | Self::BackToFiles { card }
@@ -1480,34 +1491,42 @@ enum DiskProblem {
     Deleted,
     /// The file, or the device it is on, can't be read now.
     Unreadable { cause: String },
-    /// The link the reader opened leads somewhere else now.
-    Relinked,
+    /// The link the reader opened no longer leads to the buffer's file. That
+    /// file may still be there, and is what a save writes.
+    Relinked {
+        /// The link leads to another file that opens.
+        opens: bool,
+    },
     /// What is there now isn't text the editor opens.
     NotText { cause: String },
 }
 
 impl DiskProblem {
-    /// What a read answered in place of the buffer's file, `link` being the
-    /// row that was read. A read of the same file's text is no problem, and
-    /// is answered as the link leading elsewhere: callers take it first.
-    fn of(link: &Path, result: Result<LoadedFile, FileIoError>) -> Self {
+    /// What a read answered in place of `document`'s file. A read of the same
+    /// file's text is no problem, and is answered as the link leading
+    /// elsewhere: callers take it first.
+    fn of(document: &EditorDocument, result: Result<LoadedFile, FileIoError>) -> Self {
+        let link = document.path.as_path();
+        let linked = document.source != link;
         match result {
-            Err(FileIoError::Missing(_))
-            | Ok(LoadedFile {
+            // A row that led to the file says nothing of the file itself.
+            Err(FileIoError::Missing(_)) if linked => Self::Relinked { opens: false },
+            Ok(LoadedFile {
                 content:
                     FileContent::ReadOnly(ReadOnlyReason::Symlink {
                         refusal: LinkRefusal::Dangling,
                         ..
                     }),
                 ..
-            }) => Self::Deleted,
+            }) if linked => Self::Relinked { opens: false },
+            Err(FileIoError::Missing(_)) => Self::Deleted,
             Err(error) => Self::Unreadable {
                 cause: error.to_string(),
             },
             Ok(LoadedFile {
                 content: FileContent::Editable { .. },
                 ..
-            }) => Self::Relinked,
+            }) => Self::Relinked { opens: true },
             Ok(LoadedFile {
                 content: FileContent::ReadOnly(reason @ ReadOnlyReason::Symlink { .. }),
                 ..
@@ -1530,13 +1549,15 @@ impl DiskProblem {
         match self {
             Self::Deleted => "Deleted on disk",
             Self::Unreadable { .. } => "Can't read the file",
-            Self::Relinked => "The link leads elsewhere",
+            Self::Relinked { opens: true } => "The link leads elsewhere",
+            Self::Relinked { opens: false } => "The link is broken",
             Self::NotText { .. } => "No longer a text file",
         }
     }
 
-    /// What happened to the file called `name`, and to the text.
-    fn detail(&self, name: &str) -> String {
+    /// What happened to the open file, and to `document`'s text.
+    fn detail(&self, document: &EditorDocument) -> String {
+        let name = file_name(&document.path);
         match self {
             Self::Deleted => format!(
                 "{name} was deleted or moved. Your text is kept here; saving creates the file again."
@@ -1544,14 +1565,15 @@ impl DiskProblem {
             Self::Unreadable { .. } => {
                 format!("{name} can't be read right now. Your text is kept here.")
             }
-            Self::Relinked => {
+            Self::Relinked { .. } => {
                 format!(
-                    "{name} now leads to a different file. Your text is kept here; Reload opens that file."
+                    "{name} no longer leads to this file. Your text is kept here; saving writes it to {}.",
+                    document.source.display()
                 )
             }
             Self::NotText { .. } => {
                 format!(
-                    "{name} changed on disk and no longer opens as text. Your text is kept here; Reload opens the file as it is now."
+                    "{name} changed on disk and no longer opens as text. Your text is kept here."
                 )
             }
         }
@@ -1560,12 +1582,19 @@ impl DiskProblem {
     /// What the read reported, for a line beneath [`Self::detail`].
     fn cause(&self) -> Option<&str> {
         match self {
-            Self::Deleted | Self::Relinked => None,
+            Self::Deleted | Self::Relinked { .. } => None,
             Self::Unreadable { cause } | Self::NotText { cause } => {
                 Some(cause.as_str()).filter(|cause| !cause.is_empty())
             }
         }
     }
+}
+
+/// A file as a notice names it.
+fn file_name(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
 }
 
 /// A file's contents on disk, newer than the ones its buffer was loaded from.

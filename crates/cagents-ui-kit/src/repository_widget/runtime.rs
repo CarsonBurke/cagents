@@ -592,10 +592,17 @@ impl RepositoryRuntime {
                     })
                 })
             }
-            ClipboardOp::SelectAll => self.update(RepositoryAction::EditorAction {
-                card,
-                action: text_editor::Action::SelectAll,
-            }),
+            ClipboardOp::SelectAll => {
+                let selected = self.update(RepositoryAction::EditorAction {
+                    card,
+                    action: text_editor::Action::SelectAll,
+                });
+                // As a selection made with the mouse or the keyboard is.
+                match self.selected_text().filter(|text| !text.is_empty()) {
+                    Some(text) => Task::batch([selected, iced::clipboard::write_primary(text)]),
+                    None => selected,
+                }
+            }
         }
     }
 
@@ -4641,5 +4648,22 @@ impl RepositoryRuntime {
 
     pub fn has_save_conflict(&self) -> bool {
         matches!(&self.document, DocumentState::Editable(document) if document.conflict)
+    }
+
+    /// Whether the buffer can only be saved over something it was not read
+    /// from. A file that is gone, or one a link merely stopped leading to,
+    /// holds nothing newer than the buffer knows of.
+    pub fn save_replaces_disk(&self) -> bool {
+        let DocumentState::Editable(document) = &self.document else {
+            return false;
+        };
+        document.conflict
+            && match document.disk_problem {
+                Some(DiskProblem::Deleted) => false,
+                Some(DiskProblem::Relinked { .. }) => {
+                    document.error.as_deref() == Some(SAVE_CONFLICT)
+                }
+                _ => true,
+            }
     }
 }

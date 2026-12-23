@@ -254,10 +254,12 @@ impl RepositoryRuntime {
         // read of what is there, which a Reload that found nothing can't give.
         let recreate = matches!(&self.document, DocumentState::Editable(document)
             if document.deleted_on_disk());
+        let attested = self.original_read_attested;
+        let linked = self.saves_elsewhere();
         let Some(root) = self
             .original_editor_root
             .clone()
-            .filter(|_| self.original_read_attested || recreate)
+            .filter(|_| attested || recreate)
         else {
             if let DocumentState::Editable(document) = &mut self.document {
                 document.error = Some(
@@ -335,7 +337,13 @@ impl RepositoryRuntime {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 operation.start();
-                if recreate {
+                // A broken link says nothing of the file it led to, which an
+                // ordinary save then takes, held to the text last read.
+                if recreate
+                    && (!linked
+                        || !attested
+                        || crate::editor::retained_save::target_is_missing(&root, &destination))
+                {
                     let result = crate::editor::retained_save::recreate_file_at(
                         &root,
                         &destination,

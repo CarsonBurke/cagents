@@ -449,8 +449,16 @@ impl RepositoryRuntime {
                                 }) if in_place => {
                                     document.observe_disk(text, content_hash, device_revision)
                                 }
-                                result => document
-                                    .note_disk_problem(DiskProblem::of(&identity.path, result)),
+                                result => {
+                                    let problem = DiskProblem::of(document, result);
+                                    document.note_disk_problem(problem);
+                                }
+                            }
+                            // A read of the buffer's own file through the
+                            // original root attests it again after a Reload
+                            // that couldn't.
+                            if in_place {
+                                self.original_read_attested = attested;
                             }
                             // An open comparison follows the file it compares
                             // against, or closes once there is none.
@@ -530,7 +538,8 @@ impl RepositoryRuntime {
                     // failure, and says the same as the watch would, which
                     // clears it once the file is back.
                     document.error = None;
-                    document.note_disk_problem(DiskProblem::of(&identity.path, result));
+                    let problem = DiskProblem::of(&document, result);
+                    document.note_disk_problem(problem);
                     self.document = DocumentState::Editable(document);
                     // A location requested for the rejected disk read must not
                     // move the retained buffer's original caret or selection.
@@ -1330,6 +1339,12 @@ impl RepositoryRuntime {
                                 .disk_version
                                 .as_ref()
                                 .is_some_and(|version| version.undone);
+                            // With the text safe where it came from, the
+                            // reader's link is followed to where it leads.
+                            if matches!(document.disk_problem, Some(DiskProblem::Relinked { .. })) {
+                                self.document_reload_pending =
+                                    self.document_watch.is_some() || !self.host.is_local();
+                            }
                             // The buffer now is the file, whichever version
                             // was waiting to be chosen.
                             document.resolve_disk_state();
@@ -1371,7 +1386,12 @@ impl RepositoryRuntime {
                         // Gone since it was last read: ask before creating
                         // it again, as when the watch sees it first.
                         Err(FileIoError::Missing(_)) if !document.deleted_on_disk() => {
-                            document.note_disk_problem(DiskProblem::Deleted);
+                            let problem = if document.source == document.path {
+                                DiskProblem::Deleted
+                            } else {
+                                DiskProblem::Relinked { opens: false }
+                            };
+                            document.note_disk_problem(problem);
                         }
                         Err(error) => {
                             let error = error.to_string();
@@ -1570,6 +1590,33 @@ impl RepositoryRuntime {
                 // The toolbar button took the keyboard; give it back so the
                 // Ctrl+Z its tooltip promises reaches the buffer.
                 Task::batch([self.markdown_task(card), self.focus_editor(card)])
+            }
+            RepositoryAction::ReadAgain { card } => {
+                if self.document_watch.is_none() && self.host.is_local() {
+                    return self.update_inner(RepositoryAction::Reload { card });
+                }
+                // In the background, so that failing again takes nothing
+                // from the buffer: not its keyboard, nor its right to save.
+                self.document_reload_pending = true;
+                Task::none()
+            }
+            RepositoryAction::OpenInstead { card } => {
+                if self.is_saving() || self.has_editor_recovery() {
+                    return Task::none();
+                }
+                let DocumentState::Editable(document) = &mut self.document else {
+                    return Task::none();
+                };
+                if !matches!(
+                    document.disk_problem,
+                    Some(DiskProblem::Relinked { opens: true } | DiskProblem::NotText { .. })
+                ) {
+                    return Task::none();
+                }
+                document.discard_edits();
+                document.durability_warning = None;
+                document.resolve_disk_state();
+                self.update_inner(RepositoryAction::Reload { card })
             }
             RepositoryAction::Undo { card } => self.step_history(card, false),
             RepositoryAction::Redo { card } => self.step_history(card, true),

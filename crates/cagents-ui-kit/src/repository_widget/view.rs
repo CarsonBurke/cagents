@@ -1665,11 +1665,6 @@ fn disk_notice<'a>(
             .as_deref()
             .filter(|_| !document.error_from_document_watch);
         cause = problem.cause().filter(|_| save_error.is_none());
-        let name = document
-            .path
-            .file_name()
-            .unwrap_or(document.path.as_os_str())
-            .to_string_lossy();
         let save = |overwrite| {
             runtime
                 .can_save()
@@ -1679,6 +1674,12 @@ fn disk_notice<'a>(
             button::secondary("Overwrite")
                 .description("Save your text over what is there now")
                 .on_press_maybe(save(true))
+                .into()
+        };
+        let open_instead = || {
+            button::secondary("Discard my edits")
+                .description("Drop your text and open what is there now. You can't undo this")
+                .on_press_maybe(choosable.then_some(RepositoryAction::OpenInstead { card }))
                 .into()
         };
         let actions = match problem {
@@ -1691,7 +1692,7 @@ fn disk_notice<'a>(
             DiskProblem::Unreadable { .. } => {
                 let retry = button::primary("Retry")
                     .description("Read the file again")
-                    .on_press_maybe(reload)
+                    .on_press_maybe(choosable.then_some(RepositoryAction::ReadAgain { card }))
                     .into();
                 // A save here reads what it replaces first, so it would
                 // fail as this read did. A device may take it.
@@ -1701,17 +1702,31 @@ fn disk_notice<'a>(
                     vec![retry, overwrite()]
                 }
             }
-            DiskProblem::Relinked | DiskProblem::NotText { .. } => vec![
-                button::primary("Reload")
-                    .description("Open the file as it is on disk now")
-                    .on_press_maybe(reload)
-                    .into(),
-                overwrite(),
-            ],
+            DiskProblem::Relinked { opens } => {
+                let source = super::file_name(&document.source);
+                // Its file changed as well, so writing it is a choice.
+                let changed = save_error == Some(SAVE_CONFLICT);
+                let mut actions = vec![if changed {
+                    button::primary(format!("Overwrite {source}"))
+                        .description("Replace what that file holds now with your text")
+                        .on_press_maybe(save(true))
+                        .into()
+                } else {
+                    button::primary(format!("Save to {source}"))
+                        .description("Save your text to the file it came from")
+                        .on_press_maybe(save(false))
+                        .into()
+                }];
+                if *opens {
+                    actions.push(open_instead());
+                }
+                actions
+            }
+            DiskProblem::NotText { .. } => vec![overwrite(), open_instead()],
         };
         (
             Some(problem.heading()),
-            save_error.map_or_else(|| problem.detail(&name).into(), Into::into),
+            save_error.map_or_else(|| problem.detail(document).into(), Into::into),
             actions,
         )
     } else if let Some(unconfirmed) = document.durability_warning().filter(|_| !document.conflict) {

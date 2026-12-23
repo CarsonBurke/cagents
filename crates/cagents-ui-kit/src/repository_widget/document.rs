@@ -99,14 +99,16 @@ impl EditorDocument {
     /// Records that the file cannot be read as this buffer's text any more,
     /// which keeps the buffer until it can or the reader saves it.
     pub(super) fn note_disk_problem(&mut self, problem: DiskProblem) {
-        let name = self.path.file_name().unwrap_or(self.path.as_os_str());
-        self.note_document_watch_error(problem.detail(&name.to_string_lossy()));
+        self.note_document_watch_error(problem.detail(self));
         self.disk_problem = Some(problem);
     }
 
-    /// Whether nothing is at the file's path, so that saving creates it.
+    /// Whether the buffer's file may be gone, so that saving creates it.
     pub(super) fn deleted_on_disk(&self) -> bool {
-        self.disk_problem == Some(DiskProblem::Deleted)
+        matches!(
+            self.disk_problem,
+            Some(DiskProblem::Deleted | DiskProblem::Relinked { opens: false })
+        )
     }
 
     pub(super) fn clear_document_watch_error(&mut self) {
@@ -664,7 +666,12 @@ impl EditorDocument {
         self.history.adopt_revision(self.saved_history_revision);
         self.dirty = false;
         debug_assert!(self.active_save.is_none());
+        let problem = self.disk_problem.take();
         self.resolve_disk_state();
+        // Going back to the saved text brings no file back.
+        if let Some(problem) = problem {
+            self.note_disk_problem(problem);
+        }
         edits
     }
 

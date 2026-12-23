@@ -230,7 +230,7 @@ async fn unavailable_clean_buffer_retention_contract(selected: &str) {
                 runtime
                     .save_error()
                     .unwrap()
-                    .contains(&format!("{selected} was deleted or moved"))
+                    .contains(&format!("{selected} no longer leads to this file"))
             );
             #[cfg(target_os = "linux")]
             assert_eq!(
@@ -343,7 +343,7 @@ async fn unavailable_symlink_target_stays_watched_after_a_failed_explicit_reload
         runtime
             .save_error()
             .unwrap()
-            .contains("link.txt was deleted or moved")
+            .contains("link.txt no longer leads to this file")
     );
     #[cfg(target_os = "linux")]
     assert_eq!(
@@ -457,6 +457,147 @@ async fn saving_a_deleted_file_creates_it_again() {
             std::fs::read_to_string(&path).unwrap(),
             runtime.editor_text().unwrap()
         );
+    }
+}
+
+/// A link that stops leading to its file leaves the text with that file,
+/// which a save writes and, if it is gone too, creates.
+#[tokio::test]
+async fn text_opened_through_a_link_is_saved_to_the_file_it_came_from() {
+    if test_support::isolated_test(
+        "repository_widget::live_tests::text_opened_through_a_link_is_saved_to_the_file_it_came_from",
+    ) {
+        return;
+    }
+    let edit = async |runtime: &mut RepositoryRuntime, card, text: char| {
+        let task = runtime.update(RepositoryAction::EditorAction {
+            card,
+            action: text_editor::Action::Edit(text_editor::Edit::Insert(text)),
+        });
+        settle(runtime, task).await;
+    };
+    for case in ["elsewhere", "discard", "link gone", "both gone", "changed"] {
+        let root = retained_save_tests::Checkout::new();
+        let (link, first, second) = (
+            root.path().join("link.txt"),
+            root.path().join("first.txt"),
+            root.path().join("second.txt"),
+        );
+        std::fs::write(&first, "first").unwrap();
+        std::fs::write(&second, "second").unwrap();
+        std::os::unix::fs::symlink("first.txt", &link).unwrap();
+        let (card, mut runtime) = opened(root.path(), "link.txt").await;
+        assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
+        edit(&mut runtime, card, 'x').await;
+        let mine = runtime.editor_text().unwrap();
+        std::fs::remove_file(&link).unwrap();
+        let opens = matches!(case, "elsewhere" | "discard");
+        match case {
+            "elsewhere" | "discard" => std::os::unix::fs::symlink("second.txt", &link).unwrap(),
+            "both gone" => std::fs::remove_file(&first).unwrap(),
+            "changed" => std::fs::write(&first, "theirs").unwrap(),
+            _ => {}
+        }
+        // The read the watch makes, asked for here: what is tested is what
+        // follows from it.
+        let problem = |runtime: &RepositoryRuntime| match &runtime.document {
+            DocumentState::Editable(document) => document.disk_problem.clone(),
+            _ => None,
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while problem(&runtime) != Some(DiskProblem::Relinked { opens }) {
+                let task = runtime.update(RepositoryAction::ReadAgain { card });
+                settle(&mut runtime, task).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(runtime.editor_text(), Some(mine.clone()), "{case}");
+        assert!(
+            runtime.save_error().unwrap().contains("first.txt"),
+            "the notice names where the text goes"
+        );
+        assert!(runtime.can_save() && !runtime.save_replaces_disk());
+
+        if case == "discard" {
+            let task = runtime.update(RepositoryAction::OpenInstead { card });
+            settle(&mut runtime, task).await;
+            assert_eq!(runtime.editor_text().as_deref(), Some("second"));
+            assert!(runtime.save_error().is_none() && !runtime.is_dirty());
+            assert_eq!(std::fs::read_to_string(&first).unwrap(), "first");
+            continue;
+        }
+        let save = |overwrite| RepositoryAction::Save { card, overwrite };
+        let task = runtime.update(save(false));
+        settle(&mut runtime, task).await;
+        if case == "changed" {
+            assert_eq!(std::fs::read_to_string(&first).unwrap(), "theirs");
+            assert!(runtime.is_dirty() && runtime.save_replaces_disk());
+            let task = runtime.update(save(true));
+            settle(&mut runtime, task).await;
+        }
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), mine, "{case}");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "second");
+        assert!(!runtime.is_dirty(), "{case}");
+        if case == "elsewhere" {
+            assert_eq!(runtime.editor_text().as_deref(), Some("second"));
+        } else {
+            // Nothing stands at the row, and further edits still save.
+            edit(&mut runtime, card, 'y').await;
+            let more = runtime.editor_text().unwrap();
+            let task = runtime.update(save(false));
+            settle(&mut runtime, task).await;
+            assert_eq!(std::fs::read_to_string(&first).unwrap(), more, "{case}");
+        }
+    }
+}
+
+/// A file that stopped being text can be written over with the text, or
+/// opened in its place, and trying to read it again takes neither away.
+#[tokio::test]
+async fn a_file_that_is_no_longer_text_offers_two_ways_on() {
+    if test_support::isolated_test(
+        "repository_widget::live_tests::a_file_that_is_no_longer_text_offers_two_ways_on",
+    ) {
+        return;
+    }
+    for discard in [false, true] {
+        let root = retained_save_tests::Checkout::new();
+        let path = root.path().join("live.txt");
+        std::fs::write(&path, "text").unwrap();
+        let (card, mut runtime) = opened(root.path(), "live.txt").await;
+        assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
+        let task = runtime.update(RepositoryAction::EditorAction {
+            card,
+            action: text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+        });
+        settle(&mut runtime, task).await;
+        let mine = runtime.editor_text().unwrap();
+        std::fs::write(&path, b"whole\0binary").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !runtime.has_save_conflict() {
+                change(card, &mut runtime).await;
+            }
+        })
+        .await
+        .unwrap();
+        let task = runtime.update(RepositoryAction::ReadAgain { card });
+        settle(&mut runtime, task).await;
+        assert_eq!(runtime.editor_text(), Some(mine.clone()));
+        if discard {
+            let task = runtime.update(RepositoryAction::OpenInstead { card });
+            settle(&mut runtime, task).await;
+            assert!(matches!(runtime.document, DocumentState::ReadOnly { .. }));
+            assert_eq!(std::fs::read(&path).unwrap(), b"whole\0binary");
+        } else {
+            let task = runtime.update(RepositoryAction::Save {
+                card,
+                overwrite: true,
+            });
+            settle(&mut runtime, task).await;
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
+            assert!(!runtime.is_dirty() && runtime.save_error().is_none());
+        }
     }
 }
 
