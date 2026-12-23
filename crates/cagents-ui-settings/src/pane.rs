@@ -2966,7 +2966,7 @@ mod keyboard_table_tests {
     }
 
     /// The focusable controls and the text runs of `group`.
-    fn laid_out_group(group: SettingsGroup<'_>) -> Focusables {
+    fn laid_out_group(group: Group<'_, Action>) -> Focusables {
         use iced::advanced::{Layout, layout, widget::Tree};
 
         let mut element = group.view("Accounts", "").unwrap();
