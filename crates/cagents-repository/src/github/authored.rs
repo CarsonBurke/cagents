@@ -12,6 +12,7 @@ macro_rules! context {
         "__typename ...on CheckRun{name status conclusion detailsUrl startedAt completedAt checkSuite{workflowRun{workflow{name}}}} ...on StatusContext{context state targetUrl createdAt}"
     };
 }
+pub(super) use context;
 /// Review and check state, which GitHub computes per pull request (a hundred
 /// rollups can time out a query), so it is asked for open ones alone, as is
 /// the description, of which only its first sentence is kept. A rollup lists

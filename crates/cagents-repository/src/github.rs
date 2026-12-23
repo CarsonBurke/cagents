@@ -23,6 +23,7 @@ use crate::process::{
 };
 
 mod authored;
+mod base_checks;
 mod branch_heads;
 pub mod checkout;
 #[cfg(feature = "host")]
@@ -40,6 +41,7 @@ pub mod review_requests;
 mod sidebar;
 mod work;
 pub use authored::AuthoredPullRequests;
+pub use base_checks::{BaseChecks, OnBase};
 pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
 pub use conditional::{ProbeOutcome, ProbeState, Revalidation, checks_settling, issues_probe_path};
 pub use numbered::{Issue, Numbered, PULL_REQUEST_CHECKS_BATCH, PULL_REQUEST_NUMBER_BATCH};
@@ -437,6 +439,74 @@ pub enum PullRequestCheckRollup {
     },
 }
 
+impl PullRequestCheckRollup {
+    /// It in the shape of `gh pr checks`, linking `otherwise` where GitHub
+    /// gave no link of its own.
+    fn summary(&self, otherwise: &Url) -> PullRequestCheck {
+        let (name, state, link, started_at, completed_at, workflow) = match self {
+            PullRequestCheckRollup::CheckRun {
+                name,
+                status,
+                conclusion,
+                details_url,
+                started_at,
+                completed_at,
+                workflow_name,
+            } => (
+                name,
+                if status.0 == "COMPLETED" {
+                    conclusion
+                        .as_ref()
+                        .filter(|value| !value.0.is_empty())
+                        .unwrap_or(status)
+                } else {
+                    status
+                },
+                details_url,
+                started_at.clone(),
+                completed_at.clone(),
+                workflow_name.clone(),
+            ),
+            PullRequestCheckRollup::StatusContext {
+                context,
+                state,
+                target_url,
+                created_at,
+            } => (
+                context,
+                state,
+                target_url,
+                created_at.clone(),
+                None,
+                String::new(),
+            ),
+        };
+        let bucket = match state.0.as_str() {
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" => "pass",
+            "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED"
+            | "STARTUP_FAILURE" | "STALE" => "fail",
+            "PENDING" | "EXPECTED" | "QUEUED" | "IN_PROGRESS" | "WAITING" | "REQUESTED" => {
+                "pending"
+            }
+            _ => "unknown",
+        };
+        PullRequestCheck {
+            bucket: RemoteValue(bucket.into()),
+            completed_at,
+            description: String::new(),
+            event: String::new(),
+            link: link
+                .as_deref()
+                .and_then(|link| Url::parse(link).ok())
+                .unwrap_or_else(|| otherwise.clone()),
+            name: name.clone(),
+            started_at,
+            state: state.clone(),
+            workflow,
+        }
+    }
+}
+
 impl PullRequest {
     /// Whether the rollup has checks its listing left out, past the pages
     /// read, so only its own state speaks for them.
@@ -453,69 +523,7 @@ impl PullRequest {
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .map(|check| {
-                let (name, state, link, started_at, completed_at, workflow) = match check {
-                    PullRequestCheckRollup::CheckRun {
-                        name,
-                        status,
-                        conclusion,
-                        details_url,
-                        started_at,
-                        completed_at,
-                        workflow_name,
-                    } => (
-                        name,
-                        if status.0 == "COMPLETED" {
-                            conclusion
-                                .as_ref()
-                                .filter(|value| !value.0.is_empty())
-                                .unwrap_or(status)
-                        } else {
-                            status
-                        },
-                        details_url,
-                        started_at.clone(),
-                        completed_at.clone(),
-                        workflow_name.clone(),
-                    ),
-                    PullRequestCheckRollup::StatusContext {
-                        context,
-                        state,
-                        target_url,
-                        created_at,
-                    } => (
-                        context,
-                        state,
-                        target_url,
-                        created_at.clone(),
-                        None,
-                        String::new(),
-                    ),
-                };
-                let bucket = match state.0.as_str() {
-                    "SUCCESS" | "NEUTRAL" | "SKIPPED" => "pass",
-                    "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED"
-                    | "STARTUP_FAILURE" | "STALE" => "fail",
-                    "PENDING" | "EXPECTED" | "QUEUED" | "IN_PROGRESS" | "WAITING" | "REQUESTED" => {
-                        "pending"
-                    }
-                    _ => "unknown",
-                };
-                PullRequestCheck {
-                    bucket: RemoteValue(bucket.into()),
-                    completed_at,
-                    description: String::new(),
-                    event: String::new(),
-                    link: link
-                        .as_deref()
-                        .and_then(|link| Url::parse(link).ok())
-                        .unwrap_or_else(|| self.url.clone()),
-                    name: name.clone(),
-                    started_at,
-                    state: state.clone(),
-                    workflow,
-                }
-            })
+            .map(|check| check.summary(&self.url))
             .collect()
     }
 }
