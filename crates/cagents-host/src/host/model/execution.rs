@@ -3834,6 +3834,39 @@ impl Registry {
         process_ended(&self.db, id)
     }
 
+    /// Forget the recorded stop of an open agent whose conversation runs in
+    /// `session` again, under the ID and proof it had. The caller has proved
+    /// that it does. False where no stop was recorded.
+    pub(in crate::host) fn agent_process_runs_again(
+        &mut self,
+        id: AgentId,
+        session: &crate::chat::Session,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let agent = read_agent(&tx, id)?;
+        if !process_ended(&tx, id)?
+            || !matches!(&agent.session, Some(HostedSession::Chat(bound))
+                if crate::agent_execution::same_chat_process(bound, session))
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE agents SET record = json_remove(record, '$.process_end') WHERE id = ?1",
+            [id.to_string()],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
     /// Whether the agent's process still has work to settle. See [`unsettled`].
     pub(crate) fn agent_has_unsettled_work(&self, id: AgentId) -> Result<bool, String> {
         unsettled(&self.db, id)

@@ -2864,12 +2864,16 @@ fn adopt_resumed(host: &SharedHost, restart: &RestartAttachment<'_>) -> Result<b
             .unwrap_or_else(|p| p.into_inner())
             .agent_for_session(successor.id)?;
         let next = HostedSession::Chat(successor.clone());
-        return match bound.and_then(|agent| agent.session) {
+        let Some(agent) = bound else {
+            return Ok(false);
+        };
+        return match &agent.session {
             Some(HostedSession::Chat(previous))
                 if !HostedSession::Chat(previous.clone()).same_process(&next) =>
             {
-                adopt_successor(host, &previous, restart)
+                adopt_successor(host, previous, restart)
             }
+            Some(HostedSession::Chat(_)) => runs_again(host, &registry, agent.id, restart),
             _ => Ok(false),
         };
     };
@@ -2877,6 +2881,31 @@ fn adopt_resumed(host: &SharedHost, restart: &RestartAttachment<'_>) -> Result<b
         return Err("More than one open agent claims the resumed conversation's lineage".into());
     }
     adopt_successor(host, &predecessor, restart)
+}
+
+/// A daemon that runs a provider itself, with no helper that outlives it,
+/// reopens a conversation it stopped under the same chat ID and its own proof.
+/// The agent holds that already, and only its recorded stop is out of date.
+fn runs_again(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: AgentId,
+    restart: &RestartAttachment<'_>,
+) -> Result<bool, String> {
+    let gate = agent_gate(host, agent);
+    let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    let changed = {
+        let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        // As in `adopt_successor`: it may have closed meanwhile.
+        if !restart.is_current(&host.lock().unwrap_or_else(|p| p.into_inner())) {
+            return Ok(false);
+        }
+        store.agent_process_runs_again(agent, &restart.session)?
+    };
+    if changed {
+        announce(host, registry);
+    }
+    Ok(changed)
 }
 
 /// Bind a stopped agent to the process that resumed its conversation, under a

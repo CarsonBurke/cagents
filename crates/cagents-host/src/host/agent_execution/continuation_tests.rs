@@ -2962,7 +2962,8 @@ fn an_agent_in_a_terminal_whose_move_fails_has_a_console_again() {
     .unwrap();
     assert_eq!(start, Start::Sent { resumed: true });
     agent.assert_succeeded(next.run.id);
-    assert_ne!(agent.console().session, console.session);
+    let opened = agent.console();
+    assert!(!opened.worker.same_worker(&console.worker));
 }
 
 /// Its owner waits for one run, and that run is what goes on and ends. What
