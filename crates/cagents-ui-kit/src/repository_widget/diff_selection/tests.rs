@@ -84,6 +84,29 @@ impl Pane {
         )));
     }
 
+    /// The pane as `theme` draws it now, in RGBA.
+    pub(in crate::repository_widget) fn pixels(&mut self, theme: &cosmic::Theme) -> Vec<u8> {
+        use cosmic::iced::advanced::renderer::{Headless as _, Style};
+        let mut ui = UserInterface::build(
+            diff_surface(self.card, &self.runtime, None),
+            SIZE,
+            self.cache.take().expect("a cache between events"),
+            &mut self.renderer,
+        );
+        ui.draw(
+            &mut self.renderer,
+            theme,
+            &Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        self.cache = Some(ui.into_cache());
+        self.renderer.screenshot(
+            Size::new(SIZE.width as u32, SIZE.height as u32),
+            1.0,
+            cosmic::iced::Color::TRANSPARENT,
+        )
+    }
+
     fn typography(&self) -> DiffTypography {
         self.runtime.diff_typography()
     }

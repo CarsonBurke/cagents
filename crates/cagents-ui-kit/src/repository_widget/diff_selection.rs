@@ -510,6 +510,21 @@ impl Document for RepositoryRuntime {
         self.diff_text.borrow_mut().keyboard = held;
     }
 
+    fn covered(&self, side: Side, row: usize) -> f32 {
+        let Some(model) = self.diff_model() else {
+            return 0.0;
+        };
+        if side == OLD
+            || model
+                .change_starts(self.diff_mode)
+                .binary_search(&row)
+                .is_err()
+        {
+            return 0.0;
+        }
+        super::view::hunk_controls_width(self.hunk_offers())
+    }
+
     fn take_reveal(&self) -> bool {
         std::mem::take(&mut self.diff_text.borrow_mut().reveal)
     }

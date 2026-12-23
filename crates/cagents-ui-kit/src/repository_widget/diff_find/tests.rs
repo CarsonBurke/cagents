@@ -222,3 +222,49 @@ fn a_rebuilt_comparison_is_searched_again_in_place() {
     assert_eq!(position(&pane), (1, 3));
     assert_eq!(pane.runtime.selection(), selected);
 }
+
+/// The match Find is on keeps its own ground and outline though stepping
+/// also selects it, in either theme.
+#[test]
+fn the_current_match_stands_out_from_the_others() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    find(&mut pane, "print");
+    pane.frame();
+    for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
+        let pixels = pane.pixels(&theme);
+        let count = |color: iced::Color| {
+            let color = color.into_rgba8();
+            pixels
+                .chunks_exact(4)
+                .filter(|pixel| pixel.iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 1))
+                .count()
+        };
+        assert!(count(crate::design::find_match_wash(&theme)) > 100);
+        assert!(count(crate::design::find_current_wash(&theme)) > 100);
+        assert!(count(crate::design::accent_color(&theme)) > 50);
+        assert_eq!(count(crate::design::selection_wash(&theme)), 0);
+    }
+}
+
+/// A match far along its line scrolls sideways, and the next one that fits
+/// beside its line's beginning brings the beginning back.
+#[test]
+fn stepping_scrolls_sideways_no_further_than_the_match_needs() {
+    let far = format!("{}needle{}\n", "x".repeat(300), "y".repeat(300));
+    let near = format!("{far}{}needle\n", " ".repeat(40));
+    let mut pane = Pane::new("", &near);
+    let mut horizontal = |forward: Option<bool>| {
+        match forward {
+            Some(forward) => step(&mut pane, forward),
+            None => find(&mut pane, "needle"),
+        }
+        for _ in 0..4 {
+            pane.frame();
+        }
+        pane.runtime.live_diff_horizontal()
+    };
+    let far = horizontal(None);
+    assert!(far > 1000.0, "{far}");
+    assert_eq!(horizontal(Some(true)), 0.0);
+    assert_eq!(horizontal(Some(false)), far);
+}

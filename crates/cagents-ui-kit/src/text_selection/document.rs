@@ -82,6 +82,10 @@ pub trait Document {
     fn take_reveal(&self) -> bool {
         false
     }
+    /// How much of the end of `row`'s line lies under controls drawn over it.
+    fn covered(&self, _side: Side, _row: usize) -> f32 {
+        0.0
+    }
     /// Whether the text has a caret that the keys move, and a menu. Without
     /// one it is no Tab stop: the pointer selects, and the keys only copy.
     fn has_caret(&self) -> bool {
@@ -194,6 +198,10 @@ impl<D: Document + ?Sized> Document for &D {
 
     fn take_reveal(&self) -> bool {
         (**self).take_reveal()
+    }
+
+    fn covered(&self, side: Side, row: usize) -> f32 {
+        (**self).covered(side, row)
     }
 
     fn has_caret(&self) -> bool {
@@ -453,6 +461,18 @@ struct Body<'a, Message> {
 const REVEAL_FRAMES: u8 = 4;
 const SCROLL_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 
+/// The room kept beside a place scrolled to sideways.
+const REVEAL_MARGIN: f32 = 24.0;
+
+/// How far a column `width` wide scrolls sideways to show `from` to `to` of a
+/// line: no further than they need, so that a line keeps its beginning
+/// whenever they fit beside it.
+fn offset_showing(from: f32, to: f32, width: f32) -> f32 {
+    (to + REVEAL_MARGIN - width)
+        .min(from - REVEAL_MARGIN)
+        .max(0.0)
+}
+
 struct BodyState {
     identity: u64,
     focused: bool,
@@ -467,6 +487,9 @@ struct BodyState {
     /// The column a run of moves up and down keeps to.
     column: Option<usize>,
     reveal: u8,
+    /// All of the selection is to be shown, and as much of the line before it
+    /// as fits, rather than the caret alone.
+    reveal_whole: bool,
     /// A key is opening the menu, so the right press that comes next is not
     /// the pointer's.
     menu_by_key: bool,
@@ -488,6 +511,7 @@ impl Default for BodyState {
             next_scroll: None,
             column: None,
             reveal: 0,
+            reveal_whole: false,
             menu_by_key: false,
             tab_stop: true,
         }
@@ -720,6 +744,27 @@ impl<'a, Message: 'a> Body<'a, Message> {
         Some(place)
     }
 
+    /// Where `at` of `side` is drawn, when its row is mounted.
+    fn drawn(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        side: Side,
+        at: At,
+    ) -> Option<Point> {
+        let mut find = FindCaret {
+            frame: Frame::default(),
+            side,
+            at,
+            found: None,
+        };
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut find);
+        find.found
+    }
+
     /// Where the caret is drawn, or the nearest place on screen to it.
     fn caret_on_screen(
         &mut self,
@@ -728,17 +773,9 @@ impl<'a, Message: 'a> Body<'a, Message> {
         renderer: &Renderer,
     ) -> Option<Point> {
         let selection = self.document.selection()?;
-        let mut find = FindCaret {
-            frame: Frame::default(),
-            side: selection.side,
-            at: selection.head,
-            found: None,
-        };
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut find);
+        let head = self.drawn(tree, layout, renderer, selection.side, selection.head);
         let shown = layout.bounds().shrink(1.0);
-        find.found.map(|at| {
+        head.map(|at| {
             Point::new(
                 at.x.clamp(shown.x, shown.x + shown.width),
                 at.y.clamp(shown.y, shown.y + shown.height),
@@ -794,28 +831,36 @@ impl<'a, Message: 'a> Body<'a, Message> {
                 },
             )
         });
-        let mut find = FindCaret {
-            frame: Frame::default(),
-            side: selection.side,
-            at: selection.head,
-            found: None,
-        };
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut find);
+        let head = self.drawn(tree, layout, renderer, selection.side, selection.head);
         let column = self
             .columns
             .iter()
-            .find(|column| column.side == selection.side);
-        let (Some(Point { x, .. }), Some(column)) = (find.found, column) else {
+            .find(|column| column.side == selection.side)
+            .copied();
+        let (Some(Point { x, .. }), Some(column)) = (head, column) else {
             return false;
         };
-        const MARGIN: f32 = 24.0;
         let x = x - layout.bounds().x;
-        let across = if x > column.right - MARGIN {
-            x - column.right + MARGIN
+        if tree.state.downcast_ref::<BodyState>().reveal_whole {
+            let (start, _) = selection.ends();
+            let from = self
+                .drawn(tree, layout, renderer, selection.side, start)
+                .map_or(x, |at| at.x - layout.bounds().x);
+            let covered = self.document.covered(selection.side, selection.head.row);
+            self.scroll(tree, layout, renderer, |shown| {
+                let offset = offset_showing(
+                    from.min(x) - column.left + shown.x,
+                    from.max(x) - column.left + shown.x,
+                    column.right - column.left - covered,
+                );
+                Vector::new(offset - shown.x, 0.0)
+            });
+            return !moved;
+        }
+        let across = if x > column.right - REVEAL_MARGIN {
+            x - column.right + REVEAL_MARGIN
         } else if x < column.left + 1.0 {
-            x - column.left - MARGIN
+            x - column.left - REVEAL_MARGIN
         } else {
             0.0
         };
@@ -987,6 +1032,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Body<'a, Message> {
             let state = tree.state.downcast_mut::<BodyState>();
             if self.document.take_reveal() {
                 state.reveal = REVEAL_FRAMES;
+                state.reveal_whole = true;
             }
             if state.reveal > 0 {
                 state.reveal -= 1;
@@ -1361,6 +1407,7 @@ impl<'a, Message: 'a> Body<'a, Message> {
             )
         };
         state.reveal = REVEAL_FRAMES;
+        state.reveal_whole = false;
         self.document.select(Some(Selection {
             side: selection.side,
             anchor: if extending { selection.anchor } else { head },

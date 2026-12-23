@@ -328,13 +328,13 @@ where
                 }
             }
         }
+        // Only the rows on screen: a whole file drawn as one text would
+        // otherwise be walked glyph by glyph on every frame.
+        let rows = (
+            viewport.y - bounds.y,
+            viewport.y + viewport.height - bounds.y,
+        );
         if let Some(marks) = self.marks {
-            // Only the rows on screen: a whole file drawn as one text would
-            // otherwise be walked glyph by glyph on every frame.
-            let rows = (
-                viewport.y - bounds.y,
-                viewport.y + viewport.height - bounds.y,
-            );
             paint_marks(renderer, theme, paragraph, marks, translation, rows);
         }
         if selected {
@@ -352,6 +352,10 @@ where
                 &chips,
                 crate::design::code_chip_over(wash, theme),
             );
+        }
+        // Stepping selects the match it lands on, whose wash would hide this.
+        if let Some(marks) = self.marks {
+            paint_current_mark(renderer, theme, paragraph, marks, translation, rows);
         }
         if let Some(mark) = &mark {
             let length = state.text.plain.len();
@@ -1533,9 +1537,8 @@ fn visit_ranges(
     }
 }
 
-/// Paints every find match in `marks` with the accent's wash, and the
-/// current one stronger and outlined, so it reads apart from both the other
-/// matches and a selection.
+/// Paints the find matches in `marks` with the accent's wash, but for the
+/// current one, which [`paint_current_mark`] draws over a selection.
 fn paint_marks(
     renderer: &mut Renderer,
     theme: &Theme,
@@ -1545,27 +1548,53 @@ fn paint_marks(
     rows: (f32, f32),
 ) {
     let wash = crate::design::find_match_wash(theme);
-    let accent = crate::design::accent_color(theme);
-    let fill = crate::design::find_current_wash(theme);
     visit_ranges(paragraph, marks.ranges, Some(rows), |index, run| {
-        let current = marks.current == Some(index);
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds: run + translation,
-                border: if current {
-                    iced::Border {
-                        color: accent,
-                        width: 1.0,
-                        radius: 2.0.into(),
-                    }
-                } else {
-                    iced::Border::default()
+        if marks.current != Some(index) {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: run + translation,
+                    ..Default::default()
                 },
-                ..Default::default()
-            },
-            if current { fill } else { wash },
-        );
+                wash,
+            );
+        }
     });
+}
+
+/// Paints the current find match stronger than the others and outlined, so it
+/// reads apart from both them and a selection.
+fn paint_current_mark(
+    renderer: &mut Renderer,
+    theme: &Theme,
+    paragraph: &Paragraph,
+    marks: Marks<'_>,
+    translation: Vector,
+    rows: (f32, f32),
+) {
+    let Some(current) = marks.current.and_then(|index| marks.ranges.get(index)) else {
+        return;
+    };
+    let fill = crate::design::find_current_wash(theme);
+    let outline = iced::Border {
+        color: crate::design::accent_color(theme),
+        width: 1.0,
+        radius: 2.0.into(),
+    };
+    visit_ranges(
+        paragraph,
+        std::slice::from_ref(current),
+        Some(rows),
+        |_, run| {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: run + translation,
+                    border: outline,
+                    ..Default::default()
+                },
+                fill,
+            );
+        },
+    );
 }
 
 /// Which selection Ctrl+A and Ctrl+C belong to: the one a press or focus

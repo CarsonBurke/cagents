@@ -2976,6 +2976,17 @@ pub(super) fn diff_model_view<'a>(
     rows
 }
 
+/// How much of a hunk's first row [`hunk_controls`] covers.
+pub(super) fn hunk_controls_width(offers: HunkOffers) -> f32 {
+    let buttons = usize::from(offers.revert) + usize::from(offers.stage.is_some());
+    if buttons == 0 {
+        return 0.0;
+    }
+    buttons as f32 * crate::design::COMPACT_CONTROL_SIZE
+        + f32::from(space::XXS) * (buttons + 1) as f32
+        + f32::from(space::S)
+}
+
 /// The first row of a hunk, with the hunk's own actions at the viewport's
 /// trailing edge, where they stay as the code scrolls beneath them.
 fn hunk_controls<'a>(
