@@ -87,10 +87,7 @@ impl Runtime {
         {
             return None;
         }
-        if !self.transcript_at_hand() {
-            return None;
-        }
-        let snapshot = self.latest_snapshot();
+        let snapshot = self.latest_transcript()?;
         if snapshot.history_loading || snapshot.has_later || !snapshot.queued_messages.is_empty() {
             return None;
         }
@@ -454,15 +451,17 @@ impl Runtime {
         }
         let anchored = !batch.anchors.is_empty();
         let mut evidence = Evidence::new(&batch.text, batch.attachments);
-        for queued in &snapshot.queued_messages {
+        let shown = self.latest_transcript();
+        for queued in &shown.as_deref().unwrap_or(snapshot).queued_messages {
             evidence.input(&queued.text, queued.editable);
         }
         if evidence.delivery(anchored) == Delivery::Sent {
             return InView::Shows(Delivery::Sent);
         }
-        if snapshot.history_loading || snapshot.has_later || !self.transcript_at_hand() {
+        let Some(snapshot) = shown.filter(|shown| !shown.history_loading && !shown.has_later)
+        else {
             return InView::NotYet;
-        }
+        };
         let items = &snapshot.items;
         let mut after = 0;
         for last in batch.anchors.iter().map(|anchor| &anchor.last_user) {
@@ -485,7 +484,7 @@ impl Runtime {
         for (index, item) in items.iter().enumerate().skip(after) {
             match user_message(item) {
                 Some((_, message)) => {
-                    evidence.input(message, complete_user_block(snapshot, index, message));
+                    evidence.input(message, complete_user_block(&snapshot, index, message));
                 }
                 None if item.role == chat::Role::User => evidence.input("", true),
                 None => {}

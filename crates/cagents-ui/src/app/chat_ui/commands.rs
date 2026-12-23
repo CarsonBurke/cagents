@@ -26,6 +26,7 @@
 //! message waiting for it is sent as a message of its own.
 use super::*;
 use crate::model::{DeliveryHost, HeldPromptAnchor, UnconfirmedPrompt};
+use crate::update::held_prompt_history;
 use std::collections::VecDeque;
 
 /// How long a model or permission mode the provider took reads as chosen
@@ -782,12 +783,17 @@ impl Commands {
         }
     }
 
-    /// The provider given the messages not confirmed has ended. Its daemon
-    /// can say nothing more of them, and none can still arrive, so the saved
-    /// history settles them.
-    pub(super) fn provider_ended(&mut self) {
+    /// The `provider` given the messages not confirmed has ended, so none
+    /// can still arrive. Its saved history, where it can be asked for one,
+    /// settles that message rather than its daemon, which may never have
+    /// heard.
+    pub(super) fn provider_ended(&mut self, provider: Provider) {
         for unconfirmed in &mut self.unconfirmed {
-            unconfirmed.asked = Asked::default();
+            if unconfirmed.anchor.as_ref().is_some_and(|anchor| {
+                held_prompt_history::supports(provider, std::slice::from_ref(anchor))
+            }) {
+                unconfirmed.asked = Asked::default();
+            }
         }
     }
 

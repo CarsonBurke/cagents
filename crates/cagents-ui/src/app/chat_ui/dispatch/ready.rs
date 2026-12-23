@@ -411,7 +411,7 @@ impl Cagents {
                     let after = runtime.commands.reconnecting_draft_position();
                     let unsent = runtime.commands.abandon();
                     if previous.exited {
-                        runtime.commands.provider_ended();
+                        runtime.commands.provider_ended(session.launch.provider);
                     }
                     if !unsent.is_empty() {
                         runtime.restore_outgoing(unsent);

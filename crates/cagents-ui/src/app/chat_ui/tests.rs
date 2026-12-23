@@ -38918,7 +38918,7 @@ fn a_message_sent_from_a_hidden_chat_is_not_taken_for_an_earlier_one() {
         snapshot.generation += 1;
         handle.replace_snapshot_for_test(snapshot);
         runtime.refresh();
-        assert!(!runtime.transcript_at_hand());
+        assert!(runtime.latest_transcript().is_none());
         assert!(runtime.held_prompt_anchor().is_none());
         assert_eq!(runtime.update_held_prompts(true)[0].anchor, held);
 
@@ -38944,7 +38944,7 @@ fn a_message_sent_from_a_hidden_chat_is_not_taken_for_an_earlier_one() {
 /// A provider that ended can't still take a message, and its daemon knows no
 /// more of it, so the saved history is asked even where the daemon still runs.
 #[test]
-fn a_message_lost_with_its_provider_is_settled_by_saved_history() {
+fn a_message_lost_with_its_provider_is_looked_for_in_saved_history() {
     let home = tempfile::tempdir().unwrap();
     let (mut app, card) = codex_chat_with_history(home.path(), &[("first", "Start")]);
     let target = chat_runtime(&app, card).target;

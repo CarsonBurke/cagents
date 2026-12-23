@@ -733,12 +733,16 @@ impl Runtime {
             .map_or_else(|| Arc::clone(&self.snapshot), |handle| handle.snapshot())
     }
 
-    /// Whether [`Self::latest_snapshot`] carries the transcript. A hidden
-    /// chat's does not, which says nothing of what the conversation holds.
-    pub(in crate::app) fn transcript_at_hand(&self) -> bool {
-        self.handle().map_or(!self.presentation_evicted, |handle| {
-            handle.resident_snapshot_with_clock().is_some()
-        })
+    /// The latest snapshot that carries the transcript, where one does. A
+    /// hidden chat's does not, which says nothing of what the conversation
+    /// holds.
+    pub(in crate::app) fn latest_transcript(&self) -> Option<Arc<Snapshot>> {
+        match self.handle() {
+            Some(handle) => handle
+                .resident_snapshot_with_clock()
+                .map(|(snapshot, _)| snapshot),
+            None => (!self.presentation_evicted).then(|| Arc::clone(&self.snapshot)),
+        }
     }
 
     pub(in crate::app) fn waiting_messages_in(
