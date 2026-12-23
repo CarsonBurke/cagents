@@ -2299,6 +2299,11 @@ fn a_permission_request_shows_what_it_asks_to_do_as_a_block() {
         ),
         "Claude wants to use a tool\nIf the file already exists, this replaces all of it.\nnotes.md\n\n```diff\n@@ -0,0 +1,1 @@\n+# Notes\n```"
     );
+    // A fence in Claude's own words can't open the block early.
+    assert_eq!(
+        asked("Bash", json!({"command":"make"}), "```sh\nls\n```"),
+        "Claude wants to use a tool\n'''sh\nls\n'''\n\n```sh\nmake\n```"
+    );
     // Any other tool, and a command or an edit that is not whole.
     assert_eq!(
         asked("WebFetch", json!({"url":"https://example.com"}), ""),
@@ -2353,7 +2358,7 @@ fn an_approval_states_what_it_asks_in_parts() {
     assert_eq!(command.heading, "Claude wants to run a command");
     assert_eq!(command.literal, "cargo test");
     assert_eq!(command.reason, "Run the tests");
-    assert_eq!(command.notes, ["The command would run outside the sandbox."]);
+    assert_eq!(command.notes, ["Runs outside the sandbox."]);
     assert_eq!(main, allow);
     // A call that leaves out what matters says so, and allowing it is not
     // the card's main answer.
@@ -2461,19 +2466,19 @@ fn a_command_with_more_than_its_text_is_not_read_as_the_command_alone() {
     for (input, note) in [
         (
             json!({"command":"cargo test","dangerouslyDisableSandbox":true}),
-            "The command would run outside the sandbox.",
+            "Runs outside the sandbox.",
         ),
         (
             json!({"command":"cargo test","run_in_background":true}),
-            "The command would keep running in the background.",
+            "Keeps running in the background.",
         ),
         (
             json!({"command":"cargo test","timeout":600000}),
-            "The command may run for up to 10 minutes.",
+            "Time limit: 10 minutes.",
         ),
         (
             json!({"command":"cargo test","timeout":150500}),
-            "The command may run for up to 151 seconds.",
+            "Time limit: 151 seconds.",
         ),
         (
             json!({"command":"cargo test","timeout":"forever"}),

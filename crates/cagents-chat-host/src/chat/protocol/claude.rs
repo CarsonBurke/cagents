@@ -1844,6 +1844,9 @@ fn permission_description(
     if payload.trim().is_empty() {
         return question;
     }
+    // No fence ahead of the block may open it early, whether Claude's own
+    // words hold one or an argument does.
+    let question = question.replace("```", "'''");
     // The surface reads the block as running from the first fence to the
     // last, so a fence inside the payload is part of it and needs no longer
     // fence around it.
@@ -2098,8 +2101,8 @@ const BASH_DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// request says so. Each counts only when set: Claude sends them as
 /// `false` too.
 const BASH_WIDENING: [(&str, &str); 2] = [
-    ("dangerouslyDisableSandbox", "The command would run outside the sandbox."),
-    ("run_in_background", "The command would keep running in the background."),
+    ("dangerouslyDisableSandbox", "Runs outside the sandbox."),
+    ("run_in_background", "Keeps running in the background."),
 ];
 
 /// Whether a Bash call's input is its command and nothing that widens
@@ -2136,7 +2139,7 @@ fn bash_notes(input: &Value) -> Vec<String> {
     let timeout = &input["timeout"];
     let readable_limit = timeout.as_u64().filter(|_| long_timeout(timeout));
     if let Some(limit) = readable_limit {
-        notes.push(format!("The command may run for up to {}.", duration_words(limit)));
+        notes.push(format!("Time limit: {}.", duration_words(limit)));
     }
     let others: serde_json::Map<String, Value> = input
         .as_object()
