@@ -370,8 +370,11 @@ mod tests {
             bounds: iced::Rectangle,
             _state: &mut dyn operation::Focusable,
         ) {
-            if id == Some(&self.control) {
-                self.found = self.last;
+            match id {
+                // A plan's text is one selection.
+                None => self.last = Some(bounds),
+                Some(id) if *id == self.control => self.found = self.last,
+                Some(_) => {}
             }
         }
         fn custom(
@@ -380,6 +383,7 @@ mod tests {
             bounds: iced::Rectangle,
             state: &mut dyn std::any::Any,
         ) {
+            // A command's is a selection of its own.
             if state.is::<selectable_prose::State>() {
                 self.last = Some(bounds);
             }
