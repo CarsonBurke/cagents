@@ -51,43 +51,43 @@ impl Cache {
             return self.svgs.get(&handle.id()).unwrap();
         }
 
-        // TODO: Reuse `cosmic-text` font database
-        if self.fontdb.is_none() {
-            let mut fontdb = usvg::fontdb::Database::new();
-            fontdb.load_system_fonts();
-
-            self.fontdb = Some(Arc::new(fontdb));
-        }
-
-        let options = usvg::Options {
-            fontdb: self
-                .fontdb
-                .as_ref()
-                .expect("fontdb must be initialized")
-                .clone(),
-            ..usvg::Options::default()
-        };
-
         let svg = match handle.data() {
             svg::Data::Path(path) => fs::read_to_string(path)
                 .ok()
-                .and_then(|contents| {
-                    usvg::Tree::from_str(&contents, &options).ok()
-                })
-                .map(Svg::Loaded)
-                .unwrap_or(Svg::NotFound),
-            svg::Data::Bytes(bytes) => {
-                match usvg::Tree::from_data(bytes, &options) {
-                    Ok(tree) => Svg::Loaded(tree),
-                    Err(_) => Svg::NotFound,
-                }
-            }
-        };
+                .and_then(|contents| self.parse(contents.as_bytes())),
+            svg::Data::Bytes(bytes) => self.parse(bytes),
+        }
+        .map_or(Svg::NotFound, Svg::Loaded);
 
         self.should_trim = true;
 
         let _ = self.svgs.insert(handle.id(), svg);
         self.svgs.get(&handle.id()).unwrap()
+    }
+
+    fn parse(&mut self, data: &[u8]) -> Option<usvg::Tree> {
+        // Reading every installed font takes a while, and icons have no text.
+        // TODO: Reuse `cosmic-text` font database
+        let fontdb = if may_have_text(data) {
+            self.fontdb
+                .get_or_insert_with(|| {
+                    let mut fontdb = usvg::fontdb::Database::new();
+                    fontdb.load_system_fonts();
+                    Arc::new(fontdb)
+                })
+                .clone()
+        } else {
+            Arc::default()
+        };
+
+        usvg::Tree::from_data(
+            data,
+            &usvg::Options {
+                fontdb,
+                ..usvg::Options::default()
+            },
+        )
+        .ok()
     }
 
     /// Load svg and upload raster data
@@ -230,10 +230,36 @@ fn fit(size: tiny_skia::Size, width: u32, height: u32) -> tiny_skia::Transform {
     tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, dx, dy)
 }
 
+/// Whether drawing the SVG `data` could take a font. Compressed data and
+/// embedded images are not looked into, and count as text.
+fn may_have_text(data: &[u8]) -> bool {
+    let contains =
+        |tag: &[u8]| data.windows(tag.len()).any(|window| window == tag);
+
+    data.starts_with(&[0x1f, 0x8b])
+        || contains(b"text")
+        || contains(b"<!ENTITY")
+        || contains(b"image")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{Cache, fit};
     use resvg::tiny_skia;
+
+    #[test]
+    fn only_an_svg_with_text_reads_the_installed_fonts() {
+        let mut cache = Cache::default();
+        let mut parse = |body: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{body}</svg>"#
+            );
+            assert!(cache.parse(svg.as_bytes()).is_some());
+            cache.fontdb.is_some()
+        };
+        assert!(!parse(r#"<path d="M0 0h8v8z"/>"#));
+        assert!(parse("<text>a</text>"));
+    }
 
     #[test]
     fn a_tree_stays_inside_its_raster_at_one_scale() {

@@ -16,9 +16,19 @@ pub(super) fn view_with<'a>(
     shortcuts: &crate::settings::KeyboardShortcuts,
     width: f32,
 ) -> Element<'a, Message> {
+    view_during(runtime, false, shortcuts, width)
+}
+
+/// [`view_with`] the pane in the middle of `transition`.
+fn view_during<'a>(
+    runtime: &'a Runtime,
+    transition: impl Into<ViewTransition<'a>>,
+    shortcuts: &crate::settings::KeyboardShortcuts,
+    width: f32,
+) -> Element<'a, Message> {
     runtime.view(
         None,
-        false,
+        transition,
         true,
         shortcuts,
         width,
@@ -485,10 +495,12 @@ pub(super) fn view_at(runtime: &Runtime, width: f32) -> Element<'_, Message> {
     view_with(runtime, &Default::default(), width)
 }
 
-/// [`view_with`] the chat mounted in `target`'s card, with `app`'s shortcuts.
+/// [`view_with`] the chat mounted in `target`'s card, with `app`'s shortcuts
+/// and the change the pane is in the middle of.
 pub(super) fn card_view(app: &Cagents, target: Target, width: f32) -> Element<'_, Message> {
-    view_with(
+    view_during(
         chat_runtime(app, target.card),
+        app.chat_pane_transition(target.card),
         &app.settings.keyboard_shortcuts,
         width,
     )
@@ -5124,6 +5136,36 @@ fn redraw_at(frame: &mut ReaderFrame<'_>, now: std::time::Instant) {
         iced::Event::Window(iced::window::Event::RedrawRequested(now)),
         iced::mouse::Cursor::Unavailable,
     ));
+}
+
+/// While the transcript says that it is loading, nothing else says that the
+/// pane is connecting.
+#[test]
+fn a_conversation_loading_while_it_connects_says_one_thing() {
+    let mut reader = NativeReader::new(&[]);
+    drop(reader.fresh_frame());
+    reader.publish(|snapshot| snapshot.items = vec![Arc::new(cold_rich())]);
+    let card = reader.target.card;
+    let session = reader.runtime().session.clone();
+    drop(
+        reader
+            .app
+            .start_chat(card, session, chat::Intent::Restore, None, false),
+    );
+    assert!(reader.runtime().cache["cold-rich"].placeholder);
+
+    let opened = std::time::Instant::now();
+    let mut frame = reader.frame();
+    redraw_at(&mut frame, opened);
+    redraw_at(&mut frame, opened + scroll::LOADING_LABEL_DELAY);
+    let waiting = reader_says(&frame);
+    assert!(waiting.contains(scroll::LOADING_LABEL), "{waiting}");
+    assert!(!waiting.contains("Connecting to this"), "{waiting}");
+    drop(frame);
+
+    reader.drain();
+    let shown = reader_says(&reader.frame());
+    assert!(shown.contains("Connecting to this"), "{shown}");
 }
 
 #[test]

@@ -17,6 +17,7 @@ class PairingWarningsTest {
         port = 22,
         user = "person",
         name = "workstation",
+        hostKeys = mapOf("ssh-ed25519" to home),
     )
 
     private fun code(hostKey: String = home, hosts: List<String> = paired.hosts, port: Int = 22, user: String = "person") =
@@ -51,7 +52,7 @@ class PairingWarningsTest {
 
     @Test
     fun withNothingPinnedTheComputerIsKnownByItsLogin() {
-        val manual = paired.copy(name = "", hosts = listOf("192.168.1.20"))
+        val manual = paired.copy(name = "", hosts = listOf("192.168.1.20"), hostKeys = emptyMap())
         assertNull(PairingWarnings.of(code(), manual, pins()).replaces)
         assertEquals("192.168.1.20", PairingWarnings.of(code(user = "someone"), manual, pins()).replaces)
         assertEquals("192.168.1.20", PairingWarnings.of(code(port = 2222), manual, pins()).replaces)
@@ -59,13 +60,13 @@ class PairingWarningsTest {
     }
 
     @Test
-    fun aKeyOfAnotherTypeTrustedOnFirstUseIsNoConflict() {
+    fun aKeyOfAnotherTypeTrustedOnFirstUseIsNoConflictButMayBeAnotherComputers() {
         // Set up by hand, the computer's ECDSA key was trusted; its code names its Ed25519 key.
-        val manual = paired.copy(name = "")
+        val manual = paired.copy(name = "", hostKeys = mapOf("ecdsa-sha2-nistp256" to other))
         val ecdsa = pins("workstation.tail1234.ts.net:22" to other, "192.168.1.20:22" to other, type = "ecdsa-sha2-nistp256")
-        assertFalse(PairingWarnings.of(code(), manual, ecdsa).any)
-        // Nothing to compare by key, so a different login still replaces it.
-        assertEquals("workstation.tail1234.ts.net", PairingWarnings.of(code(user = "someone"), manual, ecdsa).replaces)
+        val warnings = PairingWarnings.of(code(), manual, ecdsa)
+        assertEquals(emptyList(), warnings.conflicts)
+        assertEquals("workstation.tail1234.ts.net", warnings.replaces)
     }
 
     @Test
@@ -73,6 +74,17 @@ class PairingWarningsTest {
         val untyped = pins("workstation.tail1234.ts.net:22" to home, "192.168.1.20:22" to home, type = null)
         assertFalse(PairingWarnings.of(code(), paired, untyped).any)
         assertEquals(paired.hosts, PairingWarnings.of(code(hostKey = other), paired, untyped).conflicts)
+    }
+
+    @Test
+    fun anotherAccountOnTheComputerReplacesIt() {
+        assertEquals("workstation", PairingWarnings.of(code(user = "someone"), paired, pinnedHome).replaces)
+    }
+
+    @Test
+    fun aForgottenKeyStillTellsTheComputerFromAnother() {
+        assertEquals("workstation", PairingWarnings.of(code(hostKey = other), paired, pins()).replaces)
+        assertFalse(PairingWarnings.of(code(), paired, pins()).any)
     }
 
     @Test

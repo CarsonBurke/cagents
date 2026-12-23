@@ -52,6 +52,28 @@ impl From<Error> for graphics::Error {
     }
 }
 
+/// Variables with which the user picks Vulkan drivers.
+#[cfg(wayland_platform)]
+const DRIVER_CHOICES: [&str; 4] = [
+    "VK_LOADER_DRIVERS_SELECT",
+    "VK_DRIVER_FILES",
+    "VK_ICD_FILENAMES",
+    "VK_ADD_DRIVER_FILES",
+];
+
+/// The manifests of the Vulkan drivers for a PCI vendor's devices, as the
+/// loader's `VK_LOADER_DRIVERS_SELECT` takes them.
+#[cfg(wayland_platform)]
+fn vulkan_drivers(vendor: u32) -> Option<&'static str> {
+    match vendor {
+        // RADV, then AMDVLK and AMD's proprietary driver.
+        0x1002 => Some("radeon*,amd*"),
+        // ANV, and HASVK for older hardware.
+        0x8086 => Some("intel*"),
+        _ => None,
+    }
+}
+
 impl Compositor {
     /// Requests a new [`Compositor`] with the given [`Settings`].
     ///
@@ -67,21 +89,35 @@ impl Compositor {
                 .or_else(|| get_x11_device_ids(window))
         });
 
-        // HACK:
-        //  1. If we specifically didn't select an nvidia gpu
-        //  2. and the user didn't specifically request an nvidia gpu
-        //  3. and the user didn't set an adapter name,
-        //  4. and the user didn't request the high power pref
-        // => don't load the nvidia icd, as it might power on the gpu in hybrid setups causing severe delays
+        // Unless the user asked for another GPU, only the driver of the device
+        // the compositor displays with is of use. Loading every installed one
+        // takes a few hundred milliseconds and keeps their libraries mapped,
+        // and NVIDIA's might power on the GPU in hybrid setups, causing severe
+        // delays. If the driver finds no matching adapter, the fallback below
+        // makes a second instance with every driver.
         #[cfg(wayland_platform)]
-        if !matches!(ids, Some((0x10de, _)))
-            && std::env::var_os("__NV_PRIME_RENDER_OFFLOAD")
-                .is_none_or(|var| var == "0")
+        let mut selected_drivers = false;
+        #[cfg(wayland_platform)]
+        if std::env::var_os("__NV_PRIME_RENDER_OFFLOAD")
+            .is_none_or(|var| var == "0")
             && std::env::var_os("WGPU_ADAPTER_NAME").is_none()
             && std::env::var("WGPU_POWER_PREF").as_deref() != Ok("high")
         {
-            unsafe {
-                std::env::set_var("VK_LOADER_DRIVERS_DISABLE", "nvidia*");
+            if !matches!(ids, Some((0x10de, _))) {
+                unsafe {
+                    std::env::set_var("VK_LOADER_DRIVERS_DISABLE", "nvidia*");
+                }
+            }
+            if let Some(drivers) =
+                ids.and_then(|(vendor, _)| vulkan_drivers(u32::from(vendor)))
+                && DRIVER_CHOICES
+                    .iter()
+                    .all(|name| std::env::var_os(name).is_none())
+            {
+                unsafe {
+                    std::env::set_var("VK_LOADER_DRIVERS_SELECT", drivers);
+                }
+                selected_drivers = true;
             }
         }
 
@@ -106,6 +142,12 @@ impl Compositor {
 
         unsafe {
             std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
+        }
+        #[cfg(wayland_platform)]
+        if selected_drivers {
+            unsafe {
+                std::env::remove_var("VK_LOADER_DRIVERS_SELECT");
+            }
         }
 
         // #[cfg(not(target_arch = "wasm32"))]

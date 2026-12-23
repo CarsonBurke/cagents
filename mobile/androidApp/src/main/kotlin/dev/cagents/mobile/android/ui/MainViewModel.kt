@@ -427,18 +427,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun saveSettings(new: ConnectionSettings) {
         val old = graph.settings.settings.value
-        graph.settings.save(new)
-        val changed = !old.sameComputer(graph.settings.settings.value)
-        // Drafts were written to the old computer's conversations.
-        if (changed) graph.drafts.clear()
+        graph.settings.update { computers ->
+            computers.saving(new, known = computers.current).also { saved ->
+                val now = saved.current!!
+                graph.hostKeys.carry(now.hosts.associate { old.copy(port = now.port).hostKeyId(it) to now.hostKeyId(it) })
+                // A key trusted for another computer once at an address new to this one doesn't vouch for it.
+                graph.hostKeys.forget(now.strangers(besides = old.hostKeyIds, graph.hostKeys::typedKey))
+            }
+        }
+        val now = graph.settings.settings.value
+        // Another account's drafts go. Whether another address is another computer shows when it answers.
+        if (old.isComplete && !old.sameComputer(now)) graph.drafts.clear()
+        val changed = old.reach != now.reach
         // Closing the old connection may wait on the network.
         viewModelScope.launch(Dispatchers.Default) { controller.restart(computerChanged = changed) }
     }
 
     fun trustHostKey(failure: ConnectFailure.UnknownHostKey) {
+        val before = settings.value
+        graph.settings.update { it.trusting(before.key, failure.keyType, failure.fingerprint) }
         val settings = settings.value
         graph.hostKeys.pin(listOf(settings.hostKeyId(failure.host.ifEmpty { settings.host })), failure.fingerprint, failure.keyType)
-        controller.retryNow()
+        if (settings.sameComputer(before)) {
+            controller.retryNow()
+        } else {
+            // Another computer answers there now: nothing written for the old one goes to it.
+            graph.drafts.clear()
+            viewModelScope.launch(Dispatchers.Default) { controller.restart(computerChanged = true) }
+        }
     }
 
     /**

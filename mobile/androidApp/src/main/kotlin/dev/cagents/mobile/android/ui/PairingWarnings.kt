@@ -3,6 +3,7 @@ package dev.cagents.mobile.android.ui
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.ssh.HostKeyStore
 import dev.cagents.mobile.android.ssh.PinnedKey
+import dev.cagents.mobile.android.ssh.names
 import dev.cagents.mobile.pairing.PairingCode
 
 /**
@@ -15,33 +16,17 @@ data class PairingWarnings(val replaces: String?, val conflicts: List<String>) {
 
     companion object {
         /**
-         * Compares by identity: the computer this phone trusts is the one
-         * whose host key it pinned, whatever addresses or port a code
-         * lists. A code names the computer's Ed25519 key, so only an
-         * Ed25519 pin can be compared with it: one of another type, trusted
-         * on first use, may be the same computer's other key. A computer
-         * with no such pin is recognized by its port, user and addresses.
+         * A code [names] the computer it is for by its Ed25519 key, so only
+         * an Ed25519 pin conflicts with it: one of another type, trusted on
+         * first use, may be the same computer's other key.
          */
         fun of(code: PairingCode, current: ConnectionSettings, pinned: (hostKeyId: String) -> PinnedKey?): PairingWarnings {
-            fun ed25519(id: String) = pinned(id)?.takeIf { it.type == null || it.type == HostKeyStore.ED25519 }?.fingerprint
             val atCodePort = current.copy(port = code.port)
             val conflicts = code.hosts.filter { host ->
-                ed25519(atCodePort.hostKeyId(host)).let { it != null && it != code.hostKey }
+                val pin = pinned(atCodePort.hostKeyId(host))
+                pin != null && (pin.type == null || pin.type == HostKeyStore.ED25519) && pin.fingerprint != code.hostKey
             }
-            val replaces = if (!current.isComplete) {
-                null
-            } else {
-                val pins = current.hostKeyIds.mapNotNull(::ed25519)
-                val same = if (pins.isNotEmpty()) {
-                    code.hostKey in pins
-                } else {
-                    val hosts = current.hosts.map { it.trim().lowercase() }.toSet()
-                    current.port == code.port &&
-                        current.user == code.user &&
-                        code.hosts.any { it.trim().lowercase() in hosts }
-                }
-                current.label.takeUnless { same }
-            }
+            val replaces = current.label.takeIf { current.isComplete && !code.names(current) }
             return PairingWarnings(replaces, conflicts)
         }
     }
