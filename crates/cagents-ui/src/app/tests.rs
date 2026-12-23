@@ -1928,7 +1928,7 @@ pub(super) fn install_panel(app: &mut Cagents) -> ActiveWorktreeKey {
 }
 
 /// The sidebar's source-control model, which must be bound.
-fn source_control(app: &Cagents) -> &SourceControlModel {
+pub(in crate::app) fn source_control(app: &Cagents) -> &SourceControlModel {
     app.sidebar_model.source_control.as_ref().unwrap()
 }
 
