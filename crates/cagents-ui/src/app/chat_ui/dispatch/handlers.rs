@@ -325,7 +325,9 @@ impl Cagents {
                 let refresh_part =
                     crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake refresh");
                 let signed_in_before = runtime.signed_in_at;
+                let refused_before = runtime.auth_error().is_some();
                 runtime.refresh();
+                let signed_out = !refused_before && runtime.auth_error().is_some();
                 let signed_in = runtime.signed_in_at != signed_in_before;
                 let draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
                 drop(refresh_part);
@@ -451,8 +453,8 @@ impl Cagents {
                     settled,
                     refresh_limits,
                     refresh_login,
-                    if reported_limit {
-                        self.refresh_alternates_for_limit(target)
+                    if reported_limit || signed_out {
+                        self.refresh_alternates(target)
                     } else {
                         Task::none()
                     },
@@ -498,7 +500,7 @@ impl Cagents {
                 // conversation waits for changes.
                 Task::batch([
                     if reported_limit {
-                        self.refresh_alternates_for_limit(target)
+                        self.refresh_alternates(target)
                     } else {
                         Task::none()
                     },

@@ -1125,7 +1125,7 @@ pub(super) struct State {
     routing_sends: HashMap<Target, RoutingSend>,
     /// The account each stopped chat is being continued on, as the person
     /// asked, until the daemon answers.
-    pub(super) continuing_on: HashMap<CardId, AccountId>,
+    continuing_on: HashMap<CardId, continue_on::Continuing>,
     /// The stopped chats whose list of accounts to continue on is open.
     choosing_continue: HashSet<CardId>,
     /// Drafts whose Send waits for the daemon to choose their account.
@@ -4256,6 +4256,9 @@ pub(super) struct Runtime {
     /// Where the conversation can go on while its account is out, as it was
     /// when the pane was last drawn.
     limit_ways: std::cell::RefCell<limit_wait::Ways>,
+    /// Whether the person was having the conversation continue on another
+    /// account when the pane was last drawn, which sends nothing again.
+    continuing: std::cell::Cell<bool>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
     sign_in_check: Option<auth_recovery::Check>,

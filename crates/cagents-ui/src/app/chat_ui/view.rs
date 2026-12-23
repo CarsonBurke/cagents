@@ -3513,6 +3513,9 @@ impl Cagents {
                 };
                 runtime.show_agents_beside(self.inspector_lists_agents(card));
                 runtime.limit_ways.replace(self.limit_ways(runtime));
+                runtime
+                    .continuing
+                    .set(self.chat_ui.continuing_on.contains_key(&card));
                 let reset_controls = self.chat_reset_controls(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,

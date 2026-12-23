@@ -34,6 +34,9 @@ pub(super) struct Recovery {
     /// Whether the conversation never started: there is nothing to resume,
     /// and the composer's Send starts it once the account is signed in.
     pub(super) draft: bool,
+    /// The other accounts the person can continue the conversation on. It
+    /// never leaves an account that is signed out by itself.
+    continue_on: Option<continue_on::ContinueOn>,
 }
 impl Runtime {
     pub(super) fn auth_error(&self) -> Option<&str> {
@@ -198,6 +201,7 @@ impl Cagents {
                             != self.account_login_confirmed(&account.id()).readings)
             }),
             draft: runtime.is_draft(),
+            continue_on: self.accounts_to_choose(runtime),
             signing_in: self.account_sign_in_running(&account),
             checking: self.account_reading_sign_in(&account) || runtime.checking_sign_in(),
             login_change: self.account_login_change(&account),
@@ -358,8 +362,13 @@ pub(super) fn view(
     }
     let mut controls = Vec::new();
     let mut captions = Vec::new();
+    let mut accounts = None;
     let title = if let Some(recovery) = recovery {
-        let enabled = enabled && runtime.recovery_available() && !recovery.signing_in;
+        let elsewhere = recovery.continue_on;
+        let going = elsewhere
+            .as_ref()
+            .is_some_and(continue_on::ContinueOn::is_going);
+        let enabled = enabled && runtime.recovery_available() && !recovery.signing_in && !going;
         let draft = recovery.draft;
         // Signing in again can't reach an agent that keeps its sign-in in the
         // locked keyring; only updating it can.
@@ -378,7 +387,7 @@ pub(super) fn view(
         // one finds the sign-in by itself (see `check_signed_in_chats`), so
         // the reader is asked to only where that isn't enough.
         let asks = verification.is_some() || recovery.confirmed || !runtime.checks_sign_in_itself();
-        if !draft && !needs_update && resumes && asks {
+        if !draft && !needs_update && resumes && asks && !going {
             if waiting_for_workspace {
                 controls.push(design::caption(WAITING_FOR_WORKSPACE).into());
             } else {
@@ -392,6 +401,10 @@ pub(super) fn view(
                 );
             }
         }
+        if let Some(elsewhere) = &elsewhere {
+            controls.push(elsewhere.button(target));
+            accounts = elsewhere.list(target);
+        }
         if let Some(detail) = recovery.login_change {
             captions.push(format!("{detail} Open accounts to explicitly accept that login, or sign in to the expected account before resuming."));
             controls.push(open_accounts());
@@ -399,8 +412,7 @@ pub(super) fn view(
         captions.extend(verification.map(|detail| format!("{}.", detail.trim_end_matches('.'))));
         // Claude's own detail says what to do next.
         if claude.is_none() || verification.is_none() {
-            captions.push(
-            if needs_update && draft {
+            let caption = if needs_update && draft {
                 "Run agy update in a terminal, then sign in and send your message. This version keeps its sign-in in the desktop keyring, which agents can't read while it's locked."
             } else if needs_update {
                 "Run agy update in a terminal, then sign in and start a new chat. This version keeps its sign-in in the desktop keyring, which agents can't read while it's locked."
@@ -414,9 +426,12 @@ pub(super) fn view(
                 "Sign in, then resume this chat."
             } else {
                 "This chat can carry on once you sign in."
-            }
-            .to_owned(),
-        );
+            };
+            captions.push(if elsewhere.is_some() && !going {
+                format!("{caption} Or continue it on another account.")
+            } else {
+                caption.to_owned()
+            });
         }
         let state = match claude {
             Some(login) => login.summary().to_owned(),
@@ -440,7 +455,11 @@ pub(super) fn view(
     let card = runtime.failure_card(
         crate::ui_controls::passive_icon(Icon::Warning, design::LEADING_ICON_SIZE),
         title,
-        captions.into_iter().map(failure::card_text).collect(),
+        captions
+            .into_iter()
+            .map(failure::card_text)
+            .chain(accounts)
+            .collect(),
         controls,
         incident,
     );

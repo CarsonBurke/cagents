@@ -1307,11 +1307,12 @@ impl Cagents {
 
     /// Reads the other accounts again where none is known to have room, for
     /// what the conversation does next or what the person can choose for it.
-    pub(super) fn refresh_alternates_for_limit(&mut self, target: Target) -> Task<Message> {
+    pub(super) fn refresh_alternates(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
         };
-        if !runtime.reported_account_limit() {
+        let signed_out = runtime.auth_error().is_some();
+        if !runtime.reported_account_limit() && !signed_out {
             return Task::none();
         }
         let launch = &runtime.session.launch;
@@ -1321,7 +1322,11 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let only = self.chat_account_limited_to(runtime);
+        // The person can leave an account that is signed out for any other,
+        // whichever one its project has chosen.
+        let only = self
+            .chat_account_limited_to(runtime)
+            .filter(|_| !signed_out);
         if self
             .available_routing_account(&current, only.as_ref(), runtime.chosen_model().id)
             .is_some()

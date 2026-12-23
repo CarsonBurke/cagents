@@ -1,7 +1,8 @@
 //! An expired Claude sign-in, from the failure to the message sent again.
 use super::super::blocked_recovery_tests::buttons;
 use super::super::tests::{
-    chat_runtime, history_app_for, item, presentation_text, publish, republish, text, visible_text,
+    chat_runtime, history_app_for, item, presentation_text, publish, report_codex_quota, republish,
+    text, visible_text,
 };
 use super::*;
 use crate::account::UsageStatus;
@@ -627,5 +628,88 @@ fn a_reading_that_says_nothing_of_a_new_sign_in_does_not_use_up_its_check() {
         assert!(!checking(&app, card), "earlier: {earlier}");
         read(&mut app, &id, UsageStatus::Ok);
         assert!(checking(&app, card), "earlier: {earlier}");
+    }
+}
+
+/// Adds an account with usage left beside the one that is signed out.
+fn another_account(app: &mut Cagents) -> (account::AccountId, String) {
+    let other = app.account_ui.add_managed_fixture(Provider::Claude, 105);
+    report_codex_quota(app, &other, true);
+    let label = app.account_label(&other).unwrap();
+    (other, label)
+}
+
+fn offers(app: &Cagents, card: CardId, wanted: &str) -> bool {
+    labels(app, card).iter().any(|label| label == wanted)
+}
+
+/// Signing in isn't the only way on, whether or not the chat keeps its
+/// account, and nothing moves until the person says so.
+#[test]
+fn a_chat_whose_sign_in_expired_can_continue_on_another_account() {
+    use account::routing::Hold;
+
+    for hold in [Hold::Pinned, Hold::Preferred] {
+        let (mut app, card, target, ..) = expired();
+        hold.record(&mut app.chat_runtime_mut(target).unwrap().session.launch.recipe);
+        assert!(
+            !labels(&app, card)
+                .iter()
+                .any(|label| label.starts_with("Continue on"))
+        );
+        let (other, label) = another_account(&mut app);
+        let go = format!("Continue on {label}");
+        assert!(offers(&app, card, "Sign in again"));
+        assert!(offers(&app, card, &go));
+        assert!(app.chat_ui.continuing_on.is_empty());
+
+        drop(app.handle_chat_ui(Action::ContinueOn(target, other)));
+        assert!(offers(&app, card, &format!("Continuing on {label}…")));
+        assert!(!offers(&app, card, &go));
+        assert!(!app.chat_ui.continuing_on.is_empty());
+    }
+}
+
+/// The chat may be on the other account, with the refused message on screen,
+/// before it is asked to go on with it.
+#[test]
+fn a_message_is_not_sent_again_while_its_chat_moves() {
+    let (mut app, card, target, handle, id) = expired();
+    let (other, _) = another_account(&mut app);
+    drop(app.handle_chat_ui(Action::ContinueOn(target, other)));
+    publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+    read(&mut app, &id, UsageStatus::Ok);
+    drop(app.card_view(card, true, false));
+    assert!(!offers_to_send_again(&app, card));
+    drop(app.handle_chat_ui(Action::SendUnanswered(target)));
+    assert_eq!(chat_runtime(&app, card).commands.outgoing().count(), 0);
+
+    let reply = crate::terminal_ipc::named::ChatContinueOnReply::Withdrawn;
+    drop(app.handle_chat_ui(Action::ContinuedOn(card, Ok(reply))));
+    drop(app.card_view(card, true, false));
+    assert!(offers_to_send_again(&app, card));
+}
+
+/// A conversation that never got the refused message can't go on with it, so
+/// the person has it back to send.
+#[test]
+fn a_message_the_moved_chat_does_not_have_is_back_in_the_composer() {
+    let moved = crate::terminal_ipc::named::ChatContinueOnReply::Moved;
+    for draft in ["", "Something else"] {
+        let (mut app, card, target, ..) = expired();
+        let (other, _) = another_account(&mut app);
+        drop(app.handle_chat_ui(Action::ContinueOn(target, other)));
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text(draft));
+        drop(app.handle_chat_ui(Action::ContinuedOn(card, Ok(moved))));
+        let runtime = chat_runtime(&app, card);
+        let kept = if draft.is_empty() {
+            "Tidy the notes"
+        } else {
+            draft
+        };
+        assert_eq!(runtime.composer.text().trim(), kept);
+        assert_eq!(runtime.commands.outgoing().count(), 0);
     }
 }

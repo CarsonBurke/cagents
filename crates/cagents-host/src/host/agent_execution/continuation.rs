@@ -2052,7 +2052,10 @@ pub(in crate::host) fn continue_on(
             // Whether it was asked may not be known, and it is asked once.
             After::Asked | After::Unsure => Ok(ChatContinueOnReply::Continued),
             _ if yielded => Ok(ChatContinueOnReply::Withdrawn),
-            _ if outcome.moved => Ok(ChatContinueOnReply::Moved),
+            _ if outcome.moved && pick.unsent => Ok(ChatContinueOnReply::Moved),
+            _ if outcome.moved => Err(
+                "The chat is on that account now, but it couldn't be asked to go on. Send it a message to continue.".into(),
+            ),
             After::Look if tries < TRIES => {
                 if let Some(successor) = &outcome.successor {
                     chat = successor.id;

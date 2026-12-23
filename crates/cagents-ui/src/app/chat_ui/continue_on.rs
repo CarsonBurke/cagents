@@ -7,6 +7,15 @@
 use super::*;
 use crate::terminal_ipc::named::{ChatContinueOn, ChatContinueOnReply};
 
+/// The person's choice of another account for a stopped chat, until the daemon
+/// answers.
+pub(super) struct Continuing {
+    pub(super) account: AccountId,
+    /// The message its account refused, for a chat that turns out not to have
+    /// it.
+    pub(super) message: Option<cagents_ui_composer::history::Prompt>,
+}
+
 /// The accounts a chat can continue on, where there is one, and how far the
 /// person's choice among them is.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -68,6 +77,11 @@ impl ContinueOn {
         )
     }
 
+    /// Whether the chat is on its way to the account the person chose.
+    pub(super) fn is_going(&self) -> bool {
+        self.going.is_some()
+    }
+
     /// What to press to continue elsewhere, as the control is labelled.
     pub(super) fn label(&self) -> String {
         match self.accounts.as_slice() {
@@ -105,7 +119,7 @@ impl Cagents {
             return None;
         }
         // The chat may be on the account by now, which leaves it no choice.
-        if let Some(account) = self.chat_ui.continuing_on.get(&card) {
+        if let Some(Continuing { account, .. }) = self.chat_ui.continuing_on.get(&card) {
             return Some(ContinueOn {
                 accounts: Vec::new(),
                 going: Some(
@@ -162,8 +176,11 @@ impl Cagents {
             chat: runtime.session.id,
             account: account.clone(),
         };
+        let message = runtime.refused_message();
         self.chat_ui.choosing_continue.remove(&card);
-        self.chat_ui.continuing_on.insert(card, account);
+        self.chat_ui
+            .continuing_on
+            .insert(card, Continuing { account, message });
         let context = transport::Context::capture();
         cosmic::task::future(async move {
             let activity = Activity::MoveChat;
@@ -203,7 +220,13 @@ impl Cagents {
         card: CardId,
         result: Result<ChatContinueOnReply, String>,
     ) {
-        let account = self.chat_ui.continuing_on.remove(&card);
+        let (account, message) = self
+            .chat_ui
+            .continuing_on
+            .remove(&card)
+            .map_or((None, None), |continuing| {
+                (Some(continuing.account), continuing.message)
+            });
         let note = match result {
             // Its transcript says it moved, or does what the person asked for
             // instead.
@@ -212,11 +235,38 @@ impl Cagents {
                 let label = account
                     .and_then(|account| self.account_label(&account))
                     .unwrap_or_else(|| "the other account".into());
-                format!("This chat is on {label} now. Send your message again to go on.")
+                if self.return_refused_message(card, message) {
+                    format!(
+                        "This chat is on {label} now. It doesn't have your last message, which is back here to send."
+                    )
+                } else {
+                    format!("This chat is on {label} now. Send your message again to go on.")
+                }
             }
             Err(failure) => failure,
         };
         self.say_in_chat(card, note);
+    }
+
+    /// Puts the message a moved chat doesn't have back in its composer. False
+    /// where there is none, or where it would set a draft aside.
+    fn return_refused_message(
+        &mut self,
+        card: CardId,
+        message: Option<cagents_ui_composer::history::Prompt>,
+    ) -> bool {
+        let Some(message) = message else {
+            return false;
+        };
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            return false;
+        };
+        if !runtime.composer_is_untouched() {
+            return false;
+        }
+        runtime.replace_attachments(message.attachments);
+        runtime.replace_edited_draft(text_editor::Content::with_text(&message.text));
+        true
     }
 }
 

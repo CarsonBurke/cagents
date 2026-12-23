@@ -91,6 +91,32 @@ impl Runtime {
             })
     }
 
+    /// Whether the reader's last message can be sent again from its notice:
+    /// it would set no draft aside, and the conversation isn't about to go on
+    /// with it on another account.
+    pub(super) fn can_repeat_unanswered(&self) -> bool {
+        self.composer_is_untouched() && !self.continuing.get()
+    }
+
+    /// The reader's last message, where all that followed it is that it was
+    /// refused.
+    pub(super) fn refused_message(&self) -> Option<cagents_ui_composer::history::Prompt> {
+        let provider = self.session.launch.provider;
+        for item in self.snapshot.items.iter().rev() {
+            if item.role == chat::Role::User
+                && !matches!(item.content, ItemContent::Delivery { .. })
+            {
+                return self.last_message();
+            }
+            if turn::renders(&item.content)
+                && chat::failure::provider_error_text(provider, item).is_none()
+            {
+                return None;
+            }
+        }
+        None
+    }
+
     /// The reader's last message as the composer would send it again.
     pub(super) fn last_message(&self) -> Option<cagents_ui_composer::history::Prompt> {
         cagents_ui_composer::history::last_sent(self.session.launch.provider, &self.snapshot.items)
@@ -139,7 +165,7 @@ impl Runtime {
             heading.to_owned()
         };
         let control = message
-            .filter(|_| self.composer_is_untouched())
+            .filter(|_| self.can_repeat_unanswered())
             .map(|message| {
                 crate::ui_controls::button::primary(label)
                     .description(explanation)
@@ -174,7 +200,7 @@ impl Runtime {
         if self.auth_error().is_some() || !self.settled() {
             return AfterSignIn::Waiting;
         }
-        if self.composer_is_untouched()
+        if self.can_repeat_unanswered()
             && match self.unanswered() {
                 Some(Unanswered::Untouched) => self.last_message().is_some(),
                 Some(Unanswered::Unfinished) => true,
@@ -206,6 +232,9 @@ impl Cagents {
     /// queued or refused the same way, and a refusal leaves it in the
     /// composer.
     pub(super) fn send_unanswered_again(&mut self, target: Target) -> Task<Message> {
+        if self.chat_ui.continuing_on.contains_key(&target.card) {
+            return Task::none();
+        }
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };

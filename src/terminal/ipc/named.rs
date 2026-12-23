@@ -175,8 +175,8 @@ pub struct ChatContinueOn {
 pub enum ChatContinueOnReply {
     /// It moved and goes on.
     Continued,
-    /// It moved, but was not asked to go on: its provider never took the
-    /// message its account refused, or doesn't have the settings it had.
+    /// It moved, but was not asked to go on: it doesn't have the message its
+    /// account refused, which the person sends again.
     Moved,
     /// The person stopped it, closed it or wrote to it meanwhile, and that
     /// was done instead.

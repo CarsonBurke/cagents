@@ -284,6 +284,15 @@ there, or is closed there; a message sent in that moment is refused and stays
 in the composer. The chat does not return to an account before that account's usage
 does.
 
+A chat whose sign-in ran out during a turn never moves by itself. Beside **Sign
+in again** it offers **Continue on** another account that has usage left, or
+**Choose another account** where there are several. The chat moves there and
+finishes the turn, and the line in it says that the last account is signed out.
+Subagents that shared the sign-in are stopped, since they can't work on either.
+If the message never reached the saved conversation, it is put back in the
+composer for you to send. Once you have signed in again, the chat stays where it
+is.
+
 With no account left to move to, the chat waits for the first that is back and
 then goes on by itself, moving there if it isn't the one it has. The line above
 the composer says when: "Every Claude account is out of usage. Continues by

@@ -51,7 +51,8 @@ fn a_chat_that_keeps_its_account_can_continue_on_another() {
         "only what is offered is asked for"
     );
     drop(app.handle_chat_ui(Action::ContinueOn(target, other.clone())));
-    assert_eq!(app.chat_ui.continuing_on.get(&card), Some(&other));
+    let going = app.chat_ui.continuing_on.get(&card);
+    assert_eq!(going.map(|going| &going.account), Some(&other));
     assert_eq!(labels(&app, target), [format!("Continuing on {label}…")]);
 
     let refusal = "That account has no usage left right now.";
@@ -59,7 +60,13 @@ fn a_chat_that_keeps_its_account_can_continue_on_another() {
     assert_eq!(chat_runtime(&app, card).composer_note(), Some(refusal));
     assert_eq!(labels(&app, target), offered, "it can be asked for again");
 
-    app.chat_ui.continuing_on.insert(card, other.clone());
+    app.chat_ui.continuing_on.insert(
+        card,
+        Continuing {
+            account: other.clone(),
+            message: None,
+        },
+    );
     drop(app.handle_chat_ui(Action::ContinuedOn(card, Ok(ChatContinueOnReply::Moved))));
     let moved = format!("This chat is on {label} now. Send your message again to go on.");
     assert_eq!(
