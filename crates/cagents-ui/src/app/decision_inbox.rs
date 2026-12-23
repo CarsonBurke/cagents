@@ -1752,7 +1752,8 @@ mod tests {
     /// user moved included, not the order the panes were opened in.
     #[test]
     fn next_decision_follows_the_order_the_sidebar_shows() {
-        use crate::model::{ChannelId, ProjectChannel, ProjectId, RepositoryId};
+        use crate::model::{ChannelId, ProjectChannel, ProjectId};
+        use crate::repository::RepositoryId;
         use crate::sidebar::{SidebarChannel, SidebarProject};
         let mut app = super::super::tests::context_inspector_test_app(false);
         let project = ProjectId::new();
@@ -1783,7 +1784,7 @@ mod tests {
                     checkout: None,
                 });
             listed.channels.push(SidebarChannel::new(
-                id, title, false, None, false, ordinal, true, 1,
+                id, title, false, None, false, 1, true, ordinal,
             ));
             publish_requests(
                 &mut app,

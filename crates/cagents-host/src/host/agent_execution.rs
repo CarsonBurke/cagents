@@ -740,13 +740,15 @@ fn provider(
         // dispatch states its own refusal.
         return Ok(None);
     };
-    if host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chat_availability(session.id)
-        == super::chat::Availability::Retiring
     {
-        return Ok(Some(Provider::Busy(None)));
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        // The provider of a held agent still runs, so its work waits for the
+        // console to reconnect rather than open the conversation again.
+        if state.chat_availability(session.id) == super::chat::Availability::Retiring
+            || state.held_agent(session.id).is_some()
+        {
+            return Ok(Some(Provider::Busy(None)));
+        }
     }
     if registry
         .lock()
@@ -1203,6 +1205,11 @@ fn interrupt_ahead(
                 return if settled()? {
                     Ok(())
                 } else {
+                    if let Some(HostedSession::Chat(session)) = &record.session {
+                        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                        super::recovery_admission::admit_original(&state, session.id)
+                            .map_err(|held| held.message)?;
+                    }
                     Err(
                         "The agent's provider is not running, so there was nothing to interrupt"
                             .into(),
@@ -3512,8 +3519,16 @@ fn owned_provider(
     let handle = host
         .chat_presentation()
         .non_completed_handle_for_process(session)
-        .ok_or(NO_LIVE_PROVIDER)?;
+        .ok_or_else(|| no_live_provider(host, session))?;
     Ok((agent, run, handle))
+}
+
+/// Why nothing can control the provider of `session`. That of a held agent
+/// still runs, so it says what is wrong and how to reach it.
+fn no_live_provider(host: &SharedHost, session: &chat::Session) -> String {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    super::recovery_admission::admit_original(&state, session.id)
+        .map_or_else(|held| held.message, |()| NO_LIVE_PROVIDER.into())
 }
 
 /// Whether answering a request of `kind` can grant the agent something.

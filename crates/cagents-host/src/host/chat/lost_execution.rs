@@ -76,6 +76,10 @@ pub(super) fn settle_lost_execution_after_startup(
                 true,
             )?;
     }
+    // One held because its console could not reconnect owes nothing any more.
+    host.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .settle_native_adoption(session.id);
     Ok(())
 }
 

@@ -629,12 +629,11 @@ impl Cagents {
         {
             return self.send_on_automatic_account(target, account, generation, revision, mode);
         }
-        if workspace_admitted && self.automatic_chat_source(target, mode).is_some() {
-            return self.decline_send(
-                target,
-                SendRefusal::AccountUnavailable,
-                "No other account has confirmed usage available. Your message is kept.",
-            );
+        if workspace_admitted
+            && let Some((current, runtime)) = self.automatic_chat_source(target, mode)
+        {
+            let note = self.no_alternate_note(&current, runtime.chosen_model().id);
+            return self.decline_send(target, SendRefusal::AccountUnavailable, note);
         }
         let held_for_update = self.chat_held_for_update(target);
         let Some(runtime) = self.chat_runtime_mut(target) else {

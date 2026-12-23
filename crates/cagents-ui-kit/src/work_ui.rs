@@ -583,7 +583,6 @@ impl State {
                         self.problems_open = false;
                     }
                     self.confirmed = Some(board);
-                    self.apply_pins();
                     self.lost = None;
                     self.retrying = false;
                     self.watch_live = true;
@@ -596,6 +595,8 @@ impl State {
                     self.retrying = false;
                     self.watch_live = true;
                 }
+                // An older board's reads of pull requests still count.
+                self.apply_pins();
                 None
             }
             Action::Watched(generation, Watch::Lost(error))
@@ -942,8 +943,18 @@ impl State {
         &mut self,
         seen: &Arc<crate::pull_request_observations::Observations>,
     ) {
-        self.pull_requests.clone_from(seen);
+        self.take_pull_requests(seen);
         self.apply_pins();
+    }
+
+    /// Takes the newest reads of pull requests ahead of the board they came
+    /// on: [`Action::Watched`] shows both at once, so a board is worked out
+    /// once.
+    pub fn take_pull_requests(
+        &mut self,
+        seen: &Arc<crate::pull_request_observations::Observations>,
+    ) {
+        self.pull_requests.clone_from(seen);
     }
 
     /// Holds each card's pull request state to what the board's and window's

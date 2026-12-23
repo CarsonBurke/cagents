@@ -228,6 +228,7 @@ impl Cagents {
     /// with the draft and caret as they were. So does one in a browser whose
     /// page waits on a dialog, which only its own controls answer.
     pub(super) fn focus_pane_keyboard_after_press(&mut self, card: CardId) -> Task<Message> {
+        self.end_sign_in_return();
         let has_control = match self.cards.get(&card) {
             Some(CardRuntime::Chat(_) | CardRuntime::Terminal(_) | CardRuntime::Repository(_)) => {
                 true

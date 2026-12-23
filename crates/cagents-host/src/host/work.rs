@@ -106,6 +106,11 @@ const TICK_FLOOR: Duration = Duration::from_millis(250);
 /// Changes arriving together, such as several workers finishing at once, are
 /// sent to watchers as one board.
 const PUBLISH_FLOOR: Duration = Duration::from_millis(150);
+/// How often watchers are sent a board that says nothing new, only that its
+/// facts were read again. A window shows a pull request's state for at least
+/// 20 minutes after the read that confirmed it, so it needs these far less
+/// often than each poll makes one.
+const CONFIRMED_AGAIN: Duration = Duration::from_secs(2 * 60);
 /// A watched board whose open projects could not be read tries again after
 /// this long.
 const REPUBLISH_RETRY: Duration = Duration::from_secs(5);
@@ -898,21 +903,39 @@ impl Shared {
 struct Publication {
     watchers: BTreeMap<ClientId, Weak<DeliveryQueue>>,
     revision: u64,
-    /// The last board sent, with its generation time cleared. A successful
-    /// pin write clears it so the next board confirms the write by revision.
-    sent: Option<Board>,
+    /// The last board sent and when. A successful pin write clears it so the
+    /// next board confirms the write by revision.
+    sent: Option<(Board, Instant)>,
 }
 
 impl Publication {
     /// Makes `board` the watchers' board, sending it to all but `except` when
-    /// the contents changed or a pin write needs confirmation.
-    fn offer(&mut self, host: &SharedHost, board: &Board, except: Option<ClientId>) {
-        let mut comparable = board.clone();
-        comparable.generated_at_unix_ms = 0;
-        if self.sent.as_ref() == Some(&comparable) {
-            return;
+    /// it says something new or a pin write needs confirmation. One that only
+    /// read the same facts again waits until [`CONFIRMED_AGAIN`] after the
+    /// last board; the time left is returned while it does.
+    fn offer(
+        &mut self,
+        host: &SharedHost,
+        board: &Board,
+        except: Option<ClientId>,
+        now: Instant,
+    ) -> Option<Duration> {
+        if let Some((sent, at)) = &self.sent
+            && sent.without_read_times() == board.without_read_times()
+        {
+            let read_again = Board {
+                generated_at_unix_ms: board.generated_at_unix_ms,
+                ..sent.clone()
+            } != *board;
+            let wait = (*at + CONFIRMED_AGAIN).saturating_duration_since(now);
+            if !read_again {
+                return None;
+            }
+            if !wait.is_zero() {
+                return Some(wait);
+            }
         }
-        self.sent = Some(comparable);
+        self.sent = Some((board.clone(), now));
         self.revision += 1;
         let proof = host.proof_arc();
         let revision = self.revision;
@@ -933,6 +956,7 @@ impl Publication {
                 ))
                 .is_ok()
         });
+        None
     }
 }
 
@@ -1728,7 +1752,7 @@ impl Handle {
         // Assembled while subscribed, so no later change can miss this
         // client; the others are sent the same board if it is new to them.
         let board = self.assemble(host, &selected);
-        publication.offer(host, &board, Some(client));
+        publication.offer(host, &board, Some(client), Instant::now());
         let revision = publication.revision;
         drop(publication);
         // The publisher now has a watcher to republish for.
@@ -1775,16 +1799,16 @@ impl Handle {
                         REPUBLISH_RETRY
                     });
             drop(host);
-            // Only a change, a new watcher or the clock moving a card wakes
-            // this thread.
+            // Only a change, a new watcher, the clock moving a card or a board
+            // held back wakes this thread.
             self.0.publisher.wait(observed, wait);
             std::thread::sleep(PUBLISH_FLOOR.saturating_sub(started.elapsed()));
         }
     }
 
     /// Sends watchers the board when it changed, and says how long it may
-    /// wait for the next change: until the clock moves a card, or, with
-    /// nobody watching, until a watcher arrives.
+    /// wait for the next change: until the clock moves a card or a board held
+    /// back is due, or, with nobody watching, until a watcher arrives.
     fn republish(&self, host: &SharedHost) -> Duration {
         let mut publication = self.publication();
         publication
@@ -1805,7 +1829,7 @@ impl Handle {
             };
         drop(shared);
         let board = self.assemble(host, &selected);
-        publication.offer(host, &board, None);
+        let held = publication.offer(host, &board, None, Instant::now());
         let watched = !publication.watchers.is_empty();
         self.shared().set_watching(watched);
         if !watched {
@@ -1820,6 +1844,7 @@ impl Handle {
             .map_or(UNWATCHED, |at| {
                 Duration::from_millis(at.saturating_sub(now)).min(UNWATCHED)
             })
+            .min(held.unwrap_or(UNWATCHED))
     }
 
     /// The one card on `board` named by `name`: its branch, its storage key or

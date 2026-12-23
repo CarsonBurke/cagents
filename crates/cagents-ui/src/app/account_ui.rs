@@ -67,6 +67,8 @@ mod actions;
 mod address_display;
 mod forecast;
 pub(super) mod resets;
+mod sign_in_return;
+pub(super) use sign_in_return::{SignInEnd, sign_in_name};
 mod table;
 mod views;
 use address_display::AddressDisplay;
@@ -259,7 +261,7 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(super) fn probe_owner(&self, id: &AccountId) -> Option<u64> {
+    pub(in crate::app) fn probe_owner(&self, id: &AccountId) -> Option<u64> {
         self.account(id).map(|state| state.owner)
     }
 
@@ -315,6 +317,13 @@ impl State {
             },
             false,
         ))
+    }
+
+    /// Whether a reading of account `id` is under way.
+    #[cfg(test)]
+    pub(in crate::app) fn is_reading_for_test(&self, id: &AccountId) -> bool {
+        self.account(id)
+            .is_some_and(|state| state.schedule().in_flight(now_ms()))
     }
 
     #[cfg(test)]
@@ -980,7 +989,7 @@ impl State {
     /// successful quota evidence and a nonconflicting identity.
     fn automatic_alternate(&self, current: &Account, now: Millis) -> Option<Account> {
         self.routing_blocked(current, now)
-            .then(|| self.available_alternate(current, now))
+            .then(|| self.available_alternate(current, None, now))
             .flatten()
     }
 
@@ -1001,6 +1010,115 @@ impl State {
         })
     }
 
+    /// [`Self::alternate_accounts`] for a conversation on `model`, without
+    /// those that don't list it where `current` or another of them does. One
+    /// that is out can't take the conversation, so its list decides nothing.
+    fn alternates_offering<'a>(
+        &'a self,
+        current: &Account,
+        model: Option<&str>,
+        now: Millis,
+    ) -> impl Iterator<Item = &'a AccountState> {
+        let alternates: Vec<_> = self.alternate_accounts(current).collect();
+        let passed_over = model.map_or_else(Vec::new, |model| {
+            let offers: Vec<_> =
+                std::iter::once(self.account_offers(current.provider, &current.id(), model, now))
+                    .chain(alternates.iter().map(|alternate| {
+                        (!self.routing_blocked(&alternate.account, now))
+                            .then(|| {
+                                self.account_offers(current.provider, &alternate.id, model, now)
+                            })
+                            .flatten()
+                    }))
+                    .collect();
+            account::observations::passed_over(&offers)
+        });
+        alternates
+            .into_iter()
+            .enumerate()
+            .filter(move |(index, _)| !passed_over.get(index + 1).copied().unwrap_or_default())
+            .map(|(_, alternate)| alternate)
+    }
+
+    /// The account a draft shown on `shown` would start on that doesn't list
+    /// `model`, where it would. Where the daemon `routes` the draft, it tries
+    /// the reader's default first whatever the draft shows, and leaves that
+    /// only once it is out; with no default, it prefers those that list the
+    /// model and are known to have usage left.
+    pub(super) fn starts_without_model(
+        &self,
+        shown: &AccountId,
+        provider: Provider,
+        model: &str,
+        routes: bool,
+        now: Millis,
+    ) -> Option<AccountId> {
+        let lacks = |id: &AccountId| self.account_offers(provider, id, model, now) == Some(false);
+        let default = routes.then(|| self.reader_default(provider)).flatten();
+        let first = default.as_ref().unwrap_or(shown);
+        let Some(account) = self
+            .account(first)
+            .map(|state| &state.account)
+            .filter(|_| routes)
+        else {
+            return lacks(first).then(|| first.clone());
+        };
+        if self.routing_blocked(account, now) {
+            let start = self
+                .available_alternate(account, Some(model), now)
+                .map_or_else(|| first.clone(), |alternate| alternate.id());
+            return lacks(&start).then_some(start);
+        }
+        let leaves = || {
+            default.is_none()
+                && self.alternate_accounts(account).any(|alternate| {
+                    self.account_offers(provider, &alternate.id, model, now) == Some(true)
+                        && self.usage_available_for_routing(alternate, now)
+                })
+        };
+        (lacks(first) && !leaves()).then(|| first.clone())
+    }
+
+    /// Whether an account with usage available was passed over because its
+    /// list leaves out `model`.
+    fn passed_over_for_model(&self, current: &Account, model: &str, now: Millis) -> bool {
+        self.alternate_accounts(current).any(|alternate| {
+            self.usage_available_for_routing(alternate, now)
+                && self.account_offers(current.provider, &alternate.id, model, now) == Some(false)
+        })
+    }
+
+    /// Whether `account`'s own list has `model`, where one recent enough to
+    /// tell has been read.
+    pub(super) fn account_offers(
+        &self,
+        provider: Provider,
+        account: &AccountId,
+        model: &str,
+        now: Millis,
+    ) -> Option<bool> {
+        self.account_catalogs
+            .get(&provider)?
+            .get(account)?
+            .offers(model, now)
+    }
+
+    /// What any account of `provider` calls `model`, or its identifier.
+    pub(super) fn model_label<'a>(&'a self, provider: Provider, model: &'a str) -> &'a str {
+        self.catalogs
+            .get(&provider)
+            .into_iter()
+            .chain(
+                self.account_catalogs
+                    .get(&provider)
+                    .into_iter()
+                    .flat_map(|catalogs| catalogs.values()),
+            )
+            .flat_map(|catalog| &catalog.models)
+            .find(|listed| listed.id == model)
+            .map_or(model, |listed| &listed.label)
+    }
+
     fn usage_available_for_routing(&self, candidate: &AccountState, now: Millis) -> bool {
         candidate.usage().present
             && !candidate.probe.usage_invalidated(now)
@@ -1013,8 +1131,13 @@ impl State {
                 .is_some_and(|snapshot| account::routing::available(snapshot, now))
     }
 
-    fn available_alternate(&self, current: &Account, now: Millis) -> Option<Account> {
-        self.alternate_accounts(current)
+    fn available_alternate(
+        &self,
+        current: &Account,
+        model: Option<&str>,
+        now: Millis,
+    ) -> Option<Account> {
+        self.alternates_offering(current, model, now)
             .filter(|candidate| self.usage_available_for_routing(candidate, now))
             .max_by(|left, right| {
                 let allowance = |candidate: &AccountState| {
@@ -1379,6 +1502,8 @@ struct AccountState {
     /// Whether that sign-in ended without a reading since that found the
     /// account signed in.
     sign_in_unread: bool,
+    /// When a sign-in worked whose reading of the account is on its way.
+    reading_sign_in: Option<Millis>,
     confirmed: LoginConfirmed,
     reset: resets::State,
 }
@@ -1412,6 +1537,7 @@ impl AccountState {
         self.limit_refresh_identity = None;
         self.limit_wake = None;
         self.queued = None;
+        self.reading_sign_in = None;
         self.probe.begin_sign_in(now);
     }
 
@@ -1427,6 +1553,7 @@ impl AccountState {
             next_limit_wake: 0,
             sign_in_terminal: None,
             sign_in_unread: false,
+            reading_sign_in: None,
             confirmed: LoginConfirmed::default(),
             reset: resets::State::default(),
         }
@@ -1768,6 +1895,13 @@ pub enum Action {
         Result<Box<crate::device_service::AccountSnapshot>, String>,
     ),
     RemoteLogin(AccountId, u64, Result<LaunchRecipe, String>),
+    /// A sign-in's terminal ended with its login finished.
+    SignInWorked(CardId),
+    /// Closes a finished sign-in's terminal for where it was started from.
+    LeaveSignIn(CardId),
+    /// The conversation a sign-in led back to shows what sends its message
+    /// again, or `None` where something else holds the keyboard.
+    SendAgainShown(Option<CardId>),
     Install(Provider),
     Tick,
     /// Forecasts were computed from the usage history.
@@ -3061,6 +3195,12 @@ pub(super) struct SignIns {
     /// The [`Accounts`] revision each sign-in's accounts were matched at.
     accounts: u64,
     running: Vec<RunningSignIn>,
+    /// The pane each open sign-in was started from, which it leads back to.
+    returns: HashMap<CardId, CardId>,
+    /// The account a conversation just asked to sign in, and that
+    /// conversation, until the sign-in's terminal opens.
+    asked_in: Option<(AccountId, CardId)>,
+    returned: Option<sign_in_return::Returned>,
 }
 
 /// An open terminal whose sign-in process has not ended.
@@ -3827,6 +3967,13 @@ impl State {
             state.probe.initialize_presence(true);
         }
         id
+    }
+
+    /// Makes `account` the one the reader starts new work on.
+    pub(super) fn set_default_fixture(&mut self, account: &Account) {
+        let mut registry = self.registry.clone();
+        registry.set_default(account);
+        self.set_registry(registry);
     }
 
     /// Links an account that new work in `repository` starts on.

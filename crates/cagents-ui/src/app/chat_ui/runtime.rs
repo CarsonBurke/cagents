@@ -1649,6 +1649,7 @@ impl Runtime {
             draft_permission: DraftPermissionPreview::default(),
             draft_model_chosen: false,
             unlisted_preference: None,
+            moved_with_model: None,
             target,
             session,
             snapshot: Arc::new(Snapshot {
@@ -1818,6 +1819,8 @@ impl Runtime {
             permissions_form: permissions::Form::default(),
             account_picker: false,
             account_query: None,
+            scope_picker: None,
+            placing: None,
             picker_focus: 0,
             picker_keyboard: false,
             picker_opener: None,

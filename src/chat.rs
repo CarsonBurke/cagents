@@ -19,6 +19,8 @@ pub mod fresh;
 pub mod latest;
 pub mod managed_permission;
 pub mod notification;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod omp_rpc;
 pub mod permission_mode;
 #[cfg(any(test, feature = "ui", feature = "host", feature = "test-support"))]
 pub mod plan;
