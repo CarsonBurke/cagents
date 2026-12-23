@@ -1850,7 +1850,8 @@ impl Cagents {
         ) {
             self.device_ui.comparison = None;
         }
-        let opens = matches!(action, Action::Open) && !self.device_ui.open;
+        let opens =
+            matches!(action, Action::Open | Action::OpenFile { .. }) && !self.device_ui.open;
         let operation = match action {
             Action::Menu(_) | Action::RelayStatusesLoaded { .. } => {
                 unreachable!("device menu handled above")
@@ -3317,17 +3318,7 @@ impl Cagents {
                     .map(cosmic::Action::App),
             );
         }
-        if self.daemon_health_ui.confirmation {
-            return self.focus_daemon_health_after_cover();
-        }
-        // A pane another layer still covers keeps the keyboard where it is;
-        // with no pane at all, the toolbar takes it.
-        match self.workspace.focused() {
-            Some(card) if self.card_holds_keyboard(card) => self.focus_pane_keyboard(card),
-            Some(_) => Task::none(),
-            None => iced::widget::operation::focus(widget::Id::new(TOOLBAR_FOCUS_ID))
-                .map(cosmic::Action::App),
-        }
+        self.focus_after_dialog()
     }
 
     /// Reads the device image at `path` to show over the window, chosen

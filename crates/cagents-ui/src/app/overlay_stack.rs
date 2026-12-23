@@ -1222,6 +1222,8 @@ mod tests {
 
     #[test]
     fn the_device_dialog_opens_with_the_keyboard_in_it() {
+        use iced::futures::{FutureExt, StreamExt};
+
         let mut app = crate::app::tests::context_inspector_test_app(true);
         let pane = app.card_keyboard_focus(app.workspace.focused().unwrap());
 
@@ -1239,5 +1241,47 @@ mod tests {
             ),
             Some(name)
         );
+
+        // So it does for a file a link names, whose contents come later.
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let pane = app.card_keyboard_focus(app.workspace.focused().unwrap());
+        let task = app.update_device(device_ui::Action::OpenFile {
+            path: "/notes/guide.md".into(),
+            fragment: None,
+        });
+        let folder = app.device_dialog_focus();
+        // What follows asks the device's daemon for the folder.
+        let first = iced::runtime::task::into_stream(task)
+            .expect("opening moves the keyboard")
+            .next()
+            .now_or_never();
+        let Some(Some(iced::runtime::Action::Widget(focus))) = first else {
+            panic!("the keyboard moves first");
+        };
+        let focus = iced::advanced::widget::operate(focus).map(|()| unreachable!());
+        assert_eq!(keyboard_after(focus, &[pane, folder.clone()]), Some(folder));
+    }
+
+    /// An image over the window leaves the keyboard with what it covered,
+    /// be that a question asked meanwhile.
+    #[test]
+    fn a_closed_device_image_gives_the_keyboard_back() {
+        for asked in [false, true] {
+            let mut app = crate::app::tests::context_inspector_test_app(true);
+            let pane = app.card_keyboard_focus(app.workspace.focused().unwrap());
+            if asked {
+                app.dialogs.transient_work_close = Some(window::Id::unique());
+            }
+            let question = widget::Id::new(TRANSIENT_CLOSE_CANCEL);
+            let expected = app
+                .nested_modal_focus_target()
+                .unwrap_or_else(|| pane.clone());
+            let task = app.close_device_image();
+            assert_eq!(
+                keyboard_after(task, &[pane, question, expected.clone()]),
+                Some(expected),
+                "a question asked: {asked}"
+            );
+        }
     }
 }
