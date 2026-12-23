@@ -2,7 +2,7 @@ use super::*;
 
 /// What Claude reads for a plan whose changes came with files, which only a
 /// message can carry.
-const REVISION_FOLLOWS: &str =
+pub(super) const REVISION_FOLLOWS: &str =
     "What to change is in the message sent with this answer, along with its attachments.";
 
 impl Claude {

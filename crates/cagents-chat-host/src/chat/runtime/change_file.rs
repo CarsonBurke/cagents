@@ -45,7 +45,7 @@ impl ChangeFiles {
                 subject.whole = path.to_str().map(str::to_owned);
                 self.0.push((request.id.clone(), path));
             }
-            Err(error) => eprintln!("cagents: can't save a large change for review: {error}"),
+            Err(error) => tracing::warn!(%error, "cannot save a large change for review"),
         }
     }
 }

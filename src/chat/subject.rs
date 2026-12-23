@@ -386,10 +386,11 @@ mod tests {
     fn terms_are_shown_only_when_they_say_more_than_their_answer() {
         assert!(!says_more("Allow once", ""));
         assert!(!says_more("Allow once", "Allow once."));
-        assert!(!says_more(
-            "Yes, go ahead",
-            crate::chat::ACP_ALLOW_ONCE_DESCRIPTION
-        ));
+        let once = crate::chat::ACP_ALLOW_ONCE_DESCRIPTION;
+        assert!(!says_more("Allow once", once));
+        // An agent's own words for the answer don't say what it does.
+        assert!(says_more("Yes, go ahead", once));
+        assert!(says_more("Refuse this time", once));
         assert!(says_more("Always allow", "Allows cargo test in this chat."));
     }
 }

@@ -2633,6 +2633,43 @@ fn a_plan_is_revised_with_words_and_with_files() {
         step.events
             .contains(&Event::RequestResolved { id: "plan".into() })
     );
+
+    let directory = tempfile::tempdir().unwrap();
+    let file = Attachment::file(directory.path().join("notes.txt"));
+    std::fs::write(&file.path, "what the notes say").unwrap();
+    let mut adapter = Claude {
+        ready: true,
+        activity: busy_activity(),
+        ..Claude::default()
+    };
+    adapter
+        .receive(plan_request("plan", json!({"plan":"Plan"})))
+        .unwrap();
+    // A message that can't go leaves the plan open, so nothing the person
+    // wrote is dropped.
+    assert!(
+        adapter
+            .revise_plan("plan".into(), "See the notes".into(), vec![file.clone()])
+            .is_err()
+    );
+    assert!(adapter.pending.contains_key("plan"));
+    adapter.async_input = true;
+    let step = adapter
+        .revise_plan("plan".into(), "See the notes".into(), vec![file])
+        .unwrap();
+    let [message, answer] = step.writes.as_slice() else {
+        panic!("{:?}", step.writes)
+    };
+    assert_eq!(message["type"], "user");
+    assert!(message.to_string().contains("See the notes"));
+    let response = &answer["response"]["response"];
+    assert_eq!(response["behavior"], "deny");
+    assert!(
+        response["message"]
+            .as_str()
+            .unwrap()
+            .ends_with(session_prompts::REVISION_FOLLOWS)
+    );
 }
 fn reply(id: &str, data: Value) -> Value {
     json!({"type":"control_response", "response":{"subtype":"success", "request_id":id, "response":data}})
