@@ -28,15 +28,21 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.outlined.AccountCircle
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -111,10 +117,12 @@ import dev.cagents.mobile.client.fixedTo
 import dev.cagents.mobile.client.kinds
 import dev.cagents.mobile.client.modelRows
 import dev.cagents.mobile.client.offersCheckouts
+import dev.cagents.mobile.client.photoHint
 import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.client.reasoningLabel
 import dev.cagents.mobile.client.standing
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.Session
@@ -287,6 +295,10 @@ internal class NewWorkRun(
     var input by mutableStateOf(TextFieldValue())
     val prompt: String get() = input.text
 
+    /** The photos going with it. */
+    val photos = MessagePhotos(scope) { restored }
+    private val draft: Draft get() = Draft(prompt, photos.images)
+
     /** Whether the message kept before has been read back. Until then the field waits, so nothing typed is lost to it. */
     var restored by mutableStateOf(false)
         private set
@@ -325,14 +337,19 @@ internal class NewWorkRun(
     private val drafting = scope.launch {
         val kept = keeper.restore()
         if (_progress.value.started != null) return@launch sent()
-        if (finished?.sent(kept.text) == true) sent() else input = TextFieldValue(kept.text, TextRange(kept.text.length))
+        if (finished?.sent(kept.text, kept.images) == true) {
+            sent()
+        } else {
+            input = TextFieldValue(kept.text, TextRange(kept.text.length))
+            photos.restore(kept.images)
+        }
         restored = true
-        snapshotFlow { Draft(prompt) }.collect(keeper::edited)
+        snapshotFlow { draft }.collect(keeper::edited)
     }
 
     /** Writes the message now rather than once typing pauses, unless it has been sent. */
     fun keepDraft() {
-        if (restored && _progress.value.started == null) keeper.keep(Draft(prompt))
+        if (restored && _progress.value.started == null) keeper.keep(draft)
     }
 
     /** The message went with the agent it started: it is no draft any more. */
@@ -539,6 +556,7 @@ internal fun NewWorkSheet(
     var naming by rememberSaveable(target.sheet) { mutableStateOf(false) }
     var branch by rememberSaveable(target.sheet) { mutableStateOf("") }
     val prompt = run.prompt
+    val images = run.photos.images
     var choices by rememberSaveable(target.sheet, stateSaver = ChoicesSaver) { mutableStateOf(StartChoices(kind = target.kind)) }
     val remote by vm.remote.collectAsStateWithLifecycle()
 
@@ -618,16 +636,19 @@ internal fun NewWorkSheet(
     val channelFixed = progress.memory.madeChannel != null
     val placeFixed = busy || progress.memory.placeFixed
     val agentFixed = busy || progress.memory.agentFixed
-    val request = { project?.let { resolved?.request(it, target.channel, shownTitle, shownBranch, run.prompt) } }
+    val request = { project?.let { resolved?.request(it, target.channel, shownTitle, shownBranch, run.prompt, run.photos.images) } }
     // Ended mid-start before the message could be kept, a retry needs it again.
-    val lacksPrompt = run.restored && progress.memory.lacksPrompt(prompt)
-    val canStart = live && !busy && started == null && optionsState.answers(project, worktree) && request() != null
+    val lacksPrompt = run.restored && progress.memory.lacksPrompt(prompt, images)
+    val canStart = live && !busy && started == null && optionsState.answers(project, worktree) && request() != null &&
+        run.photos.preparing == 0 && (images.isEmpty() || !remote.lacks(Feature.StartImages))
     val focus = LocalFocusManager.current
     val scroll = rememberScrollState()
     val field = remember { FocusRequester() }
     // Ready to write at once, as the desktop's is, once there is a project to work in.
     var opened by rememberSaveable(target.sheet) { mutableStateOf(false) }
     val dictating = rememberDictating(run, { run.input }) { run.input = it }
+    // Beside the sheet, so the camera's answer finds them once the app is back.
+    val sources = rememberPhotoSources(run.photos, MAX_UPLOAD_IMAGES, run.photos::tell)
     val pick = { what: Picking ->
         dictating.stop()
         focus.clearFocus()
@@ -802,18 +823,31 @@ internal fun NewWorkSheet(
                     TextButton(onClick = start, enabled = canStart) { Text("Try again") }
                 }
             }
-            DictationStatus(dictating)
             val starting = busy || started != null
-            val promptProblem = promptProblem(prompt)
-            Row(Modifier.padding(start = 12.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.Bottom) {
+            // Fixed only once the agent may have been asked for with it.
+            val writable = !starting && (!progress.memory.agentUnsure || lacksPrompt)
+            val takesPhotos = !remote.lacks(Feature.StartImages)
+            if (images.isNotEmpty() || run.photos.preparing > 0) {
+                Box(Modifier.padding(horizontal = 12.dp)) {
+                    PhotoStrip(images, run.photos.preparing, removable = writable, onRemove = run.photos::remove)
+                }
+                if (!takesPhotos) {
+                    val instead = " Or remove ${if (images.size == 1) "it" else "them"} to start.".takeIf { writable }.orEmpty()
+                    Hint(photoHint(where) + instead)
+                }
+            }
+            run.photos.problem?.let { Note(it, error = true, onDismiss = { run.photos.tell(null) }) }
+            DictationStatus(dictating)
+            val promptProblem = promptProblem(prompt, withPhotos = images.isNotEmpty())
+            Row(Modifier.padding(start = 4.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.Bottom) {
+                AddPhotos(run.photos, sources, enabled = writable && run.restored, updateFor = where.takeUnless { takesPhotos })
                 MessageField(
                     value = run.input,
                     onValueChange = { run.input = it },
                     placeholder = "What should it do?",
                     dictating = dictating,
                     readOnly = !run.restored,
-                    // Fixed only once the agent may have been asked for with it.
-                    enabled = !busy && (!progress.memory.agentUnsure || lacksPrompt),
+                    enabled = writable,
                     isError = promptProblem != null,
                     minLines = 2,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
@@ -833,7 +867,7 @@ internal fun NewWorkSheet(
             }
             (
                 promptProblem
-                    ?: "The app was closed before it could keep the first message. Write the same one to find out whether the agent started, or start over."
+                    ?: "The app was closed before it could keep the first message. Write the same one, with the same photos if it had any, to find out whether the agent started, or start over."
                         .takeIf { lacksPrompt && !busy }
                 )?.let { Note(it, error = promptProblem != null) }
 
@@ -917,6 +951,54 @@ internal fun NewWorkSheet(
             dismissButton = { TextButton(onClick = { confirmStartOver = false }) { Text("Cancel") } },
         )
     }
+}
+
+/**
+ * The + beside the first message, as beside a conversation's: photos to go
+ * with it. On a computer that can't take them yet, [updateFor], it says what
+ * would bring them.
+ */
+@Composable
+private fun AddPhotos(photos: MessagePhotos, sources: PhotoSources, enabled: Boolean, updateFor: String?) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        if (updateFor != null) {
+            IconButton(onClick = { photos.tell(photoHint(updateFor)) }) {
+                Icon(
+                    Icons.Outlined.Add, "Add photos, needs a newer cagents on $updateFor",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                )
+            }
+        } else {
+            IconButton(onClick = { open = true }, enabled = enabled) { Icon(Icons.Outlined.Add, "Add photos") }
+        }
+        DropdownMenu(expanded = open && enabled, onDismissRequest = { open = false }) {
+            val full = photos.full(MAX_UPLOAD_IMAGES)
+            PhotoSource(Icons.Outlined.PhotoCamera, "Take a photo", if (full) photoLimitNote(MAX_UPLOAD_IMAGES) else "With the camera", !full) {
+                open = false
+                sources.takePhoto()
+            }
+            PhotoSource(Icons.Outlined.Image, "Choose photos", if (full) photoLimitNote(MAX_UPLOAD_IMAGES) else "Up to $MAX_UPLOAD_IMAGES with one message", !full) {
+                open = false
+                sources.choosePhotos()
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhotoSource(icon: ImageVector, title: String, detail: String, enabled: Boolean, onClick: () -> Unit) {
+    DropdownMenuItem(
+        leadingIcon = { Icon(icon, null) },
+        text = {
+            Column {
+                Text(title)
+                Text(detail, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        enabled = enabled,
+        onClick = onClick,
+    )
 }
 
 /** What stands before a place the agent works in. */

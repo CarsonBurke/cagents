@@ -187,7 +187,7 @@ impl Operation for AutomationWithVisibility {
 #[derive(Serialize, Deserialize)]
 pub struct AutomationJson {
     pub authority: crate::agent_execution::Authority,
-    #[serde(with = "automation_reply_json")]
+    #[serde(with = "saved_json")]
     pub operation: crate::automations::Request,
 }
 
@@ -199,7 +199,7 @@ impl Operation for AutomationJson {
 /// Use the map-based representation so definitions and rows carry visibility.
 #[derive(Serialize, Deserialize)]
 pub struct AutomationWithVisibilityReply(
-    #[serde(with = "automation_reply_json")] pub crate::automations::Response,
+    #[serde(with = "saved_json")] pub crate::automations::Response,
 );
 
 /// Reads a firing's saved definition, including its visibility.
@@ -217,7 +217,7 @@ pub enum AutomationRunLookup {
 
 #[derive(Serialize, Deserialize)]
 pub struct AutomationRunDetailReply(
-    #[serde(with = "automation_reply_json")] pub Box<crate::automations::RunDetail>,
+    #[serde(with = "saved_json")] pub Box<crate::automations::RunDetail>,
 );
 
 impl Operation for AutomationRunDetail {
@@ -278,7 +278,7 @@ mod v1_pane {
     }
 }
 
-mod automation_reply_json {
+mod saved_json {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
     pub(super) fn serialize<T: Serialize, S: Serializer>(
@@ -363,6 +363,29 @@ impl Operation for AgentSettings {
     type Reply = crate::agent_execution::AppliedSettings;
 }
 
+/// Starts an agent with images its prompt names, as
+/// [`Submit`](crate::agent_execution::Operation::Submit) starts one without:
+/// each is a stored image of this computer, sent where the prompt has its
+/// token. The request and its answer travel in their saved JSON form, which
+/// can gain a field without changing this operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSubmitImages {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "saved_json")]
+    pub request: crate::agent_execution::Submit,
+    pub images: Vec<crate::chat::ImageReference>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentSubmitImagesReply(
+    #[serde(with = "saved_json")] pub crate::agent_execution::Accepted,
+);
+
+impl Operation for AgentSubmitImages {
+    const CAPABILITY: Capability = Capability::AgentSubmitImages;
+    type Reply = AgentSubmitImagesReply;
+}
+
 /// A session listing, as `ls` or `ls --channel` reads it, that says how many
 /// sessions of automations that answer permission prompts it left out, and
 /// lists them too when `answerers` asks. Only `answerers` decides: a read of
@@ -422,13 +445,13 @@ impl Operation for CandidateList {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateSteward {
     pub authority: crate::agent_execution::Authority,
-    #[serde(with = "automation_reply_json")]
+    #[serde(with = "saved_json")]
     pub request: crate::candidates::StewardRequest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateStewardReply(
-    #[serde(with = "automation_reply_json")] pub crate::candidates::StewardResponse,
+    #[serde(with = "saved_json")] pub crate::candidates::StewardResponse,
 );
 
 impl Operation for CandidateSteward {
@@ -1261,6 +1284,108 @@ mod tests {
         };
         let response = NamedEnvelope::new(311, 41, proof, feature, &reply).unwrap();
         assert_eq!(response.decode_payload::<AppliedSettings>().unwrap(), reply);
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", framed), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn agent_submit_images_frames_match_the_recording() {
+        use crate::agent_execution::{
+            Accepted, Agent, Authority, Destination, Origin, Placement, Run, Spec, State, Submit,
+            Surface, Target,
+        };
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The request and answer
+        // are JSON text, so a field added to them changes only that text.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/agent.submit_images.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = AgentSubmitImages::CAPABILITY;
+        let id = uuid::Uuid::from_u128;
+        let channel = crate::model::ChannelId::from_uuid(id(1));
+        let spec = Spec {
+            provider: crate::agent::Provider::Claude,
+            account: None,
+            target: Target {
+                repository: "/project".into(),
+                directory: "/project".into(),
+                placement: Some(Placement::Channel(channel)),
+            },
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        };
+        let request = AgentSubmitImages {
+            authority: Authority::default(),
+            request: Submit {
+                name: None,
+                destination: Destination::New(spec.clone()),
+                prompt: "What is wrong here? [Image 7]".into(),
+                idempotency_key: "start".into(),
+            },
+            images: vec![crate::chat::ImageReference {
+                id: id(2),
+                number: 7,
+                device: id(3),
+                name: "error.png".into(),
+                sha256: "0".repeat(64),
+                extension: "png".into(),
+            }],
+        };
+        let framed = NamedEnvelope::new(320, 41, proof.clone(), feature, &request).unwrap();
+        assert_eq!(
+            framed.decode_payload::<AgentSubmitImages>().unwrap(),
+            request
+        );
+        let agent = crate::model::AgentId::from_uuid(id(4));
+        let reply = AgentSubmitImagesReply(Accepted {
+            agent: Agent {
+                name: None,
+                id: agent,
+                origin: Origin::User,
+                spec,
+                placement: Placement::Channel(channel),
+                session: None,
+                console: None,
+                created_ms: 1,
+                closed: false,
+            },
+            run: Run {
+                id: crate::model::RunId::from_uuid(id(5)),
+                agent,
+                state: State::Accepted,
+                revision: 1,
+                accepted_ms: 1,
+                started_ms: None,
+                finished_ms: None,
+                provider_key: None,
+                result: Default::default(),
+            },
+            created: true,
+        });
+        let response = NamedEnvelope::new(320, 41, proof, feature, &reply).unwrap();
+        assert_eq!(
+            response.decode_payload::<AgentSubmitImagesReply>().unwrap(),
+            reply
+        );
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), feature.name().into());
         for (name, envelope) in [("request", framed), ("response", response)] {

@@ -11,7 +11,9 @@
 //! conversation a successor in its lineage, as is a successor prepared earlier
 //! that never started; any other reopens in place. What the stopped provider
 //! held is never resent.
-use super::{EXECUTION_CLIENT, SharedHost, caller, directory, mailbox, registry, start_gate};
+use super::{
+    EXECUTION_CLIENT, SharedHost, Submission, caller, directory, mailbox, registry, start_gate,
+};
 use crate::{
     agent_execution::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement, State,
@@ -603,12 +605,12 @@ pub(super) fn retry_refused_initial_prompt(
         };
         refused_initial_prompt(&store, &agent)?
     };
-    if let Some((original, prompt)) = retry {
+    if let Some((original, submission)) = retry {
         let retry = InitialLoginRetry { original, session };
         let (accepted, decision) = match super::accept_with_acknowledgment(
             host,
             authority,
-            prompt,
+            submission,
             false,
             None,
             Some(&retry),
@@ -642,7 +644,7 @@ pub(in crate::host) fn stage_stopped_login_prompt(
     let Some(agent) = bound_agent(store, stopped, origin)? else {
         return Ok(None);
     };
-    let Some((_, request)) = refused_initial_prompt(store, &agent)? else {
+    let Some((_, submission)) = refused_initial_prompt(store, &agent)? else {
         return Ok(None);
     };
     if !tool_rules_proven {
@@ -650,7 +652,7 @@ pub(in crate::host) fn stage_stopped_login_prompt(
     }
     super::refuse_limited(limit)?;
     store
-        .adopt_acp_login_with_prompt(stopped, started, origin, &request, super::now())
+        .adopt_acp_login_with_prompt(stopped, started, origin, &submission, super::now())
         .map(Some)
         .map_err(|failure| failure.to_string())
 }
@@ -717,7 +719,7 @@ fn bound_agent(
 fn refused_initial_prompt(
     store: &crate::host::model::Registry,
     agent: &Agent,
-) -> Result<Option<(RunId, Submit)>, String> {
+) -> Result<Option<(RunId, Submission)>, String> {
     let Some((run, original)) =
         store.initial_run_before_dispatch_of_later_work(agent.id, &agent.origin)?
     else {
@@ -734,17 +736,24 @@ fn refused_initial_prompt(
     {
         return Ok(None);
     }
+    let Submission {
+        request: original,
+        images,
+    } = original;
     if !matches!(&original.destination, Destination::New(spec) if spec.provider == agent.spec.provider)
     {
         return Ok(None);
     }
     Ok(Some((
         run.id,
-        Submit {
-            name: None,
-            destination: Destination::Existing(agent.id),
-            prompt: original.prompt,
-            idempotency_key: format!("resume-sign-in:{}", run.id),
+        Submission {
+            request: Submit {
+                name: None,
+                destination: Destination::Existing(agent.id),
+                prompt: original.prompt,
+                idempotency_key: format!("resume-sign-in:{}", run.id),
+            },
+            images,
         },
     )))
 }

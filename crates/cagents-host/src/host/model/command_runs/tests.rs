@@ -178,6 +178,7 @@ fn retries_and_duplicate_aliases_keep_their_first_run_after_settlement_and_remov
             .registry
             .agent_request(id)
             .unwrap()
+            .request
             .idempotency_key
             .starts_with(COMMAND_RUN_KEY)
     );

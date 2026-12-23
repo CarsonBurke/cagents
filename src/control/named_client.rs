@@ -114,6 +114,36 @@ impl ControlClient {
         )
     }
 
+    /// Whether [`Self::agent_submit_images`] can start an agent.
+    pub fn starts_with_images(&self) -> bool {
+        self.supports(crate::terminal_ipc::named::AgentSubmitImages::CAPABILITY)
+    }
+
+    /// Starts an agent with stored `images` its prompt names; see
+    /// [`crate::terminal_ipc::named::AgentSubmitImages`]. `Ok(None)` from a
+    /// daemon that predates it, which started nothing.
+    pub fn agent_submit_images(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        request: crate::agent_execution::Submit,
+        images: Vec<crate::chat::ImageReference>,
+    ) -> Result<Option<crate::agent_execution::Accepted>, ControlError> {
+        use crate::terminal_ipc::named::AgentSubmitImages;
+        if !self.supports(AgentSubmitImages::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named_until(
+            AgentSubmitImages {
+                authority,
+                request,
+                images,
+            },
+            Instant::now() + super::AGENT_SUBMIT_TIMEOUT,
+        )
+        .map(|reply| reply.map(|reply| reply.0))
+    }
+
     /// The agents the conversation of session or lineage `chat` started
     /// through cagents, open or closed, newest first: at most `limit`, up to
     /// [`crate::agent_execution::children::MAX_LISTED`]. `Ok(None)` from a

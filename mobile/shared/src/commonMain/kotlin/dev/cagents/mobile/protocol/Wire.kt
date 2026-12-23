@@ -351,14 +351,7 @@ sealed class Call(val op: String) {
             put("session", session)
             put("text", text)
             put("mode", mode.wire)
-            put("images", buildJsonArray {
-                images.forEach { image ->
-                    add(buildJsonObject {
-                        put("name", image.name)
-                        put("png_base64", image.pngBase64)
-                    })
-                }
-            })
+            put("images", uploads(images))
         }
     }
 
@@ -462,6 +455,8 @@ sealed class Call(val op: String) {
         val reasoning: String? = null,
         /** The account shown, by its ID; absent lets the computer pick it. */
         val account: String? = null,
+        /** The photos sent with [prompt], which may then be empty, to a computer that serves [Feature.StartImages]. */
+        val images: List<ImageAttachment> = emptyList(),
     ) : Call("session.start") {
         override fun params() = buildJsonObject {
             put("channel", channel)
@@ -472,11 +467,22 @@ sealed class Call(val op: String) {
             reasoning?.let { put("reasoning", it) }
             account?.let { put("account", it) }
             put("prompt", prompt)
+            if (images.isNotEmpty()) put("images", uploads(images))
             put("idempotency_key", idempotencyKey)
         }
 
         // The first message is the person's own words; it stays out of logs.
         override fun toString() = "StartSession($channel, ${surface.wire}, $provider, $idempotencyKey)"
+    }
+}
+
+/** [images] as a request carries them. */
+private fun uploads(images: List<ImageAttachment>) = buildJsonArray {
+    images.forEach { image ->
+        add(buildJsonObject {
+            put("name", image.name)
+            put("png_base64", image.pngBase64)
+        })
     }
 }
 

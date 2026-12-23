@@ -250,6 +250,7 @@ fn serve(
         scope,
         offer.as_ref().map(push::Offer::welcome),
         control.answers_pending(),
+        control.starts_with_images(),
     )));
     let mut bridge = Bridge::new(socket.to_owned(), scope, control, outbox.clone(), offer);
     loop {
@@ -385,16 +386,21 @@ fn prompt_mode(mode: api::SendMode) -> Result<chat::PromptMode, Failure> {
 
 /// The welcome, offering [`api::Feature::PushWake`] only with this
 /// computer's VAPID key to name, without which a phone couldn't subscribe,
-/// and [`api::Feature::AnswerUnwatched`] only when the daemon takes answers
-/// outside a conversation. What `scope` doesn't allow is withheld.
+/// and [`api::Feature::AnswerUnwatched`] and [`api::Feature::StartImages`]
+/// only when the daemon takes answers outside a conversation, and starts an
+/// agent with images. What `scope` doesn't allow is withheld.
 fn welcome(
     api_version: u32,
     scope: Scope,
     push: Option<api::PushKey>,
     answers_pending: bool,
+    start_images: bool,
 ) -> api::Welcome {
     let withheld = scope.withheld();
     let mut features = FEATURES.to_vec();
+    if start_images {
+        features.push(api::Feature::StartImages);
+    }
     features.retain(|feature| !withheld.contains(feature));
     if answers_pending {
         features.push(api::Feature::AnswerUnwatched);

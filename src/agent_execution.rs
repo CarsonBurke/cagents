@@ -502,6 +502,33 @@ pub fn owner_run_tail(key: &str) -> Option<&str> {
         .then_some(tail)
 }
 
+/// The most images one submission carries.
+pub const MAX_SUBMITTED_IMAGES: usize = 5;
+
+/// Refuses images a submission's `prompt` can't carry: too many, one without
+/// an identity, or one the prompt never names, which the provider would be
+/// sent nowhere.
+pub fn validate_images(prompt: &str, images: &[crate::chat::ImageReference]) -> Result<(), String> {
+    if images.len() > MAX_SUBMITTED_IMAGES {
+        return Err(format!(
+            "An agent takes at most {MAX_SUBMITTED_IMAGES} images with its prompt"
+        ));
+    }
+    for (index, image) in images.iter().enumerate() {
+        image.validate()?;
+        if images[..index].iter().any(|other| other.id == image.id) {
+            return Err(format!("{} is attached twice", image.label()));
+        }
+        if !prompt.contains(&image.token()) {
+            return Err(format!(
+                "The prompt doesn't say where {} goes",
+                image.token()
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Submit {
     /// [`Submit::validate`] for a request a client made, whose idempotency
     /// key cannot use the daemon's reserved message-run namespace.

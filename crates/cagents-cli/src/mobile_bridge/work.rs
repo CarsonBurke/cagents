@@ -24,7 +24,7 @@ use cagents::{
     },
     agent::Provider,
     agent_execution::{
-        Authority, Destination, Operation, Placement, Reply, Spec, Submit, Target,
+        Accepted, Authority, Destination, Operation, Placement, Reply, Spec, Submit, Target,
         valid_reasoning_effort,
     },
     chat::{managed_permission::forbids_mode, permission_mode},
@@ -120,6 +120,8 @@ pub enum Request {
         reasoning: Option<String>,
         account: Option<String>,
         prompt: String,
+        /// The name and PNG of each image sent with it.
+        images: Vec<(String, Vec<u8>)>,
         idempotency_key: String,
     },
 }
@@ -155,6 +157,7 @@ impl Request {
                 reasoning,
                 account,
                 prompt,
+                images,
                 idempotency_key,
             } => (|| {
                 if uuid::Uuid::parse_str(&idempotency_key).is_err() {
@@ -162,9 +165,14 @@ impl Request {
                         "Start the agent with a UUID as its idempotency key.",
                     ));
                 }
-                if prompt.trim().is_empty() {
-                    return Err(bad_request("Write the agent's first message."));
-                }
+                let images = if images.is_empty() {
+                    if prompt.trim().is_empty() {
+                        return Err(bad_request("Write the agent's first message."));
+                    }
+                    Vec::new()
+                } else {
+                    super::details::decode_uploads(&prompt, &images)?
+                };
                 if model
                     .as_deref()
                     .is_some_and(|model| model.trim().is_empty() || model != model.trim())
@@ -196,6 +204,7 @@ impl Request {
                     reasoning,
                     account,
                     prompt,
+                    images,
                     idempotency_key,
                 })
             })(),
@@ -266,6 +275,7 @@ impl Request {
                 reasoning,
                 account,
                 prompt,
+                images,
                 idempotency_key,
             } => {
                 let workspace = read_model(control)?;
@@ -279,7 +289,13 @@ impl Request {
                         "Couldn't read the computer's accounts; try again shortly.",
                     ));
                 }
-                let submit = submission(
+                // Images can be the whole message, which then only names them.
+                let said = if prompt.trim().is_empty() && !images.is_empty() {
+                    "[Image]".into()
+                } else {
+                    prompt.clone()
+                };
+                let mut submit = submission(
                     settings,
                     &accounts,
                     project,
@@ -293,10 +309,21 @@ impl Request {
                         reasoning,
                         account,
                     },
-                    prompt,
+                    said,
                     idempotency_key,
                 )?;
-                start(control, submit)
+                if images.is_empty() {
+                    return start(control, submit);
+                }
+                if !control.starts_with_images() {
+                    return Err(not_allowed(
+                        "This computer can't start an agent with images yet; restart its cagents daemon.",
+                    ));
+                }
+                // Stored only now that nothing else refuses the start.
+                let (prompt, images) = super::details::stage_first_message(prompt, &images)?;
+                submit.prompt = prompt;
+                start_with_images(control, submit, images)
             }
         }
     }
@@ -1192,8 +1219,28 @@ fn submission(
 const DIFFERENT_START: &str = "idempotency key already identifies a different agent request";
 
 fn start(control: &mut ControlClient, submit: Submit) -> Result<Done, api::Error> {
-    match control.agent(Authority::default(), Operation::Submit(submit)) {
-        Ok(Reply::Accepted(accepted)) => Ok(Done::Started {
+    let accepted = control
+        .agent(Authority::default(), Operation::Submit(submit))
+        .map(|reply| match reply {
+            Reply::Accepted(accepted) => Some(accepted),
+            _ => None,
+        });
+    started(accepted)
+}
+
+/// [`start`] with stored images its prompt names.
+fn start_with_images(
+    control: &mut ControlClient,
+    submit: Submit,
+    images: Vec<cagents::chat::ImageReference>,
+) -> Result<Done, api::Error> {
+    started(control.agent_submit_images(Authority::default(), submit, images))
+}
+
+/// What the phone is told of a start the daemon answered with `accepted`.
+fn started(accepted: Result<Option<Accepted>, ControlError>) -> Result<Done, api::Error> {
+    match accepted {
+        Ok(Some(accepted)) => Ok(Done::Started {
             agent: accepted.agent.id.to_string(),
             session: accepted
                 .agent
@@ -1202,7 +1249,7 @@ fn start(control: &mut ControlClient, submit: Submit) -> Result<Done, api::Error
                 .map(|session| session.id().to_string()),
         }),
         // The daemon read the start, so it may have started the agent.
-        Ok(_) => Err(error(
+        Ok(None) => Err(error(
             api::ErrorCode::OutcomeUnknown,
             "The computer's cagents daemon answered the start with something else, so it may or \
              may not have started the agent. Look for it before starting another.",

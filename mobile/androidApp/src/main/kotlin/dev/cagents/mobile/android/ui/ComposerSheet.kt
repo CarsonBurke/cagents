@@ -106,8 +106,7 @@ internal fun ComposerSheet(
     ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.verticalScroll(rememberScrollState()).windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth).padding(bottom = 16.dp)) {
             if (composing && offer.photo) {
-                // Where one photo fits, a new one takes its place.
-                val full = photoLimit > 1 && watch.images.size + watch.preparing >= photoLimit
+                val full = watch.photos.full(photoLimit)
                 val enabled = !watch.sending && !full
                 Action(Icons.Outlined.PhotoCamera, "Take a photo", if (full) photoLimitNote(photoLimit) else "With the camera", enabled = enabled) {
                     close()

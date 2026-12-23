@@ -3,7 +3,7 @@
 //! RunId rather than consulting whichever turn happens to be current.
 use super::{
     control_gate::OwnedShared,
-    model::Registry,
+    model::{Registry, Submission, Submitting},
     state::{ClientId, HostState, SharedHost},
 };
 use crate::{
@@ -398,7 +398,7 @@ pub(super) fn submit(
     request: Submit,
 ) -> Result<Accepted, crate::agent_execution::AcceptanceError> {
     if let Destination::New(spec) = &request.destination {
-        return spawn(host, authority, &request, spec, |refresh| {
+        return spawn(host, authority, (&request).into(), spec, |refresh| {
             refresh
                 .run(host)
                 .map_err(|error| AcceptanceError::from(error.message))
@@ -454,12 +454,20 @@ fn spawn_spec(
 fn previous_spawn(
     registry: &SharedRegistry,
     origin: &Origin,
-    request: &Submit,
+    submitting: Submitting<'_>,
 ) -> Result<Option<Accepted>, AcceptanceError> {
     Ok(registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .previous_agent_acceptance(origin, request)?)
+        .previous_agent_acceptance(origin, submitting)?)
+}
+
+/// The stored files of `images`, each checked to be the image it names.
+fn attachments(images: &[chat::ImageReference]) -> Result<Vec<chat::Attachment>, String> {
+    images
+        .iter()
+        .map(chat::attachment_assets::attachment)
+        .collect()
 }
 
 /// The supplied callback can release control admission for the provider read.
@@ -467,18 +475,22 @@ fn previous_spawn(
 pub(super) fn spawn<E: From<AcceptanceError>>(
     host: &SharedHost,
     authority: &Authority,
-    request: &Submit,
+    submitting: Submitting<'_>,
     spec: &Spec,
     refresh_usage: impl FnOnce(account_selection::RoutingRefresh) -> Result<(), E>,
 ) -> Result<Accepted, E> {
     let invalid = |message| E::from(AcceptanceError::Invalid(message));
-    request.validate_client().map_err(invalid)?;
+    submitting.request.validate_client().map_err(invalid)?;
+    crate::agent_execution::validate_images(&submitting.request.prompt, submitting.images)
+        .map_err(invalid)?;
     let owner = origin(host, authority).map_err(invalid)?;
     ensure_spawn_open(host)?;
     let mut execution_registry = registry(host).map_err(invalid)?;
-    if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
+    if let Some(previous) = previous_spawn(&execution_registry, &owner, submitting)? {
         return Ok(previous);
     }
+    // Refused before there is an agent, where the caller can still say why.
+    attachments(submitting.images).map_err(invalid)?;
 
     let (mut selected, directory, inherit_sandbox) =
         spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
@@ -506,7 +518,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         }
         ensure_spawn_open(host)?;
         execution_registry = registry(host).map_err(invalid)?;
-        if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
+        if let Some(previous) = previous_spawn(&execution_registry, &owner, submitting)? {
             return Ok(previous);
         }
         let (current, current_directory, current_sandbox) =
@@ -546,7 +558,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         .unwrap_or_else(|p| p.into_inner())
         .submit_agent_with_spec(
             &owner,
-            request,
+            submitting,
             Some(&selected),
             Some(recorded),
             None,
@@ -599,7 +611,7 @@ fn accept(
     request: Submit,
     interrupt: bool,
 ) -> Result<(Accepted, Result<StartDecision, String>), crate::agent_execution::AcceptanceError> {
-    accept_with_acknowledgment(host, authority, request, interrupt, None, None)
+    accept_with_acknowledgment(host, authority, request.into(), interrupt, None, None)
 }
 
 /// The key a follow-up's run is kept under. One an agent session wrote is
@@ -620,11 +632,12 @@ fn follow_up_key(session: Option<TerminalId>, login_retry: bool, key: String) ->
 fn accept_with_acknowledgment(
     host: &SharedHost,
     authority: &Authority,
-    mut request: Submit,
+    mut submission: Submission,
     interrupt: bool,
     acknowledge_interrupted: Option<RunId>,
     login_retry: Option<&resume::InitialLoginRetry>,
 ) -> Result<(Accepted, Result<StartDecision, String>), crate::agent_execution::AcceptanceError> {
+    let request = &mut submission.request;
     request.validate_client()?;
     let Destination::Existing(agent) = request.destination else {
         return Err("Only an existing agent takes a follow-up prompt".into());
@@ -633,8 +646,11 @@ fn accept_with_acknowledgment(
     // The person typing in a shell they opened acts under its authority, but
     // writes their own words, as on their own connection.
     let session = session.filter(|session| !presenter::person_in(authority, *session));
-    request.idempotency_key =
-        follow_up_key(session, login_retry.is_some(), request.idempotency_key);
+    request.idempotency_key = follow_up_key(
+        session,
+        login_retry.is_some(),
+        std::mem::take(&mut request.idempotency_key),
+    );
     // While a confirmed update holds new turns, a prompt for an existing
     // agent waits for it like any queued prompt. Once it installs, refuse it.
     if mailbox::refuses_for_update(host) {
@@ -644,8 +660,8 @@ fn accept_with_acknowledgment(
     let previous = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let previous = match acknowledge_interrupted {
-            Some(run) => store.previous_agent_continuation(&origin, &request, run)?,
-            None => store.previous_agent_acceptance(&origin, &request)?,
+            Some(run) => store.previous_agent_continuation(&origin, &submission, run)?,
+            None => store.previous_agent_acceptance(&origin, &submission)?,
         };
         if previous.is_none() {
             // Report the interruption before examining the usage limit or
@@ -686,14 +702,14 @@ fn accept_with_acknowledgment(
             let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(retry) = login_retry
                 && store
-                    .previous_agent_acceptance(&origin, &request)?
+                    .previous_agent_acceptance(&origin, &submission)?
                     .is_none()
             {
                 retry.require_current(host, &store, &origin)?;
             }
             store.submit_agent_with_spec(
                 &origin,
-                &request,
+                &submission,
                 None,
                 None,
                 acknowledge_interrupted,
@@ -1666,11 +1682,17 @@ fn dispatch(
                 .into(),
         ));
     }
-    let request = registry
+    let Submission { request, images } = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .agent_request(accepted.run.id)
         .map_err(before)?;
+    // A run that carries on needs none: the provider had them with its prompt.
+    let attachments = if resumes {
+        Vec::new()
+    } else {
+        attachments(&images).map_err(before)?
+    };
     let (session, handle) = if let Some(HostedSession::Chat(session)) = &accepted.agent.session {
         let ended = registry
             .lock()
@@ -2021,7 +2043,7 @@ fn dispatch(
                 run,
                 Command::Prompt {
                     text: request.prompt,
-                    attachments: Vec::new(),
+                    attachments,
                     mode: PromptMode::Send,
                 },
             )
@@ -3259,7 +3281,7 @@ pub(super) fn process_request(
             let (accepted, decision) = accept_with_acknowledgment(
                 host,
                 &authority,
-                request,
+                request.into(),
                 false,
                 Some(interrupted),
                 None,

@@ -564,7 +564,21 @@ class RemoteController(
     override suspend fun createChannel(request: Call.CreateChannel): String =
         answer(request).channel ?: throw unexpected("the channel it made")
 
+    /**
+     * Its photos need [Feature.StartImages]. Without it the start is refused
+     * here, sending nothing: a computer from before it would start the agent
+     * without them. The connection may be to another one than the photos were
+     * chosen for, since its channel is made first.
+     */
     override suspend fun startSession(request: Call.StartSession): StartedAgent {
+        if (request.images.isNotEmpty()) {
+            if (current == null || _state.value.welcome == null) {
+                throw ConnectionLost("Not connected to the computer.", unsent = true)
+            }
+            if (!_state.value.supports(Feature.StartImages)) {
+                throw RequestFailed(RemoteError(ErrorCode.UnknownOp, "This computer's cagents can't take photos with a new chat's first message. Update it, or remove them."))
+            }
+        }
         val ok = answer(request)
         // It answered ok: the agent started, though which isn't known.
         return StartedAgent(ok.agent ?: throw unexpected("the agent it started", ErrorCode.OutcomeUnknown), ok.session)
