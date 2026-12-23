@@ -8,6 +8,7 @@ const ALL: Scope = Scope { start_work: true };
 const CURRENT: Daemon = Daemon {
     answers_pending: true,
     continues_saved: true,
+    limit_waits: true,
     stages_files: true,
 };
 
@@ -74,8 +75,11 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "terminal_history",
             "start_choices",
             "work",
+            "usage",
             "answer_unwatched",
             "history",
+            "limit_waits",
+            "attach_files",
         ])
     );
 }
@@ -98,6 +102,9 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
     // Nor does one that can't go on with a saved conversation offer to.
     assert!(welcome.features.contains(&api::Feature::History));
     assert!(!bare.features.contains(&api::Feature::History));
+    // Nor does one that can't say how a stopped conversation goes on.
+    assert!(welcome.features.contains(&api::Feature::LimitWaits));
+    assert!(!bare.features.contains(&api::Feature::LimitWaits));
     // Nor is a file offered to one that wouldn't store it.
     assert!(welcome.features.contains(&api::Feature::AttachFiles));
     assert!(!bare.features.contains(&api::Feature::AttachFiles));

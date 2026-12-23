@@ -23,13 +23,16 @@ import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.AgentStates
 import dev.cagents.mobile.client.AgentsTree
 import dev.cagents.mobile.client.AnswerTurns
+import dev.cagents.mobile.client.AccountsReading
 import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.HistorySearch
+import dev.cagents.mobile.client.LimitWaits
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
+import dev.cagents.mobile.client.SessionMoves
 import dev.cagents.mobile.client.SettledRequest
 import dev.cagents.mobile.client.StartMemory
 import dev.cagents.mobile.client.Started
@@ -124,6 +127,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    private val _moved = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    /** Sessions that went on under another id while the app ran, oldest first: from the old one to the new. */
+    internal val moved: StateFlow<Map<String, String>> = _moved.asStateFlow()
+
+    /** What writes the draft of each conversation open now, by session. */
+    internal val openDrafts = mutableListOf<Pair<String, () -> Unit>>()
+
+    /** The id [session] goes by now; null when it hasn't changed. */
+    internal fun wentTo(session: String): String? = generateSequence(moved.value[session]) { moved.value[it] }.lastOrNull()
+
+    /** Follows sessions to their new ids, each with the draft written to it. */
+    private suspend fun followMoves() {
+        val moves = SessionMoves()
+        var computer = remote.value.computerChanges
+        remote.map { it.sessions to it.computerChanges }.distinctUntilChanged().collect { (sessions, changes) ->
+            if (changes != computer) {
+                computer = changes
+                moves.clear()
+                _moved.value = emptyMap()
+            }
+            val gone = moves.follow(sessions ?: return@collect)
+            gone.forEach { (from, to) ->
+                // What was typed a moment ago goes along.
+                openDrafts.filter { it.first == from }.forEach { (_, keep) -> keep() }
+                drafts.move(settings.value.computer, from, to)
+            }
+            // One that is back under an earlier id is there, so following never leads round in a circle.
+            if (gone.isNotEmpty()) _moved.update { it - gone.values.toSet() + gone }
+        }
+    }
 
     private val settledRequests = SettledRequests(
         PreferencesTextStore(app.getSharedPreferences("settled", android.content.Context.MODE_PRIVATE)),
@@ -222,6 +257,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        viewModelScope.launch { followMoves() }
         // However the computer changes, by hand or by pairing, its own
         // groups and Attention show once its sessions do.
         remote
@@ -737,6 +773,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val open = conversation.session?.takeIf { agents.value?.tree?.placeOf(it) != null } ?: return null
         return open.takeUnless { resumeMessages.staysBehind(conversation.id, open) }
     }
+
+    private var accounts: Pair<Int, AccountsReading>? = null
+
+    /** What the accounts of the computer that shows have left; another computer's are read afresh. */
+    internal val accountsReading: AccountsReading
+        get() {
+            val changes = remote.value.computerChanges
+            return accounts?.takeIf { it.first == changes }?.second
+                ?: AccountsReading(viewModelScope, controller::readAccounts).also { accounts = changes to it }
+        }
+
+    /** Follows how [session]'s conversation goes on once it ran out of usage. A change asked for is seen through, whatever shows meanwhile. */
+    internal fun limitWaits(session: String): LimitWaits = LimitWaits(
+        viewModelScope,
+        ask = { controller.readLimitWait(session) },
+        decide = { controller.changeLimitWait(session, it) },
+    )
+
+    /** Why something about accounts or limits couldn't be read or done, for the person. */
+    internal fun explainReading(e: Exception): String = explainHistory(e)
 
     internal fun explainHistory(e: Exception): String = when (e) {
         is ConnectionLost -> "Not connected to ${computer().ifBlank { "the computer" }}."

@@ -567,11 +567,11 @@ pub(super) fn main_checkout(project: &ModelProject) -> Option<PathBuf> {
 /// each provider last listed. What it can't say is left out, as a window
 /// leaves it before Accounts has answered.
 #[derive(Default)]
-struct Accounts {
+pub(super) struct Accounts {
     /// Who can start an agent. What the daemon can't say rules nothing out.
-    computer: Computer,
+    pub(super) computer: Computer,
     /// With the homes its accounts live in; absent when unreadable.
-    registry: Option<(Registry, Option<Homes>)>,
+    pub(super) registry: Option<(Registry, Option<Homes>)>,
     /// Where the daemon's provider CLIs keep their own login.
     system_homes: BTreeMap<Provider, PathBuf>,
     catalogs: BTreeMap<Provider, CatalogObservation>,
@@ -580,7 +580,7 @@ struct Accounts {
     account_catalogs: BTreeMap<AccountId, CatalogObservation>,
     /// Each account's last reading: who it is signed in as and what it has
     /// left.
-    entries: BTreeMap<AccountId, Entry>,
+    pub(super) entries: BTreeMap<AccountId, Entry>,
 }
 
 impl Accounts {
@@ -589,7 +589,7 @@ impl Accounts {
     }
 
     /// What the daemon says of them, where it does.
-    fn answered(control: &mut ControlClient) -> Option<Self> {
+    pub(super) fn answered(control: &mut ControlClient) -> Option<Self> {
         match control.device_operation(device_service::Operation::AccountsRead) {
             Ok(device_service::Reply::Accounts(snapshot)) => Some(Self::of(&snapshot)),
             _ => None,
@@ -637,7 +637,7 @@ impl Accounts {
 
     /// From the daemon's Accounts snapshot, field by field, so that one it
     /// can't read costs only what it says.
-    fn of(snapshot: &serde_json::Value) -> Self {
+    pub(super) fn of(snapshot: &serde_json::Value) -> Self {
         fn field<T: serde::de::DeserializeOwned>(
             snapshot: &serde_json::Value,
             name: &str,
@@ -674,7 +674,7 @@ impl Accounts {
 
     /// The accounts of `provider` this computer has, in the order the
     /// desktop lists them. None while the daemon can't say.
-    fn of_provider(&self, provider: Provider) -> Vec<Account> {
+    pub(super) fn of_provider(&self, provider: Provider) -> Vec<Account> {
         let Some((registry, homes)) = &self.registry else {
             return Vec::new();
         };

@@ -1561,6 +1561,12 @@ fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
             json!({"session": TerminalId::new().to_string()}),
         ),
         (7, "history.resume", history::resume_params()),
+        (8, "accounts.read", json!({})),
+        (
+            9,
+            "limit.change",
+            json!({"session": TerminalId::new().to_string(), "change": "start"}),
+        ),
     ] {
         let line = json!({"type": "request", "id": id, "op": op, "params": params}).to_string();
         assert_eq!(bridge.handle(line.as_bytes()), None);

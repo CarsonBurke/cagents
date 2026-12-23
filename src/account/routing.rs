@@ -1089,7 +1089,6 @@ pub fn refuses(
 }
 
 /// When a spent account can take work again, where its usage says so.
-#[cfg(any(feature = "ui", feature = "host"))]
 pub fn back_at(snapshot: &UsageSnapshot, now: u64) -> Option<u64> {
     let windows = snapshot
         .windows
@@ -1098,7 +1097,6 @@ pub fn back_at(snapshot: &UsageSnapshot, now: u64) -> Option<u64> {
     resets_after_exhaustion(windows, now)
 }
 
-#[cfg(any(feature = "ui", feature = "host"))]
 fn resets_after_exhaustion<'a>(
     windows: impl Iterator<Item = &'a super::UsageWindow>,
     now: u64,

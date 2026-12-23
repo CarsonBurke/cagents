@@ -1,6 +1,7 @@
 package dev.cagents.mobile
 
 import dev.cagents.mobile.client.Decision
+import dev.cagents.mobile.protocol.AccountState
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.AgentOwner
 import dev.cagents.mobile.protocol.Allowance
@@ -19,6 +20,9 @@ import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ItemBody
+import dev.cagents.mobile.protocol.LimitWait
+import dev.cagents.mobile.protocol.LimitWaitChange
+import dev.cagents.mobile.protocol.LimitWaitState
 import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.PlanStatus
@@ -30,6 +34,7 @@ import dev.cagents.mobile.protocol.RunState
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.SendNow
 import dev.cagents.mobile.protocol.ServerLine
+import dev.cagents.mobile.protocol.SessionLimit
 import dev.cagents.mobile.protocol.StartAccount
 import dev.cagents.mobile.protocol.StepTally
 import dev.cagents.mobile.protocol.StepTitle
@@ -38,6 +43,7 @@ import dev.cagents.mobile.protocol.TerminalHistory
 import dev.cagents.mobile.protocol.ToolStatus
 import dev.cagents.mobile.protocol.TurnEnd
 import dev.cagents.mobile.protocol.TurnOutcome
+import dev.cagents.mobile.protocol.UsageWindow
 import dev.cagents.mobile.protocol.WaitingFor
 import dev.cagents.mobile.protocol.WorkChanges
 import dev.cagents.mobile.protocol.WorkSize
@@ -227,6 +233,38 @@ class RecordedMessagesTest {
         val failed = assertIs<ServerLine.Error>(server("error history.resume start failed"))
         assertEquals(ErrorCode.StartFailed, failed.error.code)
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome history")).welcome.supports(Feature.History))
+    }
+
+    @Test
+    fun accountsSayWhatEachHasLeftAndLimitedSessionsWhenTheyGoOn() {
+        val welcome = assertIs<ServerLine.WelcomeLine>(server("welcome usage")).welcome
+        assertTrue(welcome.supports(Feature.Usage) && welcome.supports(Feature.LimitWaits))
+        val accounts = assertNotNull(assertIs<ServerLine.Ok>(server("ok accounts")).accounts)
+        assertEquals(1_700_000_000_000, accounts.readAt)
+        val (claude, muse) = accounts.providers
+        val (work, other) = claude.accounts
+        assertEquals("Max 20x", work.plan)
+        assertTrue(work.default && work.stale)
+        assertEquals(AccountState.Limited, work.state)
+        assertEquals(1_700_009_000_000, work.backAt)
+        assertEquals(UsageWindow("5-hour", 0, resetsAt = 1_700_009_000_000), work.windows.first())
+        assertTrue(work.windows.last().refilled)
+        assertEquals(AccountState.SignedOut, other.state)
+        assertTrue(muse.automatic && muse.unreported)
+        assertEquals("Muse didn't answer in time", muse.accounts.single().detail)
+
+        assertEquals(
+            LimitWait(LimitWaitState.Ended, until = 1_700_009_000_000, account = "Work"),
+            assertIs<ServerLine.Ok>(server("ok limit")).limit,
+        )
+        assertEquals(
+            LimitWait(LimitWaitState.Overdue, until = 1_699_900_000_000, back = true, own = true),
+            assertIs<ServerLine.Ok>(server("ok limit of its own account")).limit,
+        )
+        assertEquals(
+            SessionLimit(resetsAt = 1_700_009_000_000, reset = "3am (UTC)"),
+            event<Event.Sessions>("event sessions out of usage").sessions.single().limit,
+        )
     }
 
     @Test
@@ -658,6 +696,9 @@ class RecordedMessagesTest {
             "history.resume" to Call.ResumeConversation(
                 "claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea", "Now round the shipping too.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95",
             ),
+            "accounts.read" to Call.ReadAccounts,
+            "limit.read" to Call.ReadLimitWait(session),
+            "limit.change" to Call.ChangeLimitWait(session, LimitWaitChange.Start),
             "conversation.read_checkpoint" to Call.RefreshReadCheckpoint(session),
             "conversation.read" to Call.ReadConversation(session, "1d79da8a-cd02-454c-a74e-411012875f33"),
             "conversation.load_earlier" to Call.LoadEarlier(session),
