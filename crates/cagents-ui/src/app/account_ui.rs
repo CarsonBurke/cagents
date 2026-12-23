@@ -2792,10 +2792,12 @@ impl StartsNewWork {
         }
     }
 
-    /// Why new work starts on `id` in place of the reader's default, where
-    /// it does.
-    fn stands_in(&self, id: &AccountId) -> Option<&'static str> {
-        (self.default.is_some() && self.chose(id))
+    /// Why new work starts on another account than the reader's default,
+    /// where it does and `id` is either of the two.
+    fn rerouted(&self, id: &AccountId) -> Option<&'static str> {
+        self.default
+            .as_ref()
+            .is_some_and(|default| default != &self.account)
             .then(|| self.tag(id))?
             .map(|(_, why)| why)
     }
@@ -3526,9 +3528,9 @@ pub(super) struct ChatAccounts<'a> {
     /// What keeps the conversation on this account, or None where it goes
     /// on under another one while this is out.
     pub held: Option<HeldBy>,
-    /// Why a new conversation starts on this account, where it takes the
-    /// place of the reader's default.
-    pub stands_in: Option<&'static str>,
+    /// Why a new conversation starts on another account than the reader's
+    /// default, where this is that default or the account in its place.
+    pub rerouted: Option<&'static str>,
 }
 
 fn missing_device_cli(provider: Provider, device: &str) -> String {

@@ -972,7 +972,7 @@ impl Runtime {
                 accounts.current.to_owned(),
             ))
         };
-        let tip = match accounts.stands_in.filter(|_| self.is_draft()) {
+        let tip = match accounts.rerouted.filter(|_| self.is_draft()) {
             Some(why) => tip.note(why),
             None => tip,
         };

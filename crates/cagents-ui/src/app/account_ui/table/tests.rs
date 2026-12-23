@@ -2074,6 +2074,81 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
     assert_eq!(tags(&app), (default.clone(), Vec::new()));
 }
 
+/// A new chat's composer says why it starts on another account than the
+/// default, both where it shows that account and where it still shows the
+/// default, which ran out after the draft was opened.
+#[test]
+fn a_new_chat_says_why_it_leaves_the_default() {
+    use crate::account::routing::Hold;
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.now_ms = now_ms();
+    let provider = Provider::Claude;
+    let [default, other] = [413, 414].map(|key| app.account_ui.add_managed_fixture(provider, key));
+    let account = |app: &Cagents, id| app.account_ui.account(id).unwrap().account.clone();
+    let chosen = account(&app, &default);
+    app.choose_accounts_for_test(|registry| registry.set_default(&chosen));
+    app.account_ui.set_session_usage_fixture(&other, Some(0.1));
+    let said = |app: &Cagents, hold: Hold| {
+        [&default, &other].map(|id| {
+            let mut recipe = crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: "/elsewhere".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            };
+            account(app, id).bind_launch(&mut recipe).unwrap();
+            hold.record(&mut recipe);
+            let accounts = app.chat_accounts(provider, &recipe).unwrap();
+            assert!(
+                accounts
+                    .choices
+                    .iter()
+                    .any(|choice| choice.selected && choice.id == id)
+            );
+            accounts.rerouted
+        })
+    };
+    app.account_ui
+        .set_session_usage_fixture(&default, Some(0.9));
+    assert_eq!(said(&app, Hold::Preferred), [None, None]);
+
+    app.account_ui
+        .set_session_usage_fixture(&default, Some(1.0));
+    assert_eq!(
+        said(&app, Hold::Preferred),
+        [
+            Some(
+                "This account is out, so new conversations start on another until it has usage again."
+            ),
+            Some(
+                "Your default account is out, so new conversations start here until it has usage again."
+            ),
+        ]
+    );
+    // One the reader picked for the chat stays, so there is nothing to say.
+    assert_eq!(said(&app, Hold::Pinned), [None, None]);
+
+    let now = app.account_ui.now_ms;
+    app.account_ui
+        .account_mut(&default)
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(UsageSnapshot::state(UsageStatus::NeedsLogin, "", now));
+    assert_eq!(
+        said(&app, Hold::Preferred),
+        [
+            Some(
+                "This account isn't signed in, so new conversations start on another until it is."
+            ),
+            Some(
+                "Your default account isn't signed in, so new conversations start here until it is."
+            ),
+        ]
+    );
+}
+
 /// A heading folds its accounts away, and shows their history above
 /// them once there is some or on request.
 #[test]

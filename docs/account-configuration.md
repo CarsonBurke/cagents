@@ -228,8 +228,7 @@ next message moves it to another, unless that account was chosen for the chat
 or its project. The composer's footer names the account in use. An agent's
 conversation is a chat too, and naming an account at its launch chooses it. A
 chat saved before cagents recorded that choice may move if Automatic chose its
-account or it is on the provider's default. An agent's conversation that old
-stays put when you write in it.
+account or it is on the provider's default.
 
 The daemon fences the exact idle actor, transfers only that conversation's
 transcript to the alternate home, and requires the provider to confirm the same
