@@ -124,6 +124,10 @@ struct Pane {
     last_download: Option<Instant>,
     download_asked: Option<Instant>,
     pending_asked_downloads: VecDeque<(String, Instant)>,
+    /// The address the person had the pane load, until the pane arrives
+    /// somewhere, a download answers it, or they go elsewhere or stop: a
+    /// download at it is theirs, not a page's.
+    asked_address: Option<String>,
     /// Download retries requested before CEF created `browser`, drained in
     /// [`created`] (or refused on close/retire/failure).
     pending_downloads: Vec<(u64, String)>,
@@ -233,6 +237,7 @@ impl Pane {
             last_focus_input: None,
             last_download: None,
             download_asked: None,
+            asked_address: None,
             pending_asked_downloads: VecDeque::new(),
             pending_downloads: Vec::new(),
             fields: HashMap::new(),
@@ -726,7 +731,8 @@ pub fn handle(request: Option<Request>) {
         | Request::SetHidden { pane, .. } => end_emptied_composition(*pane),
         _ => {}
     }
-    // The page the pane opened on is the only one its saved offset is for.
+    // The page the pane opened on is the only one its saved offset is for,
+    // and only the latest navigation can be answered by a download.
     if let Request::Navigate { pane, .. }
     | Request::Back { pane }
     | Request::Forward { pane }
@@ -739,6 +745,10 @@ pub fn handle(request: Option<Request>) {
                 if matches!(request, Request::Stop { .. }) {
                     state.leaving = None;
                 }
+                state.asked_address = match &request {
+                    Request::Navigate { url, .. } => Some(url.clone()),
+                    _ => None,
+                };
             }
         });
     }
@@ -1230,7 +1240,9 @@ fn record_asked_download(state: &mut Pane, url: &str) {
 /// about first, which it notes as its latest. As in Chrome, a page's first
 /// download goes ahead, and so does one after the person pressed a button or
 /// key in the pane, or asked for one, since its last; a page starting several
-/// at once, or more later by itself, is asked about.
+/// at once, or more later by itself, is asked about. A download at the very
+/// address the person had the pane load is one they asked for; one that
+/// address redirects to, or its page starts, isn't.
 pub fn download_unasked(pane: PaneId, original_url: &str, url: &str) -> bool {
     with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
@@ -1245,6 +1257,14 @@ pub fn download_unasked(pane: PaneId, original_url: &str, url: &str) -> bool {
             .position(|(asked_url, _)| asked_url == original_url || asked_url == url)
         {
             state.pending_asked_downloads.remove(pos);
+            return Some(false);
+        }
+        if state
+            .asked_address
+            .take_if(|asked| *asked == original_url)
+            .is_some()
+            && original_url == url
+        {
             return Some(false);
         }
         let asked = state.last_press.max(state.download_asked);
@@ -1411,6 +1431,9 @@ fn answer_dialog(pane: PaneId, id: u64, accept: bool, text: Option<String>, sile
         state.silenced |= silence;
         if dialog.question.unload() {
             state.leaving = accept.then(|| Instant::now() + LEAVING);
+            if !accept {
+                state.asked_address = None;
+            }
         }
         Some(dialog)
     });
@@ -4550,6 +4573,16 @@ pub fn report_zoom() {
     }
 }
 
+/// The pane's main frame shows `url`. An address that names a place in the
+/// page already open commits no document, so arriving there is noted here.
+pub fn address_changed(pane: PaneId, url: &str) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.asked_address.take_if(|asked| *asked == url);
+        }
+    });
+}
+
 /// The pane's main frame committed a document.
 pub fn committed(pane: PaneId) {
     // Chromium would carry the last page's search on in this one, whose
@@ -4564,6 +4597,7 @@ pub fn committed(pane: PaneId) {
             state.asked = false;
             state.silenced = false;
             state.leaving = None;
+            state.asked_address = None;
             !std::mem::replace(&mut state.committed, true)
         })
     });
