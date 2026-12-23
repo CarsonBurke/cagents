@@ -1911,7 +1911,7 @@ impl Acp {
         if count >= MAX_QUEUED || held + message.bytes > MAX_QUEUED_BYTES {
             self.next_queued -= 1;
             return Err(format!(
-                "{} has as many messages waiting as it can hold; wait for them to go, or remove one.",
+                "{} has as many messages waiting as it can hold. Send the queued ones first, or remove one.",
                 self.profile.label
             ));
         }
