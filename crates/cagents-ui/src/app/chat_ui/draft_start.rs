@@ -3286,9 +3286,9 @@ impl Cagents {
     /// Saves follow-ups on their way from `target` as such, where storage has
     /// them to send on their own: the next window would send them again, were
     /// this one to stop before that is replaced. They go once this has landed.
-    /// Where an earlier such save is not known to have landed, any message
-    /// waits for this one, as it may be what came back then. `command` is the
-    /// one to go, and `held` whether it carries follow-ups.
+    /// While an earlier such save is still waited for, any message waits for
+    /// this one, as it may be what came back then. `command` is the one to go,
+    /// and `held` whether it carries follow-ups.
     fn save_held_as_going(
         &mut self,
         target: Target,
@@ -3302,11 +3302,18 @@ impl Cagents {
             return None;
         }
         self.persist();
-        let saved = self.session.as_ref()?.request_pane_flush(card);
+        let receipt = self.session.as_ref()?.request_pane_flush(card);
         self.chat_ui
             .held_until_saved
             .insert(card, (target, command));
-        Some(GoingSave(saved))
+        Some(GoingSave {
+            receipt,
+            refusal: if held {
+                HELD_NOT_SAVED
+            } else {
+                MESSAGE_NOT_SAVED
+            },
+        })
     }
 
     /// Asks the daemon what became of `target`'s messages that it has yet to

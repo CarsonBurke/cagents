@@ -1241,9 +1241,10 @@ pub(super) struct State {
     /// chat to send once it can: see [`crate::model::UpdateHeldPrompt`].
     held_for_update: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
     /// Chats whose storage may still have held follow-ups to send on their
-    /// own, though they went or came back to the composer: no save made since
-    /// is known to have landed. With each, the command that last waited for
-    /// one. The next window would send them again.
+    /// own, though they are on their way: no save made since is known to have
+    /// landed, and the next window would send them again. With each, the
+    /// command that waits for one. Once the person has been told that it
+    /// couldn't be saved, sending again is their choice, and nothing waits.
     held_until_saved: HashMap<CardId, (Target, u64)>,
     /// Messages a chat without a runtime may already have, for the one it
     /// opens with next: see [`crate::model::UnconfirmedMessage`].
@@ -3399,12 +3400,14 @@ fn commands_due(target: Target) -> Task<Message> {
 
 /// The save that has held follow-ups down as on their way, or as the draft
 /// they came back to, before they go.
-struct GoingSave(
-    Result<
+struct GoingSave {
+    receipt: Result<
         std::sync::mpsc::Receiver<Result<(), crate::session::PaneSaveRefusal>>,
         crate::session::PaneSaveRefusal,
     >,
-);
+    /// Said where it could not be made.
+    refusal: &'static str,
+}
 
 impl GoingSave {
     /// How long a save may take. A Stop waits behind the message meanwhile.
@@ -3413,7 +3416,7 @@ impl GoingSave {
     /// Waits until the save has landed, or says that nothing was sent.
     fn landed(self) -> Result<(), &'static str> {
         let landed = self
-            .0
+            .receipt
             .map_err(|refusal| refusal.to_string())
             .and_then(|receipt| {
                 receipt
@@ -3423,14 +3426,16 @@ impl GoingSave {
             });
         landed.map_err(|error| {
             tracing::warn!(%error, "cannot save held messages before sending them");
-            HELD_NOT_SAVED
+            self.refusal
         })
     }
 }
 
-/// Said where held follow-ups could not be saved as on their way.
-const HELD_NOT_SAVED: &str =
-    "What was waiting couldn't be saved first, so it wasn't sent. It's back in the composer.";
+/// Said where held follow-ups could not be saved as on their way. They come
+/// back to the composer, and go from there without waiting for a save.
+const HELD_NOT_SAVED: &str = "What was waiting couldn't be saved first, so it wasn't sent. It's back in the composer. Send it again to send it anyway.";
+/// Said of a message that waited for the same save without carrying them.
+const MESSAGE_NOT_SAVED: &str = "Your message couldn't be saved first, so it wasn't sent. It's back in the composer. Send it again to send it anyway.";
 
 /// Sends `dispatch` to the conversation `handle` reaches, off the UI
 /// thread, and answers with its outcome. Without one, it is answered as not
