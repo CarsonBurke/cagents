@@ -1932,6 +1932,11 @@ impl Cagents {
             // holds them: a turn that runs long is no reason to give up.
             runtime.restored_wait = None;
         }
+        if self.queue_leaves_spent_account(target)
+            && !self.chat_submit_blocked(&Action::Submit(target, PromptMode::Send))
+        {
+            return self.submit_queue(target);
+        }
         let elsewhere = self.card_elsewhere_device(target.card);
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
