@@ -628,9 +628,9 @@ pub enum Action {
     RemoveQuote(Target, usize, Removal),
     /// Shows the lines of the draft's `index`th quote, or folds them again.
     ToggleQuote(Target, usize),
-    /// Shows a message not yet in the conversation whole, or its quotes
-    /// folded again.
-    ToggleLocalQuotes(Target, u64),
+    /// Shows the lines of a quote in a message not yet in the conversation,
+    /// or folds them again.
+    ToggleLocalQuote(Target, u64, usize),
     /// Undo in the composer, or redo when `true`.
     ComposerUndo(Target, bool),
     /// The composer's selection is about to be copied or cut.
@@ -1138,7 +1138,7 @@ impl Action {
             Self::Quote(..) => "Quote",
             Self::RemoveQuote(..) => "RemoveQuote",
             Self::ToggleQuote(..) => "ToggleQuote",
-            Self::ToggleLocalQuotes(..) => "ToggleLocalQuotes",
+            Self::ToggleLocalQuote(..) => "ToggleLocalQuote",
             Self::ComposerUndo(..) => "ComposerUndo",
             Self::ComposerCopied(..) => "ComposerCopied",
             Self::OpenAttachment(..) => "OpenAttachment",

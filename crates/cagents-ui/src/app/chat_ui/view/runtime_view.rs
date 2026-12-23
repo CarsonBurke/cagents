@@ -1794,7 +1794,7 @@ impl Runtime {
             if let Some(local) = self.local_prompt()
                 && let Some(prepared) = &local.presentation.prepared
             {
-                let text = prepared.shown(self.local_prompt_open(local));
+                let text = prepared.words();
                 builder.indexed("queued-prompt", &[2], text.plain(), text.plain_prefixes());
             }
         }
@@ -2040,6 +2040,7 @@ impl Runtime {
         self.row_copy_feedback(item)
             .map(|feedback| (&feedback.key, feedback.refusal.as_deref()))
             .hash(&mut revision);
+        self.open_quote(item).hash(&mut revision);
         if let Some(coordinated) = cached.coordination.as_deref() {
             let mut unfolded: Vec<_> = self.row_unfolded_parts(item).collect();
             unfolded.sort_unstable();

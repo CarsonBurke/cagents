@@ -3485,7 +3485,13 @@ impl Cagents {
                         let removed_find = runtime.find_unfolded_rows.contains(&choice)
                             && runtime.find_unfolded_rows.edit().remove(&choice);
                         if !removed_find && !runtime.row_unfolded.edit().remove(&choice) {
-                            runtime.row_unfolded.edit().insert(choice);
+                            let unfolded = runtime.row_unfolded.edit();
+                            if prompt::is_quote_part(&choice.1) {
+                                unfolded.retain(|(row, part)| {
+                                    row != &choice.0 || !prompt::is_quote_part(part)
+                                });
+                            }
+                            unfolded.insert(choice);
                         }
                         runtime.note_disclosure_item(&item);
                         if step_part_toggled {
@@ -3517,6 +3523,17 @@ impl Cagents {
                         runtime.unfolded.edit()
                     };
                     if !unfolded.remove(&key) {
+                        // A message shows one of its quotes at a time.
+                        if let Some(row) = key
+                            .rsplit_once('#')
+                            .and_then(|(row, part)| prompt::is_quote_part(part).then_some(row))
+                        {
+                            unfolded.retain(|open| {
+                                open.rsplit_once('#').is_none_or(|(other, part)| {
+                                    other != row || !prompt::is_quote_part(part)
+                                })
+                            });
+                        }
                         unfolded.insert(key);
                     }
                     runtime.note_disclosure_item(&item);
@@ -3983,10 +4000,10 @@ impl Cagents {
                     runtime.composer.toggle_quote(index);
                 }
             }
-            Action::ToggleLocalQuotes(target, source) => {
+            Action::ToggleLocalQuote(target, source, index) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.open_local_prompt =
-                        (runtime.open_local_prompt != Some(source)).then_some(source);
+                    let quote = Some((source, index));
+                    runtime.open_local_quote = quote.filter(|_| runtime.open_local_quote != quote);
                 }
             }
             Action::ComposerCopied(target) => {

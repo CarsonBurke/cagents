@@ -1,60 +1,5 @@
 use super::*;
 
-/// The most lines of an opened quote seen at once; the rest scroll.
-const QUOTE_LINES_SHOWN: f32 = 10.0;
-
-/// The lines of an opened quote, as its comparison colours them.
-fn quoted_lines<'a>(card: CardId, index: usize, quote: &quotes::Quote) -> Element<'a, Message> {
-    let line_height = design::TEXT_BODY * 1.4;
-    let theme = cosmic::theme::active();
-    let spans: Vec<iced::widget::text::Span<'a, ()>> = quote
-        .code()
-        .split_inclusive('\n')
-        .map(|line| {
-            let span = iced::widget::text::Span::new(line.to_owned());
-            let tone = match line.as_bytes().first().filter(|_| quote.signs()) {
-                Some(b'+') => design::added_text(&theme).color,
-                Some(b'-') => design::removed_text(&theme).color,
-                _ => None,
-            };
-            span.color_maybe(tone)
-        })
-        .collect();
-    let code = iced::widget::rich_text(spans)
-        .font(iced::Font::MONOSPACE)
-        .size(design::TEXT_BODY)
-        .line_height(iced::Pixels(line_height))
-        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-        .width(Length::Fill);
-    let mut lines: Vec<Element<'a, Message>> = vec![code.into()];
-    if let Some(note) = quote.note() {
-        lines.push(
-            design::caption(note.to_owned())
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .into(),
-        );
-    }
-    widget::container(
-        widget::scrollable(
-            widget::column::with_children(lines)
-                .spacing(step::GAP_S)
-                .padding(design::with_vertical_rail(iced::Padding::from([
-                    step::GAP_S,
-                    step::GAP_M,
-                ]))),
-        )
-        .id(card_control_id(card, &format!("chat-quote-lines-{index}"))),
-    )
-    .max_height(QUOTE_LINES_SHOWN * line_height + 2.0 * step::GAP_S)
-    .width(Length::Fill)
-    .class(design::surface(
-        Some(design::sunken),
-        [design::RADIUS_S; 4],
-        true,
-    ))
-    .into()
-}
-
 impl Runtime {
     /// The page of history this conversation is waiting on, if any.
     pub(super) fn paging(&self) -> Option<Page> {
@@ -439,10 +384,10 @@ impl Runtime {
             .wrap()
             .vertical_spacing(step::GAP_S)
             .into();
-        let lines = self
-            .composer
-            .open_quote()
-            .map(|(index, quote)| quoted_lines(target.card, index, quote));
+        let lines = self.composer.open_quote().map(|(index, quote)| {
+            let id = card_control_id(target.card, &format!("chat-quote-lines-{index}"));
+            quoted_lines(id, quote)
+        });
         Some(
             widget::column::with_children(std::iter::once(tiles).chain(lines).collect::<Vec<_>>())
                 .spacing(step::GAP_S)
