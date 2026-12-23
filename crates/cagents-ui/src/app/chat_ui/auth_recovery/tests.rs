@@ -316,6 +316,10 @@ fn is_open(app: &Cagents, card: CardId) -> bool {
     app.card_state(card)
         .is_some_and(|state| state.existence.is_open())
         && !app.closes_out_of_sight(card)
+        && app
+            .workspace
+            .pending_close()
+            .is_none_or(|close| close.unmounting != card)
 }
 
 /// Answers the release that closing `sign_in`'s tab waits for.

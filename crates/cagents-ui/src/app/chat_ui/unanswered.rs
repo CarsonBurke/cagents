@@ -114,7 +114,7 @@ impl Runtime {
                 design::warning_color,
             )
         };
-        let (heading, guidance, label, name, message) = match self.unanswered()? {
+        let (heading, guidance, label, explanation, message) = match self.unanswered()? {
             Unanswered::Untouched => {
                 let whole = self.last_message().is_some();
                 (
@@ -142,7 +142,7 @@ impl Runtime {
             .filter(|_| self.composer_is_untouched())
             .map(|message| {
                 crate::ui_controls::button::primary(label)
-                    .name(name)
+                    .description(explanation)
                     .id(send_again_id(self.target.card))
                     .on_press(action(message))
                     .into()
