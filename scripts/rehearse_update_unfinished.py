@@ -251,9 +251,12 @@ def verify_unsent(rehearsal, visible, label):
 
 
 def inventory(rehearsal):
-    """The channels and the open seeded agents, by name."""
+    """The channels with a title and the open seeded agents, by name.
+
+    A window makes an untitled channel for a terminal without one, and removes
+    it again with the terminal."""
     code, channels = rehearsal.cli('channel', 'list', check=False)
-    titles = sorted(row['title'] or '' for row in data(channels).get('channels') or [])
+    titles = sorted(row['title'] for row in data(channels).get('channels') or [] if row['title'])
     return {'exit': code, 'channels': titles,
             'agents': sorted(agent.get('name') or agent['id'] for agent in rehearsal.listed_agents(start=True))}
 

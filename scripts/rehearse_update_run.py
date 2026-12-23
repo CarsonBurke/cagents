@@ -3261,7 +3261,9 @@ class Rehearsal:
             code, _ = self.call('compare','before','after',timeout=30,check=False)
             if code:
                 self.errors.append('comparison found regressions or missing evidence; see comparison step')
-            if args.restart_after_update and not self.errors:
+            # A terminal the comparison misses says nothing of what a restart
+            # keeps, so only another failure skips it.
+            if args.restart_after_update and len(self.errors) == bool(code):
                 self.restart_after_update(args.new_version,reopened)
                 self.verify_unfinished('restarted')
             if args.reopen_existing_only and not self.errors:
