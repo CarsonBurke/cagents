@@ -70,6 +70,7 @@ pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, Messa
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
 pub(super) mod automation_prompts;
 pub(in crate::host) mod automation_steward;
+pub(in crate::host) mod usage;
 mod native_actor;
 mod native_actor_collection;
 mod native_actor_retirement;

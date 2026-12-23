@@ -374,6 +374,11 @@ pub fn service_label(service: &str) -> String {
 /// `PI_CODING_AGENT_DIR` is taken from the home directory, since Omp's own
 /// working directory is not known here.
 pub fn database(environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    data_root(environment).map(|root| root.join("agent.db"))
+}
+
+/// Where Omp keeps its data, among it its sessions; see [`database`].
+pub fn data_root(environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     const READ: [&str; 5] = [
         "OMP_PROFILE",
         "PI_PROFILE",
@@ -393,7 +398,7 @@ pub fn database(environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf>
             .collect(),
     };
     let root = crate::agent::omp_data_root(&launch, &home)?;
-    root.is_absolute().then(|| root.join("agent.db"))
+    root.is_absolute().then_some(root)
 }
 
 #[cfg(feature = "host")]

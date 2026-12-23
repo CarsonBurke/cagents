@@ -8,12 +8,13 @@
 //! A report is made from the counts alone ([`report`]).
 mod count;
 mod find;
+mod locate;
 pub mod read;
 pub mod report;
 pub mod split;
 pub mod store;
 
-pub use count::{Counter, Sweep};
+pub use count::{Counter, SETTLING_MS, Sweep};
 pub use find::Root;
 pub use store::{Live, Turn};
 

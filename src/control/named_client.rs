@@ -191,6 +191,22 @@ impl ControlClient {
         Ok(reply.map(|reply| reply.0))
     }
 
+    /// Reads what every conversation the computer has records of used.
+    /// `Ok(None)` from a daemon that predates it, which is sent nothing.
+    pub fn usage_report(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        query: crate::usage::Query,
+    ) -> Result<Option<crate::usage::Report>, ControlError> {
+        use crate::terminal_ipc::named::UsageReport;
+        if !self.supports(UsageReport::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let reply = self.request_named(UsageReport { authority, query })?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
     /// `authority` as the selected device knows it: a hosted session's
     /// capability there, proved as an agent request's is.
     fn device_authority(

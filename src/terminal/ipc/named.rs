@@ -457,6 +457,24 @@ impl Operation for CandidateItems {
     type Reply = CandidateItemsReply;
 }
 
+/// Reads what every conversation this computer has records of used over a
+/// period. JSON, so a field added later is left out by a peer that doesn't
+/// know it. A daemon without this capability is sent nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageReport {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub query: crate::usage::Query,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageReportReply(#[serde(with = "automation_reply_json")] pub crate::usage::Report);
+
+impl Operation for UsageReport {
+    const CAPABILITY: Capability = Capability::UsageReport;
+    type Reply = UsageReportReply;
+}
+
 /// A root Antigravity hook reports whether the lead has a turn in progress.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct TerminalHookActivity {
@@ -1791,6 +1809,91 @@ mod tests {
             ],
         }]);
         exchange_matches_its_recording(318, &request, &reply);
+    }
+
+    #[test]
+    fn usage_report_frames_match_the_recording() {
+        use crate::{agent::Provider, usage::*};
+
+        let figures = Figures {
+            share: 0.75,
+            helpers_share: 0.5,
+            conversations: 2,
+            helpers: 6,
+            responses: 40,
+            tokens: Tokens {
+                input: 1_000,
+                cached: 90_000,
+                cache_written: 8_000,
+                output: 2_000,
+            },
+            reported_microusd: Some(120_000),
+            estimated_microusd: Some(45_000),
+            unpriced_tokens: 7,
+        };
+        let request = UsageReport {
+            authority: crate::agent_execution::Authority::default(),
+            query: Query {
+                days: vec![1_000, 86_401_000, 172_801_000],
+                by: Breakdown::Project,
+                account: Some("claude:/home/reader/.claude".into()),
+                outside: false,
+            },
+        };
+        let reply = UsageReportReply(Report {
+            coverage: Coverage {
+                at_ms: Some(172_800_000),
+                since_ms: Some(86_400_000),
+                left: 3,
+            },
+            total: figures,
+            groups: vec![Group {
+                name: "shop".into(),
+                directory: Some("/shop".into()),
+                provider: None,
+                figures,
+                days: vec![0.25, 0.5],
+                parts: vec![Part {
+                    kind: PartKind::Worktree,
+                    name: "cart".into(),
+                    figures,
+                    others: 0,
+                }],
+                others: 0,
+            }],
+            conversations: vec![Conversation {
+                provider: Provider::Claude,
+                session: "11111111-1111-4111-8111-111111111111".into(),
+                title: Some("Keep the cart after signing in".into()),
+                hosted: true,
+                project: "shop".into(),
+                worktree: Some("cart".into()),
+                models: vec!["claude-opus-5-6".into()],
+                from_ms: 86_400_000,
+                until_ms: 90_000_000,
+                figures,
+            }],
+            accounts: vec![Account {
+                key: "claude:/home/reader/.claude".into(),
+                provider: Provider::Claude,
+                figures,
+                week: Some(Week {
+                    used: 0.4,
+                    resets_at_ms: Some(400_000_000),
+                    split: Split::Explained {
+                        groups: vec![("shop".into(), 0.3)],
+                        elsewhere: 0.1,
+                    },
+                }),
+            }],
+            missing: vec![Missing {
+                provider: Provider::Antigravity,
+                reason: MissingReason::NotKept,
+                conversations: 1,
+            }],
+            unpriced: vec!["house-model".into()],
+        });
+        exchange_matches_its_recording(322, &request, &reply);
     }
 
     /// Frames an exchange under protocol `version` and compares it with the

@@ -12,7 +12,8 @@ use crate::terminal_ipc::named::{
     NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
     PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
     ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
-    TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
+    TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply,
+    WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -472,6 +473,30 @@ fn dispatch(
                     // Refused as the baseline read's sentence is.
                     .map_err(|error| super::agent_acceptance_refusal(error.into()))?;
             reply::<SessionListing>(frame, proof, listing, Vec::new())
+        }
+        Some(UsageReport::CAPABILITY) => {
+            use crate::agent_execution::{Operation, directory::Scope};
+            let UsageReport { authority, query } = payload::<UsageReport>(frame)?;
+            {
+                let gate = control_gate(host);
+                let _shared = gate.shared();
+                // It names the same sessions as listing all of them does.
+                admit_shared_request(
+                    host,
+                    client_id,
+                    &ClientRequest::Agent {
+                        authority,
+                        operation: Operation::SessionsWithPlacement(Scope::All),
+                    },
+                )?;
+            }
+            // The connection runs on a blocking thread, and the counts have
+            // a file of their own, so adding them up needs no admission lock.
+            let report =
+                super::super::agent_execution::usage::report(host, &query).map_err(|message| {
+                    ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                })?;
+            reply::<UsageReport>(frame, proof, UsageReportReply(report), Vec::new())
         }
         Some(CandidateRevision::CAPABILITY) => {
             payload::<CandidateRevision>(frame)?;

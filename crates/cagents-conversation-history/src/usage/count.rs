@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 const BUDGET: u64 = 4 << 20;
 /// How long after it was made a response is counted. A conversation cagents
 /// started moments ago may not be known yet to be one whose cost is reported.
-const SETTLING_MS: i64 = 60_000;
+pub const SETTLING_MS: i64 = 60_000;
 /// How often the progress is saved while transcripts are read.
 const PROGRESS_MS: i64 = 1_000;
 

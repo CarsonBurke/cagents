@@ -845,6 +845,22 @@ impl SharedChatPresentation {
             .collect()
     }
 
+    /// The chats whose provider runs, each with what it was launched as.
+    pub(in crate::host) fn running_sessions(
+        &self,
+    ) -> Vec<(TerminalId, crate::chat::Launch, Handle)> {
+        self.snapshot_streams()
+            .into_iter()
+            .filter_map(|(id, stream)| {
+                let guard = stream.lock();
+                guard
+                    .handle
+                    .provider_running()
+                    .then(|| (id, guard.session.launch.clone(), guard.handle.clone()))
+            })
+            .collect()
+    }
+
     pub(in crate::host) fn handle(&self, id: TerminalId) -> Option<Handle> {
         let stream = self.stream(id)?;
         let guard = stream.lock();

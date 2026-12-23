@@ -1968,6 +1968,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         if let Err(error) = agent_execution::account_workload::start(&host) {
             tracing::warn!(%error, "how fast accounts are used will not be learned");
         }
+        if let Err(error) = agent_execution::usage::start(&host) {
+            tracing::warn!(%error, "what conversations use will not be counted");
+        }
         // The first daemon of a boot, if the person opted in, resumes what
         // an earlier boot ran beside the accept loop.
         let resume_host = Arc::downgrade(&host);
