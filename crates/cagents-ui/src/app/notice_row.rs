@@ -201,6 +201,8 @@ struct Answer<'a> {
     severity: NoticeSeverity,
     message: Cow<'a, str>,
     actions: Vec<NoticeAction>,
+    /// Whether Notices says more of it than the row does.
+    detailed: bool,
     /// How many other answers wait in Notices.
     more: usize,
 }
@@ -440,6 +442,8 @@ impl Cagents {
                     } else {
                         Vec::new()
                     },
+                    // A failure's words may not fit the row either.
+                    detailed: entry.notice.severity.is_failure() || entry.notice.details.is_some(),
                     more: answers.len() - 1 - alike,
                 })
             }
@@ -450,6 +454,7 @@ impl Cagents {
                     severity: stop.severity,
                     message: Cow::Owned(stop.message),
                     actions: stop.actions,
+                    detailed: stop.severity.is_failure(),
                     more: answers.len() - 1,
                 })
             }
@@ -606,11 +611,8 @@ impl Cagents {
                 )
             })
             .collect();
-        // A failure always has more to say than fits the row.
         let rest: Option<(Cow<'static, str>, Cow<'static, str>)> = match answer.more {
-            0 if answer.severity.is_failure() => {
-                Some(("Details".into(), "Show the details in Notices".into()))
-            }
+            0 if answer.detailed => Some(("Details".into(), "Show the details in Notices".into())),
             0 => None,
             more => Some((
                 format!("and {more} more").into(),
@@ -747,6 +749,33 @@ mod tests {
         assert_eq!(app.notices.len(), 31, "hidden is not dismissed");
         drop(app.update(Message::NoticeRow(Action::DismissAlike(first))));
         assert_eq!(app.notices.len(), 1);
+    }
+
+    /// A confirmation that says where the person's work went waits for them,
+    /// and leads to how to get it back.
+    #[test]
+    fn a_kept_confirmation_stays_and_offers_its_details() {
+        let mut app = app();
+        let start = Instant::now();
+        app.notices.record_at(
+            TransientNotice::success(Raised::Asked, "Worktree deleted. Unsaved work is kept.")
+                .with_details("git branch NAME saved^1")
+                .until_dismissed(),
+            start,
+        );
+        app.notices
+            .expire(start + NOTICE_SUCCESS_LIFETIME + Duration::from_secs(60));
+        app.settle_notice_row();
+        assert!(says(&app).is_some());
+        assert!(
+            accessible_nodes(
+                &mut app.notice_row(),
+                &headless_renderer(),
+                iced::Size::new(900.0, CONTROL_HEIGHT),
+            )
+            .iter()
+            .any(|node| node.node().label() == Some("Show the details in Notices"))
+        );
     }
 
     #[test]

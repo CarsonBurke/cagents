@@ -2225,7 +2225,9 @@ fn worktree_execution_adopts_into_exact_strip_without_a_channel_or_focus_change(
         crate::app::project_ui::Action::Deleted {
             capture: Box::new(app.capture_worktree_removal(&deletion)),
             target: deletion,
-            result: Err("fixture deletion refused".into()),
+            result: Err(crate::app::worktree_deletion::Failure::retry(
+                "fixture deletion refused",
+            )),
         },
     )));
     app.chrome_ui

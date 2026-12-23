@@ -247,6 +247,9 @@ pub(super) struct TransientNotice {
     /// Daemon attention notice mirrored into this in-app notice, so dismissing
     /// or viewing it acknowledges it in the daemon's durable journal too.
     pub(super) daemon_notice_id: Option<uuid::Uuid>,
+    /// Whether a confirmation stays until it is dismissed, because it says
+    /// something the reader may need later, such as where their work is.
+    pub(super) kept: bool,
 }
 
 /// Notices retained for review. Bounded because nothing else bounds them: the
@@ -693,6 +696,7 @@ impl TransientNotice {
             close_kept_while: None,
             merged_worktree_fingerprint: None,
             daemon_notice_id: None,
+            kept: false,
         }
     }
 
@@ -707,6 +711,7 @@ impl TransientNotice {
             close_kept_while,
             merged_worktree_fingerprint,
             daemon_notice_id,
+            kept,
         } = self;
         *severity == other.severity
             && *message == other.message
@@ -715,12 +720,20 @@ impl TransientNotice {
             && *close_kept_while == other.close_kept_while
             && *merged_worktree_fingerprint == other.merged_worktree_fingerprint
             && *daemon_notice_id == other.daemon_notice_id
+            && *kept == other.kept
+    }
+
+    /// Keeps the notice until it is dismissed; see [`Self::kept`].
+    pub(super) fn until_dismissed(mut self) -> Self {
+        self.kept = true;
+        self
     }
 
     /// How long the notice stays when nobody dismisses it: `None` for a
-    /// failure, which waits for them, and for work still under way.
+    /// failure and what is [kept](Self::kept), which wait for them, and for
+    /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
-        (self.severity == NoticeSeverity::Success).then(|| match self.key {
+        (self.severity == NoticeSeverity::Success && !self.kept).then(|| match self.key {
             Some(NoticeKey::PaneMoved) => NOTICE_OFFER_LIFETIME,
             _ => NOTICE_SUCCESS_LIFETIME,
         })
@@ -945,6 +958,16 @@ pub(super) fn notice_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a,
         .width(Length::Fill)
         .into()
 }
+
+/// What a confirmation would lose, in the warning color.
+pub(super) fn notice_warning<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    widget::text::body(text)
+        .class(cosmic::theme::Text::Custom(design::warning_text))
+        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .into()
+}
+
 /// The command a notice ends with, on its own line across the notice's
 /// whole width, with a control, `copy_id`, that copies it (see
 /// [`command_text`]).

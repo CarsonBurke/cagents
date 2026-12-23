@@ -200,6 +200,7 @@ mod worktrees_pane;
 use workspace_model_sync::{TestModelRequests, test_model_channel};
 mod slots;
 mod workspace_switcher;
+mod worktree_deletion;
 mod worktree_dialog;
 mod worktree_operations;
 mod worktree_ui;
