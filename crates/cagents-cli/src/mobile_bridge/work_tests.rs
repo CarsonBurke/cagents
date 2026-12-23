@@ -506,10 +506,8 @@ fn options_offer_what_a_new_conversation_on_the_desktop_offers() {
         .collect();
     // Policy in the project forbids bypassing permissions.
     assert_eq!(modes, ["manual", "acceptEdits", "auto", "plan", "dontAsk"]);
-    assert_eq!(
-        claude.offer.default_permission_mode.as_deref(),
-        Some("acceptEdits")
-    );
+    // Accepting edits unasked was only used last, in a chat on the computer.
+    assert_eq!(claude.offer.default_permission_mode, None);
     // The model and effort last chosen, while no list says otherwise.
     assert_eq!(claude.offer.model.as_deref(), Some("opus"));
     assert_eq!(claude.offer.reasoning.as_deref(), Some("high"));
@@ -581,7 +579,32 @@ fn options_say_when_a_stricter_mode_stands_in_and_when_one_must_be_chosen() {
         };
         options.providers.into_iter().next().unwrap().offer
     };
+    // Loose modes that were only used last aren't offered to start in, nor
+    // said to be replaced.
+    for loose in ["acceptEdits", "auto", "bypassPermissions"] {
+        computer
+            .settings
+            .set_chat_permission_mode(Provider::Claude, loose);
+        let left_out = claude(&computer);
+        assert_eq!(left_out.default_permission_mode, None, "{loose}");
+        assert_eq!(left_out.permission_mode_replaced, None, "{loose}");
+        assert!(!left_out.must_choose_permission_mode, "{loose}");
+    }
+    computer
+        .settings
+        .set_chat_permission_mode(Provider::Claude, "manual");
+    assert_eq!(
+        claude(&computer).default_permission_mode.as_deref(),
+        Some("manual")
+    );
+
+    // Set as the default, one is.
+    computer.settings.new_agents.start_with = cagents::settings::StartWith::Fixed;
+    computer
+        .settings
+        .set_chat_permission_mode(Provider::Claude, "acceptEdits");
     let kept = claude(&computer);
+    assert_eq!(kept.default_permission_mode.as_deref(), Some("acceptEdits"));
     assert_eq!(kept.permission_mode_replaced, None);
     assert!(!kept.must_choose_permission_mode);
 

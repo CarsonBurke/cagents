@@ -201,7 +201,8 @@ impl Runtime {
 
     /// Says what stands in here for the person's choices for new chats, or
     /// that nothing does any longer. What else holds of the pane is told
-    /// first. It appears only over an empty composer, so it never moves the
+    /// first, except that the account doesn't list its model: that can wait,
+    /// and what is said here can be what the draft can't start without. It appears only over an empty composer, so it never moves the
     /// text someone is writing.
     pub(super) fn note_replaced(&mut self, replaced: Vec<crate::new_agents::Replaced>) {
         let is_replaced = |state: &Standing| matches!(state, Standing::Replaced(_));
@@ -223,7 +224,11 @@ impl Runtime {
             .composer_notes
             .standing
             .as_ref()
-            .is_some_and(|(state, _)| !is_replaced(state) && self.still(state));
+            .is_some_and(|(state, _)| {
+                !is_replaced(state)
+                    && !matches!(state, Standing::Unlisted { .. })
+                    && self.still(state)
+            });
         if told_first || !shown && self.composer_has_draft() {
             return;
         }

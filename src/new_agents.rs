@@ -598,6 +598,31 @@ impl Defaults {
             dropped: Some(chosen),
         }
     }
+
+    /// The permission mode to offer for a new agent of `provider` away from
+    /// this computer's windows, as the phone does: [`Self::permission_mode`],
+    /// except that one only used last is left to the provider's own default
+    /// where it applies edits or runs commands unasked. What was allowed in
+    /// one conversation at the desk isn't allowed from elsewhere too unless
+    /// the person set it as their default.
+    pub fn permission_mode_elsewhere<'a>(
+        &'a self,
+        provider: Provider,
+        offered: &'a [String],
+    ) -> Permission<'a> {
+        let only_used_last = self
+            .chosen_permission_mode(provider)
+            .filter(|_| !self.are_set());
+        if only_used_last.is_some_and(|mode| {
+            crate::agent_execution::permission::acts_unasked(provider, mode) == Some(true)
+        }) {
+            return Permission {
+                mode: None,
+                dropped: None,
+            };
+        }
+        self.permission_mode(provider, offered)
+    }
 }
 
 #[cfg(test)]
@@ -670,6 +695,59 @@ mod tests {
         );
         let set = there(StartWith::Fixed);
         assert_eq!(Defaults::for_window(&settings, Some(&set)), set);
+    }
+
+    /// For every provider, only a mode that asks first follows the person
+    /// from the desk to their phone, unless they set it as their default.
+    #[test]
+    fn a_loose_mode_only_used_last_is_never_offered_elsewhere() {
+        let strict = [
+            (Provider::Claude, &["manual", "dontAsk"][..]),
+            (Provider::Codex, &["readOnly"][..]),
+        ];
+        for provider in Provider::ALL {
+            let offered = permission_mode::draft_modes(provider);
+            for mode in offered.iter().filter(|mode| *mode != permission_mode::PLAN) {
+                let acts = crate::agent_execution::permission::acts_unasked(provider, mode)
+                    .unwrap_or_else(|| panic!("{provider:?} {mode} has no rank"));
+                if let Some((_, strict)) = strict.iter().find(|(of, _)| *of == provider) {
+                    assert_eq!(
+                        acts,
+                        !strict.contains(&mode.as_str()),
+                        "{provider:?} {mode}"
+                    );
+                }
+                assert!(
+                    acts || !permission_mode::skips_approvals(mode),
+                    "{provider:?} {mode}"
+                );
+                let mut settings = AppSettings::default();
+                settings.set_chat_permission_mode(provider, mode);
+                let used_last = Defaults::of(&settings);
+                let permission = used_last.permission_mode_elsewhere(provider, &offered);
+                assert_eq!(
+                    permission.mode,
+                    (!acts).then_some(mode.as_str()),
+                    "{provider:?} {mode}"
+                );
+                // Nothing stands in for it and nothing has to be chosen.
+                assert_eq!(permission.dropped, None, "{provider:?} {mode}");
+                assert_eq!(
+                    used_last.permission_mode_elsewhere(provider, &[]).dropped,
+                    (!acts).then_some(mode.as_str()),
+                    "{provider:?} {mode}"
+                );
+
+                settings.new_agents.start_with = StartWith::Fixed;
+                assert_eq!(
+                    Defaults::of(&settings)
+                        .permission_mode_elsewhere(provider, &offered)
+                        .mode,
+                    Some(mode.as_str()),
+                    "{provider:?} {mode}"
+                );
+            }
+        }
     }
 
     #[test]

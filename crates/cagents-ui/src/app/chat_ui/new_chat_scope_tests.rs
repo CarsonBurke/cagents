@@ -616,6 +616,53 @@ fn a_received_chat_opens_in_the_project_of_the_same_name() {
     assert!(runtime.scope_refusal().is_none());
 }
 
+/// The permissions new chats start with here are no choice made for the chat,
+/// so they never replace the ones set on the device it goes to.
+#[test]
+fn a_handed_over_chat_brings_only_permissions_chosen_for_it() {
+    for provider in [Provider::Claude, Provider::Codex, Provider::Muse] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        add_project(&mut app, "acme-api", API);
+        let (loose, strict) = match provider {
+            Provider::Codex => ("yolo", "readOnly"),
+            _ => ("bypassPermissions", "manual"),
+        };
+        app.settings.set_chat_permission_mode(provider, loose);
+        let card = draft_chat_in(&mut app, provider, Path::new(API));
+        let carried = |app: &Cagents| app.portable_chat(chat_runtime(app, card)).permission_mode;
+        assert_eq!(carried(&app), None, "{provider:?}");
+
+        let target = chat_runtime(&app, card).target;
+        drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
+        drop(app.handle_chat_ui(Action::PermissionMode(target, strict.into())));
+        assert_eq!(carried(&app).as_deref(), Some(strict), "{provider:?}");
+    }
+}
+
+/// A chat whose permissions this device doesn't offer never falls back to a
+/// freer default of the device's.
+#[test]
+fn a_received_chat_never_gains_permissions_it_was_not_given() {
+    let Fixture { mut app, .. } = new_chat();
+    app.settings.new_agents.start_with = crate::settings::StartWith::Fixed;
+    app.settings
+        .set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+    let mut chat = received(Some("web-shop"));
+    chat.permission_mode = Some("futureMode".into());
+    assert!(app.open_received_chat(&chat).is_some());
+    assert!(received_draft(&app).must_choose_permission_mode());
+
+    let Fixture { mut app, .. } = new_chat();
+    chat.permission_mode = Some("manual".into());
+    assert!(app.open_received_chat(&chat).is_some());
+    let runtime = received_draft(&app);
+    assert!(runtime.draft_mode_chosen);
+    assert_eq!(
+        app.portable_chat(runtime).permission_mode.as_deref(),
+        Some("manual")
+    );
+}
+
 #[test]
 fn a_received_chat_whose_project_is_not_here_asks_before_it_is_sent() {
     let Fixture { mut app, shop, .. } = new_chat();

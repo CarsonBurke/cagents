@@ -1048,6 +1048,11 @@ themselves:
 | `permission_mode_replaced` | Why `default_permission_mode` isn't the mode chosen. It is the nearest stricter one the agent can start in, never a freer one. |
 | `must_choose_permission_mode` | `true` when nothing it can start in is known to be as strict. There is then no `default_permission_mode`: have the person choose one before they can send. The computer refuses a start that names none where the mode was set as their default, but can't tell where it was only the one used last. |
 
+A mode that lets the agent edit or run commands without asking is a
+`default_permission_mode` only where the person set it as their default for new
+chats. One they only used last on the computer is left out, with nothing said
+to stand in for it, and the agent then starts in the provider's own default.
+
 With the `start_choices` feature, a provider also says what the person can
 choose for the agent, as the desktop's new conversation offers it:
 
@@ -1121,7 +1126,7 @@ default, never what the computer remembers, so send what was shown. An absent
 `permission_mode` is the default the person set for new chats, or the nearest
 stricter one. Where new chats start with what was used last instead, it is the
 provider's own default: the mode last used is only ever offered, as
-`default_permission_mode`, and never applied unseen. `permission_mode` must
+`default_permission_mode` and never a loose one, and never applied unseen. `permission_mode` must
 be one the provider offers, and a mode policy forbids is `not_allowed`.
 `model` must be one the provider lists or, while the computer doesn't know
 its list, the `model` `work.options` offered, and `reasoning` an effort that

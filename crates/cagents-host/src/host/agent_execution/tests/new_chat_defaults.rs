@@ -99,6 +99,37 @@ impl Starts {
         )
     }
 
+    /// The agent an automation saved without a mode starts when it is due.
+    fn automation(&self) -> Agent {
+        let Destination::New(spec) = &self.request.destination else {
+            unreachable!()
+        };
+        let definition = serde_json::from_value(serde_json::json!({
+            "name": "Nightly", "prompt": "Review", "agent": spec,
+            "schedule": {"pattern": {"daily": {"hour": 9, "minute": 0}}, "timezone": "UTC"},
+            "session_mode": "fresh", "precheck": null,
+        }))
+        .unwrap();
+        let registry = registry(&self.host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        let identity = crate::automations::DirectoryIdentity {
+            device: 1,
+            inode: 1,
+        };
+        let automation = registry
+            .create_automation(definition, 100, identity)
+            .unwrap();
+        let trigger = crate::automations::Trigger::Manual {
+            request: uuid::Uuid::new_v4(),
+        };
+        registry
+            .claim_automation(automation.id, 1, None, trigger, None, true, None, 200)
+            .unwrap()
+            .accepted
+            .unwrap()
+            .agent
+    }
+
     fn finished(&self, agent: AgentId) -> Agent {
         let registry = registry(&self.host).unwrap();
         let run = registry.lock().unwrap().latest_agent_run(agent).unwrap();
@@ -151,6 +182,9 @@ fn a_default_the_person_set_reaches_every_start_of_theirs_and_no_agent_s() {
     // provider's own.
     assert_eq!(named(&starts.phone()), (None, None, mode));
     assert_eq!(named(&starts.comment()), set);
+    // An automation runs with what it was saved with, so a default set since
+    // never frees one nobody is looking at.
+    assert_eq!(named(&starts.automation()), (None, None, None));
     // An agent's agent takes that agent's mode, however free the default.
     assert_eq!(
         named(&starts.child()),

@@ -363,6 +363,13 @@ pub fn asks(provider: Provider, mode: &str) -> Option<bool> {
     Mode::parse(provider, mode).map(Mode::asks)
 }
 
+/// Whether an agent of `provider` in `mode`, as its drafts name it, applies
+/// edits or runs commands that nobody approved, when cagents can rank it.
+pub fn acts_unasked(provider: Provider, mode: &str) -> Option<bool> {
+    let mode = crate::chat::permission_mode::spec_mode(provider, mode);
+    Mode::parse(provider, mode).map(|mode| mode.tier() > Tier::Ask)
+}
+
 /// Whether `mode` lets an agent of `provider` do no more than `chosen` does,
 /// both as its drafts name them. A mode cagents can't rank is only ever
 /// within itself.

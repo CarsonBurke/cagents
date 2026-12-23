@@ -1330,3 +1330,42 @@ fn a_device_s_set_defaults_start_its_windows_chats() {
     settle_draft_permission(&mut app, card);
     assert_eq!(draft_mode(&app, card), both("acceptEdits"));
 }
+
+/// Permissions to choose before a chat can start are told over a model its
+/// account doesn't list, which waits its turn.
+#[test]
+fn permissions_to_choose_are_told_before_an_unlisted_model() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    let target = chat_runtime(&app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let account = Account::system(Provider::Claude).id();
+    let unlisted = || {
+        Some((
+            composer_note::Standing::Unlisted {
+                account: account.clone(),
+                model: "early".into(),
+                kept: true,
+            },
+            "Work doesn't list early.".to_owned(),
+        ))
+    };
+    Arc::make_mut(&mut runtime.snapshot).selected_model = Some("early".into());
+    let choose = crate::new_agents::Replaced::Permission {
+        provider: Provider::Claude,
+        chosen: "retired".into(),
+        used: None,
+    };
+    let said = choose.sentence(crate::new_agents::Subject::ThisOne);
+
+    runtime.note_unlisted_model(unlisted());
+    runtime.note_replaced(vec![choose.clone()]);
+    runtime.note_unlisted_model(unlisted());
+    assert_eq!(runtime.composer_note(), Some(said.as_str()));
+    assert_eq!(runtime.noted_replacement(), Some(&choose));
+
+    runtime.note_replaced(Vec::new());
+    runtime.note_unlisted_model(unlisted());
+    assert_eq!(runtime.composer_note(), Some("Work doesn't list early."));
+    assert_eq!(runtime.noted_replacement(), None);
+}

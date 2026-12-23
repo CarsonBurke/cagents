@@ -207,7 +207,7 @@ impl Cagents {
 
 /// Whether the draft `session` still has the permissions `defaults` gave it,
 /// rather than ones picked for it.
-fn starts_as_a_new_one_would(session: &chat::Session, defaults: &Defaults) -> bool {
+pub(super) fn starts_as_a_new_one_would(session: &chat::Session, defaults: &Defaults) -> bool {
     let provider = session.launch.provider;
     let mut fresh = session.clone();
     let recipe = &mut fresh.launch.recipe;

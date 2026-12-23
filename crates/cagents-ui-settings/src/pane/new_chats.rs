@@ -114,7 +114,7 @@ fn start_with<'a>(chats: &NewChats) -> Setting<'a, Action> {
             if window {
                 "Changing the agent, model or permissions in a chat changes what the next one starts with, here and on this computer."
             } else {
-                "Changing the agent, model or permissions in a chat changes what the next one starts with, here and on your phone. Comments and the command line use each agent’s own settings."
+                "Changing the agent, model or permissions in a chat changes what the next one starts with, here and on your phone. Permissions that let an agent act without asking stay in the chats on this computer. Comments and the command line use each agent’s own settings."
             },
         ),
         (

@@ -4865,6 +4865,13 @@ fn a_saved_conversation_goes_on_once_as_an_agent_of_the_person() {
     }
     let (host, request, path) = fixture();
     let root = path.parent().unwrap().to_path_buf();
+    // It is no new chat, so the defaults set for those don't reach it.
+    let settings_path = crate::instance::settings_path().unwrap();
+    let mut settings = crate::settings::AppSettings::default();
+    settings.new_agents.start_with = crate::settings::StartWith::Fixed;
+    settings.set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    crate::settings::save(&settings_path, &settings).unwrap();
     let conversation = "f0e49307-af96-4edd-b23f-60b185fe4fea";
     let Destination::New(spec) = &request.destination else {
         unreachable!()
@@ -4902,6 +4909,7 @@ fn a_saved_conversation_goes_on_once_as_an_agent_of_the_person() {
     std::fs::write(&transcript, "").unwrap();
 
     let accepted = submit(&host, &Authority::default(), saved("resume")).unwrap();
+    assert_eq!(accepted.agent.spec.permission_mode, None);
     let run = settled(&host, accepted.run.id);
     assert_eq!(run.state, State::Succeeded, "{run:?}");
     let arguments = std::fs::read_to_string(root.join("claude-arguments")).unwrap();

@@ -804,6 +804,13 @@ impl Cagents {
 
     pub(super) fn portable_chat(&self, runtime: &Runtime) -> NewChat {
         let launch = &runtime.session.launch;
+        // What new chats start with here is no choice made for this one: the
+        // other device's window starts it with what new chats have there.
+        let mode_chosen = runtime.draft_mode_chosen
+            || !new_defaults::starts_as_a_new_one_would(
+                &runtime.session,
+                &self.new_chat_defaults(),
+            );
         NewChat {
             project: self
                 .project_for_directory(&launch.recipe.working_directory)
@@ -812,8 +819,8 @@ impl Cagents {
             provider: launch.provider,
             model: draft_choice::get(&runtime.session),
             permission_mode: match recipe_permission_mode(&launch.recipe, launch.provider) {
-                PermissionPreview::Known(mode) => mode,
-                PermissionPreview::ReadConfig => None,
+                PermissionPreview::Known(mode) if mode_chosen => mode,
+                PermissionPreview::Known(_) | PermissionPreview::ReadConfig => None,
             },
             text: runtime.composer.text(),
         }
@@ -1036,19 +1043,25 @@ impl Cagents {
             .new_draft_session(provider, checkout)
             .inspect_err(|error| tracing::warn!(%error, "could not draft a received chat"))
             .ok()?;
+        let mut mode_chosen = false;
         // A model or mode is one provider's; the fallback keeps its own.
         if provider == chat.provider {
             if let Some(model) = &chat.model {
                 draft_choice::set(&mut session, model);
             }
-            if let Some(mode) = chat.permission_mode.as_deref()
-                && draft_permission_modes(provider)
+            if let Some(mode) = chat.permission_mode.as_deref() {
+                mode_chosen = draft_permission_modes(provider)
                     .iter()
-                    .any(|offered| offered == mode)
-            {
-                let recipe = &mut session.launch.recipe;
-                recipe.environment.remove(REMEMBERED_DRAFT_PERMISSION);
-                set_draft_permission_mode(recipe, provider, mode);
+                    .any(|offered| offered == mode);
+                if mode_chosen {
+                    let recipe = &mut session.launch.recipe;
+                    recipe.environment.remove(REMEMBERED_DRAFT_PERMISSION);
+                    set_draft_permission_mode(recipe, provider, mode);
+                } else {
+                    // This device's own default could allow more than was
+                    // chosen.
+                    start_in_permission_mode(&mut session, Some(mode));
+                }
             }
         }
         if unchosen {
@@ -1072,6 +1085,7 @@ impl Cagents {
             let mut composer = text_editor::Content::with_text(&chat.text);
             composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
             runtime.replace_draft(composer);
+            runtime.draft_mode_chosen = mode_chosen;
             Some(runtime.target)
         } else {
             None

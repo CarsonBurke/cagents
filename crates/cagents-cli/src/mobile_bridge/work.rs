@@ -858,7 +858,8 @@ fn remembered_model(
 }
 
 /// What an agent of `provider` running as `runs_as` in `directory` can start
-/// with, and what the desktop would start it with.
+/// with, and what the desktop would start it with, short of a loose permission
+/// mode it only used last ([`Defaults::permission_mode_elsewhere`]).
 fn offer(
     settings: &AppSettings,
     accounts: &Accounts,
@@ -868,7 +869,7 @@ fn offer(
 ) -> api::StartOffer {
     let defaults = Defaults::of(settings);
     let modes = permission_modes(provider, directory, runs_as);
-    let permission = defaults.permission_mode(provider, &modes);
+    let permission = defaults.permission_mode_elsewhere(provider, &modes);
     let catalog = accounts.catalog(provider, runs_as);
     let gone = |replaced: Replaced| replaced.sentence(Subject::ThisOne);
     let permission_mode_replaced = permission.dropped.map(|chosen| {
