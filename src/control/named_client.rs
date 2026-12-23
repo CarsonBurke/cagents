@@ -77,7 +77,7 @@ impl ControlClient {
             .map(|reply| reply.0))
     }
 
-    /// Reads what each chat was last asked and answered, as far as it changed
+    /// Reads what each chat was last asked and last said, as far as it changed
     /// since `since`; see [`crate::chat::latest`]. `Ok(None)` from a daemon
     /// that keeps no such record.
     pub fn chat_latest(

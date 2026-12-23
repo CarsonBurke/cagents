@@ -315,7 +315,7 @@ impl Operation for ChatUnfinished {
     type Reply = ChatUnfinishedReply;
 }
 
-/// Reads what each chat was last asked and answered, as far as it changed;
+/// Reads what each chat was last asked and last said, as far as it changed;
 /// see [`crate::chat::latest`]. As JSON, so an exchange can gain fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatLatest(#[serde(with = "automation_reply_json")] pub crate::chat::latest::Request);

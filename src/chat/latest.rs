@@ -260,8 +260,27 @@ mod tests {
         delta(&mut state, "c", "Tests ");
         assert!(state.observe_latest(Some(16)));
         assert_eq!(state.latest.said, "Now the cap.");
+        // A provider that sends a message again when it is whole need not go
+        // on from it first.
+        delta(&mut state, "d", "Now by region.");
+        assert!(state.observe_latest(Some(17)));
+        assert_eq!(state.latest.said, "Tests");
+        let whole = Event::Item(Item {
+            started_at: None,
+            id: "d".into(),
+            role: Role::Assistant,
+            content: ItemContent::Text {
+                text: "Now by region.".into(),
+                thinking: false,
+                phase: Phase::Commentary,
+            },
+            at: None,
+        });
+        Arc::make_mut(&mut state.notification_preview).observe(&whole);
+        assert!(state.observe_latest(Some(18)));
+        assert_eq!(state.latest.said, "Now by region.");
         // At rest it is the last message, though a search came after it.
-        delta(&mut state, "c", "pass.");
+        delta(&mut state, "e", "Tests pass.");
         search(&mut state);
         state.busy = false;
         state.finished_at = Some(20);

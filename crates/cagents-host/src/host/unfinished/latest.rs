@@ -184,6 +184,30 @@ mod tests {
         assert_eq!(told(&fresh), [id(3)]);
     }
 
+    /// The view reads this every few seconds, so a read that finds nothing new
+    /// must stay as small however many agents there are.
+    #[test]
+    fn with_200_agents_a_read_carries_only_the_ones_that_changed() {
+        let words = "word ".repeat(crate::notifications::presentation::PREVIEW_LIMIT / 5);
+        let mut exchanges = Exchanges::default();
+        for agent in 0..200 {
+            let mut latest = asked(&words, agent);
+            latest.said = words.clone();
+            exchanges.observe(id(u128::from(agent)), &latest);
+        }
+        let size = |reply: &Reply| serde_json::to_vec(reply).unwrap().len();
+        let first = exchanges.since(None);
+        assert_eq!(first.chats.len(), 200);
+        assert!(size(&first) < 200 * 1024, "{}", size(&first));
+        let same = exchanges.since(Some(first.mark));
+        assert!(size(&same) < 128, "{}", size(&same));
+        let mut latest = asked("One", 1);
+        latest.said = "Reading.".into();
+        exchanges.observe(id(1), &latest);
+        let one = exchanges.since(Some(first.mark));
+        assert!(size(&one) < 512, "{}", size(&one));
+    }
+
     #[test]
     fn what_an_agent_says_on_its_way_is_told_but_not_saved() {
         let mut exchanges = Exchanges::default();

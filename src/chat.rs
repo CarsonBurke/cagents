@@ -1237,7 +1237,7 @@ pub struct Snapshot {
     /// Off the client wire for the same reason as the count.
     #[serde(skip)]
     pub worked_at_exit: Option<bool>,
-    /// What it was last asked and answered, as this process saw it. Off the
+    /// What it was last asked and last said, as this process saw it. Off the
     /// client wire for the same reason as the commands.
     #[serde(skip)]
     pub latest: std::sync::Arc<latest::Latest>,

@@ -13,8 +13,8 @@ pub struct Preview {
     id: String,
     text: String,
     final_response: bool,
-    /// The last message the agent went on from, in a line. A message still
-    /// arriving is only in `text`.
+    /// The last message that arrived whole, in a line. One still arriving is
+    /// only in `text`.
     said: String,
     /// The message `said` is, and how much of it had arrived.
     #[cfg(feature = "host")]
@@ -106,12 +106,18 @@ impl Preview {
                     if self.final_response && *phase != Phase::Final {
                         return;
                     }
-                    if self.id != item.id {
+                    // An item for a message that was arriving is all of it. A
+                    // new one may only be how it opens.
+                    let whole = self.id == item.id;
+                    if !whole {
                         self.settle();
                     }
                     self.id = bounded(&item.id, 1024);
                     self.text = bounded(text, RETAINED_BYTES);
                     self.final_response = *phase == Phase::Final;
+                    if whole {
+                        self.settle();
+                    }
                 }
                 ItemContent::Command { label, status, .. } => {
                     self.settle();
@@ -157,8 +163,8 @@ impl Preview {
         }
     }
 
-    /// The agent went on from the message in `text`, so it is worded: once,
-    /// unless more of it came since.
+    /// The message in `text` is whole, or the agent went on from it, so it is
+    /// worded: once, unless more of it came since.
     fn settle(&mut self) {
         if self.text.is_empty() || (self.settled.1 == self.text.len() && self.settled.0 == self.id)
         {

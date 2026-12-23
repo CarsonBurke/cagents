@@ -90,13 +90,25 @@ tool() {
          request:{subtype:"can_use_tool",tool_name:$tool,tool_use_id:"tool-@TURN@",input:$input}}'
 }
 
+# A command the agent runs, still at it.
+running() {
+    jq -cn --arg command "$1" '
+        {type:"assistant",uuid:"running-@TURN@",message:{id:"running-@TURN@",role:"assistant",
+         content:[{type:"tool_use",id:"running-tool-@TURN@",name:"Bash",
+                   input:{command:$command,description:"Run the tests"}}],
+         usage:{input_tokens:4200,output_tokens:180}}}'
+}
+
 # written STATE TEXT FILE: the frames the next agent's first turn plays. They
 # replace the last agent's by renaming, so a turn that has opened those keeps
 # them.
 written() {
     {
         case $1 in
-            working) said 'I will start with the tests that cover it.' ;;
+            working)
+                said "${2:-I will start with the tests that cover it.}"
+                running 'cargo test'
+                ;;
             finished) said "$2"; result ;;
             failed) said 'Running the tests.'; result "$2" ;;
             limited) said 'Reading the exporter.'; result "You've hit your limit · resets 6pm" ;;
@@ -196,8 +208,8 @@ cmd_live() {
     agent approval atlas 'Refactor the query parser' 'Split the parser out' 'cargo publish --dry-run'
     agent question atlas 'Rank search results' 'Improve the ranking' 'Should recency outweigh click-through?'
     lead
-    agent working journal 'Resolve sync conflicts' 'Merge edits made on two devices'
-    agent working atlas 'Speed up the index build' 'Make the nightly index faster'
+    agent working journal 'Resolve sync conflicts' 'Merge edits made on two devices' 'Two devices can edit the same line, so I am testing that case first.'
+    agent working atlas 'Speed up the index build' 'Make the nightly index faster' 'Most of the time goes to reading files twice. Measuring a cache.'
     rm -f -- "$frames"
     sleep 5
 }
