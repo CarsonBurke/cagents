@@ -42,11 +42,15 @@ data class PushFacts(
     val subscription: Subscription?,
     /** Whether the distributor turned the phone down, as without Google Play services. */
     val unavailable: Boolean,
+    /** Whether one that did was asked again, and hasn't given an endpoint yet. */
+    val askedAgain: Boolean = false,
     /**
      * The challenge the paired computer drew for this connection, which
      * the phone signs to register or unregister; null while not connected.
      */
     val challenge: String?,
+    /** Whether the computer offers wakes on this connection, but no challenge to sign, so it can't be told of the endpoint. */
+    val unsigned: Boolean = false,
     /**
      * The challenge of the connection the computer last took the
      * registration on. The computer forgets a registration when the phone
@@ -79,6 +83,9 @@ enum class Refusal {
     /** It doesn't have this phone paired, or its key: pairing again fixes it. */
     NotPaired,
 
+    /** It won't send to this endpoint, however often it is asked. */
+    Unsuitable,
+
     /** It couldn't take it now, as when it can't read its settings; the next connection tries again. */
     Failed,
 }
@@ -100,12 +107,29 @@ enum class PushStatus {
 
     /** The computer couldn't take the registration; the next connection tries again. */
     Failed,
+
+    /** The computer won't send to the endpoint the phone's push service gave; nothing changes that but another service. */
+    Unsuitable,
+
+    /** The computer offers wakes in a way this app can't register for. */
+    NeedsUpdate,
 }
 
 object PushPlan {
     /** Whether the phone should be woken: switched on, allowed, and paired with a computer that wakes phones. */
     fun wanted(facts: PushFacts): Boolean =
         facts.enabled && facts.allowed && facts.instance != null && facts.vapid != null && !facts.unavailable
+
+    /** Whether [subscription] is for the paired computer and the key it wakes phones with. */
+    private fun PushFacts.isCurrent(subscription: Subscription): Boolean =
+        subscription.instance == instance && subscription.vapid == vapid
+
+    /** Whether the paired computer has yet to take the endpoint the phone has for it. */
+    fun untold(facts: PushFacts): Boolean {
+        val subscription = facts.subscription?.takeIf { it.ready && facts.isCurrent(it) } ?: return false
+        val fingerprint = facts.fingerprint ?: return false
+        return wanted(facts) && facts.receipt != subscription.receipt(fingerprint)
+    }
 
     /**
      * The next step toward what [facts] call for, or null once there. The
@@ -115,8 +139,7 @@ object PushPlan {
     fun next(facts: PushFacts): PushStep? {
         val wanted = wanted(facts)
         val subscription = facts.subscription
-        val current = subscription != null && subscription.instance == facts.instance && subscription.vapid == facts.vapid
-        if (subscription != null && (!wanted || !current)) return PushStep.Unsubscribe(subscription.instance)
+        if (subscription != null && (!wanted || !facts.isCurrent(subscription))) return PushStep.Unsubscribe(subscription.instance)
         if (wanted && subscription == null) return PushStep.Subscribe(facts.instance!!, facts.vapid!!)
         val challenge = facts.challenge ?: return null
         val receipt = facts.receipt?.takeIf { it.instance == facts.instance }
@@ -133,25 +156,29 @@ object PushPlan {
 
     /**
      * What a refused registration means: the computer doesn't know this
-     * phone or its key, which pairing again fixes, or it couldn't take it
+     * phone or its key, which pairing again fixes, it won't send to the
+     * endpoint, which stays as it is until there is another, or it couldn't take it
      * now, as when it can't read its settings or isn't offering wakes.
      */
     fun refusal(code: ErrorCode): Refusal = when (code) {
         ErrorCode.NotFound, ErrorCode.NotAllowed -> Refusal.NotPaired
+        ErrorCode.BadRequest -> Refusal.Unsuitable
         else -> Refusal.Failed
     }
 
     fun status(facts: PushFacts): PushStatus = when {
         !facts.enabled -> PushStatus.Off
         !facts.allowed -> PushStatus.Blocked
-        facts.unavailable -> PushStatus.Unavailable
+        // Asked again, it is taken to be there only once it gives an endpoint.
+        facts.unavailable || (facts.askedAgain && facts.subscription?.ready != true) -> PushStatus.Unavailable
         facts.refusal == Refusal.NotPaired -> PushStatus.Refused
+        facts.refusal == Refusal.Unsuitable -> PushStatus.Unsuitable
         facts.refusal == Refusal.Failed -> PushStatus.Failed
         // On once the computer has taken this endpoint, not just the distributor made it.
         facts.subscription?.let {
-            it.ready && it.instance == facts.instance && it.vapid == facts.vapid &&
-                facts.fingerprint != null && facts.receipt == it.receipt(facts.fingerprint)
+            it.ready && facts.isCurrent(it) && facts.fingerprint != null && facts.receipt == it.receipt(facts.fingerprint)
         } == true -> PushStatus.On
+        facts.subscription?.ready == true && facts.unsigned -> PushStatus.NeedsUpdate
         facts.subscription?.ready == true && facts.challenge == null -> PushStatus.WaitingForComputer
         else -> PushStatus.TurningOn
     }

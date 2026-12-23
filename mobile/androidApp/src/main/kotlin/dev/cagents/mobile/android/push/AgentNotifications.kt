@@ -715,6 +715,9 @@ class AgentNotifications(
         /** [UploadWorker]'s, while a message's files are on their way. */
         const val UPLOADING_ID = 8
 
+        /** The foreground service's while a computer is told the phone's new endpoint. */
+        const val REGISTERING_ID = 9
+
         private val AGENTS_IDS = setOf(AGENT, AGENT_SECRET)
         private val CHROME = setOf(SUMMARY, LOCKED_NOTICE)
 

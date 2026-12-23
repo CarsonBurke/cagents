@@ -241,7 +241,12 @@ later), then:
    `notifications.register` the next time it is connected, naming the phone by
    its SSH key's fingerprint and signing the connection's challenge. It sends
    them again on every connection, since the computer forgets a phone that
-   pairs again.
+   pairs again. When the distributor replaces the endpoint, `RegisterWorker`
+   tells that computer on a short SSH connection of its own, without the app:
+   once there is a network, and again with growing pauses for about half a
+   day if the computer can't be reached. Each computer has its own work. Once
+   the computer has taken it, the phone checks it as after a wake, for what
+   went to the old endpoint.
 3. For each event, the computer sends an encrypted Web Push whose plaintext
    is only `n:`, `d:` or `c:` and random bytes: someone is needed, something
    finished, something was dealt with. The app ignores a wake of any other kind.
@@ -272,7 +277,9 @@ it comes to the foreground. Settings says On once the computer has taken the
 registration, says it finishes on the next connection while the endpoint
 waits for one, asks to pair again when the computer doesn't know this phone
 or its key, and says the next connection tries again when the computer
-couldn't take it.
+couldn't take it. When the computer won't send to the push service's address
+it says so, and when the computer gives no challenge to sign it asks to
+update cagents there.
 
 A notification offers a request's answers when the computer marks it as
 answerable in one tap, as Attention does. One that pops up has a single line
@@ -319,7 +326,9 @@ wakes are counted and spaced and the check against a fake bridge
 (`WakeCheckTest`), what a notification offers and how an answer from it is
 given (`NotifiedAnswerTest`), when its buttons are the answers
 (`AnswerRoomTest`), that the first of two answers counts (`OnTheirWayTest`),
-and when the phone subscribes and tells the computer (`PushPlanTest`).
+when the phone subscribes and tells the computer (`PushPlanTest`,
+`PushRegistrarTest`), and what the lock screen says under the app lock
+(`LockScreenContentTest`).
 
 ### Test pairing end to end
 

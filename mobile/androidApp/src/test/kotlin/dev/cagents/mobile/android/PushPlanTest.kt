@@ -10,7 +10,9 @@ import dev.cagents.mobile.android.push.Subscription
 import dev.cagents.mobile.protocol.ErrorCode
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class PushPlanTest {
     private val ready = Subscription("pc", "key", "https://push.example/1", "p256dh", "auth")
@@ -55,10 +57,48 @@ class PushPlanTest {
     fun onlyAnUnknownPhoneOrKeyAsksToPairAgain() {
         assertEquals(Refusal.NotPaired, PushPlan.refusal(ErrorCode.NotFound))
         assertEquals(Refusal.NotPaired, PushPlan.refusal(ErrorCode.NotAllowed))
-        for (code in listOf(ErrorCode.Unavailable, ErrorCode.BadRequest, ErrorCode.Internal, ErrorCode.Unknown)) {
+        for (code in listOf(ErrorCode.Unavailable, ErrorCode.Internal, ErrorCode.Unknown)) {
             assertEquals(Refusal.Failed, PushPlan.refusal(code), code.name)
         }
         assertEquals(PushStatus.Failed, PushPlan.status(on.copy(subscription = ready, refusal = Refusal.Failed)))
+    }
+
+    @Test
+    fun anEndpointTheComputerWontSendToSaysSoRatherThanThatItTriesAgain() {
+        assertEquals(Refusal.Unsuitable, PushPlan.refusal(ErrorCode.BadRequest))
+        assertEquals(PushStatus.Unsuitable, PushPlan.status(on.copy(subscription = ready, refusal = Refusal.Unsuitable)))
+    }
+
+    @Test
+    fun aComputerThatOffersNoChallengeAsksToBeUpdatedRatherThanWaitedFor() {
+        val unsigned = on.copy(subscription = ready, challenge = null, unsigned = true)
+        assertNull(PushPlan.next(unsigned))
+        assertEquals(PushStatus.NeedsUpdate, PushPlan.status(unsigned))
+    }
+
+    @Test
+    fun aDistributorAskedAgainStaysUnavailableUntilItGivesAnEndpoint() {
+        val again = on.copy(askedAgain = true)
+        assertEquals(PushStep.Subscribe("pc", "key"), PushPlan.next(again))
+        assertEquals(PushStatus.Unavailable, PushPlan.status(again))
+        assertEquals(PushStatus.Unavailable, PushPlan.status(again.copy(subscription = Subscription("pc", "key"))))
+        assertEquals(PushStatus.TurningOn, PushPlan.status(again.copy(subscription = ready)))
+    }
+
+    @Test
+    fun onlyThisComputersOwnNewEndpointIsUntold() {
+        val told = on.copy(subscription = ready, challenge = null, receipt = ready.receipt("SHA256:phone"))
+        assertFalse(PushPlan.untold(told))
+        val moved = told.copy(subscription = ready.copy(endpoint = "https://push.example/2"))
+        assertTrue(PushPlan.untold(moved))
+        assertTrue(PushPlan.untold(told.copy(receipt = null)))
+        assertTrue(PushPlan.untold(told.copy(fingerprint = "SHA256:new")))
+        // Another computer's, one made for another key, or one not wanted any more.
+        assertFalse(PushPlan.untold(moved.copy(instance = "laptop")))
+        assertFalse(PushPlan.untold(moved.copy(vapid = "rotated")))
+        assertFalse(PushPlan.untold(moved.copy(enabled = false)))
+        assertFalse(PushPlan.untold(moved.copy(allowed = false)))
+        assertFalse(PushPlan.untold(moved.copy(subscription = Subscription("pc", "key"))))
     }
 
     @Test
